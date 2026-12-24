@@ -763,7 +763,7 @@ impl RuntimeEngine {
             .claim_workspace_removal(
                 workspace_claims::WorkspaceClaimKeys {
                     agent_id: Some(agent_id.clone()),
-                    workspace: None,
+                    workspaces: Vec::new(),
                 },
                 "PurgeAgentSession",
             )

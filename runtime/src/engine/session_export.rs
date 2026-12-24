@@ -113,7 +113,12 @@ impl Collected {
 /// Run one export to completion. Never returns an error: the outcome is
 /// reported to the control plane over HTTP, because that is the only channel
 /// the browser tab waiting on the download is listening to.
-pub(super) async fn run_export(job: ExportJob, members: Collected) {
+pub(super) async fn run_export(
+    job: ExportJob,
+    members: Collected,
+    claim: std::sync::Arc<super::WorkspaceClaimLease>,
+    session_use: super::agent_removal::SessionUseGuard,
+) {
     retry_pending_cleanups(&job).await;
     let staging = job.staging_root.join(format!("export-{}", job.export_id));
     let owner_token = match job.durable_store.as_ref() {
@@ -163,7 +168,7 @@ pub(super) async fn run_export(job: ExportJob, members: Collected) {
     };
     let outcome = tokio::time::timeout(
         EXPORT_JOB_TIMEOUT,
-        build_and_upload(&job, &staging, owner_token, members),
+        build_and_upload(&job, &staging, owner_token, members, (claim, session_use)),
     )
     .await
     .map_err(|_| "session export job timed out".to_string())
@@ -338,6 +343,10 @@ async fn build_and_upload(
     staging: &Path,
     owner_token: Option<uuid::Uuid>,
     mut collected: Collected,
+    read: (
+        std::sync::Arc<super::WorkspaceClaimLease>,
+        super::agent_removal::SessionUseGuard,
+    ),
 ) -> Result<(), String> {
     let staging_name = staging.file_name().ok_or("staging dir has no name")?;
     let staging_name = staging_name.to_owned();
@@ -392,7 +401,11 @@ async fn build_and_upload(
 
     // 6. Zip, then upload.
     let zip_path = staging.join("session.zip");
-    build_zip(collected.members, zip_path.clone()).await?;
+    crate::blocking::with_operation_lifetime(
+        std::sync::Arc::new(read),
+        build_zip(collected.members, zip_path.clone()),
+    )
+    .await?;
     if let (Some(store), Some(token)) = (job.durable_store.as_ref(), owner_token) {
         if !store
             .advance_export_cleanup(&job.export_id, token, "uploading")
@@ -1392,6 +1405,96 @@ mod tests {
             durable_store: None,
             live_facts: None,
         }
+    }
+
+    #[tokio::test]
+    async fn removal_waits_for_opencode_export_reads_but_not_for_upload() {
+        use crate::types::Command;
+        use axum::{routing, Json, Router};
+        use std::{sync::Arc, time::Duration};
+        use tokio::sync::Notify;
+
+        const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+        let messages = Arc::new((Notify::new(), Notify::new()));
+        let upload = Arc::new((Notify::new(), Notify::new()));
+        let app = Router::new()
+            .route("/events", routing::get(|| async { "{}\n" }))
+            .route(
+                "/session/sess-1",
+                routing::get(|| async { Json(json!({"id": "sess-1"})) }),
+            )
+            .route(
+                "/session/sess-1/message",
+                routing::get({
+                    let messages = messages.clone();
+                    move || async move {
+                        messages.0.notify_one();
+                        messages.1.notified().await;
+                        Json(json!([]))
+                    }
+                }),
+            )
+            .route(
+                "/upload",
+                routing::post({
+                    let upload = upload.clone();
+                    move |body: axum::body::Bytes| async move {
+                        assert!(body.starts_with(b"PK"));
+                        upload.0.notify_one();
+                        upload.1.notified().await;
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tmp = tempfile::tempdir().unwrap();
+        let mut job = job_with(
+            tmp.path().into(),
+            tmp.path().join("artifacts"),
+            tmp.path().into(),
+        );
+        job.adapter = "opencode".into();
+        job.events_url = format!("{base}/events");
+        job.upload_url = format!("{base}/upload");
+        job.live_facts = Some(SessionExportFacts {
+            session_id: job.session_id.clone(),
+            http_base_url: Some(base),
+            ..Default::default()
+        });
+        let engine = super::super::RuntimeEngine::new();
+        let remove = Command::RemoveCheckout {
+            agent_id: job.agent_id.clone(),
+        };
+        let read = engine.session_uses.read(&job.agent_id).unwrap();
+        let claim = engine.claim_agent_operation(&job.agent_id).await;
+        let export = tokio::spawn(async move {
+            let staging = job.staging_root.join("export-held");
+            build_and_upload(&job, &staging, None, Collected::default(), (claim, read)).await
+        });
+
+        tokio::time::timeout(TEST_TIMEOUT, messages.0.notified())
+            .await
+            .unwrap();
+        let result = engine
+            .handle_command(remove.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, json!({"done": false, "retrySoon": true}));
+        messages.1.notify_one();
+        tokio::time::timeout(TEST_TIMEOUT, upload.0.notified())
+            .await
+            .unwrap();
+        let result = engine.handle_command(remove).await.unwrap().unwrap();
+        assert_eq!(result, json!({"done": true}));
+        upload.1.notify_one();
+        tokio::time::timeout(TEST_TIMEOUT, export)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        server.abort();
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@
 //!   over the upgraded connection, which is how `docker run -it` and
 //!   `docker exec` actually work.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -58,7 +58,7 @@ pub struct FakeDaemon {
     _dir: tempfile::TempDir,
     socket: PathBuf,
     requests: Shared<Vec<RecordedRequest>>,
-    responses: Shared<HashMap<String, Value>>,
+    responses: Shared<HashMap<String, VecDeque<Value>>>,
     statuses: Shared<HashMap<String, u16>>,
     accept: JoinHandle<()>,
     stream_release: tokio::sync::watch::Sender<bool>,
@@ -77,7 +77,8 @@ impl FakeDaemon {
         let socket = dir.path().join("docker.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let requests: Shared<Vec<RecordedRequest>> = Arc::new(Mutex::new(vec![]));
-        let responses: Shared<HashMap<String, Value>> = Arc::new(Mutex::new(HashMap::new()));
+        let responses: Shared<HashMap<String, VecDeque<Value>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let statuses: Shared<HashMap<String, u16>> = Arc::new(Mutex::new(HashMap::new()));
 
         let (stream_release, stream_gate) = tokio::sync::watch::channel(false);
@@ -138,7 +139,14 @@ impl FakeDaemon {
         self.responses
             .lock()
             .await
-            .insert(path_prefix.to_string(), body);
+            .insert(path_prefix.to_string(), VecDeque::from([body]));
+    }
+
+    pub async fn respond_in_order(&self, path_prefix: &str, responses: impl Into<VecDeque<Value>>) {
+        self.responses
+            .lock()
+            .await
+            .insert(path_prefix.into(), responses.into());
     }
 
     /// Answer requests to `path_prefix` with this status instead of 200. Used
@@ -167,7 +175,7 @@ impl FakeDaemon {
 async fn handle(
     mut req: Request<Incoming>,
     requests: Shared<Vec<RecordedRequest>>,
-    responses: Shared<HashMap<String, Value>>,
+    responses: Shared<HashMap<String, VecDeque<Value>>>,
     statuses: Shared<HashMap<String, u16>>,
     stream_gate: tokio::sync::watch::Receiver<bool>,
 ) -> Result<Response<BoxBody<Bytes, Infallible>>, Infallible> {
@@ -212,6 +220,7 @@ async fn handle(
         return Ok(res);
     }
 
+    let gated_create = bare == "/containers/create" && path.ends_with("?holdForTest=1");
     let body = req
         .into_body()
         .collect()
@@ -241,15 +250,26 @@ async fn handle(
         return Ok(Response::new(BoxBody::new(StreamBody::new(stream))));
     }
 
+    if gated_create {
+        let mut gate = stream_gate;
+        let _ = gate.wait_for(|released| *released).await;
+    }
+
     let canned = {
-        let table = responses.lock().await;
+        let mut table = responses.lock().await;
         table
-            .iter()
+            .iter_mut()
             .filter(|(prefix, _)| bare.starts_with(prefix.as_str()))
             // Longest prefix wins, so `/containers/prune` can be registered
             // alongside `/containers/json`.
             .max_by_key(|(prefix, _)| prefix.len())
-            .map(|(_, v)| v.clone())
+            .and_then(|(_, v)| {
+                if v.len() > 1 {
+                    v.pop_front()
+                } else {
+                    v.front().cloned()
+                }
+            })
             .unwrap_or_else(|| serde_json::json!({}))
     };
     let status = statuses

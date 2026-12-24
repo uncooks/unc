@@ -293,6 +293,7 @@ impl PublisherResources {
 pub(super) struct DirectPublication {
     observer_count: usize,
     persisted: bool,
+    dropped_for_removal: bool,
 }
 
 /// The engine's single signal creation path.
@@ -315,6 +316,8 @@ pub struct SignalSender {
     observers: broadcast::Sender<Signal>,
     durable: Arc<RwLock<Option<Arc<DurableSignalStore>>>>,
     telemetry: Arc<RwLock<Option<Arc<TelemetryBuffer>>>>,
+    removal_capacity: Option<CancellationToken>,
+    codex_fork_read: Option<Arc<Mutex<Option<super::agent_removal::SessionUseGuard>>>>,
     terminal_capture: Option<mpsc::UnboundedSender<SignalEmission>>,
     ordered: Option<mpsc::Sender<Publication>>,
     publishers: Arc<Mutex<Vec<Publisher>>>,
@@ -324,6 +327,24 @@ pub struct SignalSender {
 }
 
 impl SignalSender {
+    pub(crate) fn with_removal_capacity(&self, removal: CancellationToken) -> Self {
+        let mut sender = self.clone();
+        sender.removal_capacity = Some(removal);
+        sender
+    }
+
+    pub(crate) fn removal_capacity(&self) -> CancellationToken {
+        self.removal_capacity.clone().unwrap_or_default()
+    }
+
+    pub(super) fn with_codex_fork_read(
+        mut self,
+        read: Option<super::agent_removal::SessionUseGuard>,
+    ) -> Self {
+        self.codex_fork_read = read.map(|read| Arc::new(Mutex::new(Some(read))));
+        self
+    }
+
     pub(super) fn with_conversation_records(
         mut self,
         records: Option<super::agent_sessions::ConversationRecords>,
@@ -432,6 +453,7 @@ impl SignalSender {
         let resource_refresh_stop = resources.as_ref().map(|state| state.stop.clone());
         tokio::spawn(
             async move {
+                let mut dropped_for_removal = 0usize;
                 loop {
                     let publication = match &mut resources {
                         Some(state) => state.next_publication(&mut rx, &destination).await,
@@ -479,8 +501,14 @@ impl SignalSender {
                                     state.note_persisted(reference, state_publication);
                                 }
                             }
-                            if let Err(error) = &result {
-                                tracing::error!(%error, "ordered signal publication failed");
+                            match &result {
+                                Ok(publication) if publication.dropped_for_removal => {
+                                    dropped_for_removal += 1
+                                }
+                                Err(error) => {
+                                    tracing::error!(%error, "ordered signal publication failed")
+                                }
+                                _ => {}
                             }
                             if let Some(done) = done {
                                 let _ =
@@ -516,6 +544,12 @@ impl SignalSender {
                             );
                         }
                     }
+                }
+                if dropped_for_removal > 0 {
+                    tracing::info!(
+                        dropped_for_removal,
+                        "agent removal drained signal queue without waiting for outbox space"
+                    );
                 }
                 done.send_replace(true);
             }
@@ -643,6 +677,9 @@ impl SignalSender {
         rollout_relative: String,
     ) -> Result<crate::ws_client::CodexSessionCandidate, String> {
         self.record_session_signal(&signal).await?;
+        if let Some(read) = &self.codex_fork_read {
+            read.lock().unwrap().take();
+        }
         let signal: SignalEmission = signal.into();
         if self.ordered.is_some() {
             let (reply, result) = tokio::sync::oneshot::channel();
@@ -766,6 +803,8 @@ impl SignalSender {
                 .await
             {
                 crate::ws_client::CodexCandidateReadiness::Materialized => {
+                    self.record_session_resumable(agent_id, &candidate.session_id)
+                        .await?;
                     self.promote_codex_candidate_direct(
                         candidate,
                         crate::types::emission_time_ms(),
@@ -791,6 +830,8 @@ impl SignalSender {
             telemetry: Arc::new(RwLock::new(None)),
             review_start: None,
             terminal_capture: None,
+            codex_fork_read: None,
+            removal_capacity: None,
             ordered: None,
             publishers: Arc::new(Mutex::new(Vec::new())),
             resource_root: None,
@@ -948,6 +989,7 @@ impl SignalSender {
                 return Ok(DirectPublication {
                     observer_count: 0,
                     persisted: false,
+                    dropped_for_removal: false,
                 });
             }
         }
@@ -975,11 +1017,26 @@ impl SignalSender {
                 signal
                     .validate_durable_execution_identity()
                     .map_err(str::to_owned)?;
-                durable.persist_emission(SignalEmission { signal: signal.clone(), emitted_at }).await.map_err(|error| {
+                let emission = SignalEmission {
+                    signal: signal.clone(),
+                    emitted_at,
+                };
+                let result = if let Some(removal) = &self.removal_capacity {
+                    durable.persist_until_removal(emission, removal).await
+                } else {
+                    durable.persist_emission(emission).await.map(|_| true)
+                };
+                persisted = result.map_err(|error| {
                     tracing::error!(%error, signal_type = %signal.to_log(), "durable signal persistence failed");
                     error.to_string()
                 })?;
-                persisted = true;
+                if !persisted {
+                    return Ok(DirectPublication {
+                        observer_count: 0,
+                        persisted: false,
+                        dropped_for_removal: true,
+                    });
+                }
             }
         }
 
@@ -988,6 +1045,7 @@ impl SignalSender {
         Ok(DirectPublication {
             observer_count: self.observers.send(signal).unwrap_or(0),
             persisted,
+            dropped_for_removal: false,
         })
     }
 }

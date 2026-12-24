@@ -1,3 +1,4 @@
+pub(crate) mod agent_removal;
 pub(crate) mod agent_sessions;
 pub mod agent_supervisor;
 mod artifact_upload;
@@ -676,6 +677,7 @@ const SHUTDOWN_SPAWN_RETIRE_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Clone, Debug)]
 pub(crate) struct TerminalCompletion {
     state: Arc<watch::Sender<bool>>,
+    removal: tokio_util::sync::CancellationToken,
 }
 
 impl TerminalCompletion {
@@ -683,6 +685,7 @@ impl TerminalCompletion {
         let (state, _) = watch::channel(false);
         Self {
             state: Arc::new(state),
+            removal: tokio_util::sync::CancellationToken::new(),
         }
     }
 
@@ -702,6 +705,43 @@ impl TerminalCompletion {
             receiver.changed().await.map_err(|_| ())?;
             if *receiver.borrow_and_update() {
                 return Ok(());
+            }
+        }
+    }
+}
+
+enum StopTarget<'a> {
+    Live(&'a SupervisorHandle),
+    Starting(&'a SpawnReservation),
+    Deferred(&'a DeferredSpawn),
+}
+
+impl StopTarget<'_> {
+    fn request(self, reason: Option<String>, keep_worktree: bool) -> bool {
+        match self {
+            Self::Live(handle) => {
+                if !keep_worktree {
+                    handle.cleanup_required.store(true, Ordering::SeqCst);
+                }
+                handle.tx.send(SupervisorMsg::Stop { reason }).is_err()
+            }
+            Self::Starting(reservation) => {
+                if !keep_worktree {
+                    reservation
+                        .keep_worktree_on_cancel
+                        .store(false, Ordering::SeqCst);
+                }
+                reservation.cancel.store(true, Ordering::SeqCst);
+                reservation.filesystem_notify.notify_waiters();
+                false
+            }
+            Self::Deferred(entry) => {
+                if !keep_worktree {
+                    entry.keep_worktree_on_cancel.store(false, Ordering::SeqCst);
+                }
+                entry.cancel.store(true, Ordering::SeqCst);
+                entry.wake.notify_one();
+                false
             }
         }
     }
@@ -1251,6 +1291,7 @@ struct SpawnParams {
     /// synchronously in `handle_command` (before the detached spawn task) so it
     /// cannot race with a concurrent `SendInput` re-tasking the source. Always
     /// `Some` when `fork_from` is `Some`.
+    fork_read: Option<agent_removal::SessionUseGuard>,
     fork_snapshot: Option<String>,
     fork_commit: Option<String>,
     /// The source's branch, read with `fork_snapshot`, for a fork without a
@@ -2114,6 +2155,8 @@ pub struct RuntimeEngine {
     /// on a runtime image without docker, which turns the whole feature off:
     /// no `DOCKER_HOST` stamped on agents, no proxies, no cleanup.
     docker: Option<Arc<crate::docker::DockerContext>>,
+    docker_env: Option<crate::docker::DockerEnv>,
+    docker_access_denied_logged: Arc<AtomicBool>,
     /// Live docker proxies, one per agent incarnation. Doubles as the liveness
     /// signal that gates pruning — see [`DockerClaim::shutdown_and_reap`].
     docker_proxies: crate::docker::claim::ProxyRegistry,
@@ -2121,6 +2164,7 @@ pub struct RuntimeEngine {
     cleanup_roots: Option<CleanupRoots>,
     repo_locks: Arc<RepoLockMap>,
     workspace_claims: Arc<WorkspaceClaims>,
+    session_uses: Arc<agent_removal::SessionUses>,
     spawn_setups: Arc<SpawnSetups>,
     /// Background pushes by `(bare clone, branch)`, valued by `pushId`. A
     /// second push of a branch while one runs is refused unless it repeats the
@@ -2707,6 +2751,13 @@ impl RuntimeEngine {
             #[cfg(test)]
             self.pause_service_phase(&agent_id, ServicePhase::DevServerStart)
                 .await;
+            let removal = self
+                .agents
+                .read()
+                .await
+                .get(&agent_id)
+                .map(|handle| handle.completion.removal.clone())
+                .unwrap_or_default();
             let handle = crate::dev_server::start_dev_server(
                 agent_id.clone(),
                 key.execution_generation,
@@ -2715,7 +2766,7 @@ impl RuntimeEngine {
                 command,
                 cwd,
                 worktree,
-                self.signal_tx.clone(),
+                self.signal_tx.with_removal_capacity(removal),
                 self.dev_servers.clone(),
                 docker_host,
                 self.repos_dir.as_deref(),
@@ -3156,7 +3207,15 @@ impl RuntimeEngine {
             return Ok(true);
         }
 
-        self.promote_review_on_exit(&store, &key).await?;
+        let removing = self
+            .agents
+            .read()
+            .await
+            .get(agent_id)
+            .is_some_and(|handle| handle.completion.removal.is_cancelled());
+        if !removing {
+            self.promote_review_on_exit(&store, &key).await?;
+        }
         let Some(owned) = self
             .retirement_record_for_owner(
                 TerminalOwner::Installed,
@@ -3608,11 +3667,14 @@ impl RuntimeEngine {
             playwright_dashboards: Arc::new(RwLock::new(HashMap::new())),
             mcp_proxies: Arc::new(RwLock::new(HashMap::new())),
             docker: None,
-            docker_proxies: Arc::new(RwLock::new(HashMap::new())),
+            docker_env: None,
+            docker_access_denied_logged: Arc::default(),
+            docker_proxies: Arc::default(),
             repos_dir: None,
             cleanup_roots: None,
             repo_locks: Arc::new(RepoLockMap::new()),
             workspace_claims: Arc::new(WorkspaceClaims::default()),
+            session_uses: Arc::default(),
             spawn_setups: Arc::new(SpawnSetups::default()),
             pushes_in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             push_credential_renewals: PushCredentialRenewals::default(),
@@ -3777,6 +3839,11 @@ impl RuntimeEngine {
     }
 
     /// Set the runtime instance id used to tag per-agent tracing spans.
+    pub fn with_docker_env(mut self, env: crate::docker::DockerEnv) -> Self {
+        self.docker_env = Some(env);
+        self
+    }
+
     pub fn with_runtime_id(mut self, runtime_id: Option<String>) -> Self {
         self.runtime_id = runtime_id;
         self
@@ -4670,16 +4737,9 @@ impl RuntimeEngine {
                 match mismatch("agent", actual_generation, actual_incarnation) {
                     Some(error) => refusal = Some(error),
                     None => {
-                        if !keep_worktree {
-                            handle.cleanup_required.store(true, Ordering::SeqCst);
-                        }
                         let receiver = handle.completion.subscribe();
-                        let disconnected = handle
-                            .tx
-                            .send(SupervisorMsg::Stop {
-                                reason: reason.clone(),
-                            })
-                            .is_err();
+                        let disconnected =
+                            StopTarget::Live(handle).request(reason.clone(), keep_worktree);
                         return Ok((
                             key(actual_generation, actual_incarnation),
                             receiver,
@@ -4697,14 +4757,8 @@ impl RuntimeEngine {
                         refusal.get_or_insert(error);
                     }
                     None => {
-                        if !keep_worktree {
-                            reservation
-                                .keep_worktree_on_cancel
-                                .store(false, Ordering::SeqCst);
-                        }
                         let receiver = reservation.completion.subscribe();
-                        reservation.cancel.store(true, Ordering::SeqCst);
-                        reservation.filesystem_notify.notify_waiters();
+                        StopTarget::Starting(reservation).request(reason.clone(), keep_worktree);
                         return Ok((key(actual_generation, actual_incarnation), receiver, false));
                     }
                 }
@@ -4718,12 +4772,8 @@ impl RuntimeEngine {
                         refusal.get_or_insert(error);
                     }
                     None => {
-                        if !keep_worktree {
-                            entry.keep_worktree_on_cancel.store(false, Ordering::SeqCst);
-                        }
                         let receiver = entry.completion.subscribe();
-                        entry.cancel.store(true, Ordering::SeqCst);
-                        entry.wake.notify_one();
+                        StopTarget::Deferred(entry).request(reason.clone(), keep_worktree);
                         return Ok((key(actual_generation, actual_incarnation), receiver, false));
                     }
                 }
@@ -5841,6 +5891,7 @@ impl RuntimeEngine {
                 stopped: Arc::new(AtomicBool::new(false)),
                 _stop_token: stop_tx,
                 reaped: None,
+                removal_capacity: Default::default(),
             },
         );
     }
@@ -5897,6 +5948,7 @@ impl RuntimeEngine {
             crate::dev_server::PlaywrightDashboardHandle {
                 port: dashboard_port,
                 pgid: i32::MAX,
+                reaped: None,
             },
         );
     }
@@ -6690,12 +6742,9 @@ impl RuntimeEngine {
             .and_then(|h| h.playwright_cache_dir.clone())
     }
 
-    /// Kill the playwright dashboard for `agent_id` if one is running.
-    /// Removes the handle from the map and spawns `kill_pgroup_graceful`.
+    /// Stop the Playwright dashboard and keep its handle until reaped.
     pub async fn stop_playwright_dashboard_for_agent(&self, agent_id: &AgentId) {
-        if let Some(handle) = self.playwright_dashboards.write().await.remove(agent_id) {
-            tokio::spawn(crate::dev_server::kill_pgroup_graceful(handle.pgid));
-        }
+        self.stop_playwright_dashboard_checked(agent_id).await;
     }
 
     pub fn pin_agent_root_for_spawn(
@@ -7071,9 +7120,10 @@ impl RuntimeEngine {
         let Some(fs) = fork_from else {
             return Ok(PreparedFork::default());
         };
+        let source_read = self.begin_fork_read(fs)?;
         if fs.capture_id.is_some() {
             let capture = self
-                .prepare_fork_capture(fs, agent_id, adapter, git)
+                .prepare_fork_capture(fs, agent_id, adapter, git, source_read)
                 .await?;
             return Ok(PreparedFork {
                 snapshot: Some(capture.snapshot),
@@ -7087,6 +7137,8 @@ impl RuntimeEngine {
                 "fork reuseCapture requires captureId".into(),
             ));
         }
+        self.record_conversation_use(&fs.agent_id, adapter, &fs.session_id)
+            .await?;
         let git =
             git.ok_or_else(|| RuntimeError::Other("fork requires a verified Git store".into()))?;
         let binding = repo_binding_for_command(&git.repo_url, &git.verified_owner)?;
@@ -7130,6 +7182,7 @@ impl RuntimeEngine {
         let source = fs.clone();
         let adapter = adapter.to_owned();
         blocking_phase(move || {
+            let _read = source_read;
             let _guard = guard;
             let resolved = stores
                 .lookup(&binding)?
@@ -7862,10 +7915,10 @@ impl RuntimeEngine {
                 let relative = selected.layout.worktree_relative(&agent_id.0)?;
                 let keys = WorkspaceClaimKeys {
                     agent_id: Some(agent_id.clone()),
-                    workspace: Some(WorkspaceKey {
+                    workspaces: vec![WorkspaceKey {
                         root_identity: roots.worktrees_identity,
                         relative_path: relative.clone(),
-                    }),
+                    }],
                 };
                 (
                     path,
@@ -7990,6 +8043,21 @@ impl RuntimeEngine {
                         engine.prepare_spawn_fork(fork_from.as_ref(), &agent_id, &adapter, git.as_ref())
                             .await?
                     }
+                };
+
+                let fork_read = match fork_from.as_ref() {
+                    Some(fork) => {
+                        let read = match engine.begin_fork_read(fork) {
+                            Ok(read) => read,
+                            Err(_) if source == AdmissionSource::Deferred => {
+                                return Ok(SpawnAdmitted::NotReady);
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        engine.check_fork_conversation(fork).await?;
+                        Some(read)
+                    }
+                    None => None,
                 };
 
                 // A retired agent coming back finds its own workspace, which a
@@ -8306,12 +8374,13 @@ impl RuntimeEngine {
                         session_resume_policy,
                         fork_from,
                         fork_snapshot,
+                        fork_read,
                         fork_commit,
                         fork_source_branch,
                         capture_store,
                         project_slug,
                         files,
-                        signal_tx: engine.signal_tx.clone(),
+                        signal_tx: engine.signal_tx.with_removal_capacity(completion.removal.clone()),
                         agents: engine.agents.clone(),
                         agent_root,
                         created_agent_root,
@@ -8352,6 +8421,7 @@ impl RuntimeEngine {
                     });
                 let capture_cancel = cancel.clone();
                 let terminal_completion = completion.clone();
+                let capture_signal_tx = engine.signal_tx.with_removal_capacity(completion.removal.clone());
                 let terminal_keep_worktree = keep_worktree_on_cancel.clone();
                 // The reservation is published before this gate opens. For a
                 // Claude fork, durable ForkContextCaptured persistence opens
@@ -8387,6 +8457,7 @@ impl RuntimeEngine {
                         }
                     }
                     let spawn_result = if let Err(error) = admission {
+                        drop(make_params);
                         Ok(Ok(Err(error)))
                     } else if ready {
                         let params = make_params();
@@ -8395,6 +8466,7 @@ impl RuntimeEngine {
                         let work = AssertUnwindSafe(perform_spawn(params, &launched)).catch_unwind();
                         review::spawn_deadline(deadline, &launched, work).await
                     } else {
+                        drop(make_params);
                         Ok(Ok(Ok(SpawnOutcome::Cancelled)))
                     };
                     let terminal = match spawn_result {
@@ -8591,8 +8663,7 @@ impl RuntimeEngine {
                 drop(spawning_w);
                 drop(agents_w);
                 if let Some(attempt_id) = claude_fork_attempt {
-                    if let Err(error) = engine
-                        .signal_tx
+                    if let Err(error) = capture_signal_tx
                         .send(Signal::ForkContextCaptured {
                             agent_id: agent_id.clone(),
                             attempt_id,
@@ -8647,14 +8718,13 @@ impl RuntimeEngine {
         command_id: Option<&str>,
     ) -> Result<Option<serde_json::Value>> {
         match cmd {
-            Command::RemoveCheckout { .. } | Command::RemoveAgent { .. } => Ok(Some(
-                serde_json::to_value(crate::wire::RemoveAgentDataAckResult {
-                    done: false,
-                    retry_soon: None,
-                    error: Some("agent data removal is not available yet".into()),
-                    session: None,
-                })
-                .expect("removal result serializes"),
+            Command::RemoveCheckout { agent_id } => Ok(Some(
+                self.remove_agent_data(agent_id, agent_removal::Scope::Checkout)
+                    .await,
+            )),
+            Command::RemoveAgent { agent_id } => Ok(Some(
+                self.remove_agent_data(agent_id, agent_removal::Scope::Agent)
+                    .await,
             )),
             Command::ListAgentIds { .. } => Err(RuntimeError::Other(
                 "agent id listing is not available yet".into(),
@@ -10820,12 +10890,15 @@ impl RuntimeEngine {
                     verified_owner.as_ref(),
                     saved_worktree_path,
                 )?;
+                let export_use = self.session_uses.read(&agent_id).ok_or_else(|| {
+                    RuntimeError::Other("The agent data is being removed.".into())
+                })?;
                 let export_claim = self
                     .workspace_claims
                     .try_claim(
                         workspace_claims::WorkspaceClaimKeys {
                             agent_id: Some(agent_id.clone()),
-                            workspace: None,
+                            workspaces: Vec::new(),
                         },
                         workspace_claims::WorkspaceClaimKind::AgentOperation,
                     )
@@ -11017,11 +11090,20 @@ impl RuntimeEngine {
                 // and completion is signalled by the upload POST anyway. The ack
                 // means "accepted", nothing more.
                 let local = job.clone();
-                let members =
-                    blocking_phase(move || Ok(session_export::capture_local_members(&local)))
-                        .await?;
-                drop(export_claim);
-                tokio::spawn(session_export::run_export(job, members));
+                let (members, export_claim, export_use) = blocking_phase(move || {
+                    Ok((
+                        session_export::capture_local_members(&local),
+                        export_claim,
+                        export_use,
+                    ))
+                })
+                .await?;
+                tokio::spawn(session_export::run_export(
+                    job,
+                    members,
+                    export_claim,
+                    export_use,
+                ));
                 Ok(None)
             }
             // These commands are intercepted and handled at the WsClient layer
@@ -14108,6 +14190,7 @@ async fn perform_spawn_inner(
         session_resume_policy,
         fork_from,
         fork_snapshot,
+        mut fork_read,
         fork_commit,
         fork_source_branch,
         capture_store,
@@ -15236,8 +15319,10 @@ async fn perform_spawn_inner(
         let new_sid = new_session_id.to_string();
         let snapshot = snapshot.to_owned();
         let destination = dst_path.clone();
+        let source_read = fork_read.take();
         let (lines_copied, bytes_written) =
             spawn_filesystem_phase(&filesystem_ops, &filesystem_notify, move || {
+                let _source_read = source_read;
                 let dst_path = destination;
                 // Ensure the destination project dir exists.
                 if let Some(parent) = dst_path.parent() {
@@ -15428,11 +15513,6 @@ async fn perform_spawn_inner(
     if let Some(id) = session_id.as_deref() {
         engine
             .record_conversation_use(&agent_id, adapter.name(), id)
-            .await?;
-    }
-    if let Some(source) = fork_from.as_ref() {
-        engine
-            .record_conversation_use(&source.agent_id, adapter.name(), &source.session_id)
             .await?;
     }
     let signal_tx = signal_tx.with_conversation_records(
@@ -15872,7 +15952,8 @@ async fn perform_spawn_inner(
             };
             let (status_tx, status_rx) = watch::channel(initial_record);
 
-            let (supervisor_signal, mut terminal_rx) = signal_tx.capture_terminal();
+            let (supervisor_signal, mut terminal_rx) =
+                signal_tx.with_codex_fork_read(fork_read).capture_terminal();
             let supervisor_signal = supervisor_signal.with_agent_resource_root(
                 agent_id.clone(),
                 execution_generation,
@@ -16708,7 +16789,7 @@ mod tests {
         let _ = retirement.await;
         let keys = workspace_claims::WorkspaceClaimKeys {
             agent_id: Some(id.clone()),
-            workspace: None,
+            workspaces: Vec::new(),
         };
         assert!(matches!(
             engine
@@ -16889,7 +16970,7 @@ mod tests {
         lease.agent_proof(&id).assert_agent(&id);
         let keys = workspace_claims::WorkspaceClaimKeys {
             agent_id: Some(id.clone()),
-            workspace: None,
+            workspaces: Vec::new(),
         };
         for kind in [
             WorkspaceClaimKind::SpawnAdmission,
@@ -19040,6 +19121,27 @@ esac
             .cancel_cleanup_for_agent(&AgentId::new("agent-1".to_string()))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkout_removal_cancels_running_clean_worktree() {
+        let repos = tempfile::tempdir().unwrap();
+        let agent_id = AgentId::new("77");
+        let (engine, wt) = clean_worktree_fixture(&repos, &agent_id.0);
+        engine
+            .handle_command(clean_command(&wt, &agent_id.0, "exec sleep 30", 30))
+            .await
+            .unwrap();
+        assert!(engine.cleaning.read().await.contains_key(&agent_id));
+
+        let result = engine
+            .handle_command(Command::RemoveCheckout {
+                agent_id: agent_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(result, Some(serde_json::json!({"done": true})));
+        assert!(!engine.cleaning.read().await.contains_key(&agent_id));
     }
 
     /// A command that will not finish is killed at its timeout and releases the
@@ -30653,6 +30755,7 @@ esac
                 stopped: stopped.clone(),
                 _stop_token: stop_tx,
                 reaped: None,
+                removal_capacity: Default::default(),
             },
         );
         engine.playwright_dashboards.write().await.insert(
@@ -30660,6 +30763,7 @@ esac
             crate::dev_server::PlaywrightDashboardHandle {
                 port: 12346,
                 pgid: i32::MAX,
+                reaped: None,
             },
         );
 

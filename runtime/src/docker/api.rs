@@ -334,6 +334,47 @@ async fn list_container_ids(socket: &Path, filters: &str) -> Vec<String> {
         .collect()
 }
 
+pub(crate) async fn checked_container_ids(socket: &Path, labels: &[String]) -> Result<Vec<String>> {
+    let path = format!(
+        "/containers/json?all=true&filters={}",
+        label_filters(labels)
+    );
+    let body = request(socket, Method::GET, &path, CALL_TIMEOUT).await?;
+    #[derive(serde::Deserialize)]
+    struct Container {
+        #[serde(rename = "Id")]
+        id: String,
+    }
+    serde_json::from_slice::<Vec<Container>>(&body)
+        .map_err(|error| DockerApiError::Malformed(error.to_string()))?
+        .into_iter()
+        .map(|container| {
+            if container.id.is_empty() || !container.id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(DockerApiError::Malformed("invalid container id".into()));
+            }
+            Ok(container.id)
+        })
+        .collect()
+}
+
+pub(crate) async fn remove_container(socket: &Path, id: &str) -> Result<()> {
+    match request(
+        socket,
+        Method::DELETE,
+        &format!("/containers/{id}?force=true&v=true"),
+        CALL_TIMEOUT,
+    )
+    .await
+    {
+        Ok(_)
+        | Err(DockerApiError::Status {
+            status: StatusCode::NOT_FOUND,
+            ..
+        }) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 async fn list_network_ids(socket: &Path, filters: &str) -> Vec<String> {
     let path = format!("/networks?filters={filters}");
     json_array(socket, &path, "networks")
