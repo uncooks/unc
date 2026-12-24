@@ -218,6 +218,7 @@ import {
   runGuardedReopenCommand,
   type TaskLifecycleCommandResult,
 } from "@/server/task-state/terminal-writers";
+import { exactStoppedProcessEvidence } from "@/server/task-state/effects/stop-journal";
 import type { Tx } from "@/server/task-state/tx";
 import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import crypto from "node:crypto";
@@ -1265,7 +1266,14 @@ async function successfulFollowupDisposition(
   if (agent.runtimeId === null || agent.worktreePath === "")
     return { ready: true, reuseRetainedScratch: false };
   const [stop] = await db
-    .select({ state: taskEffects.state })
+    .select({
+      state: taskEffects.state,
+      result: taskEffects.result,
+      runtimeId: taskEffects.runtimeId,
+      executionGeneration: taskEffects.executionGeneration,
+      spawnIncarnationId: taskEffects.spawnIncarnationId,
+      createdAt: taskEffects.createdAt,
+    })
     .from(taskEffects)
     .where(
       and(
@@ -1282,24 +1290,14 @@ async function successfulFollowupDisposition(
     .limit(1);
   if (!stop) return { ready: true, reuseRetainedScratch: false };
   if (stop.state !== "succeeded") return { ready: false };
-  if (agent.turnIncarnationId !== null) {
-    const [exit] = await db
-      .select({ id: events.id })
-      .from(events)
-      .where(
-        and(
-          eq(events.taskId, taskId),
-          eq(events.agentId, agent.id),
-          eq(events.eventType, "AgentLifecycleExited"),
-          sql`${events.payload}->>'streamObsoleteReason' IS NULL`,
-          sql`${events.payload}->>'runtimeId' = ${agent.runtimeId}`,
-          sql`${events.payload}->>'executionGeneration' = ${String(agent.executionGeneration)}`,
-          sql`${events.payload}->>'spawnIncarnationId' = ${agent.turnIncarnationId}`,
-        ),
-      )
-      .limit(1);
-    if (!exit) return { ready: false };
-  }
+  const runtimeConfirmedAbsence =
+    stop.result && "processAbsent" in stop.result && stop.result.processAbsent;
+  if (
+    agent.turnIncarnationId !== null &&
+    !runtimeConfirmedAbsence &&
+    !(await exactStoppedProcessEvidence(db, agent, stop))
+  )
+    return { ready: false };
   return { ready: true, reuseRetainedScratch: true };
 }
 

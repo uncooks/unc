@@ -86,6 +86,11 @@ import {
   type ScaffoldOpts,
 } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
+import {
+  activeAgentsSignal,
+  identifiedRuntimeSignal,
+  testSignalContext,
+} from "../helpers/runtime-signal";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { runGuardedReopenCommand } from "@/server/task-state/terminal-writers";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
@@ -157,7 +162,11 @@ async function listedCoordinatorTools(
 
 import { sendRuntimeCommand, CommandAckRejectedError } from "@/server/runtime/commands";
 import * as runtimeCommands from "@/server/runtime/commands";
-import { isRuntimeConnected } from "@/server/runtime/connection";
+import {
+  authorityForRuntime,
+  isRuntimeConnected,
+  registerStubRuntimeSocket,
+} from "@/server/runtime/connection";
 import {
   buildInitialPrompt,
   buildCoordinatorInitialPrompt,
@@ -2954,7 +2963,13 @@ describe("reopenCompletedTaskForAgent", () => {
     });
   });
 
-  it("reuses a repo-less scratch workspace under a fresh generation", async () => {
+  const scratchProofs = [
+    "exact exit",
+    "covered exit",
+    "reconciled absence",
+    "stop reports absence",
+  ] as const;
+  it.each(scratchProofs)("reuses a repo-less scratch workspace with %s", async (proof) => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
@@ -2983,8 +2998,45 @@ describe("reopenCompletedTaskForAgent", () => {
         })
         .where(eq(agents.id, s.coordinator.id));
       const runtimeId = await setupWithRuntime(db, s.accountId, s.coordinator.id, s.taskId);
-      const closingState = await resolveTaskState(db, s.taskId);
-      if (closingState === null) throw new Error("scratch close state missing");
+      const currentCoordinator = async () =>
+        must(
+          (await db.select().from(agents).where(eq(agents.id, s.coordinator.id)))[0],
+          "coordinator",
+        );
+      const readLifecycle = (kind: "AgentLifecycleExited" | "AgentLifecycleReconciled") =>
+        db
+          .select({ payload: events.payload })
+          .from(events)
+          .where(and(eq(events.lifecycleAgentId, s.coordinator.id), eq(events.eventType, kind)));
+      const { closeRuntimeSession, handleRuntimeSignal } = await import("@/server/runtime/signals");
+      const streamEpoch = crypto.randomUUID();
+      let authority = must(authorityForRuntime(runtimeId), "runtime authority");
+      const sendSignal = (signal: Parameters<typeof handleRuntimeSignal>[0]) =>
+        handleRuntimeSignal(
+          signal,
+          testSignalContext({
+            runtimeId,
+            connectionId: authority.connectionId,
+            sessionAuthority: authority,
+            signalId: crypto.randomUUID(),
+          }),
+        );
+      const reconnect = async () => {
+        expect(await closeRuntimeSession(db, runtimeId, authority)).toBe("released");
+        authority = registerStubRuntimeSocket(runtimeId);
+        await connectTestRuntime(db, runtimeId, { session: authority });
+      };
+      const emptySnapshot = async () => {
+        await reconnect();
+        await sendSignal(
+          activeAgentsSignal([], authority.connectionId, {
+            streamEpoch,
+            stateSequenceHighWater: 2,
+          }),
+        );
+        return must((await readLifecycle("AgentLifecycleReconciled"))[0], "snapshot absence");
+      };
+      const closingState = must(await resolveTaskState(db, s.taskId), "scratch close state");
       await claimTaskCloseTransition(db, s.taskId, {
         status: "completed",
         cause: "user",
@@ -3010,24 +3062,49 @@ describe("reopenCompletedTaskForAgent", () => {
         spawnIncarnationId,
         payload: { workspaceRetention: { worktreePath: retainedScratch } },
       });
-      const [pendingCoordinator] = await db
-        .select()
-        .from(agents)
-        .where(eq(agents.id, s.coordinator.id));
-      if (!pendingCoordinator) throw new Error("no pending coordinator");
-      expect(
-        await reopenCompletedTaskForAgent(db, s.taskId, pendingCoordinator, {
+      const pendingCoordinator = await currentCoordinator();
+      const attemptReopen = async () =>
+        reopenCompletedTaskForAgent(db, s.taskId, await currentCoordinator(), {
           userId: s.userId,
           source: "user",
-        }),
-      ).toMatchObject({ outcome: "blocked_pending_disposition", reopened: false });
+        });
+      const blocked = { outcome: "blocked_pending_disposition", reopened: false };
+      expect(await attemptReopen()).toMatchObject(blocked);
       expect(await resolveTaskState(db, s.taskId)).toMatchObject({ phase: "closed", cycle: 1 });
-      const { acceptRuntimeCommand } = await import("../helpers/runtime-command-mocks");
-      vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
+      if (proof === "reconciled absence") {
+        expect((await emptySnapshot()).payload).toMatchObject({
+          processAbsent: true,
+          spawnIncarnationId,
+          state: "unknown",
+          pid: null,
+        });
+      }
+      // The retried stop can get a response on the new connection before
+      // the empty snapshot has been processed.
+      if (proof === "stop reports absence") {
+        await reconnect();
+        expect(await readLifecycle("AgentLifecycleReconciled")).toEqual([]);
+      }
+      // Install the covered sequence independently so the exit path isn't
+      // accidentally validated by a reconciliation for this same stop.
+      if (proof === "covered exit")
+        await setRuntimeStateStream(db, runtimeId, { epoch: streamEpoch, sequence: 2 });
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        const ack = await acceptRuntimeCommand(...args);
+        if (proof === "stop reports absence" && args[1].type === "StopAgent")
+          throw new CommandAckRejectedError(
+            ack.commandId,
+            `unknown agent: ${String(s.coordinator.id)}`,
+          );
+        return ack;
+      });
       await runEffectSweep(db, { effectIds: [stop.id], kinds: ["runtime_stop"] });
       expect(
-        (await db.select().from(taskEffects).where(eq(taskEffects.id, stop.id)))[0]?.state,
-      ).toBe("succeeded");
+        (await db.select().from(taskEffects).where(eq(taskEffects.id, stop.id)))[0],
+      ).toMatchObject({
+        state: "succeeded",
+        result: proof === "stop reports absence" ? { processAbsent: true } : null,
+      });
       expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command)).toMatchObject([
         {
           type: "StopAgent",
@@ -3035,33 +3112,81 @@ describe("reopenCompletedTaskForAgent", () => {
           expectedSpawnIncarnationId: spawnIncarnationId,
         },
       ]);
-      await expect(
-        reopenCompletedTaskForAgent(db, s.taskId, pendingCoordinator, {
-          userId: s.userId,
-          source: "user",
-        }),
-      ).resolves.toMatchObject({ outcome: "blocked_pending_disposition", reopened: false });
-      await db.transaction((tx) =>
-        appendAndProjectAgentLifecycle(tx, {
-          taskId: s.taskId,
-          agentId: s.coordinator.id,
-          previousLifecycleEventId: pendingCoordinator.lastLifecycleEventId,
-          dedupeKey: `test:retained-scratch-exit:${s.taskId}`,
-          source: "runtime",
-          payload: {
-            type: "AgentLifecycleExited",
+      const appendExit = async (obsoleteReason?: "stale_incarnation") => {
+        const owner = await currentCoordinator();
+        return db.transaction((tx) =>
+          appendAndProjectAgentLifecycle(tx, {
+            taskId: s.taskId,
             agentId: s.coordinator.id,
-            runtimeId,
-            executionGeneration: pendingCoordinator.executionGeneration,
-            spawnIncarnationId,
-            exitCode: 0,
-            signal: null,
-            reason: "stopped",
-          },
-        }),
-      );
-      const [coordinator] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
-      if (!coordinator) throw new Error("no coordinator");
+            previousLifecycleEventId: owner.lastLifecycleEventId,
+            dedupeKey: `test:retained-scratch-exit:${s.taskId}`,
+            source: "runtime",
+            preclassifiedObsoleteReason: obsoleteReason,
+            payload: {
+              type: "AgentLifecycleExited",
+              agentId: s.coordinator.id,
+              runtimeId,
+              executionGeneration: owner.executionGeneration,
+              spawnIncarnationId,
+              exitCode: 0,
+              signal: null,
+              reason: "stopped",
+            },
+          }),
+        );
+      };
+      if (proof === "exact exit" || proof === "covered exit") {
+        expect(await attemptReopen()).toMatchObject(blocked);
+        if (proof === "exact exit") await appendExit();
+        else {
+          await appendExit("stale_incarnation");
+          const sendExit = (stateSequence: number, incarnation: string) =>
+            sendSignal(
+              identifiedRuntimeSignal({
+                type: "AgentExited",
+                agentId: String(s.coordinator.id),
+                executionGeneration: pendingCoordinator.executionGeneration,
+                spawnIncarnationId: incarnation,
+                streamEpoch,
+                stateSequence,
+                exitCode: 0,
+                signal: null,
+                exitReason: "stopped",
+              }),
+            );
+          const otherIncarnation = crypto.randomUUID();
+          await sendExit(1, otherIncarnation);
+          const exitPayloads = async () =>
+            (await readLifecycle("AgentLifecycleExited")).map(({ payload }) => payload);
+          expect(await exitPayloads()).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                spawnIncarnationId,
+                streamObsoleteReason: "stale_incarnation",
+              }),
+              expect.objectContaining({
+                spawnIncarnationId: otherIncarnation,
+                streamObsoleteReason: "sequence_superseded",
+              }),
+            ]),
+          );
+          expect(await attemptReopen()).toMatchObject(blocked);
+          await sendExit(2, spawnIncarnationId);
+          expect(await exitPayloads()).toContainEqual(
+            expect.objectContaining({
+              spawnIncarnationId,
+              streamObsoleteReason: "sequence_superseded",
+            }),
+          );
+          expect(await currentCoordinator()).toMatchObject({ state: "working", pid: 1234 });
+          expect(await attemptReopen()).toMatchObject(blocked);
+          await reconnect();
+          expect(await currentCoordinator()).toMatchObject({ state: "unknown", pid: null });
+        }
+      } else {
+        expect(await readLifecycle("AgentLifecycleExited")).toEqual([]);
+      }
+      const coordinator = await currentCoordinator();
       expect(coordinator.worktreePath).toBe(retainedScratch);
 
       const result = await reopenCompletedTaskForAgent(db, s.taskId, coordinator, {

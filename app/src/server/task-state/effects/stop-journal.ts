@@ -1,4 +1,6 @@
-import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { and, eq, gte, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import type { AppDb } from "@/server/db/client";
+import type { Tx } from "@/server/task-state/tx";
 import { agents, events, taskEffects } from "@/server/db/schema";
 import { CUTOVER_EVENT_ID_PREFIX } from "@/server/engine/event-id";
 import { effectAgentIdIntegerSql } from "@/server/task-state/effect-agent-id-sql";
@@ -61,4 +63,58 @@ function eligiblePlainStopSql() {
 /** The candidate scan and the locked settlement use the same journal predicates. */
 export function stoppedRuntimeEvidenceSql(exitId?: string): SQL {
   return sql`(${isUnexcludedStopSql()} AND ${eligiblePlainStopSql()} AND ${exactExitSql(exitId)})`;
+}
+
+/**
+ * Process-death evidence for the exact incarnation a stop targeted:
+ * its exit, a covered exit replay for an absent owner, or a runtime snapshot
+ * reconciliation after the stop that reports it absent. A stop ACK or a socket
+ * close is not evidence: the process may still be running.
+ */
+export async function exactStoppedProcessEvidence(
+  tx: AppDb | Tx,
+  agent: Pick<typeof agents.$inferSelect, "id" | "taskId" | "state" | "pid">,
+  stop: Pick<
+    typeof taskEffects.$inferSelect,
+    "runtimeId" | "executionGeneration" | "spawnIncarnationId" | "createdAt"
+  >,
+): Promise<boolean> {
+  const [absence] = await tx
+    .select({ id: events.id })
+    .from(events)
+    .where(
+      and(
+        eq(events.lifecycleAgentId, agent.id),
+        eq(events.lifecycleTaskId, agent.taskId),
+        sql`${events.payload}->>'runtimeId' = ${stop.runtimeId}`,
+        sql`(${events.payload}->>'executionGeneration')::integer = ${stop.executionGeneration}`,
+        sql`${events.payload}->>'spawnIncarnationId' = ${stop.spawnIncarnationId}`,
+        or(
+          and(
+            eq(events.eventType, "AgentLifecycleExited"),
+            or(
+              sql`${events.payload}->>'streamObsoleteReason' IS NULL`,
+              // A covered terminal fact remains evidence for an absent exact owner.
+              agent.state === "unknown" && agent.pid === null
+                ? sql`${events.payload}->>'streamObsoleteReason' = 'sequence_superseded'`
+                : undefined,
+            ),
+          ),
+          and(
+            eq(events.eventType, "AgentLifecycleReconciled"),
+            eq(events.source, "runtime"),
+            sql`${events.payload}->>'streamObsoleteReason' IS NULL`,
+            // Older facts have no flag; a snapshot that listed the owner is not absence.
+            sql`${events.payload}->>'processAbsent' IS DISTINCT FROM 'false'`,
+            gte(events.createdAt, stop.createdAt),
+            sql`${events.payload}->>'state' = 'unknown'`,
+            sql`${events.payload}->>'runtimeObservedState' = 'unknown'`,
+            sql`${events.payload}->>'pid' IS NULL`,
+            sql`${events.payload}->>'turnEpoch' IS NULL`,
+          ),
+        ),
+      ),
+    )
+    .limit(1);
+  return absence !== undefined;
 }

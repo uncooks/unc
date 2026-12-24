@@ -885,6 +885,8 @@ export interface TaskEffectResultByKind {
         executionGeneration: number;
       }
     | { conversationStopConfirmed: true }
+    /** The runtime rejected an exact retained-workspace stop because the agent is absent. */
+    | { processAbsent: true }
     | {
         invalidation: {
           witness?: { eventId: string; executionGeneration: number; worktreePath: string };
