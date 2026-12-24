@@ -794,6 +794,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_registration_allows_removal_and_git_can_reattach_the_branch() {
+        let (dir, engine) = fixture();
+        let bare = dir.path().join("repos/one.git");
+        let checkout = dir.path().join("repos/worktrees/one/123");
+        let registration = staged_registration(&bare, &checkout, "feature");
+        fs::rename(&checkout, dir.path().join("parked")).unwrap();
+        fs::write(registration.join("gitdir"), b"").unwrap();
+
+        let answer = engine
+            .remove_agent_data(AgentId::new("123"), Scope::Agent)
+            .await;
+        assert_eq!(answer["done"], true, "{answer}");
+        assert!(registration.is_dir());
+        git(
+            &bare,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                checkout.as_os_str(),
+                OsStr::new("feature"),
+            ],
+        );
+        assert!(checkout.join(".git").exists());
+    }
+
+    #[tokio::test]
+    async fn damaged_registrations_cannot_block_a_valid_removal_or_be_removed_by_guessing() {
+        let (dir, engine) = fixture();
+        let bare = dir.path().join("repos/one.git");
+        let checkout = dir.path().join("repos/worktrees/one/123");
+        let registration = staged_registration(&bare, &checkout, "feature");
+        let damaged = [
+            vec![b'x'; 4097],
+            b"n\0ul/.git".to_vec(),
+            b"embedded\nline/.git".to_vec(),
+            b"path/without/git-suffix".to_vec(),
+        ];
+        for (index, link) in damaged.iter().enumerate() {
+            let orphan = bare.join("worktrees").join(format!("damaged-{index}"));
+            fs::create_dir(&orphan).unwrap();
+            fs::write(orphan.join("gitdir"), link).unwrap();
+        }
+
+        let answer = engine
+            .remove_agent_data(AgentId::new("123"), Scope::Agent)
+            .await;
+        assert_eq!(answer["done"], true, "{answer}");
+        assert!(!registration.exists());
+        for (index, link) in damaged.iter().enumerate() {
+            assert_eq!(
+                fs::read(
+                    bare.join("worktrees")
+                        .join(format!("damaged-{index}/gitdir"))
+                )
+                .unwrap(),
+                *link
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn unreadable_registration_does_not_hand_off_the_list_and_retry_finds_it_without_checkout(
     ) {
         let (dir, engine) = fixture();
@@ -808,7 +869,8 @@ mod tests {
             .unwrap();
 
         let good = fs::read(&backlink).unwrap();
-        fs::write(&backlink, [b'x'; 4097]).unwrap();
+        fs::remove_file(&backlink).unwrap();
+        fs::create_dir(&backlink).unwrap();
         let answer = engine.remove_agent_data(agent.clone(), Scope::Agent).await;
         assert_eq!(answer["done"], false, "{answer}");
         assert!(registration.exists() && !checkout.exists());
@@ -816,6 +878,7 @@ mod tests {
             .check_source(&agent, Provider::Opencode, "session")
             .is_ok());
 
+        fs::remove_dir(&backlink).unwrap();
         fs::write(backlink, good).unwrap();
         let answer = engine.remove_agent_data(agent.clone(), Scope::Agent).await;
         assert_eq!(answer["done"], true, "{answer}");

@@ -1996,12 +1996,8 @@ fn registration_link(
     directory: &PinnedRoot,
     file: &str,
     prefix: &[u8],
-) -> std::io::Result<PathBuf> {
-    use std::{
-        ffi::OsStr,
-        io::{self, Read},
-        os::unix::ffi::OsStrExt,
-    };
+) -> std::io::Result<Option<PathBuf>> {
+    use std::{ffi::OsStr, io::Read, os::unix::ffi::OsStrExt};
     const MAX_LINK: u64 = 4096;
     let mut bytes = Vec::new();
     directory
@@ -2017,14 +2013,11 @@ fn registration_link(
         || link.contains(&0)
         || link.contains(&b'\n')
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid Git backlink",
-        ));
+        return Ok(None);
     }
-    Ok(lexically_normalized(
+    Ok(Some(lexically_normalized(
         &directory.path().join(OsStr::from_bytes(link)),
-    ))
+    )))
 }
 
 fn scan_registrations(
@@ -2061,12 +2054,12 @@ pub(crate) fn scan_agent_registrations(
     scan_registrations(&root, |name, dir| {
         check()?;
         let link = match registration_link(dir, "gitdir", b"") {
+            Ok(link) => link.filter(|link| link.file_name() == Some(OsStr::new(".git"))),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if !*warned && name == Path::new(agent) {
-                    tracing::warn!(agent_id = agent, path = %dir.path().display(), "Git registration has no backlink");
-                    *warned = true;
+                if name != Path::new(agent) {
+                    return Ok(());
                 }
-                return Ok(());
+                None
             }
             Err(error) => {
                 return Err(io::Error::new(
@@ -2074,16 +2067,14 @@ pub(crate) fn scan_agent_registrations(
                     format!("Git registration {}: {error}", dir.path().display()),
                 ))
             }
-            Ok(link) => link,
         };
-        let Some(checkout) = link
-            .parent()
-            .filter(|_| link.file_name() == Some(OsStr::new(".git")))
-        else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid Git registration link: {}", dir.path().display()),
-            ));
+        let Some(checkout) = link.as_deref().and_then(Path::parent) else {
+            // A missing or invalid backlink names no checkout.
+            if !*warned {
+                tracing::warn!(agent_id = agent, path = %dir.path().display(), "Git registration has no usable backlink");
+                *warned = true;
+            }
+            return Ok(());
         };
         if checkout.starts_with(scratch)
             || checkout.strip_prefix(worktrees).is_ok_and(|relative| {
@@ -2117,7 +2108,9 @@ pub(crate) fn recover_missing_registrations(
             let name = entry.file_name();
             if entry.file_type()?.is_dir() && is_agent_dir_name(&name) {
                 if let Some(checkout) = registration_parent(&bucket_dir, Path::new(&name))? {
-                    if let Ok(registration) = registration_link(&checkout, ".git", b"gitdir: ") {
+                    if let Ok(Some(registration)) =
+                        registration_link(&checkout, ".git", b"gitdir: ")
+                    {
                         live_backlinks.insert(registration);
                     }
                 }
@@ -2128,7 +2121,7 @@ pub(crate) fn recover_missing_registrations(
         if live_backlinks.contains(registration.path()) {
             return Ok(());
         }
-        let Ok(link) = registration_link(registration, "gitdir", b"") else {
+        let Ok(Some(link)) = registration_link(registration, "gitdir", b"") else {
             return Ok(());
         };
         let Some(checkout) = link.parent() else {

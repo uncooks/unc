@@ -5,7 +5,7 @@ use super::{
 use crate::safe_remove::PinnedRoot;
 use futures_util::future::BoxFuture;
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     future::Future,
     io,
@@ -135,14 +135,14 @@ impl RuntimeEngine {
                 tracing::error!(%error, "cannot start agent trash file worker");
             })
             .ok()?;
-        let worker = TrashWorker {
+        let worker = Arc::new(TrashWorker {
             files,
             opencode: opencode_path(&roots.runtime_private),
             runtime: roots.runtime_private,
             lists,
             wake: self.trash_wake.clone(),
             delete: Box::new(move |entries| Box::pin(delete(entries))),
-        };
+        });
         let wake = worker.wake.clone();
         let task = tokio::spawn(worker.run());
         Some(TrashTask { task, wake })
@@ -162,8 +162,15 @@ struct TrashWorker {
     delete: Box<Delete>,
 }
 
+#[derive(Default)]
+struct Sweep {
+    folders: Vec<Uuid>,
+    entries: BTreeMap<Key, Entry>,
+    remaining: bool,
+}
+
 impl TrashWorker {
-    async fn run(self) {
+    async fn run(self: Arc<Self>) {
         loop {
             let final_pass = self.wake.final_pass.load(Ordering::Acquire);
             let remaining = self.pass().await;
@@ -181,115 +188,136 @@ impl TrashWorker {
         }
     }
 
-    async fn pass(&self) -> bool {
-        let mut remaining = false;
-        for keep_list in [false, true] {
-            let runtime = self.runtime.clone();
-            let opencode = self.opencode.clone();
-            let folders = self
-                .files
-                .run(move || {
-                    let root = if keep_list {
-                        runtime.child(Path::new(RUNTIME_TRASH), false)?
-                    } else {
-                        PinnedRoot::admit(&opencode, false)?
-                            .child(Path::new(OPENCODE_TRASH), false)?
-                    };
-                    let mut ids = Vec::new();
-                    for entry in fs::read_dir(root.descriptor_path())? {
-                        let name = entry?.file_name();
-                        if let Some(id) = name
-                            .to_str()
-                            .and_then(|name| Uuid::parse_str(name).ok())
-                            .filter(|id| name == id.to_string().as_str())
-                        {
-                            ids.push(id);
-                        }
-                    }
-                    Ok((root, ids))
-                })
-                .await
-                .and_then(|result| result);
-            let (root, ids) = match optional(folders) {
-                Ok(Some(folders)) => folders,
-                Ok(None) => continue,
-                Err(error) => {
-                    remaining = true;
-                    tracing::error!(%error, keep_list, "cannot read agent trash");
-                    continue;
-                }
-            };
-            for id in ids {
-                if self.wake.reserved(id) {
-                    remaining = true;
-                    continue;
-                }
-                match self.clean(&root, id, keep_list).await {
-                    Ok(done) => remaining |= !done,
-                    Err(error) => {
-                        remaining = true;
-                        tracing::error!(%id, path = %root.path().display(), %error, "agent trash remains");
-                    }
-                }
+    async fn pass(self: &Arc<Self>) -> bool {
+        let worker = self.clone();
+        let mut sweep = match self.files.run(move || worker.sweep()).await {
+            Ok(sweep) => sweep,
+            Err(error) => {
+                tracing::error!(%error, "cannot sweep agent trash");
+                return true;
             }
+        };
+        if sweep.entries.is_empty() {
+            return sweep.remaining;
         }
-        remaining
+        let mut entries: Vec<_> = std::mem::take(&mut sweep.entries).into_values().collect();
+        let offset = rand::random_range(0..entries.len());
+        entries.rotate_left(offset);
+        let gone = (self.delete)(entries).await;
+        let worker = self.clone();
+        let result = self.files.run(move || worker.settle(sweep, &gone)).await;
+        result.and_then(|result| result).unwrap_or_else(|error| {
+            tracing::error!(%error, "cannot settle agent trash");
+            true
+        })
     }
 
-    async fn clean(&self, root: &PinnedRoot, id: Uuid, keep_list: bool) -> io::Result<bool> {
-        let parent = root.clone();
-        let lists = self.lists.clone();
-        #[cfg(test)]
-        let file_gate = self.wake.file_gate.lock().unwrap().take();
-        let Some((dir, pending)) = self
-            .files
-            .run(move || {
-                let Some(dir) = optional(parent.child(Path::new(&id.to_string()), false))? else {
-                    return Ok(None);
-                };
-                #[cfg(test)]
-                if let Some(gate) = file_gate {
-                    gate.wait();
-                }
-                parent.clear_dir_except(
-                    Path::new(&id.to_string()),
-                    std::ffi::OsStr::new(if keep_list { TRASH_LIST } else { "" }),
-                )?;
-                dir.sync_directory()?;
-                let pending = if keep_list {
-                    lists.pending(id)?
-                } else {
-                    Vec::new()
-                };
-                Ok::<_, io::Error>(Some((dir, pending)))
-            })
-            .await??
-        else {
-            return Ok(true);
+    fn settle(&self, sweep: Sweep, gone: &BTreeSet<Key>) -> io::Result<bool> {
+        let Some(root) = optional(self.runtime.child(Path::new(RUNTIME_TRASH), false))? else {
+            return Ok(sweep.remaining);
         };
-        let gone = if pending.is_empty() {
-            BTreeSet::new()
-        } else {
-            (self.delete)(pending).await
-        };
-        let root = root.clone();
-        let lists = self.lists.clone();
-        self.files
-            .run(move || {
-                if keep_list && !lists.settle(id, &gone)? {
-                    tracing::info!(%id, "conversations remain in agent trash");
-                    return Ok(false);
-                }
-                let name = id.to_string();
-                if root.directory_identity(Path::new(&name))? != Some(dir.identity()?) {
-                    return Err(io::Error::other("trash folder identity changed"));
-                }
-                fs::remove_dir(root.descriptor_path().join(name))?;
-                root.sync_directory()?;
-                Ok(true)
-            })
-            .await?
+        let mut remaining = sweep.remaining;
+        for id in sweep.folders {
+            remaining |=
+                trash_remains(id, &root, finish_folder(&root, id, Some(&self.lists), gone));
+        }
+        Ok(remaining)
     }
+
+    fn sweep(&self) -> Sweep {
+        let mut sweep = Sweep::default();
+        for (keep_list, root) in [
+            (
+                false,
+                PinnedRoot::admit(&self.opencode, false)
+                    .and_then(|root| root.child(Path::new(OPENCODE_TRASH), false)),
+            ),
+            (true, self.runtime.child(Path::new(RUNTIME_TRASH), false)),
+        ] {
+            let result = root.and_then(|root| {
+                for entry in fs::read_dir(root.descriptor_path())? {
+                    let name = entry?.file_name();
+                    let Some(id) = name
+                        .to_str()
+                        .and_then(|name| Uuid::parse_str(name).ok())
+                        .filter(|id| name == id.to_string().as_str())
+                    else {
+                        continue;
+                    };
+                    let result = self.clear(&root, id, keep_list, &mut sweep);
+                    sweep.remaining |= trash_remains(id, &root, result);
+                }
+                Ok(())
+            });
+            if let Err(error) = optional(result) {
+                tracing::error!(%error, keep_list, "cannot read agent trash");
+                sweep.remaining = true;
+            }
+        }
+        sweep
+    }
+
+    fn clear(
+        &self,
+        root: &PinnedRoot,
+        id: Uuid,
+        keep_list: bool,
+        sweep: &mut Sweep,
+    ) -> io::Result<bool> {
+        if self.wake.reserved(id) {
+            return Ok(true);
+        }
+        let name = id.to_string();
+        let name = Path::new(&name);
+        let Some(dir) = optional(root.child(name, false))? else {
+            return Ok(false);
+        };
+        #[cfg(test)]
+        if let Some(gate) = self.wake.file_gate.lock().unwrap().take() {
+            gate.wait();
+        }
+        root.clear_dir_except(
+            name,
+            std::ffi::OsStr::new(if keep_list { TRASH_LIST } else { "" }),
+        )?;
+        dir.sync_directory()?;
+        let lists = keep_list.then_some(self.lists.as_ref());
+        if let Some(lists) = lists {
+            let pending = lists.pending(id)?;
+            if !pending.is_empty() {
+                sweep
+                    .entries
+                    .extend(pending.into_iter().map(|entry| (entry.key.clone(), entry)));
+                sweep.folders.push(id);
+                return Ok(false);
+            }
+        }
+        finish_folder(root, id, lists, &BTreeSet::new())
+    }
+}
+
+fn finish_folder(
+    root: &PinnedRoot,
+    id: Uuid,
+    lists: Option<&SessionLists>,
+    gone: &BTreeSet<Key>,
+) -> io::Result<bool> {
+    if let Some(lists) = lists {
+        if optional(lists.settle(id, gone))? == Some(false) {
+            tracing::info!(%id, "conversations remain in agent trash");
+            return Ok(true);
+        }
+    }
+    optional(fs::remove_dir(root.descriptor_path().join(id.to_string())))?;
+    root.sync_directory()?;
+    Ok(false)
+}
+
+fn trash_remains(id: Uuid, root: &PinnedRoot, result: io::Result<bool>) -> bool {
+    result.unwrap_or_else(|error| {
+        tracing::error!(%id, path = %root.path().display(), %error, "agent trash remains");
+        true
+    })
 }
 
 pub(super) fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
@@ -325,17 +353,17 @@ mod tests {
     fn worker(
         root: &Path,
         delete: impl Fn(Vec<Entry>) -> BoxFuture<'static, BTreeSet<Key>> + Send + Sync + 'static,
-    ) -> TrashWorker {
+    ) -> Arc<TrashWorker> {
         let runtime = PinnedRoot::admit(&root.join("runtime"), true).unwrap();
         let lists = Arc::new(SessionLists::load(&runtime).unwrap());
-        TrashWorker {
+        Arc::new(TrashWorker {
             files: TrashFiles::start().unwrap(),
             runtime,
             opencode: root.join("opencode"),
             lists,
             wake: Arc::default(),
             delete: Box::new(delete),
-        }
+        })
     }
 
     fn folder(root: &Path, id: Uuid) -> PathBuf {
@@ -389,12 +417,63 @@ mod tests {
         let pending = conversation(&worker, "123", "pending");
         let plain = folder(&worker.runtime.path().join(RUNTIME_TRASH), Uuid::new_v4());
         fs::write(worker.runtime.path().join(".sessions/124"), b"not-json").unwrap();
-        worker.lists = Arc::new(SessionLists::load(&worker.runtime).unwrap());
+        Arc::get_mut(&mut worker).unwrap().lists =
+            Arc::new(SessionLists::load(&worker.runtime).unwrap());
 
         assert!(worker.pass().await);
         assert!(!plain.exists());
         assert!(!pending.join("payload").exists());
         assert!(pending.join(TRASH_LIST).exists());
+    }
+
+    #[tokio::test]
+    async fn clears_all_files_then_calls_a_hung_provider_once_with_deduplicated_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let (seen, observed) = tokio::sync::oneshot::channel();
+        let seen = Mutex::new(Some(seen));
+        let worker = worker(temp.path(), move |entries| {
+            seen.lock()
+                .unwrap()
+                .take()
+                .expect("one provider call per pass")
+                .send(entries)
+                .unwrap();
+            Box::pin(std::future::pending())
+        });
+        let owners = [AgentId::new("123"), AgentId::new("124")];
+        for (agent, id) in owners.iter().zip(["first", "second"]) {
+            for id in [id, "shared"] {
+                worker
+                    .lists
+                    .started(agent, Provider::Opencode, id, None, false, None)
+                    .unwrap();
+            }
+        }
+        let batches = owners.map(|agent| {
+            let batch = Uuid::new_v4();
+            let dir = folder(&worker.runtime.path().join(RUNTIME_TRASH), batch);
+            worker.lists.hand_off(&agent, batch).unwrap();
+            dir
+        });
+        let files_only = folder(&worker.opencode.join(OPENCODE_TRASH), Uuid::new_v4());
+        let task = tokio::spawn(worker.run());
+        let entries = observed.await.unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries
+                .into_iter()
+                .map(|entry| entry.key.id)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["first".into(), "second".into(), "shared".into()])
+        );
+        assert!(!files_only.exists());
+        for batch in batches {
+            assert!(!batch.join("payload").exists());
+            assert!(batch.join(TRASH_LIST).exists());
+        }
+        assert!(!task.is_finished());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]
@@ -405,10 +484,16 @@ mod tests {
             let refuse = Arc::new(AtomicBool::new(true));
             let original = refuse.clone();
             let worker = worker(temp.path(), move |entries| {
-                let key = entries.into_iter().next().unwrap().key;
-                let gone = key.id != "retry" || !original.load(Ordering::Acquire);
-                attempts.send(key.id.clone()).unwrap();
-                Box::pin(async move { gone.then_some(key).into_iter().collect() })
+                let gone = entries
+                    .into_iter()
+                    .filter_map(|entry| {
+                        let key = entry.key;
+                        let gone = key.id != "retry" || !original.load(Ordering::Acquire);
+                        attempts.send(key.id.clone()).unwrap();
+                        gone.then_some(key)
+                    })
+                    .collect();
+                Box::pin(async move { gone })
             });
             let retry = conversation(&worker, "123", "retry");
             let completed = conversation(&worker, "124", "done");
