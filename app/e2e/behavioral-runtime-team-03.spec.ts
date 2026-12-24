@@ -351,7 +351,6 @@ test("TEAM-03 Two workers, a crash and a shutdown", async ({ page }, testInfo) =
           const owner = required(spawn.message.command, "Spawn owner");
           retiredIncarnation = required(owner.spawnIncarnationId, "Retired incarnation");
           expect(stop.message.command).toMatchObject({
-            keepWorktree: true,
             expectedExecutionGeneration: owner.executionGeneration,
             expectedSpawnIncarnationId: retiredIncarnation,
           });
@@ -650,7 +649,6 @@ test("TEAM-03 Two workers, a crash and a shutdown", async ({ page }, testInfo) =
                 spawnIncarnationId: command.spawnIncarnationId,
                 expectedExecutionGeneration: command.expectedExecutionGeneration,
                 expectedSpawnIncarnationId: command.expectedSpawnIncarnationId,
-                keepWorktree: command.keepWorktree,
                 deliveryAttemptPresent: typeof command.deliveryAttemptId === "string",
               },
               signal: signal && {

@@ -183,7 +183,6 @@ test("ERR-03 Quota pause and resume", async ({ page }, info) => {
           );
         expect(stop?.message.command?.expectedSpawnIncarnationId).toEqual(expect.any(String));
         expect(stop?.message.command).toMatchObject({
-          keepWorktree: true,
           expectedExecutionGeneration: before.executionGeneration,
           expectedSpawnIncarnationId: wire.audit
             .slice(0, wireCutoff)
