@@ -1,13 +1,16 @@
 //! Runtime-private conversation ownership and durable removal claims.
 #![allow(dead_code)] // Removal and trash commands consume this module.
 
+pub(super) mod providers;
+
+use providers::{CompleteInventory, Conversation};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Component, Path},
     sync::{Arc, Mutex},
 };
 use uuid::Uuid;
@@ -30,6 +33,8 @@ pub(crate) enum Provider {
 }
 
 impl Provider {
+    pub(super) const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::Opencode];
+
     pub(super) fn from_adapter(name: &str) -> Option<Self> {
         match name {
             "claude" => Some(Self::Claude),
@@ -130,6 +135,8 @@ pub(super) struct RemovalRecord {
     pub released_journal: Option<Uuid>,
     pub conversations: BTreeMap<String, Option<Provider>>,
     pub pending_search: BTreeSet<Provider>,
+    #[serde(default)]
+    pub settled_conversations: BTreeSet<String>,
 }
 
 impl RemovalRecord {
@@ -140,7 +147,17 @@ impl RemovalRecord {
             released_journal: None,
             conversations: BTreeMap::new(),
             pending_search: BTreeSet::new(),
+            settled_conversations: BTreeSet::new(),
         }
+    }
+
+    /// Call when closing a full removal. Do not acknowledge the removal until
+    /// the clock has reached this cutoff.
+    pub(super) fn schedule_search(&mut self, stopped_ms: i64) -> i64 {
+        let cutoff = stopped_ms.div_euclid(1_000) + 1;
+        self.cutoff_seconds = Some(cutoff);
+        self.pending_search = Provider::ALL.into_iter().collect();
+        cutoff
     }
 }
 
@@ -198,6 +215,52 @@ impl std::fmt::Debug for ConversationRecords {
         f.debug_struct("ConversationRecords")
             .finish_non_exhaustive()
     }
+}
+
+/// Provider paths are what the provider records, not necessarily paths that
+/// are still on disk. A relative path or traversal never proves ownership.
+fn folder_owner<'a>(repos: &Path, cwd: &'a Path) -> Result<Option<&'a str>, ()> {
+    if !cwd.is_absolute()
+        || cwd
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err(());
+    }
+    let Ok(relative) = cwd.strip_prefix(repos) else {
+        return Ok(None);
+    };
+    let mut parts = relative.components();
+    let component = |part| match part {
+        Some(Component::Normal(value)) => value.to_str(),
+        _ => None,
+    };
+    let id = match component(parts.next()) {
+        Some("worktrees") => {
+            if !matches!(parts.next(), Some(Component::Normal(_))) {
+                return Ok(None);
+            }
+            component(parts.next())
+        }
+        Some("agents") => {
+            let id = component(parts.next());
+            if component(parts.next()) != Some("scratch") {
+                return Ok(None);
+            }
+            id
+        }
+        _ => None,
+    };
+    Ok(id.filter(|id| {
+        id.parse::<i32>()
+            .is_ok_and(|value| value > 0 && value.to_string() == *id)
+    }))
+}
+
+fn before_cutoff(conversation: &Conversation, cutoff_seconds: i64) -> bool {
+    conversation
+        .created_ms
+        .is_some_and(|time| time.div_euclid(1_000) < cutoff_seconds)
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -736,6 +799,185 @@ impl ConversationRecords {
         })
     }
 
+    pub(super) fn removal(&self, id: Uuid) -> io::Result<Option<RemovalRecord>> {
+        self.with_index(|index, _| Ok(index.removals.get(&id).cloned()))
+    }
+
+    pub(super) fn removal_records(&self) -> io::Result<BTreeMap<Uuid, RemovalRecord>> {
+        self.with_index(|index, _| Ok(index.removals.clone()))
+    }
+
+    /// Edit the authoritative record under the ownership lock. The worker
+    /// never replaces the current claims with a stale snapshot.
+    pub(super) fn update_removal<T>(
+        &self,
+        id: Uuid,
+        create: Option<RemovalRecord>,
+        edit: impl FnOnce(&mut RemovalRecord) -> io::Result<T>,
+    ) -> io::Result<T> {
+        self.with_index(|index, _| {
+            let mut record = index.removals.get(&id).cloned().or(create).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "removal record is missing")
+            })?;
+            let result = edit(&mut record)?;
+            self.persist_removal(index, id, record)?;
+            Ok(result)
+        })
+    }
+
+    /// Use one complete provider inventory for all eligible pending searches.
+    /// A failed provider query has no inventory and cannot settle a search.
+    pub(super) fn settle_searches(
+        &self,
+        repos: &Path,
+        inventory: &CompleteInventory,
+        eligible: &BTreeSet<Uuid>,
+    ) -> io::Result<()> {
+        self.with_index(|index, ready| {
+            if !ready {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "conversation recovery is incomplete",
+                ));
+            }
+            let provider = inventory.provider();
+            let mut pending = BTreeMap::<&str, Vec<(i64, Uuid)>>::new();
+            for id in eligible {
+                if let Some(record) = index.removals.get(id) {
+                    if let Some(cutoff) = record
+                        .cutoff_seconds
+                        .filter(|_| record.pending_search.contains(&provider))
+                    {
+                        pending
+                            .entry(&record.agent_id)
+                            .or_default()
+                            .push((cutoff, *id));
+                    }
+                }
+            }
+            for removals in pending.values_mut() {
+                removals.sort_unstable();
+            }
+            let mut claims = BTreeMap::<Uuid, Vec<String>>::new();
+            for conversation in inventory.values() {
+                let Some(agent) = conversation
+                    .cwd
+                    .as_deref()
+                    .and_then(|cwd| folder_owner(repos, cwd).ok().flatten())
+                else {
+                    continue;
+                };
+                if index.given_up(&conversation.id)
+                    || index.recorded_for_other(&conversation.id, None)
+                {
+                    continue;
+                }
+                if let Some((_, id)) = pending.get(agent).and_then(|eligible| {
+                    eligible
+                        .iter()
+                        .find(|(cutoff, _)| before_cutoff(conversation, *cutoff))
+                }) {
+                    claims.entry(*id).or_default().push(conversation.id.clone());
+                }
+            }
+            let settled: Vec<_> = pending.values().flatten().map(|(_, id)| *id).collect();
+            for id in settled {
+                let mut record = index.removals[&id].clone();
+                for conversation in claims.remove(&id).unwrap_or_default() {
+                    record.conversations.insert(conversation, Some(provider));
+                }
+                record.pending_search.remove(&provider);
+                self.persist_removal(index, id, record)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Includes every active recorded owner; only unrecorded conversations use
+    /// their directory. A removal excludes exact IDs, not their agent.
+    pub(super) fn conversation_agent_ids(
+        &self,
+        repos: &Path,
+        inventories: &[&CompleteInventory],
+    ) -> io::Result<BTreeSet<String>> {
+        self.with_index(|index, _| {
+            let mut agents = BTreeSet::new();
+            let mut recorded = BTreeSet::new();
+            for (agent, journal) in &index.journals {
+                if journal.was_released(agent, &index.removals) {
+                    continue;
+                }
+                for id in journal.facts.keys().filter(|id| !index.given_up(id)) {
+                    recorded.insert(id);
+                    agents.insert(agent.clone());
+                }
+            }
+            for conversation in inventories.iter().flat_map(|inventory| inventory.values()) {
+                if !recorded.contains(&conversation.id) && !index.given_up(&conversation.id) {
+                    if let Some(owner) = conversation
+                        .cwd
+                        .as_deref()
+                        .and_then(|cwd| folder_owner(repos, cwd).ok().flatten())
+                    {
+                        agents.insert(owner.into());
+                    }
+                }
+            }
+            Ok(agents)
+        })
+    }
+
+    /// All linked conversations must pass ownership and cutoff checks before a
+    /// provider can recursively delete any of them. A false result means a
+    /// longer retry, not permission to delete the root on its own.
+    pub(super) fn claim_descendants(
+        &self,
+        removal: Uuid,
+        provider: Provider,
+        id: &str,
+        descendants: &[Conversation],
+        repos: &Path,
+    ) -> io::Result<bool> {
+        self.with_index(|index, ready| {
+            let Some(mut record) = index.removals.get(&removal).cloned() else {
+                return Ok(false);
+            };
+            let Some(cutoff) = record.cutoff_seconds else {
+                return Ok(false);
+            };
+            if !ready || record.conversations.get(id) != Some(&Some(provider)) {
+                return Ok(false);
+            }
+            let mut new = false;
+            for child in descendants {
+                if child.id == id || !valid_name(&child.id) {
+                    return Err(invalid("invalid linked conversation ID"));
+                }
+                if index.given_up(&child.id) {
+                    continue;
+                }
+                // A still-active record for this agent is its newer run.
+                if index.recorded_for_other(&child.id, None) || !before_cutoff(child, cutoff) {
+                    return Ok(false);
+                }
+                let folder = child.cwd.as_deref().map(|cwd| folder_owner(repos, cwd));
+                if !matches!(folder, Some(Ok(None)))
+                    && !matches!(folder, Some(Ok(Some(owner))) if owner == record.agent_id)
+                {
+                    return Ok(false);
+                }
+                record
+                    .conversations
+                    .insert(child.id.clone(), Some(provider));
+                new = true;
+            }
+            if new {
+                self.persist_removal(index, removal, record)?;
+            }
+            Ok(true)
+        })
+    }
+
     /// Refresh the active journal after moving its pinned file into trash.
     pub(super) fn journal_moved(&self, agent: &AgentId, epoch: Uuid) -> io::Result<()> {
         self.with_index(|index, _| {
@@ -754,6 +996,155 @@ impl ConversationRecords {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_claims_old_unrecorded_cwds_for_multiple_removals_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = PinnedRoot::admit(dir.path(), false).unwrap();
+        let one = Uuid::new_v4();
+        let two = Uuid::new_v4();
+        let repos = Path::new("/repos");
+        let records = ConversationRecords::new(root.clone());
+        records.import_legacy(&[]).unwrap();
+        for (agent, id) in [("41", one), ("42", two)] {
+            let agent = AgentId::new(agent);
+            records
+                .update_removal(id, Some(RemovalRecord::new(&agent)), |record| {
+                    assert_eq!(record.schedule_search(5_999), 6);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let claims = |id, time, cwd: &str| Conversation {
+            id: String::from(id),
+            cwd: Some(cwd.into()),
+            created_ms: Some(time),
+            parent: None,
+        };
+        let mut inventory = CompleteInventory::new(Provider::Codex);
+        for row in [
+            claims("old", 5_999, "/repos/worktrees/repo/41/subdir"),
+            claims("new", 6_000, "/repos/worktrees/repo/41/subdir"),
+            claims("scratch", 4_000, "/repos/agents/42/scratch/project"),
+            claims("outside", 4_000, "/somewhere/worktrees/repo/41"),
+            claims("not-a-component", 4_000, "/repos/worktrees/repo/410"),
+            claims("not-scratch", 4_000, "/repos/agents/42/logs"),
+            claims("traversal", 4_000, "/repos/worktrees/repo/41/../42"),
+        ] {
+            inventory.insert(row).unwrap();
+        }
+        let reopened = ConversationRecords::new(root);
+        reopened.import_legacy(&[]).unwrap();
+        reopened
+            .settle_searches(repos, &inventory, &BTreeSet::from([one, two]))
+            .unwrap();
+        let first = reopened.removal(one).unwrap().unwrap();
+        assert_eq!(first.conversations.into_keys().collect::<Vec<_>>(), ["old"]);
+        assert!(!first.pending_search.contains(&Provider::Codex));
+        let second = reopened.removal(two).unwrap().unwrap();
+        assert_eq!(
+            second.conversations.into_keys().collect::<Vec<_>>(),
+            ["scratch"]
+        );
+        assert!(second.pending_search.contains(&Provider::Claude));
+        assert_eq!(
+            reopened
+                .conversation_agent_ids(repos, &[&inventory])
+                .unwrap(),
+            BTreeSet::from(["41".into(), "410".into()])
+        );
+    }
+
+    #[tokio::test]
+    async fn recorded_fork_and_new_run_win_over_cwd_and_block_linked_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = PinnedRoot::admit(dir.path(), false).unwrap();
+        let owner = AgentId::new("41");
+        let other = AgentId::new("42");
+        let records = ConversationRecords::new(root);
+        records.import_legacy(&[]).unwrap();
+        records
+            .before_use(&owner, Provider::Codex, "parent")
+            .await
+            .unwrap();
+        records
+            .before_use(&other, Provider::Codex, "recorded-fork")
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        let mut removal = RemovalRecord::new(&owner);
+        records.give_up_journal(id, &mut removal).unwrap();
+        let epoch = removal.released_journal.unwrap();
+        let dir = records.journal_root().unwrap();
+        fs::rename(dir.path().join("41"), dir.path().join(".unc-moved")).unwrap();
+        records.journal_moved(&owner, epoch).unwrap();
+        records
+            .before_use(&owner, Provider::Codex, "new-run")
+            .await
+            .unwrap();
+        records
+            .update_removal(id, None, |record| {
+                record.schedule_search(4_000);
+                Ok(())
+            })
+            .unwrap();
+        let row = |id: &str, time, cwd: &str| Conversation {
+            id: id.into(),
+            cwd: Some(cwd.into()),
+            created_ms: Some(time),
+            parent: None,
+        };
+        let repo = Path::new("/repos");
+        let outside = row("outside", 2_000, "/not-managed");
+        for blocked in [
+            row("new-run", 2_000, "/repos/worktrees/bucket/41"),
+            row("newer", 5_000, "/repos/worktrees/bucket/41"),
+            row("recorded-fork", 1_000, "/repos/worktrees/bucket/41"),
+            row("another-owner", 2_000, "/repos/agents/42/scratch/child"),
+        ] {
+            assert!(!records
+                .claim_descendants(
+                    id,
+                    Provider::Codex,
+                    "parent",
+                    &[outside.clone(), blocked],
+                    repo
+                )
+                .unwrap());
+            assert!(!records
+                .removal(id)
+                .unwrap()
+                .unwrap()
+                .conversations
+                .contains_key("outside"));
+        }
+        assert!(records
+            .claim_descendants(id, Provider::Codex, "parent", &[outside], repo)
+            .unwrap());
+        let mut inventory = CompleteInventory::new(Provider::Codex);
+        inventory
+            .insert(row("recorded-fork", 1_000, "/repos/worktrees/bucket/41"))
+            .unwrap();
+        inventory
+            .insert(row("new-run", 2_000, "/repos/worktrees/bucket/41"))
+            .unwrap();
+        inventory
+            .insert(row("unrecorded-fork", 2_000, "/repos/worktrees/bucket/41"))
+            .unwrap();
+        records
+            .settle_searches(repo, &inventory, &BTreeSet::from([id]))
+            .unwrap();
+        assert_eq!(
+            records
+                .removal(id)
+                .unwrap()
+                .unwrap()
+                .conversations
+                .into_keys()
+                .collect::<Vec<_>>(),
+            ["outside", "parent", "unrecorded-fork"]
+        );
+    }
 
     #[tokio::test]
     async fn temporary_journal_read_error_cannot_replace_the_file() {
