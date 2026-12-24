@@ -99,7 +99,7 @@ async function discover(db: SyncDb, scope: HardDeleteScope) {
         idsMatch(scope.projectIds, documents.projectId),
         idsMatch(deletingTaskIds, documents.taskId),
         idsMatch(deletingTaskIds, documents.sourceTaskId),
-        inArray(documents.id, attachmentIds),
+        sql`${documents.id} = ANY(ARRAY(${attachmentIds}))`,
         idsMatch(
           associations.map((row) => row.documentId),
           documents.id,
