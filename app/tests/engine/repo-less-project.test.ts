@@ -1,3 +1,4 @@
+import { agentDataRemovals } from "@/server/db/schema";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import {
   resolveNewAgentExecutionTarget,
@@ -1058,53 +1059,6 @@ describe("worktree teardown on a repo-less project", () => {
     }
   });
 
-  it("purges the session with no repoUrl, selecting the scratch transcript layout", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const { accountId, taskId, coordRoleId } = await seedCreatedTask(db, { repo: false });
-      const { runtimeId } = await createTestRuntime(db, {
-        accountId,
-      });
-      await db
-        .update(runtimes)
-        .set({
-          status: "connected",
-          activeConnectionId: "00000000-0000-4000-8000-000000000002",
-          activeConnectionSeq: 1,
-        })
-        .where(eq(runtimes.id, runtimeId));
-      await connectTestRuntime(db, runtimeId);
-      await db.insert(agents).values({
-        taskId,
-        runtimeId,
-        roleId: coordRoleId,
-        state: "unknown",
-        agentConfig: { type: "claude", model: "opus" },
-        worktreePath: "",
-        branchName: "",
-        wireName: "coordinator",
-        instanceIndex: 1,
-        turnIncarnationId: TEST_SPAWN_INCARNATION_ID,
-      });
-
-      const { cleanupTaskWorktrees } = await import("@/server/engine/worktree-cleanup");
-      await cleanupTaskWorktrees(db, taskId, null, { purgeSessions: true });
-
-      const purges = vi
-        .mocked(sendRuntimeCommand)
-        .mock.calls.map((c) => c[1])
-        .filter((c) => c.type === "PurgeAgentSession");
-      expect(purges).toHaveLength(1);
-      // Absent `repoUrl` is MEANINGFUL here: it tells the runtime to hash the
-      // scratch-workspace cwd rather than a worktree path that never existed.
-      expect(purges[0]).not.toHaveProperty("repoUrl");
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-});
-
-describe("cancel on a repo-less project", () => {
   it("cancelCreatedTask no longer reports 'project not found'", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -1166,7 +1120,7 @@ describe("goal + delete paths on a repo-less project", () => {
     }
   });
 
-  it("deleting a repo-less project reclaims its tasks' agents", async () => {
+  it("deleting a repo-less project queues its agents for removal", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { accountId, userId, projectId, taskId, coordRoleId } = await seedCreatedTask(db, {
@@ -1203,11 +1157,10 @@ describe("goal + delete paths on a repo-less project", () => {
       } as never);
       await caller.deleteForAccount({ accountId, id: projectId });
 
-      const stops = vi
-        .mocked(sendRuntimeCommand)
-        .mock.calls.map((c) => c[1])
-        .filter((c) => c.type === "StopAgent");
-      expect(stops).toHaveLength(1);
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
+      expect(await db.select().from(agentDataRemovals)).toMatchObject([
+        { runtimeId, scope: "agent" },
+      ]);
       expect(await db.select().from(projects).where(eq(projects.id, projectId))).toHaveLength(0);
     } finally {
       await destroyTestDatabase(pglite);

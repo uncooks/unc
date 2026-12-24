@@ -337,19 +337,30 @@ describe("repository invalidation removal", () => {
           effectKind: "task_data_purge",
           originCycle: state.cycle,
           originKey: `lifecycle:${closed.event.id}`,
-          state: "pending",
+          state: "succeeded",
+          payload: {},
+        });
+        const child = { id: ulid() };
+        await db.insert(taskEffects).values({
+          ...child,
+          taskId,
+          target: runtimeId,
+          effectKind: "agent_session_purge",
+          originCycle: state.cycle,
+          originKey: `task_data_purge:${parentEffectId}:${runtimeId}`,
           payload: {
-            sessionOwners: [
+            parentEffectId,
+            cycle: state.cycle,
+            runtimeId,
+            sessions: [
               {
                 agentId: coordinatorAgentId,
-                runtimeId,
                 repoUrl: null,
                 executionGeneration: 0,
                 spawnIncarnationId: SPAWN_INCARNATION_ID,
               },
               {
                 agentId: workerAgentId,
-                runtimeId,
                 worktreePath: "/w",
                 repoUrl: "https://github.com/o/r",
                 verifiedOwner: {
@@ -363,14 +374,6 @@ describe("repository invalidation removal", () => {
             ],
           },
         });
-        expect(await runEffectSweep(db, { lane: "db", effectIds: [parentEffectId] })).toMatchObject(
-          { completed: 1 },
-        );
-        const [child] = await db
-          .select()
-          .from(taskEffects)
-          .where(eq(taskEffects.effectKind, "agent_session_purge"));
-        if (!child) throw new Error("Missing purge batch");
         const now = new Date();
         await connectTestRuntime(db, runtimeId, { now });
         // Make the marker visible between the optimistic owner check and the wire fence.

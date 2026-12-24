@@ -103,6 +103,7 @@ export async function sendRuntimeCommand(
   /** Hold authorization locks through the synchronous socket send boundary. */
   dispatchFence?: RuntimeDispatchFence,
   additionalRequiredCapability?: string,
+  deadline?: number,
 ): Promise<CommandAckMessage> {
   assertRuntimeIoOutsideTransaction(command.type);
   const agentId = "agentId" in command ? command.agentId : undefined;
@@ -153,6 +154,7 @@ export async function sendRuntimeCommand(
         authority,
         beforeDispatch,
         effectiveDispatchFence,
+        ...(deadline === undefined ? [] : ([deadline] as const)),
       );
       const ack = safeGitPatVerificationAck(command, receivedAck);
       if (!ack.accepted) {

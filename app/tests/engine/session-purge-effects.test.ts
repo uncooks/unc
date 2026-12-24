@@ -3,7 +3,12 @@ import { checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { and, eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { agents, events, runtimes, taskEffects, taskStates } from "@/server/db/schema";
-import { armLifecycleEffects, preallocateEffectIntents } from "@/server/task-state/effects/arm";
+import {
+  armLifecycleEffects,
+  armOriginKeyEffects,
+  preallocateEffectIntents,
+  stableTaskEffectOriginKey,
+} from "@/server/task-state/effects/arm";
 import { rearmEffect } from "@/server/task-state/effects/rearm";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
@@ -104,7 +109,7 @@ async function fixture() {
     {
       kind: "task_data_purge",
       target: f.taskId,
-      payload: { sessionOwners },
+      payload: {},
     },
   ]);
   if (!intent) throw new Error("missing intent");
@@ -115,7 +120,31 @@ async function fixture() {
       [intent],
     ),
   );
-  const runParent = () => runEffectSweep(db, { lane: "db", effectIds: [intent.id], limit: 1 });
+  await runEffectSweep(db, { lane: "db", effectIds: [intent.id], limit: 1 });
+  await db.transaction(async (tx) => {
+    for (const { runtimeId, ...owner } of sessionOwners) {
+      await armOriginKeyEffects(
+        tx,
+        {
+          taskId: f.taskId,
+          originCycle: state.cycle,
+          originKey: stableTaskEffectOriginKey("task_data_purge", `${intent.id}:${runtimeId}`),
+        },
+        preallocateEffectIntents([
+          {
+            kind: "agent_session_purge",
+            target: runtimeId,
+            payload: {
+              parentEffectId: intent.id,
+              cycle: state.cycle,
+              runtimeId,
+              sessions: [owner],
+            },
+          },
+        ]),
+      );
+    }
+  });
   const children = () =>
     db
       .select()
@@ -123,28 +152,13 @@ async function fixture() {
       .where(
         and(eq(taskEffects.taskId, f.taskId), eq(taskEffects.effectKind, "agent_session_purge")),
       );
-  return { ...database, f, parentId: intent.id, sessions, runParent, children, expectedCommands };
+  return { ...database, f, sessions, children, expectedCommands };
 }
 
 describe("runtime-routed session purge children", () => {
-  it("a parent retry adopts the same children", async () => {
-    const f = await fixture();
-    try {
-      expect((await f.runParent()).completed).toBe(1);
-      const first = await f.children();
-      expect(first).toHaveLength(2);
-      expect(sendRuntimeCommand).not.toHaveBeenCalled();
-      await rearmEffect(f.db, f.parentId, { reset: true });
-      expect((await f.runParent()).completed).toBe(1);
-      expect((await f.children()).map((e) => e.id).sort()).toEqual(first.map((e) => e.id).sort());
-    } finally {
-      await destroyTestDatabase(f.pglite);
-    }
-  });
   it("a reopen before dispatch kills the child", async () => {
     const f = await fixture();
     try {
-      await f.runParent();
       await f.db.update(taskStates).set({ cycle: 2 }).where(eq(taskStates.taskId, f.f.taskId));
       await runEffectSweep(f.db, {
         lane: "runtime",
@@ -161,7 +175,6 @@ describe("runtime-routed session purge children", () => {
   it("replays the exact frozen session address after the agent row vanishes", async () => {
     const f = await fixture();
     try {
-      await f.runParent();
       await f.db
         .update(agents)
         .set({ lastLifecycleEventId: null })
@@ -206,7 +219,6 @@ describe("runtime-routed session purge children", () => {
   it("each runtime completes only its own child", async () => {
     const f = await fixture();
     try {
-      await f.runParent();
       for (const session of f.sessions) {
         const result = await runEffectSweep(f.db, {
           lane: "runtime",
@@ -228,7 +240,6 @@ describe("runtime-routed session purge children", () => {
   it("keeps an existing runtime pending if it disconnects before dispatch", async () => {
     const f = await fixture();
     try {
-      await f.runParent();
       const session = f.sessions[0];
       if (!session) throw new Error("Missing session fixture");
       vi.mocked(isRuntimeConnected).mockReturnValueOnce(false);
@@ -253,7 +264,6 @@ describe("runtime-routed session purge children", () => {
   it("a deleted runtime settles in the DB lane with source_runtime_deleted", async () => {
     const f = await fixture();
     try {
-      await f.runParent();
       const runtimeId = f.sessions[0]?.runtimeId ?? "";
       await f.db.delete(runtimes).where(eq(runtimes.id, runtimeId));
       const result = await runEffectSweep(f.db, {

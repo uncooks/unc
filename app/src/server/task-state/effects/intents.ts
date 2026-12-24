@@ -1,8 +1,5 @@
 import { sshPushExecutionSchema } from "./git-push-witness";
-import {
-  sessionPurgeAddressSchema,
-  sessionPurgeOwnerSchema,
-} from "@/server/engine/session-purge-owner";
+import { sessionPurgeAddressSchema } from "@/server/engine/session-purge-owner";
 import {
   reportedProcessIdentitiesSchema,
   runtimeProcessingFailurePayloadSchema,
@@ -440,12 +437,7 @@ export const EFFECT_INTENT_SPECS = {
   ),
   task_data_purge: intentSpec(
     "task_data_purge",
-    z
-      .object({
-        deleteAllUploads: z.boolean().optional(),
-        sessionOwners: z.array(sessionPurgeOwnerSchema).max(256),
-      })
-      .strict(),
+    z.object({ deleteAllUploads: z.boolean().optional() }),
   ),
   goal_cascade: intentSpec(
     "goal_cascade",

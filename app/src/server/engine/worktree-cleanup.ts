@@ -9,9 +9,7 @@ import {
   purgeRepository,
   sessionPurgeAddressSchema,
   type SessionPurgeAddress,
-  type SessionPurgeOwner,
 } from "@/server/engine/session-purge-owner";
-import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
 import { SessionSupersededError } from "@/server/runtime/session-superseded-error";
 import { isRuntimeDrainingError } from "@/server/runtime/command-errors";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
@@ -26,12 +24,6 @@ import {
 } from "@/server/task-state/effects/dispatch-policy";
 import { deleteUploads } from "@/server/storage/uploads";
 import { noDurableUploadReference } from "@/server/engine/upload-detach";
-import {
-  deletionLeaseLive,
-  workspaceDispatchAllowed,
-  workspaceDeletionSchema,
-  type WorkspaceDeletion,
-} from "./workspace-deletion";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { wireCommandId } from "@/server/runtime/command-id";
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
@@ -42,7 +34,6 @@ import {
   uploads,
   taskStates,
   taskEffects,
-  taskRetentionClaims,
   runtimes,
 } from "@/server/db/schema";
 import { runningTimeFor, stoppedAtFor, validatorRecycleStopArmed } from "@/server/db/lifecycle";
@@ -59,12 +50,7 @@ import { commitOptionalTaskCardMutation } from "@/server/task-state/card-publica
 import { endTaskPollGuardrailEpisodes } from "@/server/engine/poll-guardrails";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { Tx } from "@/server/task-state/tx";
-import type { AppDb, getDb } from "@/server/db/client";
-import {
-  armOriginKeyEffects,
-  preallocateEffectIntents,
-  stableTaskEffectOriginKey,
-} from "@/server/task-state/effects/arm";
+import type { getDb } from "@/server/db/client";
 import {
   lockEffectLeaseForSend,
   lockActiveEffectLeaseForCommit,
@@ -74,60 +60,6 @@ import { recheckEffectExecution } from "@/server/task-state/effects/pre-executio
 import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
 import type { TaskEffectRow } from "@/server/task-state/effects/claim";
 import type { EffectHandlerResult } from "@/server/task-state/effects/routing";
-
-const retentionClaimSchema = z.strictObject({
-  ownerTaskId: z.string(),
-  token: z.string(),
-  clock: z.date().optional(),
-});
-type RetentionClaim = z.infer<typeof retentionClaimSchema>;
-
-const cleanupScopeSchema = z.strictObject({
-  cycle: z.number().int().nonnegative(),
-  retentionClaim: retentionClaimSchema.optional(),
-  deletion: workspaceDeletionSchema.optional(),
-});
-type CleanupScope = z.infer<typeof cleanupScopeSchema>;
-
-async function assertCleanupScope(
-  tx: AppDbOrTx,
-  taskId: string,
-  scope: CleanupScope,
-): Promise<void> {
-  if (scope.deletion && !(await workspaceDispatchAllowed(tx, taskId, scope.deletion)))
-    throw new CleanupAuthorityLostError();
-  const [task] = await tx
-    .select({ id: tasks.id })
-    .from(tasks)
-    .where(eq(tasks.id, taskId))
-    .for(TASK_ROW_LOCK);
-  const [state] = await tx
-    .select({ cycle: taskStates.cycle, phase: taskStates.phase })
-    .from(taskStates)
-    .where(eq(taskStates.taskId, taskId))
-    .for("update");
-  if (!task || state?.cycle !== scope.cycle) throw new CleanupAuthorityLostError();
-  if (!scope.retentionClaim) return;
-  const { ownerTaskId, token, clock } = scope.retentionClaim;
-  const [claim] = await tx
-    .select({ token: taskRetentionClaims.token })
-    .from(taskRetentionClaims)
-    .innerJoin(
-      tasks,
-      sql`${tasks.id} = coalesce(${taskRetentionClaims.leaseOwnerTaskId}, ${taskRetentionClaims.taskId})`,
-    )
-    .where(
-      and(
-        eq(taskRetentionClaims.taskId, taskId),
-        sql`coalesce(${taskRetentionClaims.leaseOwnerTaskId}, ${taskRetentionClaims.taskId}) = ${ownerTaskId}`,
-        eq(taskRetentionClaims.token, token),
-        eq(tasks.taskDataRetentionClaimToken, token),
-        sql`${tasks.taskDataRetentionClaimUntil} > ${clock ?? sql`clock_timestamp()`}`,
-      ),
-    )
-    .for("share", { of: taskRetentionClaims });
-  if (!claim || state.phase !== "closed") throw new CleanupAuthorityLostError();
-}
 
 const worktreeStopPolicy = defineDispatchPolicy(
   "worktree-stop",
@@ -139,13 +71,11 @@ const worktreeStopPolicy = defineDispatchPolicy(
     spawnIncarnationId: z.string().nullable(),
     worktreePath: z.string(),
     repository: verifiedGitRepositorySchema.nullable(),
-    cleanupScope: cleanupScopeSchema.optional(),
     lease: effectDispatchWitnessSchema.optional(),
   }),
   async ({ db, authority }, input, dispatch) => {
     if (authority.runtimeId !== input.runtimeId) throw new CleanupAuthorityLostError();
     const stillOwned = await authority.runFenced(db, async (tx) => {
-      if (input.cleanupScope) await assertCleanupScope(tx, input.taskId, input.cleanupScope);
       if (input.lease) {
         // Acquire task and state in order. Read the witness with the state, but
         // lock the lease only after the agent so expiry covers all owner waits.
@@ -203,11 +133,6 @@ const worktreeStopPolicy = defineDispatchPolicy(
         if (lease.outcome === "lost_lease") throw new CleanupAuthorityLostError();
         assertDispatchEffect(lease.effect, input.lease);
       }
-      if (
-        input.cleanupScope?.deletion &&
-        !(await deletionLeaseLive(tx, input.cleanupScope.deletion))
-      )
-        throw new CleanupAuthorityLostError();
       dispatch?.();
       return true;
     });
@@ -227,9 +152,7 @@ export async function deleteAllTaskUploads(
   );
 }
 
-/** Execute task-scoped permanent retention cleanup. Unlike worktree teardown,
- * this does not consult mutable agent rows or paths: the terminal transition
- * captured every session address in the durable payload. */
+/** Delete unprotected uploads under the terminal effect's lease. */
 export async function purgeTaskDataEffect(
   db: ReturnType<typeof getDb>,
   input: {
@@ -238,16 +161,8 @@ export async function purgeTaskDataEffect(
     cycle: number;
     leaseToken: string;
     deleteAllUploads?: boolean;
-    sessionOwners: readonly SessionPurgeOwner[];
   },
 ): Promise<void> {
-  const byRuntime = new Map<string, SessionPurgeAddress[]>();
-  for (const { runtimeId, ...owner } of input.sessionOwners) {
-    if (runtimeId === null) continue;
-    const sessions = byRuntime.get(runtimeId) ?? [];
-    sessions.push(owner);
-    byRuntime.set(runtimeId, sessions);
-  }
   await db.transaction(async (tx) => {
     await tx
       .select({ id: tasks.id })
@@ -271,26 +186,7 @@ export async function purgeTaskDataEffect(
         and(eq(uploads.taskId, input.taskId), ...noDurableUploadReference(tx)),
       );
     }
-    for (const [runtimeId, sessions] of [...byRuntime].sort(([a], [b]) => a.localeCompare(b))) {
-      await armOriginKeyEffects(
-        tx,
-        {
-          taskId: input.taskId,
-          originCycle: input.cycle,
-          originKey: stableTaskEffectOriginKey("task_data_purge", `${input.effectId}:${runtimeId}`),
-        },
-        preallocateEffectIntents([
-          {
-            kind: "agent_session_purge",
-            target: runtimeId,
-            payload: { parentEffectId: input.effectId, cycle: input.cycle, runtimeId, sessions },
-          },
-        ]),
-      );
-    }
   });
-  if (input.sessionOwners.some(({ runtimeId }) => runtimeId === null))
-    throw new Error("Session purge has an unresolved owning runtime");
 }
 
 async function invalidatedPurgeStatus(
@@ -366,15 +262,7 @@ const sessionPurgePolicy = defineDispatchPolicy(
   },
 );
 
-/** Runtime settlement is required before permanent deletion can cascade. */
-export class WorktreeCleanupPendingError extends Error {
-  constructor(message = "Runtime cleanup is pending") {
-    super(message);
-    this.name = "WorktreeCleanupPendingError";
-  }
-}
-
-export class CleanupAuthorityLostError extends WorktreeCleanupPendingError {
+class CleanupAuthorityLostError extends Error {
   constructor() {
     super("Cleanup authority changed before dispatch");
     this.name = "CleanupAuthorityLostError";
@@ -548,7 +436,6 @@ export async function cleanupTaskWorktrees(
   _repoUrl: string | null,
   opts: {
     deleteAllUploads?: boolean;
-    purgeSessions?: boolean;
     /**
      * Agents the caller has ALREADY marked `unknown` in its own transaction,
      * and which were live when it read them.
@@ -565,17 +452,11 @@ export async function cleanupTaskWorktrees(
     knownLiveAgentIds?: ReadonlySet<number>;
     /** Re-prove permanent-retention ownership before each cleanup step. */
     beforeCleanup?: () => Promise<void>;
-    retentionClaim?: RetentionClaim;
-    deletion?: WorkspaceDeletion;
   } = {},
 ): Promise<void> {
   await opts.beforeCleanup?.();
   await endTaskPollGuardrailEpisodes(db, taskId);
 
-  if (opts.purgeSessions) {
-    await cleanupPermanentTaskOwners(db, taskId, opts);
-    return;
-  }
   const agentRows = await db.select().from(agents).where(eq(agents.taskId, taskId));
 
   for (const agent of agentRows) {
@@ -871,10 +752,6 @@ interface CleanupOwner {
   spawnIncarnationId: string | null;
   repository?: VerifiedGitRepository;
   purgeSessions?: boolean;
-  purgeAddress?: SessionPurgeAddress;
-  beforeCleanup?: () => Promise<void>;
-  cleanupScope?: CleanupScope;
-  leaveProjectionForDeletion?: boolean;
   lease?: ReturnType<typeof effectDispatchWitness>;
   deleteAllUploads?: boolean;
   /** Process liveness frozen before an archive retirement projects unknown. */
@@ -970,13 +847,6 @@ function resolveCleanupRepository(input: CleanupOwner, executionRepo: AgentExecu
   const repository = executionCleanupRepository(executionRepo);
   if (repository === undefined) return undefined;
   if (input.repository && !sameCleanupRepository(input.repository, repository)) return undefined;
-  if (input.purgeAddress?.verifiedOwner) {
-    const evidence = verifiedGitRepositorySchema.safeParse({
-      repoUrl: input.purgeAddress.repoUrl,
-      verifiedOwner: input.purgeAddress.verifiedOwner,
-    });
-    if (!evidence.success || !sameCleanupRepository(evidence.data, repository)) return undefined;
-  }
   return repository;
 }
 
@@ -1044,19 +914,15 @@ export async function cleanupTaskWorktreeEffect(
         if (!runtimeId) throw new Error("Owning runtime unavailable for session purge");
         const authority = authorityForRuntime(runtimeId);
         if (!authority || !isRuntimeConnected(runtimeId)) throw new CleanupAuthorityLostError();
-        await input.beforeCleanup?.();
         await sendRuntimeCommand(
           runtimeId,
-          exactPurgeCommand(
-            input.taskId,
-            input.purgeAddress ?? {
-              ...purgeRepository(current.executionRepo),
-              agentId: input.agentId,
-              executionGeneration: input.executionGeneration,
-              spawnIncarnationId: input.spawnIncarnationId,
-              worktreePath: input.worktreePath,
-            },
-          ),
+          exactPurgeCommand(input.taskId, {
+            ...purgeRepository(current.executionRepo),
+            agentId: input.agentId,
+            executionGeneration: input.executionGeneration,
+            spawnIncarnationId: input.spawnIncarnationId,
+            worktreePath: input.worktreePath,
+          }),
           undefined,
           authority,
           wireCommandId(input.effectId, "purge-session"),
@@ -1071,7 +937,6 @@ export async function cleanupTaskWorktreeEffect(
               spawnIncarnationId: input.spawnIncarnationId,
               worktreePath: "",
               repository,
-              cleanupScope: input.cleanupScope,
               lease: input.lease,
             },
           ),
@@ -1137,7 +1002,6 @@ export async function cleanupTaskWorktreeEffect(
             spawnIncarnationId: input.spawnIncarnationId,
             worktreePath: input.worktreePath,
             repository,
-            cleanupScope: input.cleanupScope,
             lease: input.lease,
           },
         )
@@ -1177,7 +1041,6 @@ export async function cleanupTaskWorktreeEffect(
       input.executionGeneration,
       input.spawnIncarnationId,
     );
-    await input.beforeCleanup?.();
     try {
       const stopAck = await sendRuntimeCommand(
         input.runtimeId ?? "",
@@ -1215,7 +1078,6 @@ export async function cleanupTaskWorktreeEffect(
     }
   }
   if (removeWorktree) {
-    await input.beforeCleanup?.();
     // Recycle confirmation advances the DB fence without spawning a new
     // checkout. The runtime still owns the stopped validator generation.
     const stoppedGeneration = input.executionGeneration - 1;
@@ -1251,31 +1113,21 @@ export async function cleanupTaskWorktreeEffect(
 
   if (input.purgeSessions) {
     if (!connected || !authority) throw new Error("Owning runtime unavailable for session purge");
-    await input.beforeCleanup?.();
     await sendRuntimeCommand(
       authority.runtimeId,
-      exactPurgeCommand(
-        input.taskId,
-        input.purgeAddress ?? {
-          agentId: input.agentId,
-          executionGeneration: input.executionGeneration,
-          spawnIncarnationId: input.spawnIncarnationId,
-          worktreePath: input.worktreePath,
-          ...purgeRepository(agent.executionRepo),
-        },
-      ),
+      exactPurgeCommand(input.taskId, {
+        agentId: input.agentId,
+        executionGeneration: input.executionGeneration,
+        spawnIncarnationId: input.spawnIncarnationId,
+        worktreePath: input.worktreePath,
+        ...purgeRepository(agent.executionRepo),
+      }),
       undefined,
       authority,
       wireCommandId(input.effectId, "purge-session"),
       undefined,
       ownerFence,
     );
-  }
-  await input.beforeCleanup?.();
-  if (input.leaveProjectionForDeletion) {
-    // Keep the admitted path/identity intact until the cascade, so retries of
-    // other unresolved owners reuse the same command ids and runtime receipts.
-    return { outcome: "removed" };
   }
   const committed = await projectCleanupOwner(db, input, "removed", agent.executionRepo);
   if (!committed.value) {
@@ -1320,180 +1172,4 @@ export async function cleanupTaskWorktreeEffect(
     await deleteAllTaskUploads(db, input.taskId);
   }
   return { outcome: "removed" };
-}
-
-export function hasPossibleWorkspace(agent: typeof agents.$inferSelect): boolean {
-  return (
-    agent.runtimeId !== null ||
-    agent.worktreePath !== "" ||
-    agent.pid !== null ||
-    agent.sessionId !== null ||
-    agent.turnIncarnationId !== null
-  );
-}
-
-function permanentCommandBase(runtimeId: string, taskId: string, address: SessionPurgeAddress) {
-  return derivedWireCommandId(
-    JSON.stringify([
-      "permanent-worktree-cleanup",
-      runtimeId,
-      taskId,
-      address.agentId,
-      address.executionGeneration,
-      address.spawnIncarnationId,
-      address.worktreePath,
-      address.repoUrl,
-      address.verifiedOwner?.provider,
-      address.verifiedOwner?.forgeOrigin,
-      address.verifiedOwner?.repositoryId,
-    ]),
-  );
-}
-
-async function cleanupPermanentTaskOwners(
-  db: AppDb,
-  taskId: string,
-  opts: {
-    deleteAllUploads?: boolean;
-    retentionClaim?: RetentionClaim;
-    deletion?: WorkspaceDeletion;
-    beforeCleanup?: () => Promise<void>;
-  },
-): Promise<void> {
-  const [state] = await db
-    .select({ cycle: taskStates.cycle })
-    .from(taskStates)
-    .where(eq(taskStates.taskId, taskId));
-  if (!state) {
-    const rows = await db.select().from(agents).where(eq(agents.taskId, taskId));
-    if (rows.some(hasPossibleWorkspace)) throw new CleanupAuthorityLostError();
-    if (opts.deleteAllUploads) await deleteAllTaskUploads(db, taskId, opts.beforeCleanup);
-    return;
-  }
-  const cleanupScope = {
-    cycle: state.cycle,
-    retentionClaim: opts.retentionClaim,
-    deletion: opts.deletion,
-  };
-  const closures = await db
-    .select()
-    .from(taskEffects)
-    .where(
-      and(
-        eq(taskEffects.taskId, taskId),
-        eq(taskEffects.effectKind, "task_data_purge"),
-        eq(taskEffects.originCycle, state.cycle),
-      ),
-    )
-    .limit(2);
-  if (closures.length > 1) throw new Error("Task has conflicting session purge owners");
-  const frozen = new Map<number, SessionPurgeOwner>();
-  if (closures[0]) {
-    const { sessionOwners } = EFFECT_INTENT_SPECS.task_data_purge.payloadSchema.parse(
-      closures[0].payload,
-    );
-    for (const owner of sessionOwners) {
-      if (frozen.has(owner.agentId)) throw new Error("Task has conflicting session purge owners");
-      frozen.set(owner.agentId, owner);
-    }
-  }
-
-  const rows = await db.select().from(agents).where(eq(agents.taskId, taskId));
-  const failures: number[] = [];
-  // A frozen session without a row still needs exact runtime settlement.
-  // Leave the closure effect to settle it; never drop the evidence on cascade.
-  for (const agent of rows) {
-    await opts.beforeCleanup?.();
-    const frozenOwner = frozen.get(agent.id);
-    frozen.delete(agent.id);
-    if (agent.errorType === EXECUTION_REPO_INVALIDATED) continue;
-    if (!frozenOwner && !hasPossibleWorkspace(agent)) continue;
-    try {
-      if (agent.runtimeId === null || !agent.turnIncarnationId)
-        throw new Error("Permanent cleanup is missing an exact runtime execution");
-      const address = frozenOwner ?? {
-        agentId: agent.id,
-        executionGeneration: agent.executionGeneration,
-        spawnIncarnationId: agent.turnIncarnationId,
-        worktreePath: agent.worktreePath,
-        ...purgeRepository(agent.executionRepo),
-      };
-      if (
-        frozenOwner &&
-        (agent.runtimeId !== frozenOwner.runtimeId ||
-          agent.executionGeneration !== address.executionGeneration ||
-          agent.turnIncarnationId !== address.spawnIncarnationId ||
-          (agent.worktreePath !== "" && agent.worktreePath !== address.worktreePath))
-      )
-        throw new Error("Frozen session purge owner changed");
-
-      const result = await cleanupTaskWorktreeEffect(db, {
-        effectId: permanentCommandBase(agent.runtimeId, taskId, address),
-        taskId,
-        agentId: agent.id,
-        runtimeId: agent.runtimeId,
-        executionGeneration: agent.executionGeneration,
-        spawnIncarnationId: agent.turnIncarnationId,
-        worktreePath: agent.worktreePath,
-        purgeSessions: true,
-        purgeAddress: address,
-        cleanupScope,
-        leaveProjectionForDeletion: true,
-        beforeCleanup:
-          opts.beforeCleanup &&
-          (async () => {
-            try {
-              await opts.beforeCleanup?.();
-            } catch {
-              throw new CleanupAuthorityLostError();
-            }
-          }),
-      });
-      if (result.outcome === "unrecoverable") throw new Error(result.code);
-    } catch (error) {
-      if (error instanceof Error && cleanupAuthorityLost(error)) throw error;
-      failures.push(agent.id);
-    }
-  }
-  failures.push(...frozen.keys());
-  if (failures.length > 0) {
-    throw new WorktreeCleanupPendingError(
-      `Permanent worktree cleanup unresolved for agents: ${failures.join(", ")}`,
-    );
-  }
-  if (opts.deleteAllUploads) await deleteAllTaskUploads(db, taskId, opts.beforeCleanup);
-}
-
-/**
- * Settle every task's runtime cleanup before the tenant transaction removes
- * its ownership evidence. Independent tasks get a chance to settle even when
- * one runtime refuses a command.
- */
-export async function cleanupProjectWorktrees(
-  db: AppDb,
-  projectId: string,
-  deletion?: WorkspaceDeletion,
-): Promise<void> {
-  const taskRows = await db
-    .select({ id: tasks.id })
-    .from(tasks)
-    .where(eq(tasks.projectId, projectId));
-  let unresolved = 0;
-  for (const task of taskRows) {
-    try {
-      await cleanupTaskWorktrees(db, task.id, null, {
-        deletion,
-        deleteAllUploads: true,
-        purgeSessions: true,
-      });
-    } catch (error) {
-      if (error instanceof Error && cleanupAuthorityLost(error))
-        throw new CleanupAuthorityLostError();
-      unresolved += 1;
-    }
-  }
-  if (unresolved > 0)
-    throw new WorktreeCleanupPendingError(
-      `Permanent worktree cleanup unresolved for ${String(unresolved)} owner group(s)`,
-    );
 }

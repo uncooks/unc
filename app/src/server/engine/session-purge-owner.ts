@@ -26,8 +26,3 @@ export const sessionPurgeAddressSchema = purgeRepositorySchema.extend({
   worktreePath: z.string().optional(),
 });
 export type SessionPurgeAddress = z.infer<typeof sessionPurgeAddressSchema>;
-
-export const sessionPurgeOwnerSchema = sessionPurgeAddressSchema.extend({
-  runtimeId: z.string().min(1).nullable(),
-});
-export type SessionPurgeOwner = z.infer<typeof sessionPurgeOwnerSchema>;

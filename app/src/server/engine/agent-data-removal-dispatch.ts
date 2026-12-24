@@ -195,8 +195,13 @@ async function sendRemoval(
   pass: ServicePass,
   row: RemovalRow,
   onDone: (row: RemovalRow, result: RemovalResult) => Promise<void>,
+  deadline?: number,
 ): Promise<void> {
-  if (await removalHeld(pass.db, row, pass.leaseNow?.())) {
+  if (deadline !== undefined && Date.now() >= deadline) return;
+  const held = await removalHeld(pass.db, row, pass.leaseNow?.());
+  const remaining = deadline === undefined ? REMOVAL_ACK_TIMEOUT_MS : deadline - Date.now();
+  if (remaining <= 0) return;
+  if (held) {
     await rescheduleRemoval(pass, row, REMOVAL_HELD_RETRY_MS, row.lastError);
     return;
   }
@@ -204,10 +209,12 @@ async function sendRemoval(
   try {
     const command =
       row.scope === "agent" ? removeAgentCommand(row.agentId) : removeCheckoutCommand(row.agentId);
+    const bounds: [requiredCapability?: string, deadline?: number] =
+      deadline === undefined ? [] : [undefined, deadline];
     const ack = await sendRuntimeCommand(
       pass.runtimeId,
       command,
-      REMOVAL_ACK_TIMEOUT_MS,
+      Math.min(REMOVAL_ACK_TIMEOUT_MS, remaining),
       pass.authority,
       undefined,
       undefined,
@@ -222,12 +229,14 @@ async function sendRemoval(
           now: pass.leaseNow?.(),
         },
       ),
+      ...bounds,
     );
     result = (row.scope === "agent" ? removeAgentResultSchema : removeCheckoutResultSchema).parse(
       ack.result,
     );
   } catch (error) {
     if (error instanceof WakeupLeaseLostError) throw error;
+    if (deadline !== undefined && Date.now() >= deadline) return;
     console.warn("[agent-data-removal] runtime command did not finish", {
       runtimeId: row.runtimeId,
       agentId: row.agentId,
@@ -241,6 +250,7 @@ async function sendRemoval(
     await onDone(row, result);
     return;
   }
+  if (deadline !== undefined && Date.now() >= deadline) return;
   const reported = result.error?.trim();
   const problem = sanitizeEffectDiagnostic(
     reported === "" ? REMOVAL_FAILURE : (reported ?? REMOVAL_FAILURE),
@@ -265,10 +275,17 @@ async function sendRemoval(
 export async function sendAgentDataRemovals(
   pass: ServicePass,
   onDone: (row: RemovalRow, result: RemovalResult) => Promise<void>,
+  options?: { deadline: number; width: number; order: "checkout-first" },
 ): Promise<boolean> {
-  const stopStartingAt = performance.now() + REMOVAL_PASS_SEND_BUDGET_MS;
+  const stopStartingAt = options?.deadline ?? Date.now() + REMOVAL_PASS_SEND_BUDGET_MS;
+  const checkout = sql<boolean>`EXISTS (
+    SELECT 1 FROM ${agents}
+    WHERE ${agents.id} = ${agentDataRemovals.agentId}
+      AND ${agents.runtimeId} = ${agentDataRemovals.runtimeId}
+      AND ${agents.worktreePath} <> ''
+  )`;
   let processed = false;
-  do {
+  while (Date.now() < stopStartingAt) {
     const rows = await pass.db
       .select()
       .from(agentDataRemovals)
@@ -279,18 +296,21 @@ export async function sendAgentDataRemovals(
         ),
       )
       .orderBy(
+        ...(options?.order === "checkout-first" ? [desc(checkout)] : []),
         desc(agentDataRemovals.wanted),
         asc(agentDataRemovals.retryAt),
         asc(agentDataRemovals.id),
       )
-      .limit(REMOVAL_SEND_WIDTH);
-    if (!rows.length) break;
-    const settled = await Promise.allSettled(rows.map((row) => sendRemoval(pass, row, onDone)));
+      .limit(options?.width ?? REMOVAL_SEND_WIDTH);
+    if (!rows.length || (options && Date.now() >= stopStartingAt)) break;
+    const settled = await Promise.allSettled(
+      rows.map((row) => sendRemoval(pass, row, onDone, options?.deadline)),
+    );
     processed = true;
     for (const result of settled) {
       if (result.status === "rejected") throw result.reason;
     }
-  } while (performance.now() < stopStartingAt);
+  }
   return processed;
 }
 
