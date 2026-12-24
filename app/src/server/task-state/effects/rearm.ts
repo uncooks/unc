@@ -10,7 +10,7 @@ import { dbNow } from "@/server/db/sql-clock";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { requestDispatch } from "@/server/scheduler/wakeups";
 import { effectiveEffectDueSql } from "./eligibility";
-import { effectRoutingSql, effectSchedulerLane } from "./lanes";
+import { effectRoutingSql } from "./lanes";
 
 export interface RearmEffectOptions {
   availableAt?: Date | SQL;
@@ -48,7 +48,6 @@ export async function wakeEffectRecipients(
   if (kinds.length === 0) return;
   const rows = await tx
     .select({
-      kind: taskEffects.effectKind,
       runtimeId: effectRoutingSql(undefined, { now, kinds }),
       dueAt: effectiveEffectDueSql().mapWith(taskEffects.availableAt),
     })
@@ -61,22 +60,14 @@ export async function wakeEffectRecipients(
         isNull(taskEffects.retryGaveUpAt),
       ),
     );
-  const byRuntime = new Map<
-    string,
-    { runtimeId: string; lane: ReturnType<typeof effectSchedulerLane>; dueAt: Date }
-  >();
-  for (const row of rows) {
-    if (row.runtimeId === null) continue;
-    const lane = effectSchedulerLane(row.kind);
-    const key = `${row.runtimeId}:${lane}`;
-    const previous = byRuntime.get(key);
-    if (!previous || row.dueAt < previous.dueAt)
-      byRuntime.set(key, { runtimeId: row.runtimeId, lane, dueAt: row.dueAt });
+  const byRuntime = new Map<string, Date>();
+  for (const { runtimeId, dueAt } of rows) {
+    if (runtimeId === null) continue;
+    const previous = byRuntime.get(runtimeId);
+    if (!previous || dueAt < previous) byRuntime.set(runtimeId, dueAt);
   }
-  for (const [, { runtimeId, lane, dueAt }] of [...byRuntime].sort(([a], [b]) =>
-    a.localeCompare(b),
-  )) {
-    await requestDispatch(tx, runtimeId, { lane, dueAt, now });
+  for (const [runtimeId, dueAt] of [...byRuntime].sort(([a], [b]) => a.localeCompare(b))) {
+    await requestDispatch(tx, runtimeId, { dueAt, now });
   }
 }
 

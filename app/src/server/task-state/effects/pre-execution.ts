@@ -9,7 +9,7 @@ import {
   readTaskExecutionPaused,
   taskExecutionUnpausedSql,
 } from "@/server/task-state/pause-policy";
-import type { JsonObject, JsonValue } from "@/lib/json-value";
+import type { JsonObject } from "@/lib/json-value";
 import {
   agentLifecycleEventPayloadSchema,
   taskLifecycleEventPayloadSchema,
@@ -22,7 +22,6 @@ import {
   events,
   roles,
   taskAgentResumeOwners,
-  taskEffects,
   tasks,
   taskStates,
   validations,
@@ -39,7 +38,7 @@ import type { Tx } from "@/server/task-state/tx";
 import { and, eq, sql } from "drizzle-orm";
 import { stableTaskEffectOriginKeySchema } from "./arm";
 import type { TaskEffectRow } from "./claim";
-import { dbRepairPayloadSchema, EFFECT_INTENT_SPECS } from "./intents";
+import { dbRepairPayloadSchema } from "./intents";
 
 /** Indexed exact-owner read used by hot-path and concurrency contract tests. */
 export function buildRuntimeEffectOwnerReadQuery(
@@ -112,11 +111,6 @@ function rejected(
   };
 }
 
-function payloadWorktreePath(payload: TaskEffectRow["payload"]): string | null {
-  if (typeof payload !== "object" || payload === null || !("worktreePath" in payload)) return null;
-  return typeof payload.worktreePath === "string" ? payload.worktreePath : null;
-}
-
 function payloadRetentionWorktreePath(payload: TaskEffectRow["payload"]): string | null {
   if (
     typeof payload !== "object" ||
@@ -139,161 +133,10 @@ function payloadString(payload: TaskEffectRow["payload"], key: string): string |
   return typeof value === "string" ? value : null;
 }
 
-function payloadNumber(payload: TaskEffectRow["payload"], key: string): number | null {
-  if (typeof payload !== "object" || payload === null || !(key in payload)) return null;
-  const value = payload[key as keyof typeof payload];
-  return typeof value === "number" && Number.isSafeInteger(value) ? value : null;
-}
-
 function payloadBoolean(payload: TaskEffectRow["payload"], key: string): boolean | null {
   if (typeof payload !== "object" || payload === null || !(key in payload)) return null;
   const value = payload[key as keyof typeof payload];
   return typeof value === "boolean" ? value : null;
-}
-
-export function isTerminalTeardownBackfillProjectionOrigin(
-  effect: Pick<TaskEffectRow, "effectKind" | "taskId" | "originCycle" | "originKey" | "target">,
-): boolean {
-  if (effect.effectKind !== "worktree_cleanup") return false;
-  const prefix = `projection:terminal-teardown:${effect.taskId}:${String(effect.originCycle)}:`;
-  if (!effect.originKey.startsWith(prefix)) return false;
-  const ownerIds = effect.originKey.slice(prefix.length).split(",");
-  return (
-    ownerIds.length > 0 &&
-    ownerIds.every((ownerId) => /^[1-9]\d*$/.test(ownerId)) &&
-    new Set(ownerIds).size === ownerIds.length &&
-    ownerIds.includes(effect.target)
-  );
-}
-
-async function hasTerminalTeardownBackfillClosureOrigin(
-  db: AppDb | Tx,
-  effect: TaskEffectRow,
-): Promise<boolean> {
-  if (!isTerminalTeardownBackfillProjectionOrigin(effect)) return false;
-  const [continuation] = await db
-    .select({ eventType: events.eventType, payload: events.payload })
-    .from(taskEffects)
-    .innerJoin(
-      events,
-      and(
-        eq(events.taskId, taskEffects.taskId),
-        sql`${taskEffects.originKey} = 'lifecycle:' || ${events.id}`,
-      ),
-    )
-    .where(
-      and(
-        eq(taskEffects.taskId, effect.taskId),
-        eq(taskEffects.originCycle, effect.originCycle),
-        eq(taskEffects.effectKind, "db_repair"),
-        eq(taskEffects.target, effect.taskId),
-        sql`${taskEffects.payload}->>'repairKey' = ${`terminal_teardown_backfill:${effect.taskId}`}`,
-        eq(events.lifecycleSubjectKind, "task"),
-      ),
-    )
-    .limit(1);
-  const parsed = taskLifecycleEventPayloadSchema.safeParse(continuation?.payload);
-  return (
-    continuation !== undefined &&
-    ["TaskCompleted", "TaskCancelled", "TaskFailed"].includes(continuation.eventType) &&
-    parsed.success &&
-    ["TaskCompleted", "TaskCancelled", "TaskFailed"].includes(parsed.data.type) &&
-    parsed.data.cycle === effect.originCycle
-  );
-}
-
-/** Certify the explicit retirement command that owns this child's cleanup. */
-async function hasArchiveRetirementOrigin(db: AppDb | Tx, effect: TaskEffectRow): Promise<boolean> {
-  if (effect.effectKind !== "worktree_cleanup") return false;
-  const parsed = EFFECT_INTENT_SPECS.worktree_cleanup.payloadSchema.safeParse(effect.payload);
-  if (!parsed.success) return false;
-  const payload = parsed.data;
-  const retirement = payload.archiveRetirement;
-  if (retirement === undefined) return false;
-  const agentId = Number(effect.target);
-  if (!Number.isSafeInteger(agentId) || agentId <= 0 || String(agentId) !== effect.target)
-    return false;
-  if (effect.originKey !== `archive_retirement:${retirement.commandId}:${effect.target}`)
-    return false;
-
-  const [child] = await db
-    .select({
-      archivedAt: tasks.errorArchivedAt,
-      phase: taskStates.phase,
-      outcome: taskStates.outcome,
-    })
-    .from(tasks)
-    .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
-    .where(and(eq(tasks.id, effect.taskId), eq(taskStates.cycle, effect.originCycle)))
-    .limit(1);
-  if (
-    child?.phase !== "closed" ||
-    child.outcome !== "error" ||
-    child.archivedAt?.toISOString() !== retirement.retiredAt
-  ) {
-    return false;
-  }
-  const [recorded] = await db
-    .select({ payload: events.payload })
-    .from(events)
-    .where(
-      and(
-        eq(events.lifecycleTaskId, retirement.goalTaskId),
-        eq(events.lifecycleSubjectKind, "task"),
-        eq(events.eventType, "GoalChildCancellationRecorded"),
-        eq(events.dedupeKey, `goal-child-cancel:${retirement.commandId}`),
-      ),
-    )
-    .limit(1);
-  const fact = taskLifecycleEventPayloadSchema.safeParse(recorded?.payload);
-  if (
-    !fact.success ||
-    fact.data.type !== "GoalChildCancellationRecorded" ||
-    fact.data.commandId !== retirement.commandId ||
-    fact.data.childTaskId !== effect.taskId ||
-    fact.data.disposition !== "failed_child_retired"
-  ) {
-    return false;
-  }
-  if (!retirement.mustStop) return true;
-  const [owner] = await db
-    .select({
-      runtimeId: agents.runtimeId,
-      generation: agents.executionGeneration,
-      incarnation: agents.turnIncarnationId,
-      path: agents.worktreePath,
-      stopReason: agents.stopReason,
-      intentionalStopAt: agents.intentionalStopAt,
-    })
-    .from(agents)
-    .where(and(eq(agents.id, agentId), eq(agents.taskId, effect.taskId)))
-    .limit(1);
-  // Changed owners and removal receipts are classified by the cleanup handler.
-  if (
-    owner === undefined ||
-    owner.runtimeId !== payload.runtimeId ||
-    owner.generation !== payload.executionGeneration ||
-    owner.incarnation !== payload.spawnIncarnationId ||
-    owner.path !== payload.worktreePath
-  ) {
-    return true;
-  }
-  return (
-    owner.stopReason === "archive_failure" &&
-    owner.intentionalStopAt?.toISOString() === retirement.retiredAt
-  );
-}
-
-function payloadNullableString(
-  payload: TaskEffectRow["payload"],
-  key: string,
-): { present: true; value: string | null } | { present: false } {
-  if (typeof payload !== "object" || payload === null || !(key in payload)) {
-    return { present: false };
-  }
-  const value: JsonValue | undefined = (payload as JsonObject)[key];
-  if (Object.is(value, null)) return { present: true, value: null };
-  return typeof value === "string" ? { present: true, value } : { present: false };
 }
 
 /** Bound on the facts a retry-resume effect may find after its origin. */
@@ -486,10 +329,8 @@ export const EFFECT_APPLICABILITY = {
   webhook_merge_conflict_notice: "same_cycle",
   webhook_ci_completion: "same_cycle",
 
-  worktree_cleanup: "originating_closure_same_cycle",
   task_data_purge: "originating_closure_same_cycle",
   pr_close: "same_cycle",
-  agent_session_purge: "originating_closure_same_cycle",
   repository_lineage_probe: "always",
   repository_mergeability_probe: "same_cycle",
   goal_cascade: "originating_closure_same_cycle",
@@ -778,17 +619,6 @@ async function recheckEffectExecutionOnConnection(
     return rejected("task_phase", "open", "closed");
   }
 
-  const archiveOrigin = effect.originKey.startsWith("archive_retirement:");
-  const archivePayload =
-    typeof effect.payload === "object" &&
-    effect.payload !== null &&
-    "archiveRetirement" in effect.payload;
-  const archiveCertified =
-    archiveOrigin && archivePayload && (await hasArchiveRetirementOrigin(db, effect));
-  if ((archiveOrigin || archivePayload) && !archiveCertified) {
-    return rejected("origin_closure", "certified archive retirement", null);
-  }
-
   if (
     recovery &&
     (!state ||
@@ -815,35 +645,6 @@ async function recheckEffectExecutionOnConnection(
     }
   }
 
-  if (effect.effectKind === "agent_session_purge") {
-    const parentEffectId = payloadString(effect.payload, "parentEffectId");
-    const cycle =
-      typeof effect.payload === "object" && effect.payload !== null && "cycle" in effect.payload
-        ? effect.payload.cycle
-        : null;
-    const [parent] = await db
-      .select()
-      .from(taskEffects)
-      .where(
-        and(
-          eq(taskEffects.id, parentEffectId ?? ""),
-          eq(taskEffects.taskId, effect.taskId),
-          eq(taskEffects.effectKind, "task_data_purge"),
-        ),
-      )
-      .limit(1);
-    if (
-      !parent ||
-      parent.originCycle !== effect.originCycle ||
-      cycle !== state?.cycle ||
-      effect.originKey !==
-        `task_data_purge:${parent.id}:${payloadString(effect.payload, "runtimeId") ?? ""}`
-    ) {
-      return rejected("origin_closure", "same-cycle task data purge parent", null);
-    }
-    return recheckEffectExecution(db, parent);
-  }
-
   if (applicability === "originating_closure_same_cycle") {
     const phase = await (async () => {
       if (lifecycleOriginId !== null) {
@@ -864,14 +665,8 @@ async function recheckEffectExecutionOnConnection(
       }
       return null;
     })();
-    // The terminal teardown db_repair is the closure's bounded continuation.
-    // Its projection origin names this exact task and closure cycle, and the
-    // lifecycle-owned continuation row below proves that the tail still comes
-    // from that closure rather than an unrelated later projection.
-    const teardownBackfill =
-      phase !== "closed" && (await hasTerminalTeardownBackfillClosureOrigin(db, effect));
-    if (phase !== "closed" && !teardownBackfill && !archiveCertified) {
-      return rejected("origin_closure", "closed", typeof phase === "string" ? phase : null);
+    if (phase !== "closed") {
+      return rejected("origin_closure", "closed", phase);
     }
   }
 
@@ -899,25 +694,6 @@ async function recheckEffectExecutionOnConnection(
     if (planId === null || currentPlanId !== planId) {
       return rejected("current_plan", planId ?? "persisted plan id", currentPlanId);
     }
-    return { outcome: "approved" };
-  }
-
-  if (effect.effectKind === "worktree_cleanup") {
-    const expectedPath = payloadWorktreePath(effect.payload);
-    const expectedGeneration = payloadNumber(effect.payload, "executionGeneration");
-    const expectedRuntimeId = payloadNullableString(effect.payload, "runtimeId");
-    const expectedIncarnation = payloadNullableString(effect.payload, "spawnIncarnationId");
-    if (
-      expectedPath === null ||
-      expectedGeneration === null ||
-      !expectedRuntimeId.present ||
-      !expectedIncarnation.present
-    ) {
-      return rejected("worktree_path", "complete frozen owner tuple", null);
-    }
-    // The handler performs the exact-owner read and classifies a miss against
-    // its durable removal receipt. Rejecting a changed row here would bypass
-    // that classification and could turn a lost runtime into generic success.
     return { outcome: "approved" };
   }
 

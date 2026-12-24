@@ -2592,7 +2592,6 @@ export const e2eRouter = router({
                 "runtime_stop",
                 "runtime_wake",
                 "db_repair",
-                "worktree_cleanup",
                 "task_data_purge",
                 "result_member_merge",
                 "provider_merge_reconcile",

@@ -27,10 +27,8 @@ import type { TaskState } from "@/lib/task-state/state";
 // ---------------------------------------------------------------------------
 
 export const taskEffectKindEnum = [
-  "worktree_cleanup",
   "pr_close",
   "task_data_purge",
-  "agent_session_purge",
   "repository_lineage_probe",
   "repository_mergeability_probe",
   "goal_cascade",
@@ -196,20 +194,6 @@ export const EFFECT_SEMANTICS = {
   },
   // Idempotent / reconcilable: re-running converges on the same world.
   pr_close: {
-    idempotent: true,
-    delivery: "reconciled",
-    retry: "free",
-    requiresRuntimeOwnerFences: false,
-    manualResolutions: [],
-  },
-  worktree_cleanup: {
-    idempotent: true,
-    delivery: "reconciled",
-    retry: "free",
-    requiresRuntimeOwnerFences: false,
-    manualResolutions: [],
-  },
-  agent_session_purge: {
     idempotent: true,
     delivery: "reconciled",
     retry: "free",

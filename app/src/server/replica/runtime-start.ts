@@ -13,7 +13,6 @@ import "@/server/engine/results/publication";
 import "@/server/engine/results/repository-lineage-probe";
 import "@/server/engine/session-export-dispatch";
 import "@/server/engine/workspace-clean";
-import "@/server/engine/worktree-cleanup";
 import "@/server/git/provider";
 import "@/server/git/remote-hook-dispatch";
 import "@/server/runtime/commands";
