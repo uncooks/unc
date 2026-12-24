@@ -1936,7 +1936,7 @@ test.describe("historical branch links — desktop lifecycle", () => {
   test("[real router] nothing asks on load or reload; an open travels alone beside a same-tick Fetch; null denies; retry asks again", async ({
     page,
   }) => {
-    const s = await scenario(page, seed);
+    const s = await scenario(page, seed, undefined, true);
     const pushed = await s.push("none", "a");
     const posts: { path: string; batched: boolean }[] = [];
     page.on("request", (request) => {
@@ -2002,6 +2002,7 @@ test.describe("historical branch links — desktop lifecycle", () => {
       slug: `other-${uniqueSuffix()}`,
       title: "Another task",
       content: "Elsewhere",
+      deliverable: "answer",
       requirePlanApproval: false,
     });
     const forge = await forgeRoutes(page.context());
@@ -2247,7 +2248,7 @@ test.describe("historical branch links — desktop lifecycle", () => {
   test("[real router] auth loss closes a pending open before the sign-in page loads", async ({
     page,
   }) => {
-    const s = await scenario(page, seed);
+    const s = await scenario(page, seed, undefined, true);
     await s.push("none", "a");
     const forge = await forgeRoutes(page.context());
     const hold = await holdResolver(page);

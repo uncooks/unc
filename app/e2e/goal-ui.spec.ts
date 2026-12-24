@@ -1,5 +1,5 @@
-import { gitLabWebhookRegistrationRequests } from "./helpers/gitlab-webhooks";
 import { fakeGitLabRuntimeResults } from "./helpers/fake-gitlab-runtime";
+import { REPOSITORY_BOUND_PROVISION_CAPABILITIES } from "@/server/runtime/protocol";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { test, expect, type Page, type Route } from "@playwright/test";
@@ -146,8 +146,13 @@ test.describe("Goals B5 — goal UI", () => {
     fakeRuntime = await connectFakeRuntime(client, origin, {
       name: `goal-ui-rt-${unique}`,
       ackCommands: true,
-      capabilities: [],
-      results: { ProviderOp: fakeGitLabRuntimeResults(fakeGitLab) },
+      capabilities: [...REPOSITORY_BOUND_PROVISION_CAPABILITIES],
+      results: {
+        ProviderOp: {
+          ...fakeGitLabRuntimeResults(fakeGitLab),
+          branch_rules: () => ({ ok: true, value: { requiresSignedCommits: false } }),
+        },
+      },
     });
     const project = await client.e2e.seedRepositoryProject.mutate({
       accountId: seed.organizationId,
@@ -198,8 +203,8 @@ test.describe("Goals B5 — goal UI", () => {
     // connected proves the child-workflow control falls back to runtime
     // capabilities and still renders inherited workflow role configs.
 
-    // A repo-less goal still presents operational progress and child state,
-    // but must not imply that a Git base branch exists or can be amended.
+    // A repo-less goal still presents operational progress, but must not imply
+    // that a Git base branch exists or can be amended.
     const repoLessProject = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `goalui-repoless-${uniqueSuffix()}`,
@@ -236,13 +241,8 @@ test.describe("Goals B5 — goal UI", () => {
       await expect(rightPanel).toBeVisible({ timeout: UI_TIMEOUT });
       await expect(rightPanel.getByText("Progress", { exact: true })).toBeVisible();
       await expect(rightPanel.getByText("67%", { exact: true })).toBeVisible();
-      await expect(rightPanel.getByRole("heading", { name: "Children" })).toBeVisible();
-      // The per-status count badges ("running 1", "completed 1") are gone:
-      // `45303c31` replaced them with the shared `SectionMoreRow` disclosure —
-      // open children as rows, the archived ones behind "<n> done". The child
-      // rows are titled `Child <number>` by `e2e.seedGoalWithChildren`.
-      await expect(rightPanel.getByText(/^Child \d+$/)).toHaveCount(1);
-      await expect(rightPanel.getByTestId("goal-children-more")).toContainText("1 done");
+      // Children need an attached repository, so this goal has none to list.
+      await expect(rightPanel.getByRole("heading", { name: "Children" })).toHaveCount(0);
       await expect(rightPanel.getByTestId("goal-base-branch-trigger")).toHaveCount(0);
       await expect(rightPanel.getByText("Base branch", { exact: true })).toHaveCount(0);
 
@@ -275,11 +275,8 @@ test.describe("Goals B5 — goal UI", () => {
   test.afterAll(async () => {
     try {
       await fakeRuntime?.close();
-      expect(fakeGitLab.requests).toEqual(
-        gitLabWebhookRegistrationRequests(
-          `${new URL(projectBaseURL()).origin}/api/webhooks/${projectId}`,
-        ),
-      );
+      // The fixture attaches the repository directly, so nothing here calls the forge.
+      expect(fakeGitLab.requests).toEqual([]);
       fakeGitLab.assertNoErrors();
     } finally {
       await fakeGitLab.close();
@@ -526,7 +523,7 @@ test.describe("Goals B5 — goal UI", () => {
       projectId,
       taskId: seeded.goalTaskId,
       prNumber: 4242,
-      prUrl: "https://github.com/torvalds/linux/pull/4242",
+      prUrl: `${fakeGitLab.repoUrl}/-/merge_requests/4242`,
       providerId: "4242",
       ciState: "passing",
     });
@@ -1087,8 +1084,12 @@ test.describe("Goals B5 — goal UI", () => {
     } finally {
       await readyRead.release();
     }
-    const tasks = await client.task.list.query({ projectId: id });
-    expect(tasks.map((task) => task.title)).toEqual(["preserved through refresh"]);
+    const [created, ...others] = await client.task.list.query({ projectId: id });
+    expect(others).toEqual([]);
+    if (!created) throw new Error("Quick create saved no task");
+    expect((await client.task.get.query({ projectId: id, id: created.id }))?.brief).toBe(
+      "preserved through refresh",
+    );
   });
 
   test("collab setup: one Subtasks row per project, each restricting only its own workflows", async ({
