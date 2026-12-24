@@ -3082,14 +3082,9 @@ export async function dispatchForkAgentSpawn(
 }
 
 /**
- * Await one dispatched fork's capture and finish its attempt.
- *
- * - Captured: clear the attempt marker, fenced on the exact live launch (no
- *   intentional stop, the incarnation `prepareAgentLaunch` installed). A miss
- *   means reconciliation or a stop finalized the attempt first; the fork is
- *   reported failed and that owner keeps the cleanup.
- * - Failed: end the exact attempt and queue removal under the owner locks.
- * - Stale: the generation moved under the dispatch; drop this attempt's marker.
+ * Finish the durable fork setup. Recorded capture proves success while the
+ * same task, runtime and generation still own the fork. Without capture,
+ * abandon a superseded launch or end the exact failed attempt with removal.
  */
 export async function settleForkAgentSpawn(
   db: AppDb,
@@ -3097,15 +3092,82 @@ export async function settleForkAgentSpawn(
 ): Promise<"spawned" | "stale" | "cancelled" | "paused" | "queued"> {
   const { fork, task, runtime: rt, attemptId } = inFlight.claim;
   const outcome = await inFlight.outcome;
-  const deferred = await forkSettlementDeferred(db, inFlight.claim);
-  if (deferred) return deferred;
-  const [attempt] = await db
-    .select({ state: forkSpawnAttempts.state })
-    .from(forkSpawnAttempts)
-    .where(eq(forkSpawnAttempts.attemptId, attemptId))
-    .limit(1);
-  if (attempt?.state === "superseded") return "spawned";
-  if (attempt?.state === "waiting_slot" || attempt?.state === "reissue_pending") return "queued";
+  const { value: capture } = await commitOptionalTaskCardMutation<
+    | "spawned"
+    | "cancelled"
+    | "paused"
+    | { attemptState: (typeof forkSpawnAttempts.$inferSelect)["state"] | undefined }
+  >(
+    db,
+    {
+      taskId: task.id,
+      projectId: task.projectId,
+      writerKind: "agent",
+      signals: [{ tag: "agentChanged" }],
+    },
+    async (tx) => {
+      const [owner] = await tx
+        .select({
+          id: agents.id,
+          runtimeId: agents.runtimeId,
+          executionGeneration: agents.executionGeneration,
+          intentionalStopAt: agents.intentionalStopAt,
+          forkCleanupAttemptId: agents.forkCleanupAttemptId,
+          turnIncarnationId: agents.turnIncarnationId,
+        })
+        .from(agents)
+        .where(and(eq(agents.id, fork.id), eq(agents.taskId, task.id)))
+        .for("update");
+      const held = await forkSettlementDeferred(tx, inFlight.claim);
+      if (held) return { changed: false, value: held };
+      const [attempt] = await tx
+        .select({ state: forkSpawnAttempts.state })
+        .from(forkSpawnAttempts)
+        .where(
+          and(
+            eq(forkSpawnAttempts.attemptId, attemptId),
+            eq(forkSpawnAttempts.agentId, fork.id),
+            eq(forkSpawnAttempts.taskId, task.id),
+            eq(forkSpawnAttempts.runtimeId, rt.id),
+            eq(forkSpawnAttempts.generation, fork.executionGeneration),
+            eq(forkSpawnAttempts.incarnation, inFlight.claim.spawnIncarnationId),
+          ),
+        )
+        .for("update");
+      if (
+        attempt?.state !== "captured" ||
+        !owner ||
+        owner.runtimeId !== rt.id ||
+        owner.executionGeneration !== fork.executionGeneration ||
+        owner.intentionalStopAt !== null
+      ) {
+        return {
+          changed: false,
+          value: { attemptState: attempt?.state },
+        };
+      }
+      if (owner.forkCleanupAttemptId === null) return { changed: false, value: "spawned" };
+      if (
+        owner.forkCleanupAttemptId !== attemptId ||
+        owner.turnIncarnationId !== inFlight.claim.spawnIncarnationId
+      ) {
+        return {
+          changed: false,
+          value: { attemptState: attempt.state },
+        };
+      }
+      await tx.update(agents).set({ forkCleanupAttemptId: null }).where(eq(agents.id, owner.id));
+      return { changed: true, value: "spawned" };
+    },
+  );
+  if (capture === "spawned") {
+    if (task.runtimeId !== rt.id) await pinTaskRuntime(db, task.id, rt.id);
+    return "spawned";
+  }
+  if (typeof capture === "string") return capture;
+  if (capture.attemptState === "superseded") return "spawned";
+  if (capture.attemptState === "waiting_slot" || capture.attemptState === "reissue_pending")
+    return "queued";
 
   if (outcome.kind === "stale") {
     return db.transaction(async (tx) => {
@@ -3132,65 +3194,7 @@ export async function settleForkAgentSpawn(
   }
 
   if (outcome.kind === "captured") {
-    const { value: settlement } = await commitOptionalTaskCardMutation(
-      db,
-      {
-        taskId: fork.taskId,
-        writerKind: "agent",
-        signals: [{ tag: "agentChanged" }],
-      },
-      async (tx) => {
-        const [owner] = await tx
-          .select({ marker: agents.forkCleanupAttemptId })
-          .from(agents)
-          .where(
-            and(
-              eq(agents.id, fork.id),
-              eq(agents.taskId, task.id),
-              eq(agents.runtimeId, rt.id),
-              eq(agents.executionGeneration, fork.executionGeneration),
-              eq(agents.turnIncarnationId, inFlight.claim.spawnIncarnationId),
-              isNull(agents.intentionalStopAt),
-            ),
-          )
-          .for("update");
-        const held = await forkSettlementDeferred(tx, inFlight.claim);
-        if (held) return { changed: false, value: held };
-        if (!owner || (owner.marker !== null && owner.marker !== attemptId))
-          return { changed: false, value: "obsolete" as const };
-        const [captured] = await tx
-          .select({ id: forkSpawnAttempts.attemptId })
-          .from(forkSpawnAttempts)
-          .where(
-            and(
-              eq(forkSpawnAttempts.attemptId, attemptId),
-              eq(forkSpawnAttempts.state, "captured"),
-            ),
-          )
-          .for("update");
-        if (!captured) return { changed: false, value: "obsolete" as const };
-        if (owner.marker === null) return { changed: false, value: "spawned" as const };
-        await tx.update(agents).set({ forkCleanupAttemptId: null }).where(eq(agents.id, fork.id));
-        return { changed: true, value: "spawned" as const };
-      },
-    );
-    if (settlement === "cancelled" || settlement === "paused") return settlement;
-    if (settlement === "obsolete") {
-      const [currentAttempt] = await db
-        .select({ state: forkSpawnAttempts.state })
-        .from(forkSpawnAttempts)
-        .where(eq(forkSpawnAttempts.attemptId, attemptId))
-        .limit(1);
-      if (currentAttempt?.state === "superseded") return "spawned";
-      throw new McpToolError("fork was stopped during setup");
-    }
-
-    // Runtime selection ends once the task starts. Persist the selected owner so
-    // every later fork remains fenced to the same runtime.
-    if (task.runtimeId !== rt.id) {
-      await pinTaskRuntime(db, task.id, rt.id);
-    }
-    return "spawned";
+    throw new McpToolError("fork was stopped during setup");
   }
 
   // A repository that nothing can clone or push leaves the same marker and
@@ -3237,7 +3241,7 @@ export async function settleForkAgentSpawn(
         .where(
           and(
             eq(forkSpawnAttempts.attemptId, attemptId),
-            inArray(forkSpawnAttempts.state, ["dispatching", "failed", "captured"]),
+            inArray(forkSpawnAttempts.state, ["dispatching", "failed"]),
           ),
         )
         .returning({ id: forkSpawnAttempts.attemptId });

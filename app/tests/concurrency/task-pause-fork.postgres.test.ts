@@ -7,6 +7,7 @@ import {
 import { removalHeld } from "@/server/engine/agent-data-removal-dispatch";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { resolveTaskState } from "@/server/task-state/resolve";
+import { CommandAckLostError } from "@/server/runtime/command-errors";
 import { must } from "../helpers/assert";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
 import { reconcileActiveAgents } from "@/server/task-state/seams/runtime-reconciliation";
@@ -33,6 +34,7 @@ import {
   todos,
 } from "@/server/db/schema";
 import { mcpForkAgent, recoverForkBatch } from "@/server/engine/plan";
+import { claimForkAgentSpawn, settleForkAgentSpawn } from "@/server/engine/lifecycle";
 import {
   pauseTaskExecution,
   resumeTaskExecution,
@@ -281,9 +283,11 @@ describePostgres("paused accepted fork ownership", () => {
     ).toEqual([]);
   });
 
-  it.each([true, false])(
-    "preserves a captured fork while its settlement waits (process reported=%s)",
-    async (reported) => {
+  it.each(["reported", "absent with retry scheduled", "absent and eligible to resume"])(
+    "preserves a captured fork while its settlement waits (%s)",
+    async (snapshot) => {
+      const reported = snapshot === "reported";
+      const resumes = snapshot === "absent and eligible to resume";
       const f = await fixture(0);
       await seed.db.update(runtimes).set({ maxAgents: null }).where(eq(runtimes.id, f.runtimeId));
       await seed.db.update(tasks).set({ runtimeId: null }).where(eq(tasks.id, f.taskId));
@@ -324,6 +328,15 @@ describePostgres("paused accepted fork ownership", () => {
         const owner = must(observed.fork, "captured fork");
         const prior = await dreamAgent(seed.db, owner.agentId);
         expect(prior).toMatchObject({ forkCleanupAttemptId: owner.attemptId, pid: null });
+        if (snapshot === "absent with retry scheduled") {
+          await seed.db
+            .update(agents)
+            .set({
+              retryNotBefore: new Date("2031-01-01T00:00:00.000Z"),
+              retryReason: "network",
+            })
+            .where(eq(agents.id, owner.agentId));
+        }
         expect(
           await reconcileActiveAgents(pauser.db, {
             runtimeId: f.runtimeId,
@@ -345,14 +358,28 @@ describePostgres("paused accepted fork ownership", () => {
             ),
           }),
         ).toMatchObject({ accepted: true });
-        expect(await dreamAgent(seed.db, owner.agentId)).toMatchObject({
+        const current = await dreamAgent(seed.db, owner.agentId);
+        expect(current).toMatchObject({
           forkCleanupAttemptId: null,
+          sessionId: prior.sessionId,
           executionGeneration: prior.executionGeneration,
-          turnIncarnationId: prior.turnIncarnationId,
           intentionalStopAt: null,
           state: reported ? "working" : "unknown",
           pid: reported ? 4321 : null,
         });
+        if (resumes) {
+          expect(current.turnIncarnationId).not.toBe(prior.turnIncarnationId);
+          const sends = vi
+            .mocked(sendRuntimeCommand)
+            .mock.calls.map(([, body]) => body)
+            .filter((body) => body.type === "SpawnAgent" && body.agentId === String(owner.agentId));
+          expect(sends).toMatchObject([
+            { forkFrom: { attemptId: owner.attemptId } },
+            { spawnIncarnationId: current.turnIncarnationId, sessionId: prior.sessionId },
+          ]);
+        } else {
+          expect(current.turnIncarnationId).toBe(prior.turnIncarnationId);
+        }
         expect(
           await seed.db
             .select()
@@ -484,6 +511,120 @@ describePostgres("paused accepted fork ownership", () => {
       ).toBe(false);
     },
   );
+
+  it("keeps a capacity-requeued fork when an earlier settlement reports stale", async () => {
+    const f = await fixture(1);
+    const waiting = must(f.attempts[0], "waiting fork");
+    const source = await dreamAgent(seed.db, f.sourceId);
+    await seed.db.update(runtimes).set({ maxAgents: null }).where(eq(runtimes.id, f.runtimeId));
+    const claim = await claimForkAgentSpawn(worker.db, {
+      forkAgentId: waiting.agentId,
+      source,
+      attempt: waiting,
+    });
+    if (claim === "stale") throw new Error("fork admission was superseded");
+    expect(claim.waitingForSlot).toBe(false);
+    const [admitted] = await seed.db
+      .select()
+      .from(forkSpawnAttempts)
+      .where(eq(forkSpawnAttempts.attemptId, claim.attemptId));
+    expect(admitted?.state).toBe("dispatching");
+
+    await seed.db.update(runtimes).set({ maxAgents: 1 }).where(eq(runtimes.id, f.runtimeId));
+    const requeued = await claimForkAgentSpawn(pauser.db, {
+      forkAgentId: waiting.agentId,
+      source,
+      attempt: must(admitted, "admitted fork"),
+    });
+    expect(requeued).toMatchObject({
+      waitingForSlot: true,
+      slotWaitMessage: "waiting for a free agent slot",
+      attemptId: claim.attemptId,
+      spawnIncarnationId: claim.spawnIncarnationId,
+    });
+    const attemptsBefore = await seed.db
+      .select()
+      .from(forkSpawnAttempts)
+      .where(eq(forkSpawnAttempts.agentId, waiting.agentId));
+    const ownerBefore = await dreamAgent(seed.db, waiting.agentId);
+    expect(attemptsBefore).toMatchObject([{ state: "waiting_slot" }]);
+    expect(ownerBefore.forkCleanupAttemptId).toBe(claim.attemptId);
+
+    await expect(
+      settleForkAgentSpawn(worker.db, { claim, outcome: Promise.resolve({ kind: "stale" }) }),
+    ).resolves.toBe("queued");
+
+    expect(
+      await seed.db
+        .select()
+        .from(forkSpawnAttempts)
+        .where(eq(forkSpawnAttempts.agentId, waiting.agentId)),
+    ).toEqual(attemptsBefore);
+    expect(await dreamAgent(seed.db, waiting.agentId)).toEqual(ownerBefore);
+    expect(
+      await seed.db
+        .select()
+        .from(agentDataRemovals)
+        .where(eq(agentDataRemovals.agentId, waiting.agentId)),
+    ).toEqual([]);
+  });
+
+  it("keeps a captured fork when the SpawnAgent answer is lost", async () => {
+    const f = await fixture(0);
+    await seed.db.update(runtimes).set({ maxAgents: null }).where(eq(runtimes.id, f.runtimeId));
+    await seed.db.update(tasks).set({ runtimeId: null }).where(eq(tasks.id, f.taskId));
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      const ack = await acceptRuntimeCommand(...args);
+      const body = args[1];
+      if (body.type === "SpawnAgent" && body.forkFrom) {
+        await completeForkContext(seed.db, f.runtimeId, {
+          attemptId: body.forkFrom.attemptId,
+          agentId: Number(body.agentId),
+        });
+        throw new CommandAckLostError({
+          runtimeId: f.runtimeId,
+          commandId: ack.commandId,
+          commandType: "SpawnAgent",
+          dispatchedAt: new Date(),
+          message: "runtime answer lost after capture",
+        });
+      }
+      return ack;
+    });
+    const result = await mcpForkAgent(
+      worker.db,
+      buildMcpSession(f, "coordinator", { requirePlanApproval: false }),
+      {
+        source_agent_id: must(f.worker, "fork source").wireName,
+        n: 1,
+        assignments: ["keep the captured fork"],
+      },
+    );
+    expect(result.forks).toMatchObject([{ status: "spawned" }]);
+    const [attempt] = await seed.db
+      .select()
+      .from(forkSpawnAttempts)
+      .where(eq(forkSpawnAttempts.taskId, f.taskId));
+    const retained = must(attempt, "captured attempt");
+    expect(retained).toMatchObject({ state: "captured", captureError: null });
+    expect(await dreamAgent(seed.db, retained.agentId)).toMatchObject({
+      forkCleanupAttemptId: null,
+      intentionalStopAt: null,
+      runtimeId: f.runtimeId,
+    });
+    expect(
+      await seed.db
+        .select()
+        .from(agentDataRemovals)
+        .where(eq(agentDataRemovals.agentId, retained.agentId)),
+    ).toEqual([]);
+    expect(
+      await seed.db
+        .select({ runtimeId: tasks.runtimeId })
+        .from(tasks)
+        .where(eq(tasks.id, f.taskId)),
+    ).toEqual([{ runtimeId: f.runtimeId }]);
+  });
 
   async function usage(f: Fixture) {
     return (
