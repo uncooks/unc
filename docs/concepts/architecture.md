@@ -25,7 +25,7 @@ Replies go back where the task came from, such as the Slack thread or the pull r
 
 ## Runtime
 
-The **runtime** is a Rust process that runs the agent CLIs. It keeps bare clones of your repositories, creates a git worktree for each agent, and pushes branches when the control plane tells it to. The clones, the worktrees, and the agent CLI logins live on the runtime's host.
+The **runtime** is a Rust process that runs the agent CLIs. It keeps bare clones of your repositories, creates a git worktree for each agent, and pushes branches when the control plane tells it to. The clones, worktrees, agent conversations, and CLI logins live on the runtime's host. The control plane records which agent files to remove; the runtime removes them without holding up task deletion. See [Clean up worktrees](/concepts/runtimes#clean-up-worktrees).
 
 The runtime connects to the control plane over a WebSocket at `/ws/runtime`. The control plane sends commands, such as start this agent or push this branch. The runtime reports back what its agents do.
 
