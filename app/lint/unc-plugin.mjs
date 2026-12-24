@@ -936,7 +936,7 @@ export const TASK_ENTITY_OWNER_WRITE_ALLOWLIST = [
 export const TASK_ENTITY_POSTHOC_PUBLICATION_ALLOWLIST = [
   {
     file: "src/server/engine/agent-execution-repo.ts",
-    maxCalls: 2,
+    maxCalls: 1,
     reason: "Post-hoc publication awaits task entity boundary migration.",
   },
   {
@@ -1061,7 +1061,7 @@ export const TASK_ENTITY_POSTHOC_PUBLICATION_ALLOWLIST = [
   },
   {
     file: "src/server/runtime/signals.ts",
-    maxCalls: 6,
+    maxCalls: 5,
     reason: "Post-hoc publication awaits task entity boundary migration.",
   },
   {

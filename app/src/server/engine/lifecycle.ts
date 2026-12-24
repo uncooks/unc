@@ -171,6 +171,7 @@ import {
   assertAgentDataRemovalCleared,
   agentDataLaunchDecision,
   isAgentDataRemovalPendingError,
+  requestAgentDataRemoval,
   removalPending,
 } from "./agent-data-removal";
 import {
@@ -255,7 +256,6 @@ import {
   failSpawnExecutionGeneration,
   insertSpawnFailureMarkerEvent,
   parkUnsentSpawnExecutionGeneration,
-  requireExecutionInvalidationTeardown,
   resolveNewAgentExecutionTarget,
   resolveStoredAgentExecutionTarget,
   assertSpawnGitExecution,
@@ -2978,7 +2978,6 @@ export async function dispatchForkAgentSpawn(
       generation: fork.executionGeneration,
       spawnIncarnationId: claim.spawnIncarnationId,
       snapshot: executionTarget.snapshot,
-      worktreePath: fork.worktreePath,
     });
     if (verification === "stale") {
       await rejectForkContext(db, captureOwner, "fork spawn was superseded");
@@ -3056,8 +3055,7 @@ export async function dispatchForkAgentSpawn(
  *   intentional stop, the incarnation `prepareAgentLaunch` installed). A miss
  *   means reconciliation or a stop finalized the attempt first; the fork is
  *   reported failed and that owner keeps the cleanup.
- * - Failed: mark the row errored with the marker kept and stop the incarnation
- *   the launch installed, read back from the cleanup write.
+ * - Failed: end the exact attempt and queue removal under the owner locks.
  * - Stale: the generation moved under the dispatch; drop this attempt's marker.
  */
 export async function settleForkAgentSpawn(
@@ -3086,6 +3084,16 @@ export async function settleForkAgentSpawn(
         .update(agents)
         .set({ forkCleanupAttemptId: null })
         .where(and(eq(agents.id, fork.id), eq(agents.forkCleanupAttemptId, attemptId)));
+      await tx
+        .update(forkSpawnAttempts)
+        .set({ state: "failed", dueAt: null, claimToken: null, claimUntil: null })
+        .where(
+          and(
+            eq(forkSpawnAttempts.attemptId, attemptId),
+            eq(forkSpawnAttempts.state, "dispatching"),
+          ),
+        );
+      await declareTaskEntitySources(tx, task.id, ["fork_spawn_attempts", "agents"]);
       return "stale" as const;
     });
   }
@@ -3152,7 +3160,7 @@ export async function settleForkAgentSpawn(
     ? { errorType: "spawn_failed" as const, message: outcome.error.message }
     : spawnFailureMarker(outcome.error);
   let markerEvent: Awaited<ReturnType<typeof insertSpawnFailureMarkerEvent>> | undefined;
-  const { value: stopIncarnation } = await commitOptionalTaskCardMutation(
+  const { value: failure } = await commitOptionalTaskCardMutation(
     db,
     {
       taskId: fork.taskId,
@@ -3160,148 +3168,78 @@ export async function settleForkAgentSpawn(
       signals: [{ tag: "agentChanged" }, { tag: "taskChanged" }],
     },
     async (tx) => {
-      const held = await forkSettlementDeferred(tx, inFlight.claim);
-      if (held) return { changed: false, value: held };
-      const rows = await tx
-        .update(agents)
-        .set({
-          ...endedSpawnReservationValues(),
-          state: "errored",
-          pid: null,
-          shutdownRequestedAt: new Date(),
-          ...clearResourceUsageOnProcessChange({ pid: null }),
-          intentionalStopAt: new Date(),
-          ...strandedRepairEpisodeValues({ intentionalStopAt: new Date() }),
-          stopReason: FORK_SETUP_FAILED_STOP_REASON,
-          forkCleanupAttemptId: attemptId,
-          ...(marker ? spawnFailureMarkerFields(marker) : {}),
-          ...stoppedAtFor("errored"),
-          ...runningTimeFor("errored"),
-        })
+      const [owner] = await tx
+        .select()
+        .from(agents)
         .where(
           and(
             eq(agents.id, fork.id),
+            eq(agents.taskId, task.id),
+            eq(agents.runtimeId, rt.id),
             eq(agents.executionGeneration, fork.executionGeneration),
             eq(agents.turnIncarnationId, inFlight.claim.spawnIncarnationId),
             eq(agents.forkCleanupAttemptId, attemptId),
           ),
         )
-        .returning({ turnIncarnationId: agents.turnIncarnationId });
-      const row = rows[0];
-      if (row && marker) markerEvent = await insertSpawnFailureMarkerEvent(tx, fork, marker);
-      return { changed: row !== undefined, value: row?.turnIncarnationId ?? null };
+        .for("update");
+      const held = await forkSettlementDeferred(tx, inFlight.claim);
+      if (held) return { changed: false, value: held };
+      if (!owner) return { changed: false, value: "obsolete" as const };
+      const [attempt] = await tx
+        .update(forkSpawnAttempts)
+        .set({
+          state: "failed",
+          captureError: outcome.error.message,
+          dueAt: null,
+          claimToken: null,
+          claimUntil: null,
+        })
+        .where(
+          and(
+            eq(forkSpawnAttempts.attemptId, attemptId),
+            inArray(forkSpawnAttempts.state, ["dispatching", "failed", "captured"]),
+          ),
+        )
+        .returning({ id: forkSpawnAttempts.attemptId });
+      if (!attempt) return { changed: false, value: "obsolete" as const };
+      const now = new Date();
+      await tx
+        .update(agents)
+        .set({
+          ...endedSpawnReservationValues(),
+          state: "errored",
+          pid: null,
+          shutdownRequestedAt: now,
+          ...clearResourceUsageOnProcessChange({ pid: null }),
+          intentionalStopAt: now,
+          ...strandedRepairEpisodeValues({ intentionalStopAt: now }),
+          stopReason: FORK_SETUP_FAILED_STOP_REASON,
+          forkCleanupAttemptId: null,
+          ...(marker ? spawnFailureMarkerFields(marker) : {}),
+          ...stoppedAtFor("errored"),
+          ...runningTimeFor("errored"),
+        })
+        .where(eq(agents.id, owner.id));
+      if (marker) markerEvent = await insertSpawnFailureMarkerEvent(tx, owner, marker);
+      await requestAgentDataRemoval(tx, [{ runtimeId: rt.id, agentId: owner.id, scope: "agent" }]);
+      await declareTaskEntitySources(tx, task.id, ["fork_spawn_attempts", "agents"]);
+      return { changed: true, value: "failed" as const };
     },
   );
-  if (stopIncarnation === "paused" || stopIncarnation === "cancelled") return stopIncarnation;
+  if (failure === "paused" || failure === "cancelled") return failure;
   if (markerEvent) await publishInsertedTaskEvent(db, markerEvent);
-  if (stopIncarnation === null) {
-    const [currentAttempt] = await db
+  if (failure === "obsolete") {
+    const [current] = await db
       .select({ state: forkSpawnAttempts.state })
       .from(forkSpawnAttempts)
-      .where(eq(forkSpawnAttempts.attemptId, attemptId))
-      .limit(1);
-    if (currentAttempt?.state === "superseded") return "spawned";
-  }
-  const deferredFailure = await db.transaction(async (tx) => {
-    await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, task.id)).for(TASK_ROW_LOCK);
-    await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, fork.id)).for("update");
-    const held = await forkSettlementDeferred(tx, inFlight.claim);
-    if (held) return held;
-    await tx
-      .update(forkSpawnAttempts)
-      .set({ state: "failed", captureError: outcome.error.message })
-      .where(
-        and(
-          eq(forkSpawnAttempts.attemptId, attemptId),
-          sql`${forkSpawnAttempts.state} IN ('dispatching', 'captured', 'reissue_pending', 'waiting_slot')`,
-        ),
-      );
-    await declareTaskEntitySources(tx, task.id, ["fork_spawn_attempts", "agents"]);
-    return null;
-  });
-  if (deferredFailure) return deferredFailure;
-  const cleanupAuthority = inFlight.claim.authority ?? authorityForRuntime(rt.id);
-  if (
-    !blockedByRemoval &&
-    stopIncarnation !== null &&
-    isRuntimeConnected(rt.id) &&
-    cleanupAuthority
-  ) {
-    await sendRuntimeCommand(
-      rt.id,
-      stopAgentCommand(
-        String(fork.id),
-        "fork context setup failed",
-        false,
-        fork.executionGeneration,
-        stopIncarnation,
-      ),
-      undefined,
-      cleanupAuthority,
-      undefined,
-      undefined,
-      forkFailureStopPolicy.fence(
-        { db, authority: cleanupAuthority },
-        {
-          taskId: task.id,
-          agentId: fork.id,
-          executionGeneration: fork.executionGeneration,
-          spawnIncarnationId: stopIncarnation,
-          attemptId,
-        },
-      ),
-    ).catch(() => undefined);
+      .where(eq(forkSpawnAttempts.attemptId, attemptId));
+    if (current?.state === "superseded") return "spawned";
+    if (current?.state === "waiting_slot" || current?.state === "reissue_pending") return "queued";
   }
   const held = await forkSettlementDeferred(db, inFlight.claim);
   if (held) return held;
   throw outcome.error;
 }
-
-const forkFailureStopPolicy = defineDispatchPolicy(
-  "fork-failure-stop",
-  z.object({
-    taskId: z.string(),
-    agentId: z.number().int(),
-    executionGeneration: z.number().int(),
-    spawnIncarnationId: z.string(),
-    attemptId: z.string(),
-  }),
-  async ({ db, authority }, args, dispatch) => {
-    await db.transaction(async (tx) => {
-      await authority.assertHeld(tx);
-      await tx
-        .select({ id: tasks.id })
-        .from(tasks)
-        .where(eq(tasks.id, args.taskId))
-        .for(TASK_ROW_LOCK);
-      const [agent] = await tx
-        .select()
-        .from(agents)
-        .where(eq(agents.id, args.agentId))
-        .for("update");
-      const [attempt] = await tx
-        .select({ state: forkSpawnAttempts.state })
-        .from(forkSpawnAttempts)
-        .where(eq(forkSpawnAttempts.attemptId, args.attemptId))
-        .for("update");
-      if (
-        !agent ||
-        agent.executionGeneration !== args.executionGeneration ||
-        agent.turnIncarnationId !== args.spawnIncarnationId ||
-        attempt?.state !== "failed" ||
-        (await readTaskExecutionPaused(tx, { taskId: args.taskId, agentId: args.agentId })) ||
-        (await findTaskPauseStop(tx, {
-          agentId: args.agentId,
-          runtimeId: agent.runtimeId ?? "",
-          executionGeneration: args.executionGeneration,
-          spawnIncarnationId: args.spawnIncarnationId,
-        }))
-      )
-        throw new TaskExecutionPausedBeforeDispatchError();
-      dispatch?.();
-    });
-  },
-);
 
 export async function memoryReviewRoutingContext(
   db: AppDb,
@@ -5266,7 +5204,7 @@ export async function respawnAgent(
 
   const loadPreparation = async (reader: AppDb, startingAgent: typeof agents.$inferSelect) => {
     const db = reader;
-    let agent = startingAgent;
+    const agent = startingAgent;
     const project = snapshot.project;
     if (!project) throw new McpToolError("project not found");
 
@@ -5290,7 +5228,15 @@ export async function respawnAgent(
         );
       if (agent.executionRepo?.kind === "git" && agent.executionRepo.legacyPark) throw err;
       if (!opts?.manual || !(err instanceof ExecutionRepoUnavailableError)) throw err;
-      agent = await requireExecutionInvalidationTeardown(db, agent);
+      if (agent.errorType !== EXECUTION_REPO_INVALIDATED || agent.pid !== null) throw err;
+      const runtimeId = agent.runtimeId;
+      if (runtimeId !== null) {
+        const removal = await db.transaction((tx) =>
+          agentDataLaunchDecision(tx, runtimeId, agent.id),
+        );
+        if (removal.kind !== "clear")
+          throw new AgentDataRemovalPendingError(removal.kind === "failed" ? removal.error : null);
+      }
       executionTarget = await resolveNewAgentExecutionTarget(
         db,
         project.id,
@@ -5962,7 +5908,6 @@ export async function respawnAgent(
       generation: spawnGeneration,
       spawnIncarnationId: preparedSpawnIncarnationId ?? undefined,
       snapshot: executionTarget.snapshot,
-      worktreePath: agent.worktreePath,
       authority: spawnAuthority ?? undefined,
     });
     if (verification === "stale") return "stale";

@@ -4,10 +4,7 @@ import {
   verifiedGitRepositorySchema,
   type VerifiedGitRepository,
 } from "@/server/git/verified-repository-owner";
-import {
-  EXECUTION_REPO_INVALIDATED,
-  readInvalidatedSessionOwner,
-} from "@/server/engine/agent-execution-repo";
+import { EXECUTION_REPO_INVALIDATED } from "@/server/engine/agent-execution-repo";
 import {
   purgeRepository,
   sessionPurgeAddressSchema,
@@ -37,10 +34,9 @@ import {
 } from "./workspace-deletion";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { wireCommandId } from "@/server/runtime/command-id";
-import { and, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import {
   agents,
-  events,
   type AgentExecutionRepo,
   tasks,
   uploads,
@@ -98,7 +94,7 @@ async function assertCleanupScope(
   taskId: string,
   scope: CleanupScope,
 ): Promise<void> {
-  if (scope.deletion && !(await workspaceDispatchAllowed(tx, taskId, undefined, scope.deletion)))
+  if (scope.deletion && !(await workspaceDispatchAllowed(tx, taskId, scope.deletion)))
     throw new CleanupAuthorityLostError();
   const [task] = await tx
     .select({ id: tasks.id })
@@ -297,142 +293,22 @@ export async function purgeTaskDataEffect(
     throw new Error("Session purge has an unresolved owning runtime");
 }
 
-type InvalidationChain = NonNullable<Awaited<ReturnType<typeof readInvalidatedSessionOwner>>>;
-
-/** Recover only a unique physical address under the invalidation already in force at closure. */
-async function matchesFrozenSession(
-  db: AppDbOrTx,
-  chain: InvalidationChain,
-  session: SessionPurgeAddress,
-  closure: TaskEffectRow | undefined,
-) {
-  if (chain.addresses.some((a) => samePurgeAddress(a, session))) return true;
-  if (
-    !closure ||
-    !session.worktreePath ||
-    session.executionGeneration !== undefined ||
-    session.spawnIncarnationId !== undefined ||
-    !chain.projectionMatches ||
-    (session.repoUrl !== null && !session.verifiedOwner) ||
-    (await recheckEffectExecution(db, closure)).outcome !== "approved"
-  )
-    return false;
-
-  const matches = chain.addresses.filter((a) =>
-    samePurgeAddress(a, {
-      ...session,
-      executionGeneration: a.executionGeneration,
-      spawnIncarnationId: a.spawnIncarnationId,
-    }),
-  );
-  if (new Set(matches.map((a) => a.executionGeneration)).size !== 1) return false;
-
-  // A later reconnect may supply a path witness, but not a new execution identity.
-  const stops = await db
-    .select({
-      runtimeId: taskEffects.runtimeId,
-      incarnation: taskEffects.spawnIncarnationId,
-      generation: taskEffects.executionGeneration,
-      fence: sql<string>`${taskEffects.payload}->'executionInvalidationCleanup'->>'supersedingExecutionGeneration'`,
-    })
-    .from(taskEffects)
-    .innerJoin(
-      events,
-      and(
-        eq(events.taskId, closure.taskId),
-        eq(events.id, closure.originKey.slice("lifecycle:".length)),
-        sql`${events.payload}->>'cycle' = ${String(closure.originCycle)}`,
-        sql`${taskEffects.createdAt} <= ${events.createdAt}`,
-      ),
-    )
-    .where(
-      and(
-        eq(taskEffects.taskId, closure.taskId),
-        eq(taskEffects.originCycle, closure.originCycle),
-        eq(taskEffects.effectKind, "runtime_stop"),
-        eq(taskEffects.agentId, String(session.agentId)),
-        eq(taskEffects.target, String(session.agentId)),
-        sql`${taskEffects.payload} ? 'executionInvalidationCleanup'`,
-      ),
-    )
-    .limit(33);
-  const generation = chain.supersedingExecutionGeneration;
-  return (
-    stops.length < 33 &&
-    stops.some((s) => s.generation === generation - 1) &&
-    stops.every(
-      (s) =>
-        s.runtimeId === chain.owner.runtimeId &&
-        s.incarnation === chain.owner.spawnIncarnationId &&
-        s.fence === String(generation) &&
-        (s.generation === generation - 1 || s.generation === generation),
-    )
-  );
-}
-
-async function frozenParent(db: AppDbOrTx, effect: TaskEffectRow, session: SessionPurgeAddress) {
-  const payload = EFFECT_INTENT_SPECS.agent_session_purge.payloadSchema.parse(effect.payload);
-  const rows = await db
-    .select()
-    .from(taskEffects)
-    .where(
-      and(
-        eq(taskEffects.taskId, effect.taskId),
-        eq(taskEffects.originCycle, effect.originCycle),
-        eq(taskEffects.effectKind, "task_data_purge"),
-      ),
-    )
-    .limit(2);
-  const parent = rows[0];
-  if (rows.length !== 1 || !parent || parent.id !== payload.parentEffectId) return undefined;
-  const owners = EFFECT_INTENT_SPECS.task_data_purge.payloadSchema
-    .parse(parent.payload)
-    .sessionOwners.filter((owner) => owner.agentId === session.agentId);
-  const owner = owners[0];
-  return owners.length === 1 &&
-    owner &&
-    owner.runtimeId === payload.runtimeId &&
-    samePurgeAddress(owner, session)
-    ? parent
-    : undefined;
-}
-
 async function invalidatedPurgeStatus(
-  db: ReturnType<typeof getDb> | Tx,
+  db: AppDbOrTx,
   effect: TaskEffectRow,
-  runtimeId: string,
   session: SessionPurgeAddress,
 ) {
-  const taskId = effect.taskId;
   const [agent] = await db
-    .select()
+    .select({ id: agents.id })
     .from(agents)
     .where(
       and(
-        eq(agents.taskId, taskId),
+        eq(agents.taskId, effect.taskId),
         eq(agents.id, session.agentId),
         eq(agents.errorType, EXECUTION_REPO_INVALIDATED),
       ),
     );
-  if (!agent) return "ordinary";
-  const chain = await readInvalidatedSessionOwner(db, agent);
-  if (
-    !chain ||
-    chain.owner.runtimeId !== runtimeId ||
-    !(await matchesFrozenSession(
-      db,
-      chain,
-      session,
-      session.executionGeneration === undefined
-        ? await frozenParent(db, effect, session)
-        : undefined,
-    ))
-  )
-    return "blocked";
-  if (chain.settled) return "settled";
-  return chain.effect.state === "pending" || chain.effect.state === "leased"
-    ? "waiting"
-    : "blocked";
+  return agent ? "settled" : "ordinary";
 }
 
 /** Retry metadata belongs to the entire runtime batch, never an individual member. */
@@ -446,8 +322,8 @@ export async function purgeHandedOff(db: AppDbOrTx, effect: TaskEffectRow) {
   )
     return false;
   for (const session of parsed.data.sessions) {
-    const status = await invalidatedPurgeStatus(db, effect, parsed.data.runtimeId, session);
-    if (status !== "settled" && status !== "waiting") return false;
+    const status = await invalidatedPurgeStatus(db, effect, session);
+    if (status !== "settled") return false;
   }
   return true;
 }
@@ -473,9 +349,7 @@ const sessionPurgePolicy = defineDispatchPolicy(
         .from(tasks)
         .where(eq(tasks.id, effect.taskId))
         .for(TASK_ROW_LOCK);
-      if (
-        (await invalidatedPurgeStatus(tx, effect, payload.runtimeId, args.session)) !== "ordinary"
-      )
+      if ((await invalidatedPurgeStatus(tx, effect, args.session)) !== "ordinary")
         throw new CleanupAuthorityLostError();
       const applicable = await recheckEffectExecution(tx, effect);
       const lease = await lockEffectLeaseForSend(tx as Tx, {
@@ -560,7 +434,6 @@ export async function purgeAgentSessionsEffect(
   if (!runtime) return { outcome: "compensated", error: "source_runtime_deleted" };
   const authority = authorityForRuntime(payload.runtimeId);
   const refused: number[] = [];
-  let awaitingTeardown = false;
   for (const session of payload.sessions) {
     const renewed = await renewLease(
       db,
@@ -568,16 +441,8 @@ export async function purgeAgentSessionsEffect(
       40,
     );
     if (renewed.outcome === "lost_lease") return { outcome: "lost_lease" };
-    const status = await invalidatedPurgeStatus(db, effect, payload.runtimeId, session);
+    const status = await invalidatedPurgeStatus(db, effect, session);
     if (status === "settled") continue;
-    if (status === "waiting") {
-      awaitingTeardown = true;
-      continue;
-    }
-    if (status === "blocked") {
-      refused.push(session.agentId);
-      continue;
-    }
     if (!authority || !isRuntimeConnected(payload.runtimeId))
       return { outcome: "retryable", error: "Owning runtime unavailable for session purge" };
     try {
@@ -592,12 +457,8 @@ export async function purgeAgentSessionsEffect(
       );
     } catch (error) {
       if (error instanceof Error && cleanupAuthorityLost(error)) {
-        const current = await invalidatedPurgeStatus(db, effect, payload.runtimeId, session);
+        const current = await invalidatedPurgeStatus(db, effect, session);
         if (current === "settled") continue;
-        if (current === "waiting") {
-          awaitingTeardown = true;
-          continue;
-        }
       }
       refused.push(session.agentId);
     }
@@ -607,10 +468,8 @@ export async function purgeAgentSessionsEffect(
       outcome: "retryable",
       error: `Session purge unresolved for agents: ${refused.join(", ")}`,
     };
-  // The stop owns this purge. Waiting for its receipt is not a failed purge attempt.
-  return awaitingTeardown
-    ? { outcome: "waiting", reason: "Awaiting execution invalidation teardown" }
-    : { outcome: "succeeded" };
+
+  return { outcome: "succeeded" };
 }
 
 /**
@@ -1463,43 +1322,6 @@ export async function cleanupTaskWorktreeEffect(
   return { outcome: "removed" };
 }
 
-const invalidatedPurgePolicy = defineDispatchPolicy(
-  "invalidated-session-purge",
-  z.strictObject({
-    taskId: z.string(),
-    runtimeId: z.string(),
-    address: sessionPurgeAddressSchema,
-    cleanupScope: cleanupScopeSchema,
-  }),
-  async ({ db, authority }, input, dispatch) => {
-    if (authority.runtimeId !== input.runtimeId) throw new CleanupAuthorityLostError();
-    const sent = await authority.runFenced(db, async (tx) => {
-      await assertCleanupScope(tx, input.taskId, input.cleanupScope);
-      const [current] = await tx
-        .select()
-        .from(agents)
-        .where(and(eq(agents.taskId, input.taskId), eq(agents.id, input.address.agentId)))
-        .for("share");
-      if (current?.errorType !== EXECUTION_REPO_INVALIDATED) throw new CleanupAuthorityLostError();
-      const resolved = await readInvalidatedSessionOwner(tx, current);
-      if (
-        !resolved?.settled ||
-        resolved.owner.runtimeId !== input.runtimeId ||
-        !samePurgeAddress(resolved.owner, input.address)
-      )
-        throw new CleanupAuthorityLostError();
-      if (
-        input.cleanupScope.deletion &&
-        !(await deletionLeaseLive(tx, input.cleanupScope.deletion))
-      )
-        throw new CleanupAuthorityLostError();
-      dispatch?.();
-      return true;
-    });
-    if (!sent) throw new CleanupAuthorityLostError();
-  },
-);
-
 export function hasPossibleWorkspace(agent: typeof agents.$inferSelect): boolean {
   return (
     agent.runtimeId !== null ||
@@ -1584,41 +1406,9 @@ async function cleanupPermanentTaskOwners(
     await opts.beforeCleanup?.();
     const frozenOwner = frozen.get(agent.id);
     frozen.delete(agent.id);
+    if (agent.errorType === EXECUTION_REPO_INVALIDATED) continue;
     if (!frozenOwner && !hasPossibleWorkspace(agent)) continue;
     try {
-      if (agent.errorType === EXECUTION_REPO_INVALIDATED) {
-        const original = await readInvalidatedSessionOwner(db, agent);
-        if (
-          !original?.settled ||
-          (frozenOwner &&
-            (frozenOwner.runtimeId !== original.owner.runtimeId ||
-              !(await matchesFrozenSession(db, original, frozenOwner, closures[0]))))
-        )
-          throw new Error("Invalidated session cleanup is unresolved");
-        const { runtimeId, ...address } = original.owner;
-        const authority = authorityForRuntime(runtimeId);
-        if (!authority || !isRuntimeConnected(runtimeId))
-          throw new Error("Owning runtime unavailable for invalidated session purge");
-        try {
-          await opts.beforeCleanup?.();
-        } catch {
-          throw new CleanupAuthorityLostError();
-        }
-        await sendRuntimeCommand(
-          runtimeId,
-          exactPurgeCommand(taskId, address),
-          undefined,
-          authority,
-          wireCommandId(permanentCommandBase(runtimeId, taskId, address), "purge-session"),
-          undefined,
-          invalidatedPurgePolicy.fence(
-            { db, authority },
-            { taskId, runtimeId, address, cleanupScope },
-          ),
-        );
-        continue;
-      }
-
       if (agent.runtimeId === null || !agent.turnIncarnationId)
         throw new Error("Permanent cleanup is missing an exact runtime execution");
       const address = frozenOwner ?? {
@@ -1701,21 +1491,6 @@ export async function cleanupProjectWorktrees(
         throw new CleanupAuthorityLostError();
       unresolved += 1;
     }
-  }
-  const linked = await db
-    .select({ agent: agents })
-    .from(agents)
-    .innerJoin(tasks, eq(tasks.id, agents.taskId))
-    .where(
-      and(
-        eq(agents.executionProjectId, projectId),
-        ne(tasks.projectId, projectId),
-        eq(agents.errorType, EXECUTION_REPO_INVALIDATED),
-      ),
-    );
-  for (const { agent } of linked) {
-    if (hasPossibleWorkspace(agent) && !(await readInvalidatedSessionOwner(db, agent))?.settled)
-      unresolved += 1;
   }
   if (unresolved > 0)
     throw new WorktreeCleanupPendingError(

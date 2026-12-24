@@ -1,5 +1,4 @@
 import { firstStartProvisionWaitAfterLeaseLoss } from "./first-start-provision-recovery";
-import { invalidationProgress } from "@/server/engine/agent-execution-repo";
 import { isLegacyFirstStartProvisionWait } from "./runtime-retry";
 import { emitEffectFailureNotice } from "@/server/engine/chat-failure-events";
 /** Database-clock recovery of expired generic effect leases. */
@@ -138,13 +137,6 @@ export async function sweepExpiredLeases(
         now,
         provisionWaitUntil,
       });
-    // A witness can join after the baseline StopAgent crossed its send fence.
-    // Only an explicit baseline stamp proves the joined command is unsent.
-    if (effect.effectKind === "runtime_stop" && effect.attemptState === "dispatched") {
-      const progress = invalidationProgress(effect);
-      if (progress?.witness && progress.dispatchedWitnessId === null)
-        return deferEffectForRuntime(tx, { effect, leaseToken: candidate.leaseToken, now });
-    }
     // A claimed attempt proves that dispatch never began. Dispatched reconciled
     // kinds require persisted owner evidence before classifying their outcome.
     const ownerEvidence =

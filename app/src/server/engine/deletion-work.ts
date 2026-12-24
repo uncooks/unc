@@ -1,10 +1,8 @@
-import { isDeepStrictEqual } from "node:util";
 import { tryLockCanvasTasksInTransaction } from "@/server/integrations/slack/canvas-lock";
 import { HardDeleteCleanupPending } from "./hard-delete";
 import { survivingForgeMutations } from "@/server/integrations/routing/mutations";
-import { and, eq, inArray, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
 import type { Tx } from "@/server/task-state/tx";
-import type { AppDb } from "@/server/db/client";
 import {
   agents,
   projects,
@@ -29,8 +27,7 @@ import { retireUnsent, transportGuard } from "./input-transport";
 import { failForgeAssignment } from "./pending-input-outbox";
 import {
   EXECUTION_REPO_INVALIDATED,
-  ensureExecutionInvalidationTeardown,
-  readInvalidatedSessionOwner,
+  invalidateLockedAgentExecutionTargets,
 } from "./agent-execution-repo";
 import { hasPossibleWorkspace } from "./worktree-cleanup";
 import type { Claim } from "./remote-deletion";
@@ -40,12 +37,10 @@ import { drainMachine, machineSettled } from "../integrations/forge/machine-dele
 async function linkedOwners(tx: Tx, ids: string[]) {
   if (!ids.length) return [];
   // Execution ownership is independent of the host task's pin and terminal phase.
-  const scope = or(
-    and(inArray(tasks.projectId, ids), eq(agents.errorType, EXECUTION_REPO_INVALIDATED)),
-    and(
-      notInArray(tasks.projectId, ids),
-      sql`(${inArray(agents.executionProjectId, ids)} or ${inArray(sql`${agents.executionRepo}->>'projectId'`, ids)})`,
-    ),
+  const scope = and(
+    notInArray(tasks.projectId, ids),
+    sql`${agents.errorType} IS DISTINCT FROM ${EXECUTION_REPO_INVALIDATED}`,
+    sql`(${inArray(agents.executionProjectId, ids)} or ${inArray(sql`${agents.executionRepo}->>'projectId'`, ids)})`,
   );
   const candidates = await tx
     .select({ taskId: tasks.id })
@@ -59,64 +54,12 @@ async function linkedOwners(tx: Tx, ids: string[]) {
     .select({ agent: agents })
     .from(agents)
     .innerJoin(tasks, eq(tasks.id, agents.taskId))
-    .where(scope)
+    .where(and(scope, inArray(tasks.id, [...new Set(candidates.map(({ taskId }) => taskId))])))
     .orderBy(agents.id)
     .for("no key update", { of: agents, noWait: true });
-  const pending = [];
-  for (const { agent } of rows) {
-    if (agent.executionRepo?.kind === "scratch") continue;
-    if (agent.workspaceCleanClaimId || agent.processUnconfirmedAt) {
-      pending.push(agent);
-      continue;
-    }
-    if (!hasPossibleWorkspace(agent)) continue;
-    if (!(await readInvalidatedSessionOwner(tx, agent))?.settled) pending.push(agent);
-  }
-  return pending;
-}
-
-export async function driveLinkedCleanup(
-  db: AppDb,
-  linked: Awaited<ReturnType<typeof linkedOwners>>,
-  check: (tx: Tx) => Promise<void>,
-  claim: Claim,
-) {
-  for (const agent of linked) {
-    if (agent.workspaceCleanClaimId) continue;
-    // The stop effect owns the captured execution after admission, never the task's other agents.
-    await ensureExecutionInvalidationTeardown(
-      db,
-      agent,
-      undefined,
-      async (tx) => {
-        await check(tx);
-        // Recheck the frozen workspace on both sides of the agent mutation.
-        // The second read is under the mutation's row lock.
-        const [current] = await tx
-          .select({
-            taskId: agents.taskId,
-            executionRepo: agents.executionRepo,
-            executionProjectId: agents.executionProjectId,
-            path: agents.worktreePath,
-            claim: agents.workspaceCleanClaimId,
-            cleanedAt: agents.workspaceCleanedAt,
-          })
-          .from(agents)
-          .where(eq(agents.id, agent.id));
-        if (
-          !current ||
-          current.taskId !== agent.taskId ||
-          current.claim ||
-          current.path !== agent.worktreePath ||
-          current.executionProjectId !== agent.executionProjectId ||
-          !isDeepStrictEqual(current.executionRepo, agent.executionRepo) ||
-          current.cleanedAt?.getTime() !== agent.workspaceCleanedAt?.getTime()
-        )
-          throw new HardDeleteCleanupPending();
-      },
-      { requestId: claim.requestId, token: claim.token },
-    );
-  }
+  return rows.flatMap(({ agent }) =>
+    agent.executionRepo?.kind !== "scratch" && hasPossibleWorkspace(agent) ? [agent] : [],
+  );
 }
 
 function stagedMutation(ref: { accountId: string; projectId: string; remoteId?: string }) {
@@ -322,7 +265,7 @@ export async function claimRepositoryWork(tx: Tx, claim: Claim) {
   await cancelInputs(tx, ids);
   await drainMachine(tx, claim.target.accountId, ids);
   await cancelIntake(tx, claim);
-  return linkedOwners(tx, ids);
+  await invalidateLockedAgentExecutionTargets(tx, await linkedOwners(tx, ids));
 }
 
 export async function repositoryWorkSettled(tx: Tx, { target }: Claim) {

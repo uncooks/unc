@@ -1291,7 +1291,6 @@ describePostgres("goal-child replacement concurrency", () => {
       ]);
       const dropped = reconcileActiveAgents(dropWriter.db, {
         ...reconciliation,
-        refireExecutionInvalidationFence: () => Promise.resolve(),
       });
       expect(await env.waitUntilBlocked(dropWriter)).toContain(stateHolder.pid);
       expect(await settleState(dropped)).toBe("pending");
@@ -1406,7 +1405,6 @@ describePostgres("goal-child replacement concurrency", () => {
       const reconciled = reconcileActiveAgents(reconciler.db, {
         ...reconciliation,
         signal,
-        refireExecutionInvalidationFence: () => Promise.resolve(),
       });
       void Promise.allSettled([reconciled]);
       expect(await env.waitUntilBlocked(reconciler)).toContain(publisher.pid);
@@ -1500,7 +1498,6 @@ describePostgres("goal-child replacement concurrency", () => {
       const reconciled = reconcileActiveAgents(reconciler.db, {
         ...reconciliation,
         signal,
-        refireExecutionInvalidationFence: () => Promise.resolve(),
       });
       void Promise.allSettled([reconciled]);
       expect(await env.waitUntilBlocked(reconciler)).toContain(publisher.pid);
@@ -1531,7 +1528,6 @@ describePostgres("goal-child replacement concurrency", () => {
       ]);
       const ordinaryReconnect = reconcileActiveAgents(reconciler.db, {
         ...reconciliation,
-        refireExecutionInvalidationFence: () => Promise.resolve(),
       });
       for (let poll = 0; poll < 100; poll += 1) {
         if ((await settleState(ordinaryReconnect)) !== "pending") break;

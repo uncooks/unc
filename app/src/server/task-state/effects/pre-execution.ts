@@ -296,21 +296,6 @@ function payloadNullableString(
   return typeof value === "string" ? { present: true, value } : { present: false };
 }
 
-function invalidationSupersedingGeneration(payload: TaskEffectRow["payload"]): number | null {
-  if (
-    typeof payload !== "object" ||
-    payload === null ||
-    !("executionInvalidationCleanup" in payload) ||
-    typeof payload.executionInvalidationCleanup !== "object" ||
-    payload.executionInvalidationCleanup === null ||
-    !("supersedingExecutionGeneration" in payload.executionInvalidationCleanup)
-  ) {
-    return null;
-  }
-  const value = payload.executionInvalidationCleanup.supersedingExecutionGeneration;
-  return typeof value === "number" && Number.isSafeInteger(value) ? value : null;
-}
-
 /** Bound on the facts a retry-resume effect may find after its origin. */
 const RETRY_RESUME_CHAIN_LIMIT = 32;
 
@@ -1061,18 +1046,10 @@ async function recheckEffectExecutionOnConnection(
     owner.goalAcceptanceFreezeStopConfirmedAt !== null &&
     owner.executionGeneration === effect.executionGeneration &&
     owner.turnIncarnationId === effect.spawnIncarnationId;
-  const invalidationGeneration = invalidationSupersedingGeneration(effect.payload);
-  const invalidationOwner =
-    effect.effectKind === "runtime_stop" &&
-    invalidationGeneration !== null &&
-    owner.executionGeneration === invalidationGeneration &&
-    owner.errorType === "execution_repo_invalidated" &&
-    owner.turnIncarnationId === effect.spawnIncarnationId;
   if (
     owner.executionGeneration !== effect.executionGeneration &&
     !recycleAlreadyConfirmed &&
-    !goalFreezeAlreadyConfirmed &&
-    !invalidationOwner
+    !goalFreezeAlreadyConfirmed
   ) {
     return rejected(
       "execution_generation",

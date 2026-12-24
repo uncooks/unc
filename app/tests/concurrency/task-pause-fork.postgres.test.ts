@@ -1,3 +1,6 @@
+import { executeDueWorkItem } from "@/server/scheduler/due-work";
+import { reconcileActiveAgents } from "@/server/task-state/seams/runtime-reconciliation";
+import { activeAgentsSignal } from "../helpers/runtime-signal";
 import { fixtureCodePin } from "../helpers/fixtures";
 import { jsonValueSchema } from "@/lib/json-value";
 import { and, eq, sql } from "drizzle-orm";
@@ -5,6 +8,7 @@ import { ulid } from "ulid";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { setTestDb, type AppDb } from "@/server/db/client";
 import {
+  agentDataRemovals,
   agents,
   events,
   forkSpawnAttempts,
@@ -53,7 +57,7 @@ import {
   restDreamAgents,
   reportDreamSpawned,
 } from "../helpers/idle-dream-wake";
-import { connectTestRuntime } from "../helpers/runtime-fixtures";
+import { connectTestRuntime, setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
 import {
   barrier,
@@ -130,6 +134,7 @@ describePostgres("paused accepted fork ownership", () => {
         ...f,
         sourceId: f.worker.id,
         attempts: [] as (typeof forkSpawnAttempts.$inferSelect)[],
+        authority,
       };
     const result = await mcpForkAgent(
       seed.db,
@@ -151,7 +156,7 @@ describePostgres("paused accepted fork ownership", () => {
       .orderBy(forkSpawnAttempts.demandAt, forkSpawnAttempts.demandOrderId);
     expect(attempts).toHaveLength(count);
     expect(await dreamWakeBlocksDelivery(seed.db, f.taskId, f.worker.id)).toBe(true);
-    return { ...f, sourceId: f.worker.id, attempts };
+    return { ...f, sourceId: f.worker.id, attempts, authority };
   }
   function command(f: Fixture, action: string) {
     return { taskId: f.taskId, userId: f.userId, commandId: `${action}:${ulid()}` };
@@ -166,6 +171,106 @@ describePostgres("paused accepted fork ownership", () => {
     if (!item) throw new Error("missing leased fork admission");
     return { job, item };
   }
+  it("settles a permanent fork failure only once when reconciliation races dispatch settlement", async () => {
+    const f = await fixture(1);
+    const { job, item } = await ready(f);
+    const errorRecorded = barrier();
+    const releaseAcknowledgement = barrier();
+    const streamEpoch = crypto.randomUUID();
+    await setRuntimeStateStream(seed.db, f.runtimeId, { epoch: streamEpoch, sequence: 0 });
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      const ack = await acceptRuntimeCommand(...args);
+      const body = args[1];
+      if (body.type === "SpawnAgent" && body.forkFrom) {
+        const input = {
+          attemptId: body.forkFrom.attemptId,
+          agentId: Number(body.agentId),
+          error: "session capture failed",
+        };
+        await completeForkContext(seed.db, f.runtimeId, input);
+        errorRecorded.release();
+        await releaseAcknowledgement.wait;
+      }
+      return ack;
+    });
+    const failure = executeDueWorkItem(job, item);
+    const captured = Promise.race([
+      errorRecorded.wait,
+      failure.then(() => {
+        throw new Error("fork admission completed before the dispatch barrier");
+      }),
+    ]);
+    try {
+      await captured;
+      const preFailure = await dreamAgent(seed.db, item.agentId);
+      const [attempt] = await seed.db
+        .select()
+        .from(forkSpawnAttempts)
+        .where(eq(forkSpawnAttempts.attemptId, item.attemptId));
+      expect(attempt).toMatchObject({
+        state: "dispatching",
+        captureError: "session capture failed",
+      });
+      expect(
+        await seed.db
+          .select()
+          .from(agentDataRemovals)
+          .where(eq(agentDataRemovals.agentId, item.agentId)),
+      ).toEqual([]);
+      expect(
+        await reconcileActiveAgents(pauser.db, {
+          runtimeId: f.runtimeId,
+          authority: f.authority,
+          signal: activeAgentsSignal(
+            [
+              {
+                agentId: String(item.agentId),
+                state: "working",
+                pid: 4242,
+                executionGeneration: preFailure.executionGeneration,
+                spawnIncarnationId: item.incarnation,
+              },
+            ],
+            f.authority.connectionId,
+            { streamEpoch, stateSequenceHighWater: 1 },
+          ),
+        }),
+      ).toMatchObject({ accepted: true });
+      expect(
+        await seed.db
+          .select()
+          .from(agentDataRemovals)
+          .where(eq(agentDataRemovals.agentId, item.agentId)),
+      ).toMatchObject([{ runtimeId: f.runtimeId, scope: "agent" }]);
+      expect(await dreamAgent(seed.db, item.agentId)).toMatchObject({
+        state: "errored",
+        pid: null,
+        forkCleanupAttemptId: null,
+      });
+      expect(
+        await seed.db
+          .select()
+          .from(forkSpawnAttempts)
+          .where(eq(forkSpawnAttempts.attemptId, item.attemptId)),
+      ).toMatchObject([{ state: "failed", dueAt: null, claimToken: null, claimUntil: null }]);
+    } finally {
+      releaseAcknowledgement.release();
+      await failure;
+    }
+    expect(
+      await seed.db
+        .select()
+        .from(agentDataRemovals)
+        .where(eq(agentDataRemovals.agentId, item.agentId)),
+    ).toHaveLength(1);
+    expect(
+      vi
+        .mocked(sendRuntimeCommand)
+        .mock.calls.map(([, body]) => body)
+        .filter((body) => body.type === "StopAgent" && body.agentId === String(item.agentId)),
+    ).toEqual([]);
+  });
+
   async function usage(f: Fixture) {
     return (
       await seed.db.execute<{ used: number }>(

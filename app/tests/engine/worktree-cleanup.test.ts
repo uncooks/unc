@@ -1,3 +1,4 @@
+import { agentDataRemovals } from "@/server/db/schema";
 import { DEFAULT_COMMAND_TIMEOUT_MS } from "@/server/runtime/command-timeouts";
 import { attachFixtureRepository } from "../helpers/fixtures";
 import { reclaimStoredFiles, storeTestBlob, storedBlobExists } from "../helpers/upload-storage";
@@ -428,75 +429,32 @@ describe("cleanupTaskWorktrees: per-agent immutable execution repository", () =>
 });
 
 describe("permanent session retirement", () => {
-  it("replays the original invalidated execution despite the superseding projection", async () => {
+  it("leaves a marked checkout to its durable removal during permanent cleanup", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s, runtimeId } = await cleanupFixture(db, {
         withWorker: false,
         coordinatorState: "errored",
       });
-      const agentId = String(s.coordinator.id);
-      const incarnation = crypto.randomUUID();
-      const path = "/repo/worktrees/legacy/1";
-      const repoUrl = "https://github.com/org/original";
       await db
         .update(agents)
         .set({
-          executionGeneration: 3,
-          turnIncarnationId: incarnation,
           errorType: "execution_repo_invalidated",
-          worktreePath: "",
-          sessionId: null,
+          executionGeneration: 3,
+          turnIncarnationId: crypto.randomUUID(),
+          worktreePath: "/repo/worktrees/retired",
         })
         .where(eq(agents.id, s.coordinator.id));
-      const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
-      if (!state) throw new Error("Missing task state");
-      const [effect] = await db
-        .insert(taskEffects)
-        .values({
-          id: ulid(),
-          taskId: s.taskId,
-          target: agentId,
-          effectKind: "runtime_stop",
-          state: "succeeded",
-          originCycle: state.cycle,
-          runtimeId,
-          agentId,
-          executionGeneration: 2,
-          spawnIncarnationId: incarnation,
-          payload: {
-            reason: "execution scope invalidated",
-            executionInvalidationCleanup: {
-              supersedingExecutionGeneration: 3,
-              worktreePath: path,
-              repoUrl,
-              purgeSession: true,
-            },
-          },
-        })
-        .returning();
-      if (!effect) throw new Error("Missing invalidation effect");
-      const send = vi.mocked(sendRuntimeCommand);
-      const deletion = () => cleanupTaskWorktrees(db, s.taskId, null, { purgeSessions: true });
-      await deletion();
-      await deletion();
-      expect(send.mock.calls.map((call) => call[1])).toEqual(
-        Array(2).fill({
-          type: "PurgeAgentSession",
-          agentId,
-          taskId: s.taskId,
-          repoUrl,
-          worktreePath: path,
-          expectedExecutionGeneration: 2,
-          expectedSpawnIncarnationId: incarnation,
-        }),
-      );
-      expect(send.mock.calls[0]?.[4]).toBe(send.mock.calls[1]?.[4]);
-      expect(send.mock.calls[0]?.[6]?.policy?.kind).toBe("invalidated-session-purge");
-      await db.delete(taskEffects).where(eq(taskEffects.id, effect.id));
-      send.mockClear();
-      await expect(deletion()).rejects.toThrow("unresolved");
-      expect(send).not.toHaveBeenCalled();
+      await db.insert(agentDataRemovals).values({
+        runtimeId,
+        agentId: s.coordinator.id,
+        scope: "agent",
+      });
+      await cleanupTaskWorktrees(db, s.taskId, null, { purgeSessions: true });
+      expect(vi.mocked(sendRuntimeCommand)).not.toHaveBeenCalled();
+      expect(await db.select().from(agentDataRemovals)).toMatchObject([
+        { runtimeId, agentId: s.coordinator.id, scope: "agent" },
+      ]);
     } finally {
       await destroyTestDatabase(pglite);
     }

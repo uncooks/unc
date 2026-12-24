@@ -1,4 +1,8 @@
-import { isAgentDataRemovalPendingError } from "./agent-data-removal";
+import {
+  isAgentDataRemovalPendingError,
+  requestAgentDataRemoval,
+  type RemovalRequest,
+} from "./agent-data-removal";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { dispatchValidatorRestartLoss } from "./manual-agent-replacement";
 import {
@@ -1982,16 +1986,18 @@ export async function failDeferredForkBatch(
       .for(TASK_ROW_LOCK);
     if (await readTaskExecutionPaused(tx, { taskId: effect.taskId, agentId: demand.agentId }))
       return "cancelled" as const;
+    const removals: RemovalRequest[] = [];
     if (demand.batchId) {
       const freshBatch = await readForkBatch(tx, demand.batchId);
       if (freshBatch?.batch.sourceAssignmentCancelled) return "cancelled" as const;
       const active = await tx
-        .select({ attempt: forkSpawnAttempts })
+        .select({ attempt: forkSpawnAttempts, runtimeId: agents.runtimeId })
         .from(forkSpawnAttempts)
         .innerJoin(
           agents,
           and(
             eq(agents.id, forkSpawnAttempts.agentId),
+            eq(agents.runtimeId, forkSpawnAttempts.runtimeId),
             eq(agents.executionGeneration, forkSpawnAttempts.generation),
             eq(agents.turnIncarnationId, forkSpawnAttempts.incarnation),
           ),
@@ -2005,16 +2011,25 @@ export async function failDeferredForkBatch(
         )
         .orderBy(agents.id)
         .for("update", { of: agents });
-      for (const { attempt } of active) {
+      for (const { attempt, runtimeId } of active) {
         await tx
           .update(forkSpawnAttempts)
-          .set({ state: "failed", captureError: error, dueAt: null })
+          .set({
+            state: "failed",
+            captureError: error,
+            dueAt: null,
+            claimToken: null,
+            claimUntil: null,
+          })
           .where(eq(forkSpawnAttempts.attemptId, attempt.attemptId));
         await tx
           .update(agents)
           .set({
             ...endedSpawnReservationValues(),
             state: "errored",
+            pid: null,
+            forkCleanupAttemptId: null,
+            ...clearResourceUsageOnProcessChange({ pid: null }),
             intentionalStopAt: dbNow(),
             stopReason: FORK_SETUP_FAILED_STOP_REASON,
             ...stoppedAtFor("errored"),
@@ -2027,7 +2042,10 @@ export async function failDeferredForkBatch(
               eq(agents.turnIncarnationId, attempt.incarnation),
             ),
           );
+        if (runtimeId !== null)
+          removals.push({ runtimeId, agentId: attempt.agentId, scope: "agent" });
       }
+      await requestAgentDataRemoval(tx, removals);
       if (active.length) {
         await declareTaskEntitySources(tx, effect.taskId, ["fork_spawn_attempts", "agents"]);
         if (runtimeId) await requestRuntimeSlotWake(tx, runtimeId);
@@ -2100,6 +2118,12 @@ export async function markForkSetupFailed(
     async (tx) => {
       if (await readTaskExecutionPaused(tx, { taskId, agentId: forkId }))
         return { changed: false, value: undefined };
+      const [owner] = await tx
+        .select({ runtimeId: agents.runtimeId })
+        .from(agents)
+        .where(and(eq(agents.id, forkId), eq(agents.taskId, taskId), eq(agents.state, "unknown")))
+        .for("update");
+      if (!owner) return { changed: false, value: undefined };
       const [cancelled] = await tx
         .select({ id: forkSpawnAttempts.attemptId })
         .from(forkSpawnAttempts)
@@ -2119,6 +2143,7 @@ export async function markForkSetupFailed(
         .set({
           ...endedSpawnReservationValues(),
           state: "errored",
+          forkCleanupAttemptId: null,
           pid: null,
           intentionalStopAt: new Date(),
           ...clearResourceUsageOnProcessChange({ pid: null }),
@@ -2130,6 +2155,10 @@ export async function markForkSetupFailed(
         })
         .where(and(eq(agents.id, forkId), eq(agents.state, "unknown")))
         .returning({ id: agents.id });
+      if (rows.length > 0 && owner.runtimeId !== null)
+        await requestAgentDataRemoval(tx, [
+          { runtimeId: owner.runtimeId, agentId: forkId, scope: "agent" },
+        ]);
       return { changed: rows.length > 0, value: undefined };
     },
   );

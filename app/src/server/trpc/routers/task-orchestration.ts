@@ -290,7 +290,6 @@ import {
 
 import {
   claimAgentRowWithFence,
-  requireExecutionInvalidationTeardown,
   EXECUTION_REPO_INVALIDATED,
   ExecutionRepoUnavailableError,
   TaskRuntimePinChangedError,
@@ -5039,11 +5038,7 @@ export const taskOrchestrationRouter = router({
       const agentRows = await ctx.db.select().from(agents).where(eq(agents.taskId, input.taskId));
       await resetConversationTestHooks.afterAgentRead?.();
       const resetIncarnations: { id: number; executionGeneration: number }[] = [];
-      for (const selectedAgent of agentRows) {
-        const agent =
-          selectedAgent.errorType === EXECUTION_REPO_INVALIDATED
-            ? await requireExecutionInvalidationTeardown(ctx.db, selectedAgent)
-            : selectedAgent;
+      for (const agent of agentRows) {
         // Preserve repository invalidation while clearing the transcript. The
         // exact generation/marker CAS rechecks concurrent invalidation and keeps
         // recovery behind normal execution-target validation. Unknown is set
@@ -5092,8 +5087,7 @@ export const taskOrchestrationRouter = router({
         // (`runtime/src/engine/mod.rs`) while the live process stayed up.
         const stopTarget = claim.updated ?? claim.observed;
         const before = claim.observed;
-        // Invalidated rows already sit at their superseding generation, which
-        // their teardown gate checks exactly; they are not bumped again.
+        // Repository invalidation already fenced this execution.
         if (claim.updated && !claim.invalidated) {
           resetIncarnations.push({
             id: claim.updated.id,
@@ -5102,7 +5096,12 @@ export const taskOrchestrationRouter = router({
         }
         const hadProcess =
           before.state !== "unknown" && before.state !== "errored" && before.pid != null;
-        if (hadProcess && stopTarget.runtimeId && isRuntimeConnected(stopTarget.runtimeId)) {
+        if (
+          !claim.invalidated &&
+          hadProcess &&
+          stopTarget.runtimeId &&
+          isRuntimeConnected(stopTarget.runtimeId)
+        ) {
           try {
             await executeStopAgent(stopTarget);
           } catch (err) {

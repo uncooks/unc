@@ -1,6 +1,5 @@
 import { sshPushExecutionSchema } from "./git-push-witness";
 import {
-  purgeRepositorySchema,
   sessionPurgeAddressSchema,
   sessionPurgeOwnerSchema,
 } from "@/server/engine/session-purge-owner";
@@ -249,14 +248,6 @@ const ordinaryRuntimeStopPayloadSchema = z
     validatorRecycleToken: z.string().min(1).optional(),
     goalAcceptanceFreezeToken: z.string().min(1).optional(),
     conversationRolloverId: z.string().min(1).optional(),
-    executionInvalidationCleanup: purgeRepositorySchema
-      .extend({
-        supersedingExecutionGeneration: z.number().int().positive(),
-        worktreePath: z.string(),
-        purgeSession: z.boolean(),
-        reconciliationWitnessId: z.string().min(1).optional(),
-      })
-      .optional(),
   })
   .strict();
 

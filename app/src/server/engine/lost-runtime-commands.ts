@@ -1,12 +1,6 @@
 import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
-import {
-  invalidationStopShouldResume,
-  stoppedRuntimeEvidenceSql,
-} from "@/server/task-state/effects/stop-journal";
-import {
-  rearmInvalidationStop,
-  settleLockedStopFromExit,
-} from "@/server/task-state/effects/settle-runtime-stop-exit";
+import { stoppedRuntimeEvidenceSql } from "@/server/task-state/effects/stop-journal";
+import { settleLockedStopFromExit } from "@/server/task-state/effects/settle-runtime-stop-exit";
 import { isTaskPauseStopPayload } from "@/server/runtime/task-pause";
 import {
   findTaskPauseStop,
@@ -411,7 +405,7 @@ export function lostRuntimeCommandCandidatesQuery(
             loss,
             runtimeInputRefusalPredicate(),
             confirmedRecycleContinuation(),
-            and(ambiguousRecycle, stoppedRuntimeEvidenceSql("either")),
+            and(ambiguousRecycle, stoppedRuntimeEvidenceSql()),
           ),
           processableLostCommand(),
         ),
@@ -465,7 +459,7 @@ export function lostRuntimeCommandCandidatesQuery(
             runtimeScope,
             ambiguousRecycle,
             sql`(${loss}) IS NOT TRUE`,
-            stoppedRuntimeEvidenceSql("either"),
+            stoppedRuntimeEvidenceSql(),
           ),
         ),
     )
@@ -843,8 +837,6 @@ async function settleLockedLostStopFromJournal(
     .for("update");
   if (!locked) return "skipped";
   if (await settleLockedStopFromExit(tx, locked)) return "settled";
-  if (await invalidationStopShouldResume(tx, locked.id))
-    return (await rearmInvalidationStop(tx, locked)) ? "settled" : "skipped";
   if (idleRest) return "skipped";
   const lost = await lockLostEffect(tx, locked.id, spawnIncarnationId);
   if (!lost) return "skipped";

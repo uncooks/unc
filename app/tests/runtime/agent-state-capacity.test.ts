@@ -360,7 +360,6 @@ describe("AgentStateChanged live-capacity integration", () => {
       ),
       authority: ctx.sessionAuthority,
       isSessionAuthoritative: () => true,
-      refireExecutionInvalidationFence: () => Promise.resolve(),
     });
 
     const reported = await db
@@ -399,7 +398,6 @@ describe("AgentStateChanged live-capacity integration", () => {
       }),
       authority: ctx.sessionAuthority,
       isSessionAuthoritative: () => true,
-      refireExecutionInvalidationFence: () => Promise.resolve(),
     });
 
     const [released] = await db.select().from(agents).where(eq(agents.id, stale.id));
