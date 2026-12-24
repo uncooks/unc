@@ -1,0 +1,1010 @@
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use uuid::Uuid;
+
+use super::{
+    file_executor, AgentId, ClaimedWorkspaces, Incomplete, RemovalDeadline, RuntimeEngine, Scope,
+};
+use crate::engine::{
+    agent_sessions::{RemovalMove, RemovalPath, RemovalRecord, RemovalRegistration, RemovalRoot},
+    CleanupRoots,
+};
+use crate::safe_remove::PinnedRoot;
+use crate::timing::{run_with_deadline, LOCAL_GIT_TIMEOUT};
+
+const MAX_BACKLINK_BYTES: u64 = 16 * 1024;
+const MAX_SNAPSHOT_CONFIG_BYTES: u64 = 1024 * 1024;
+
+impl RuntimeEngine {
+    pub(super) async fn move_agent_data(
+        &self,
+        agent: &AgentId,
+        scope: Scope,
+        workspace: &ClaimedWorkspaces,
+        deadline: RemovalDeadline,
+    ) -> Result<(), Incomplete> {
+        let (Some(roots), Some(records)) =
+            (self.cleanup_roots.clone(), self.conversation_records())
+        else {
+            return Ok(());
+        };
+        let open = {
+            let records = records.clone();
+            let id = agent.clone();
+            move_io(agent, deadline, "find open removal record", move || {
+                records.open_removal(&id)
+            })
+            .await?
+        };
+
+        // Keep exit and park evidence available until the checkout locator is saved.
+        self.settle_removal_service_records(agent, deadline).await?;
+
+        let (disk, removal_id, record) = {
+            let records = records.clone();
+            let roots = roots.clone();
+            let agent_id = agent.clone();
+            let checkouts = workspace.checkouts.clone();
+            move_io(agent, deadline, "record agent data moves", move || {
+                let (id, mut record) =
+                    open.unwrap_or_else(|| (Uuid::new_v4(), RemovalRecord::new(&agent_id)));
+                if scope == Scope::Agent {
+                    record.scope = Scope::Agent;
+                }
+                let providers = crate::agent_env::provider_homes();
+                let disk = MoveDisk::open(
+                    roots,
+                    record.scope,
+                    &providers.opencode_data.join("opencode"),
+                )?;
+                disk.discover_moves(id, &mut record, checkouts, deadline)?;
+                if record.scope == Scope::Checkout
+                    && record.moves.is_empty()
+                    && record.registrations.is_empty()
+                {
+                    return Ok((disk, None, record));
+                }
+                if record.scope == Scope::Agent {
+                    records.give_up_journal(id, &mut record)?;
+                } else {
+                    records.update_removal(id, Some(record.clone()), |current| {
+                        *current = record.clone();
+                        Ok(())
+                    })?;
+                }
+                Ok((disk, Some(id), record))
+            })
+            .await?
+        };
+        let Some(id) = removal_id else {
+            return Ok(());
+        };
+
+        let mut buckets = BTreeSet::new();
+        for entry in &record.moves {
+            if entry.source.root == RemovalRoot::Worktrees {
+                if let Some(bucket) = entry
+                    .source
+                    .path
+                    .components()
+                    .next()
+                    .and_then(|b| b.as_os_str().to_str())
+                {
+                    buckets.insert(bucket.to_owned());
+                }
+            }
+        }
+        buckets.extend(record.registrations.iter().map(|r| r.bucket.clone()));
+        let mut locks = Vec::new();
+        for bucket in buckets {
+            deadline.check(agent, "find repository lock")?;
+            locks.push(roots.repo_locks.try_lock_normalized(&bucket).await);
+        }
+        let full = record.scope == Scope::Agent;
+        let old_cutoff = record.cutoff_seconds;
+        let journal = record.released_journal;
+        {
+            let records = records.clone();
+            let agent_id = agent.clone();
+            move_io(
+                agent,
+                deadline,
+                "move agent data and unregister checkouts",
+                move || {
+                    disk.apply(id, &record, &locks, deadline)?;
+                    if let Some(epoch) = journal {
+                        records.journal_moved(&agent_id, epoch)?;
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+        }
+        if full {
+            let cutoff = if let Some(cutoff) = old_cutoff {
+                cutoff
+            } else {
+                let records = records.clone();
+                move_io(agent, deadline, "save search cutoff", move || {
+                    records.update_removal(id, None, |r| {
+                        Ok(r.schedule_search(chrono::Utc::now().timestamp_millis()))
+                    })
+                })
+                .await?
+            };
+            await_search_cutoff(agent, deadline, cutoff).await?;
+        }
+        move_io(agent, deadline, "close removal record", move || {
+            records.update_removal(id, None, |r| {
+                r.closed = true;
+                Ok(())
+            })
+        })
+        .await
+    }
+}
+
+async fn await_search_cutoff(
+    agent: &AgentId,
+    deadline: RemovalDeadline,
+    cutoff: i64,
+) -> Result<(), Incomplete> {
+    loop {
+        deadline.check(agent, "wait for conversation search cutoff")?;
+        let remain = cutoff
+            .saturating_mul(1_000)
+            .saturating_sub(chrono::Utc::now().timestamp_millis());
+        if remain <= 0 {
+            return Ok(());
+        }
+        let until = tokio::time::Instant::now() + Duration::from_millis(remain as u64);
+        tokio::time::sleep_until(until.min(deadline.0)).await;
+    }
+}
+
+async fn move_io<T: Send + 'static>(
+    agent: &AgentId,
+    deadline: RemovalDeadline,
+    phase: &'static str,
+    job: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, Incomplete> {
+    deadline.check(agent, phase)?;
+    let result = file_executor()
+        .run(move || {
+            check_time(deadline)?;
+            job()
+        })
+        .await
+        .map_err(io::Error::other)
+        .and_then(|result| result);
+    result.map_err(|error| {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            tracing::debug!(agent_id = %agent, phase, %error, "agent removal is busy");
+            Incomplete::Busy
+        } else if error.kind() == io::ErrorKind::TimedOut {
+            tracing::error!(agent_id = %agent, phase, %error, "agent removal deadline elapsed");
+            Incomplete::Busy
+        } else {
+            tracing::error!(agent_id = %agent, phase, %error, "could not move agent data");
+            Incomplete::Blocked("The runtime could not move the agent's files.")
+        }
+    })
+}
+
+fn check_time(deadline: RemovalDeadline) -> io::Result<()> {
+    if tokio::time::Instant::now() >= deadline.0 {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct MoveDisk {
+    roots: CleanupRoots,
+    opencode: Option<PinnedRoot>,
+}
+
+impl MoveDisk {
+    fn open(roots: CleanupRoots, scope: Scope, opencode: &Path) -> io::Result<Self> {
+        let opencode = if scope == Scope::Agent {
+            optional(PinnedRoot::admit(opencode, false))?
+        } else {
+            None
+        };
+        Ok(Self { roots, opencode })
+    }
+
+    fn discover_moves(
+        &self,
+        id: Uuid,
+        record: &mut RemovalRecord,
+        checkouts: Vec<PathBuf>,
+        deadline: RemovalDeadline,
+    ) -> io::Result<()> {
+        let agent = record.agent_id.clone();
+        let leaf = Path::new(&agent);
+        for (root, path) in [(RemovalRoot::Agents, leaf), (RemovalRoot::Runtime, leaf)] {
+            self.add_if_present(
+                id,
+                record,
+                RemovalPath {
+                    root,
+                    path: path.into(),
+                },
+                deadline,
+            )?;
+        }
+        for checkout in checkouts {
+            let relative = checkout
+                .strip_prefix(self.roots.worktrees.path())
+                .map_err(io::Error::other)?;
+            self.add_if_present(
+                id,
+                record,
+                RemovalPath {
+                    root: RemovalRoot::Worktrees,
+                    path: relative.into(),
+                },
+                deadline,
+            )?;
+        }
+        if record.scope == Scope::Agent {
+            self.add_if_present(
+                id,
+                record,
+                RemovalPath {
+                    root: RemovalRoot::Runtime,
+                    path: Path::new(".sessions").join(leaf),
+                },
+                deadline,
+            )?;
+            for path in self.snapshot_stores(&agent, deadline)? {
+                self.add_if_present(
+                    id,
+                    record,
+                    RemovalPath {
+                        root: RemovalRoot::OpenCode,
+                        path,
+                    },
+                    deadline,
+                )?;
+            }
+        }
+        for registration in self.registrations(&agent, deadline)? {
+            if !record.registrations.contains(&registration) {
+                record.registrations.push(registration);
+            }
+        }
+        Ok(())
+    }
+
+    fn add_if_present(
+        &self,
+        id: Uuid,
+        record: &mut RemovalRecord,
+        source: RemovalPath,
+        deadline: RemovalDeadline,
+    ) -> io::Result<()> {
+        check_time(deadline)?;
+        if !self.exists(&source)? {
+            return Ok(());
+        }
+        for prior in record
+            .moves
+            .iter()
+            .rev()
+            .filter(|entry| entry.source == source)
+        {
+            if !self.exists(&prior.target)? {
+                return Ok(());
+            }
+        }
+        let (root, folder) = if source.root == RemovalRoot::OpenCode {
+            (RemovalRoot::OpenCode, ".unc-trash")
+        } else {
+            (RemovalRoot::Runtime, ".trash")
+        };
+        let path = Path::new(folder)
+            .join(id.to_string())
+            .join(format!("move-{}", record.moves.len()));
+        record.moves.push(RemovalMove {
+            source,
+            target: RemovalPath { root, path },
+        });
+        // A newly observed source belongs to this removal and needs a fresh cutoff.
+        record.cutoff_seconds = None;
+        Ok(())
+    }
+
+    fn root(&self, root: RemovalRoot) -> io::Result<&PinnedRoot> {
+        match root {
+            RemovalRoot::Worktrees => Ok(&self.roots.worktrees),
+            RemovalRoot::Agents => Ok(&self.roots.agents),
+            RemovalRoot::Runtime => Ok(&self.roots.runtime_private),
+            RemovalRoot::OpenCode => self.opencode.as_ref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "OpenCode data root is absent")
+            }),
+        }
+    }
+
+    fn exists(&self, entry: &RemovalPath) -> io::Result<bool> {
+        let (parent, name) = parent_and_name(&entry.path)?;
+        let Some(parent) = optional(self.root(entry.root).and_then(|root| child(root, parent)))?
+        else {
+            return Ok(false);
+        };
+        Ok(optional(fs::symlink_metadata(parent.descriptor_path().join(name)))?.is_some())
+    }
+
+    fn apply(
+        &self,
+        id: Uuid,
+        record: &RemovalRecord,
+        locks: &[Arc<tokio::sync::Mutex<()>>],
+        deadline: RemovalDeadline,
+    ) -> io::Result<()> {
+        let _guards = locks
+            .iter()
+            .cloned()
+            .map(|lock| {
+                lock.try_lock_owned()
+                    .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "repository is busy"))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        for (index, entry) in record.moves.iter().enumerate() {
+            check_time(deadline)?;
+            self.validate_source(record, &entry.source)?;
+            self.move_entry(id, index, entry)?;
+        }
+        for registration in &record.registrations {
+            check_time(deadline)?;
+            if registration.name.components().count() != 1
+                || !matches!(
+                    registration.name.components().next(),
+                    Some(Component::Normal(_))
+                )
+                || !self.owns_checkout(&record.agent_id, &registration.checkout)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid Git registration in removal record",
+                ));
+            }
+            self.unregister(registration)?;
+        }
+        for entry in &record.moves {
+            check_time(deadline)?;
+            if self.exists(&entry.source)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "new data appeared at a removal source",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_source(&self, record: &RemovalRecord, source: &RemovalPath) -> io::Result<()> {
+        parent_and_name(&source.path)?;
+        let leaf = Path::new(&record.agent_id);
+        let valid = match source.root {
+            RemovalRoot::Agents => source.path == leaf,
+            RemovalRoot::Runtime => {
+                source.path == leaf
+                    || (record.scope == Scope::Agent
+                        && source.path == Path::new(".sessions").join(leaf))
+            }
+            RemovalRoot::Worktrees => {
+                source.path.components().count() == 2
+                    && source.path.file_name() == Some(leaf.as_os_str())
+            }
+            RemovalRoot::OpenCode => {
+                record.scope == Scope::Agent
+                    && source.path.starts_with("snapshot")
+                    && source.path.components().count() == 3
+            }
+        };
+        if !valid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid removal source",
+            ));
+        }
+        Ok(())
+    }
+
+    fn move_entry(&self, id: Uuid, index: usize, entry: &RemovalMove) -> io::Result<()> {
+        let (expected_root, expected_dir) = if entry.source.root == RemovalRoot::OpenCode {
+            (RemovalRoot::OpenCode, ".unc-trash")
+        } else {
+            (RemovalRoot::Runtime, ".trash")
+        };
+        if entry.target.root != expected_root
+            || entry.target.path
+                != Path::new(expected_dir)
+                    .join(id.to_string())
+                    .join(format!("move-{index}"))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid removal move target",
+            ));
+        }
+        let (source_dir, source_name) = parent_and_name(&entry.source.path)?;
+        let source_root = self.root(entry.source.root)?;
+        let source = optional(child(source_root, source_dir))?;
+        let found = match &source {
+            Some(source) => optional(fs::symlink_metadata(
+                source.descriptor_path().join(source_name),
+            ))?
+            .is_some(),
+            None => false,
+        };
+        let (target_dir, target_name) = parent_and_name(&entry.target.path)?;
+        let target_root = self.root(expected_root)?;
+        let target = if found || self.exists(&entry.target)? {
+            let trash = target_root.child(Path::new(expected_dir), true)?;
+            let target = target_root.child(target_dir, true)?;
+            target_root.sync_directory()?;
+            trash.sync_directory()?;
+            target
+        } else {
+            return Ok(());
+        };
+        if found
+            && optional(fs::symlink_metadata(
+                target.descriptor_path().join(target_name),
+            ))?
+            .is_none()
+        {
+            source
+                .as_ref()
+                .unwrap()
+                .move_entry_to(source_name, &target, target_name)
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!(
+                            "rename {} into {}: {error}",
+                            source_root.path().join(&entry.source.path).display(),
+                            target_root.path().join(&entry.target.path).display()
+                        ),
+                    )
+                })?;
+        }
+        // Repeat both syncs even when the rename is already visible.
+        target.sync_directory()?;
+        if let Some(parent) = source {
+            parent.sync_directory()?;
+        }
+        Ok(())
+    }
+
+    fn registrations(
+        &self,
+        agent: &str,
+        deadline: RemovalDeadline,
+    ) -> io::Result<Vec<RemovalRegistration>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(self.roots.repos.descriptor_path())? {
+            check_time(deadline)?;
+            let entry = entry?;
+            let os_name = entry.file_name();
+            let Some(bucket) = os_name
+                .to_str()
+                .and_then(|s| s.strip_suffix(".git"))
+                .filter(|s| super::super::is_safe_filename(s))
+            else {
+                continue;
+            };
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let Some(bare) = self.roots.repo_store.bare(bucket)? else {
+                continue;
+            };
+            let Some(registrations) = optional(bare.child(Path::new("worktrees"), false))? else {
+                continue;
+            };
+            for entry in fs::read_dir(registrations.descriptor_path())? {
+                check_time(deadline)?;
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let name = PathBuf::from(entry.file_name());
+                let Some(dir) = optional(registrations.child(&name, false))? else {
+                    continue;
+                };
+                let Some(checkout) = registration_checkout(&dir)? else {
+                    continue;
+                };
+                if self.owns_checkout(agent, &checkout) {
+                    found.push(RemovalRegistration {
+                        bucket: bucket.into(),
+                        name,
+                        checkout,
+                        identity: dir.identity()?,
+                    });
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn owns_checkout(&self, agent: &str, checkout: &Path) -> bool {
+        let Some(relative) = checkout.strip_prefix(self.roots.repos.path()).ok() else {
+            return false;
+        };
+        let mut parts = relative.components();
+        match parts.next().map(|c| c.as_os_str().to_str()) {
+            Some(Some("worktrees")) => {
+                parts.next().is_some()
+                    && parts.next().is_some_and(|p| p.as_os_str() == agent)
+                    && parts.next().is_none()
+            }
+            Some(Some("agents")) => {
+                parts.next().is_some_and(|p| p.as_os_str() == agent)
+                    && parts.next().is_some_and(|p| p.as_os_str() == "scratch")
+            }
+            _ => false,
+        }
+    }
+
+    fn unregister(&self, registration: &RemovalRegistration) -> io::Result<()> {
+        let Some(bare) = self.roots.repo_store.bare(&registration.bucket)? else {
+            return Ok(());
+        };
+        let Some(root) = optional(bare.child(Path::new("worktrees"), false))? else {
+            return Ok(());
+        };
+        if let Some(dir) = optional(root.child(&registration.name, false))? {
+            if dir.identity()? == registration.identity
+                && registration_checkout(&dir)?.as_ref() == Some(&registration.checkout)
+            {
+                root.remove_private_dir_if_identity(&registration.name, registration.identity)?;
+            }
+        }
+        if root.directory_identity(&registration.name)? == Some(registration.identity) {
+            return Err(io::Error::other(format!(
+                "Git registration still present: {}",
+                root.path().join(&registration.name).display()
+            )));
+        }
+        root.sync_directory()
+    }
+
+    fn snapshot_stores(&self, agent: &str, deadline: RemovalDeadline) -> io::Result<Vec<PathBuf>> {
+        let Some(opencode) = &self.opencode else {
+            return Ok(Vec::new());
+        };
+        let Some(snapshots) = optional(opencode.child(Path::new("snapshot"), false))? else {
+            return Ok(Vec::new());
+        };
+        let mut found = Vec::new();
+        for project in fs::read_dir(snapshots.descriptor_path())? {
+            check_time(deadline)?;
+            let project = project?;
+            if !project.file_type()?.is_dir() {
+                continue;
+            }
+            let name = PathBuf::from(project.file_name());
+            let Some(project) = optional(snapshots.child(&name, false))? else {
+                continue;
+            };
+            for store in fs::read_dir(project.descriptor_path())? {
+                check_time(deadline)?;
+                let store = store?;
+                if !store.file_type()?.is_dir() {
+                    continue;
+                }
+                let leaf = PathBuf::from(store.file_name());
+                let Some(store) = optional(project.child(&leaf, false))? else {
+                    continue;
+                };
+                if let Some(checkout) = snapshot_worktree(&store, deadline)? {
+                    if self.owns_checkout(agent, &checkout) {
+                        found.push(Path::new("snapshot").join(&name).join(leaf));
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+}
+
+fn parent_and_name(path: &Path) -> io::Result<(&Path, &OsStr)> {
+    if !path.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid relative move path",
+        ));
+    }
+    path.parent()
+        .zip(path.file_name())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "move path has no leaf"))
+}
+
+fn child(root: &PinnedRoot, path: &Path) -> io::Result<PinnedRoot> {
+    if path.as_os_str().is_empty() {
+        Ok(root.clone())
+    } else {
+        root.child(path, false)
+    }
+}
+
+fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+/// A backlink (absolute or relative to its registration) must name a .git file.
+fn registration_checkout(dir: &PinnedRoot) -> io::Result<Option<PathBuf>> {
+    let Some(file) = optional(dir.open_regular(Path::new("gitdir")))? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_BACKLINK_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BACKLINK_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Git registration backlink is too long",
+        ));
+    }
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let path = dir.path().join(OsStr::from_bytes(bytes));
+    if path.file_name() != Some(OsStr::new(".git")) {
+        return Ok(None);
+    }
+    Ok(path.parent().map(lexical_path))
+}
+
+fn snapshot_worktree(store: &PinnedRoot, deadline: RemovalDeadline) -> io::Result<Option<PathBuf>> {
+    let Some(config) = optional(store.open_regular(Path::new("config")))? else {
+        return Ok(None);
+    };
+    if config.metadata()?.len() > MAX_SNAPSHOT_CONFIG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "OpenCode snapshot config is too large",
+        ));
+    }
+    check_time(deadline)?;
+    let output = run_with_deadline(
+        Command::new("git")
+            .args([
+                "config",
+                "--no-includes",
+                "--file",
+                "-",
+                "--get",
+                "core.worktree",
+            ])
+            .stdin(Stdio::from(config))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+        LOCAL_GIT_TIMEOUT.min(
+            deadline
+                .0
+                .saturating_duration_since(tokio::time::Instant::now()),
+        ),
+    )?;
+    match output.status.code() {
+        Some(0) => {
+            let bytes = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+            let path = Path::new(OsStr::from_bytes(bytes));
+            Ok((!bytes.is_empty()).then(|| lexical_path(&store.path().join(path))))
+        }
+        Some(1) => Ok(None),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid OpenCode snapshot config at {}",
+                store.path().display()
+            ),
+        )),
+    }
+}
+
+fn lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            _ => out.push(part),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{engine::agent_sessions::Provider, types::Command as RuntimeCommand};
+
+    fn fixture() -> (tempfile::TempDir, RuntimeEngine) {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = RuntimeEngine::new().with_repos_dir(Some(dir.path().join("repos")));
+        engine
+            .conversation_records()
+            .unwrap()
+            .import_legacy(&[])
+            .unwrap();
+        (dir, engine)
+    }
+
+    fn deadline() -> RemovalDeadline {
+        RemovalDeadline(tokio::time::Instant::now() + super::super::REMOVAL_TIME_LIMIT)
+    }
+
+    #[tokio::test]
+    async fn both_scopes_wait_for_legacy_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let repos = dir.path().join("repos");
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
+        let files = repos.join("agents/123");
+        fs::create_dir(&files).unwrap();
+        let agent = AgentId::new("123");
+        for scope in [Scope::Checkout, Scope::Agent] {
+            let result = engine.remove_agent_data(agent.clone(), scope).await;
+            assert_eq!(
+                result,
+                serde_json::json!({"done": false, "retrySoon": true})
+            );
+            assert!(files.is_dir());
+            assert!(engine
+                .conversation_records()
+                .unwrap()
+                .removal_records()
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn open_checkout_record_resumes_and_upgrades_after_a_partial_move() {
+        let (dir, engine) = fixture();
+        let repos = dir.path().join("repos");
+        let agent = AgentId::new("123");
+        let checkout = repos.join("worktrees/store/123");
+        let private = repos.join("runtime/123");
+        let artifacts = repos.join("agents/123");
+        for path in [&checkout, &private, &artifacts] {
+            fs::create_dir_all(path).unwrap();
+            fs::write(path.join("marker"), "first").unwrap();
+        }
+        let roots = engine.cleanup_roots.clone().unwrap();
+        let records = engine.conversation_records().unwrap();
+        records
+            .started(&agent, Provider::Claude, "kept", true, None)
+            .await
+            .unwrap();
+        let disk = MoveDisk::open(roots, Scope::Checkout, dir.path()).unwrap();
+        let id = Uuid::new_v4();
+        let mut record = RemovalRecord::new(&agent);
+        disk.discover_moves(id, &mut record, vec![checkout.clone()], deadline())
+            .unwrap();
+        records
+            .update_removal(id, Some(record.clone()), |_| Ok(()))
+            .unwrap();
+
+        // Simulate exit after a rename, with the remaining moves only in the record.
+        disk.move_entry(id, 0, &record.moves[0]).unwrap();
+        assert!(!artifacts.exists());
+        fs::create_dir(&artifacts).unwrap();
+        fs::write(artifacts.join("marker"), "second").unwrap();
+        drop((records, disk, engine));
+        let reopened = RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
+        let records = reopened.conversation_records().unwrap();
+        records.import_legacy(&[]).unwrap();
+
+        let result = reopened
+            .handle_command(RuntimeCommand::RemoveAgent {
+                agent_id: agent.clone(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, serde_json::json!({"done": true}));
+        assert!(!checkout.exists() && !private.exists() && !artifacts.exists());
+        let installed = records.removal_records().unwrap();
+        assert_eq!(installed.len(), 1);
+        let done = &installed[&id];
+        assert!(done.closed);
+        assert_eq!(done.scope, Scope::Agent);
+        assert!(done.conversations.contains_key("kept"));
+        assert!(done.cutoff_seconds.unwrap() <= chrono::Utc::now().timestamp());
+        let artifact_moves: Vec<_> = done
+            .moves
+            .iter()
+            .filter(|m| m.source.root == RemovalRoot::Agents)
+            .collect();
+        assert_eq!(artifact_moves.len(), 2);
+        for (m, expected) in artifact_moves.into_iter().zip(["first", "second"]) {
+            let data = repos.join("runtime").join(&m.target.path).join("marker");
+            assert_eq!(fs::read_to_string(data).unwrap(), expected);
+        }
+    }
+
+    fn git(path: &Path, args: &[&OsStr]) {
+        use crate::timing::DeadlineCommand;
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(args)
+            .deadline_output(LOCAL_GIT_TIMEOUT)
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn staged_registration(bare: &Path, checkout: &Path, branch: &str) -> PathBuf {
+        let repo = git2::Repository::init_bare(bare).unwrap();
+        let signer = git2::Signature::now("test", "test@example.org").unwrap();
+        let tree = repo
+            .find_tree(repo.index().unwrap().write_tree().unwrap())
+            .unwrap();
+        repo.commit(Some("HEAD"), &signer, &signer, "seed", &tree, &[])
+            .unwrap();
+        fs::create_dir_all(checkout.parent().unwrap()).unwrap();
+        git(
+            bare,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("-b"),
+                OsStr::new(branch),
+                checkout.as_os_str(),
+            ],
+        );
+        let pointer = fs::read_to_string(checkout.join(".git")).unwrap();
+        PathBuf::from(pointer.trim_end().strip_prefix("gitdir: ").unwrap())
+    }
+
+    #[tokio::test]
+    async fn removal_unregisters_locked_and_linked_checkouts_without_pruning_others() {
+        let (dir, engine) = fixture();
+        let repos = dir.path().join("repos");
+        let agent = AgentId::new("123");
+        let bare = repos.join("one.git");
+        let checkout = repos.join("worktrees/one/123");
+        let reg = staged_registration(&bare, &checkout, "feature");
+        let linked_bare = repos.join("two.git");
+        let linked = repos.join("agents/123/scratch/deps/linked");
+        let linked_reg = staged_registration(&linked_bare, &linked, "linked");
+        let neighbor = repos.join("worktrees/one/124");
+        git(
+            &bare,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("--detach"),
+                neighbor.as_os_str(),
+            ],
+        );
+        git(
+            &bare,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("lock"),
+                checkout.as_os_str(),
+            ],
+        );
+        git(
+            &linked_bare,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("lock"),
+                linked.as_os_str(),
+            ],
+        );
+        let result = engine.remove_agent_data(agent, Scope::Checkout).await;
+        assert_eq!(result, serde_json::json!({"done": true}));
+        assert!(!checkout.exists() && !reg.exists() && !linked.exists() && !linked_reg.exists());
+        assert!(neighbor.join(".git").is_file());
+        git(
+            &bare,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                checkout.as_os_str(),
+                OsStr::new("feature"),
+            ],
+        );
+        assert!(checkout.join(".git").is_file());
+    }
+
+    #[tokio::test]
+    async fn closed_removal_never_answers_a_new_run_at_the_same_path() {
+        let (dir, engine) = fixture();
+        let repos = dir.path().join("repos");
+        let agent = AgentId::new("123");
+        let path = repos.join("worktrees/store/123");
+        for bytes in ["first", "second"] {
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("marker"), bytes).unwrap();
+            let result = engine
+                .remove_agent_data(agent.clone(), Scope::Checkout)
+                .await;
+            assert_eq!(result, serde_json::json!({"done": true}));
+            assert!(!path.exists());
+        }
+        let found = engine
+            .conversation_records()
+            .unwrap()
+            .removal_records()
+            .unwrap();
+        assert_eq!(found.len(), 2);
+        let mut markers = BTreeSet::new();
+        for record in found.values() {
+            assert!(record.closed);
+            let target = &record.moves[0].target.path;
+            markers.insert(
+                fs::read_to_string(repos.join("runtime").join(target).join("marker")).unwrap(),
+            );
+        }
+        assert_eq!(
+            markers,
+            BTreeSet::from(["first".to_owned(), "second".to_owned()])
+        );
+    }
+
+    #[test]
+    fn opencode_snapshot_moves_only_with_its_exact_old_checkout_and_on_its_volume() {
+        let (dir, engine) = fixture();
+        let cross = tempfile::tempdir_in("/dev/shm")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap();
+        let roots = engine.cleanup_roots.clone().unwrap();
+        let opencode = cross.path().join("opencode");
+        let checkout = roots.worktrees.path().join("bucket/123");
+        let unrelated = roots.worktrees.path().join("bucket/123-similar");
+        let old = opencode.join("snapshot/project/old");
+        let other = opencode.join("snapshot/project/other");
+        for (store, worktree) in [(&old, checkout), (&other, unrelated)] {
+            fs::create_dir_all(store).unwrap();
+            fs::write(
+                store.join("config"),
+                format!("[core]\nworktree = {}\n", worktree.display()),
+            )
+            .unwrap();
+        }
+        let disk = MoveDisk::open(roots, Scope::Agent, &opencode).unwrap();
+        let id = Uuid::new_v4();
+        let mut record = RemovalRecord::new(&AgentId::new("123"));
+        record.scope = Scope::Agent;
+        disk.discover_moves(id, &mut record, Vec::new(), deadline())
+            .unwrap();
+        assert_eq!(record.moves.len(), 1);
+        disk.apply(id, &record, &[], deadline()).unwrap();
+        assert!(!old.exists() && other.is_dir());
+        fs::create_dir(&old).unwrap();
+        assert!(old.is_dir());
+        assert!(opencode
+            .join(&record.moves[0].target.path)
+            .join("config")
+            .is_file());
+        // The archive is relative to the provider root, not to the repos volume.
+        assert!(!dir
+            .path()
+            .join("repos/runtime")
+            .join(&record.moves[0].target.path)
+            .exists());
+    }
+}

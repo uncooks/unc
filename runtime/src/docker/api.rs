@@ -368,7 +368,7 @@ pub(crate) async fn remove_container(socket: &Path, id: &str) -> Result<()> {
     {
         Ok(_)
         | Err(DockerApiError::Status {
-            status: StatusCode::NOT_FOUND,
+            status: StatusCode::NOT_FOUND | StatusCode::CONFLICT,
             ..
         }) => Ok(()),
         Err(error) => Err(error),

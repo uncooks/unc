@@ -5461,6 +5461,18 @@ impl RuntimeEngine {
         self.signal_tx.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn codex_fork_sender_for_test(
+        &self,
+        source: &crate::types::ForkSource,
+    ) -> SignalSender {
+        let records = self.conversation_records().unwrap();
+        records.import_legacy(&[]).unwrap();
+        self.signal_sender()
+            .with_conversation_records(Some(records), Some(agent_sessions::Provider::Codex))
+            .with_codex_fork_read(Some(self.begin_fork_read(source).unwrap()))
+    }
+
     fn worktree_cleanup_key(
         record: &crate::ws_client::WorktreeCleanupRecord,
     ) -> CleanupExecutionKey {
@@ -19160,6 +19172,11 @@ esac
         let repos = tempfile::tempdir().unwrap();
         let agent_id = AgentId::new("77");
         let (engine, wt) = clean_worktree_fixture(&repos, &agent_id.0);
+        engine
+            .conversation_records()
+            .unwrap()
+            .import_legacy(&[])
+            .unwrap();
         engine
             .handle_command(clean_command(&wt, &agent_id.0, "exec sleep 30", 30))
             .await
@@ -32983,6 +33000,60 @@ mod cleanup_root_tests {
         }
 
         #[tokio::test]
+        async fn removal_stops_a_launch_during_its_first_clone() {
+            let _executors = crate::blocking::isolate_test_executors(4, 4);
+            let (engine, _repos, forge) = unwarmed_fixture().await;
+            engine
+                .conversation_records()
+                .unwrap()
+                .import_legacy(&[])
+                .unwrap();
+            let url = forge.url("team/repo");
+            let hold = crate::blocking::ReleaseGateOnDrop(forge.hold_gate.clone());
+            forge.set_faults([Fault::Hold]);
+            let spawn = command(Some(url), TOKEN);
+            let Command::SpawnAgent { agent_id, .. } = &spawn else {
+                unreachable!()
+            };
+            let agent_id = agent_id.clone();
+            engine.handle_command(spawn).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(10), forge.hold_gate.wait_for_entries(1))
+                .await
+                .unwrap();
+            let cancel = engine.spawning.read().await[&agent_id].cancel.clone();
+
+            let remove = tokio::spawn({
+                let engine = engine.clone();
+                let agent_id = agent_id.clone();
+                async move {
+                    engine
+                        .handle_command(Command::RemoveCheckout { agent_id })
+                        .await
+                        .unwrap()
+                        .unwrap()
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !cancel.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            drop(hold);
+            let result = tokio::time::timeout(Duration::from_secs(10), remove)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result, serde_json::json!({"done": true}));
+            assert!(!engine
+                .active_agents()
+                .await
+                .iter()
+                .any(|a| a.id == agent_id));
+        }
+
+        #[tokio::test]
         async fn queued_warmup_refuses_reassigned_forge_path_without_git() {
             let _executors = crate::blocking::isolate_test_executors(4, 4);
             let (engine, _repos, forge) = fixture().await;
@@ -33712,6 +33783,57 @@ mod cleanup_root_tests {
             ));
             std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        #[tokio::test]
+        async fn removal_does_not_touch_the_checkout_while_a_push_hook_runs() {
+            let _executors = crate::blocking::isolate_test_executors(4, 4);
+            let (engine, _repos, _forge, job, _bare, wt, _head) = renewal_fixture().await;
+            engine
+                .conversation_records()
+                .unwrap()
+                .import_legacy(&[])
+                .unwrap();
+            let fifo = wt.join("hook-release");
+            let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: the C string is a valid NUL-terminated path in the test worktree.
+            assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
+            // Opening the named pipe's reader blocks the hook until the test opens its writer.
+            renewal_hook(&wt, "read release < hook-release\nexit 1");
+            let mut signals = engine.subscribe_signals();
+            let push_id = job.push_id.clone();
+            let agent_id = job.agent_id.clone();
+            let remove = Command::RemoveCheckout { agent_id };
+            engine.start_git_push("GitPush", job).await.unwrap();
+            let writer = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&fifo)
+                    {
+                        Ok(file) => break file,
+                        Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                            tokio::task::yield_now().await
+                        }
+                        Err(error) => panic!("open hook gate: {error}"),
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            let busy = engine
+                .handle_command(remove.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(busy, serde_json::json!({"done": false, "retrySoon": true}));
+            assert!(wt.join(".git").is_file());
+            drop(writer);
+            await_push_finished(&mut signals, &push_id).await;
+            let done = engine.handle_command(remove).await.unwrap().unwrap();
+            assert_eq!(done, serde_json::json!({"done": true}));
         }
 
         #[tokio::test]

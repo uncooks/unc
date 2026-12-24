@@ -4270,7 +4270,9 @@ mod tests {
     #[tokio::test]
     async fn removals_cannot_fill_command_admission() {
         let workdir = tempfile::tempdir().unwrap();
-        let client = stop_test_client(workdir.path(), Arc::new(RuntimeEngine::new()));
+        let engine =
+            Arc::new(RuntimeEngine::new().with_repos_dir(Some(workdir.path().join("repos"))));
+        let client = stop_test_client(workdir.path(), engine.clone());
         let tunnels = Arc::new(std::sync::Mutex::new(TunnelMap::new()));
         let (ack_tx, mut ack_rx) = mpsc::channel(SESSION_WORK_CAPACITY);
         let (work_tx, mut work_rx) = mpsc::channel(SESSION_WORK_CAPACITY);
@@ -4303,10 +4305,42 @@ mod tests {
             serde_json::json!({ "done": false, "retrySoon": true })
         );
         assert_eq!(work_tx.capacity(), SESSION_WORK_CAPACITY - limit);
-        drop(work_rx.try_recv().unwrap());
+        let launch = serde_json::json!({
+            "v": wire::PROTOCOL_VERSION, "kind": "command", "commandId": "unrelated-launch",
+            "command": {
+                "type": "SpawnAgent", "taskId": "1", "agentId": "999",
+                "adapterType": "mock", "executionGeneration": 1,
+                "spawnIncarnationId": Uuid::new_v4(),
+                "projectSlug": "test", "mcpConfig": {"servers": {}, "mcpConfigRevision": 1}, "files": [],
+                "config": {"model": "mock", "env": {}, "sealedEnv": {}, "extraArgs": [],
+                    "guardrailPolicy": {"commandPrefixes": []}, "inactivityIdleSecs": 3600,
+                    "autoCompactTokens": 300000}
+            }
+        })
+        .to_string();
+        client
+            .admit_command(
+                "account",
+                &launch,
+                &AccountKeyStore::default(),
+                &ack_tx,
+                &tunnels,
+                &work_tx,
+            )
+            .unwrap();
+        let mut removals: Vec<_> = (0..limit).map(|_| work_rx.try_recv().unwrap()).collect();
+        client
+            .clone()
+            .run_session_work(work_rx.try_recv().unwrap())
+            .await;
+        assert!(ack_rx.try_recv().unwrap().accepted);
+        assert!(engine.active_agents().await.iter().any(|a| a.id.0 == "999"));
+        assert!(removals.pop().is_some());
         admit(limit + 1);
-        assert_eq!(work_tx.capacity(), SESSION_WORK_CAPACITY - limit);
+        assert_eq!(work_tx.capacity(), SESSION_WORK_CAPACITY - 1);
         assert!(ack_rx.try_recv().is_err());
+        drop(removals);
+        engine.stop_all_agents().await;
     }
 
     /// A graceful stop that waits for a busy provider delays only its own
