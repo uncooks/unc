@@ -1,8 +1,11 @@
 import { connectNativeForgeAutomation, createGitLabWebhooks } from "./helpers/gitlab-webhooks";
 import { execFile } from "node:child_process";
+import { readdir } from "node:fs/promises";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { expect, test } from "@playwright/test";
 import { expectTaskStateRow } from "./helpers/sidebar";
+import { settleAgentDataRemovals } from "./helpers/behavioral-dormancy";
 import {
   awaitsRelease,
   commits,
@@ -420,7 +423,20 @@ test("trigger-head initial refusal recovers through Archive and human follow-up"
       await expect(dialog).toBeVisible();
       await dialog.getByRole("button", { name: "Archive task", exact: true }).click();
       await state.waitForPhase("closed");
-      await client.e2e.dispatchTaskEffects.mutate({ ...state.owner, kinds: ["worktree_cleanup"] });
+      await settleAgentDataRemovals({ seeded: fixture.seeded, task });
+      const refused = required(
+        (await state.agents()).agents.find((agent) => agent.wireName === "coordinator"),
+        "Archived coordinator",
+      );
+      expect(refused.worktreePath).toBe("");
+      const checkoutEntries = await readdir(join(fixture.reposDir, "worktrees"), {
+        recursive: true,
+        withFileTypes: true,
+      }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      });
+      expect(checkoutEntries.map((entry) => entry.name)).not.toContain(String(refused.id));
       await client.task.sendCoordinatorInput.mutate({
         ...state.owner,
         text: followup,

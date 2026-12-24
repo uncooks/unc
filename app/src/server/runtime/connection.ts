@@ -2214,6 +2214,7 @@ export async function sendCommandWithAck(
   authority?: SessionAuthority,
   beforeDispatch?: BeforeRuntimeDispatch,
   dispatchFence?: RuntimeDispatchFence,
+  deadline?: number,
 ): Promise<CommandAckMessage> {
   assertRuntimeIoOutsideTransaction(message.command.type);
   const remote = preferredRemoteRuntime(runtimeId);
@@ -2228,6 +2229,7 @@ export async function sendCommandWithAck(
         runtimeId,
         message,
         timeoutMs,
+        ...(deadline === undefined ? {} : { deadline }),
         authority,
         beforeDispatch,
         dispatchFence,
@@ -2252,6 +2254,7 @@ export async function sendCommandWithAck(
     authority,
     beforeDispatch,
     dispatchFence,
+    deadline,
   );
 }
 
@@ -2885,6 +2888,7 @@ export function registerStubRuntimeSocket(
   }
   const ws = {
     readyState: WebSocket.OPEN,
+    close: () => undefined,
     send: () => {
       throw new Error(`Stub runtime ${runtimeId} cannot dispatch commands`);
     },

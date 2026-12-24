@@ -380,7 +380,6 @@ async function handleTaskDataPurge(
       cycle: effect.originCycle,
       leaseToken: effect.leaseToken ?? "",
       deleteAllUploads: payload.deleteAllUploads,
-      sessionOwners: payload.sessionOwners,
     });
     return { outcome: "succeeded" };
   } catch (error) {

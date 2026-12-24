@@ -1,3 +1,6 @@
+import { closeDeletedRuntimeSockets } from "@/server/runtime/delete-runtimes";
+import { queueDeletedAgentData, sendFinalAccountRemovals } from "./deletion-agent-data";
+import { deleteProjectTaskUploads } from "./upload-detach";
 import { retireAccountInstallationDemand } from "@/server/git/github-app/reconcile-pending";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -61,11 +64,6 @@ import {
   captureValidationEntityPublication,
   enclosedValidationEntityPublication,
 } from "@/server/engine/validation-entity-publication";
-import {
-  cleanupProjectWorktrees,
-  CleanupAuthorityLostError,
-  WorktreeCleanupPendingError,
-} from "@/server/engine/worktree-cleanup";
 import {
   CanvasCleanupError,
   cleanupProjectCanvasMirrors,
@@ -171,7 +169,6 @@ export function classifyHardDeletionError(error: Error, fenced = false): Disposi
     return { kind: "deferred", message, notBefore: error.notBefore };
   if (
     error instanceof HardDeleteCleanupPending ||
-    error instanceof WorktreeCleanupPendingError ||
     error instanceof LockContentionBusyError ||
     error instanceof ResultCardDrainError ||
     (error instanceof CanvasCleanupError && error.disposition === "transient")
@@ -422,19 +419,11 @@ async function runPipeline(
   claimed: boolean,
   remoteHooks: RemoteHookHardDeletion,
 ): Promise<void> {
-  await remoteHooks.drain();
-  if (input.target.kind === "project")
+  if (input.target.kind === "project") {
+    await remoteHooks.drain();
     await runProjectDeletion(db, { ...input, ...input.target, claimed, remoteHooks });
-  else {
-    const { accountId } = input.target;
-    const [request] = await db
-      .select({ audienceUserIds: hardDeletionRequests.audienceUserIds })
-      .from(hardDeletionRequests)
-      .where(eq(hardDeletionRequests.id, accountId));
-    const formerMembers = [
-      ...new Set([...(request?.audienceUserIds ?? []), ...(await memberIds(db, accountId))]),
-    ];
-    await runAccountDeletion(db, { ...input, accountId, claimed, formerMembers, remoteHooks });
+  } else {
+    await runAccountDeletion(db, { ...input, ...input.target, claimed, remoteHooks });
   }
 }
 
@@ -811,8 +800,7 @@ export async function settleExactTaskDeletion(
  * remove the dependents with RESTRICT foreign keys whose parents would
  * otherwise be touched in an indeterminate order during the cascade, then
  * delete the tasks, counters, integrations, workflows, memories and the
- * project row. {@link runProjectDeletion} runs Canvas cleanup, Slack teardown
- * and worktree cleanup before it.
+ * project row. {@link runProjectDeletion} runs Canvas cleanup and Slack teardown before it.
  */
 
 async function deleteProjectRows(
@@ -850,12 +838,14 @@ async function deleteProjectRowsOnce(
         if (!(await remoteHooks.settledForDeletion(tx, projectIds)))
           return { status: "deferred", reason: "cleanup_unavailable" } as const;
         await detachDeletedResultReviewActors(tx, { projectIds });
+        await queueDeletedAgentData(tx, { projectId: input.projectId });
         return settled;
       },
       { releaseTaskIds: release.rearmTaskIds },
     );
     if (authority.status === "deferred") return authority;
     await preDeleteProjectRoutingData(tx, [input.projectId]);
+    await deleteProjectTaskUploads(tx, projectIds);
     await preDeleteWave1ProjectData(tx, projectIds, release);
     const notificationTaskIds = await tx
       .select({ id: tasks.id })
@@ -918,7 +908,7 @@ async function teardownProjectHooks(
   if (!settled) throw new HookTeardownPending(waitAll ? null : notBefore);
 }
 
-/** Canvas cleanup, Slack drain and worktree reclaim, then the final row transaction. */
+/** Canvas cleanup and Slack drain, then the final row transaction. */
 async function runProjectDeletion(
   db: AppDb,
   input: PipelineInput & { accountId: string; projectId: string },
@@ -970,12 +960,6 @@ async function runProjectDeletion(
     // cannot be drained is a defect, and deletion fails closed rather
     // than inventing a failure mode that cannot occur.
     await drainSlackProjectBindingsForDeletion(db, input.projectId, new Date());
-    // Keep the owning rows until runtime cleanup has settled; an unavailable
-    // runtime does not authorize the tenant cascade.
-    await cleanupProjectWorktrees(db, input.projectId, {
-      requestId: input.projectId,
-      token: input.remoteHooks.deletionClaim,
-    });
     await deleteProjectRows(
       db,
       { accountId: input.accountId, projectId: input.projectId },
@@ -1005,16 +989,29 @@ async function runProjectDeletion(
 /** Every project's cleanup, credential revocation, then the account cascade. */
 async function runAccountDeletion(
   db: AppDb,
-  input: PipelineInput & { accountId: string; formerMembers: readonly string[] },
+  input: PipelineInput & { accountId: string },
 ): Promise<void> {
-  const [account] = await db
-    .select({ id: accounts.id })
-    .from(accounts)
-    .where(eq(accounts.id, input.accountId))
-    .limit(1);
-  if (!account) return;
+  const accountExists = await db.transaction(async (tx) => {
+    const [account] = await tx
+      .select({ acceptedAt: accounts.deletionStartedAt })
+      .from(accounts)
+      .where(eq(accounts.id, input.accountId))
+      .for("share", { noWait: true });
+    if (!account) return false;
+    if (!account.acceptedAt) throw new HardDeleteCleanupPending();
+    await queueDeletedAgentData(tx, { accountId: input.accountId });
+    return true;
+  });
+  if (!accountExists) return;
 
-  // Keep runtime connections and ownership rows intact through reclamation.
+  await input.remoteHooks.drain();
+  const [request] = await db
+    .select({ audienceUserIds: hardDeletionRequests.audienceUserIds })
+    .from(hardDeletionRequests)
+    .where(eq(hardDeletionRequests.id, input.accountId));
+  const formerMembers = [
+    ...new Set([...(request?.audienceUserIds ?? []), ...(await memberIds(db, input.accountId))]),
+  ];
   const projectsToReclaim = await db
     .select({ id: projects.id })
     .from(projects)
@@ -1055,24 +1052,8 @@ async function runAccountDeletion(
       projectIdsToReclaim,
       input.remoteHooks,
     );
-    let worktreeCleanupPending = false;
-    for (const project of projectsToReclaim) {
+    for (const project of projectsToReclaim)
       await drainSlackProjectBindingsForDeletion(db, project.id, new Date());
-      try {
-        await cleanupProjectWorktrees(db, project.id, {
-          requestId: input.accountId,
-          token: input.remoteHooks.deletionClaim,
-        });
-      } catch (error) {
-        if (
-          !(error instanceof WorktreeCleanupPendingError) ||
-          error instanceof CleanupAuthorityLostError
-        )
-          throw error;
-        worktreeCleanupPending = true;
-      }
-    }
-    if (worktreeCleanupPending) throw new WorktreeCleanupPendingError();
     // The drain is local-only; recheck the same complete scope before credential teardown.
     await preflightHardDelete(db, deletionScope);
 
@@ -1094,6 +1075,8 @@ async function runAccountDeletion(
     });
     abandonedTokens.push(...revocations.abandoned);
     sharedTokens.push(...revocations.shared);
+
+    await sendFinalAccountRemovals(db, input.accountId);
 
     // Project cascade hits the same RESTRICT chain as project.deleteForAccount.
     const deletion = await runProjectDeletionTransaction(() =>
@@ -1121,6 +1104,11 @@ async function runAccountDeletion(
             .orderBy(asc(runtimes.id));
         // Runtime authority follows Canvas/document owners and precedes shared counters.
         let runtimeIds: string[] = [];
+        let runtimeSockets: {
+          id: string;
+          activeConnectionId: string | null;
+          activeConnectionSeq: number | null;
+        }[] = [];
         const authority = await lockProjectArtifactDeletion(
           tx,
           projectIds,
@@ -1137,8 +1125,12 @@ async function runAccountDeletion(
             runtimeIds = (await accountRuntimes()).map(({ id }) => id);
             await lockRuntimeAuthorityGates(tx, runtimeIds, "update", { noWait: true });
             if (runtimeIds.length > 0)
-              await tx
-                .select({ id: runtimes.id })
+              runtimeSockets = await tx
+                .select({
+                  id: runtimes.id,
+                  activeConnectionId: runtimes.activeConnectionId,
+                  activeConnectionSeq: runtimes.activeConnectionSeq,
+                })
                 .from(runtimes)
                 .where(inArray(runtimes.id, runtimeIds))
                 .orderBy(asc(runtimes.id))
@@ -1181,6 +1173,7 @@ async function runAccountDeletion(
           throw new AccountRuntimeInventoryChanged("A runtime arrived during account deletion");
         if (projectIds.length > 0) {
           await preDeleteProjectRoutingData(tx, projectIds);
+          await deleteProjectTaskUploads(tx, projectIds);
           await preDeleteWave1ProjectData(tx, projectIds, release);
           await deleteProjectMemoryHistory(tx, projectIds);
           await tx.delete(tasks).where(inArray(tasks.projectId, projectIds));
@@ -1201,7 +1194,7 @@ async function runAccountDeletion(
         await recordDeletionOutcome(tx, {
           kind: "account",
           accountId: input.accountId,
-          audienceUserIds: input.formerMembers,
+          audienceUserIds: formerMembers,
         });
         for (const runtimeId of runtimeIds) await deleteSecrets(tx, "runtime", runtimeId);
         if (runtimeIds.length > 0) {
@@ -1213,12 +1206,13 @@ async function runAccountDeletion(
         await retireAccountInstallationDemand(tx, input.accountId);
         await tx.delete(accounts).where(eq(accounts.id, input.accountId));
         await bumpAuthConfigRevision(tx);
-        return { status: "ready" as const, publication };
+        return { status: "ready" as const, publication, runtimeSockets };
       }),
     );
     if (deletion.status === "deferred") throw new HardDeleteCleanupPending();
+    closeDeletedRuntimeSockets(deletion.runtimeSockets);
     // Before any publication whose admission closes the former members' sockets.
-    await publishProjectListChangedToFormerMembers(db, input.accountId, input.formerMembers);
+    await publishProjectListChangedToFormerMembers(db, input.accountId, formerMembers);
     await deletion.publication.publish();
   } finally {
     await clearResultCardDeletionFence(db, projectIdsToReclaim, cardDeletionToken).catch(

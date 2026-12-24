@@ -1,4 +1,4 @@
-import { sendAgentDataRemovals } from "@/server/engine/agent-data-removal-dispatch";
+import { removalHeld, sendAgentDataRemovals } from "@/server/engine/agent-data-removal-dispatch";
 import { removalPending } from "@/server/engine/agent-data-removal";
 import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import { claimDueWakeups } from "@/server/scheduler/wakeups";
@@ -61,13 +61,14 @@ import * as publishUserHub from "@/server/ui/user-hub";
 /**
  * Integration tests drain real retention jobs against PGlite. They cover row
  * eligibility, bounded claims, reclaim-before-delete ordering, and registration gates.
- * Runtime sends are stubbed; cleanupTaskWorktrees and database mutations run for real.
+ * Runtime sends are stubbed; upload and task deletion run against the test database.
  */
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { createWireframe as createNeutralElements, wireframeCopy } from "@/lib/wireframe/model";
 import {
+  agentDataRemovals,
   agents,
   analyticsArchivedDocuments,
   artifacts,
@@ -132,7 +133,7 @@ import {
   integrationOutbox,
 } from "@/server/db/schema";
 
-// The retention path reaches `cleanupTaskWorktrees`, which imports BOTH
+// The retention path reaches `deleteAllTaskUploads`, which imports BOTH
 // `getConnectedRuntimeIds` and `isRuntimeConnected` from this module. `vi.mock`
 // replaces the whole module, so the factory MUST export both (worktree-sweep's
 // factory omits `isRuntimeConnected` — do not copy it verbatim).
@@ -142,14 +143,14 @@ vi.mock("@/server/runtime/connection", async (importOriginal) => ({
   isRuntimeConnected: vi.fn((): boolean => true),
 }));
 
-// Passthrough spy: `cleanupTaskWorktrees` runs for real everywhere (the reap and
+// Passthrough spy: `deleteAllTaskUploads` runs for real everywhere (the reap and
 // purge assertions depend on that), and ONE test overrides it with
 // `mockRejectedValueOnce` to exercise the reap's rollback path. A runtime send
 // failure cannot stand in for it — the cleanup swallows those per agent by
 // design — so the throw has to come from the call itself.
 vi.mock("@/server/engine/worktree-cleanup", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/engine/worktree-cleanup")>();
-  return { ...actual, cleanupTaskWorktrees: vi.fn(actual.cleanupTaskWorktrees) };
+  return { ...actual, deleteAllTaskUploads: vi.fn(actual.deleteAllTaskUploads) };
 });
 
 vi.mock("@/server/runtime/commands", async (importOriginal) => {
@@ -187,7 +188,7 @@ vi.mock("@/server/db/jit", async (importOriginal) => {
 });
 
 import { sendRuntimeCommand } from "@/server/runtime/commands";
-import { cleanupTaskWorktrees, deleteAllTaskUploads } from "@/server/engine/worktree-cleanup";
+import { deleteAllTaskUploads } from "@/server/engine/worktree-cleanup";
 import { prepareTaskDocumentsForRetention } from "@/server/db/wave1-deletion";
 import { readTaskStatus, readTaskFinishedAt } from "../helpers/task-lifecycle";
 import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
@@ -203,11 +204,7 @@ import { flushBackgroundWork } from "@/server/engine/background";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import { drainDueJob, drainRetentionJobs } from "../helpers/drain-due-job";
-import {
-  armLifecycleEffects,
-  lifecycleEffectOriginKey,
-  preallocateEffectIntents,
-} from "@/server/task-state/effects/arm";
+import { lifecycleEffectOriginKey } from "@/server/task-state/effects/arm";
 import { armProviderMergeRepair } from "@/server/scheduler/due-work-producers";
 import { PROVIDER_RECEIPT_RECONCILE_REVIVED } from "@/server/engine/results/provider-merge-binding-repair";
 import {
@@ -339,32 +336,6 @@ function purgeSessionCalls(): { runtimeId: string; command: RuntimeCommandBody }
     .mocked(sendRuntimeCommand)
     .mock.calls.filter(([, command]) => command.type === "PurgeAgentSession")
     .map(([runtimeId, command]) => ({ runtimeId, command }));
-}
-
-function expectExactSessionPurges(
-  taskId: string,
-  { runtimeId, executions }: Awaited<ReturnType<typeof seedRetentionExecution>>,
-  kind: "git" | "scratch",
-): void {
-  const purges = purgeSessionCalls();
-  expect(purges).not.toHaveLength(0);
-  expect(purges).toHaveLength(executions.length);
-  expect(purges).toEqual(
-    expect.arrayContaining(
-      executions.map((owner) => ({
-        runtimeId,
-        command: {
-          type: "PurgeAgentSession",
-          taskId,
-          agentId: String(owner.id),
-          expectedExecutionGeneration: owner.executionGeneration,
-          expectedSpawnIncarnationId: owner.turnIncarnationId,
-          worktreePath: owner.worktreePath,
-          ...(kind === "git" ? FIXTURE_GIT_ROUTE : {}),
-        },
-      })),
-    ),
-  );
 }
 
 async function taskExists(db: TestDb, taskId: string): Promise<boolean> {
@@ -664,16 +635,16 @@ describe("drainRetentionJobs", () => {
     });
     expect((await taskRow(db, initiating.taskId))?.taskDataRetentionDueAt).toEqual(maturity);
     expect((await taskRow(db, first.taskId))?.taskDataRetentionDueAt).toBeNull();
-    vi.mocked(cleanupTaskWorktrees).mockClear();
+    vi.mocked(deleteAllTaskUploads).mockClear();
     await expect(drainDueJob(db, "task-data-retention", maturity)).resolves.toMatchObject({
       claimed: 1,
       failed: 0,
     });
     expect(await db.select().from(tasks)).toEqual([]);
     expect(await db.select().from(taskAttachments)).toEqual([]);
-    expect(
-      vi.mocked(cleanupTaskWorktrees).mock.calls.map(([, id, repoUrl]) => [id, repoUrl]),
-    ).toEqual(owners.map((member) => [member.taskId, null]));
+    expect(vi.mocked(deleteAllTaskUploads).mock.calls.map(([, id]) => id)).toEqual(
+      owners.map((member) => member.taskId),
+    );
   });
 
   it.each(["oldest-first", "newest-first"] as const)(
@@ -877,7 +848,7 @@ describe("drainRetentionJobs", () => {
     const publish = vi
       .spyOn(cardNotifications, "publishNotificationSnapshots")
       .mockResolvedValue(undefined);
-    vi.mocked(cleanupTaskWorktrees).mockRejectedValueOnce(new Error("test cleanup failure"));
+    vi.mocked(deleteAllTaskUploads).mockRejectedValueOnce(new Error("test cleanup failure"));
     try {
       await expect(drainRetentionJobs(db)).rejects.toThrow("task-data-retention failed");
       expect(await taskExists(db, expired.taskId)).toBe(true);
@@ -888,7 +859,7 @@ describe("drainRetentionJobs", () => {
     }
   });
 
-  it("deletes an archived task past its project's retention window and reclaims runtime data first", async () => {
+  it("deletes an archived task and records removal debt without contacting its runtime", async () => {
     // Default project retention is 30 days (DB default); archived 40 days ago.
     const s = await scaffoldTask(db, { taskStatus: "completed" });
     const execution = await seedRetentionExecution(db, s, "git");
@@ -899,12 +870,23 @@ describe("drainRetentionJobs", () => {
 
     expect(summary.tasksDeleted).toBe(1);
     expect(await taskExists(db, s.taskId)).toBe(false);
-    // Reclaim ran before the delete: a PurgeAgentSession was emitted for the
-    // agents' owning connected runtime.
-    expectExactSessionPurges(s.taskId, execution, "git");
+    const rows = await db.select().from(agentDataRemovals);
+    expect(rows.map(({ agentId, runtimeId, scope }) => ({ agentId, runtimeId, scope }))).toEqual(
+      execution.executions.map(({ id }) => ({
+        agentId: id,
+        runtimeId: execution.runtimeId,
+        scope: "agent",
+      })),
+    );
+    expect(sendRuntimeCommand).not.toHaveBeenCalled();
+    for (const row of rows) {
+      expect(await removalHeld(db, row)).toBe(false);
+      await settleAgentDataRemoval(db, row, { done: true });
+    }
+    expect(await db.select().from(agentDataRemovals)).toEqual([]);
   });
 
-  it("keeps an archived task with an unproven workspace and sends no cleanup", async () => {
+  it("deletes an archived task without inventing a host for an unproven workspace", async () => {
     const s = await scaffoldTask(db, { taskStatus: "completed", withWorker: false });
     await pinConvertedTask(db, s, FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId);
     await db
@@ -915,11 +897,9 @@ describe("drainRetentionJobs", () => {
     await db.update(agents).set({ worktreePath }).where(eq(agents.id, s.coordinator.id));
     await ageTask(db, s.taskId, 40);
 
-    await expect(drainRetentionJobs(db)).rejects.toThrow("task-data-retention failed");
-    expect(await taskExists(db, s.taskId)).toBe(true);
-    expect(await db.select().from(agents).where(eq(agents.id, s.coordinator.id))).toMatchObject([
-      { runtimeId: null, worktreePath, turnIncarnationId: null },
-    ]);
+    expect((await drainRetentionJobs(db)).tasksDeleted).toBe(1);
+    expect(await taskExists(db, s.taskId)).toBe(false);
+    expect(await db.select().from(agentDataRemovals)).toEqual([]);
     expect(sendRuntimeCommand).not.toHaveBeenCalled();
   });
 
@@ -971,8 +951,8 @@ describe("drainRetentionJobs", () => {
     const actual = await vi.importActual<typeof import("@/server/engine/worktree-cleanup")>(
       "@/server/engine/worktree-cleanup",
     );
-    vi.mocked(cleanupTaskWorktrees).mockImplementationOnce(async (...args) => {
-      await actual.cleanupTaskWorktrees(...args);
+    vi.mocked(deleteAllTaskUploads).mockImplementationOnce(async (...args) => {
+      await actual.deleteAllTaskUploads(...args);
       await citeUploadInHistoricalRevision(db, s, provider.upload.id);
     });
     expect((await drainRetentionJobs(db, new Date())).tasksDeleted).toBe(1);
@@ -1299,13 +1279,13 @@ describe("drainRetentionJobs", () => {
       .update(taskResults)
       .set({ currentAttemptId: "retention-attempt" })
       .where(eq(taskResults.id, "retention-result"));
-    vi.mocked(cleanupTaskWorktrees).mockClear();
+    vi.mocked(deleteAllTaskUploads).mockClear();
 
     const summary = await drainRetentionJobs(db);
 
     expect(summary.tasksDeleted).toBe(1);
     expect(await taskExists(db, s.taskId)).toBe(false);
-    expect(cleanupTaskWorktrees).toHaveBeenCalled();
+    expect(deleteAllTaskUploads).toHaveBeenCalled();
     expect(await db.select().from(taskResults)).toEqual([]);
     expect(await db.select().from(resultAttempts)).toEqual([]);
   });
@@ -1875,10 +1855,10 @@ describe("drainRetentionJobs", () => {
       sourceChildTaskId: child.taskId,
     });
 
-    vi.mocked(cleanupTaskWorktrees).mockClear();
+    vi.mocked(deleteAllTaskUploads).mockClear();
     await expect(drainRetentionJobs(db)).resolves.toMatchObject({ tasksDeleted: 0 });
     await expect(taskExists(db, child.taskId)).resolves.toBe(true);
-    expect(cleanupTaskWorktrees).not.toHaveBeenCalled();
+    expect(deleteAllTaskUploads).not.toHaveBeenCalled();
 
     await db.delete(pendingAgentInputs).where(eq(pendingAgentInputs.id, noticeId));
     await db
@@ -2571,29 +2551,15 @@ describe("drainRetentionJobs", () => {
       origin: "imported",
       creationProvenance: "fixture",
     });
-    vi.mocked(cleanupTaskWorktrees).mockClear();
+    vi.mocked(deleteAllTaskUploads).mockClear();
     const now = await dueWorkTime(db);
 
     const summary = await drainRetentionJobs(db, now);
 
     expect(summary.tasksDeleted).toBe(1);
     expect(await taskExists(db, s.taskId)).toBe(false);
-    const cleanupOptions = vi.mocked(cleanupTaskWorktrees).mock.calls[0]?.[3];
-    const beforeCleanup = cleanupOptions?.beforeCleanup;
-    const token = cleanupOptions?.retentionClaim?.token;
-    expect(beforeCleanup).toBeTypeOf("function");
-    expect(token).toMatch(/\S/);
-    // Permanent cleanup uses exact runtime owners.
-    expect(cleanupTaskWorktrees).toHaveBeenCalledExactlyOnceWith(db, s.taskId, null, {
-      deleteAllUploads: true,
-      purgeSessions: true,
-      beforeCleanup,
-      retentionClaim: {
-        ownerTaskId: s.taskId,
-        token,
-        clock: now,
-      },
-    });
+    expect(deleteAllTaskUploads).toHaveBeenCalledOnce();
+    expect(vi.mocked(deleteAllTaskUploads).mock.calls[0]?.[2]).toBeTypeOf("function");
     const [preserved] = await db
       .select()
       .from(documents)
@@ -2632,7 +2598,7 @@ describe("drainRetentionJobs", () => {
       rationale: "Retention fixture",
       sourceKind: "backfill",
     });
-    vi.mocked(cleanupTaskWorktrees).mockClear();
+    vi.mocked(deleteAllTaskUploads).mockClear();
 
     const summary = await drainRetentionJobs(db);
 
@@ -3025,54 +2991,38 @@ describe("drainRetentionJobs", () => {
     expect(remaining.filter(Boolean).length).toBe(0);
   });
 
-  it("purges sessions only when cleanupTaskWorktrees is asked to (normal teardown does not)", async () => {
-    // Directly exercise the gating in cleanupTaskWorktrees against a task with a
-    // connected owning runtime: normal terminal teardown (no purgeSessions) must
-    // NOT emit PurgeAgentSession — else a resumed task loses its transcript —
-    // while the permanent-delete path (purgeSessions:true) must emit it.
-    const s = await scaffoldTask(db, { taskStatus: "completed" });
-    const execution = await seedRetentionExecution(db, s, "git");
-    const { repoUrl } = FIXTURE_GIT_ROUTE;
+  it("deletes unprotected task uploads despite malformed legacy session fields", async () => {
+    const s = await scaffoldTask(db, { taskStatus: "completed", withWorker: false });
+    const ordinary = await seedTaskUpload(db, s);
+    const provider = await seedCoreProviderUpload(db, s);
     const [closed] = await db
       .select()
       .from(events)
       .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "TaskCompleted")));
     const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
     if (!closed || !state) throw new Error("Missing terminal fixture");
-    // Freeze the original path before normal teardown clears the agent projection.
-    const intents = preallocateEffectIntents([
-      {
-        kind: "task_data_purge",
-        target: s.taskId,
-        payload: {
-          sessionOwners: execution.executions.map((owner) => ({
-            ...FIXTURE_GIT_ROUTE,
-            agentId: owner.id,
-            runtimeId: execution.runtimeId,
-            executionGeneration: owner.executionGeneration,
-            spawnIncarnationId: owner.turnIncarnationId,
-            worktreePath: owner.worktreePath,
-          })),
-        },
-      },
-    ]);
-    await db.transaction((tx) =>
-      armLifecycleEffects(
-        tx,
-        { taskId: s.taskId, lifecycleEventId: closed.id, originCycle: state.cycle },
-        intents,
-      ),
+    const id = ulid();
+    await db.insert(taskEffects).values({
+      id,
+      taskId: s.taskId,
+      target: s.taskId,
+      effectKind: "task_data_purge",
+      originKey: `lifecycle:${closed.id}`,
+      originCycle: state.cycle,
+      payload: { deleteAllUploads: true, sessionOwners: "malformed" },
+    });
+
+    expect(await runEffectSweep(db, { lane: "db", effectIds: [id] })).toMatchObject({
+      completed: 1,
+    });
+    expect(await db.select().from(uploads).where(eq(uploads.id, ordinary))).toEqual([]);
+    expect(await db.select().from(uploads).where(eq(uploads.id, provider.upload.id))).toHaveLength(
+      1,
     );
-
-    // Normal teardown: no purge.
-    await cleanupTaskWorktrees(db, s.taskId, repoUrl, {});
-    expect(purgeSessionCalls()).toHaveLength(0);
-    const agentRows = await db.select().from(agents).where(eq(agents.taskId, s.taskId));
-    expect(agentRows.map((row) => row.worktreePath)).toEqual(execution.executions.map(() => ""));
-
-    // Permanent-delete path: purge emitted for the owning connected runtime.
-    await cleanupTaskWorktrees(db, s.taskId, repoUrl, { purgeSessions: true });
-    expectExactSessionPurges(s.taskId, execution, "git");
+    expect(
+      await db.select().from(taskEffects).where(eq(taskEffects.effectKind, "agent_session_purge")),
+    ).toEqual([]);
+    expect(sendRuntimeCommand).not.toHaveBeenCalled();
   });
 
   /** A finite task in released review has no archive anchor and stays retained. */

@@ -8,13 +8,18 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::{sync::Mutex, time::Instant};
 use uuid::Uuid;
 
 use super::{
     file_executor, AgentId, ClaimedWorkspaces, Incomplete, RemovalDeadline, RuntimeEngine, Scope,
 };
+use crate::blocking::BlockingExecutor;
 use crate::engine::{
-    agent_sessions::{RemovalMove, RemovalPath, RemovalRecord, RemovalRegistration, RemovalRoot},
+    agent_sessions::{
+        ConversationRecords, RemovalMove, RemovalPath, RemovalRecord, RemovalRegistration,
+        RemovalRoot,
+    },
     CleanupRoots,
 };
 use crate::safe_remove::PinnedRoot;
@@ -23,6 +28,7 @@ use crate::ws_client::{
     ArchivedCheckoutLocation, ExitedAgentRecord, SessionExecution, SessionLocator, SessionRepo,
 };
 
+const REPOSITORY_LOCK_WAIT_LIMIT: Duration = Duration::from_secs(10);
 const MAX_BACKLINK_BYTES: u64 = 16 * 1024;
 const MAX_SNAPSHOT_CONFIG_BYTES: u64 = 1024 * 1024;
 
@@ -259,28 +265,22 @@ impl RuntimeEngine {
         let mut locks = Vec::new();
         for bucket in buckets {
             deadline.check(agent, "find repository lock")?;
-            locks.push(roots.repo_locks.try_lock_normalized(&bucket).await);
+            locks.push(RepositoryLock {
+                mutex: roots.repo_locks.try_lock_normalized(&bucket).await,
+                bucket,
+            });
         }
         let full = record.scope == Scope::Agent;
         let old_cutoff = record.cutoff_seconds;
-        let journal = record.released_journal;
-        {
-            let records = records.clone();
-            let agent_id = agent.clone();
-            move_io(
-                agent,
-                deadline,
-                "move agent data and unregister checkouts",
-                move || {
-                    disk.apply(id, &record, &locks, deadline)?;
-                    if let Some(epoch) = journal {
-                        records.journal_moved(&agent_id, epoch)?;
-                    }
-                    Ok(())
-                },
-            )
-            .await?;
+        RecordedMove {
+            disk,
+            id,
+            record,
+            records: records.clone(),
+            locks,
         }
+        .run(agent, deadline, file_executor())
+        .await?;
         self.retire_removed_workspace(agent, full, deadline).await?;
         if full {
             let cutoff = if let Some(cutoff) = old_cutoff {
@@ -441,8 +441,18 @@ async fn move_io<T: Send + 'static>(
     phase: &'static str,
     job: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> Result<T, Incomplete> {
+    move_io_on(file_executor(), agent, deadline, phase, job).await
+}
+
+async fn move_io_on<T: Send + 'static>(
+    executor: &BlockingExecutor,
+    agent: &AgentId,
+    deadline: RemovalDeadline,
+    phase: &'static str,
+    job: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, Incomplete> {
     deadline.check(agent, phase)?;
-    let result = file_executor()
+    let result = executor
         .run(move || {
             check_time(deadline)?;
             job()
@@ -471,7 +481,87 @@ fn check_time(deadline: RemovalDeadline) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Clone)]
+struct RepositoryLock {
+    bucket: String,
+    mutex: Arc<Mutex<()>>,
+}
+
+enum ApplyOutcome {
+    Applied,
+    RepositoryBusy(usize),
+}
+
+struct RecordedMove {
+    disk: MoveDisk,
+    id: Uuid,
+    record: RemovalRecord,
+    records: ConversationRecords,
+    locks: Vec<RepositoryLock>,
+}
+
+impl RecordedMove {
+    async fn run(
+        self,
+        agent: &AgentId,
+        deadline: RemovalDeadline,
+        executor: &BlockingExecutor,
+    ) -> Result<(), Incomplete> {
+        let this = Arc::new(self);
+        let mut wait_left = REPOSITORY_LOCK_WAIT_LIMIT;
+        loop {
+            let job = this.clone();
+            let outcome = move_io_on(
+                executor,
+                agent,
+                deadline,
+                "move agent data and unregister checkouts",
+                move || job.try_apply(deadline),
+            )
+            .await?;
+            let ApplyOutcome::RepositoryBusy(index) = outcome else {
+                return Ok(());
+            };
+            let repo = &this.locks[index];
+            let started = Instant::now();
+            let until = (started + wait_left).min(deadline.0);
+            #[cfg(test)]
+            tests::report_repository_wait(agent, &repo.bucket);
+            // The async wait learns that the lock is free; only the file job
+            // may hold it while changing the checkout or Git registration.
+            if started < until {
+                if let Ok(guard) = tokio::time::timeout_at(until, repo.mutex.lock()).await {
+                    drop(guard);
+                    let now = Instant::now();
+                    if now < until {
+                        wait_left -= now - started;
+                        continue;
+                    }
+                }
+            }
+            tracing::info!(agent_id = %agent, repository = %repo.bucket, "agent removal repository lock wait expired");
+            return Err(Incomplete::Busy);
+        }
+    }
+
+    fn try_apply(&self, deadline: RemovalDeadline) -> io::Result<ApplyOutcome> {
+        {
+            let mut guards = Vec::with_capacity(self.locks.len());
+            for (index, repo) in self.locks.iter().enumerate() {
+                let Ok(guard) = repo.mutex.clone().try_lock_owned() else {
+                    return Ok(ApplyOutcome::RepositoryBusy(index));
+                };
+                guards.push(guard);
+            }
+            self.disk.apply(self.id, &self.record, deadline)?;
+        }
+        if let Some(epoch) = self.record.released_journal {
+            self.records
+                .journal_moved(&AgentId::new(&self.record.agent_id), epoch)?;
+        }
+        Ok(ApplyOutcome::Applied)
+    }
+}
+
 struct MoveDisk {
     roots: CleanupRoots,
     opencode: Option<PinnedRoot>,
@@ -609,21 +699,7 @@ impl MoveDisk {
         Ok(optional(fs::symlink_metadata(parent.descriptor_path().join(name)))?.is_some())
     }
 
-    fn apply(
-        &self,
-        id: Uuid,
-        record: &RemovalRecord,
-        locks: &[Arc<tokio::sync::Mutex<()>>],
-        deadline: RemovalDeadline,
-    ) -> io::Result<()> {
-        let _guards = locks
-            .iter()
-            .cloned()
-            .map(|lock| {
-                lock.try_lock_owned()
-                    .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "repository is busy"))
-            })
-            .collect::<io::Result<Vec<_>>>()?;
+    fn apply(&self, id: Uuid, record: &RemovalRecord, deadline: RemovalDeadline) -> io::Result<()> {
         for (index, entry) in record.moves.iter().enumerate() {
             check_time(deadline)?;
             self.validate_source(record, &entry.source)?;
@@ -1042,7 +1118,50 @@ fn lexical_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{engine::agent_sessions::Provider, types::Command as RuntimeCommand};
+    use crate::{
+        blocking::{DelayGate, ReleaseGateOnDrop},
+        engine::agent_sessions::Provider,
+        types::Command as RuntimeCommand,
+    };
+    use std::cell::RefCell;
+    use tokio::{sync::mpsc, task::JoinHandle};
+
+    type RepositoryWait = (AgentId, String);
+
+    thread_local! {
+        static REPOSITORY_WAITS: RefCell<Option<mpsc::UnboundedSender<RepositoryWait>>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(super) fn report_repository_wait(agent: &AgentId, bucket: &str) {
+        REPOSITORY_WAITS.with_borrow(|sender| {
+            if let Some(sender) = sender {
+                let _ = sender.send((agent.clone(), bucket.to_owned()));
+            }
+        });
+    }
+
+    fn repository_waits() -> mpsc::UnboundedReceiver<RepositoryWait> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        REPOSITORY_WAITS.set(Some(sender));
+        receiver
+    }
+
+    async fn wait_for_repository<T: std::fmt::Debug>(
+        waits: &mut mpsc::UnboundedReceiver<RepositoryWait>,
+        task: &mut JoinHandle<T>,
+    ) -> RepositoryWait {
+        tokio::select! {
+            result = task => panic!("removal answered before waiting for a repository: {result:?}"),
+            wait = waits.recv() => wait.unwrap(),
+        }
+    }
+
+    fn checkout_removal(engine: &RuntimeEngine, agent: &AgentId) -> JoinHandle<serde_json::Value> {
+        let engine = engine.clone();
+        let agent = agent.clone();
+        tokio::spawn(async move { engine.remove_agent_data(agent, Scope::Checkout).await })
+    }
 
     fn fixture() -> (tempfile::TempDir, RuntimeEngine) {
         let dir = tempfile::tempdir().unwrap();
@@ -1386,36 +1505,249 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removal_leaves_the_checkout_in_place_behind_a_same_repository_operation() {
+    async fn simultaneous_removals_in_one_repository_all_finish_on_the_first_command() {
         let (dir, engine) = fixture();
-        let roots = engine.cleanup_roots.as_ref().unwrap();
-        let bare = dir.path().join("repos/one.git");
-        let agent = AgentId::new("123");
-        let checkout = dir.path().join("repos/worktrees/one/123");
-        let sibling = dir.path().join("repos/worktrees/one/124");
-        let registration = staged_registration(&bare, &checkout, "feature");
-        let repository = roots.repo_locks.acquire_normalized("one").await;
-        let result = engine
-            .remove_agent_data(agent.clone(), Scope::Checkout)
+        let repos = dir.path().join("repos");
+        let bare = repos.join("one.git");
+        let mut paths = Vec::new();
+        let lock = engine
+            .cleanup_roots
+            .as_ref()
+            .unwrap()
+            .repo_locks
+            .acquire_normalized("one")
             .await;
-        assert_eq!(
-            result,
-            serde_json::json!({"done": false, "retrySoon": true})
-        );
-        assert!(checkout.exists() && registration.exists());
+        let mut waits = repository_waits();
+        let mut commands = tokio::task::JoinSet::new();
+        for n in 1..=8 {
+            let agent = AgentId::new(n.to_string());
+            let checkout = repos.join("worktrees/one").join(&agent.0);
+            let reg = if n == 1 {
+                staged_registration(&bare, &checkout, "feature")
+            } else {
+                detached_registration(&bare, &checkout)
+            };
+            paths.push((checkout, reg));
+            let engine = engine.clone();
+            commands.spawn(async move { engine.remove_agent_data(agent, Scope::Checkout).await });
+        }
+        let mut waiting = BTreeSet::new();
+        for _ in 1..=8 {
+            tokio::select! {
+                early = commands.join_next() => panic!("removal answered with the lock held: {early:?}"),
+                wait = waits.recv() => {
+                    let (agent, bucket) = wait.unwrap();
+                    assert_eq!(bucket, "one");
+                    assert!(waiting.insert(agent.0));
+                }
+            }
+        }
+        drop(lock);
+        while let Some(answer) = commands.join_next().await {
+            assert_eq!(answer.unwrap(), serde_json::json!({"done": true}));
+        }
+        for (checkout, reg) in paths {
+            assert!(!checkout.exists() && !reg.exists());
+        }
+    }
+
+    fn detached_registration(bare: &Path, checkout: &Path) -> PathBuf {
         git(
-            &bare,
+            bare,
             &[
                 OsStr::new("worktree"),
                 OsStr::new("add"),
                 OsStr::new("--detach"),
-                sibling.as_os_str(),
+                checkout.as_os_str(),
             ],
         );
+        let pointer = fs::read_to_string(checkout.join(".git")).unwrap();
+        PathBuf::from(pointer.trim_end().strip_prefix("gitdir: ").unwrap())
+    }
+
+    #[tokio::test]
+    async fn removals_wait_for_a_same_repository_operation_without_holding_file_workers() {
+        let (_dir, engine) = fixture();
+        let roots = engine.cleanup_roots.as_ref().unwrap();
+        let repos = roots.repos.path();
+        let bare = repos.join("one.git");
+        let agent = AgentId::new("123");
+        let second = AgentId::new("124");
+        let other = AgentId::new("125");
+        let checkout = repos.join("worktrees/one/123");
+        let second_checkout = repos.join("worktrees/one/124");
+        let sibling = repos.join("worktrees/one/126");
+        let other_checkout = repos.join("worktrees/two/125");
+        let registration = staged_registration(&bare, &checkout, "feature");
+        let second_registration = detached_registration(&bare, &second_checkout);
+        let other_registration =
+            staged_registration(&repos.join("two.git"), &other_checkout, "other");
+
+        let repository = roots.repo_locks.acquire_normalized("one").await;
+        let mut waits = repository_waits();
+        let mut first = checkout_removal(&engine, &agent);
+        assert_eq!(
+            wait_for_repository(&mut waits, &mut first).await,
+            (agent.clone(), "one".into())
+        );
+        let mut second_command = checkout_removal(&engine, &second);
+        assert_eq!(
+            wait_for_repository(&mut waits, &mut second_command).await,
+            (second, "one".into())
+        );
+        assert!(checkout.exists() && registration.exists());
+        assert!(second_checkout.exists() && second_registration.exists());
+
+        // Both file workers must be available to run jobs while removals wait on Git.
+        tokio::select! {
+            early = &mut first => panic!("first removal answered while Git held the lock: {early:?}"),
+            early = &mut second_command => panic!("second removal answered while Git held the lock: {early:?}"),
+            result = engine.remove_agent_data(other, Scope::Checkout) => {
+                assert_eq!(result, serde_json::json!({"done": true}));
+            }
+        }
+        assert!(!other_checkout.exists() && !other_registration.exists());
+        detached_registration(&bare, &sibling);
         drop(repository);
-        let result = engine.remove_agent_data(agent, Scope::Checkout).await;
-        assert_eq!(result["done"], true);
+        for answer in [first.await.unwrap(), second_command.await.unwrap()] {
+            assert_eq!(answer, serde_json::json!({"done": true}));
+        }
         assert!(sibling.join(".git").is_file());
+        assert!(!checkout.exists() && !registration.exists());
+        assert!(!second_checkout.exists() && !second_registration.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn removal_leaves_the_checkout_in_place_behind_a_same_repository_operation() {
+        let (dir, engine) = fixture();
+        let roots = engine.cleanup_roots.as_ref().unwrap();
+        let repos = dir.path().join("repos");
+        let agent = AgentId::new("123");
+        let checkout = repos.join("worktrees/one/123");
+        let linked = repos.join("agents/123/scratch/linked");
+        let registration = staged_registration(&repos.join("one.git"), &checkout, "feature");
+        let linked_registration = staged_registration(&repos.join("two.git"), &linked, "linked");
+        let first = roots.repo_locks.acquire_normalized("one").await;
+        let _held = roots.repo_locks.acquire_normalized("two").await;
+        // Keep virtual time under test control even when all file workers are busy.
+        let clock_gate = Arc::new(DelayGate::default());
+        let _release = ReleaseGateOnDrop(clock_gate.clone());
+        let clock = tokio::task::spawn_blocking({
+            let gate = clock_gate.clone();
+            move || gate.wait()
+        });
+        clock_gate.wait_for_entries(1).await;
+        let mut waits = repository_waits();
+        let mut command = checkout_removal(&engine, &agent);
+        assert_eq!(
+            wait_for_repository(&mut waits, &mut command).await,
+            (agent.clone(), "one".into())
+        );
+        let started = Instant::now();
+        tokio::time::advance(REPOSITORY_LOCK_WAIT_LIMIT / 2).await;
+        drop(first);
+        assert_eq!(
+            wait_for_repository(&mut waits, &mut command).await,
+            (agent.clone(), "two".into())
+        );
+        // A later contested repository shares the first one's wait budget.
+        tokio::time::advance(REPOSITORY_LOCK_WAIT_LIMIT / 2 - Duration::from_secs(1)).await;
+        assert!(!command.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        clock_gate.release();
+        clock.await.unwrap();
+        assert_eq!(
+            command.await.unwrap(),
+            serde_json::json!({"done": false, "retrySoon": true})
+        );
+        let elapsed = started.elapsed();
+        assert!(elapsed >= REPOSITORY_LOCK_WAIT_LIMIT, "{elapsed:?}");
+        assert!(
+            elapsed <= REPOSITORY_LOCK_WAIT_LIMIT + Duration::from_millis(1),
+            "{elapsed:?}"
+        );
+        for path in [checkout, registration, linked, linked_registration] {
+            assert!(path.exists(), "missing {}", path.display());
+        }
+        let (_, open) = engine
+            .conversation_records()
+            .unwrap()
+            .open_removal(&agent)
+            .unwrap()
+            .unwrap();
+        assert!(!open.closed);
+        assert_eq!(open.registrations.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_move_queued_for_file_workers_does_not_hold_the_repository_lock() {
+        let (dir, engine) = fixture();
+        let roots = engine.cleanup_roots.clone().unwrap();
+        let bare = dir.path().join("repos/one.git");
+        let checkout = dir.path().join("repos/worktrees/one/123");
+        let registration = staged_registration(&bare, &checkout, "feature");
+        let agent = AgentId::new("123");
+        let records = engine.conversation_records().unwrap();
+        let id = Uuid::new_v4();
+        let disk = MoveDisk::open(roots.clone(), Scope::Checkout, dir.path()).unwrap();
+        let mut record = RemovalRecord::new(&agent);
+        disk.discover_moves(id, &mut record, vec![checkout.clone()], deadline())
+            .unwrap();
+        records
+            .update_removal(id, Some(record.clone()), |_| Ok(()))
+            .unwrap();
+        let lock = roots.repo_locks.try_lock_normalized("one").await;
+        let sibling = lock.clone().lock_owned().await;
+
+        let executor = BlockingExecutor::new(2);
+        let mut waits = repository_waits();
+        let mut command = tokio::spawn({
+            let executor = executor.clone();
+            let lock = lock.clone();
+            async move {
+                RecordedMove {
+                    disk,
+                    id,
+                    record,
+                    records,
+                    locks: vec![RepositoryLock {
+                        bucket: "one".into(),
+                        mutex: lock,
+                    }],
+                }
+                .run(&agent, deadline(), &executor)
+                .await
+                .is_ok()
+            }
+        });
+        let (agent, bucket) = wait_for_repository(&mut waits, &mut command).await;
+        assert_eq!((agent.0.as_str(), bucket.as_str()), ("123", "one"));
+
+        let gate = Arc::new(DelayGate::default());
+        let _release = ReleaseGateOnDrop(gate.clone());
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let gate = gate.clone();
+                tokio::spawn(executor.run(move || gate.wait()))
+            })
+            .collect();
+        gate.wait_for_entries(2).await;
+        drop(sibling);
+        // Wait for the retried job to queue, then take the lock before a worker is free.
+        while executor.waiting() == 0 {
+            assert!(!command.is_finished());
+            tokio::task::yield_now().await;
+        }
+        let operation = lock
+            .try_lock_owned()
+            .expect("a queued move must not hold Git's lock");
+        assert!(checkout.exists() && registration.exists());
+        drop(operation);
+        gate.release();
+        for worker in workers {
+            worker.await.unwrap().unwrap();
+        }
+        assert!(command.await.unwrap());
         assert!(!checkout.exists() && !registration.exists());
     }
 
@@ -1508,7 +1840,7 @@ mod tests {
         records
             .update_removal(id, Some(record.clone()), |_| Ok(()))
             .unwrap();
-        assert!(disk.apply(id, &record, &[], deadline()).is_err());
+        assert!(disk.apply(id, &record, deadline()).is_err());
         assert_eq!(fs::read_to_string(checkout.join("keep")).unwrap(), "files");
         assert!(!records.removal(id).unwrap().unwrap().closed);
     }
@@ -1555,7 +1887,7 @@ mod tests {
         disk.discover_moves(id, &mut record, Vec::new(), deadline())
             .unwrap();
         assert_eq!(record.moves.len(), 1);
-        disk.apply(id, &record, &[], deadline()).unwrap();
+        disk.apply(id, &record, deadline()).unwrap();
         assert!(!old.exists() && other.is_dir());
         assert_eq!(
             fs::read_to_string(broken.join("config")).unwrap(),

@@ -33,7 +33,12 @@ import {
   GOALIE_RESUME_CONTINUE_NUDGE,
   RESUME_CONTINUE_NUDGE,
 } from "@/server/engine/messages/nudges";
-import { settleTaskEffects, sendBehavioralChat } from "./helpers/behavioral-dormancy";
+import {
+  expectRemovedPaths,
+  sendBehavioralChat,
+  settleAgentDataRemovals,
+  settleTaskEffects,
+} from "./helpers/behavioral-dormancy";
 import { configureGoal, GOAL_IDLE_NUDGE, goalScenario } from "./helpers/behavioral-goal";
 import { observeBehavioralNotifications } from "./helpers/behavioral-observer";
 import { idleReplies, PLAN_APPROVED } from "./helpers/behavioral-programs";
@@ -708,12 +713,9 @@ test("GOAL-07: Pausing, resuming and cancelling a goal cascades", async ({ page 
             status: "cancelled",
             roundStatus: "cancelled",
           });
-          await settleTaskEffects(sFixture, ["runtime_stop", "worktree_cleanup"]);
-          await settleTaskEffects({ ...fixture, task: childT }, [
-            "runtime_stop",
-            "worktree_cleanup",
-          ]);
-          await settleTaskEffects(fixture, ["worktree_cleanup"]);
+          for (const owner of [sFixture, { ...fixture, task: childT }, fixture]) {
+            await settleAgentDataRemovals(owner);
+          }
           for (const { task, handle, agent } of running) {
             const audit = await readAgentAudit(fixture.fakeAgentDir, fixture.branch(handle, task));
             expect(audit.filter((row) => row.path === "/process/start")).toHaveLength(2);
@@ -802,7 +804,8 @@ test("GOAL-07: Pausing, resuming and cancelling a goal cascades", async ({ page 
             );
           const before = await processStarts();
           const agentsBefore = await agentRows();
-          await settleTaskEffects(fixture, ["goal_cascade", "worktree_cleanup"]);
+          await settleTaskEffects(fixture, ["goal_cascade"]);
+          await settleAgentDataRemovals(fixture);
           await page.waitForTimeout(1_500);
           expect(await processStarts()).toEqual(before);
           expect(await agentRows()).toEqual(agentsBefore);
@@ -930,7 +933,7 @@ test.describe("GOAL-10", () => {
             .build(),
         );
         const children = new Map<string, BehavioralTask>();
-        const pids = new Map<string, number>();
+        const startedAgents = new Map<string, { pid: number; worktreePath: string }>();
         const child = (name: string) => required(children.get(name), name);
         const childFixture = (name: string) => ({ ...fixture, task: child(name) });
         const childState = (name: string) => behavioralState(childFixture(name));
@@ -945,20 +948,17 @@ test.describe("GOAL-10", () => {
           const target = childState(name);
           await target.waitForPhase("closed");
           expect((await target.task())?.taskState.outcome).toBe("abandoned");
+          await settleAgentDataRemovals(childFixture(name));
           if (started) {
-            await fixture.seeded.client.e2e.dispatchTaskEffects.mutate({
-              ...target.owner,
-              kinds: ["runtime_stop"],
-              limit: 128,
-            });
-            await settleTaskEffects(childFixture(name), ["worktree_cleanup"]);
+            const previous = required(startedAgents.get(name), "Started child");
+            await expectRemovedPaths([previous.worktreePath]);
             await expect
               .poll(async () => (await target.agents()).agents.every((row) => row.pid === null))
               .toBe(true);
             await expect
               .poll(() => {
                 try {
-                  process.kill(required(pids.get(name), "Child pid"), 0);
+                  process.kill(previous.pid, 0);
                   return true;
                 } catch (error) {
                   if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
@@ -1028,15 +1028,16 @@ test.describe("GOAL-10", () => {
             );
             for (const name of ["P", "R", "V"]) {
               await expect(link(name)).toBeVisible();
-              pids.set(
-                name,
-                required(
-                  (await childState(name).agents()).agents.find(
-                    (row) => row.wireName === "coordinator",
-                  )?.pid,
-                  "Child pid",
+              const agent = required(
+                (await childState(name).agents()).agents.find(
+                  (row) => row.wireName === "coordinator",
                 ),
+                "Child coordinator",
               );
+              startedAgents.set(name, {
+                pid: required(agent.pid, "Child pid"),
+                worktreePath: agent.worktreePath,
+              });
             }
             expect(await childState("P").phase()).toBe("plan");
             expect(await childState("R").phase()).toBe("execute");

@@ -1,5 +1,4 @@
 // Covers GOAL-04.
-import { stat } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
 import {
   awaitsRelease,
@@ -18,7 +17,12 @@ import {
   submitsResult,
   updatesFindings,
 } from "./helpers/agent-script";
-import { sendBehavioralChat, settleTaskEffects } from "./helpers/behavioral-dormancy";
+import {
+  expectRemovedPaths,
+  sendBehavioralChat,
+  settleAgentDataRemovals,
+  settleTaskEffects,
+} from "./helpers/behavioral-dormancy";
 import { configureGoal, GOAL_IDLE_NUDGE, goalScenario } from "./helpers/behavioral-goal";
 import { observeBehavioralNotifications } from "./helpers/behavioral-observer";
 import { idleReplies, PLAN_APPROVED, SETTLEMENT } from "./helpers/behavioral-programs";
@@ -420,18 +424,8 @@ test("GOAL-04: The review budget runs out and a replacement child takes over", a
               await childState.waitForPhase("closed");
               expect((await childState.task())?.taskState.outcome).toBe("error");
               expect((await childState.task())?.task.errorArchived).toBe(true);
-              const cleanup = await settleTaskEffects(childFixture, ["worktree_cleanup"]);
-              expect(cleanup.filter((row) => row.kind === "worktree_cleanup")).not.toHaveLength(0);
-              await expect
-                .poll(
-                  async () =>
-                    stat(sourceWorktree).then(
-                      () => true,
-                      () => false,
-                    ),
-                  { timeout: 40_000 },
-                )
-                .toBe(false);
+              await settleAgentDataRemovals(childFixture);
+              await expectRemovedPaths([sourceWorktree]);
               await settleTaskEffects({ ...fixture, task: replacement }, [
                 "goal_child_replacement_retire",
               ]);

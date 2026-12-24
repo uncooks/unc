@@ -29,10 +29,19 @@ import {
   EXECUTION_REPO_INVALIDATED,
   invalidateLockedAgentExecutionTargets,
 } from "./agent-execution-repo";
-import { hasPossibleWorkspace } from "./worktree-cleanup";
 import type { Claim } from "./remote-deletion";
 import { preserveRetiredOriginals } from "../integrations/routing/mutation-origin";
 import { drainMachine, machineSettled } from "../integrations/forge/machine-deletion";
+
+function hasPossibleWorkspace(agent: typeof agents.$inferSelect): boolean {
+  return (
+    agent.runtimeId !== null ||
+    agent.worktreePath !== "" ||
+    agent.pid !== null ||
+    agent.sessionId !== null ||
+    agent.turnIncarnationId !== null
+  );
+}
 
 async function linkedOwners(tx: Tx, ids: string[]) {
   if (!ids.length) return [];

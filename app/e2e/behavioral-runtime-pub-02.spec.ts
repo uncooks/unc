@@ -1,6 +1,7 @@
 // Covers PUB-02.
 import { existsSync } from "node:fs";
 import { expect, test } from "@playwright/test";
+import { expectRemovedPaths, settleAgentDataRemovals } from "./helpers/behavioral-dormancy";
 import {
   awaitsRelease,
   commits,
@@ -328,13 +329,7 @@ test("PUB-02 A lost create response, then a merge on GitLab", async ({ page }, i
         });
 
         await test.step("PUB-02-Terminal-Cleanup", async () => {
-          const cleanup = await fixture.seeded.client.e2e.dispatchTaskEffects.mutate({
-            ...state.owner,
-            kinds: ["worktree_cleanup"],
-            timeoutMs: 60_000,
-          });
-          expect(cleanup).toHaveLength(1);
-          expect(cleanup[0]).toMatchObject({ kind: "worktree_cleanup", state: "succeeded" });
+          await settleAgentDataRemovals(fixture);
           await waitForAgentAudit(fixture.fakeAgentDir, fixture.branch("coordinator"), {
             pid: providerProcess.pid,
             method: "PROCESS",
@@ -346,8 +341,8 @@ test("PUB-02 A lost create response, then a merge on GitLab", async ({ page }, i
               async () => (await state.agents()).agents.find((agent) => agent.id === owner.id),
               { timeout: 120_000 },
             )
-            .toMatchObject({ pid: null, worktreePath: "", runtimeId });
-          await expect.poll(() => existsSync(ownerWorktree), { timeout: 120_000 }).toBe(false);
+            .toMatchObject({ pid: null, worktreePath: "", runtimeId, sessionId: owner.sessionId });
+          await expectRemovedPaths([ownerWorktree]);
           await expect
             .poll(
               () => {
