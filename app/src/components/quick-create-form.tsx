@@ -250,18 +250,10 @@ export function QuickCreateForm({
     deliveryCode: "required",
     repoUrl: project?.repoUrl ?? null,
   });
-  const connectionProblem = project
+  const codeBlockedReason = project
     ? codeDeliverableBlockedReason({ repoUrl: project.repoUrl, connection: project.connection })
     : null;
-  const codeReady = codeDeliverableAvailable && connectionProblem === null;
-  // Keep the remembered Type selected during a refresh, but never submit
-  // against the previous default while its replacement is unknown.
-  const codeBlockedReason =
-    projectRead.isFetching || projectRead.isPaused
-      ? "Checking repository access…"
-      : projectRead.isError
-        ? "Couldn't check repository access."
-        : connectionProblem;
+  const codeReady = codeDeliverableAvailable && codeBlockedReason === null;
   // Types the project can satisfy, in toggle order: a matching general
   // workflow, and for Code a ready repository; then Manager, which runs on the
   // protected Manager workflow every project has and needs a ready connection.
@@ -274,7 +266,7 @@ export function QuickCreateForm({
     answer: firstOffered === "answer" || restOffered.includes("answer"),
     collab: firstOffered === "collab" || restOffered.includes("collab"),
   };
-  const managerOffered = loaded && !seed && connectionProblem === null;
+  const managerOffered = loaded && !seed && codeBlockedReason === null;
   const firstChoice: QuickCreateIntent | undefined =
     firstOffered ?? (managerOffered ? "manager" : undefined);
   // A remembered Type the project does not offer (Code on a repository whose
@@ -667,22 +659,25 @@ export function QuickCreateForm({
           role="status"
           data-testid="quick-create-code-blocked"
         >
-          {projectRead.isError && !projectRead.isFetching ? (
-            <>
-              {codeBlockedReason}
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => {
-                  void projectRead.refetch();
-                }}
-              >
-                Retry
-              </button>
-            </>
-          ) : (
-            codeBlockedReason
-          )}
+          {codeBlockedReason}
+        </p>
+      )}
+      {projectRead.isError && !project && (
+        <p
+          className="text-12 text-[var(--tone-attention)]"
+          role="status"
+          data-testid="quick-create-project-error"
+        >
+          Couldn&apos;t load the project.
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => {
+              void projectRead.refetch();
+            }}
+          >
+            Retry
+          </button>
         </p>
       )}
       {/* The composer's Send is otherwise silently disabled: say why. A code

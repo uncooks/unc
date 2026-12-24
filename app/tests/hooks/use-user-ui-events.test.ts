@@ -1,4 +1,4 @@
-import { currentTaskRepository, resolveFileLinkUrl } from "@/lib/repo-blob-url";
+import { resolveFileLinkUrl } from "@/lib/repo-blob-url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import superjson from "superjson";
 import type { EffectCallback } from "react";
@@ -1093,7 +1093,7 @@ describe("connection edge during visibility catch-up", () => {
     },
   );
 
-  it("replaces an open task Markdown pair together and drops both coordinates on conflict", async () => {
+  it("keeps an open task Markdown pair until the next answer replaces or drops both coordinates", async () => {
     const f = providerHarness();
     f.visible();
     interface Meta {
@@ -1113,7 +1113,7 @@ describe("connection edge during visibility catch-up", () => {
     });
     cleanups.push(observer.subscribe(() => undefined));
     const link = () => {
-      const pair = currentTaskRepository(observer.getCurrentResult());
+      const pair = observer.getCurrentResult().data?.repository;
       return pair && resolveFileLinkUrl({ ...pair, path: "file.ts" });
     };
     expect(link()).toBe("https://github.com/o/a/blob/stable/file.ts");
@@ -1127,7 +1127,8 @@ describe("connection edge during visibility catch-up", () => {
       actions: [],
     });
     await vi.advanceTimersByTimeAsync(SLICE_INVALIDATION_DEBOUNCE_MS);
-    expect(link()).toBeNull();
+    expect(observer.getCurrentResult().isFetching).toBe(true);
+    expect(link()).toBe("https://github.com/o/a/blob/stable/file.ts");
     next.resolve({
       viewVersion: 4,
       repository: { repoUrl: "https://github.com/o/b", defaultBranch: "release" },
@@ -1142,7 +1143,8 @@ describe("connection edge during visibility catch-up", () => {
       repositoryConflict: true,
     });
     await settle();
-    expect(link()).toBeNull();
+    expect(observer.getCurrentResult().isFetching).toBe(true);
+    expect(link()).toBe("https://github.com/o/b/blob/release/file.ts");
     conflict.resolve({ viewVersion: 4, repository: null });
     await settle();
     expect(observer.getCurrentResult().data?.repository).toBeNull();

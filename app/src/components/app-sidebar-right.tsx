@@ -56,8 +56,6 @@ import {
 } from "@/components/sidebar-change-row";
 import { SidebarAddColleague } from "@/components/sidebar-add-colleague";
 import { useTaskDetailReadiness } from "@/hooks/use-task-detail-readiness";
-import { useTaskRepositorySetup } from "@/hooks/use-task-repository-setup";
-import { REPOSITORY_UNVERIFIED } from "@/lib/task-repository-pair";
 import { useTaskHeavySlices } from "@/hooks/use-task-heavy-slices";
 import { useNoteTaskSeen } from "@/hooks/use-mark-task-seen";
 import {
@@ -1486,13 +1484,10 @@ function SubagentDrawerBody({ subagent }: { subagent: SubagentTranscriptEvent })
   );
 }
 
-/** The task and repository an SSH push dialog was opened for. */
+/** The task an SSH push dialog was opened for. */
 interface SshPushScope {
-  remoteId: string | null;
   projectId: string;
   taskId: string;
-  /** The repository URL the key is sealed for. */
-  binding: string;
 }
 
 interface TokenBreakdown {
@@ -1899,21 +1894,7 @@ function TaskRightSidebar() {
       : SIDEBAR_HEAVY_SLICES,
   });
   const data = heavySlices.data;
-  // The task's repository setup, through the same task-keyed projection the
-  // setup view reads. The goal amendment and SSH push follow its selected
-  // remote, which is unknown until a current answer.
-  const repository = useTaskRepositorySetup({
-    projectId: projectId ?? "",
-    taskId: taskId ?? "",
-    cardVersion: snapshot?.task.version,
-    enabled: isTaskView,
-  });
-  const repositorySetup = repository.confirmed ? repository.data : undefined;
-  const repositoryMode: RepositoryMode = repositorySetup === undefined ? "unknown" : "converted";
-  const selectedRemote =
-    repositoryMode === "converted" && repositorySetup
-      ? (repositorySetup.remotes.find(({ id }) => id === repositorySetup.remoteId) ?? null)
-      : null;
+  const projectGit = heavySlices.repository;
   const runtimeUsage = useRuntimeUsage(data?.runtime?.id, data?.runtime?.lastUsage);
   const readiness = useTaskDetailReadiness(projectId ?? "", taskId ?? "");
   const agentsLoading = snapshotLoading || heavySlices.slices.agent === undefined;
@@ -2042,24 +2023,13 @@ function TaskRightSidebar() {
   }
   /**
    * "Push with SSH key…": open while set. The pasted key belongs to the task
-   * and repository the dialog was opened for. Any close (Cancel, dismissal, a
-   * push started) discards it, and so does leaving that scope: another task,
-   * another selected remote or host. It is sealed only for that scope.
+   * the dialog was opened for. Any close (Cancel, dismissal, a push started)
+   * discards it, and so does moving to another task.
    */
   const [openedSshPush, setSshPush] = useState<{ scope: SshPushScope; key: string } | null>(null);
-  // Seal the key only for the task's current, verified pin.
-  const sshPushKnownBinding = selectedRemote?.webUrl ?? null;
-  const sshPushBinding = (): string | null =>
-    repository.confirmed && !repository.isHeld() ? sshPushKnownBinding : null;
-  // A known changed pin or another task ends the dialog; an unverified pin
-  // holds it until a current setup arrives.
   const sshPushLeft =
     openedSshPush !== null &&
-    (openedSshPush.scope.projectId !== projectId ||
-      openedSshPush.scope.taskId !== taskId ||
-      (repositoryMode !== "unknown" &&
-        (sshPushKnownBinding !== openedSshPush.scope.binding ||
-          (selectedRemote?.id ?? null) !== openedSshPush.scope.remoteId)));
+    (openedSshPush.scope.projectId !== projectId || openedSshPush.scope.taskId !== taskId);
   if (sshPushLeft) setSshPush(null);
   const sshPush = sshPushLeft ? null : openedSshPush;
   const sealing = useRef<SshPushScope | null>(null);
@@ -2067,29 +2037,6 @@ function TaskRightSidebar() {
     sealing.current = null;
     setSshPush(null);
   };
-  const sshCurrent = useRef<(() => boolean) | null>(null);
-  useLayoutEffect(() => {
-    const scope = sshPush?.scope;
-    sshCurrent.current = () => {
-      if (
-        !scope ||
-        sshPushBinding() !== scope.binding ||
-        !repository.confirmed ||
-        repository.isHeld()
-      )
-        return false;
-      const cached = repository.readCached();
-      return (
-        !!cached &&
-        scope.remoteId !== null &&
-        cached.remoteId === scope.remoteId &&
-        cached.remotes.some((r) => r.id === scope.remoteId && r.webUrl === scope.binding)
-      );
-    };
-    return () => {
-      sshCurrent.current = null;
-    };
-  });
   useLayoutEffect(
     () => () => {
       sealing.current = null;
@@ -2663,7 +2610,6 @@ function TaskRightSidebar() {
         awaitingApproval: data?.taskState.planGate === "awaiting_user",
       })
     : null;
-  const projectGit = heavySlices.repository;
   const hasCodeRepo = data?.task.deliveryCode === "required" && projectGit?.bound === true;
   const filteredArtifacts =
     filterAgentId != null
@@ -3069,10 +3015,8 @@ function TaskRightSidebar() {
           progressPct={data.task.progressPct}
           progressNote={data.task.progressNote}
           baseBranch={data.task.baseBranch}
-          mode={repositoryMode}
-          remoteDefault={selectedRemote?.defaultBranch ?? null}
-          repository={repository}
-          hasRepo={repositoryMode === "converted" ? selectedRemote !== null : hasCodeRepo}
+          remoteDefault={projectGit?.remoteDefaultBranch ?? null}
+          hasRepo={projectGit !== null}
           goalChildren={data.taskChildren}
           childrenLoading={heavySlices.slices.taskChildren === undefined}
           planRow={planRow}
@@ -3721,17 +3665,11 @@ function TaskRightSidebar() {
                       return;
                     }
                     if (!projectId || !taskId) return;
-                    const binding = sshPushBinding();
-                    if (binding === null) {
-                      toast.error(REPOSITORY_UNVERIFIED);
+                    if (!projectGit?.webUrl) {
+                      toast.error("Task repository is unavailable");
                       return;
                     }
-                    const scope = {
-                      projectId,
-                      taskId,
-                      binding,
-                      remoteId: selectedRemote?.id ?? null,
-                    };
+                    const scope = { projectId, taskId };
                     setTimeout(() => {
                       setSshPush({ scope, key: "" });
                     }, 0);
@@ -4166,28 +4104,13 @@ function TaskRightSidebar() {
                 const trimmed = opened.key.trim();
                 if (trimmed.length === 0) return;
                 const { scope } = opened;
-                // Sealed only for the scope the dialog opened with, and only
-                // while the current projection still names it.
-                const bindingUrl = sshPushBinding();
-                if (bindingUrl === null) {
-                  toast.error(REPOSITORY_UNVERIFIED);
+                if (!projectGit?.webUrl) {
+                  toast.error("Task repository is unavailable");
                   return;
                 }
-                if (
-                  bindingUrl !== scope.binding ||
-                  scope.projectId !== projectId ||
-                  scope.taskId !== taskId
-                ) {
-                  closeSshPush();
-                  return;
-                }
-                if (sealing.current || !projectRow || !sshCurrent.current?.()) return;
+                const expectedRoute = { remoteId: projectGit.remoteId, webUrl: projectGit.webUrl };
+                if (sealing.current || !projectRow) return;
                 sealing.current = scope;
-                const signal = repository.readSignal();
-                const stillCurrent = () =>
-                  sealing.current === scope &&
-                  repository.readSignal() === signal &&
-                  sshCurrent.current?.();
                 setSshPush({ scope, key: "" });
                 void (async () => {
                   try {
@@ -4197,25 +4120,23 @@ function TaskRightSidebar() {
                       }),
                       { accountId: projectRow.accountId },
                     );
-                    if (!stillCurrent()) return;
+                    if (sealing.current !== scope) return;
                     const envelope = await sealSecret(
                       key.publicKey,
                       key.kid,
                       trimmed,
-                      sshKeyBinding(bindingUrl),
+                      sshKeyBinding(expectedRoute.webUrl),
                     );
                     // The dialog may have closed or left its scope while the
                     // key was sealed: that envelope is dropped.
-                    if (!stillCurrent()) return;
+                    if (sealing.current !== scope) return;
                     closeSshPush();
                     gitPushSsh.mutate({
                       projectId: scope.projectId,
                       taskId: scope.taskId,
                       requestId: crypto.randomUUID(),
                       sshPrivateKey: envelope,
-                      ...(scope.remoteId
-                        ? { expectedRoute: { remoteId: scope.remoteId, webUrl: scope.binding } }
-                        : {}),
+                      expectedRoute,
                     });
                   } catch (error) {
                     if (sealing.current === scope)
@@ -4620,18 +4541,13 @@ export function SidebarTaskProgress({
   );
 }
 
-/** What the task's repository setup says about the project, once current. */
-type RepositoryMode = "unknown" | "converted";
-
 export function GoalModeSections({
   projectId,
   taskId,
   progressPct,
   progressNote,
   baseBranch,
-  mode,
   remoteDefault,
-  repository,
   hasRepo,
   goalChildren,
   planRow,
@@ -4643,11 +4559,8 @@ export function GoalModeSections({
   progressPct: number | null;
   progressNote: string | null;
   baseBranch: string | null;
-  /** A held setup shows the saved branch and submits nothing. */
-  mode: RepositoryMode;
-  /** The selected remote's default branch, with remotes. */
+  /** The default branch of the task's repository. */
   remoteDefault: string | null;
-  repository: { confirmed: boolean; isHeld: () => boolean };
   hasRepo: boolean;
   childrenLoading?: boolean;
   goalChildren: TaskItem[];
@@ -4679,9 +4592,9 @@ export function GoalModeSections({
   const [baseInput, setBaseInput] = useState<string | null>(null);
   const baseValue = baseInput ?? baseBranch ?? "";
   const trimmedBase = baseValue.trim();
-  const fallbackBase = mode === "converted" ? remoteDefault : null;
-  const baseError = mode === "converted" ? (amend.error?.message ?? null) : null;
-  const baseSubmitBlocked = mode === "unknown" || (trimmedBase === "" && !remoteDefault);
+  // A blank field takes the default its placeholder shows, by name.
+  const proposedBase = trimmedBase || remoteDefault;
+  const baseError = amend.error?.message ?? null;
 
   // Same split the left sidebar's task lists use: done ≡ archived, and the done
   // ones collapse into a group. `isArchivedSidebarTask` is shared so the two
@@ -4756,7 +4669,7 @@ export function GoalModeSections({
                 data-testid="goal-base-branch-trigger"
               >
                 <GitBranch className="size-3.5" />
-                <span className="font-mono">{baseBranch ?? fallbackBase ?? "base"}</span>
+                <span className="font-mono">{baseBranch ?? remoteDefault ?? "base"}</span>
               </PopoverTrigger>
               <PopoverContent align="end" className="w-60">
                 <div className="flex flex-col gap-1.5">
@@ -4769,7 +4682,7 @@ export function GoalModeSections({
                     data-testid="goal-base-branch-input"
                     {...amendWrite.asyncProps}
                     className="h-7 text-base md:text-xs"
-                    placeholder={fallbackBase ?? "default"}
+                    placeholder={remoteDefault ?? "default"}
                     value={baseValue}
                     aria-invalid={baseError !== null}
                     onChange={(e) => {
@@ -4785,20 +4698,16 @@ export function GoalModeSections({
                     className="h-7"
                     data-testid="goal-base-branch-save"
                     disabled={
-                      !readiness.canEditSettings ||
-                      amendWrite.state === "saving" ||
-                      baseSubmitBlocked
+                      !readiness.canEditSettings || amendWrite.state === "saving" || !proposedBase
                     }
                     onClick={() => {
                       if (
                         !readiness.canEditSettings ||
-                        baseSubmitBlocked ||
                         amendWrite.state === "saving" ||
-                        !repository.confirmed ||
-                        repository.isHeld()
+                        !proposedBase
                       )
                         return;
-                      void amendWrite.submit(trimmedBase);
+                      void amendWrite.submit(proposedBase);
                     }}
                   >
                     <PendingIcon

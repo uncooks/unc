@@ -65,12 +65,3 @@ export function resolveFileLinkUrl(opts: {
     path: opts.path,
   });
 }
-
-/** A failed or refreshing metadata read may still carry the previous task pair. */
-export function currentTaskRepository<T>(query: {
-  isFetching: boolean;
-  isError: boolean;
-  data?: { repository: T };
-}) {
-  return query.isFetching || query.isError ? null : (query.data?.repository ?? null);
-}

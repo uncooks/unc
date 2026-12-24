@@ -32,13 +32,21 @@ const mocks = vi.hoisted(() => ({
   ownershipKeys: [] as string[],
   ids: [] as string[],
   effects: [] as { effect: () => (() => void) | undefined; deps?: readonly object[] }[],
-  mutateAsync: vi.fn((_input: object) => Promise.resolve({ ok: true })),
+  mutateAsync: vi.fn((_input: object): Promise<{ ok: boolean; taskId?: string; number?: number }> =>
+    Promise.resolve({ ok: true }),
+  ),
   clearDraft: vi.fn(),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
   /** Persisted drafts by storage key, for forms that keep one. */
   drafts: {} as Record<string, string>,
   quickProject: null as object | null,
+  /** `project.get` query state beside its data, such as a refetch in flight. */
+  quickProjectRead: {} as object,
+  /** The real Manager creation hook, for a test that drives its commands. */
+  realManagerHook: false,
+  slugs: new Map<string, { accountSlug: string; projectSlug: string }>(),
+  navigate: vi.fn(),
   quickWorkflows: [] as {
     id: string;
     name: string;
@@ -150,7 +158,11 @@ vi.mock("@/hooks/use-mark-task-seen", async (importOriginal) => ({
 }));
 vi.mock("@/components/task-link", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/components/task-link")>()),
-  useTaskNavigate: () => vi.fn(),
+  useTaskNavigate: () => mocks.navigate,
+}));
+vi.mock("@/contexts/project-slugs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/contexts/project-slugs")>()),
+  useProjectSlugs: () => mocks.slugs,
 }));
 vi.mock("@/contexts/settings-modal", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/contexts/settings-modal")>()),
@@ -189,9 +201,15 @@ vi.mock("sonner", () => ({
   toast: { success: mocks.toastSuccess, error: mocks.toastError },
 }));
 
-vi.mock("@/hooks/use-create-manager-task", () => ({
-  useCreateManagerTask: () => ({ create: mocks.mutateAsync, isPending: false }),
-}));
+vi.mock("@/hooks/use-create-manager-task", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/use-create-manager-task")>();
+  return {
+    useCreateManagerTask: (projectId: string) =>
+      mocks.realManagerHook
+        ? actual.useCreateManagerTask(projectId)
+        : { create: mocks.mutateAsync, isPending: false },
+  };
+});
 
 vi.mock("@/hooks/use-task-detail-readiness", () => ({
   useTaskDetailReadiness: () => ({ actionsConfirmed: true }),
@@ -227,6 +245,8 @@ vi.mock("@/components/providers", () => {
         requestReplanning: mutation,
         answerValidationFinding: mutation,
         createQuick: mutation,
+        createManager: mutation,
+        startTask: mutation,
       },
       workflow: {
         list: {
@@ -234,7 +254,13 @@ vi.mock("@/components/providers", () => {
         },
       },
       project: {
-        get: { useQuery: () => ({ data: mocks.quickProject, isLoading: false }) },
+        get: {
+          useQuery: () => ({
+            data: mocks.quickProject ?? undefined,
+            isLoading: false,
+            ...mocks.quickProjectRead,
+          }),
+        },
         managerHome: { useQuery: () => ({ data: mocks.managerHome }) },
       },
       runtime: { listForProject: { useQuery: () => ({ data: mocks.runtimeList }) } },
@@ -348,6 +374,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.mutateAsync.mockImplementation(() => Promise.resolve({ ok: true }));
   mocks.quickWorkflows = [{ ...STANDARD_WORKFLOW }];
+  mocks.quickProjectRead = {};
+  mocks.realManagerHook = false;
+  mocks.slugs.clear();
   mocks.ownershipKeys = [];
   mocks.ownershipFor = null;
   mocks.ids = [];
@@ -874,6 +903,14 @@ describe("quick create on a project whose connection is not ready", () => {
     return render(() => QuickCreateForm({ projectId: "project", open: true, onClose: vi.fn() }));
   };
   const toggle = (tree: ReactNode) => findByTestId(tree, "quick-create-deliverable-toggle");
+  /** Create, then Create & open. */
+  const buttons = (node: ReactNode): (Props & { disabled?: boolean })[] =>
+    Children.toArray(node).flatMap((child) => {
+      if (!isValidElement<Props>(child)) return [];
+      return child.type === Button
+        ? [child.props]
+        : [...buttons(child.props.render), ...buttons(child.props.children)];
+    });
   const offered = (tree: ReactNode) =>
     (["code", "answer", "collab", "manager"] as const).filter((type) => {
       try {
@@ -917,6 +954,91 @@ describe("quick create on a project whose connection is not ready", () => {
       expect.objectContaining({ deliverable: "code", brief: "Fix the flaky login test" }),
     );
     expect(mocks.clearDraft).toHaveBeenCalledWith(deliverableKey);
+  });
+
+  describe("while the project is read again", () => {
+    const READING = { isFetching: true, isPaused: false, isError: false };
+
+    it.each(["Create", "Create & open"])("%s creates the Code task", async (action) => {
+      mocks.quickProjectRead = READING;
+      mocks.mutateAsync.mockResolvedValue({ ok: true, number: 7 });
+      const tree = form(true);
+      expect(() => findByTestId(tree, "quick-create-code-blocked")).toThrow();
+      expect(() => findByTestId(tree, "quick-create-project-error")).toThrow();
+      const button = buttons(tree)[action === "Create" ? 0 : 1];
+      expect(button?.disabled).toBe(false);
+      button?.onClick?.({});
+      await flushMicrotasks();
+      expect(mocks.mutateAsync).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ deliverable: "code", brief: "Fix the flaky login test" }),
+      );
+      expect(mocks.navigate).toHaveBeenCalledTimes(action === "Create" ? 0 : 1);
+    });
+
+    it.each([false, true])(
+      "Manager Send creates, starts and opens the task, with a project directory: %s",
+      async (directory) => {
+        mocks.realManagerHook = true;
+        mocks.quickProjectRead = READING;
+        mocks.quickProject = { id: "project", repoUrl: null, accountSlug: "old", slug: "old" };
+        if (directory) mocks.slugs.set("project", { accountSlug: "acme", projectSlug: "app" });
+        mocks.drafts = { "unc.quickCreateDraft.project.manager": "Plan the release" };
+        mocks.runtimeList = [
+          {
+            id: "rt",
+            name: "Runtime",
+            socketConnected: true,
+            status: "idle",
+            availableAdapters: [],
+          },
+        ];
+        mocks.managerHome = { coordinatorAgent: null };
+        mocks.runtimePref = { runtimeId: "rt" };
+        mocks.mutateAsync.mockResolvedValue({ ok: true, taskId: "created", number: 7 });
+        try {
+          const tree = render(
+            () =>
+              QuickCreateForm({
+                projectId: "project",
+                open: true,
+                managerOnly: true,
+                onClose: vi.fn(),
+              }),
+            ["", "", [], false, {}, "upload-draft"],
+          );
+          const send = find(tree, ComposerSendButton) as { disabled: boolean; onClick: () => void };
+          expect(send.disabled).toBe(false);
+          send.onClick();
+          await flushMicrotasks();
+          expect(mocks.mutateAsync.mock.calls).toEqual([
+            [expect.objectContaining({ projectId: "project", brief: "Plan the release" })],
+            [expect.objectContaining({ taskId: "created", runtimeId: "rt" })],
+          ]);
+          expect(mocks.navigate).toHaveBeenCalledExactlyOnceWith(
+            directory ? "/acme/app/7" : "/api/go/task/created",
+          );
+        } finally {
+          mocks.runtimeList = undefined;
+          mocks.managerHome = undefined;
+          mocks.runtimePref = undefined;
+        }
+      },
+    );
+  });
+
+  it("offers a retry only when the project never loaded", () => {
+    const refetch = vi.fn(() => Promise.resolve());
+    mocks.quickProjectRead = { isFetching: false, isError: true, refetch };
+    expect(() => findByTestId(form(true), "quick-create-project-error")).toThrow();
+    mocks.quickProject = null;
+    const tree = render(() =>
+      QuickCreateForm({ projectId: "project", open: true, onClose: vi.fn() }),
+    );
+    const error = Children.toArray(findByTestId(tree, "quick-create-project-error").children);
+    expect(error[0]).toBe("Couldn't load the project.");
+    const [retry] = error.filter((node) => isValidElement<Props>(node));
+    retry?.props.onClick?.({});
+    expect(refetch).toHaveBeenCalledOnce();
   });
 
   it("offers Manager, selected, in a project with no general workflow", () => {

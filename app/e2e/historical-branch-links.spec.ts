@@ -4,6 +4,7 @@ import {
   type BrowserContext,
   type Locator,
   type Page,
+  type Request,
   type Route,
   type WebSocket,
   type WebSocketRoute,
@@ -1121,27 +1122,15 @@ for (const mobile of [false, true]) {
           await page.getByRole("button", { name: "Open task panel", exact: true }).click();
         const sidebar = page.locator(`.rside-body:visible [data-artifact-id="${artifactId}"]`);
         await expect(sidebar).toBeVisible();
-        const consumed = page.waitForResponse(async (response) => {
-          const index =
-            decodeURIComponent(new URL(response.url()).pathname)
-              .split("/api/trpc/")[1]
-              ?.split(",")
-              .indexOf("task.repositorySetup") ?? -1;
-          if (index < 0 || !response.ok()) return false;
-          const body = (await response.json()) as {
-            result?: { data: Parameters<typeof superjson.deserialize>[0] };
-          }[];
-          const result = body[index]?.result;
-          if (!result) return false;
-          const fresh = superjson.deserialize<{
-            remoteId: string;
-            remotes: { id: string; isDefault: boolean }[];
-          }>(result.data);
-          return (
-            fresh.remoteId === remoteId && fresh.remotes.some((r) => r.id === b.id && r.isDefault)
-          );
-        });
         const version = await client.e2e.remoteSettingsVersion.query(owner);
+        // Only a read sent after the default starts to change can carry it.
+        const reread = new Set<Request>();
+        page.on("request", (request) => {
+          if (new URL(request.url()).pathname.includes("task.taskMetaSlice")) reread.add(request);
+        });
+        const consumed = page.waitForResponse(
+          (response) => reread.has(response.request()) && response.ok(),
+        );
         await client.e2e.setDefaultRemote.mutate({ ...owner, remoteId: b.id, version });
         const setup = await client.task.repositorySetup.query(pinned);
         expect(setup.remoteId).toBe(remoteId);
@@ -2209,7 +2198,27 @@ test.describe("historical branch links — desktop lifecycle", () => {
     await expect(prRow).toBeVisible();
     await expect(sidebarBranch(page)).toHaveCount(0);
 
-    await s.fixture({ kind: "retire", projectId: s.projectId, remoteId: s.remoteId });
+    // The loaded section stays as it is until the answer without a repository lands.
+    const asked = Promise.withResolvers<undefined>();
+    const release = Promise.withResolvers<undefined>();
+    const holdMeta = async (route: Route) => {
+      if (route.request().url().includes("task.taskMetaSlice")) {
+        asked.resolve(undefined);
+        await release.promise;
+      }
+      await route.fallback();
+    };
+    await page.route("**/api/trpc/**", holdMeta);
+    try {
+      await s.fixture({ kind: "retire", projectId: s.projectId, remoteId: s.remoteId });
+      await asked.promise;
+      await expect(page.getByRole("button", { name: "Git actions" })).toBeVisible();
+      await expect(prRow.getByRole("link")).toHaveCount(1);
+      await expect(sidebarBranch(page)).toHaveCount(0);
+    } finally {
+      release.resolve(undefined);
+      await page.unroute("**/api/trpc/**", holdMeta);
+    }
     for (const reload of [false, true]) {
       if (reload) {
         await page.reload();
@@ -2355,6 +2364,7 @@ for (const mobile of [false, true]) {
       });
       const pinned = await s.fixture({
         kind: "pin",
+        saveBase: true,
         projectId: s.projectId,
         taskId: s.taskId,
         repoUrl: B.repoUrl,
@@ -2421,7 +2431,11 @@ for (const mobile of [false, true]) {
         expect(envelope).toMatchObject({
           bind: { purpose: "ssh-key", target: "ssh://gitlab.com", label: "" },
         });
-        expect(gate.calls[0]?.input).toMatchObject({ projectId: s.projectId, taskId: s.taskId });
+        expect(gate.calls[0]?.input).toMatchObject({
+          projectId: s.projectId,
+          taskId: s.taskId,
+          expectedRoute: { remoteId: bRemoteId, webUrl: B.repoUrl },
+        });
         const answered = page.waitForResponse((response) =>
           new URL(response.url()).pathname.includes("task.gitPushWithSshKey"),
         );

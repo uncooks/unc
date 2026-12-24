@@ -2,7 +2,7 @@ import { gitLabWebhookRegistrationRequests } from "./helpers/gitlab-webhooks";
 import { fakeGitLabRuntimeResults } from "./helpers/fake-gitlab-runtime";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page, type Route } from "@playwright/test";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
 import { loginViaApi } from "./helpers/login";
@@ -981,7 +981,9 @@ test.describe("Goals B5 — goal UI", () => {
     );
   });
 
-  test("Quick Create waits for the current default without losing the brief", async ({ page }) => {
+  test("Quick Create stays usable while the project is read again, and keeps the brief across a blocked default", async ({
+    page,
+  }) => {
     await loginViaApi(page, { email: seed.email, password: seed.password });
     const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
@@ -1029,35 +1031,40 @@ test.describe("Goals B5 — goal UI", () => {
     await editor.fill("preserved through refresh");
     const create = page.getByRole("button", { name: "Create", exact: true });
     await expect(create).toBeEnabled();
-    const arrived = Promise.withResolvers<undefined>();
-    const release = Promise.withResolvers<undefined>();
     let submits = 0;
     page.on("request", (r) => {
       if (r.url().includes("task.createQuick")) submits++;
     });
-    await page.route("**/api/trpc/**", async (route) => {
-      const path = decodeURIComponent(route.request().url().split("?")[0] ?? "");
-      if (path.split("/").at(-1)?.split(",").includes("project.get")) {
-        arrived.resolve(undefined);
-        await release.promise;
-      }
-      await route.continue();
-    });
+    /** Holds every `project.get` answer from the next request on, until released. */
+    const holdProjectReads = async () => {
+      const arrived = Promise.withResolvers<undefined>();
+      const release = Promise.withResolvers<undefined>();
+      const handler = async (route: Route) => {
+        const path = decodeURIComponent(route.request().url().split("?")[0] ?? "");
+        if (path.split("/").at(-1)?.split(",").includes("project.get")) {
+          arrived.resolve(undefined);
+          await release.promise;
+        }
+        await route.fallback();
+      };
+      await page.route("**/api/trpc/**", handler);
+      return {
+        arrived: arrived.promise,
+        release: async () => {
+          release.resolve(undefined);
+          await page.unroute("**/api/trpc/**", handler);
+        },
+      };
+    };
+    const blockedRead = await holdProjectReads();
     try {
       await change("second", "3");
-      await arrived.promise;
-      await expect(create).toBeDisabled();
-      await create.evaluate((button) => {
-        if (button instanceof HTMLButtonElement) button.click();
-      });
-      await editor.press("Control+Enter");
-      const answer = page.getByTestId("quick-create-deliverable-answer");
-      await answer.click();
+      await blockedRead.arrived;
+      await expect(page.getByTestId("quick-create-code-blocked")).toHaveCount(0);
+      await expect(code).toHaveAttribute("aria-pressed", "true");
       await expect(create).toBeEnabled();
-      await code.click();
-      await expect(create).toBeDisabled();
     } finally {
-      release.resolve(undefined);
+      await blockedRead.release();
     }
     const reason = (await client.project.get.query({ id })).connection?.problems[0]?.message;
     if (!reason) throw new Error("Missing blocked reason");
@@ -1068,6 +1075,20 @@ test.describe("Goals B5 — goal UI", () => {
     await expect(create).toBeEnabled();
     await expect(editor).toContainText("preserved through refresh");
     expect(submits).toBe(0);
+
+    const readyRead = await holdProjectReads();
+    try {
+      await client.project.update.mutate({ id, description: "Changed while reading" });
+      await readyRead.arrived;
+      const created = page.waitForResponse((r) => r.url().includes("task.createQuick"));
+      await create.click();
+      expect((await created).ok()).toBe(true);
+      await expect(create).toHaveCount(0);
+    } finally {
+      await readyRead.release();
+    }
+    const tasks = await client.task.list.query({ projectId: id });
+    expect(tasks.map((task) => task.title)).toEqual(["preserved through refresh"]);
   });
 
   test("collab setup: one Subtasks row per project, each restricting only its own workflows", async ({

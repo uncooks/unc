@@ -286,6 +286,9 @@ describe("versioned task heavy slices", () => {
         (await caller.taskMetaSlice({ projectId: f.projectId, taskId: f.taskId })).repository;
       expect(await read()).toMatchObject({
         bound: true,
+        remoteId: a.id,
+        webUrl: a.repoUrl,
+        remoteDefaultBranch: "trunk",
         repoUrl: a.repoUrl,
         defaultBranch: "main",
         forgeRepoId: "7",
@@ -296,6 +299,8 @@ describe("versioned task heavy slices", () => {
         await taskLinkMetadata(observed, { ...pinned, goalTaskId: "local-goal" }),
       ).toMatchObject({
         bound: true,
+        remoteId: a.id,
+        webUrl: a.repoUrl,
         repoUrl: null,
       });
       await db
@@ -308,6 +313,9 @@ describe("versioned task heavy slices", () => {
         .set({ remoteId: b.id, baseBranch: "release" })
         .where(eq(tasks.id, f.taskId));
       expect(await read()).toMatchObject({
+        remoteId: b.id,
+        webUrl: b.repoUrl,
+        remoteDefaultBranch: "main",
         repoUrl: b.repoUrl,
         defaultBranch: "release",
         forgeRepoId: "8",

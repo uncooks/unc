@@ -1,8 +1,5 @@
 "use client";
 
-import { useQueryClient } from "@tanstack/react-query";
-import { readCurrentProject } from "@/lib/project-remote-writes";
-
 import { useRef } from "react";
 import { trpc } from "@/components/providers";
 import { useTaskNavigate } from "@/components/task-link";
@@ -56,7 +53,6 @@ export function useCreateManagerTask(projectId: string) {
   const createMutation = trpc.task.createManager.useMutation();
   const startMutation = trpc.task.startTask.useMutation();
   const utils = trpc.useUtils();
-  const queryClient = useQueryClient();
   const { taskPath } = useEntityUrls();
   const navigate = useTaskNavigate();
   const slugs = useProjectSlugs().get(projectId);
@@ -65,10 +61,6 @@ export function useCreateManagerTask(projectId: string) {
     options: CreateManagerOptions = {},
   ): Promise<CreateManagerResult> => {
     const { open = false, draftId, documentRefs, start } = options;
-    // Resolve an opening destination before creation even while the shared directory loads.
-    const project = open && !slugs ? await readCurrentProject(utils, queryClient, projectId) : null;
-    const accountSlug = slugs?.accountSlug ?? project?.accountSlug;
-    const projectSlug = slugs?.projectSlug ?? project?.slug;
     const key = JSON.stringify([projectId, brief, draftId, documentRefs]);
     if (pending.current?.key !== key) pending.current = { key, commandId: crypto.randomUUID() };
     const created = await createMutation.mutateAsync({
@@ -107,8 +99,13 @@ export function useCreateManagerTask(projectId: string) {
         startError = { message: failure.message, refused: failure.refused };
       }
     }
-    if (open && accountSlug && projectSlug)
-      navigate(taskPath(accountSlug, projectSlug, created.number));
+    // Without the project directory, the redirect finds the task's page by its id.
+    if (open)
+      navigate(
+        slugs
+          ? taskPath(slugs.accountSlug, slugs.projectSlug, created.number)
+          : `/api/go/task/${created.taskId}`,
+      );
     return { taskId: created.taskId, number: created.number, startError };
   };
   return { create, isPending: createMutation.isPending || startMutation.isPending };
