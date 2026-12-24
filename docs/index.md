@@ -71,7 +71,7 @@ unc automates the tedious parts, so your attention goes to decisions and reviews
 - Agents never stop to ask for permission. Each gets a full terminal inside its sandbox, so there are no approval prompts to click through.
 - Nudges keep agents moving when they stall, loop, or wander off.
 - The agent that owns a task fixes its validation findings, CI failures, and merge conflicts. You can reach it from the unc UI, a PR or MR comment, or Slack.
-- unc cleans up worktrees, files and Docker containers once a task no longer needs them.
+- unc cleans up agent files and Docker containers. A completed or cancelled task gives up its checkouts, but keeps its conversations until [retention or deletion](/concepts/tasks#retention).
 - Loops (early access) run recurring jobs such as nightly log checks on a cheap model, crash report investigations and bug hunts. They also react to external events like a GitHub issue assignment or a PR comment.
 
 ## What it costs you

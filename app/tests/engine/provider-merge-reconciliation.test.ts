@@ -926,7 +926,7 @@ async function handleInboxPrEvent(
     for (let pass = 0; pass < 2; pass++) {
       await db
         .update(integrationInboxDeliveries)
-        .set({ dueAt: sql`clock_timestamp()` })
+        .set({ dueAt: sql`clock_timestamp() - interval '1 second'` })
         .where(
           and(
             eq(integrationInboxDeliveries.machineKind, "request"),
@@ -9835,6 +9835,8 @@ describe("a provider merge settles the open Result of the cycle it closes", () =
       .where(eq(agents.id, f.seeded.coordinator.id));
     const runtimeId = coordinator?.runtimeId;
     if (!runtimeId) return;
+    const removal = await removalPending(db, runtimeId, f.seeded.coordinator.id);
+    if (removal) await settleAgentDataRemoval(db, removal, { done: true });
     await db
       .update(taskEffects)
       .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
@@ -10338,6 +10340,8 @@ describe("goal document publication after matched merge", () => {
         .from(agents)
         .where(eq(agents.id, f.seeded.coordinator.id));
       if (!closedGoalie?.runtimeId) throw new Error("goal runtime missing");
+      const removal = await removalPending(db, closedGoalie.runtimeId, closedGoalie.id);
+      if (removal) await settleAgentDataRemoval(db, removal, { done: true });
       await db
         .update(taskEffects)
         .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
@@ -10680,6 +10684,8 @@ describe("goal document publication after matched merge", () => {
         .from(agents)
         .where(eq(agents.id, f.seeded.coordinator.id));
       if (!closedGoalie?.runtimeId) throw new Error("goal runtime missing");
+      const removal = await removalPending(db, closedGoalie.runtimeId, closedGoalie.id);
+      if (removal) await settleAgentDataRemoval(db, removal, { done: true });
       await db
         .update(taskEffects)
         .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })

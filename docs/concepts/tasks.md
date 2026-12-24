@@ -78,7 +78,9 @@ An agent shows you a file from its runtime by presenting it. The file appears in
 
 unc permanently deletes old tasks. **Clear stale tasks**, in the project's **Limits** settings, sets how long a closed task stays: 30 days by default. A completed or cancelled task is deleted that many days after it closes. A failed task stays until you archive it, then the same countdown starts. Turn the setting off to keep tasks forever.
 
-Deletion takes the task's worktrees, uploads, agent transcripts, and the documents that belong only to it. To keep a document, promote it to the Library first. A goal and its children are deleted together, once the last of them is due.
+Task deletion takes the task's uploads and documents that belong only to it. To keep a document, promote it to the Library first. A goal and its children are deleted together, once the last of them is due.
+
+When task retention ends or a task or project is deleted, unc deletes the records without waiting for runtime file cleanup. The runtime removes the agents' remaining checkout files and conversations, including Codex and OpenCode, right away or when it next connects. Account deletion also requests removal, but files on a runtime that does not receive or finish the request stay on that machine. See [Clean up worktrees](/concepts/runtimes#clean-up-worktrees).
 
 A ref attached to another task keeps its source available. An attachment delays deletion only of its source. Tasks that keep each other alive are deleted together once all are due and no other task still holds an attachment to them. Deleting a project overrides its attachment pins.
 

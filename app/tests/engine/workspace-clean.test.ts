@@ -1,12 +1,9 @@
-import { requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
 /**
  * The claim behind the project cleanup command.
  *
- * Four paths can reach the same workspace — the closure effect, the retire tail,
- * the coordinator's `stop_agent` tail, and the sweeper — and nothing orders them
- * against each other. So the interesting cases here are all about what happens
- * when two of them arrive at once, and about what a command still in flight is
- * allowed to write when its agent has already moved on.
+ * The stop effect, retire tail and periodic pass can all reach the same workspace.
+ * The claim prevents duplicate work and fences writes from an in-flight command
+ * after its agent moves on.
  */
 import { describe, expect, it, vi, afterEach, beforeEach } from "vitest";
 import { eq, sql } from "drizzle-orm";
@@ -22,6 +19,7 @@ import { requestDispatch, claimDueWakeups, WakeupLeaseLostError } from "@/server
 import { sessionAuthority, SessionSupersededError } from "@/server/runtime/session-authority";
 import { runSendBoundary } from "../helpers/runtime-command-mocks";
 import { agentWorkspaceIsRetired, WORKSPACE_CLEAN_CLAIM_TTL_MS } from "@/server/db/lifecycle";
+import { requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
 
 import { isRuntimeConnected, runtimeHasCapability } from "@/server/runtime/connection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";

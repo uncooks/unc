@@ -118,7 +118,7 @@ async function fixture() {
         .set(
           recover
             ? { claimUntil: sql`clock_timestamp() - interval '1 second'` }
-            : { dueAt: sql`clock_timestamp()`, retryNotBefore: null },
+            : { dueAt: sql`clock_timestamp() - interval '1 second'`, retryNotBefore: null },
         )
         .where(eq(forgeCiHeadStates.accountId, task.accountId));
       const lane = recover ? expired : job;

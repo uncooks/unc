@@ -77,6 +77,25 @@ afterEach(() => {
 const SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 describe("runtime pass SQL clock bindings", () => {
+  it.each([false, true])(
+    "bootstraps a first periodic sweep unless disabled: %s",
+    async (disabled) => {
+      vi.stubEnv("WORKTREE_SWEEP_DISABLED", String(disabled));
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const session = await seedSchedulerRuntime(db, "safety-sweep");
+        expect(
+          (await db.execute(checkRuntimeServiceSafetySql(session.runtimeId, NOW))).rows,
+        ).toHaveLength(disabled ? 0 : 1);
+        await checkRuntimeSafety(db, session.runtimeId, NOW);
+        expect(await db.select().from(schedulerServiceWakeups)).toHaveLength(disabled ? 0 : 1);
+        expect(await db.select().from(schedulerWakeups)).toEqual([]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
   it("schedules the next worktree sweep from completion after a slow runtime command", async () => {
     vi.stubEnv("WORKTREE_SWEEP_DISABLED", "false");
     const { db, pglite } = await createTestDatabase();
@@ -351,6 +370,53 @@ describe("runtime pass SQL clock bindings", () => {
         selfRearm: false,
       });
       expect(sendRuntimeCommand).not.toHaveBeenCalled();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("re-arms when a removal comes due during periodic discovery", async () => {
+    vi.stubEnv("WORKTREE_SWEEP_DISABLED", "false");
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const session = await seedSchedulerRuntime(db, "crossing-service", NOW);
+      markRuntimeReady(session.runtimeId, session.connectionId, session.activeConnectionSeq);
+      await db.insert(agentDataRemovals).values({
+        agentId: 990_005,
+        runtimeId: session.runtimeId,
+        scope: "agent",
+        retryAt: new Date(NOW.getTime() + 5_000),
+      });
+      await requestDispatch(db, session.runtimeId, { lane: "service", now: NOW });
+      const [wake] = await claimDueWakeups(db, {
+        lane: "service",
+        localSessions: [session],
+        now: NOW,
+        limit: 1,
+      });
+      if (!wake) throw new Error("Missing service wake");
+      let now = NOW;
+      const afterListing = new Date(NOW.getTime() + 10_000);
+      runtimeCommand.mockImplementationOnce(async (...args) => {
+        await runSendBoundary(args);
+        now = afterListing;
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: "crossing-service-list",
+          accepted: true,
+          result: { ids: [], next: null },
+        };
+      });
+      expect(await runRuntimeServicePass(wake, { db, now: () => now })).toEqual({
+        more: false,
+        nextDueAt: afterListing,
+        selfRearm: true,
+      });
+      expect(runtimeCommand.mock.calls.map(([, command]) => command.type)).toEqual([
+        "ListAgentIds",
+      ]);
+      expect(await db.select().from(agentDataRemovals)).toHaveLength(1);
     } finally {
       await destroyTestDatabase(pglite);
     }

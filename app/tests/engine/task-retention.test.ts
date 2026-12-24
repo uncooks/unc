@@ -2964,36 +2964,41 @@ describe("drainRetentionJobs", () => {
     expect(remaining.filter(Boolean).length).toBe(0);
   });
 
-  it("deletes unprotected task uploads despite malformed legacy session fields", async () => {
-    const s = await scaffoldTask(db, { taskStatus: "completed", withWorker: false });
-    const ordinary = await seedTaskUpload(db, s);
-    const provider = await seedCoreProviderUpload(db, s);
-    const [closed] = await db
-      .select()
-      .from(events)
-      .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "TaskCompleted")));
-    const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
-    if (!closed || !state) throw new Error("Missing terminal fixture");
-    const id = ulid();
-    await db.insert(taskEffects).values({
-      id,
-      taskId: s.taskId,
-      target: s.taskId,
-      effectKind: "task_data_purge",
-      originKey: `lifecycle:${closed.id}`,
-      originCycle: state.cycle,
-      payload: { deleteAllUploads: true, sessionOwners: "malformed" },
-    });
+  it.each([true, false, undefined])(
+    "honors the upload flag despite malformed legacy session fields: %s",
+    async (deleteAllUploads) => {
+      const s = await scaffoldTask(db, { taskStatus: "completed", withWorker: false });
+      const ordinary = await seedTaskUpload(db, s);
+      const provider = await seedCoreProviderUpload(db, s);
+      const [closed] = await db
+        .select()
+        .from(events)
+        .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "TaskCompleted")));
+      const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
+      if (!closed || !state) throw new Error("Missing terminal fixture");
+      const id = ulid();
+      await db.insert(taskEffects).values({
+        id,
+        taskId: s.taskId,
+        target: s.taskId,
+        effectKind: "task_data_purge",
+        originKey: `lifecycle:${closed.id}`,
+        originCycle: state.cycle,
+        payload: { deleteAllUploads, sessionOwners: "malformed" },
+      });
 
-    expect(await runEffectSweep(db, { lane: "db", effectIds: [id] })).toMatchObject({
-      completed: 1,
-    });
-    expect(await db.select().from(uploads).where(eq(uploads.id, ordinary))).toEqual([]);
-    expect(await db.select().from(uploads).where(eq(uploads.id, provider.upload.id))).toHaveLength(
-      1,
-    );
-    expect(sendRuntimeCommand).not.toHaveBeenCalled();
-  });
+      expect(await runEffectSweep(db, { lane: "db", effectIds: [id] })).toMatchObject({
+        completed: 1,
+      });
+      expect(await db.select().from(uploads).where(eq(uploads.id, ordinary))).toHaveLength(
+        deleteAllUploads ? 0 : 1,
+      );
+      expect(
+        await db.select().from(uploads).where(eq(uploads.id, provider.upload.id)),
+      ).toHaveLength(1);
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
+    },
+  );
 
   /** A finite task in released review has no archive anchor and stays retained. */
   it("never touches a FINITE task in released review, however old the release marker", async () => {
@@ -3013,7 +3018,7 @@ describe("drainRetentionJobs", () => {
     expect(await readTaskStatus(db, after?.id)).toBe("review");
     expect(await readTaskFinishedAt(db, after?.id)).toBeNull();
     expect(after?.dormantReleasedAt?.getTime()).toBe(releasedAt.getTime());
-    // No runtime reclaim was attempted against it.
+    expect(await db.select().from(agentDataRemovals)).toEqual([]);
   });
 });
 
@@ -3229,6 +3234,7 @@ describe("drainRetentionJobs — resting conversations", () => {
     expect(await readTaskStatus(db, after?.id)).toBe("review");
     expect(after?.dormantReleasedAt?.getTime()).toBe(parkedAt.getTime());
     expect(await readTaskFinishedAt(db, after?.id)).toBeNull();
+    expect(await db.select().from(agentDataRemovals)).toEqual([]);
   });
 
   /**
@@ -3254,6 +3260,7 @@ describe("drainRetentionJobs — resting conversations", () => {
     const after = await taskRow(db, s.taskId);
     expect(await readTaskStatus(db, after?.id)).toBe("review");
     expect(after?.dormantReleasedAt?.getTime()).toBe(reparkedAt.getTime());
+    expect(await db.select().from(agentDataRemovals)).toEqual([]);
   });
 
   it("honours conversationRetentionOverrideDays in both directions", async () => {

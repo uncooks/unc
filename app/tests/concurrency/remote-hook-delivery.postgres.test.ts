@@ -5980,9 +5980,10 @@ describePostgres("remote webhook transport", () => {
         await attempt("initial hold");
         const hold = await state();
         expect(hold.status).toBe("awaiting_identity");
-        await first.query("update integration_inbox_deliveries set due_at=now() where id=$1", [
-          hold.id,
-        ]);
+        await first.query(
+          "update integration_inbox_deliveries set due_at=now()-interval '1 second' where id=$1",
+          [hold.id],
+        );
         if (midsize) await first.query("analyze integration_outbox");
         await attempt("unlinked retry");
         expect((await state()).identityExpiresAt).toEqual(hold.identityExpiresAt);
@@ -6039,7 +6040,7 @@ describePostgres("remote webhook transport", () => {
         // The inherited lease still evaluates due foreign rows. Keep this
         // cost separate from discovery over the same unrelated history.
         await first.query(
-          "update integration_inbox_deliveries set status='pending', due_at=now() where id<>$1",
+          "update integration_inbox_deliveries set status='pending', due_at=now()-interval '1 second' where id<>$1",
           [hold.id],
         );
         await first.query("analyze integration_inbox_deliveries");
