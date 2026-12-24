@@ -478,7 +478,8 @@ export async function requestBrowserAgentRespawn(
     const [placement] = await tx
       .select({ runtimeId: agents.runtimeId })
       .from(agents)
-      .where(and(eq(agents.id, input.agentId), eq(agents.taskId, input.taskId)));
+      .where(and(eq(agents.id, input.agentId), eq(agents.taskId, input.taskId)))
+      .for("update");
     const runtimeId = task.runtimeId ?? placement?.runtimeId;
     if (runtimeId) {
       const decision = await agentDataLaunchDecision(tx, runtimeId, input.agentId);
