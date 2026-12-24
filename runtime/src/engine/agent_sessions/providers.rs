@@ -3,7 +3,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     future::Future,
-    io::{self, BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::Duration,
@@ -469,7 +469,7 @@ fn claude_entry_disappeared(error: &io::Error) -> bool {
         )
 }
 
-fn open_claude_inventory_file(project: &PinnedRoot, name: &OsStr) -> io::Result<Option<fs::File>> {
+fn open_claude_file(project: &PinnedRoot, name: &OsStr) -> io::Result<Option<fs::File>> {
     let regular = || match fs::symlink_metadata(project.descriptor_path().join(name)) {
         Ok(meta) => Ok(meta.is_file() && meta.nlink() == 1),
         Err(error) if claude_entry_disappeared(&error) => Ok(false),
@@ -485,7 +485,18 @@ fn open_claude_inventory_file(project: &PinnedRoot, name: &OsStr) -> io::Result<
     }
 }
 
+const CLAUDE_AUX_DIRS: [&str; 2] = ["file-history", "session-env"];
+
+fn optional_claude_dir(root: &PinnedRoot, path: &Path) -> io::Result<Option<PinnedRoot>> {
+    match root.child(path, false) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(error) if claude_entry_disappeared(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub(in crate::engine) struct ClaudeInventory {
+    config: Option<PinnedRoot>,
     projects: Option<PinnedRoot>,
     locations: BTreeMap<String, BTreeSet<OsString>>,
     pub inventory: CompleteInventory,
@@ -493,23 +504,17 @@ pub(in crate::engine) struct ClaudeInventory {
 
 impl ClaudeInventory {
     pub(in crate::engine) fn open(homes: &ProviderHomes) -> Result<Self, ProviderError> {
-        let config = match PinnedRoot::admit(&homes.claude_config, false) {
-            Ok(root) => Some(root),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
         let mut result = Self {
+            config: optional_root(&homes.claude_config)?,
             projects: None,
             locations: BTreeMap::new(),
             inventory: CompleteInventory::new(Provider::Claude),
         };
-        let Some(config) = config else {
+        let Some(config) = &result.config else {
             return Ok(result);
         };
-        let projects = match config.child(Path::new("projects"), false) {
-            Ok(projects) => projects,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(result),
-            Err(error) => return Err(error.into()),
+        let Some(projects) = optional_claude_dir(config, Path::new("projects"))? else {
+            return Ok(result);
         };
         for project in fs::read_dir(projects.descriptor_path())? {
             let project = project?;
@@ -529,7 +534,7 @@ impl ClaudeInventory {
                     continue;
                 };
                 if let Some(id) = text.strip_suffix(".jsonl").filter(|id| codex_uuid(id)) {
-                    let Some(file) = open_claude_inventory_file(&project, &name)? else {
+                    let Some(file) = open_claude_file(&project, &name)? else {
                         continue;
                     };
                     result.inventory.insert(claude_conversation(file, id)?);
@@ -553,8 +558,18 @@ impl ClaudeInventory {
         Ok(result)
     }
 
-    pub(in crate::engine) fn contains(&self, id: &str) -> bool {
-        self.locations.contains_key(id)
+    fn contains(&self, id: &str) -> io::Result<bool> {
+        if self.locations.contains_key(id) {
+            return Ok(true);
+        }
+        if let Some(config) = &self.config {
+            for store in CLAUDE_AUX_DIRS {
+                if optional_claude_dir(config, &Path::new(store).join(id))?.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -843,108 +858,66 @@ fn remove_known_file(root: &PinnedRoot, name: &Path, file: &fs::File) -> io::Res
     }
 }
 
-#[cfg(target_os = "linux")]
-fn remove_empty_child(parent: &PinnedRoot, name: &Path, child: &PinnedRoot) -> io::Result<()> {
-    match parent.remove_empty_child_if_identity(name, child.identity()?) {
-        Ok(()) => parent.sync_directory(),
-        Err(error)
-            if error.kind() == io::ErrorKind::NotFound
-                || error.raw_os_error() == Some(libc::ENOTEMPTY) =>
-        {
-            Ok(())
+fn remove_claude_dir(parent: &PinnedRoot, name: &Path, dir: &PinnedRoot) -> io::Result<()> {
+    let (device, inode) = dir.identity()?;
+    parent.remove_dir_all_if_identity(name, device, inode)?;
+    parent.sync_directory()
+}
+
+fn claude_subagent_is_foreign(file: fs::File, id: &str) -> io::Result<bool> {
+    let mut reader = BufReader::new(file);
+    let mut bytes = Vec::new();
+    loop {
+        match read_claude_row(&mut reader, &mut bytes)? {
+            ClaudeRow::Data => {}
+            ClaudeRow::Oversized => continue,
+            ClaudeRow::Eof => return Ok(false),
         }
-        Err(error) => Err(error),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClaudeOwnerFields {
-    session_id: Option<String>,
-    parent_session_id: Option<String>,
-}
-
-fn claude_file_owner(file: &fs::File, id: &str) -> io::Result<(bool, bool)> {
-    let rows = serde_json::Deserializer::from_reader(BufReader::new(file))
-        .into_iter::<ClaudeOwnerFields>();
-    let mut owned = false;
-    let mut foreign = false;
-    for row in rows {
-        let fields = row.map_err(|_| invalid("unreadable Claude session row"))?;
-        for session in [fields.session_id, fields.parent_session_id]
-            .into_iter()
-            .flatten()
-        {
-            if session == id {
-                owned = true;
-            } else {
-                foreign = true;
+        if let Ok(row) = serde_json::from_slice::<Value>(&bytes) {
+            if ["sessionId", "parentSessionId"]
+                .into_iter()
+                .filter_map(|key| row[key].as_str())
+                .any(|session| session != id)
+            {
+                return Ok(true);
             }
         }
     }
-    Ok((owned, foreign))
 }
 
-fn open_claude_file(root: &PinnedRoot, name: &Path) -> io::Result<Option<fs::File>> {
-    match root.open_regular(name) {
-        Ok(file) => Ok(Some(file)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-fn claude_metadata_foreign(file: &fs::File, id: &str) -> io::Result<bool> {
-    let mut bytes = Vec::new();
-    file.take(MAX_CLAUDE_ROW_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_CLAUDE_ROW_BYTES {
-        return Err(invalid("Claude subagent metadata exceeds limit"));
-    }
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| invalid("unreadable Claude subagent metadata"))?;
-    Ok(["sessionId", "parentSessionId"]
-        .into_iter()
-        .filter_map(|key| value[key].as_str())
-        .any(|session| session != id))
-}
-
-fn remove_claude_subagents(subagents: &PinnedRoot, id: &str) -> io::Result<()> {
-    let mut stems = BTreeSet::new();
+fn protected_claude_subagents(subagents: &PinnedRoot, id: &str) -> io::Result<BTreeSet<OsString>> {
+    let mut keep = BTreeSet::new();
     for entry in fs::read_dir(subagents.descriptor_path())? {
         let name = entry?.file_name();
-        if let Some(agent) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix("agent-"))
-            .and_then(|name| {
-                name.strip_suffix(".jsonl")
-                    .or_else(|| name.strip_suffix(".meta.json"))
-            })
-            .filter(|name| valid_name(name))
-        {
-            stems.insert(agent.to_owned());
-        }
-    }
-    for agent in stems {
-        let transcript = PathBuf::from(format!("agent-{agent}.jsonl"));
-        let metadata = PathBuf::from(format!("agent-{agent}.meta.json"));
-        let transcript_file = open_claude_file(subagents, &transcript)?;
-        if let Some(file) = &transcript_file {
-            if claude_file_owner(file, id)?.1 {
-                continue;
+        let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".jsonl")) else {
+            continue;
+        };
+        if let Some(file) = open_claude_file(subagents, &name)? {
+            if claude_subagent_is_foreign(file, id)? {
+                keep.insert(format!("{stem}.meta.json").into());
+                keep.insert(name);
             }
         }
-        // Keep a companion explicitly assigned to another session. Remove
-        // metadata first so a retry after a crash can still check its pair.
-        if let Some(file) = open_claude_file(subagents, &metadata)? {
-            if !claude_metadata_foreign(&file, id)? {
-                remove_known_file(subagents, &metadata, &file)?;
-            }
-        }
-        if let Some(file) = transcript_file {
-            remove_known_file(subagents, &transcript, &file)?;
+    }
+    Ok(keep)
+}
+
+fn remove_claude_project_artifacts(project: &PinnedRoot, id: &str) -> io::Result<()> {
+    let name = Path::new(id);
+    let Some(session) = optional_claude_dir(project, name)? else {
+        return Ok(());
+    };
+    let subagents_name = OsStr::new("subagents");
+    if let Some(subagents) = optional_claude_dir(&session, Path::new(subagents_name))? {
+        let keep = protected_claude_subagents(&subagents, id)?;
+        if !keep.is_empty() {
+            subagents.clear_children_except(|name| keep.contains(name))?;
+            subagents.sync_directory()?;
+            session.clear_children_except(|name| name == subagents_name)?;
+            return session.sync_directory();
         }
     }
-    Ok(())
+    remove_claude_dir(project, name, &session)
 }
 
 impl ClaudeInventory {
@@ -961,40 +934,43 @@ impl ClaudeInventory {
         if !records.claim_descendants(removal, Provider::Claude, id, &[], repos)? {
             return Ok(Deletion::Deferred);
         }
-        let Some(projects) = &self.projects else {
-            return Ok(Deletion::Gone);
-        };
-        let Some(locations) = self.locations.get(id) else {
-            return Ok(Deletion::Gone);
-        };
-        for location in locations {
-            let Some(project) = optional_child(projects, Path::new(location))? else {
-                continue;
-            };
-            let session_id = Path::new(id);
-            if let Some(session) = optional_child(&project, session_id)? {
-                let subagents_name = Path::new("subagents");
-                if let Some(subagents) = optional_child(&session, subagents_name)? {
-                    remove_claude_subagents(&subagents, id)?;
-                    #[cfg(target_os = "linux")]
-                    remove_empty_child(&session, subagents_name, &subagents)?;
+        self.delete_files(id, || Ok(()))?;
+        Ok(Deletion::Gone)
+    }
+
+    fn delete_files(
+        &self,
+        id: &str,
+        before_transcripts: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let session_id = Path::new(id);
+        if let Some(config) = &self.config {
+            for store in CLAUDE_AUX_DIRS {
+                if let Some(parent) = optional_claude_dir(config, Path::new(store))? {
+                    if let Some(dir) = optional_claude_dir(&parent, session_id)? {
+                        remove_claude_dir(&parent, session_id, &dir)?;
+                    }
                 }
-                #[cfg(target_os = "linux")]
-                remove_empty_child(&project, session_id, &session)?;
-            }
-            let transcript = PathBuf::from(format!("{id}.jsonl"));
-            let file = match project.open_regular(&transcript) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            match claude_file_owner(&file, id)? {
-                (true, true) => return Ok(Deletion::Deferred),
-                (_, false) => remove_known_file(&project, &transcript, &file)?,
-                (false, true) => {}
             }
         }
-        Ok(Deletion::Gone)
+        if let (Some(projects), Some(locations)) = (&self.projects, self.locations.get(id)) {
+            for location in locations {
+                if let Some(project) = optional_claude_dir(projects, Path::new(location))? {
+                    remove_claude_project_artifacts(&project, id)?;
+                }
+            }
+            // Keep the transcript discoverable until associated data is gone.
+            before_transcripts()?;
+            let transcript = OsString::from(format!("{id}.jsonl"));
+            for location in locations {
+                if let Some(project) = optional_claude_dir(projects, Path::new(location))? {
+                    if let Some(file) = open_claude_file(&project, &transcript)? {
+                        remove_known_file(&project, Path::new(&transcript), &file)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1013,7 +989,7 @@ pub(in crate::engine) async fn resolve_legacy_provider(
         return Err(invalid("unrecognized legacy conversation ID").into());
     }
     let claude = claude.ok_or(ProviderError::Incomplete)?;
-    if claude.contains(id) {
+    if claude.contains(id)? {
         return Ok(Some(Provider::Claude));
     }
     let codex = codex.ok_or(ProviderError::Incomplete)?;
@@ -1564,12 +1540,28 @@ mod tests {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => panic!("could not run isolated Claude version check: {error}"),
         }
+        use std::{
+            io::{Seek, SeekFrom, Write},
+            os::unix::fs::symlink,
+        };
+
+        const AUX_ONLY: &str = "44444444-4444-4444-8444-444444444444";
         let projects = homes.claude_config.join("projects");
         let a = projects.join("a");
         let b = projects.join("b");
-        let subagents = a.join(ROOT).join("subagents");
-        fs::create_dir_all(&subagents).unwrap();
-        fs::create_dir_all(&b).unwrap();
+        let session = a.join(ROOT);
+        let subagents = session.join("subagents");
+        let symlink_project = projects.join("symlink");
+        let hardlink_project = projects.join("hardlink");
+        for folder in [
+            session.join("tool-results/nested"),
+            subagents.join("model-calls/nested"),
+            b.join(ROOT),
+            symlink_project.join(ROOT),
+            hardlink_project.join(ROOT),
+        ] {
+            fs::create_dir_all(folder).unwrap();
+        }
         let transcript = |session, cwd| {
             format!(
                 "{}\n",
@@ -1578,31 +1570,50 @@ mod tests {
                 })
             )
         };
+        let copied = transcript(CHILD, "/repos/agents/42/scratch");
+        let own = transcript(ROOT, "/repos/worktrees/b/41");
         let name = format!("{ROOT}.jsonl");
-        fs::write(a.join(&name), transcript(ROOT, "/repos/worktrees/b/41")).unwrap();
-        fs::write(b.join(&name), transcript(ROOT, "/repos/worktrees/b/42")).unwrap();
+        fs::write(
+            a.join(&name),
+            format!("{copied}{own}\0\0\n{own}{{\"cut-off"),
+        )
+        .unwrap();
+        // Every transcript at the exact ID path is owned by that ID, even
+        // when all its readable rows are copied history.
+        fs::write(b.join(&name), &copied).unwrap();
+        fs::write(b.join(ROOT).join("precompact.json"), b"owned").unwrap();
+        fs::write(b.join(format!("{CHILD}.jsonl")), &copied).unwrap();
         fs::write(
             subagents.join("agent-owned.jsonl"),
-            transcript(ROOT, "/repos/agents/41/scratch"),
+            format!("{own}\0\0\n{{\"cut"),
         )
         .unwrap();
-        fs::write(
-            subagents.join("agent-owned.meta.json"),
-            "{\n\"agentType\": \"general\"\n}\n",
-        )
-        .unwrap();
+        fs::write(subagents.join("agent-owned.meta.json"), b"damaged metadata").unwrap();
         fs::write(
             subagents.join("agent-foreign.jsonl"),
-            transcript(CHILD, "/repos/agents/42/scratch"),
+            format!("\0\0\n{copied}"),
         )
         .unwrap();
-        fs::write(subagents.join("agent-foreign.meta.json"), "{}").unwrap();
-        std::os::unix::fs::symlink(&a, projects.join("alias")).unwrap();
-        std::os::unix::fs::symlink(&name, b.join(format!("{CHILD}.jsonl"))).unwrap();
+        fs::write(
+            subagents.join("agent-foreign.meta.json"),
+            b"foreign metadata",
+        )
+        .unwrap();
+        fs::write(session.join("tool-results/nested/output"), b"output").unwrap();
+        fs::write(subagents.join("model-calls/nested/request"), b"request").unwrap();
+        fs::write(session.join("precompact.json"), b"compaction logs").unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let outside_file = outside.join("keep");
+        fs::write(&outside_file, b"outside").unwrap();
+        symlink(&outside, session.join("tool-results/outside")).unwrap();
+        symlink(&outside, b.join(ROOT).join("outside")).unwrap();
+        symlink(&a, projects.join("alias")).unwrap();
+        symlink(&outside_file, symlink_project.join(&name)).unwrap();
+        fs::hard_link(&outside_file, hardlink_project.join(&name)).unwrap();
         let overlong = b.join(format!("{GRANDCHILD}.jsonl"));
         let mut file = fs::File::create(&overlong).unwrap();
         file.set_len(MAX_CLAUDE_ROW_BYTES as u64 + 1).unwrap();
-        use std::io::{Seek, SeekFrom, Write};
         file.seek(SeekFrom::End(0)).unwrap();
         write!(
             file,
@@ -1610,8 +1621,23 @@ mod tests {
             transcript(GRANDCHILD, "/repos/worktrees/b/41")
         )
         .unwrap();
+
+        // A readable foreign row after an oversized row protects its pair.
+        let mut file = fs::File::create(subagents.join("agent-oversized.jsonl")).unwrap();
+        file.set_len(MAX_CLAUDE_ROW_BYTES as u64 + 1).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        write!(file, "\n{copied}").unwrap();
+        fs::write(subagents.join("agent-oversized.meta.json"), b"paired").unwrap();
+        for store in CLAUDE_AUX_DIRS {
+            for id in [ROOT, CHILD, AUX_ONLY] {
+                let folder = homes.claude_config.join(store).join(id).join("nested");
+                fs::create_dir_all(&folder).unwrap();
+                fs::write(folder.join("content"), b"data").unwrap();
+            }
+        }
+
         let list = ClaudeInventory::open(&homes).unwrap();
-        assert_eq!(list.inventory.values().count(), 2);
+        assert_eq!(list.inventory.values().count(), 3);
         assert!(list.inventory.sessions[ROOT].cwd.is_none());
         assert_eq!(
             list.inventory.sessions[GRANDCHILD].cwd.as_deref(),
@@ -1631,12 +1657,38 @@ mod tests {
             .unwrap()
             .conversations
             .contains_key(GRANDCHILD));
+
+        // Stop after associated data has been removed, while the transcripts
+        // still allow a new inventory to locate the conversation.
+        assert!(list
+            .delete_files(ROOT, || Err(io::Error::other("interrupted")))
+            .is_err());
+        assert!(a.join(&name).exists() && b.join(&name).exists());
+        assert!(!b.join(ROOT).exists());
+        assert!(!session.join("tool-results").exists());
+        assert!(!session.join("precompact.json").exists());
+        assert!(!subagents.join("model-calls").exists());
+        assert!(!symlink_project.join(ROOT).exists());
+        assert!(!hardlink_project.join(ROOT).exists());
+        for store in CLAUDE_AUX_DIRS {
+            assert!(!homes.claude_config.join(store).join(ROOT).exists());
+        }
+        let reopened = ClaudeInventory::open(&homes).unwrap();
+        assert!(reopened.inventory.sessions.contains_key(ROOT));
         assert_eq!(
-            list.delete(&records, removal, Path::new("/repos"), ROOT)
+            reopened
+                .delete(&records, removal, Path::new("/repos"), ROOT)
                 .unwrap(),
             Deletion::Gone
         );
+
         assert!(!a.join(&name).exists() && !b.join(&name).exists());
+        assert!(b.join(format!("{CHILD}.jsonl")).exists());
+        assert!(fs::symlink_metadata(symlink_project.join(&name))
+            .unwrap()
+            .is_symlink());
+        assert!(hardlink_project.join(&name).is_file());
+        assert_eq!(fs::read(outside_file).unwrap(), b"outside");
         assert!(
             !subagents.join("agent-owned.jsonl").exists()
                 && !subagents.join("agent-owned.meta.json").exists()
@@ -1645,7 +1697,34 @@ mod tests {
             subagents.join("agent-foreign.jsonl").exists()
                 && subagents.join("agent-foreign.meta.json").exists()
         );
+        assert!(
+            subagents.join("agent-oversized.jsonl").exists()
+                && subagents.join("agent-oversized.meta.json").exists()
+        );
         assert!(a.is_dir() && b.is_dir());
+
+        assert!(reopened.contains(AUX_ONLY).unwrap());
+        assert!(!reopened.inventory.sessions.contains_key(AUX_ONLY));
+        records
+            .update_removal(removal, None, |record| {
+                record
+                    .conversations
+                    .insert(AUX_ONLY.into(), Some(Provider::Claude));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            reopened
+                .delete(&records, removal, Path::new("/repos"), AUX_ONLY)
+                .unwrap(),
+            Deletion::Gone
+        );
+        assert!(!reopened.contains(AUX_ONLY).unwrap());
+        for store in CLAUDE_AUX_DIRS {
+            let root = homes.claude_config.join(store);
+            assert!(!root.join(AUX_ONLY).exists());
+            assert!(root.join(CHILD).join("nested/content").is_file());
+        }
     }
 
     fn codex_fixture_rollout(

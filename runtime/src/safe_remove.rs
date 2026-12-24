@@ -706,6 +706,11 @@ impl PinnedRoot {
         })
     }
 
+    /// Clear this pinned directory while preserving the selected immediate names.
+    pub(crate) fn clear_children_except(&self, keep: impl Fn(&OsStr) -> bool) -> io::Result<()> {
+        clear_open_dir_except(&self.fd, keep, runtime_uid())
+    }
+
     /// Whether `relative` is a directory, by the same permission-independent
     /// walk as [`Self::directory_identity`].
     pub fn is_directory(&self, relative: &Path) -> io::Result<bool> {
@@ -1034,12 +1039,20 @@ fn clear_dir_from_fd<F: FnOnce()>(
         dir = next?;
     }
     after_open();
-    grant_owner_access(&dir, repair_uid);
+    clear_open_dir_except(&dir, |name| name == keep, repair_uid)
+}
+
+fn clear_open_dir_except(
+    dir: &OwnedFd,
+    keep: impl Fn(&OsStr) -> bool,
+    repair_uid: Option<u32>,
+) -> io::Result<()> {
+    grant_owner_access(dir, repair_uid);
     loop {
-        let Some(name) = first_name_except(&dir, keep)? else {
+        let Some(name) = first_name_except(dir, &keep)? else {
             return Ok(());
         };
-        remove_any_entry(&dir, &name, repair_uid)?;
+        remove_any_entry(dir, &name, repair_uid)?;
     }
 }
 
@@ -1292,14 +1305,14 @@ fn first_name(dir: &OwnedFd, label: &OsStr) -> io::Result<Option<OsString>> {
     Ok(None)
 }
 
-fn first_name_except(dir: &OwnedFd, keep: &OsStr) -> io::Result<Option<OsString>> {
+fn first_name_except(dir: &OwnedFd, keep: impl Fn(&OsStr) -> bool) -> io::Result<Option<OsString>> {
     let mut reader = Dir::read_from(dir)
         .map_err(|error| denied_in("read", dir, OsStr::new("."), os_error(error)))?;
     while let Some(entry) = reader.read() {
         let entry = entry.map_err(os_error)?;
         let bytes = entry.file_name().to_bytes();
         let name = OsStr::from_bytes(bytes);
-        if bytes != b"." && bytes != b".." && name != keep {
+        if bytes != b"." && bytes != b".." && !keep(name) {
             return Ok(Some(name.to_owned()));
         }
     }
