@@ -1,5 +1,5 @@
 import { agentDataLaunchDecision } from "./agent-data-removal";
-import { agentDataResetValues } from "./agent-data-removal-settlement";
+import { agentDataResetValues } from "./agent-data-removal-state";
 import { legacyParkedResume, wakeIncarnation } from "./legacy-park";
 import { EXECUTION_REPO_INVALIDATED } from "./agent-execution-repo";
 import { isSpawnFailureFence } from "@/lib/agent-error-kind";

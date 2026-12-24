@@ -89,6 +89,7 @@ import {
 import {
   artifacts,
   agents,
+  runtimes,
   pendingAgentInputs,
   pendingInputCancellations,
   taskFollowupCycleOwners,
@@ -115,6 +116,7 @@ import {
   terminallyRemovePendingInput,
 } from "@/server/engine/pending-input-outbox";
 
+import { confirmTestAgentDataRemoval } from "../helpers/runtime-fixtures";
 import { scaffoldHandoffReturn, closeHandoffFixtureTask } from "../helpers/handoff-return";
 
 import { resolveTaskState } from "@/server/task-state/resolve";
@@ -1237,6 +1239,8 @@ describe("provider-neutral coordinator handoff return", () => {
       try {
         const f = await scaffoldHandoffReturn(db);
         await closeHandoffFixtureTask(db, f.source.taskId, status);
+        if (status === "completed")
+          await confirmTestAgentDataRemoval(db, f.runtimeId, f.source.coordinator.id);
         await dispatchHandoffReturn(db, f.handoff.id);
         const [row] = await db.select().from(taskHandoffs).where(eq(taskHandoffs.id, f.handoff.id));
         if (status === "completed") {
@@ -1263,6 +1267,58 @@ describe("provider-neutral coordinator handoff return", () => {
     },
   );
 
+  it("keeps an offline handoff return beyond the retry budget and wakes it on confirmation", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const f = await scaffoldHandoffReturn(db);
+      await closeHandoffFixtureTask(db, f.source.taskId);
+      await db
+        .update(runtimes)
+        .set({
+          status: "idle",
+          activeConnectionId: null,
+          activeConnectionSeq: null,
+          connectionLeaseAt: null,
+        })
+        .where(eq(runtimes.id, f.runtimeId));
+      const row = async () =>
+        (await db.select().from(taskHandoffs).where(eq(taskHandoffs.id, f.handoff.id)))[0];
+      const job = createHandoffReturnJob(db);
+      for (let i = 0; i < 12; i++) {
+        const before = await row();
+        const [item] = await job.claim(db, {
+          limit: 1,
+          now: before?.coordinatorNextAttemptAt ?? undefined,
+        });
+        if (!item) throw new Error("Missing handoff removal waiter");
+        expect(item.id).toBe(f.handoff.id);
+        await executeDueWorkItem(job, item);
+        expect(await row()).toMatchObject({
+          returnState: "admitted",
+          coordinatorAttempts: before?.coordinatorAttempts,
+          coordinatorLastError: "agent_data_removal_pending",
+          coordinatorClaimToken: null,
+          pendingInputId: null,
+        });
+      }
+      expect(await job.claim(db, { limit: 1 })).toEqual([]);
+      await confirmTestAgentDataRemoval(db, f.runtimeId, f.source.coordinator.id);
+      const [ready] = await job.claim(db, { limit: 1 });
+      if (!ready) throw new Error("Confirmation did not wake the return");
+      await executeDueWorkItem(job, ready);
+      expect(await row()).toMatchObject({ returnState: "enqueued" });
+      expect(await job.claim(db, { limit: 1 })).toEqual([]);
+      expect(
+        await db
+          .select()
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.refId, f.handoff.id)),
+      ).toHaveLength(1);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("reopens a native conversational source through the canonical branchless owner", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -1280,6 +1336,7 @@ describe("provider-neutral coordinator handoff return", () => {
       await makeNativeSource(db, source.id);
       await db.update(agents).set({ branchName: "" }).where(eq(agents.id, f.source.coordinator.id));
       await closeHandoffFixtureTask(db, source.id);
+      await confirmTestAgentDataRemoval(db, f.runtimeId, f.source.coordinator.id);
       await dispatchHandoffReturn(db, f.handoff.id);
       const [row] = await db.select().from(taskHandoffs).where(eq(taskHandoffs.id, f.handoff.id));
       expect(row?.returnState, row?.coordinatorLastError ?? "return not enqueued").toBe("enqueued");
@@ -1311,6 +1368,7 @@ describe("provider-neutral coordinator handoff return", () => {
         })
         .where(eq(pendingAgentInputs.refId, f.handoff.id));
       await closeHandoffFixtureTask(db, f.source.taskId);
+      await confirmTestAgentDataRemoval(db, f.runtimeId, f.source.coordinator.id);
       const [removed] = await db
         .select()
         .from(taskHandoffs)
@@ -1705,6 +1763,7 @@ describe("registered handoff notices", () => {
       if (!outbound?.resolveDisplayName) throw new Error("display resolver missing");
       vi.spyOn(outbound, "resolveDisplayName").mockResolvedValue("#general");
       await closeHandoffFixtureTask(db, f.source.taskId);
+      await confirmTestAgentDataRemoval(db, f.runtimeId, f.source.coordinator.id);
       await dispatchHandoffReturn(db, f.handoff.id);
       await closeHandoffFixtureTask(db, f.source.taskId);
       await dispatchHandoffReturn(db, f.handoff.id);

@@ -38,7 +38,7 @@ import {
 } from "@/server/db/lifecycle";
 import { cleanWorktreeCommand, sendRuntimeCommand } from "@/server/runtime/commands";
 import { isRuntimeConnected } from "@/server/runtime/connection";
-import { noAgentDataRemovalSql } from "./agent-data-removal";
+import { noAgentDataRemovalSql } from "./agent-data-removal-state";
 import { WORKSPACE_CLEAN_TIMEOUT_SECS } from "@/server/runtime/protocol";
 import type { AppDb } from "@/server/db/client";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
