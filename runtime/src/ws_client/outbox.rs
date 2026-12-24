@@ -64,7 +64,7 @@ const PRIVATE_FILE: Mode = Mode::from_raw_mode(0o600);
 
 mod retention;
 mod session;
-pub(crate) use retention::RetainedItem;
+pub(crate) use retention::{ArchivedCheckoutLocation, RetainedItem, SessionLocator};
 pub(crate) use session::{
     ReviewProof, SessionExecution, SessionExecutionKey, SessionPurgeReceipt, SessionPurgeTargets,
     SessionRepo,
@@ -6556,6 +6556,7 @@ mod tests {
             rollout: None,
             session_id: Some("locator".into()),
             execution: None,
+            archived_checkout: None,
         });
         write_atomic(
             &outbox.dir,

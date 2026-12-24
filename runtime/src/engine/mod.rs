@@ -2273,6 +2273,7 @@ struct CleanReservation {
 struct ExitedSessionMetadata {
     facts: Option<agent_supervisor::SessionExportFacts>,
     execution: Option<crate::ws_client::SessionExecution>,
+    archived_checkout: Option<crate::ws_client::ArchivedCheckoutLocation>,
     unpaired_facts: bool,
 }
 
@@ -5341,6 +5342,36 @@ impl RuntimeEngine {
             ),
             None => (None, None),
         };
+        if let Some((id, locator, checkout)) = session_id.and_then(|id| {
+            let l = locator.as_ref()?;
+            let checkout = l.archived_checkout.as_ref()?;
+            let exact = l.session_id.as_deref() == Some(id);
+            let untagged = l.session_id.is_none()
+                && execution
+                    .as_ref()
+                    .is_none_or(|e| e.key.generation <= l.generation)
+                && record
+                    .as_ref()
+                    .is_none_or(|r| r.execution_generation.unwrap_or(0) <= l.generation);
+            (exact || untagged).then_some((id, l, checkout))
+        }) {
+            let rollout = locator
+                .rollout
+                .as_ref()
+                .filter(|_| locator.session_id.as_deref() == Some(id))
+                .filter(|path| Self::durable_root_matches(&roots.codex_home, path))
+                .map(|path| roots.codex_home.path().join(&path.relative));
+            return Ok(ExitedSessionMetadata {
+                facts: Some(agent_supervisor::SessionExportFacts {
+                    session_id: Some(id.to_owned()),
+                    codex_rollout_path: rollout,
+                    http_base_url: None,
+                }),
+                execution: None,
+                archived_checkout: Some(checkout.clone()),
+                unpaired_facts: false,
+            });
+        }
         // An uninstalled reservation has no adapter facts. Use the paired
         // locator for the requested session or the exact journal exit.
         if record.as_ref().is_some_and(|r| r.review_reservation) || record.is_none() {
@@ -5441,6 +5472,7 @@ impl RuntimeEngine {
             ExitedSessionMetadata {
                 facts,
                 execution,
+                archived_checkout: None,
                 unpaired_facts,
             }
         })
@@ -10931,7 +10963,7 @@ impl RuntimeEngine {
                     )
                 });
                 let live_owner = live.is_some();
-                let (live_cwd, exited_execution, facts, unpaired_facts) =
+                let (live_cwd, exited_execution, archived_checkout, facts, unpaired_facts) =
                     if let Some((cwd, binding, live_adapter, facts)) = live {
                         if live_adapter != adapter {
                             return Err(RuntimeError::Other(
@@ -10939,7 +10971,7 @@ impl RuntimeEngine {
                             ));
                         }
                         hints.check_live(binding.as_ref(), cwd.as_deref())?;
-                        (cwd, None, Some(facts), false)
+                        (cwd, None, None, Some(facts), false)
                     } else {
                         let exited = self
                             .export_metadata_for_session(
@@ -10951,7 +10983,21 @@ impl RuntimeEngine {
                         if let Some(e) = exited.execution.as_ref() {
                             hints.check(e)?;
                         }
-                        (None, exited.execution, exited.facts, exited.unpaired_facts)
+                        if let Some(checkout) = exited.archived_checkout.as_ref() {
+                            hints.check_address(checkout.repo.as_ref(), Some(&checkout.cwd))?;
+                            if hints.repo != checkout.repo {
+                                return Err(RuntimeError::Other(
+                                    "session repository does not match the saved checkout".into(),
+                                ));
+                            }
+                        }
+                        (
+                            None,
+                            exited.execution,
+                            exited.archived_checkout,
+                            exited.facts,
+                            exited.unpaired_facts,
+                        )
                     };
                 if let Some(id) = session_id.as_deref() {
                     self.record_conversation_use(&agent_id, &adapter, id)
@@ -10986,14 +11032,19 @@ impl RuntimeEngine {
                 };
                 // A historical cwd locates only the exact session's transcript.
                 // A supplied cwd instead selects the physical checkout lane.
-                let historical_cwd = exited_execution
-                    .filter(|e| {
-                        hints.cwd.is_none()
-                            && matches_session
-                            && hints.repo == e.repo
-                            && e.key.agent_id == agent_id.0
+                let historical_cwd = archived_checkout
+                    .filter(|_| hints.cwd.is_none())
+                    .map(|c| c.cwd)
+                    .or_else(|| {
+                        exited_execution
+                            .filter(|e| {
+                                hints.cwd.is_none()
+                                    && matches_session
+                                    && hints.repo == e.repo
+                                    && e.key.agent_id == agent_id.0
+                            })
+                            .and_then(|e| e.cwd)
                     })
-                    .and_then(|e| e.cwd)
                     .map(std::path::PathBuf::from)
                     .filter(|cwd| cwd.is_absolute());
                 let transcript_only = historical_cwd.is_some();
@@ -22312,7 +22363,7 @@ esac
         );
     }
 
-    fn init_export_git_checkout(
+    pub(super) fn init_export_git_checkout(
         engine: &RuntimeEngine,
         agent: &AgentId,
     ) -> (

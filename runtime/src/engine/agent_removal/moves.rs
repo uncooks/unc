@@ -19,16 +19,151 @@ use crate::engine::{
 };
 use crate::safe_remove::PinnedRoot;
 use crate::timing::{run_with_deadline, LOCAL_GIT_TIMEOUT};
+use crate::ws_client::{
+    ArchivedCheckoutLocation, ExitedAgentRecord, SessionExecution, SessionLocator, SessionRepo,
+};
 
 const MAX_BACKLINK_BYTES: u64 = 16 * 1024;
 const MAX_SNAPSHOT_CONFIG_BYTES: u64 = 1024 * 1024;
 
 impl RuntimeEngine {
+    async fn preserve_checkout_for_export(
+        &self,
+        roots: &CleanupRoots,
+        agent: &AgentId,
+        checkouts: &[PathBuf],
+        kept: Option<&str>,
+        deadline: RemovalDeadline,
+    ) -> Result<(), Incomplete> {
+        let Some(store) = self.signal_tx.durable_store() else {
+            return Ok(());
+        };
+        deadline.check(agent, "read checkout export evidence")?;
+        let failed = |error: io::Error| {
+            tracing::error!(agent_id = %agent, %error, "could not preserve the kept checkout session");
+            Incomplete::Blocked("The runtime could not save the kept session's export details.")
+        };
+        let locator = store
+            .session_locator(agent.0.clone())
+            .await
+            .map_err(failed)?;
+        let mut exits: Vec<_> = self
+            .exited_agents
+            .read()
+            .await
+            .values()
+            .filter(|r| r.agent_id == agent.0 && !r.review_reservation)
+            .cloned()
+            .collect();
+        if let Ok(Some(park)) = store.legacy_review(agent.0.clone()).await {
+            if !exits.contains(&park) {
+                exits.push(park);
+            }
+        }
+        exits.sort_by_key(|r| {
+            std::cmp::Reverse((
+                r.execution_generation.unwrap_or_default(),
+                r.ordinal.unwrap_or_default(),
+            ))
+        });
+        let known = kept.map(str::to_owned).or_else(|| {
+            exits
+                .iter()
+                .find_map(|r| r.live_session_facts.session_id.clone())
+        });
+        let usable = locator.as_ref().is_some_and(|l| {
+            (known.is_none() || l.session_id == known)
+                && (l.archived_checkout.is_some()
+                    || (l.session_id.is_some()
+                        && l.execution
+                            .as_ref()
+                            .and_then(|e| e.cwd.as_ref())
+                            .is_some_and(|cwd| Path::new(cwd).is_absolute())))
+        });
+        if usable {
+            return Ok(());
+        }
+        let execution = store
+            .session_execution(agent.0.clone())
+            .await
+            .map_err(failed)?;
+        let execution = execution.filter(|e| {
+            e.cwd.as_ref().is_some_and(|p| Path::new(p).is_absolute())
+                && !exits.iter().any(|r| {
+                    exact_session_exit(r, e)
+                        && r.live_session_facts
+                            .session_id
+                            .as_ref()
+                            .is_some_and(|session| Some(session) != known.as_ref())
+                })
+        });
+        let exit = exits
+            .iter()
+            .find(|r| {
+                r.live_session_facts.session_id == known
+                    && execution.as_ref().is_none_or(|e| exact_session_exit(r, e))
+            })
+            .cloned();
+        let workspace = if let Some(execution) = &execution {
+            Some(ArchivedCheckoutLocation {
+                cwd: execution.cwd.clone().unwrap(),
+                repo: execution.repo.clone(),
+            })
+        } else {
+            let roots = roots.clone();
+            let paths = checkouts.to_vec();
+            let agent_id = agent.clone();
+            let evidence = exit.clone();
+            move_io(
+                agent,
+                deadline,
+                "verify checkout export address",
+                move || {
+                    Ok(verified_export_workspace(
+                        &roots,
+                        &agent_id,
+                        paths,
+                        evidence.as_ref(),
+                    ))
+                },
+            )
+            .await?
+        };
+        let Some(workspace) = workspace else {
+            tracing::info!(agent_id = %agent, "no verified checkout address to preserve for export");
+            return Ok(());
+        };
+        let generation = execution
+            .as_ref()
+            .map(|e| e.key.generation)
+            .or_else(|| exit.as_ref().and_then(|r| r.execution_generation))
+            .unwrap_or_default();
+        deadline.check(agent, "save checkout export address")?;
+        store
+            .persist_checkout_removal_locator(SessionLocator {
+                agent_id: agent.0.clone(),
+                revision: Uuid::new_v4(),
+                generation,
+                ordinal: exit.as_ref().and_then(|r| r.ordinal).unwrap_or_default(),
+                git: workspace.repo.is_some(),
+                cwd: None,
+                rollout: exit
+                    .as_ref()
+                    .and_then(|r| r.live_session_facts.codex_rollout.clone()),
+                session_id: known,
+                execution,
+                archived_checkout: Some(workspace),
+            })
+            .await
+            .map_err(failed)
+    }
+
     pub(super) async fn move_agent_data(
         &self,
         agent: &AgentId,
         scope: Scope,
         workspace: &ClaimedWorkspaces,
+        kept_session: Option<&str>,
         deadline: RemovalDeadline,
     ) -> Result<(), Incomplete> {
         let (Some(roots), Some(records)) =
@@ -45,7 +180,20 @@ impl RuntimeEngine {
             .await?
         };
 
-        // Keep exit and park evidence available until the checkout locator is saved.
+        if scope == Scope::Checkout
+            && open
+                .as_ref()
+                .is_none_or(|(_, r)| r.scope == Scope::Checkout)
+        {
+            self.preserve_checkout_for_export(
+                &roots,
+                agent,
+                &workspace.checkouts,
+                kept_session,
+                deadline,
+            )
+            .await?;
+        }
         self.settle_removal_service_records(agent, deadline).await?;
 
         let (disk, removal_id, record) = {
@@ -149,6 +297,87 @@ impl RuntimeEngine {
             })
         })
         .await
+    }
+}
+
+fn exact_session_exit(record: &ExitedAgentRecord, execution: &SessionExecution) -> bool {
+    record.agent_id == execution.key.agent_id
+        && record.execution_generation == Some(execution.key.generation)
+        && record.spawn_incarnation_id == Some(execution.key.incarnation)
+}
+
+fn verified_export_workspace(
+    roots: &CleanupRoots,
+    agent: &AgentId,
+    checkouts: Vec<PathBuf>,
+    exit: Option<&ExitedAgentRecord>,
+) -> Option<ArchivedCheckoutLocation> {
+    let qualify = |cwd: PathBuf| -> io::Result<ArchivedCheckoutLocation> {
+        let scratch = roots.agents.path().join(&agent.0).join("scratch");
+        let cwd_text = cwd
+            .to_str()
+            .ok_or_else(|| io::Error::other("checkout path is not UTF-8"))?
+            .to_owned();
+        if cwd.canonicalize()? != cwd {
+            return Err(io::Error::other("checkout path is not canonical"));
+        }
+        let repo = if cwd == scratch {
+            roots
+                .agents
+                .child(&Path::new(&agent.0).join("scratch"), false)?;
+            None
+        } else {
+            let bucket = cwd
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(OsStr::to_str)
+                .ok_or_else(|| io::Error::other("checkout has no Git store bucket"))?;
+            let resolved = roots
+                .repo_store
+                .lookup_bucket(bucket)?
+                .ok_or_else(|| io::Error::other("checkout has no recorded Git repository"))?;
+            if resolved.layout().worktree_path(&agent.0)? != cwd {
+                return Err(io::Error::other(
+                    "checkout is outside its recorded Git repository",
+                ));
+            }
+            roots.repo_store.open_workspace(&resolved, &cwd)?;
+            Some(SessionRepo {
+                endpoint_key: resolved.marker().endpoint_key.clone(),
+                owner: resolved.marker().owner.clone(),
+            })
+        };
+        Ok(ArchivedCheckoutLocation {
+            cwd: cwd_text,
+            repo,
+        })
+    };
+    if let Some(exit) = exit {
+        let root = if exit.bare_repo.is_some() {
+            &roots.worktrees
+        } else {
+            &roots.agents
+        };
+        if let Some(path) = exit.worktree.as_ref() {
+            let cwd = root.path().join(&path.relative);
+            if crate::engine::session_paths::witness_path(roots, exit, &cwd).is_ok() {
+                if let Ok(workspace) = qualify(cwd) {
+                    return Some(workspace);
+                }
+            }
+        }
+    }
+    let scratch = roots.agents.path().join(&agent.0).join("scratch");
+    let mut verified = checkouts.into_iter().chain([scratch]).filter_map(|path| {
+        qualify(path.clone()).map_err(|error| {
+            tracing::debug!(agent_id = %agent, path = %path.display(), %error, "checkout does not provide export evidence");
+        }).ok()
+    });
+    let first = verified.next();
+    if verified.next().is_some() {
+        None
+    } else {
+        first
     }
 }
 
@@ -772,6 +1001,67 @@ mod tests {
                 .unwrap()
                 .is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_unblocks_removal_and_preserves_known_session_with_no_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let repos = dir.path().join("repos");
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
+        let records = engine.conversation_records().unwrap();
+        let store = Arc::new(
+            crate::ws_client::DurableSignalStore::open_for_runtime(
+                dir.path(),
+                "01TEST00000000000000000000",
+                dir.path().join("codex"),
+                Some(records.clone()),
+                crate::blocking::short_executor().clone(),
+                #[cfg(feature = "test-support")]
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        engine
+            .install_durable_signal_store(store.clone())
+            .await
+            .unwrap();
+        for with_execution in [true, false] {
+            let agent = AgentId::new(if with_execution { "123" } else { "124" });
+            let scratch = repos.join("agents").join(&agent.0).join("scratch");
+            fs::create_dir_all(&scratch).unwrap();
+            records
+                .started(&agent, Provider::Claude, "kept", true, None)
+                .await
+                .unwrap();
+            if with_execution {
+                let inc = Uuid::new_v4();
+                engine
+                    .begin_session_attempt(&agent, "1", Some(1), Some(inc))
+                    .await
+                    .unwrap();
+                engine
+                    .record_session_cwd(&agent, "1", Some(1), Some(inc), None, &scratch)
+                    .await
+                    .unwrap();
+            }
+            let result = engine
+                .remove_agent_data(agent.clone(), Scope::Checkout)
+                .await;
+            assert_eq!(result["done"], true);
+            assert_eq!(result["session"]["id"], "kept");
+            assert!(!scratch.exists());
+            let locator = store.session_locator(agent.0).await.unwrap().unwrap();
+            assert_eq!(locator.execution.is_some(), with_execution);
+            assert_eq!(Path::new(&locator.archived_checkout.unwrap().cwd), scratch);
+            assert_eq!(locator.session_id.as_deref(), Some("kept"));
+        }
+        let unknown = AgentId::new("125");
+        let result = engine
+            .remove_agent_data(unknown.clone(), Scope::Checkout)
+            .await;
+        assert_eq!(result, serde_json::json!({"done": true}));
+        assert!(store.session_locator(unknown.0).await.unwrap().is_none());
     }
 
     #[tokio::test]

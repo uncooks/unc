@@ -658,6 +658,7 @@ impl ConversationRecords {
     }
 
     /// The caller orders imports by agent, generation and ordinal.
+    #[cfg(test)]
     pub(crate) fn import_legacy(&self, claims: &[LegacyClaim]) -> io::Result<()> {
         self.import_legacy_chunk(claims, true)
     }
