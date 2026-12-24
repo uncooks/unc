@@ -15,9 +15,16 @@ import {
 import { publicErrorMessage } from "@/server/public-error";
 import { wireCommandId } from "@/server/runtime/command-id";
 import { executeDurableSpawn } from "@/server/engine/durable-spawn";
-import { and, eq, ne } from "drizzle-orm";
+import {
+  AGENT_DATA_REMOVAL_FAILURE_CODE,
+  requestAgentDataRemoval,
+} from "@/server/engine/agent-data-removal";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
+  agentDataRemovals,
   agents,
   artifacts,
   events,
@@ -320,6 +327,112 @@ async function runtimeWakeEffects(taskId: string) {
 }
 
 describe("reopenConversationalTaskForAgent", () => {
+  it.each(["dormant", "error-closed"] as const)(
+    "waits without charging a retry, then surfaces the removal failure: %s conversation",
+    async (conversation) => {
+      const dormant = conversation === "dormant";
+      const s = await setupRestedConversation(db, { taskStatus: dormant ? "running" : "failed" });
+      const state = await resolveTaskState(db, s.taskId);
+      if (!state) throw new Error("task state missing");
+      if (dormant) {
+        await db
+          .update(taskStates)
+          .set({ phase: "assess", assessMode: "dormant" })
+          .where(eq(taskStates.taskId, s.taskId));
+      }
+      const agentId = s.coordinator.id;
+      await db
+        .update(agents)
+        .set({ state: "errored", pid: 4321, autoStartCount: 2 })
+        .where(eq(agents.id, agentId));
+      const agent = await loadCoordinator(db, agentId);
+      const runtimeId = must(agent.runtimeId ?? undefined);
+      const text = "Please continue the conversation.";
+      const chatId = await seedCoveringUserChat(db, s.taskId, text);
+      const inputId = ulid();
+      await db.insert(pendingAgentInputs).values({
+        id: inputId,
+        kind: "user_chat",
+        taskId: s.taskId,
+        targetAgentId: agentId,
+        triggeringEventId: chatId,
+        payload: text,
+      });
+      await db.transaction(async (tx) => {
+        await tx
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(eq(tasks.id, s.taskId))
+          .for(TASK_ROW_LOCK);
+        await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("update");
+        await requestAgentDataRemoval(tx, [{ runtimeId, agentId, scope: "checkout" }]);
+      });
+      const reopen = () =>
+        reopenConversationalTaskForAgent(db, s.taskId, agent, {
+          userId: s.userId,
+          source: "user",
+        });
+      const expectInputQueued = async () => {
+        const [input] = await db
+          .select()
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.id, inputId));
+        expect(input).toMatchObject({
+          payload: text,
+          dispatchClaimedAt: null,
+          deliveryAttemptId: null,
+        });
+      };
+
+      const waiting = await reopen();
+      expect(waiting).toMatchObject({ reopened: false, respawned: false });
+      expect(waiting.removalWait?.until).toBeInstanceOf(Date);
+      expect(await loadCoordinator(db, agentId)).toMatchObject({
+        autoStartCount: 2,
+        restartAttempts: agent.restartAttempts,
+        pid: agent.pid,
+      });
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject(
+        dormant
+          ? { phase: "assess", assessMode: "dormant", cycle: state.cycle }
+          : { phase: "closed", outcome: "error", cycle: state.cycle },
+      );
+      expect(await runtimeWakeEffects(s.taskId)).toEqual([]);
+      await expectInputQueued();
+
+      const reason = "Checkout removal failed because the volume is read-only.";
+      await db
+        .update(agentDataRemovals)
+        .set({
+          attemptedAt: dbNow(),
+          retryAt: dbNowPlus(sql`interval '1 hour'`),
+          lastError: reason,
+        })
+        .where(
+          and(eq(agentDataRemovals.runtimeId, runtimeId), eq(agentDataRemovals.agentId, agentId)),
+        );
+      if (dormant) await expect(reopen()).rejects.toHaveProperty("cause.message", reason);
+      else {
+        await expect(reopen()).resolves.toMatchObject({ reopened: true });
+        expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+          phase: "execute",
+          cycle: state.cycle + 1,
+        });
+      }
+      expect(await loadCoordinator(db, agentId)).toMatchObject({
+        state: "errored",
+        errorType: "spawn_failed",
+        lastErrorProviderCode: AGENT_DATA_REMOVAL_FAILURE_CODE,
+        lastErrorMessage: reason,
+      });
+      expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command.type)).toEqual(
+        [],
+      );
+      expect(executeSpawnWorker).not.toHaveBeenCalled();
+      await expectInputQueued();
+    },
+  );
+
   it.each([
     ["collab", null],
     ["manager", null],
