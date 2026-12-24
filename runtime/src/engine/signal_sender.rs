@@ -307,8 +307,9 @@ pub(super) struct DirectPublication {
 #[derive(Clone)]
 pub struct SignalSender {
     conversations: Option<(
-        super::agent_sessions::ConversationRecords,
+        Arc<super::agent_sessions::list::SessionLists>,
         super::agent_sessions::Provider,
+        Option<Arc<std::path::PathBuf>>,
     )>,
     pub(super) review_start: Option<Arc<super::review::Start>>,
     pub(crate) snapshots: Arc<crate::snapshot::SnapshotRuntime>,
@@ -345,12 +346,15 @@ impl SignalSender {
         self
     }
 
-    pub(super) fn with_conversation_records(
+    pub(super) fn with_session_lists(
         mut self,
-        records: Option<super::agent_sessions::ConversationRecords>,
+        lists: Option<Arc<super::agent_sessions::list::SessionLists>>,
         provider: Option<super::agent_sessions::Provider>,
+        folder: Option<std::path::PathBuf>,
     ) -> Self {
-        self.conversations = records.zip(provider);
+        self.conversations = lists
+            .zip(provider)
+            .map(|(lists, provider)| (lists, provider, folder.map(Arc::new)));
         self
     }
 
@@ -361,11 +365,21 @@ impl SignalSender {
         resumable: bool,
         replaces: Option<&str>,
     ) -> Result<(), String> {
-        if let Some((records, provider)) = &self.conversations {
-            records
-                .started(agent, *provider, id, resumable, replaces)
-                .await
-                .map_err(|error| error.to_string())?;
+        if let Some((lists, provider, folder)) = self.conversations.clone() {
+            let (agent, id, replaces) = (agent.clone(), id.to_owned(), replaces.map(str::to_owned));
+            crate::blocking::run_short_blocking(move || {
+                lists.started(
+                    &agent,
+                    provider,
+                    &id,
+                    folder.as_deref().map(|p| p.as_path()),
+                    resumable,
+                    replaces.as_deref(),
+                )
+            })
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
         }
         Ok(())
     }
@@ -375,10 +389,11 @@ impl SignalSender {
         agent: &AgentId,
         id: &str,
     ) -> Result<(), String> {
-        if let Some((records, provider)) = &self.conversations {
-            records
-                .resumable(agent, *provider, id)
+        if let Some((lists, provider, _)) = self.conversations.clone() {
+            let (agent, id) = (agent.clone(), id.to_owned());
+            crate::blocking::run_short_blocking(move || lists.resumable(&agent, provider, &id))
                 .await
+                .map_err(|error| error.to_string())?
                 .map_err(|error| error.to_string())?;
         }
         Ok(())

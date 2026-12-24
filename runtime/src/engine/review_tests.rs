@@ -896,11 +896,11 @@ async fn checkout_removal_preserves_park_only_export_across_restart() {
         .bare_path();
     let codex = roots.codex_home.path().to_path_buf();
     let store = Arc::new(
-        DurableSignalStore::open_for_runtime(
+        DurableSignalStore::open_with_session_lists(
             dir.path(),
             RUNTIME,
             codex.clone(),
-            engine.conversation_records(),
+            engine.session_list_recovery(),
             crate::blocking::short_executor().clone(),
             #[cfg(feature = "test-support")]
             None,
@@ -965,11 +965,11 @@ async fn checkout_removal_preserves_park_only_export_across_restart() {
 
     let reopened = test_engine(dir.path());
     let store = Arc::new(
-        DurableSignalStore::open_for_runtime(
+        DurableSignalStore::open_with_session_lists(
             dir.path(),
             RUNTIME,
             codex,
-            reopened.conversation_records(),
+            reopened.session_list_recovery(),
             crate::blocking::short_executor().clone(),
             #[cfg(feature = "test-support")]
             None,
@@ -1046,11 +1046,11 @@ async fn checkout_removal_allows_a_normal_launch_after_a_legacy_review_park() {
         .unwrap()
         .unwrap();
     let store = Arc::new(
-        DurableSignalStore::open_for_runtime(
+        DurableSignalStore::open_with_session_lists(
             dir.path(),
             RUNTIME,
             dir.path().join("codex"),
-            engine.conversation_records(),
+            engine.session_list_recovery(),
             crate::blocking::short_executor().clone(),
             #[cfg(feature = "test-support")]
             None,

@@ -1840,6 +1840,7 @@ pub struct RuntimeEngine {
     agent_ids: Arc<agent_inventory::AgentIdListing>,
     trash_wake: Arc<agent_trash::TrashWake>,
     conversation_records: Option<agent_sessions::ConversationRecords>,
+    session_lists: Option<Arc<agent_sessions::list::SessionLists>>,
     /// Operator HTTP policy shared by provider and OAuth commands.
     upstream_transport:
         Arc<std::sync::RwLock<crate::mcp_proxy::public_transport::PublicTransportOptions>>,
@@ -3324,6 +3325,7 @@ impl RuntimeEngine {
             warm_repos: Default::default(),
             signal_tx,
             conversation_records: None,
+            session_lists: None,
             agent_ids: Arc::default(),
             trash_wake: Arc::default(),
             upstream_transport: Arc::new(std::sync::RwLock::new(Default::default())),
@@ -3429,6 +3431,9 @@ impl RuntimeEngine {
             self.repos_dir = Some(roots.repos.path().to_owned());
             self.opencode_auth =
                 crate::adapter::OpencodeAuthState::new(Some(roots.opencode_auth.clone()));
+            self.session_lists = Some(Arc::new(agent_sessions::list::SessionLists::load(
+                &roots.runtime_private,
+            )?));
             self.conversation_records = Some(agent_sessions::ConversationRecords::new(
                 roots.runtime_private.clone(),
             ));
@@ -3441,28 +3446,58 @@ impl RuntimeEngine {
         self.conversation_records.clone()
     }
 
+    pub(crate) fn session_lists(&self) -> Option<Arc<agent_sessions::list::SessionLists>> {
+        self.session_lists.clone()
+    }
+
+    pub(crate) fn session_list_recovery(
+        &self,
+    ) -> Option<(Arc<agent_sessions::list::SessionLists>, std::path::PathBuf)> {
+        self.session_lists().zip(self.repos_dir.clone())
+    }
+
     async fn record_conversation_use(
         &self,
         agent: &AgentId,
         adapter: &str,
         id: &str,
+        folder: &std::path::Path,
     ) -> Result<()> {
-        if let (Some(records), Some(provider)) = (
-            self.conversation_records.as_ref(),
+        if let (Some(lists), Some(provider)) = (
+            self.session_lists(),
             agent_sessions::Provider::from_adapter(adapter),
         ) {
-            records
-                .before_use(agent, provider, id)
-                .await
-                .map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::NotFound {
-                        RuntimeError::Other(agent_sessions::MISSING_SESSION.into())
-                    } else {
-                        RuntimeError::Io(error)
-                    }
-                })?;
+            let (agent, id, folder) = (agent.clone(), id.to_owned(), folder.to_owned());
+            blocking_phase(move || {
+                lists
+                    .before_use(&agent, provider, &id, Some(&folder))
+                    .map_err(session_list_error)
+            })
+            .await?;
         }
         Ok(())
+    }
+
+    async fn check_conversation_source(
+        &self,
+        agent: &AgentId,
+        adapter: &str,
+        id: &str,
+    ) -> Result<Option<agent_sessions::list::Entry>> {
+        let (Some(lists), Some(provider)) = (
+            self.session_lists(),
+            agent_sessions::Provider::from_adapter(adapter),
+        ) else {
+            return Ok(None);
+        };
+        let (agent, id) = (agent.clone(), id.to_owned());
+        blocking_phase(move || {
+            lists
+                .check_source(&agent, provider, &id)
+                .map(Some)
+                .map_err(session_list_error)
+        })
+        .await
     }
 
     pub(crate) fn repo_store(&self) -> Result<&repo::RepoStore> {
@@ -4326,10 +4361,9 @@ impl RuntimeEngine {
         &self,
         source: &crate::types::ForkSource,
     ) -> SignalSender {
-        let records = self.conversation_records().unwrap();
-        records.import_legacy(&[]).unwrap();
+        let records = self.session_lists().unwrap();
         self.signal_sender()
-            .with_conversation_records(Some(records), Some(agent_sessions::Provider::Codex))
+            .with_session_lists(Some(records), Some(agent_sessions::Provider::Codex), None)
             .with_codex_fork_read(Some(self.begin_fork_read(source).unwrap()))
     }
 
@@ -4457,11 +4491,11 @@ impl RuntimeEngine {
         codex_home: std::path::PathBuf,
     ) -> std::io::Result<()> {
         let store = Arc::new(
-            crate::ws_client::DurableSignalStore::open_for_runtime(
+            crate::ws_client::DurableSignalStore::open_with_session_lists(
                 workdir,
                 runtime_id,
                 codex_home,
-                self.conversation_records(),
+                self.session_list_recovery(),
                 crate::blocking::short_executor().clone(),
                 #[cfg(feature = "test-support")]
                 None,
@@ -5789,7 +5823,7 @@ impl RuntimeEngine {
                 "fork reuseCapture requires captureId".into(),
             ));
         }
-        self.record_conversation_use(&fs.agent_id, adapter, &fs.session_id)
+        self.check_conversation_source(&fs.agent_id, adapter, &fs.session_id)
             .await?;
         let git =
             git.ok_or_else(|| RuntimeError::Other("fork requires a verified Git store".into()))?;
@@ -6694,7 +6728,7 @@ impl RuntimeEngine {
                             }
                             Err(error) => return Err(error),
                         };
-                        engine.check_fork_conversation(fork).await?;
+                        engine.check_conversation_source(&fork.agent_id, &adapter, &fork.session_id).await?;
                         Some(read)
                     }
                     None => None,
@@ -9437,7 +9471,7 @@ impl RuntimeEngine {
                         )
                     };
                 if let Some(id) = session_id.as_deref() {
-                    self.record_conversation_use(&agent_id, &adapter, id)
+                    self.check_conversation_source(&agent_id, &adapter, id)
                         .await?;
                 }
                 let matches_session = facts
@@ -11610,6 +11644,14 @@ async fn run_git_push_job(
         .map_err(RuntimeError::from)
 }
 
+fn session_list_error(error: std::io::Error) -> RuntimeError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        RuntimeError::Other(agent_sessions::MISSING_SESSION.into())
+    } else {
+        RuntimeError::Io(error)
+    }
+}
+
 async fn blocking_phase<T, F>(phase: F) -> Result<T>
 where
     T: Send + 'static,
@@ -12688,7 +12730,12 @@ async fn perform_spawn_inner(
             RuntimeError::Other("fork spawn must carry a sessionId (the fork's new UUID)".into())
         })?;
         engine
-            .record_conversation_use(&agent_id, adapter.name(), new_session_id)
+            .record_conversation_use(
+                &agent_id,
+                adapter.name(),
+                new_session_id,
+                &spawn.working_dir,
+            )
             .await?;
         let snapshot = fork_snapshot.as_deref().ok_or_else(|| {
             RuntimeError::Other(
@@ -12896,12 +12943,13 @@ async fn perform_spawn_inner(
 
     if let Some(id) = session_id.as_deref() {
         engine
-            .record_conversation_use(&agent_id, adapter.name(), id)
+            .record_conversation_use(&agent_id, adapter.name(), id, &spawn.working_dir)
             .await?;
     }
-    let signal_tx = signal_tx.with_conversation_records(
-        engine.conversation_records(),
+    let signal_tx = signal_tx.with_session_lists(
+        engine.session_lists(),
         agent_sessions::Provider::from_adapter(adapter.name()),
+        Some(spawn.working_dir.clone()),
     );
 
     // Persist what this launch was configured with, BEFORE launching: a spawn
