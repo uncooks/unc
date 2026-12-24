@@ -10,7 +10,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use uuid::Uuid;
@@ -130,6 +130,14 @@ impl Journal {
 #[serde(rename_all = "camelCase")]
 pub(super) struct RemovalRecord {
     pub agent_id: String,
+    #[serde(default)]
+    pub scope: RemovalScope,
+    #[serde(default)]
+    pub closed: bool,
+    #[serde(default)]
+    pub moves: Vec<RemovalMove>,
+    #[serde(default)]
+    pub registrations: Vec<RemovalRegistration>,
     pub cutoff_seconds: Option<i64>,
     pub released_journal: Option<Uuid>,
     pub conversations: BTreeMap<String, Option<Provider>>,
@@ -138,10 +146,54 @@ pub(super) struct RemovalRecord {
     pub settled_conversations: BTreeSet<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum RemovalScope {
+    #[default]
+    Checkout,
+    Agent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum RemovalRoot {
+    Worktrees,
+    Agents,
+    Runtime,
+    OpenCode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RemovalPath {
+    pub root: RemovalRoot,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RemovalMove {
+    pub source: RemovalPath,
+    pub target: RemovalPath,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RemovalRegistration {
+    pub bucket: String,
+    pub name: PathBuf,
+    pub checkout: PathBuf,
+    pub identity: (u64, u64),
+}
+
 impl RemovalRecord {
     pub(super) fn new(agent_id: &AgentId) -> Self {
         Self {
             agent_id: agent_id.0.clone(),
+            scope: RemovalScope::Checkout,
+            closed: false,
+            moves: Vec::new(),
+            registrations: Vec::new(),
             cutoff_seconds: None,
             released_journal: None,
             conversations: BTreeMap::new(),
@@ -794,7 +846,7 @@ impl ConversationRecords {
             }
             index.check_readable(&record.agent_id)?;
             if let Some(journal) = index.journals.get(&record.agent_id) {
-                if record.released_journal.is_none() {
+                if record.released_journal != Some(journal.epoch) {
                     for (id, facts) in &journal.facts {
                         if !index.given_up(id)
                             && !index.recorded_for_other(id, Some(&record.agent_id))
@@ -815,6 +867,30 @@ impl ConversationRecords {
 
     pub(super) fn removal_records(&self) -> io::Result<BTreeMap<Uuid, RemovalRecord>> {
         self.with_index(|index, _| Ok(index.removals.clone()))
+    }
+
+    /// Full and checkout-only removal both depend on imported exit and park evidence.
+    pub(super) fn open_removal(
+        &self,
+        agent: &AgentId,
+    ) -> io::Result<Option<(Uuid, RemovalRecord)>> {
+        self.with_index(|index, ready| {
+            if !ready {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "conversation recovery is incomplete",
+                ));
+            }
+            let mut matching = index
+                .removals
+                .iter()
+                .filter(|(_, r)| !r.closed && r.agent_id == agent.0);
+            let open = matching.next().map(|(id, r)| (*id, r.clone()));
+            if matching.next().is_some() {
+                return Err(invalid("agent has multiple open removal records"));
+            }
+            Ok(open)
+        })
     }
 
     /// Edit the authoritative record under the ownership lock. The worker

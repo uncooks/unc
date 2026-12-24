@@ -19141,6 +19141,11 @@ esac
         let agent_id = AgentId::new("77");
         let (engine, wt) = clean_worktree_fixture(&repos, &agent_id.0);
         engine
+            .conversation_records()
+            .unwrap()
+            .import_legacy(&[])
+            .unwrap();
+        engine
             .handle_command(clean_command(&wt, &agent_id.0, "exec sleep 30", 30))
             .await
             .unwrap();
@@ -32966,6 +32971,11 @@ mod cleanup_root_tests {
         async fn removal_stops_a_launch_during_its_first_clone() {
             let _executors = crate::blocking::isolate_test_executors(4, 4);
             let (engine, _repos, forge) = unwarmed_fixture().await;
+            engine
+                .conversation_records()
+                .unwrap()
+                .import_legacy(&[])
+                .unwrap();
             let url = forge.url("team/repo");
             let hold = crate::blocking::ReleaseGateOnDrop(forge.hold_gate.clone());
             forge.set_faults([Fault::Hold]);
@@ -33747,6 +33757,11 @@ mod cleanup_root_tests {
         async fn removal_does_not_touch_the_checkout_while_a_push_hook_runs() {
             let _executors = crate::blocking::isolate_test_executors(4, 4);
             let (engine, _repos, _forge, job, _bare, wt, _head) = renewal_fixture().await;
+            engine
+                .conversation_records()
+                .unwrap()
+                .import_legacy(&[])
+                .unwrap();
             let fifo = wt.join("hook-release");
             let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
             // SAFETY: the C string is a valid NUL-terminated path in the test worktree.

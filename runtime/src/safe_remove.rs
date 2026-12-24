@@ -296,6 +296,42 @@ impl PinnedRoot {
         fs::fsync(&dir).map_err(os_error)
     }
 
+    /// Rename an entry between pinned parents without following either leaf.
+    pub(crate) fn move_entry_to(
+        &self,
+        name: &OsStr,
+        dest: &Self,
+        target: &OsStr,
+    ) -> io::Result<()> {
+        let leaf = |name: &OsStr| {
+            let names = relative_components(Path::new(name), false)?;
+            if names.len() == 1 {
+                Ok(names.into_iter().next().unwrap())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "move requires two leaf names",
+                ))
+            }
+        };
+        let name = leaf(name)?;
+        let target = leaf(target)?;
+        #[cfg(target_os = "linux")]
+        fs::renameat_with(&self.fd, name, &dest.fd, target, RenameFlags::NOREPLACE)
+            .map_err(os_error)?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            // The caller holds exclusive access to the private trash parent.
+            match fs::statat(&dest.fd, &target, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(error) => return Err(os_error(error)),
+                Ok(_) => return Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+            }
+            fs::renameat(&self.fd, name, &dest.fd, target).map_err(os_error)?;
+        }
+        Ok(())
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

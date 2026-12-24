@@ -13,18 +13,15 @@ use crate::blocking::BlockingExecutor;
 use crate::types::AgentId;
 use crate::wire::{RemoveAgentDataAckResult, RetainedCheckoutSession};
 
+mod moves;
+pub(super) use super::agent_sessions::RemovalScope as Scope;
+
 pub(crate) const MAX_AGENT_REMOVALS: usize = 8;
 const REMOVAL_TIME_LIMIT: Duration = Duration::from_secs(60);
 const REMOVAL_FILE_CONCURRENCY: usize = 2;
 const SERVICE_EXIT_POLL: Duration = Duration::from_millis(25);
 const DOCKER_REMOVAL_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 const DOCKER_REMOVAL_POLL: Duration = Duration::from_millis(50);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Scope {
-    Checkout,
-    Agent,
-}
 
 struct ClaimedWorkspaces {
     checkouts: Vec<PathBuf>,
@@ -681,22 +678,6 @@ impl RuntimeEngine {
         }
         Ok(())
     }
-
-    async fn move_agent_data(
-        &self,
-        agent: &AgentId,
-        _scope: Scope,
-        _workspace: &ClaimedWorkspaces,
-        deadline: RemovalDeadline,
-    ) -> Result<(), Incomplete> {
-        self.settle_removal_service_records(agent, deadline).await?;
-        #[cfg(not(test))]
-        return Err(Incomplete::Blocked(
-            "Agent data removal is not available yet.",
-        ));
-        #[cfg(test)]
-        return Ok(());
-    }
 }
 
 fn worktree_locations(
@@ -873,6 +854,11 @@ mod tests {
     async fn removal_stops_live_and_parked_runs_with_a_full_outbox() {
         let root = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(root.path().join("repos")));
+        engine
+            .conversation_records()
+            .unwrap()
+            .import_legacy(&[])
+            .unwrap();
         let durable = Arc::new(
             crate::ws_client::DurableSignalStore::open(root.path(), "01TEST00000000000000000000")
                 .await
@@ -1081,6 +1067,11 @@ mod tests {
     async fn one_removal_claim_excludes_every_checkout_path() {
         let root = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(root.path().join("repos")));
+        engine
+            .conversation_records()
+            .unwrap()
+            .import_legacy(&[])
+            .unwrap();
         let worktrees = engine.cleanup_roots.as_ref().unwrap().worktrees.path();
         let paths = [worktrees.join("first/15"), worktrees.join("second/15")];
         for path in &paths {
@@ -1130,6 +1121,11 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let root = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(root.path().join("repos")));
+        engine
+            .conversation_records()
+            .unwrap()
+            .import_legacy(&[])
+            .unwrap();
         let durable = Arc::new(
             crate::ws_client::DurableSignalStore::open(root.path(), "01TEST00000000000000000000")
                 .await
@@ -1206,6 +1202,11 @@ mod tests {
     async fn checkout_ack_carries_kept_session_without_an_emitted_signal() {
         let root = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(root.path().join("repos")));
+        engine
+            .conversation_records()
+            .unwrap()
+            .import_legacy(&[])
+            .unwrap();
         let agent = AgentId::new("1");
         let mut signals = engine.subscribe_signals();
         engine
