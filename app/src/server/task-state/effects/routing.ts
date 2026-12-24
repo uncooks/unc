@@ -2,7 +2,7 @@ import {
   AgentDataRemovalPendingError,
   isAgentDataRemovalPendingError,
   removalPending,
-} from "@/server/engine/agent-data-removal";
+} from "@/server/engine/agent-data-removal-state";
 import { verifiedGitRepositorySchema } from "@/server/git/verified-repository-owner";
 import { handlePrCloseEffect } from "@/server/engine/results/pr-cleanup";
 import type { ChatFailureNotice, StoredFailureNotice } from "@/server/engine/chat-failure-events";

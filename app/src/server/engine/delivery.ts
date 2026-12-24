@@ -3,8 +3,8 @@ import {
   isAgentDataRemovalPendingError,
   removalHoldOpen,
   removalPending,
-} from "./agent-data-removal";
-import { CLOSURE_REVIEW_DREAM_HOLD_MS } from "./closure-review-dream";
+} from "./agent-data-removal-state";
+import { CLOSURE_REVIEW_DREAM_HOLD_MS } from "./closure-review-dream-config";
 import {
   applyPriorVerdict,
   blockedByEarlierInput,
