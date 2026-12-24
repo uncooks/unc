@@ -908,8 +908,16 @@ describe("reopenConversationalTaskForAgent", () => {
     const stopCommands = vi
       .mocked(sendRuntimeCommand)
       .mock.calls.filter(([, cmd]) => cmd.type === "StopAgent");
-    expect(stopCommands).toHaveLength(1);
-    expect(await runtimeWakeEffects(s.taskId)).toHaveLength(1);
+    expect(stopCommands.map(([, command]) => command)).toMatchObject([
+      {
+        agentId: String(coord.id),
+        expectedExecutionGeneration: coord.executionGeneration,
+        expectedSpawnIncarnationId: coord.turnIncarnationId,
+        keepWorktree: true,
+      },
+    ]);
+    expect(executeSpawnWorker).toHaveBeenCalledOnce();
+    expect(executeSpawnWorker).toHaveBeenCalledAfter(vi.mocked(sendRuntimeCommand));
     // sessionId survives the stop, so the CLI still resumes the conversation.
     expect((await loadCoordinator(db, s.coordinator.id)).sessionId).toBe("sess-1");
   });
