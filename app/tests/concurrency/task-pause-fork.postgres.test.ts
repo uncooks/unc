@@ -14,7 +14,7 @@ import { reconcileActiveAgents } from "@/server/task-state/seams/runtime-reconci
 import { activeAgentsSignal } from "../helpers/runtime-signal";
 import { fixtureCodePin } from "../helpers/fixtures";
 import { jsonValueSchema } from "@/lib/json-value";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { setTestDb, type AppDb } from "@/server/db/client";
@@ -101,6 +101,10 @@ describePostgres("paused accepted fork ownership", () => {
   }, 180_000);
   afterEach(async () => {
     await flushBackgroundWork();
+    // The admission jobs claim across tasks in this suite's shared database.
+    await seed.db
+      .delete(forkSpawnAttempts)
+      .where(inArray(forkSpawnAttempts.state, ["waiting_slot", "reissue_pending"]));
     sent.length = 0;
     vi.mocked(sendRuntimeCommand).mockReset();
     vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
@@ -181,6 +185,7 @@ describePostgres("paused accepted fork ownership", () => {
     const job = createForkSlotAdmissionJob(worker.db);
     const [item] = await job.claim(worker.db, { limit: 1 });
     if (!item) throw new Error("missing leased fork admission");
+    expect(item.taskId, "fork admission claimed another test's task").toBe(f.taskId);
     return { job, item };
   }
   it("settles a permanent fork failure only once when reconciliation races dispatch settlement", async () => {
