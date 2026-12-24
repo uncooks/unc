@@ -652,8 +652,12 @@ export const SQL_BUDGETS: {
       },
       replay: {
         auth: WARM_AUTH,
+        response: bc(7, 0, 7),
+        settled: NONE,
+        toSettled: bc(7, 0, 7),
         due: NONE,
         teardown: NONE,
+        total: bc(7, 0, 7),
       },
     },
     "approve-plan": {
