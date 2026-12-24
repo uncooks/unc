@@ -229,13 +229,13 @@ describe("wrapConsoleErrorWithErrorCapture", () => {
       wrapConsoleErrorWithErrorCapture();
 
       const err = new Error("sweep exploded");
-      console.error("[worktree-sweep] sweep failed", err);
+      console.error("[service] sweep failed", err);
 
       expect(emitted).toHaveLength(1);
-      expect(emitted[0]?.body).toContain("[worktree-sweep] sweep failed");
+      expect(emitted[0]?.body).toContain("[service] sweep failed");
       expect(emitted[0]?.body).toContain("sweep exploded");
       expect(capture).not.toHaveBeenCalled();
-      expect(below).toHaveBeenCalledWith("[worktree-sweep] sweep failed", err);
+      expect(below).toHaveBeenCalledWith("[service] sweep failed", err);
 
       console.error("plain line");
       expect(capture).toHaveBeenCalledWith("plain line");

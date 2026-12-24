@@ -481,7 +481,9 @@ describe("checked fake runtime results", () => {
   });
 
   it("keeps plain ACKs available to commands without required results", () => {
-    expect(buildFakeRuntimeResult({ type: "ListWorktrees", pageSize: 512 })).toBeUndefined();
+    expect(
+      buildFakeRuntimeResult({ type: "ListWorktrees", checkPaths: ["/workspace"] }),
+    ).toBeUndefined();
   });
 });
 

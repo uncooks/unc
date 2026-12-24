@@ -118,7 +118,6 @@ import type { ScaffoldOpts, ScaffoldResult } from "../helpers/fixtures";
 import { FIXTURE_GIT_ROUTE } from "../helpers/verified-git-execution";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import type { TestDb } from "../helpers/db";
-import type { RuntimeCommandBody } from "@/server/runtime/protocol";
 import {
   seedSlackTaskChannel,
   seedSlackIntegration,
@@ -319,13 +318,6 @@ async function seedTaskUpload(db: TestDb, s: ScaffoldResult) {
     mimeType: "text/plain",
     body: Buffer.from("upload bytes"),
   });
-}
-
-function purgeSessionCalls(): { runtimeId: string; command: RuntimeCommandBody }[] {
-  return vi
-    .mocked(sendRuntimeCommand)
-    .mock.calls.filter(([, command]) => command.type === "PurgeAgentSession")
-    .map(([runtimeId, command]) => ({ runtimeId, command }));
 }
 
 async function taskExists(db: TestDb, taskId: string): Promise<boolean> {
@@ -3000,9 +2992,6 @@ describe("drainRetentionJobs", () => {
     expect(await db.select().from(uploads).where(eq(uploads.id, provider.upload.id))).toHaveLength(
       1,
     );
-    expect(
-      await db.select().from(taskEffects).where(eq(taskEffects.effectKind, "agent_session_purge")),
-    ).toEqual([]);
     expect(sendRuntimeCommand).not.toHaveBeenCalled();
   });
 
@@ -3025,7 +3014,6 @@ describe("drainRetentionJobs", () => {
     expect(await readTaskFinishedAt(db, after?.id)).toBeNull();
     expect(after?.dormantReleasedAt?.getTime()).toBe(releasedAt.getTime());
     // No runtime reclaim was attempted against it.
-    expect(purgeSessionCalls()).toHaveLength(0);
   });
 });
 
@@ -3222,7 +3210,7 @@ describe("drainRetentionJobs — resting conversations", () => {
     const cleanup = await db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId));
     expect(
       cleanup
-        .filter((effect) => ["worktree_cleanup", "task_data_purge"].includes(effect.effectKind))
+        .filter((effect) => effect.effectKind === "task_data_purge")
         .every((effect) => effect.originKey === `lifecycle:${terminalEvents[0]?.id ?? "missing"}`),
     ).toBe(true);
     // SystemAutoReview re-arms the review dwell/nudge anchors a conversation is
@@ -3241,7 +3229,6 @@ describe("drainRetentionJobs — resting conversations", () => {
     expect(await readTaskStatus(db, after?.id)).toBe("review");
     expect(after?.dormantReleasedAt?.getTime()).toBe(parkedAt.getTime());
     expect(await readTaskFinishedAt(db, after?.id)).toBeNull();
-    expect(purgeSessionCalls()).toHaveLength(0);
   });
 
   /**
@@ -3267,7 +3254,6 @@ describe("drainRetentionJobs — resting conversations", () => {
     const after = await taskRow(db, s.taskId);
     expect(await readTaskStatus(db, after?.id)).toBe("review");
     expect(after?.dormantReleasedAt?.getTime()).toBe(reparkedAt.getTime());
-    expect(purgeSessionCalls()).toHaveLength(0);
   });
 
   it("honours conversationRetentionOverrideDays in both directions", async () => {
@@ -3514,7 +3500,6 @@ describe("retention job registration gates", () => {
     "null-runtime-stranded-repair",
     "socket-free-effects",
     "closed-task-pending-input-orphans",
-    "recycle-wedged-cleanup-repair",
     "released-result-publication-repair",
     "effect-lease-recovery",
     "runtime-connection-lease-expiry",

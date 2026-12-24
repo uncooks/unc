@@ -923,7 +923,7 @@ describe("e2e behavioral scenario fixtures", () => {
       "runtime_stop",
       "runtime_wake",
       "db_repair",
-      "worktree_cleanup",
+      "runtime_spawn",
       "task_data_purge",
       "result_member_merge",
       "provider_merge_reconcile",
@@ -999,30 +999,6 @@ describe("e2e behavioral scenario fixtures", () => {
     },
   );
 
-  it("dispatches task-scoped worktree cleanup", async () => {
-    const seeded = await caller.e2e.seedBehavioralScenario({
-      accountId,
-      ...baseScenario("effect-cleanup"),
-    });
-    const task = seeded.tasks[0];
-    if (!task) throw new Error("seeded task missing");
-    const id = ulid();
-    await db.insert(taskEffects).values({
-      id,
-      taskId: task.id,
-      effectKind: "worktree_cleanup",
-      target: "missing-owner",
-      originCycle: 1,
-    });
-    const effects = await caller.e2e.dispatchTaskEffects({
-      projectId: seeded.projectId,
-      taskId: task.id,
-      kinds: ["worktree_cleanup"],
-      timeoutMs: 1000,
-    });
-    expect(effects).toMatchObject([{ id, kind: "worktree_cleanup", state: "dead" }]);
-  });
-
   it("observes publication retry state without claiming due work or sweeping expired leases", async () => {
     const seeded = await caller.e2e.seedBehavioralScenario({
       accountId,
@@ -1080,7 +1056,7 @@ describe("e2e behavioral scenario fixtures", () => {
         "runtime_stop",
         "runtime_wake",
         "db_repair",
-        "worktree_cleanup",
+        "runtime_spawn",
         "result_member_merge",
         "provider_merge_reconcile",
       ],
@@ -1755,7 +1731,7 @@ describe("e2e behavioral scenario fixtures", () => {
       await caller.e2e.dispatchTaskEffects({
         projectId: seeded.projectId,
         taskId: task.id,
-        kinds: ["worktree_cleanup", "task_data_purge", "result_document_apply"],
+        kinds: ["task_data_purge", "result_document_apply"],
       }),
     ).toEqual([]);
   });

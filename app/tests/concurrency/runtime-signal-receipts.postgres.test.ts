@@ -73,7 +73,7 @@ import {
   controlPlaneToRuntimeMessageSchema,
   RUNTIME_PROTOCOL_VERSION,
   TOOLCHAINS_CAPABILITY,
-  listWorktreesResultSchema,
+  listAgentIdsResultSchema,
   signalAckSchema,
   signalRejectSchema,
   signalEnvelopeSchema,
@@ -6923,7 +6923,7 @@ describePostgres("runtime socket delayed-query load", () => {
               command.data.command.agentId,
             ]);
         }
-        if (command.success && command.data.command.type === "ListWorktrees") worktreePages++;
+        if (command.success && command.data.command.type === "ListAgentIds") worktreePages++;
         if (frame.kind === "command" && frame.commandId)
           ws.send(
             JSON.stringify({
@@ -6931,12 +6931,11 @@ describePostgres("runtime socket delayed-query load", () => {
               kind: "commandAck",
               commandId: frame.commandId,
               accepted: true,
-              ...(command.success && command.data.command.type === "ListWorktrees"
+              ...(command.success && command.data.command.type === "ListAgentIds"
                 ? {
-                    result: listWorktreesResultSchema.parse({
-                      entries: [],
-                      unparsed: [],
-                      nextCursor: null,
+                    result: listAgentIdsResultSchema.parse({
+                      ids: [],
+                      next: null,
                     }),
                   }
                 : {}),

@@ -381,7 +381,7 @@ describe("current-fact effect affinity", () => {
   });
 
   it.each(["commit_artifact_reconcile", "repository_mergeability_probe"] as const)(
-    "%s resolves agent fallback and pin changes, and deleted-runtime cleanup routes to DB",
+    "%s resolves agent fallback and pin changes",
     async (effectKind) => {
       const f = await fixture();
       const id = await insertEffect(f.taskId, {
@@ -406,17 +406,6 @@ describe("current-fact effect affinity", () => {
           ],
         }),
       ).toEqual([]);
-      const cleanup = await insertEffect(f.taskId, {
-        effectKind: "worktree_cleanup",
-        target: "owner",
-        payload: { runtimeId: f.a },
-      });
-      expect(await route(cleanup)).toBe(f.a);
-      await db.delete(runtimes).where(eq(runtimes.id, f.a));
-      expect(await route(cleanup)).toBeNull();
-      expect(
-        await claimEffects(db, { now, effectIds: [cleanup], limit: 1, lane: "db" }),
-      ).toHaveLength(1);
     },
   );
 

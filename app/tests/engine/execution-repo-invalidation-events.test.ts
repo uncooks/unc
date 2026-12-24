@@ -288,8 +288,8 @@ describe("execution-repo invalidation — the fence is announced, once", () => {
           .mock.calls.filter(
             ([, command]) =>
               command.type === "StopAgent" ||
-              command.type === "RemoveWorktree" ||
-              command.type === "PurgeAgentSession",
+              command.type === "RemoveCheckout" ||
+              command.type === "RemoveAgent",
           ),
       ).toEqual([]);
       const [current] = await db.select().from(agents).where(eq(agents.id, workerAgentId));

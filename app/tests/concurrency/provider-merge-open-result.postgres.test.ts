@@ -247,7 +247,7 @@ describePostgres("provider merge settles the open Result against a change reques
       .where(
         and(
           eq(taskEffects.taskId, fixture.seeded.taskId),
-          inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
+          eq(taskEffects.effectKind, "runtime_stop"),
         ),
       );
     await seed.db

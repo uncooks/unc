@@ -865,8 +865,8 @@ describe("scoped advisory execution selection", () => {
           .mock.calls.filter(
             ([, command]) =>
               command.type === "StopAgent" ||
-              command.type === "RemoveWorktree" ||
-              command.type === "PurgeAgentSession",
+              command.type === "RemoveCheckout" ||
+              command.type === "RemoveAgent",
           ),
       ).toEqual([]);
       const [removal] = await db
@@ -966,8 +966,8 @@ describe("scoped advisory execution selection", () => {
           .mock.calls.filter(
             ([, command]) =>
               command.type === "StopAgent" ||
-              command.type === "RemoveWorktree" ||
-              command.type === "PurgeAgentSession",
+              command.type === "RemoveCheckout" ||
+              command.type === "RemoveAgent",
           ),
       ).toEqual([]);
       const [removal] = await db

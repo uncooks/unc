@@ -575,7 +575,7 @@ describe.skipIf(!postgresUrl)(
  * `AgentStateChanged` event; it accepted a `SessionAuthority` but never
  * asserted it inside the transaction, so a superseded session could commit an
  * invalidation after takeover. It now calls `assertHeld(tx)` first, and its
- * StopAgent/RemoveWorktree dispatches moved after commit.
+ * Dispatch the exact stop only after commit.
  *
  * ## Schema strategy
  *

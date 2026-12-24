@@ -13,7 +13,6 @@ import {
   taskEffects,
   tasks,
 } from "@/server/db/schema";
-import { WORKTREE_SWEEP_INTERVAL_MS } from "@/server/engine/worktree-sweep";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import { PRUNE_BRANCHES_ACK_TIMEOUT_MS, sendRuntimeCommand } from "@/server/runtime/commands";
 import * as runtimeCommands from "@/server/runtime/commands";
@@ -75,6 +74,8 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+const SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
 describe("runtime pass SQL clock bindings", () => {
   it("schedules the next worktree sweep from completion after a slow runtime command", async () => {
     vi.stubEnv("WORKTREE_SWEEP_DISABLED", "false");
@@ -103,7 +104,7 @@ describe("runtime pass SQL clock bindings", () => {
         };
       });
       const result = await runRuntimeServicePass(wakeup, { db, now: () => now });
-      const nextSweep = new Date(now.getTime() + WORKTREE_SWEEP_INTERVAL_MS);
+      const nextSweep = new Date(now.getTime() + SWEEP_INTERVAL_MS);
       expect(result).toEqual({ more: false, nextDueAt: nextSweep, selfRearm: false });
       const [runtime] = await db.select().from(runtimes).where(eq(runtimes.id, session.runtimeId));
       expect(runtime?.worktreeSweepDueAt).toEqual(nextSweep);
@@ -409,7 +410,7 @@ describe("runtime pass SQL clock bindings", () => {
       expect(await db.select().from(agentDataRemovals)).toMatchObject([
         { agentId: orphanId, runtimeId: session.runtimeId, scope: "agent" },
       ]);
-      const nextSweep = new Date(now.getTime() + WORKTREE_SWEEP_INTERVAL_MS);
+      const nextSweep = new Date(now.getTime() + SWEEP_INTERVAL_MS);
       expect(result).toEqual({ more: false, nextDueAt: now, selfRearm: true });
       const [runtime] = await db.select().from(runtimes).where(eq(runtimes.id, session.runtimeId));
       expect(runtime?.worktreeSweepDueAt).toEqual(nextSweep);

@@ -287,7 +287,7 @@ async function issueUnackedCommand(
   const { stopAgentCommand } = await import("@/server/runtime/commands");
   const promise = sendRuntimeCommand(
     runtimeId,
-    stopAgentCommand(agentId, "probe", true, 0, "550e8400-e29b-41d4-a716-446655440000"),
+    stopAgentCommand(agentId, "probe", 0, "550e8400-e29b-41d4-a716-446655440000"),
     20_000,
   ).then(
     (value) => {

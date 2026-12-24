@@ -344,38 +344,6 @@ describePostgres("public ingress row replay", () => {
       }),
     );
     if (!closed.applied) throw new Error("closed lifecycle fact did not apply");
-    const cleanup = preallocateEffectIntents(
-      owners.map((owner) => ({
-        kind: "worktree_cleanup" as const,
-        target: String(owner.id),
-        payload: {
-          worktreePath: owner.worktreePath,
-          runtimeId: owner.runtimeId,
-          executionGeneration: owner.executionGeneration,
-          spawnIncarnationId: owner.turnIncarnationId,
-        },
-      })),
-    );
-    await seed.db.transaction((tx) =>
-      armLifecycleEffects(
-        tx,
-        {
-          taskId: fixture.taskId,
-          lifecycleEventId: closed.event.id,
-          originCycle: state.cycle,
-        },
-        cleanup,
-      ),
-    );
-    await seed.db
-      .update(taskEffects)
-      .set({ state: "succeeded" })
-      .where(
-        and(
-          eq(taskEffects.taskId, fixture.taskId),
-          eq(taskEffects.originKey, `lifecycle:${closed.event.id}`),
-        ),
-      );
     for (const owner of owners) {
       if (!owner.runtimeId || !owner.lastLifecycleEventId) continue;
       const ownerRuntimeId = owner.runtimeId;

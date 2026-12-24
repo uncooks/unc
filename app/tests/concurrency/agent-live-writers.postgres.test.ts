@@ -1,3 +1,5 @@
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
+import { readTaskAgentDataRemovals } from "@/server/trpc/e2e-task-effects";
 import { mockFixtureGitStart } from "../helpers/verified-git-execution";
 import { fixtureExecution } from "../helpers/fixtures";
 import * as rowLocks from "@/server/db/row-lock-busy";
@@ -186,15 +188,9 @@ describePostgres("production live writers honor process occupancy", () => {
         expectedRevision: openState.revision,
         eagerDevNotification: false,
       });
-      await session.db
-        .update(taskEffects)
-        .set({ state: "succeeded" })
-        .where(
-          and(
-            eq(taskEffects.taskId, contender.taskId),
-            eq(taskEffects.effectKind, "worktree_cleanup"),
-          ),
-        );
+      for (const removal of await readTaskAgentDataRemovals(session.db, contender.taskId)) {
+        await settleAgentDataRemoval(session.db, removal, { done: true });
+      }
       const closedState = await resolveTaskState(session.db, contender.taskId);
       if (closedState?.phase !== "closed") throw new Error("completed contender owner missing");
     }

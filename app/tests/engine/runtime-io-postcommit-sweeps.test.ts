@@ -120,11 +120,7 @@ describe("fenced runtime sweeps", () => {
       );
       expect(queued).toHaveLength(0);
       const before = await db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId));
-      expect(
-        before.filter(
-          (effect) => effect.effectKind === "worktree_cleanup" || effect.effectKind === "db_repair",
-        ),
-      ).toEqual([]);
+      expect(before.filter((effect) => effect.effectKind === "db_repair")).toEqual([]);
       if (count > 1) return;
       const now = new Date();
       const [wake] = await claimDueWakeups(db, {

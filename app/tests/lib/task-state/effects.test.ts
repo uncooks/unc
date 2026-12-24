@@ -9,7 +9,6 @@
 import { describe, expect, it } from "vitest";
 import {
   AUTO_RESUME_EXCLUSIONS,
-  CLEANUP_ORDERING,
   EFFECT_LEASE_RULES,
   EFFECT_SEMANTICS,
   RECONNECT_ORDERING,
@@ -80,10 +79,8 @@ function resumableFacts(overrides: Partial<AutoResumeFacts> = {}): AutoResumeFac
 describe("frozen vocabularies", () => {
   it("effect kind vocabulary", () => {
     expect(taskEffectKindEnum).toEqual([
-      "worktree_cleanup",
       "pr_close",
       "task_data_purge",
-      "agent_session_purge",
       "repository_lineage_probe",
       "repository_mergeability_probe",
       "goal_cascade",
@@ -188,7 +185,6 @@ describe("EFFECT_SEMANTICS", () => {
   });
 
   it.each([
-    "worktree_cleanup",
     "goal_cascade",
     "queue_hint",
     "db_repair",
@@ -518,22 +514,6 @@ describe("reconnect, residual ambiguity and cleanup ordering", () => {
     expect(RESIDUAL_AMBIGUITY_NOTE.failureCause).toContain("unknown");
     expect(RESIDUAL_AMBIGUITY_NOTE.scope).toContain("SpawnFailed");
     expect(RESIDUAL_AMBIGUITY_NOTE.scope).toContain("exact protocol-v6");
-  });
-
-  it("rechecks transition/revision/cycle immediately before dispatch", () => {
-    expect(CLEANUP_ORDERING.recheckBeforeDispatch).toContain("transition");
-    expect(CLEANUP_ORDERING.recheckBeforeDispatch).toContain("revision");
-    expect(CLEANUP_ORDERING.recheckBeforeDispatch).toContain("cycle");
-  });
-
-  it("orders stop before worktree, session and upload cleanup", () => {
-    expect(CLEANUP_ORDERING.order).toContain("stop precedes");
-    expect(CLEANUP_ORDERING.order).toContain("RemoveWorktree");
-  });
-
-  it("refuses identity-free cleanup against a reopened task", () => {
-    expect(CLEANUP_ORDERING.identityRequired).toContain("reopened");
-    expect(CLEANUP_ORDERING.identityRequired).toContain("refused");
   });
 });
 

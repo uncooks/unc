@@ -149,7 +149,7 @@ function retireSource(f: RetirementFixture) {
   return runEffectSweep(f.db, { effectIds: [f.retireEffectId], limit: 1 });
 }
 
-const cleanupKinds = new Set(["worktree_cleanup", "agent_session_purge", "runtime_stop"]);
+const cleanupKinds = new Set(["runtime_stop"]);
 
 describe("replacement goal-child retirement", () => {
   it("settles an unconsumed replacement assignment when its coordinator is retired", async () => {

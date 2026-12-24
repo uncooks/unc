@@ -386,9 +386,9 @@ describePostgres("scheduler pass and background job SQL budgets", () => {
             kind: "commandAck",
             commandId: frame.commandId,
             accepted: true,
-            // The sweep reads an empty worktree listing.
-            ...(parsed.success && parsed.data.command.type === "ListWorktrees"
-              ? { result: { entries: [], unparsed: [], nextCursor: null } }
+            // The sweep discovers no agent data.
+            ...(parsed.success && parsed.data.command.type === "ListAgentIds"
+              ? { result: { ids: [], next: null } }
               : {}),
           }),
         );

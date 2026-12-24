@@ -464,18 +464,7 @@ describe("resetConversation", () => {
       const [afterResume] = await db.select().from(agents).where(eq(agents.id, row.id));
       expect(afterResume?.restartAttempts).toBe(0);
       expect(row.stopReason).toBe("execution_repo_invalidated");
-      vi.mocked(getConnectedRuntimeIds).mockReturnValue([runtimeId]);
-      vi.mocked(sendRuntimeCommand).mockResolvedValue({
-        v: RUNTIME_PROTOCOL_VERSION,
-        kind: "commandAck",
-        commandId: "sweep",
-        accepted: true,
-        result: { entries: [], unparsed: [], nextCursor: null },
-      });
-      const { sweepWorktrees } = await import("@/server/engine/worktree-sweep");
-      await sweepWorktrees(db);
-      const [afterSweep] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
-      expect(afterSweep?.worktreePath).toBe("/invalidated-conversation-worktree");
+      expect(afterResume?.worktreePath).toBe("/invalidated-conversation-worktree");
       expect(vi.mocked(executeStopAgent)).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);

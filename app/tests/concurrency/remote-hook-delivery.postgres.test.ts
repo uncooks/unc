@@ -630,8 +630,8 @@ describePostgres("remote webhook transport", () => {
             (launches && command.type === "SpawnAgent") ||
             command.type === "SendInput" ||
             command.type === "StopAgent" ||
-            command.type === "RemoveWorktree" ||
-            command.type === "PurgeAgentSession"
+            command.type === "RemoveCheckout" ||
+            command.type === "RemoveAgent"
           ) {
             if (command.type === "SpawnAgent")
               launches?.push({ command, commandId, runtimeId: host.runtimeId });
@@ -10953,7 +10953,7 @@ describePostgres("remote webhook transport", () => {
         ).toEqual([]);
         expect(
           runtimeCommands.filter((type) =>
-            ["StopAgent", "RemoveWorktree", "PurgeAgentSession"].includes(type),
+            ["StopAgent", "RemoveCheckout", "RemoveAgent"].includes(type),
           ),
         ).toEqual([]);
       },

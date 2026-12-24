@@ -1751,8 +1751,8 @@ describe("execution repository invalidation — socket-drop/reconnect fence", ()
           .mock.calls.filter(
             ([, command]) =>
               command.type === "StopAgent" ||
-              command.type === "RemoveWorktree" ||
-              command.type === "PurgeAgentSession" ||
+              command.type === "RemoveCheckout" ||
+              command.type === "RemoveAgent" ||
               command.type === "SpawnAgent",
           ),
       ).toEqual([]);

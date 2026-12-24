@@ -781,7 +781,6 @@ describePostgres("runtime lifecycle lock order", () => {
         .filter((c) => c.type === "StopAgent")
         .every(
           (c) =>
-            c.keepWorktree === true &&
             c.expectedExecutionGeneration === f.generation &&
             c.expectedSpawnIncarnationId === f.incarnation,
         ),

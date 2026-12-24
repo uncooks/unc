@@ -605,12 +605,6 @@ describe("agent data removal events and holds", () => {
         .select()
         .from(taskEffects)
         .where(eq(taskEffects.taskId, fixture.taskId));
-      expect(
-        effects.filter(
-          (effect) =>
-            effect.effectKind === "worktree_cleanup" || effect.effectKind === "agent_session_purge",
-        ),
-      ).toEqual([]);
       const stops = effects.filter((effect) => effect.effectKind === "runtime_stop");
       if (trigger === "fail" || trigger === "keep_scratch") {
         expect(stops).toMatchObject([

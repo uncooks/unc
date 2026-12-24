@@ -747,12 +747,7 @@ describePostgres("member merge publish races", () => {
       await seed.db
         .update(taskEffects)
         .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
-        .where(
-          and(
-            eq(taskEffects.taskId, task.id),
-            inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
-          ),
-        );
+        .where(and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "runtime_stop")));
       await seed.db
         .update(agents)
         .set({
