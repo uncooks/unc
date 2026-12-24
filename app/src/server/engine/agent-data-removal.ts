@@ -22,6 +22,14 @@ export function nextRemovalRecheckAt(now: Date, until: Date): Date {
   return new Date(Math.max(now.getTime() + REMOVAL_RECHECK_MIN_MS, until.getTime()));
 }
 
+/** Check at the socket boundary, including time spent waiting for owner locks. */
+export async function removalHoldOpen(db: AppDbOrTx, expiresAt: Date): Promise<boolean> {
+  const { rows } = await db.execute<{ open: boolean }>(
+    sql`SELECT ${expiresAt}::timestamptz > clock_timestamp() AS open`,
+  );
+  return rows[0]?.open === true;
+}
+
 export class AgentDataRemovalPendingError extends CommandNotDispatchedError {
   constructor(lastError: string | null) {
     super(lastError ?? REMOVAL_WAIT_MESSAGE);
