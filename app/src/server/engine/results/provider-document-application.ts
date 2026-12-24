@@ -144,6 +144,9 @@ import { McpToolError } from "@/server/engine/mcp-tool-error";
 import { appendUserResultDecision } from "./user-decisions";
 import { getCoordinatorAgentForTask } from "@/server/engine/coordinator";
 import { reopenCompletedTaskForAgent } from "@/server/engine/review";
+import { ExecutionRepoUnavailableError } from "@/server/engine/agent-execution-repo";
+import { CodeTargetRepositoryMismatchError } from "@/server/engine/code-target-launch";
+import { TaskRepositoryUnavailable } from "@/server/git/task-repository";
 import { insertTaskEventRowIfAbsent, publishInsertedTaskEvent } from "@/server/engine/events";
 import {
   mutateEditableSlackCanvas,
@@ -200,6 +203,7 @@ import {
 type Tx = Parameters<Parameters<AppDb["transaction"]>[0]>[0];
 
 const acceptancePayloadSchema = resultAcceptanceWireSchema;
+const POSTMERGE_REPOSITORY_RETRY_HOURS = 24;
 
 export type { ResultRepositoryMergeSatisfaction } from "./repository-merge-satisfaction";
 
@@ -2256,7 +2260,7 @@ export async function transitionRecordedResultDocumentRepair(
     atomicInput: {
       commit: async (tx, owner) => {
         const active = await lockActiveEffectLeaseForCommit(tx, { id: effect.id, leaseToken });
-        if (active.outcome !== "applied") throw new McpToolError("document repair lease expired");
+        if (active.outcome !== "applied") throw new LeaseLostError();
         if (repair.payload.goalDocumentResubmission) {
           const [state] = await tx
             .select({ cycle: taskStates.cycle })
@@ -2446,12 +2450,37 @@ export async function transitionRecordedResultDocumentRepair(
         const completed = await completeEffect(tx, { id: effect.id, leaseToken });
         if (completed.outcome === "applied")
           await armMemoryRetentionAfterPinRelease(tx, payload.taskId);
-        if (completed.outcome !== "applied")
-          throw new McpToolError("document repair lease expired");
+        if (completed.outcome !== "applied") throw new LeaseLostError();
         await bumpResultCards(tx, payload.attemptId);
       },
     },
+  }).catch((error: Error) => {
+    if (
+      error instanceof ExecutionRepoUnavailableError ||
+      error instanceof CodeTargetRepositoryMismatchError ||
+      error instanceof TaskRepositoryUnavailable
+    )
+      return { outcome: "repository_refused", reason: error.message } as const;
+    throw error;
   });
+  if (reopened.outcome === "repository_refused") {
+    const scheduled = await settleEffectOwnerMutation(db, effect, async (tx) => {
+      const active = await lockActiveEffectLeaseForCommit(tx, { id: effect.id, leaseToken });
+      if (active.outcome !== "applied") return { outcome: "lost_lease" };
+      const [rearmed] = await rearmEffect(tx, effect.id, {
+        availableAt: dbNowPlus(sql`${POSTMERGE_REPOSITORY_RETRY_HOURS} * interval '1 hour'`),
+        predicate: eq(taskEffects.leaseToken, leaseToken),
+        reset: true,
+        clearRetryGate: true,
+        changes: {
+          ...effectRetryReset,
+          lastError: `${reopened.reason}. Start a new task if the recorded repository cannot be restored.`,
+        },
+      });
+      return { outcome: rearmed ? "applied" : "lost_lease", effect: rearmed };
+    });
+    return { outcome: scheduled.outcome === "applied" ? "retry_scheduled" : "lost_lease" };
+  }
   if (reopened.outcome === "reopened") {
     return { outcome: "settled" };
   }

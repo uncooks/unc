@@ -1590,6 +1590,69 @@ describe("reopenCompletedTaskForAgent", () => {
     }
   });
 
+  it.each([true, false])(
+    "reopens a user follow-up only if the unverified checkout matches its pin: %s",
+    async (matches) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const fixture = await scaffoldTask(db, {
+          withWorker: false,
+          taskStatus: "running",
+          coordinatorState: "unknown",
+        });
+        await setupWithRuntime(db, fixture.accountId, fixture.coordinator.id, fixture.taskId);
+        await closeTaskWithLifecycle(db, fixture.taskId);
+        const projectId = fixture.projectId;
+        const executionRepo = {
+          kind: "git",
+          projectId,
+          gitProvider: "github",
+          repoUrl: matches ? "https://github.com/o/r" : "https://github.com/o/elsewhere",
+          readOnly: false,
+          defaultBranch: "main",
+        } as const;
+        const [coordinator] = await db
+          .update(agents)
+          .set({
+            executionRepo,
+            executionProjectId: projectId,
+          })
+          .where(eq(agents.id, fixture.coordinator.id))
+          .returning();
+        if (!coordinator) throw new Error("Missing coordinator");
+        const reopen = reopenCompletedTaskForAgent(db, fixture.taskId, coordinator, {
+          userId: fixture.userId,
+          source: "user",
+        });
+        if (matches) {
+          await expect(reopen).resolves.toMatchObject({ outcome: "reopened" });
+        } else {
+          await expect(reopen).rejects.toThrow("checkout URL does not match");
+        }
+        const [agent] = await db.select().from(agents).where(eq(agents.id, coordinator.id));
+        expect(agent?.executionRepo).toEqual(
+          matches
+            ? {
+                ...executionRepo,
+                effectiveRepoUrl: executionRepo.repoUrl,
+                verifiedOwner: {
+                  provider: "github",
+                  forgeOrigin: "https://github.com",
+                  repositoryId: "123",
+                },
+              }
+            : executionRepo,
+        );
+        expect(await resolveTaskState(db, fixture.taskId)).toMatchObject({
+          phase: matches ? "execute" : "closed",
+          cycle: matches ? 2 : 1,
+        });
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
   it("advances attachments before freezing the finite follow-up input", async () => {
     const { db, pglite } = await createTestDatabase();
     try {

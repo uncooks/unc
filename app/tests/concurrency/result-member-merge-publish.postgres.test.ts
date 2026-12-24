@@ -1,3 +1,5 @@
+import { contentionRetryClock } from "@/server/db/retry";
+import { recordResultDocumentRepairOpened } from "@/server/engine/results/document-repair";
 import { seedTerminalPollEvidence } from "../helpers/terminal-poll-evidence";
 import { seedCompletedResultPublication } from "../helpers/completed-result-publication";
 import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
@@ -16,7 +18,7 @@ import { memoryKinds, memoryStages } from "@/server/db/schema";
 import { stageApplyHooks } from "@/server/engine/memory/stage-apply";
 import { seedSharedMemory, seedMemoryHeads, stagedWrite } from "../helpers/memory-stage-postgres";
 /* eslint-disable @typescript-eslint/no-restricted-types -- settled race results and hook promises stay untyped at the test boundary */
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import {
@@ -34,7 +36,9 @@ import {
   members,
   projects,
   resultItems,
+  runtimes,
   taskEffects,
+  tasks,
 } from "@/server/db/schema";
 import {
   createDocumentProposal,
@@ -45,7 +49,11 @@ import { settleReservedMemberMerge as acceptAndMergeResult } from "../helpers/me
 import { handleResultMemberMergeEffect } from "@/server/engine/results/member-merge";
 import { GitProviderRateLimitedError } from "@/server/git/errors";
 import { handleResultDocumentApplyEffect } from "@/server/engine/results/provider-document-application";
-import { recoverResultDocumentApplication } from "@/server/engine/results/document-application-owner";
+import {
+  recoverResultDocumentApplication,
+  lockDocumentApplicationTask,
+  releaseUnstartedResultDocumentApplication,
+} from "@/server/engine/results/document-application-owner";
 import { type ProviderTerminalIngressInput } from "@/server/engine/results/provider-terminal";
 import { PROVIDER_STATUS_UNAVAILABLE } from "@/server/engine/results/repository-evidence";
 import { commitResultSubmission } from "@/server/engine/results/submission";
@@ -60,7 +68,7 @@ import {
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { nowaitProbe } from "../helpers/postgres-lock-probes";
 import {
   recordResultDocumentProposalConflict,
@@ -660,6 +668,237 @@ describePostgres("member merge publish races", () => {
     );
     expect(await documentApplications(f)).toEqual([{ state: "dead" }]);
   }
+
+  it.each([
+    "repository retired",
+    "repository conflict",
+    "repository locked",
+    "lease expired",
+  ] as const)(
+    "rechecks a recorded document repair at reopen: %s",
+    async (change) => {
+      const f = await publishedResult();
+      const [publicationTask] = await seed.db
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, f.seeded.taskId));
+      if (!publicationTask) throw new Error("Missing published Result task");
+      await updateTaskPolicy(seed.db, publicationTask.id, {
+        executionPolicy: { ...publicationTask.executionPolicy, retention: "standard" },
+      });
+      await f.ingress.ingest(seed.db, f.merged);
+      const [effect] = await seed.db
+        .select()
+        .from(taskEffects)
+        .where(
+          and(
+            eq(taskEffects.effectKind, "result_document_apply"),
+            eq(taskEffects.target, f.attempt.attemptId),
+          ),
+        );
+      const [proposal] = await seed.db
+        .select()
+        .from(documentProposals)
+        .where(eq(documentProposals.documentId, f.documentId));
+      const [coordinator] = await seed.db
+        .select()
+        .from(agents)
+        .where(eq(agents.id, f.seeded.coordinator.id));
+      const [task] = await seed.db.select().from(tasks).where(eq(tasks.id, f.seeded.taskId));
+      if (!effect || !proposal || !coordinator?.runtimeId || !task?.remoteId)
+        throw new Error("Missing repair fixture");
+      expect(effect.resultDocumentExecutionState).toBe("not_started");
+      const runtimeId = coordinator.runtimeId;
+      const mergeCommitSha = f.merged.eventPayload.mergeCommitSha;
+      if (!mergeCommitSha) throw new Error("Missing repair merge SHA");
+      await seed.db.transaction(async (tx) => {
+        await lockDocumentApplicationTask(tx, task.id);
+        await recordResultDocumentRepairOpened(tx, {
+          taskId: task.id,
+          resultId: f.attempt.resultId,
+          attemptId: f.attempt.attemptId,
+          applicationEffectId: effect.id,
+          proposalRef: "document proposal",
+          reason: "Document base changed",
+          repairKind: "post_merge",
+          mergeCommitSha,
+          confirmedProposalIds: [],
+          unresolvedProposalIds: [proposal.id],
+        });
+        expect(
+          await releaseUnstartedResultDocumentApplication(
+            tx,
+            effect,
+            "document_application_owner_dead",
+          ),
+        ).toBe(false);
+      });
+      const executionRepo = {
+        kind: "git",
+        projectId: f.seeded.projectId,
+        repoUrl: "https://github.com/o/r",
+        gitProvider: "github",
+        defaultBranch: "main",
+        readOnly: false,
+      } as const;
+      await seed.db
+        .update(taskEffects)
+        .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
+        .where(
+          and(
+            eq(taskEffects.taskId, task.id),
+            inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
+          ),
+        );
+      await seed.db
+        .update(agents)
+        .set({
+          state: "unknown",
+          pid: null,
+          worktreePath: "",
+          runtimeId: null,
+          turnIncarnationId: null,
+          executionRepo,
+        })
+        .where(eq(agents.id, coordinator.id));
+      await seed.db.update(tasks).set({ runtimeId }).where(eq(tasks.id, task.id));
+      await connectTestRuntime(seed.db, runtimeId);
+      await seed.db
+        .update(runtimes)
+        .set({
+          availableAdapters: [
+            {
+              id: "claude",
+              name: "Claude",
+              models: [{ id: "opus" }, { id: "sonnet" }],
+            },
+          ],
+        })
+        .where(eq(runtimes.id, runtimeId));
+      const [leased] = await claimEffects(first.db, { effectIds: [effect.id], limit: 1 });
+      if (!leased) throw new Error("Repair lease missing");
+
+      const transient = change === "repository locked";
+      const reachedBackoff = barrier();
+      const resumeRetry = barrier();
+      using retryClock = transient
+        ? vi.spyOn(contentionRetryClock, "now").mockReturnValue(0)
+        : undefined;
+      using backoff = transient
+        ? vi.spyOn(contentionRetryClock, "sleep").mockImplementationOnce(() => {
+            reachedBackoff.release();
+            return resumeRetry.wait;
+          })
+        : undefined;
+      await holder.query("BEGIN");
+      let holding = true;
+      let applying: ReturnType<typeof handleResultDocumentApplyEffect> | undefined;
+      try {
+        if (transient) {
+          await holder.query("SELECT id FROM project_git_remotes WHERE id = $1 FOR UPDATE", [
+            task.remoteId,
+          ]);
+          applying = handleResultDocumentApplyEffect(first.db, leased);
+          await Promise.race([
+            reachedBackoff.wait,
+            applying.then((result) => {
+              throw new Error(`Repair did not retry: ${JSON.stringify(result)}`);
+            }),
+          ]);
+          expect(retryClock).toHaveBeenCalled();
+          expect(backoff).toHaveBeenCalledOnce();
+          expect(
+            await env.readCommitted("SELECT state, last_error FROM task_effects WHERE id = $1", [
+              effect.id,
+            ]),
+          ).toEqual([{ state: "leased", last_error: null }]);
+        } else {
+          await holder.query("SELECT id FROM runtimes WHERE id = $1 FOR UPDATE", [runtimeId]);
+          applying = handleResultDocumentApplyEffect(first.db, leased);
+          void applying.catch(() => undefined);
+          expect(await env.waitUntilBlocked(first, { operation: applying })).toEqual([holder.pid]);
+          expect(await waitingStatement(first.pid)).toMatch(/from "runtimes".*for no key update/i);
+          if (change === "repository retired") {
+            await holder.query("SELECT id FROM projects WHERE id = $1 FOR UPDATE", [
+              task.projectId,
+            ]);
+            await holder.query(
+              "UPDATE project_git_remotes SET state = 'retired', is_default = false WHERE id = $1",
+              [task.remoteId],
+            );
+          } else if (change === "repository conflict") {
+            await holder.query(
+              "UPDATE project_git_remotes SET repository_conflict_revision = gen_random_uuid() WHERE id = $1",
+              [task.remoteId],
+            );
+          } else {
+            await holder.query(
+              "UPDATE task_effects SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1",
+              [effect.id],
+            );
+          }
+        }
+        await holder.query("COMMIT");
+        holding = false;
+        resumeRetry.release();
+        await expect(applying).resolves.toEqual({
+          outcome: transient
+            ? "settled"
+            : change === "lease expired"
+              ? "lost_lease"
+              : "retry_scheduled",
+        });
+      } finally {
+        if (holding) await holder.query("ROLLBACK");
+        resumeRetry.release();
+        await Promise.allSettled(applying ? [applying] : []);
+      }
+
+      expect(
+        await env.readCommitted("SELECT phase, cycle FROM task_states WHERE task_id = $1", [
+          task.id,
+        ]),
+      ).toEqual([transient ? { phase: "execute", cycle: 2 } : { phase: "closed", cycle: 1 }]);
+      expect(
+        await env.readCommitted("SELECT execution_repo FROM agents WHERE id = $1", [
+          coordinator.id,
+        ]),
+      ).toEqual([
+        {
+          execution_repo: transient
+            ? {
+                ...executionRepo,
+                effectiveRepoUrl: executionRepo.repoUrl,
+                verifiedOwner: {
+                  provider: "github",
+                  forgeOrigin: "https://github.com",
+                  repositoryId: "123",
+                },
+              }
+            : executionRepo,
+        },
+      ]);
+      const [application] = await env.readCommitted<{ state: string; last_error: string | null }>(
+        "SELECT state, last_error FROM task_effects WHERE id = $1",
+        [effect.id],
+      );
+      if (change === "repository retired" || change === "repository conflict") {
+        expect(application?.state).toBe("pending");
+        expect(application?.last_error).toContain(
+          change === "repository retired"
+            ? "recorded repository is not attached"
+            : "recorded repository identity cannot be verified",
+        );
+      } else {
+        expect(application).toEqual({
+          state: transient ? "succeeded" : "leased",
+          last_error: null,
+        });
+      }
+      expect(pinnedProvider).not.toHaveBeenCalled();
+    },
+    90_000,
+  );
 
   /** Park any transaction that writes `table` for `column = value` on `key`. */
   async function installGate(

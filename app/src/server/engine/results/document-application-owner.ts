@@ -1,4 +1,5 @@
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { z } from "zod";
 import type { AppDb } from "@/server/db/client";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
@@ -30,6 +31,15 @@ import { settleEffectOwnerMutations } from "@/server/task-state/effects/settleme
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { McpToolError } from "@/server/engine/mcp-tool-error";
 import { armResultAcceptOutcomeNotice } from "@/server/engine/result-accept-outcome-notice";
+import { loadRecordedResultDocumentRepair } from "./document-repair";
+import { repositoryMergeSatisfactionSchema } from "./repository-merge-satisfaction-schema";
+
+const postmergeApplicationIdentity = z.object({
+  taskId: z.string(),
+  resultId: z.string(),
+  attemptId: z.string(),
+  repositoryMerge: repositoryMergeSatisfactionSchema,
+});
 
 export const STALE_RESULT_DOCUMENT_APPLICATION_MESSAGE =
   "Result document application no longer owns a submitted attempt";
@@ -249,6 +259,27 @@ export async function releaseUnstartedResultDocumentApplication(
     current.resultDocumentExecutionStartedAt !== null
   )
     return false;
+  if (current.effectKind === "result_document_apply") {
+    const application = postmergeApplicationIdentity.safeParse(current.payload);
+    if (
+      application.success &&
+      application.data.taskId === current.taskId &&
+      application.data.attemptId === current.target
+    ) {
+      const repair = await loadRecordedResultDocumentRepair(tx, {
+        taskId: current.taskId,
+        attemptId: current.target,
+        applicationEffectId: current.id,
+        applicationGeneration: current.resultDocumentGeneration ?? 0,
+      });
+      if (
+        repair?.payload.repairKind === "post_merge" &&
+        repair.payload.resultId === application.data.resultId &&
+        repair.payload.mergeCommitSha === application.data.repositoryMerge.mergeCommitSha
+      )
+        return false;
+    }
+  }
   // A contradictory receipt or settled proposal denies release even if a corrupt marker says otherwise.
   const [receipt] = await tx
     .select({ id: integrationActionReceipts.id })
