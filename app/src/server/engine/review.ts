@@ -590,8 +590,8 @@ export async function handleTaskQuiescence(
     return;
   }
   // The goal branch is the authorized exception to push-on-Result-only: a
-  // goalie's merged waves reach origin as it works, while `autoCreatePullRequest`
-  // holds the PR shut until the goal is in `assess`. `tasks.dirty` gates it, and
+  // goalie's merged waves reach origin as it works, while `applyGitPushOutcome`
+  // opens no PR until the goal is in `assess`. `tasks.dirty` gates it, and
   // the catch is load-bearing: the helper throws for a dev task.
   //
   // Push only while the goalie itself is idle. This function runs on EVERY
