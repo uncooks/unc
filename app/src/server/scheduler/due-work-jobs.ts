@@ -2,11 +2,6 @@ import { registerRuntimePlanCase } from "./runtime-plan-cases";
 import { withDbRetry as retryInstallationCompletion } from "@/server/db/retry";
 import { lockLiveInstallationClaim, liveDeadline } from "@/server/git/github-app/reconcile-pending";
 import {
-  expiredTaskRetentionCleanupWitnessesSql,
-  reapTaskRetentionProofRows,
-  retiredTaskRetentionGuardsSql,
-} from "@/server/db/task-retention-witness";
-import {
   expiredBlockedTaskRetentionWitnessesSql,
   sweepExpiredTaskRetentionWitnesses,
 } from "@/server/db/task-retention-components";
@@ -908,8 +903,6 @@ export function retentionDueWorkEnabled(
   );
 }
 
-const RETENTION_PROOF_REAP_BATCH = 500;
-
 /** Register independent jobs before starting the runner. The return value removes this installation. */
 export function registerSchedulerDueWorkJobs(
   db: AppDb,
@@ -972,16 +965,6 @@ export function registerSchedulerDueWorkJobs(
         registerDueWorkJob<never>({
           planCases: () => [
             {
-              key: "released-document-cleanup:retired-guards",
-              orderedWorklistIndex: "task_retention_retired_guards_pkey",
-              build: () => retiredTaskRetentionGuardsSql(RETENTION_PROOF_REAP_BATCH),
-            },
-            {
-              key: "released-document-cleanup:expired-cleanup-witnesses",
-              selectiveOn: ["expires_at"],
-              build: () => expiredTaskRetentionCleanupWitnessesSql(RETENTION_PROOF_REAP_BATCH),
-            },
-            {
               key: "released-document-cleanup:expired-blocked-witnesses",
               selectiveOn: ["expires_at"],
               build: () => expiredBlockedTaskRetentionWitnessesSql(),
@@ -1001,10 +984,6 @@ export function registerSchedulerDueWorkJobs(
           pollMs: 60_000,
           concurrency: 1,
           claim: async (connection, _options, signal) => {
-            signal?.throwIfAborted();
-            await connection.transaction(async (tx) => {
-              await reapTaskRetentionProofRows(tx, { limit: RETENTION_PROOF_REAP_BATCH });
-            });
             signal?.throwIfAborted();
             await sweepExpiredTaskRetentionWitnesses(connection);
             signal?.throwIfAborted();

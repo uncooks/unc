@@ -1662,12 +1662,10 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
         const factsInput = {
           taskId: input.taskId,
           userId: ctx.session.user.id,
-          checkAttachmentClaim: (directDocuments?.documents.length ?? 0) > 0,
+          checkAttachmentHost: (directDocuments?.documents.length ?? 0) > 0,
         };
         let observed = await readTaskOwnerFacts(tx, owners, factsInput);
         if (observed.facts.attachmentHostChanged) throw new NormalWorkPreparationChangedError();
-        if (observed.facts.attachmentClaimed)
-          throw new McpToolError("Attachment destination is being retained; retry");
         if (
           !peopleOnly &&
           observed.state?.phase === "closed" &&

@@ -19,7 +19,6 @@ import {
   projects,
   taskAttachments,
   taskHandoffs,
-  taskRetentionClaims,
   tasks,
   wireframes,
 } from "@/server/db/schema";
@@ -580,20 +579,6 @@ function sameTargets(before: ResolvedCitation[], after: ResolvedCitation[]): boo
   );
 }
 
-async function claimedEndpoints(tx: Tx, taskIds: readonly string[]): Promise<Set<string>> {
-  if (!taskIds.length) return new Set();
-  // Enrolment holds these same task rows. Use a fresh snapshot after locking
-  // them, not the scheduler's due-work lease alone (which is not a claim).
-  const result = await tx.execute<{ task_id: string }>(sql`
-    SELECT c.task_id FROM ${taskRetentionClaims} c
-    JOIN ${tasks} owner ON owner.id = coalesce(c.lease_owner_task_id, c.task_id)
-    WHERE ${inArray(sql`c.task_id`, taskIds)}
-      AND c.token = owner.task_data_retention_claim_token
-      AND owner.task_data_retention_claim_until > clock_timestamp()
-  `);
-  return new Set(result.rows.map((row) => row.task_id));
-}
-
 async function humanCanRead(
   tx: Tx,
   input: PrepareTaskRefsInput,
@@ -694,9 +679,6 @@ export async function validateTaskRefAttachmentsInTransaction(
   )
     throw new NormalWorkPreparationChangedError();
 
-  const claimed = await claimedEndpoints(tx, sorted([taskId, ...prepared.taskIds]));
-  if (claimed.has(taskId) && (current.accepted.length || current.setup.length))
-    throw new McpToolError("Attachment destination is being retained; retry");
   const grants: Validated["grants"] = new Map();
   const preparedWireframeCitations: PreparedWireframeCitation[] = [];
   const parentDocuments = new Map<string, TaskRefAttachmentAdmission["parentDocuments"][number]>();
@@ -742,8 +724,6 @@ export async function validateTaskRefAttachmentsInTransaction(
       continue;
     }
     if (!key) continue; // Document proposals have no attachable branch.
-    if ("retentionSourceTaskId" in key && claimed.has(key.retentionSourceTaskId))
-      throw new McpToolError("Attachment endpoint is being retained; retry");
     if (isWireframe(key) && "wireframeId" in key && target.wireframeRevision) {
       const localHuman = actor.kind === "human" && local;
       preparedWireframeCitations.push({
@@ -788,14 +768,6 @@ export async function validateTaskRefAttachmentsInTransaction(
           )
           .map(asDocumentTaskAttachment)
       : [];
-  if (
-    release.some(
-      (row) =>
-        claimed.has(taskId) ||
-        (row.retentionSourceTaskId && claimed.has(row.retentionSourceTaskId)),
-    )
-  )
-    throw new McpToolError("Attachment endpoint is being retained; retry");
   const admission: TaskRefAttachmentAdmission = {
     [admissionBrand]: true,
     preparedWireframeCitations,

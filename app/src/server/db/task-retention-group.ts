@@ -1,4 +1,4 @@
-import { inArray, sql, type SQLWrapper } from "drizzle-orm";
+import { inArray, or, sql, type SQLWrapper } from "drizzle-orm";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { Tx } from "@/server/task-state/tx";
 import { TASK_ROW_LOCK } from "./row-locks";
@@ -95,66 +95,85 @@ export class RetentionGroupChanged extends Error {
  *
  * Members lock in every task writer's mode and order first, so an in-flight
  * writer that already holds a member can finish its foreign-key rechecks
- * (KEY SHARE on the goal). `fenceReferences` then upgrades the held set to
- * FOR UPDATE, which only waits out KEY SHARE holders: inserts that reference a
- * member. Callers that delete members or their files pass it.
+ * (KEY SHARE on the goal). Then upgrade members to FOR UPDATE to fence new
+ * references while taking NOWAIT locks on the existing links.
  */
 export async function lockTaskRetentionGroup(
   tx: Tx,
   taskIds: string[],
-  options: { authorityTaskIds?: readonly string[]; fenceReferences?: boolean } = {},
+  authorityTaskIds: readonly string[],
 ) {
   const memberIds = new Set(taskIds);
   const scope = inArray(tasks.id, taskIds);
   const owners = await tx
     .select()
     .from(tasks)
-    .where(inArray(tasks.id, [...new Set([...taskIds, ...(options.authorityTaskIds ?? [])])]))
+    .where(inArray(tasks.id, [...new Set([...taskIds, ...authorityTaskIds])]))
     // A goal MCP fence holds the goal and then reads a child; id order would
     // put a UUID goal after its ULID children and close that cycle.
     .orderBy(...parentFirstTaskOrder)
     .for(TASK_ROW_LOCK);
   const members = owners.filter((task) => memberIds.has(task.id));
   if (members.length !== taskIds.length) throw new RetentionGroupChanged();
-  if (options.fenceReferences)
-    await tx
-      .select({ id: tasks.id })
-      .from(tasks)
-      .where(scope)
-      .orderBy(...parentFirstTaskOrder)
-      // oxlint-disable-next-line unc/no-task-row-for-update -- Deletion fences new references to held component members.
-      .for("update");
-  // Related-Result edges take KEY SHARE on Results; outgoing items take it on attempts.
+  await tx
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(scope)
+    .orderBy(...parentFirstTaskOrder)
+    // oxlint-disable-next-line unc/no-task-row-for-update -- Deletion fences new references to held component members.
+    .for("update");
+  return members;
+}
+
+/** Each child query starts after the preceding FK parent locks are held. */
+export async function lockTaskRetentionResultLinks(tx: Tx, taskIds: string[]): Promise<void> {
+  const ownedResults = inArray(taskResults.taskId, taskIds);
+  const ownedAttempts = inArray(resultAttempts.taskId, taskIds);
   await tx
     .select({ id: taskResults.id })
     .from(taskResults)
-    .where(inArray(taskResults.taskId, taskIds))
+    .where(ownedResults)
     .orderBy(taskResults.id)
-    .for("update");
-  const attempts = await tx
+    .for("update", { noWait: true });
+  await tx
     .select({ id: resultAttempts.id })
     .from(resultAttempts)
-    .where(inArray(resultAttempts.taskId, taskIds))
+    .where(ownedAttempts)
     .orderBy(resultAttempts.id)
-    .for("update");
-  if (attempts.length > 0) {
-    await tx
-      .select({ id: resultItems.id })
-      .from(resultItems)
-      .where(
+    .for("update", { noWait: true });
+  const attemptIds = tx.select({ id: resultAttempts.id }).from(resultAttempts).where(ownedAttempts);
+  await tx
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(
+      or(inArray(tasks.goalTaskId, taskIds), inArray(tasks.replacementSourceAttemptId, attemptIds)),
+    )
+    .orderBy(...parentFirstTaskOrder)
+    // oxlint-disable-next-line unc/no-task-row-for-update -- Existing incoming graph links must stay stable until deletion.
+    .for("update", { noWait: true });
+  await tx
+    .select({ id: resultItems.id })
+    .from(resultItems)
+    .where(
+      or(
+        inArray(resultItems.attemptId, attemptIds),
+        inArray(resultItems.directTaskId, taskIds),
+        inArray(resultItems.snapshotSourceTaskId, taskIds),
+        inArray(resultItems.artifactTaskId, taskIds),
         inArray(
-          resultItems.attemptId,
-          attempts.map((a) => a.id),
+          resultItems.acceptedResultId,
+          tx.select({ id: taskResults.id }).from(taskResults).where(ownedResults),
         ),
-      )
-      .orderBy(resultItems.id)
-      .for("update");
-  }
+      ),
+    )
+    .orderBy(resultItems.id)
+    .for("update", { noWait: true });
   await tx
     .select({ id: resultReviews.id })
     .from(resultReviews)
-    .where(inArray(resultReviews.taskId, taskIds))
+    .where(
+      or(inArray(resultReviews.taskId, taskIds), inArray(resultReviews.owningGoalTaskId, taskIds)),
+    )
     .orderBy(resultReviews.id)
-    .for("update");
-  return members;
+    .for("update", { noWait: true });
 }

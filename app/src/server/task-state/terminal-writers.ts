@@ -52,7 +52,6 @@ import {
   taskDormantEpisodeOwners,
   taskFollowupCycleOwners,
   taskStates,
-  taskRetentionClaims,
   tasks,
   validationRounds,
   validations,
@@ -1482,22 +1481,6 @@ export async function runGuardedReopenCommand(
     )
       throw new Error("reopen card reservation belongs to another task");
     if (task.errorArchivedAt !== null) throw new Error("archived task cannot be reopened");
-    const [retentionClaim] = await tx
-      .select({ taskId: taskRetentionClaims.taskId })
-      .from(taskRetentionClaims)
-      .where(
-        and(
-          eq(taskRetentionClaims.taskId, task.id),
-          eq(taskRetentionClaims.token, tasks.taskDataRetentionClaimToken),
-          sql`${tasks.taskDataRetentionClaimUntil} > clock_timestamp()`,
-        ),
-      )
-      .innerJoin(
-        tasks,
-        sql`${tasks.id} = coalesce(${taskRetentionClaims.leaseOwnerTaskId}, ${taskRetentionClaims.taskId})`,
-      )
-      .limit(1);
-    if (retentionClaim) throw new Error("task retention cleanup is in progress");
     const state = await taskStateWithExactOwners(tx, stateRow);
     const [recorded] = await tx
       .select()

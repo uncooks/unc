@@ -21,6 +21,11 @@ export function noDurableUploadReference(db: Tx | AppDb): SQL[] {
   return durableUploadReferences(db).map((query) => notExists(query));
 }
 
+/** Remove task uploads that are not owned by a provider delivery. */
+export async function deleteTaskUploads(tx: Tx, taskIds: readonly string[]): Promise<void> {
+  await deleteUploads(tx, and(inArray(uploads.taskId, taskIds), ...noDurableUploadReference(tx)));
+}
+
 /** Remove unprotected task uploads before the project cascade reaches provider references. */
 export async function deleteProjectTaskUploads(
   tx: Tx,

@@ -131,7 +131,6 @@ export interface TaskOwnerFacts {
   memberExists: boolean;
   coordinatorId: number | null;
   repairPending: boolean;
-  attachmentClaimed: boolean;
   attachmentHostChanged: boolean;
 }
 /**
@@ -663,7 +662,7 @@ export function heldTaskStateOwner(
 export async function readTaskOwnerFacts(
   tx: Tx,
   owners: OwnerContext | undefined,
-  input: { taskId: string; userId: string; checkAttachmentClaim?: boolean },
+  input: { taskId: string; userId: string; checkAttachmentHost?: boolean },
 ): Promise<{ state: TaskStateOwner | null; facts: TaskOwnerFacts }> {
   const [row] = await tx
     .select({
@@ -679,15 +678,8 @@ export async function readTaskOwnerFacts(
         where fa.task_id = ${input.taskId} and fa.wire_name = 'coordinator'
           and ft.workflow_id is not null
         limit 1)`,
-      attachmentHostChanged: input.checkAttachmentClaim
+      attachmentHostChanged: input.checkAttachmentHost
         ? sql<boolean>`${tasks.relatedTaskId} is not null`
-        : sql<boolean>`false`,
-      attachmentClaimed: input.checkAttachmentClaim
-        ? sql<boolean>`exists (
-            select 1 from task_retention_claims c
-            join tasks claim_owner on claim_owner.id = coalesce(c.lease_owner_task_id, c.task_id)
-            where c.task_id = ${input.taskId} and c.token = claim_owner.task_data_retention_claim_token
-              and claim_owner.task_data_retention_claim_until > clock_timestamp())`
         : sql<boolean>`false`,
       repairPending: sql<boolean>`exists (
         select 1 from task_effects fe
@@ -705,7 +697,6 @@ export async function readTaskOwnerFacts(
     memberExists: row?.memberExists === true,
     coordinatorId: row?.coordinatorId ?? null,
     repairPending: row?.repairPending === true,
-    attachmentClaimed: row?.attachmentClaimed === true,
     attachmentHostChanged: row?.attachmentHostChanged === true,
   };
   const state = row?.state ?? null;

@@ -22,8 +22,7 @@ import {
   loadDispatchEffect,
   assertDispatchEffect,
 } from "@/server/task-state/effects/dispatch-policy";
-import { deleteUploads } from "@/server/storage/uploads";
-import { noDurableUploadReference } from "@/server/engine/upload-detach";
+import { deleteTaskUploads } from "@/server/engine/upload-detach";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { wireCommandId } from "@/server/runtime/command-id";
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
@@ -31,7 +30,6 @@ import {
   agents,
   type AgentExecutionRepo,
   tasks,
-  uploads,
   taskStates,
   taskEffects,
   runtimes,
@@ -140,18 +138,6 @@ const worktreeStopPolicy = defineDispatchPolicy(
   },
 );
 
-/** Remove unprotected task uploads. Provider units stay intact until the task cascade. */
-export async function deleteAllTaskUploads(
-  db: ReturnType<typeof getDb>,
-  taskId: string,
-  beforeCleanup?: () => Promise<void>,
-): Promise<void> {
-  await beforeCleanup?.();
-  await db.transaction((tx) =>
-    deleteUploads(tx, and(eq(uploads.taskId, taskId), ...noDurableUploadReference(tx))),
-  );
-}
-
 /** Delete unprotected uploads under the terminal effect's lease. */
 export async function purgeTaskDataEffect(
   db: ReturnType<typeof getDb>,
@@ -180,12 +166,7 @@ export async function purgeTaskDataEffect(
     });
     if (state?.cycle !== input.cycle || lease.outcome === "lost_lease")
       throw new CleanupAuthorityLostError();
-    if (input.deleteAllUploads) {
-      await deleteUploads(
-        tx,
-        and(eq(uploads.taskId, input.taskId), ...noDurableUploadReference(tx)),
-      );
-    }
+    if (input.deleteAllUploads) await deleteTaskUploads(tx, [input.taskId]);
   });
 }
 
@@ -450,17 +431,13 @@ export async function cleanupTaskWorktrees(
      * built on.
      */
     knownLiveAgentIds?: ReadonlySet<number>;
-    /** Re-prove permanent-retention ownership before each cleanup step. */
-    beforeCleanup?: () => Promise<void>;
   } = {},
 ): Promise<void> {
-  await opts.beforeCleanup?.();
   await endTaskPollGuardrailEpisodes(db, taskId);
 
   const agentRows = await db.select().from(agents).where(eq(agents.taskId, taskId));
 
   for (const agent of agentRows) {
-    await opts.beforeCleanup?.();
     // Invalidation owns the predecessor tuple, not the superseding row.
     if (agent.errorType === EXECUTION_REPO_INVALIDATED) continue;
 
@@ -480,10 +457,7 @@ export async function cleanupTaskWorktrees(
         : null;
     const runtimeConnected = authority !== null;
     const repository = executionCleanupRepository(agent.executionRepo);
-    if (repository === undefined) {
-      if (opts.beforeCleanup) throw new CleanupAuthorityLostError();
-      continue;
-    }
+    if (repository === undefined) continue;
     const ownerFence = authority
       ? worktreeStopPolicy.fence(
           { db, authority },
@@ -517,7 +491,6 @@ export async function cleanupTaskWorktrees(
       continue;
     }
     if (agent.dreamingQueuedAt !== null) {
-      await opts.beforeCleanup?.();
       await retainQueuedShutdownIntent(db, {
         taskId: agent.taskId,
         agentId: agent.id,
@@ -538,7 +511,6 @@ export async function cleanupTaskWorktrees(
           `[worktree-cleanup] interrupting mid-dream agent ${String(agent.id)} for task terminal cleanup`,
         );
       }
-      await opts.beforeCleanup?.();
       try {
         const ack = await sendRuntimeCommand(
           agent.runtimeId ?? "",
@@ -562,7 +534,6 @@ export async function cleanupTaskWorktrees(
         }
       } catch (err) {
         console.warn(`[worktree-cleanup] stop agent ${String(agent.id)}:`, err);
-        if (opts.beforeCleanup) throw err;
         // A rejected stop means no safe reclamation happened. The
         // durable effect must keep the exact owner for retry/manual recovery;
         // never fall through to RemoveWorktree or an `unknown` projection.
@@ -580,7 +551,6 @@ export async function cleanupTaskWorktrees(
       // (`worktree-sweep.ts`), which reclaims it once that host reconnects.
       const owner = agent.runtimeId;
       if (owner !== null && agent.turnIncarnationId !== null && authority) {
-        await opts.beforeCleanup?.();
         try {
           await sendRuntimeCommand(
             owner,
@@ -597,7 +567,6 @@ export async function cleanupTaskWorktrees(
           );
         } catch (err) {
           console.warn(`[worktree-cleanup] remove worktree for agent ${String(agent.id)}:`, err);
-          if (opts.beforeCleanup) throw err;
           continue;
         }
       } else {
@@ -610,7 +579,6 @@ export async function cleanupTaskWorktrees(
     }
 
     // Clear the exact projection only after the runtime settled teardown.
-    await opts.beforeCleanup?.();
     await commitOptionalTaskCardMutation(
       db,
       {
@@ -669,7 +637,7 @@ export async function cleanupTaskWorktrees(
   // finished task stays viewable and duplicable (see the doc comment above).
   // Only a hard delete of the task/project reclaims them.
   if (opts.deleteAllUploads) {
-    await deleteAllTaskUploads(db, taskId, opts.beforeCleanup);
+    await db.transaction((tx) => deleteTaskUploads(tx, [taskId]));
   }
 }
 
@@ -942,7 +910,8 @@ export async function cleanupTaskWorktreeEffect(
           ),
         );
       }
-      if (input.deleteAllUploads) await deleteAllTaskUploads(db, input.taskId);
+      if (input.deleteAllUploads)
+        await db.transaction((tx) => deleteTaskUploads(tx, [input.taskId]));
       return { outcome: "already_removed" };
     }
     if (!input.purgeSessions && (await closedOwnerRecycleSuccessor(db, input))) {
@@ -1152,7 +1121,8 @@ export async function cleanupTaskWorktreeEffect(
       current.worktreePath === "" &&
       sameCleanupRepository(repository, resolveCleanupRepository(input, current.executionRepo))
     ) {
-      if (input.deleteAllUploads) await deleteAllTaskUploads(db, input.taskId);
+      if (input.deleteAllUploads)
+        await db.transaction((tx) => deleteTaskUploads(tx, [input.taskId]));
       return { outcome: "already_removed" };
     }
     if (
@@ -1169,7 +1139,7 @@ export async function cleanupTaskWorktreeEffect(
   }
 
   if (input.deleteAllUploads) {
-    await deleteAllTaskUploads(db, input.taskId);
+    await db.transaction((tx) => deleteTaskUploads(tx, [input.taskId]));
   }
   return { outcome: "removed" };
 }
