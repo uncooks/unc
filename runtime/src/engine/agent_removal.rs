@@ -13,16 +13,15 @@ use crate::blocking::BlockingExecutor;
 use crate::types::AgentId;
 use crate::wire::{RemoveAgentDataAckResult, RetainedCheckoutSession};
 
+mod moves;
+pub(super) use super::agent_sessions::RemovalScope as Scope;
+
 pub(crate) const MAX_AGENT_REMOVALS: usize = 8;
 const REMOVAL_TIME_LIMIT: Duration = Duration::from_secs(60);
 const REMOVAL_FILE_CONCURRENCY: usize = 2;
 const SERVICE_EXIT_POLL: Duration = Duration::from_millis(25);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Scope {
-    Checkout,
-    Agent,
-}
+const DOCKER_REMOVAL_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
+const DOCKER_REMOVAL_POLL: Duration = Duration::from_millis(50);
 
 struct ClaimedWorkspaces {
     checkouts: Vec<PathBuf>,
@@ -258,16 +257,9 @@ impl RuntimeEngine {
                 ));
             }
         };
-        deadline.check(agent, "read kept conversation")?;
-        let session = if scope == Scope::Checkout {
-            self.retained_checkout_session(agent, deadline).await?
-        } else {
-            None
-        };
-        // Keep exit and park facts available until the kept session's locator
-        // has been saved by the move operation.
         deadline.check(agent, "move agent data")?;
-        self.move_agent_data(agent, scope, &workspaces, deadline)
+        let session = self
+            .move_agent_data(agent, scope, &workspaces, deadline)
             .await?;
         deadline.check(agent, "finish move")?;
         Ok(session)
@@ -539,15 +531,22 @@ impl RuntimeEngine {
                     .await
                     .map_err(docker_error)?;
             }
-            deadline.check(agent, "verify Docker containers are gone")?;
-            if !api::checked_container_ids(&socket, &labels)
-                .await
-                .map_err(docker_error)?
-                .is_empty()
-            {
-                return Err(docker_error(api::DockerApiError::Malformed(
-                    "agent container still present".into(),
-                )));
+            let settle_by = (Instant::now() + DOCKER_REMOVAL_SETTLE_TIMEOUT).min(deadline.0);
+            loop {
+                deadline.check(agent, "verify Docker containers are gone")?;
+                if api::checked_container_ids(&socket, &labels)
+                    .await
+                    .map_err(docker_error)?
+                    .is_empty()
+                {
+                    break;
+                }
+                if Instant::now() >= settle_by {
+                    tracing::debug!(agent_id = %agent, label, "Docker container removal is still in progress");
+                    return Err(Incomplete::Busy);
+                }
+                tokio::time::sleep_until((Instant::now() + DOCKER_REMOVAL_POLL).min(settle_by))
+                    .await;
             }
         }
         Ok(())
@@ -671,22 +670,6 @@ impl RuntimeEngine {
                 })?;
         }
         Ok(())
-    }
-
-    async fn move_agent_data(
-        &self,
-        agent: &AgentId,
-        _scope: Scope,
-        _workspace: &ClaimedWorkspaces,
-        deadline: RemovalDeadline,
-    ) -> Result<(), Incomplete> {
-        self.settle_removal_service_records(agent, deadline).await?;
-        #[cfg(not(test))]
-        return Err(Incomplete::Blocked(
-            "Agent data removal is not available yet.",
-        ));
-        #[cfg(test)]
-        return Ok(());
     }
 }
 
@@ -864,6 +847,11 @@ mod tests {
     async fn removal_stops_live_and_parked_runs_with_a_full_outbox() {
         let root = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(root.path().join("repos")));
+        engine
+            .conversation_records()
+            .unwrap()
+            .import_legacy(&[])
+            .unwrap();
         let durable = Arc::new(
             crate::ws_client::DurableSignalStore::open(root.path(), "01TEST00000000000000000000")
                 .await
@@ -1005,6 +993,43 @@ mod tests {
             .any(|f| f.contains("unc.agent-id=reclaim/15")));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn docker_conflict_polls_until_gone_or_retries_soon() {
+        for gone in [true, false] {
+            let daemon = crate::docker::fake::FakeDaemon::start().await;
+            let engine = RuntimeEngine::new()
+                .with_runtime_id(Some("runtime".into()))
+                .with_docker_env(crate::docker::DockerEnv {
+                    unc_docker_socket: Some(daemon.socket().display().to_string()),
+                    ..Default::default()
+                });
+            let listed = serde_json::json!([{"Id": "c1"}]);
+            daemon.respond_status("/containers/c1", 409).await;
+            if gone {
+                daemon
+                    .respond_in_order(
+                        "/containers/json",
+                        [listed.clone(), listed, serde_json::json!([])],
+                    )
+                    .await;
+            } else {
+                daemon.respond("/containers/json", listed).await;
+            }
+            let deadline = RemovalDeadline(Instant::now() + REMOVAL_TIME_LIMIT);
+            let result = engine
+                .remove_agent_containers(&AgentId::new("15"), deadline)
+                .await;
+            if gone {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result, Err(Incomplete::Busy)));
+            }
+            let requests = daemon.requests().await;
+            assert_eq!(requests.iter().filter(|r| r.method == "DELETE").count(), 1);
+            assert!(requests.iter().filter(|r| r.method == "GET").count() >= 3);
+        }
+    }
+
     #[tokio::test]
     async fn removal_waits_for_dev_server_reaper() {
         let engine = RuntimeEngine::new();
@@ -1035,6 +1060,11 @@ mod tests {
     async fn one_removal_claim_excludes_every_checkout_path() {
         let root = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(root.path().join("repos")));
+        engine
+            .conversation_records()
+            .unwrap()
+            .import_legacy(&[])
+            .unwrap();
         let worktrees = engine.cleanup_roots.as_ref().unwrap().worktrees.path();
         let paths = [worktrees.join("first/15"), worktrees.join("second/15")];
         for path in &paths {
@@ -1084,6 +1114,11 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let root = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(root.path().join("repos")));
+        engine
+            .conversation_records()
+            .unwrap()
+            .import_legacy(&[])
+            .unwrap();
         let durable = Arc::new(
             crate::ws_client::DurableSignalStore::open(root.path(), "01TEST00000000000000000000")
                 .await
@@ -1160,6 +1195,11 @@ mod tests {
     async fn checkout_ack_carries_kept_session_without_an_emitted_signal() {
         let root = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(root.path().join("repos")));
+        engine
+            .conversation_records()
+            .unwrap()
+            .import_legacy(&[])
+            .unwrap();
         let agent = AgentId::new("1");
         let mut signals = engine.subscribe_signals();
         engine

@@ -571,9 +571,11 @@ async fn runtime_main() {
                     exit_code = if unauthorized {78} else {1};
                 }
                 _ = sigint.recv() => {
+                    client.interrupt_revocation();
                     tracing::info!("received Ctrl-C, initiating graceful shutdown");
                 }
                 _ = sigterm.recv() => {
+                    client.interrupt_revocation();
                     tracing::info!("received SIGTERM, initiating graceful shutdown");
                 }
             }
@@ -613,10 +615,15 @@ async fn runtime_main() {
                 }
             };
             let close_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(11);
-            let drain = client.drain(std::time::Duration::from_secs(10)).await;
-            if drain != unc_runtime::ws_client::DrainOutcome::Complete {
-                tracing::warn!(?drain, "runtime signal drain incomplete");
-            }
+            let drain = if client.access_revoked() {
+                unc_runtime::ws_client::DrainOutcome::NotReady
+            } else {
+                let drain = client.drain(std::time::Duration::from_secs(10)).await;
+                if drain != unc_runtime::ws_client::DrainOutcome::Complete {
+                    tracing::warn!(?drain, "runtime signal drain incomplete");
+                }
+                drain
+            };
             let close = async {
                 let _ = shutdown_tx.send(true);
                 let mut closed_cleanly = false;
@@ -630,7 +637,14 @@ async fn runtime_main() {
                         Ok(Ok(Ok(()))) => closed_cleanly = true,
                         Ok(Ok(Err(error))) => {
                             tracing::error!(%error, "fatal WebSocket client error");
-                            exit_code = 1;
+                            exit_code = if matches!(
+                                error,
+                                unc_runtime::ws_client::WsClientError::Unauthorized
+                            ) {
+                                78
+                            } else {
+                                1
+                            };
                         }
                         Ok(Err(error)) => {
                             tracing::error!(%error, "WebSocket client task panicked");

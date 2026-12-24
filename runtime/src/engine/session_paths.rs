@@ -90,7 +90,11 @@ impl SessionHints {
         self.check(execution).is_ok()
     }
 
-    fn check_address(&self, repo: Option<&SessionRepo>, cwd: Option<&str>) -> Result<()> {
+    pub(super) fn check_address(
+        &self,
+        repo: Option<&SessionRepo>,
+        cwd: Option<&str>,
+    ) -> Result<()> {
         let repo_matches = match (&self.repo, &self.route, repo) {
             (Some(expected), _, Some(actual)) => expected == actual,
             (None, Some(route), Some(actual)) => {
@@ -120,7 +124,11 @@ fn key_matches(record: &ExitedAgentRecord, execution: &SessionExecutionKey) -> b
         && record.spawn_incarnation_id == Some(execution.incarnation)
 }
 
-fn witness_path(roots: &CleanupRoots, record: &ExitedAgentRecord, saved: &Path) -> Result<PathBuf> {
+pub(super) fn witness_path(
+    roots: &CleanupRoots,
+    record: &ExitedAgentRecord,
+    saved: &Path,
+) -> Result<PathBuf> {
     let relative = record.worktree.as_ref().ok_or_else(ambiguous_cwd)?;
     let root = if record.bare_repo.is_some() {
         &roots.worktrees

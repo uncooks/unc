@@ -2009,6 +2009,109 @@ fn registration_branch_holds(dir: &Path, usage: BranchUse) -> Result<HashSet<Str
     Ok(holds)
 }
 
+/// Remove only registrations whose exact managed checkout has disappeared.
+pub(crate) fn recover_missing_registrations(
+    bare: &crate::safe_remove::PinnedRoot,
+    worktrees: &crate::safe_remove::PinnedRoot,
+    bucket: &str,
+) -> std::io::Result<()> {
+    use crate::safe_remove::PinnedRoot;
+    use std::{
+        ffi::OsStr,
+        io::{self, Read},
+        os::unix::ffi::OsStrExt,
+    };
+    fn optional_dir(root: &PinnedRoot, name: &Path) -> io::Result<Option<PinnedRoot>> {
+        match root.child(name, false) {
+            Ok(dir) => Ok(Some(dir)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+    fn named(directory: &PinnedRoot, file: &str, prefix: &[u8]) -> Option<PathBuf> {
+        const MAX_LINK: u64 = 4096;
+        let mut bytes = Vec::new();
+        directory
+            .open_regular(Path::new(file))
+            .ok()?
+            .take(MAX_LINK + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > MAX_LINK {
+            return None;
+        }
+        let bytes = bytes.strip_prefix(prefix)?.trim_ascii_end();
+        if bytes.is_empty() || bytes.contains(&0) || bytes.contains(&b'\n') {
+            return None;
+        }
+        Some(lexically_normalized(
+            &directory.path().join(OsStr::from_bytes(bytes)),
+        ))
+    }
+    let Some(registrations) = optional_dir(bare, Path::new("worktrees"))? else {
+        return Ok(());
+    };
+    let mut live_backlinks = HashSet::new();
+    if let Some(bucket_dir) = optional_dir(worktrees, Path::new(bucket))? {
+        for entry in std::fs::read_dir(bucket_dir.descriptor_path())? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if entry.file_type()?.is_dir() && is_agent_dir_name(&name) {
+                if let Some(checkout) = optional_dir(&bucket_dir, Path::new(&name))? {
+                    if let Some(registration) = named(&checkout, ".git", b"gitdir: ") {
+                        live_backlinks.insert(registration);
+                    }
+                }
+            }
+        }
+    }
+    for entry in std::fs::read_dir(registrations.descriptor_path())? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = Path::new(&name);
+        let Some(registration) = optional_dir(&registrations, name)? else {
+            continue;
+        };
+        if live_backlinks.contains(registration.path()) {
+            continue;
+        }
+        let Some(link) = named(&registration, "gitdir", b"") else {
+            continue;
+        };
+        let Some(checkout) = link.parent() else {
+            continue;
+        };
+        let Ok(relative) = checkout.strip_prefix(worktrees.path()) else {
+            continue;
+        };
+        let [std::path::Component::Normal(repo), std::path::Component::Normal(id)] =
+            relative.components().collect::<Vec<_>>()[..]
+        else {
+            continue;
+        };
+        if repo != bucket || !is_agent_dir_name(id) || link.file_name() != Some(OsStr::new(".git"))
+        {
+            continue;
+        }
+        if !matches!(worktrees.directory_identity(relative), Ok(None)) {
+            continue;
+        }
+        let removed = registration
+            .identity()
+            .and_then(|(device, inode)| {
+                registrations.remove_dir_all_if_identity(name, device, inode)
+            })
+            .and_then(|_| registrations.sync_directory());
+        if let Err(error) = removed {
+            tracing::warn!(bucket, name = %name.display(), %error, "could not unregister missing managed checkout");
+        }
+    }
+    Ok(())
+}
+
 /// `path` as registrations name it: under the real path of its folder. The
 /// last part stays, since the path may not exist yet.
 fn registered_name(path: &Path) -> PathBuf {

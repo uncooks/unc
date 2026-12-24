@@ -8116,11 +8116,17 @@ pub(crate) mod tests {
         connections: Arc<std::sync::atomic::AtomicUsize>,
     }
 
+    struct ForkGate {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        reject: bool,
+    }
+
     async fn fake_app_server(
         rollout_dir: std::path::PathBuf,
         mode: FakeAppServerMode,
     ) -> FakeAppServer {
-        start_fake_app_server(rollout_dir, mode, false).await
+        start_fake_app_server(rollout_dir, mode, false, None).await
     }
 
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -8139,7 +8145,7 @@ pub(crate) mod tests {
         } else {
             FakeAppServerMode::Normal
         };
-        let server = start_fake_app_server(rollout_dir, mode, true).await;
+        let server = start_fake_app_server(rollout_dir, mode, true, None).await;
         if reply == ParkedReply::Accept {
             server.threads.lock().unwrap().insert("sess-1".into());
         }
@@ -8150,6 +8156,7 @@ pub(crate) mod tests {
         rollout_dir: std::path::PathBuf,
         mode: FakeAppServerMode,
         probe: bool,
+        fork_gate: Option<Arc<ForkGate>>,
     ) -> FakeAppServer {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -8175,6 +8182,7 @@ pub(crate) mod tests {
                 let connection = server_connections.fetch_add(1, Ordering::SeqCst) + 1;
                 let threads = server_threads.clone();
                 let rollout_dir = rollout_dir.clone();
+                let fork_gate = fork_gate.clone();
                 tokio::spawn(async move {
                     let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
                     let (mut tx, mut rx) = ws.split();
@@ -8196,6 +8204,17 @@ pub(crate) mod tests {
                         if method == "initialize" && mode == FakeAppServerMode::DropOnInitialize {
                             let _ = tx.close().await;
                             return;
+                        }
+                        if let Some(gate) = fork_gate.as_ref().filter(|_| method == "thread/fork") {
+                            gate.entered.notify_one();
+                            gate.release.notified().await;
+                            if gate.reject {
+                                let reply = json!({"id": id, "error": {"code": -32600, "message": "fork refused"}});
+                                tx.send(Message::Text(reply.to_string().into()))
+                                    .await
+                                    .unwrap();
+                                continue;
+                            }
                         }
                         let reply = match method.as_str() {
                             "thread/list" => json!({ "id": id, "result": { "data": [] } }),
@@ -8246,6 +8265,110 @@ pub(crate) mod tests {
         let url = server.base_url.replacen("http://", "ws://", 1);
         let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         ws.split()
+    }
+
+    #[tokio::test]
+    async fn removal_waits_during_codex_provider_fork_until_recorded_or_failed() {
+        use crate::types::Command;
+        const WATCHDOG: Duration = Duration::from_secs(10);
+        for reject in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("codex");
+            let rollout = home.join("sessions");
+            std::fs::create_dir_all(&rollout).unwrap();
+            let engine =
+                crate::engine::RuntimeEngine::new().with_repos_dir(Some(dir.path().join("repos")));
+            let store = crate::ws_client::DurableSignalStore::open_with_codex_home(
+                dir.path(),
+                "01TEST00000000000000000000",
+                home.clone(),
+            )
+            .await
+            .unwrap();
+            engine
+                .install_durable_signal_store(Arc::new(store))
+                .await
+                .unwrap();
+            let gate = Arc::new(ForkGate {
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                reject,
+            });
+            let server = start_fake_app_server(
+                rollout,
+                FakeAppServerMode::Normal,
+                false,
+                Some(gate.clone()),
+            )
+            .await;
+            let source = crate::types::ForkSource {
+                capture_id: None,
+                reuse_capture: false,
+                session_id: "source-thread".into(),
+                agent_id: AgentId::new("source-agent"),
+                attempt_id: "attempt".into(),
+            };
+            let (mut ctx, commands, _) = test_ctx();
+            ctx.signal_tx = engine.codex_fork_sender_for_test(&source);
+            ctx.fork_from = Some(source.clone());
+            ctx.base_url = server.base_url;
+            ctx.codex_root = Some(crate::safe_remove::PinnedRoot::admit(&home, false).unwrap());
+            ctx.execution_generation = Some(1);
+            ctx.status_tx.send_modify(|record| {
+                record.execution_generation = Some(1);
+                record.spawn_incarnation_id = Some(uuid::Uuid::new_v4());
+            });
+            let mut signals = engine.subscribe_signals();
+            let destination = ctx.agent_id.clone();
+            let run = tokio::spawn(CodexHttpProtocol.run(ctx));
+            tokio::time::timeout(WATCHDOG, gate.entered.notified())
+                .await
+                .unwrap();
+            let remove = Command::RemoveCheckout {
+                agent_id: source.agent_id,
+            };
+            let busy = engine
+                .handle_command(remove.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(busy, json!({"done": false, "retrySoon": true}));
+
+            gate.release.notify_one();
+            let session_id = tokio::time::timeout(WATCHDOG, async {
+                loop {
+                    match signals.recv().await.unwrap() {
+                        Signal::SessionStarted { session_id, .. } if !reject => {
+                            break Some(session_id)
+                        }
+                        Signal::SpawnFailed { .. } if reject => break None,
+                        Signal::SpawnFailed { error, .. } => panic!("{error}"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            if reject {
+                tokio::time::timeout(WATCHDOG, run).await.unwrap().unwrap();
+            } else {
+                let kept = engine
+                    .handle_command(Command::RemoveCheckout {
+                        agent_id: destination,
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(kept["session"]["id"], json!(session_id.unwrap()));
+                assert!(!run.is_finished());
+                run.abort();
+            }
+            assert_eq!(
+                engine.handle_command(remove).await.unwrap().unwrap(),
+                json!({"done": true})
+            );
+            drop(commands);
+        }
     }
 
     /// Fork, stop, respawn: the id `thread/fork` returned is the one a later

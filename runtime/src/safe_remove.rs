@@ -296,6 +296,42 @@ impl PinnedRoot {
         fs::fsync(&dir).map_err(os_error)
     }
 
+    /// Rename an entry between pinned parents without following either leaf.
+    pub(crate) fn move_entry_to(
+        &self,
+        name: &OsStr,
+        dest: &Self,
+        target: &OsStr,
+    ) -> io::Result<()> {
+        let leaf = |name: &OsStr| {
+            let names = relative_components(Path::new(name), false)?;
+            if names.len() == 1 {
+                Ok(names.into_iter().next().unwrap())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "move requires two leaf names",
+                ))
+            }
+        };
+        let name = leaf(name)?;
+        let target = leaf(target)?;
+        #[cfg(target_os = "linux")]
+        fs::renameat_with(&self.fd, name, &dest.fd, target, RenameFlags::NOREPLACE)
+            .map_err(os_error)?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            // The caller holds exclusive access to the private trash parent.
+            match fs::statat(&dest.fd, &target, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(error) => return Err(os_error(error)),
+                Ok(_) => return Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+            }
+            fs::renameat(&self.fd, name, &dest.fd, target).map_err(os_error)?;
+        }
+        Ok(())
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -863,6 +899,18 @@ pub fn install_foreign_reclaimer(reclaimer: Arc<dyn ForeignReclaimer>) -> bool {
     FOREIGN_RECLAIMER.set(reclaimer).is_ok()
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_FOREIGN_RECLAIMER: std::cell::OnceCell<Arc<dyn ForeignReclaimer>> =
+        const { std::cell::OnceCell::new() };
+}
+
+/// Install only on a test's dedicated temporary worker thread.
+#[cfg(test)]
+pub(crate) fn set_thread_foreign_reclaimer_for_test(reclaimer: Arc<dyn ForeignReclaimer>) {
+    TEST_FOREIGN_RECLAIMER.with(|slot| assert!(slot.set(reclaimer).is_ok()));
+}
+
 /// What [`assisted_with`] needs from a scan: runtime-owned directories it
 /// repaired, and whether one owned by another uid stands in the way.
 type ScanFn<'a> =
@@ -892,6 +940,11 @@ fn assisted(
     expected: Option<(u64, u64)>,
     attempt: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
+    #[cfg(test)]
+    let test_reclaimer = TEST_FOREIGN_RECLAIMER.with(|slot| slot.get().cloned());
+    let reclaimer = FOREIGN_RECLAIMER.get();
+    #[cfg(test)]
+    let reclaimer = test_reclaimer.as_ref().or(reclaimer);
     assisted_with(
         root,
         relative,
@@ -900,7 +953,7 @@ fn assisted(
         &|root, relative, identity| {
             crate::docker::reclaim::repair_and_scan_if_identity(root, relative, Some(identity))
         },
-        FOREIGN_RECLAIMER.get().map(|reclaimer| reclaimer.as_ref()),
+        reclaimer.map(|reclaimer| reclaimer.as_ref()),
     )
 }
 

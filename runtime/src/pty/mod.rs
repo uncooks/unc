@@ -106,6 +106,30 @@ impl PtySession {
         recording_path: Option<PathBuf>,
         sandbox: &crate::sandbox::Restriction,
     ) -> Result<(Self, mpsc::Receiver<Vec<u8>>)> {
+        Ok(Self::spawn_recorded_if(
+            program,
+            args,
+            cwd,
+            env,
+            recording_path,
+            sandbox,
+            || Some(()),
+        )
+        .await?
+        .expect("unconditional PTY launch"))
+    }
+
+    /// The caller can fence the actual synchronous spawn without holding its
+    /// guard while the recording is opened.
+    pub(crate) async fn spawn_recorded_if<G>(
+        program: impl AsRef<Path>,
+        args: &[String],
+        cwd: Option<&Path>,
+        env: &[(String, crate::kbs::SecretString)],
+        recording_path: Option<PathBuf>,
+        sandbox: &crate::sandbox::Restriction,
+        admit: impl FnOnce() -> Option<G>,
+    ) -> Result<Option<(Self, mpsc::Receiver<Vec<u8>>)>> {
         // pty-process 0.5: `open()` returns `(Pty, Pts)` together (replaces
         // `Pty::new()` + `pty.pts()`). On macOS the pts must exist before
         // TIOCSWINSZ works on the master — `open()` preserves that ordering.
@@ -145,10 +169,15 @@ impl PtySession {
         cmd = unsafe { cmd.pre_exec(hook) };
 
         // `spawn` now takes the pts by value.
-        let child = cmd.spawn(pts).map_err(|e| {
-            tracing::error!("PTY cmd.spawn failed: {e}");
-            SpawnError::PtyAllocationFailed(e.to_string())
-        })?;
+        let child = {
+            let Some(_permit) = admit() else {
+                return Ok(None);
+            };
+            cmd.spawn(pts).map_err(|e| {
+                tracing::error!("PTY cmd.spawn failed: {e}");
+                SpawnError::PtyAllocationFailed(e.to_string())
+            })?
+        };
         let recorder = if let Some(path) = recording_path {
             let term = env
                 .iter()
@@ -178,7 +207,7 @@ impl PtySession {
         let (tx, rx) = mpsc::channel(64);
         let reader_end = Arc::default();
         Self::spawn_output_reader(read, tx, recorder, Arc::clone(&reader_end));
-        Ok((
+        Ok(Some((
             Self {
                 write,
                 child,
@@ -187,7 +216,7 @@ impl PtySession {
                 child_tz: effective_tz(crate::agent_env::agent_base_env(&[]), env),
             },
             rx,
-        ))
+        )))
     }
 
     /// The single tap point for PTY output: everything downstream (screen

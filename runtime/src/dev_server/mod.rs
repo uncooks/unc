@@ -363,6 +363,7 @@ pub async fn start_dev_server(
         child,
         stop_rx,
         stopped.clone(),
+        removal_capacity.clone(),
         signal_tx,
         dev_servers,
     );
@@ -397,6 +398,7 @@ async fn dev_server_task(
     mut child: Child,
     mut stop_rx: oneshot::Receiver<()>,
     stopped: Arc<AtomicBool>,
+    removal_capacity: tokio_util::sync::CancellationToken,
     signal_tx: SignalSender,
     dev_servers: Arc<RwLock<HashMap<AgentId, DevServerHandle>>>,
 ) {
@@ -448,7 +450,11 @@ async fn dev_server_task(
             return;
         }
         Phase1::TimedOut => {
-            send_pgroup_signal(pgid, nix::sys::signal::Signal::SIGKILL);
+            tokio::select! {
+                biased;
+                _ = removal_capacity.cancelled() => {},
+                _ = kill_pgroup_graceful(pgid) => {},
+            }
             let _ = reap_stopped_child(&mut child, pgid).await;
             if !stopped.load(Ordering::SeqCst) {
                 let _ = signal_tx
@@ -768,6 +774,7 @@ mod tests {
                 child,
                 stop_rx,
                 Arc::new(AtomicBool::new(false)),
+                tokio_util::sync::CancellationToken::new(),
                 sender,
                 Arc::new(RwLock::new(HashMap::new())),
             ));

@@ -1,6 +1,8 @@
+mod agent_inventory;
 pub(crate) mod agent_removal;
 pub(crate) mod agent_sessions;
 pub mod agent_supervisor;
+pub(crate) mod agent_trash;
 mod artifact_upload;
 mod branch_prune;
 pub mod exit_status;
@@ -2120,6 +2122,8 @@ pub struct RuntimeEngine {
     toolchains: Option<crate::toolchain::ToolchainState>,
     warm_repos: repo_preparation::WarmRegistry,
     signal_tx: SignalSender,
+    agent_ids: Arc<agent_inventory::AgentIdListing>,
+    trash_wake: Arc<agent_trash::TrashWake>,
     conversation_records: Option<agent_sessions::ConversationRecords>,
     /// Operator HTTP policy shared by provider and OAuth commands.
     upstream_transport:
@@ -2245,6 +2249,7 @@ pub struct RuntimeEngine {
     /// same-agent spawn cancels this one rather than racing it.
     cleaning: Arc<RwLock<HashMap<AgentId, CleanReservation>>>,
     shutting_down: Arc<AtomicBool>,
+    launch_admission: Arc<std::sync::Mutex<()>>,
     pub max_agent_file_bytes: Arc<std::sync::atomic::AtomicU64>,
     /// Whether a control-plane WebSocket session is up. `ws_client` sets it
     /// once Handshake and ActiveAgents are sent and clears it when that
@@ -2273,6 +2278,7 @@ struct CleanReservation {
 struct ExitedSessionMetadata {
     facts: Option<agent_supervisor::SessionExportFacts>,
     execution: Option<crate::ws_client::SessionExecution>,
+    archived_checkout: Option<crate::ws_client::ArchivedCheckoutLocation>,
     unpaired_facts: bool,
 }
 
@@ -3649,6 +3655,8 @@ impl RuntimeEngine {
             warm_repos: Default::default(),
             signal_tx,
             conversation_records: None,
+            agent_ids: Arc::default(),
+            trash_wake: Arc::default(),
             upstream_transport: Arc::new(std::sync::RwLock::new(Default::default())),
             agents: Arc::new(RwLock::new(HashMap::new())),
             spawning: Arc::new(RwLock::new(HashMap::new())),
@@ -3657,6 +3665,7 @@ impl RuntimeEngine {
             terminal_completions: Arc::new(RwLock::new(HashMap::new())),
             cleaning: Arc::new(RwLock::new(HashMap::new())),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            launch_admission: Arc::default(),
             max_agent_file_bytes: Arc::new(std::sync::atomic::AtomicU64::new(1_073_741_824)),
             control_plane_connected: Arc::new(AtomicBool::new(false)),
             toolchains: None,
@@ -5341,6 +5350,36 @@ impl RuntimeEngine {
             ),
             None => (None, None),
         };
+        if let Some((id, locator, checkout)) = session_id.and_then(|id| {
+            let l = locator.as_ref()?;
+            let checkout = l.archived_checkout.as_ref()?;
+            let exact = l.session_id.as_deref() == Some(id);
+            let untagged = l.session_id.is_none()
+                && execution
+                    .as_ref()
+                    .is_none_or(|e| e.key.generation <= l.generation)
+                && record
+                    .as_ref()
+                    .is_none_or(|r| r.execution_generation.unwrap_or(0) <= l.generation);
+            (exact || untagged).then_some((id, l, checkout))
+        }) {
+            let rollout = locator
+                .rollout
+                .as_ref()
+                .filter(|_| locator.session_id.as_deref() == Some(id))
+                .filter(|path| Self::durable_root_matches(&roots.codex_home, path))
+                .map(|path| roots.codex_home.path().join(&path.relative));
+            return Ok(ExitedSessionMetadata {
+                facts: Some(agent_supervisor::SessionExportFacts {
+                    session_id: Some(id.to_owned()),
+                    codex_rollout_path: rollout,
+                    http_base_url: None,
+                }),
+                execution: None,
+                archived_checkout: Some(checkout.clone()),
+                unpaired_facts: false,
+            });
+        }
         // An uninstalled reservation has no adapter facts. Use the paired
         // locator for the requested session or the exact journal exit.
         if record.as_ref().is_some_and(|r| r.review_reservation) || record.is_none() {
@@ -5441,6 +5480,7 @@ impl RuntimeEngine {
             ExitedSessionMetadata {
                 facts,
                 execution,
+                archived_checkout: None,
                 unpaired_facts,
             }
         })
@@ -5454,6 +5494,18 @@ impl RuntimeEngine {
     /// their own broadcast channel.
     pub fn signal_sender(&self) -> SignalSender {
         self.signal_tx.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn codex_fork_sender_for_test(
+        &self,
+        source: &crate::types::ForkSource,
+    ) -> SignalSender {
+        let records = self.conversation_records().unwrap();
+        records.import_legacy(&[]).unwrap();
+        self.signal_sender()
+            .with_conversation_records(Some(records), Some(agent_sessions::Provider::Codex))
+            .with_codex_fork_read(Some(self.begin_fork_read(source).unwrap()))
     }
 
     fn worktree_cleanup_key(
@@ -8718,17 +8770,21 @@ impl RuntimeEngine {
         command_id: Option<&str>,
     ) -> Result<Option<serde_json::Value>> {
         match cmd {
-            Command::RemoveCheckout { agent_id } => Ok(Some(
-                self.remove_agent_data(agent_id, agent_removal::Scope::Checkout)
-                    .await,
-            )),
-            Command::RemoveAgent { agent_id } => Ok(Some(
-                self.remove_agent_data(agent_id, agent_removal::Scope::Agent)
-                    .await,
-            )),
-            Command::ListAgentIds { .. } => Err(RuntimeError::Other(
-                "agent id listing is not available yet".into(),
-            )),
+            Command::RemoveCheckout { agent_id } => {
+                let result = self
+                    .remove_agent_data(agent_id, agent_removal::Scope::Checkout)
+                    .await;
+                self.wake_agent_trash();
+                Ok(Some(result))
+            }
+            Command::RemoveAgent { agent_id } => {
+                let result = self
+                    .remove_agent_data(agent_id, agent_removal::Scope::Agent)
+                    .await;
+                self.wake_agent_trash();
+                Ok(Some(result))
+            }
+            Command::ListAgentIds { after } => self.list_agent_ids(after).await,
             Command::ListRetainedMetadata { page_size, cursor } => {
                 self.retained_metadata_page(page_size, cursor).await
             }
@@ -10919,7 +10975,7 @@ impl RuntimeEngine {
                     )
                 });
                 let live_owner = live.is_some();
-                let (live_cwd, exited_execution, facts, unpaired_facts) =
+                let (live_cwd, exited_execution, archived_checkout, facts, unpaired_facts) =
                     if let Some((cwd, binding, live_adapter, facts)) = live {
                         if live_adapter != adapter {
                             return Err(RuntimeError::Other(
@@ -10927,7 +10983,7 @@ impl RuntimeEngine {
                             ));
                         }
                         hints.check_live(binding.as_ref(), cwd.as_deref())?;
-                        (cwd, None, Some(facts), false)
+                        (cwd, None, None, Some(facts), false)
                     } else {
                         let exited = self
                             .export_metadata_for_session(
@@ -10939,7 +10995,21 @@ impl RuntimeEngine {
                         if let Some(e) = exited.execution.as_ref() {
                             hints.check(e)?;
                         }
-                        (None, exited.execution, exited.facts, exited.unpaired_facts)
+                        if let Some(checkout) = exited.archived_checkout.as_ref() {
+                            hints.check_address(checkout.repo.as_ref(), Some(&checkout.cwd))?;
+                            if hints.repo != checkout.repo {
+                                return Err(RuntimeError::Other(
+                                    "session repository does not match the saved checkout".into(),
+                                ));
+                            }
+                        }
+                        (
+                            None,
+                            exited.execution,
+                            exited.archived_checkout,
+                            exited.facts,
+                            exited.unpaired_facts,
+                        )
                     };
                 if let Some(id) = session_id.as_deref() {
                     self.record_conversation_use(&agent_id, &adapter, id)
@@ -10974,14 +11044,19 @@ impl RuntimeEngine {
                 };
                 // A historical cwd locates only the exact session's transcript.
                 // A supplied cwd instead selects the physical checkout lane.
-                let historical_cwd = exited_execution
-                    .filter(|e| {
-                        hints.cwd.is_none()
-                            && matches_session
-                            && hints.repo == e.repo
-                            && e.key.agent_id == agent_id.0
+                let historical_cwd = archived_checkout
+                    .filter(|_| hints.cwd.is_none())
+                    .map(|c| c.cwd)
+                    .or_else(|| {
+                        exited_execution
+                            .filter(|e| {
+                                hints.cwd.is_none()
+                                    && matches_session
+                                    && hints.repo == e.repo
+                                    && e.key.agent_id == agent_id.0
+                            })
+                            .and_then(|e| e.cwd)
                     })
-                    .and_then(|e| e.cwd)
                     .map(std::path::PathBuf::from)
                     .filter(|cwd| cwd.is_absolute());
                 let transcript_only = historical_cwd.is_some();
@@ -12229,13 +12304,30 @@ impl RuntimeEngine {
             });
     }
 
+    pub(crate) fn freeze_agent_launches(&self) {
+        let _launch = self
+            .launch_admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    fn enter_agent_launch(&self, cancelled: &AtomicBool) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let launch = self
+            .launch_admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (!self.shutting_down.load(Ordering::SeqCst) && !cancelled.load(Ordering::SeqCst))
+            .then_some(launch)
+    }
+
     pub async fn stop_all_agents(&self) {
         use std::sync::atomic::Ordering;
         {
             // Admission checks shutdown under agents R, then registers setup
             // under agents W; neither can cross this shutdown fence.
             let _agents = self.agents.write().await;
-            self.shutting_down.store(true, Ordering::SeqCst);
+            self.freeze_agent_launches();
             self.ssh_push_permissions.shutdown();
         }
         // Setup has no published reservation yet. Let its owned operation
@@ -15679,18 +15771,25 @@ async fn perform_spawn_inner(
             let recording_path = artifacts_dir
                 .as_deref()
                 .map(crate::pty::recorder::pty_recording_path_for);
-            if requires_prewarm && mcp.servers.contains_key("unc") {
-                proxy_claim.mark_cli_launch();
-            }
-            let (session, output_rx) = PtySession::spawn_recorded(
+            let Some((session, output_rx)) = PtySession::spawn_recorded_if(
                 program.as_str(),
                 &args,
                 Some(spawn.working_dir.as_path()),
                 &env_vec,
                 recording_path,
                 &sandbox,
+                || {
+                    let permit = engine.enter_agent_launch(&cancel)?;
+                    if requires_prewarm && mcp.servers.contains_key("unc") {
+                        proxy_claim.mark_cli_launch();
+                    }
+                    Some(permit)
+                },
             )
-            .await?;
+            .await?
+            else {
+                return Ok(SpawnOutcome::Cancelled);
+            };
 
             // The supervisor can publish AgentSpawned as soon as it starts.
             launched.store(review_start.is_some(), Ordering::Release);
@@ -15900,17 +15999,22 @@ async fn perform_spawn_inner(
                 None
             };
 
-            if requires_prewarm && mcp.servers.contains_key("unc") {
-                proxy_claim.mark_cli_launch();
-            }
-            let (child, pgid) = http_supervisor::spawn_http_child(
-                program.as_str(),
-                &args,
-                spawn.working_dir.as_path(),
-                &env_vec,
-                &sandbox,
-            )
-            .map_err(|e| RuntimeError::Other(format!("http child spawn: {e}")))?;
+            let (child, pgid) = {
+                let Some(_permit) = engine.enter_agent_launch(&cancel) else {
+                    return Ok(SpawnOutcome::Cancelled);
+                };
+                if requires_prewarm && mcp.servers.contains_key("unc") {
+                    proxy_claim.mark_cli_launch();
+                }
+                http_supervisor::spawn_http_child(
+                    program.as_str(),
+                    &args,
+                    spawn.working_dir.as_path(),
+                    &env_vec,
+                    &sandbox,
+                )
+                .map_err(|e| RuntimeError::Other(format!("http child spawn: {e}")))?
+            };
             launched.store(review_start.is_some(), Ordering::Release);
             progress_tx.send_replace(None);
 
@@ -19129,6 +19233,11 @@ esac
         let agent_id = AgentId::new("77");
         let (engine, wt) = clean_worktree_fixture(&repos, &agent_id.0);
         engine
+            .conversation_records()
+            .unwrap()
+            .import_legacy(&[])
+            .unwrap();
+        engine
             .handle_command(clean_command(&wt, &agent_id.0, "exec sleep 30", 30))
             .await
             .unwrap();
@@ -22295,7 +22404,7 @@ esac
         );
     }
 
-    fn init_export_git_checkout(
+    pub(super) fn init_export_git_checkout(
         engine: &RuntimeEngine,
         agent: &AgentId,
     ) -> (
@@ -32951,6 +33060,60 @@ mod cleanup_root_tests {
         }
 
         #[tokio::test]
+        async fn removal_stops_a_launch_during_its_first_clone() {
+            let _executors = crate::blocking::isolate_test_executors(4, 4);
+            let (engine, _repos, forge) = unwarmed_fixture().await;
+            engine
+                .conversation_records()
+                .unwrap()
+                .import_legacy(&[])
+                .unwrap();
+            let url = forge.url("team/repo");
+            let hold = crate::blocking::ReleaseGateOnDrop(forge.hold_gate.clone());
+            forge.set_faults([Fault::Hold]);
+            let spawn = command(Some(url), TOKEN);
+            let Command::SpawnAgent { agent_id, .. } = &spawn else {
+                unreachable!()
+            };
+            let agent_id = agent_id.clone();
+            engine.handle_command(spawn).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(10), forge.hold_gate.wait_for_entries(1))
+                .await
+                .unwrap();
+            let cancel = engine.spawning.read().await[&agent_id].cancel.clone();
+
+            let remove = tokio::spawn({
+                let engine = engine.clone();
+                let agent_id = agent_id.clone();
+                async move {
+                    engine
+                        .handle_command(Command::RemoveCheckout { agent_id })
+                        .await
+                        .unwrap()
+                        .unwrap()
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !cancel.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            drop(hold);
+            let result = tokio::time::timeout(Duration::from_secs(10), remove)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result, serde_json::json!({"done": true}));
+            assert!(!engine
+                .active_agents()
+                .await
+                .iter()
+                .any(|a| a.id == agent_id));
+        }
+
+        #[tokio::test]
         async fn queued_warmup_refuses_reassigned_forge_path_without_git() {
             let _executors = crate::blocking::isolate_test_executors(4, 4);
             let (engine, _repos, forge) = fixture().await;
@@ -33680,6 +33843,57 @@ mod cleanup_root_tests {
             ));
             std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        #[tokio::test]
+        async fn removal_does_not_touch_the_checkout_while_a_push_hook_runs() {
+            let _executors = crate::blocking::isolate_test_executors(4, 4);
+            let (engine, _repos, _forge, job, _bare, wt, _head) = renewal_fixture().await;
+            engine
+                .conversation_records()
+                .unwrap()
+                .import_legacy(&[])
+                .unwrap();
+            let fifo = wt.join("hook-release");
+            let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: the C string is a valid NUL-terminated path in the test worktree.
+            assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
+            // Opening the named pipe's reader blocks the hook until the test opens its writer.
+            renewal_hook(&wt, "read release < hook-release\nexit 1");
+            let mut signals = engine.subscribe_signals();
+            let push_id = job.push_id.clone();
+            let agent_id = job.agent_id.clone();
+            let remove = Command::RemoveCheckout { agent_id };
+            engine.start_git_push("GitPush", job).await.unwrap();
+            let writer = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&fifo)
+                    {
+                        Ok(file) => break file,
+                        Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                            tokio::task::yield_now().await
+                        }
+                        Err(error) => panic!("open hook gate: {error}"),
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            let busy = engine
+                .handle_command(remove.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(busy, serde_json::json!({"done": false, "retrySoon": true}));
+            assert!(wt.join(".git").is_file());
+            drop(writer);
+            await_push_finished(&mut signals, &push_id).await;
+            let done = engine.handle_command(remove).await.unwrap().unwrap();
+            assert_eq!(done, serde_json::json!({"done": true}));
         }
 
         #[tokio::test]
