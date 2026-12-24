@@ -17,6 +17,8 @@ pub(crate) const MAX_AGENT_REMOVALS: usize = 8;
 const REMOVAL_TIME_LIMIT: Duration = Duration::from_secs(60);
 const REMOVAL_FILE_CONCURRENCY: usize = 2;
 const SERVICE_EXIT_POLL: Duration = Duration::from_millis(25);
+const DOCKER_REMOVAL_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
+const DOCKER_REMOVAL_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Scope {
@@ -539,15 +541,22 @@ impl RuntimeEngine {
                     .await
                     .map_err(docker_error)?;
             }
-            deadline.check(agent, "verify Docker containers are gone")?;
-            if !api::checked_container_ids(&socket, &labels)
-                .await
-                .map_err(docker_error)?
-                .is_empty()
-            {
-                return Err(docker_error(api::DockerApiError::Malformed(
-                    "agent container still present".into(),
-                )));
+            let settle_by = (Instant::now() + DOCKER_REMOVAL_SETTLE_TIMEOUT).min(deadline.0);
+            loop {
+                deadline.check(agent, "verify Docker containers are gone")?;
+                if api::checked_container_ids(&socket, &labels)
+                    .await
+                    .map_err(docker_error)?
+                    .is_empty()
+                {
+                    break;
+                }
+                if Instant::now() >= settle_by {
+                    tracing::debug!(agent_id = %agent, label, "Docker container removal is still in progress");
+                    return Err(Incomplete::Busy);
+                }
+                tokio::time::sleep_until((Instant::now() + DOCKER_REMOVAL_POLL).min(settle_by))
+                    .await;
             }
         }
         Ok(())
@@ -1003,6 +1012,43 @@ mod tests {
         assert!(filters
             .iter()
             .any(|f| f.contains("unc.agent-id=reclaim/15")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn docker_conflict_polls_until_gone_or_retries_soon() {
+        for gone in [true, false] {
+            let daemon = crate::docker::fake::FakeDaemon::start().await;
+            let engine = RuntimeEngine::new()
+                .with_runtime_id(Some("runtime".into()))
+                .with_docker_env(crate::docker::DockerEnv {
+                    unc_docker_socket: Some(daemon.socket().display().to_string()),
+                    ..Default::default()
+                });
+            let listed = serde_json::json!([{"Id": "c1"}]);
+            daemon.respond_status("/containers/c1", 409).await;
+            if gone {
+                daemon
+                    .respond_in_order(
+                        "/containers/json",
+                        [listed.clone(), listed, serde_json::json!([])],
+                    )
+                    .await;
+            } else {
+                daemon.respond("/containers/json", listed).await;
+            }
+            let deadline = RemovalDeadline(Instant::now() + REMOVAL_TIME_LIMIT);
+            let result = engine
+                .remove_agent_containers(&AgentId::new("15"), deadline)
+                .await;
+            if gone {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result, Err(Incomplete::Busy)));
+            }
+            let requests = daemon.requests().await;
+            assert_eq!(requests.iter().filter(|r| r.method == "DELETE").count(), 1);
+            assert!(requests.iter().filter(|r| r.method == "GET").count() >= 3);
+        }
     }
 
     #[tokio::test]
