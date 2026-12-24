@@ -20,7 +20,7 @@ import { memoryKinds, memoryStages } from "@/server/db/schema";
 import { stageApplyHooks } from "@/server/engine/memory/stage-apply";
 import { seedSharedMemory, seedMemoryHeads, stagedWrite } from "../helpers/memory-stage-postgres";
 /* eslint-disable @typescript-eslint/no-restricted-types -- settled race results and hook promises stay untyped at the test boundary */
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import {
@@ -70,7 +70,11 @@ import {
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
-import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import {
+  confirmTestAgentDataRemoval,
+  connectTestRuntime,
+  createTestRuntime,
+} from "../helpers/runtime-fixtures";
 import { nowaitProbe } from "../helpers/postgres-lock-probes";
 import {
   recordResultDocumentProposalConflict,
@@ -744,15 +748,7 @@ describePostgres("member merge publish races", () => {
         defaultBranch: "main",
         readOnly: false,
       } as const;
-      await seed.db
-        .update(taskEffects)
-        .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
-        .where(
-          and(
-            eq(taskEffects.taskId, task.id),
-            inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
-          ),
-        );
+      await confirmTestAgentDataRemoval(seed.db, runtimeId, coordinator.id);
       await seed.db
         .update(agents)
         .set({

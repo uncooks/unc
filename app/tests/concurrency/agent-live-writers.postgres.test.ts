@@ -49,7 +49,11 @@ import {
   type PostgresTestEnv,
 } from "../helpers/postgres";
 import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
-import { connectTestRuntime, setRuntimeStateStream } from "../helpers/runtime-fixtures";
+import {
+  confirmTestAgentDataRemoval,
+  connectTestRuntime,
+  setRuntimeStateStream,
+} from "../helpers/runtime-fixtures";
 import {
   TEST_SPAWN_INCARNATION_ID,
   TEST_TURN_EPOCH,
@@ -186,15 +190,7 @@ describePostgres("production live writers honor process occupancy", () => {
         expectedRevision: openState.revision,
         eagerDevNotification: false,
       });
-      await session.db
-        .update(taskEffects)
-        .set({ state: "succeeded" })
-        .where(
-          and(
-            eq(taskEffects.taskId, contender.taskId),
-            eq(taskEffects.effectKind, "worktree_cleanup"),
-          ),
-        );
+      await confirmTestAgentDataRemoval(session.db, runtimeId, contender.coordinator.id);
       const closedState = await resolveTaskState(session.db, contender.taskId);
       if (closedState?.phase !== "closed") throw new Error("completed contender owner missing");
     }
