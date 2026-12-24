@@ -110,12 +110,6 @@ impl SessionHints {
     }
 }
 
-fn key_matches(record: &ExitedAgentRecord, execution: &SessionExecutionKey) -> bool {
-    record.agent_id == execution.agent_id
-        && record.execution_generation == Some(execution.generation)
-        && record.spawn_incarnation_id == Some(execution.incarnation)
-}
-
 pub(super) fn witness_path(
     roots: &CleanupRoots,
     record: &ExitedAgentRecord,
@@ -391,178 +385,9 @@ impl RuntimeEngine {
         .await
     }
 
-    /// Checkout ownership is independent of the last adapter cwd. A failed
-    /// start may own cleanup of a verified checkout but have no session at all.
-    /// Preserve the actual session if present; never synthesize one for a
-    /// reservation. Physical removal still requires the exact unlink proof.
-    async fn preserve_review_session(
-        &self,
-        id: &str,
-        generation: Option<u64>,
-        incarnation: Option<uuid::Uuid>,
-        cwd: &Path,
-    ) -> Result<Option<SessionRepo>> {
-        let Some(store) = self.signal_tx.durable_store() else {
-            return Ok(None);
-        };
-        let Some(proof) = store
-            .review_for_cleanup(id.to_owned(), generation, incarnation)
-            .await?
-        else {
-            return Ok(None);
-        };
-        if proof.execution.cwd.as_deref() != cwd.to_str() {
-            return Err(ambiguous_cwd());
-        }
-        if let Some(session) = store
-            .session_execution(id.to_owned())
-            .await?
-            .filter(|s| s.cwd.is_some())
-        {
-            if session.key.task_id != proof.execution.key.task_id
-                || session.repo != proof.execution.repo
-                || session.cwd != proof.execution.cwd
-            {
-                return Err(ambiguous_cwd());
-            }
-            let record = store
-                .exited_agent((
-                    id.to_owned(),
-                    Some(session.key.generation),
-                    Some(session.key.incarnation),
-                ))
-                .await?;
-            if store
-                .session_locator(id.to_owned())
-                .await?
-                .is_some_and(|locator| {
-                    locator.execution.as_ref() == Some(&session)
-                        || (locator.session_id.is_some()
-                            && locator.execution.is_some()
-                            && record.as_ref().is_none_or(|r| r.review_reservation))
-                })
-            {
-                return Ok(proof.execution.repo);
-            }
-            store.persist_exact_session_locator(record, session).await?;
-        }
-        Ok(proof.execution.repo)
-    }
-
-    pub(super) async fn persist_session_locator_before_removal(
-        &self,
-        record: &ExitedAgentRecord,
-        exact_cwd: Option<&Path>,
-    ) -> Result<()> {
-        let Some(store) = self.signal_tx.durable_store() else {
-            // Embedded engines without persistent ownership cannot be restarted.
-            return Ok(());
-        };
-        if let (Some(workspace), Some(_), Some(roots)) =
-            (&record.worktree, &record.bare_repo, &self.cleanup_roots)
-        {
-            let path = roots.worktrees.path().join(&workspace.relative);
-            if self
-                .preserve_review_session(
-                    &record.agent_id,
-                    record.execution_generation,
-                    record.spawn_incarnation_id,
-                    &path,
-                )
-                .await?
-                .is_some()
-            {
-                return Ok(());
-            }
-        }
-        if let Some(locator) = store.session_locator(record.agent_id.clone()).await? {
-            if locator
-                .execution
-                .as_ref()
-                .is_some_and(|e| key_matches(record, &e.key))
-            {
-                return Ok(());
-            }
-        }
-        let execution = match store.session_execution(record.agent_id.clone()).await? {
-            Some(e) if key_matches(record, &e.key) => e,
-            _ => {
-                self.legacy_execution(record, exact_cwd.ok_or_else(ambiguous_cwd)?)
-                    .await?
-            }
-        };
-        store
-            .persist_exact_session_locator(Some(record.clone()), execution)
-            .await?;
-        Ok(())
-    }
-
-    async fn persist_cleanup_session(
-        &self,
-        agent: &AgentId,
-        expected: Option<(u64, uuid::Uuid)>,
-        workspace: &Path,
-    ) -> Result<()> {
-        let Some(store) = self.signal_tx.durable_store() else {
-            return Ok(());
-        };
-        let matches = |e: &SessionExecution| {
-            let path_matches = e
-                .cwd
-                .as_deref()
-                .is_some_and(|p| Path::new(p).as_os_str() == workspace.as_os_str());
-            match expected {
-                Some(tuple) => (e.key.generation, e.key.incarnation) == tuple && path_matches,
-                None => path_matches,
-            }
-        };
-        let addresses_same_execution = |e: &SessionExecution| {
-            expected.is_some_and(|tuple| (e.key.generation, e.key.incarnation) == tuple)
-        };
-        if let Some(locator) = store.session_locator(agent.0.clone()).await? {
-            if let Some(execution) = locator.execution.as_ref() {
-                if matches(execution) {
-                    return Ok(());
-                }
-                if addresses_same_execution(execution) {
-                    return Err(ambiguous_cwd());
-                }
-            }
-        }
-        let record = match expected {
-            Some((generation, incarnation)) => {
-                store
-                    .exited_agent((agent.0.clone(), Some(generation), Some(incarnation)))
-                    .await?
-            }
-            None => self.latest_session_exit(agent).await,
-        };
-        if let Some(e) = store.session_execution(agent.0.clone()).await? {
-            if matches(&e) {
-                let record = record.clone().filter(|r| key_matches(r, &e.key));
-                store.persist_exact_session_locator(record, e).await?;
-                return Ok(());
-            }
-            if addresses_same_execution(&e) {
-                return Err(ambiguous_cwd());
-            }
-        }
-        if let Some((generation, incarnation)) = expected {
-            if let Some(record) = record.filter(|r| {
-                r.execution_generation == Some(generation)
-                    && r.spawn_incarnation_id == Some(incarnation)
-            }) {
-                return self
-                    .persist_session_locator_before_removal(&record, Some(workspace))
-                    .await;
-            }
-        }
-        Err(ambiguous_cwd())
-    }
-
-    /// Return the exact prior execution that witnesses a replacement. The
-    /// caller holds the workspace reservation and physical store lock.
-    pub(super) async fn persist_owned_session_before_replacement(
+    /// Return the prior execution that witnesses a replacement under the
+    /// workspace reservation and physical store lock.
+    pub(super) async fn owned_session_before_replacement(
         &self,
         agent: &AgentId,
         binding: &repo::RepoBinding,
@@ -571,38 +396,26 @@ impl RuntimeEngine {
         let Some(store) = self.signal_tx.durable_store() else {
             return Ok(None);
         };
-        let expected_repo = session_repo(binding);
-        let matches = |e: &SessionExecution| {
-            e.key.agent_id == agent.0
-                && e.repo.as_ref() == Some(&expected_repo)
-                && e.cwd
-                    .as_deref()
-                    .is_some_and(|p| Path::new(p).as_os_str() == workspace.as_os_str())
+        let execution = match store.session_execution(agent.0.clone()).await? {
+            Some(execution) => execution,
+            None => {
+                let record = self
+                    .latest_session_exit(agent)
+                    .await
+                    .ok_or_else(ambiguous_cwd)?;
+                self.legacy_execution(&record, workspace).await?
+            }
         };
-
-        // begin_session_attempt retains the last recorded execution separately
-        // from the pending replacement. Never derive authority from the new
-        // attempt, or from the most recent exit of an unrelated workspace.
-        let prior = store.session_execution(agent.0.clone()).await?;
-        if prior.as_ref().is_some_and(|e| !matches(e)) {
+        if execution.key.agent_id != agent.0
+            || execution.repo.as_ref() != Some(&session_repo(binding))
+            || execution.cwd.as_deref().map(Path::new) != Some(workspace)
+        {
             return Err(ambiguous_cwd());
         }
-        let expected = prior
-            .as_ref()
-            .map(|e| (e.key.generation, e.key.incarnation));
-        self.persist_cleanup_session(agent, expected, workspace)
-            .await?;
-        let locator = store
-            .session_locator(agent.0.clone())
-            .await?
-            .and_then(|locator| locator.execution)
-            .filter(matches)
-            .filter(|e| expected.is_none_or(|tuple| (e.key.generation, e.key.incarnation) == tuple))
-            .ok_or_else(ambiguous_cwd)?;
         Ok(Some(CleanupExecutionKey {
             agent_id: agent.clone(),
-            execution_generation: Some(locator.key.generation),
-            spawn_incarnation_id: Some(locator.key.incarnation),
+            execution_generation: Some(execution.key.generation),
+            spawn_incarnation_id: Some(execution.key.incarnation),
         }))
     }
 

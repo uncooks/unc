@@ -521,6 +521,13 @@ fn claude_conversation(file: fs::File, id: &str) -> io::Result<Conversation> {
     })
 }
 
+pub(in crate::engine) fn claude_conversation_cwd(
+    file: fs::File,
+    id: &str,
+) -> io::Result<Option<PathBuf>> {
+    Ok(claude_conversation(file, id)?.cwd)
+}
+
 fn claude_entry_disappeared(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound
         || matches!(

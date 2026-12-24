@@ -3016,7 +3016,6 @@ impl DurableSignalOutbox {
 
     /// Unlink one record and drop it from the index.
     fn delete_exited_agent(&mut self, record: &ExitedAgentRecord) -> io::Result<()> {
-        self.preserve_deleted_session(record)?;
         let name = exited_agent_name(record)?;
         match unlink_name(&self.dir, &name) {
             Ok(()) => sync_dir(&self.dir)?,
@@ -3479,7 +3478,18 @@ impl DurableSignalOutbox {
                 obsolete_metadata.push(name);
                 return Ok(());
             }
-            if sidecars.load(&dir, name_str)? {
+            if name_str.starts_with(retention::LOCATOR_PREFIX) {
+                if conversations.is_some() {
+                    if !meta.legacy_conversations_captured {
+                        if let Err(error) = sidecars.load_legacy_locator(&dir, name_str) {
+                            tracing::warn!(file = name_str, %error, "cannot import legacy session locator");
+                        }
+                    }
+                    obsolete_metadata.push(name);
+                }
+                return Ok(());
+            }
+            if sidecars.session_journal.load(&dir, name_str)? {
                 return Ok(());
             }
             if matches!(name_str, META_FILE | QUARANTINE_DIR) {
@@ -3826,6 +3836,7 @@ impl DurableSignalOutbox {
             );
             outbox.persist_meta()?;
         }
+        outbox.exited.sidecars.sessions.clear();
         // An ACKed record keeps its ordinal after its entry is gone. A later
         // append must never reuse it: repair would unlink the new entry as
         // that record's envelope.
@@ -4928,9 +4939,6 @@ impl DurableSignalOutbox {
             record.envelope_json = None;
         }
         let older = self.supersedable_by(&record);
-        if !older.is_empty() {
-            self.preserve_review_facts(&record.agent_id)?;
-        }
         absorb_superseded(&mut record, &older);
         self.stage_exited_agent(&record)?;
         Ok(Some(older))
@@ -5025,7 +5033,6 @@ impl DurableSignalOutbox {
             if older.is_empty() {
                 continue;
             }
-            self.preserve_review_facts(&record.agent_id)?;
             absorb_superseded(&mut record, &older);
             self.write_exited_agent(&record)?;
             for old in &older {
@@ -6011,9 +6018,6 @@ mod tests {
         let review = store.review_proof("17".into()).await.unwrap().unwrap();
         assert_eq!(review.execution, execution);
         assert!(review.installed);
-        let locator = store.session_locator("17".into()).await.unwrap().unwrap();
-        assert_eq!(locator.session_id.as_deref(), Some("locator-thread"));
-        assert_eq!(locator.execution, Some(execution.clone()));
         for (agent, thread) in [("17", "locator-thread"), ("18", "pending-thread")] {
             let journal = fs::read_to_string(repos.join("runtime/.sessions").join(agent)).unwrap();
             assert!(journal.contains(thread), "{journal}");
