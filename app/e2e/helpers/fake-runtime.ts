@@ -370,6 +370,9 @@ const EMPTY_WORKTREE_PAGE = {
   nextCursor: null,
 } satisfies ListWorktreesResult;
 
+/** An acking fake runtime has no on-disk agent data. */
+const EMPTY_AGENT_ID_PAGE = { ids: [], next: null };
+
 /** An acking fake runtime has no bare clones: nothing to prune. */
 const NOTHING_PRUNED = {
   deleted: 0,
@@ -664,9 +667,11 @@ export async function connectFakeRuntime(
           ? built
           : command.type === "ListWorktrees"
             ? EMPTY_WORKTREE_PAGE
-            : command.type === "PruneBranches"
-              ? NOTHING_PRUNED
-              : undefined;
+            : command.type === "ListAgentIds"
+              ? EMPTY_AGENT_ID_PAGE
+              : command.type === "PruneBranches"
+                ? NOTHING_PRUNED
+                : undefined;
       ws.send(
         JSON.stringify({
           v: RUNTIME_PROTOCOL_VERSION,

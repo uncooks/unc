@@ -1,3 +1,4 @@
+import { stat } from "node:fs/promises";
 import { expect } from "@playwright/test";
 import { readAgentTurns } from "./agent-script";
 import { MEMORY_REVIEW } from "./behavioral-programs";
@@ -7,6 +8,9 @@ import { behavioralState } from "./behavioral-state";
 type EffectKind = Parameters<
   BehavioralRuntime["seeded"]["client"]["e2e"]["dispatchTaskEffects"]["mutate"]
 >[0]["kinds"][number];
+
+// A busy runtime asks the service worker to retry after one minute.
+const AGENT_DATA_REMOVAL_SETTLEMENT_TIMEOUT_MS = 120_000;
 
 export function sendBehavioralChat(fixture: BehavioralRuntime, text: string) {
   return fixture.seeded.client.task.sendCoordinatorInput.mutate({
@@ -62,6 +66,22 @@ export async function settleTaskEffects(
     )
     .toEqual({ missingKinds: [], unfinished: [] });
   return rows;
+}
+
+export async function settleAgentDataRemovals(fixture: Pick<BehavioralRuntime, "seeded" | "task">) {
+  const { remaining } = await fixture.seeded.client.e2e.settleTaskAgentDataRemovals.mutate({
+    ...behavioralState(fixture).owner,
+    timeoutMs: AGENT_DATA_REMOVAL_SETTLEMENT_TIMEOUT_MS,
+  });
+  expect(remaining, "Runtime confirmed task agent data removals").toEqual([]);
+}
+
+export async function expectRemovedPaths(paths: readonly string[]) {
+  expect(paths).not.toHaveLength(0);
+  for (const path of paths) {
+    expect(path).not.toBe("");
+    await expect(stat(path), `Runtime removed ${path}`).rejects.toMatchObject({ code: "ENOENT" });
+  }
 }
 
 /** A completed provider turn plus the cleared control-plane review owner. */

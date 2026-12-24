@@ -288,7 +288,7 @@ export async function withBehavioralRuntime(
           accountId: seeded.user.accountId,
         });
         await hooks?.beforeConnect?.(created.id);
-        await installScriptedOpencode(binDir);
+        await installScriptedOpencode(binDir, agentDir);
         if (options.adapters?.includes("claude")) await installScriptedClaude(binDir);
         if (options.runtimeWsProxy) {
           const upstream = new URL("/ws/runtime", baseURL);

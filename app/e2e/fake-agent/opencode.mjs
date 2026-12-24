@@ -2,11 +2,22 @@
 /* oxlint-disable -- executable protocol fixture decodes intentionally dynamic JSON */
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { createScriptedAgent, mcpHandshake } from "./scripted-agent.mjs";
 import { startHeartbeat } from "./heartbeat.mjs";
 const initialPpid = process.ppid;
+// Provider inventory starts with a filtered environment, outside any agent checkout.
+if (!process.env.UNC_E2E_FAKE_AGENT_DIR) {
+  const fixtureRoot = await readFile(
+    new URL("opencode-fixture-root", import.meta.url),
+    "utf8",
+  ).catch((error) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (fixtureRoot) process.env.UNC_E2E_FAKE_AGENT_DIR = fixtureRoot;
+}
 const root = process.env.UNC_E2E_FAKE_AGENT_DIR;
 const configured = Boolean(process.env.OPENCODE_CONFIG_DIR && root);
 const clients = new Set();
@@ -251,6 +262,25 @@ const server = createServer(async (request, response) => {
       });
     if (request.method === "GET" && url.pathname === "/provider/auth")
       return sendJson(response, 200, {});
+    if (request.method === "GET" && url.pathname === "/experimental/session" && root) {
+      const directory = join(root, "sessions");
+      const entries = await readdir(directory, { withFileTypes: true }).catch((error) => {
+        if (error.code === "ENOENT") return [];
+        throw error;
+      });
+      const recorded = await Promise.all(
+        entries
+          .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+          .map((entry) => readJson(join(directory, entry.name), null)),
+      );
+      return sendJson(
+        response,
+        200,
+        recorded
+          .filter(Boolean)
+          .map(({ id, directory, createdAt }) => ({ id, directory, time: { created: createdAt } })),
+      );
+    }
     if (request.method === "GET" && url.pathname === "/mcp") {
       await ensureMcpStartup();
       return sendJson(response, 200, { unc: { status: mcpStatus } });
@@ -271,9 +301,11 @@ const server = createServer(async (request, response) => {
       return;
     }
     if (request.method === "POST" && url.pathname === "/session") {
-      const id = `ses-${randomUUID()}`;
+      const id = `ses_${randomUUID().replaceAll("-", "")}`;
       const created = {
         id,
+        directory: process.cwd(),
+        createdAt: Date.now(),
         title: `New session - ${new Date().toISOString()}`,
         messages: [],
         compactionArms: [],
@@ -294,6 +326,12 @@ const server = createServer(async (request, response) => {
       if (!selected) {
         await recordAudit(request.method, url.pathname, { sessionId: id, statusCode: 404 });
         return sendJson(response, 404, { error: "unknown session" });
+      }
+      if (!action && request.method === "DELETE") {
+        await rm(sessionFile(id));
+        sessions.delete(id);
+        await recordAudit(request.method, url.pathname, { sessionId: id, statusCode: 200 });
+        return sendJson(response, 200, true);
       }
       return await sessionContext.run(selected, async () => {
         if (!action && (request.method === "GET" || request.method === "PATCH")) {

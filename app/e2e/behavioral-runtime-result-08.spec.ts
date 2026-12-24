@@ -1,4 +1,5 @@
 // Covers RES-08 and RES-09.
+import { stat } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
 import {
   awaitsRelease,
@@ -13,7 +14,9 @@ import {
   updatesMemories,
 } from "./helpers/agent-script";
 import {
+  expectRemovedPaths,
   sendBehavioralChat,
+  settleAgentDataRemovals,
   settleTaskEffects,
   waitForMemoryReviewCompletion,
 } from "./helpers/behavioral-dormancy";
@@ -194,6 +197,11 @@ test("RES-09 Archive closes a reopened task on its accepted Result", async ({ pa
       const reopenMarker = "RES-09-follow-up-user-message";
       const { client, projectId } = fixture.seeded;
       const owner = state.owner;
+      const coordinator = async () =>
+        required(
+          (await state.agents()).agents.find((row) => row.wireName === "coordinator"),
+          "Coordinator",
+        );
       await fixture.program(
         "coordinator",
         idleReplies(
@@ -223,10 +231,12 @@ test("RES-09 Archive closes a reopened task on its accepted Result", async ({ pa
       await state.waitForAttempts(1);
       await waitForMemoryReviewCompletion(fixture);
       await settleTaskEffects(fixture, ["result_publish"]);
+      const initial = await coordinator();
       await acceptAndMergeResult(page);
       const accepted = required(await waitForAcceptedResult(fixture), "Accepted Result");
       const acceptedAttemptId = required(accepted.attempts.at(-1), "Accepted attempt").id;
-      await settleTaskEffects(fixture, ["worktree_cleanup"]);
+      await settleAgentDataRemovals(fixture);
+      await expectRemovedPaths([initial.worktreePath]);
       await expect
         .poll(async () => (await state.agents()).agents.every((agent) => agent.pid === null))
         .toBe(true);
@@ -245,6 +255,9 @@ test("RES-09 Archive closes a reopened task on its accepted Result", async ({ pa
             { timeout: 40_000 },
           )
           .toBe(true);
+        const reopened = await coordinator();
+        expect(reopened.sessionId).toBe(initial.sessionId);
+        expect((await stat(reopened.worktreePath)).isDirectory()).toBe(true);
         expect((await state.results()).currentResult).toBeNull();
       });
 
@@ -261,6 +274,7 @@ test("RES-09 Archive closes a reopened task on its accepted Result", async ({ pa
       });
 
       await test.step("RES-09-Close", async () => {
+        const followup = await coordinator();
         const mergesBefore = await client.e2e.dispatchTaskEffects.mutate({
           ...owner,
           kinds: ["result_member_merge", "result_publish", "provider_merge_reconcile"],
@@ -288,7 +302,8 @@ test("RES-09 Archive closes a reopened task on its accepted Result", async ({ pa
             observe: true,
           }),
         ).toEqual(mergesBefore);
-        await settleTaskEffects(fixture, ["worktree_cleanup"]);
+        await settleAgentDataRemovals(fixture);
+        await expectRemovedPaths([followup.worktreePath]);
         await expect
           .poll(async () => (await state.agents()).agents.every((agent) => agent.pid === null))
           .toBe(true);
