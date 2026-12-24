@@ -14,6 +14,7 @@ import {
 } from "@/server/db/schema";
 import { retireAgent } from "@/server/engine/agent-retire";
 import { settleInitialAssignmentConsumptionWithWriter } from "@/server/engine/pending-input-outbox";
+import { terminalTeardownBackfillKey } from "@/server/engine/terminal-teardown-backfill";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import { handleGoalChildReplacementRetire } from "@/server/engine/goal-child-replacement-retirement";
@@ -35,13 +36,12 @@ import {
 vi.mock("@/server/runtime/connection", { spy: true });
 
 vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
+  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
+    await import("../helpers/runtime-command-mocks");
   const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
   return {
     ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(async () => {
-      throw new Error("Retirement must not dispatch a runtime command");
-    }),
+    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
   };
 });
 
@@ -176,6 +176,13 @@ describe("replacement goal-child retirement", () => {
         reason: "replacement coordinator retired in test",
         source: "system",
       });
+
+      expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command.type)).toEqual([
+        "StopAgent",
+      ]);
+      expect(await removals(f)).toMatchObject([
+        { agentId: f.replacementAgentId, runtimeId: f.replacement.runtimeId, scope: "checkout" },
+      ]);
 
       const [replacementTask] = await f.db
         .select()
@@ -506,10 +513,18 @@ describe("replacement goal-child retirement", () => {
         })),
       );
       expect(
-        (await sourceEffects(f)).filter(
-          (effect) => cleanupKinds.has(effect.effectKind) || effect.effectKind === "db_repair",
-        ),
+        (await sourceEffects(f)).filter((effect) => cleanupKinds.has(effect.effectKind)),
       ).toEqual([]);
+      expect(
+        await f.db.$count(
+          taskEffects,
+          and(
+            eq(taskEffects.taskId, f.replacement.sourceTaskId),
+            eq(taskEffects.effectKind, "db_repair"),
+            sql`${taskEffects.payload}->>'repairKey' = ${terminalTeardownBackfillKey(f.replacement.sourceTaskId)}`,
+          ),
+        ),
+      ).toBe(0);
       expect(sendRuntimeCommand).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(f.pglite);

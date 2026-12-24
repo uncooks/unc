@@ -37,9 +37,9 @@ vi.mock("@/server/runtime/commands", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
   return {
     ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(async () => {
-      throw new Error("Archive must not dispatch a runtime command");
-    }),
+    sendRuntimeCommand: checkedRuntimeCommandMock(() =>
+      Promise.reject(new Error("Archive must not dispatch a runtime command")),
+    ),
   };
 });
 
@@ -137,6 +137,7 @@ async function fixture(
     deferredPostCommitWork.run(queued, () =>
       db.transaction(async (tx) => {
         const result = await mcpCancelGoalChild(
+          // oxlint-disable-next-line typescript/no-restricted-types -- The archive must participate in the caller's open transaction.
           tx as unknown as AppDb,
           session,
           { task_id: formatTaskRef(s.projectSlug, 2) },
