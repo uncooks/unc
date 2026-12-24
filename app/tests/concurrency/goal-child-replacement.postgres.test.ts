@@ -87,7 +87,6 @@ async function startCanonicalChild(
   });
 }
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
-import { completeEffect } from "@/server/task-state/effects/lease";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { reconcileActiveAgents } from "@/server/task-state/seams/runtime-reconciliation";
 import { sessionAuthority } from "@/server/runtime/session-authority";
@@ -1972,7 +1971,7 @@ describePostgres("goal-child replacement concurrency", () => {
     expect(effects).toEqual([{ effect_kind: "goal_child_replacement_retire" }]);
   });
 
-  it("never finalizes retirement against an uncommitted last cleanup settlement", async () => {
+  it("commits source archive and removal rows together before retirement settles", async () => {
     const fixture = await makeConsumptionFixture();
     await seeder.db.transaction((tx) =>
       settleInitialAssignmentConsumptionWithWriter(tx, fixture.notificationId, {
@@ -1991,79 +1990,82 @@ describePostgres("goal-child replacement concurrency", () => {
         ),
       );
     if (!retirement) throw new Error("replacement retirement effect missing");
-    const firstSweep = await runEffectSweep(seeder.db, { effectIds: [retirement.id], limit: 1 });
-    expect(firstSweep).toMatchObject({ claimed: 1, completed: 0, failed: 1 });
-    const cleanup = await seeder.db
-      .select({ id: taskEffects.id })
-      .from(taskEffects)
-      .where(
-        and(
-          eq(taskEffects.taskId, fixture.childId),
-          eq(taskEffects.effectKind, "worktree_cleanup"),
-        ),
+    const owners = await seeder.db
+      .select({ id: agents.id, runtimeId: agents.runtimeId })
+      .from(agents)
+      .where(eq(agents.taskId, fixture.childId))
+      .orderBy(agents.id);
+    expect(owners.filter(({ runtimeId }) => runtimeId !== null).length).toBeGreaterThan(0);
+    const observe = () =>
+      env.readCommitted<{
+        archived: boolean;
+        outcome: string | null;
+        agent_ids: number[];
+      }>(
+        `SELECT t.error_archived_at IS NOT NULL AS archived, s.outcome,
+              ARRAY(SELECT r.agent_id FROM agent_data_removals r JOIN agents a ON a.id=r.agent_id
+                    WHERE a.task_id=t.id ORDER BY r.agent_id) AS agent_ids
+         FROM tasks t JOIN task_states s ON s.task_id=t.id WHERE t.id=$1`,
+        [fixture.childId],
       );
-    const lastCleanup = cleanup.at(-1);
-    if (!lastCleanup) throw new Error("source retirement did not arm worktree cleanup");
-    await seeder.query(
-      `UPDATE task_effects
-          SET state = 'succeeded', attempt_state = 'acked', lease_token = NULL,
-              lease_expires_at = NULL, last_error = NULL, updated_at = now()
-        WHERE task_id = $1
-          AND ((effect_kind = 'worktree_cleanup' AND id <> $2)
-            OR effect_kind = 'db_repair')`,
-      [fixture.childId, lastCleanup.id],
-    );
-    const cleanupLeaseToken = crypto.randomUUID();
-    await seeder.query(
-      `UPDATE task_effects
-          SET state = 'leased', attempt_state = 'claimed', lease_token = $2,
-              lease_expires_at = now() + interval '1 minute', updated_at = now()
-        WHERE id = $1`,
-      [lastCleanup.id, cleanupLeaseToken],
-    );
-    await seeder.query(
-      "UPDATE task_effects SET available_at = now() WHERE id = $1 AND state = 'pending'",
-      [retirement.id],
-    );
-    const cleanupWriter = await env.session("last replacement cleanup settlement");
+    const holder = await env.session("retirement commit gate");
     const finalizer = await env.session("replacement retirement finalizer");
-    const cleanupSettled = barrier();
-    const allowCleanupCommit = barrier();
-    const cleanupSettlement = cleanupWriter.db.transaction(async (tx) => {
-      await tx
-        .select({ id: tasks.id })
-        .from(tasks)
-        .where(eq(tasks.id, fixture.childId))
-        .for("update");
-      const result = await completeEffect(tx, {
-        id: lastCleanup.id,
-        leaseToken: cleanupLeaseToken,
-      });
-      cleanupSettled.release();
-      await allowCleanupCommit.wait;
-      return result;
-    });
-    await cleanupSettled.wait;
-    const racedSweep = runEffectSweep(finalizer.db, {
+    await seeder.query(`
+      CREATE FUNCTION gate_retirement_removal() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        PERFORM pg_advisory_xact_lock(601293);
+        RETURN NEW;
+      END;
+      $$;
+      CREATE CONSTRAINT TRIGGER gate_retirement_removal AFTER INSERT ON agent_data_removals
+      DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION gate_retirement_removal();
+    `);
+    await holder.query("BEGIN");
+    await holder.query("SELECT pg_advisory_xact_lock(601293)");
+    const sweep = runEffectSweep(finalizer.db, {
       effectIds: [retirement.id],
       limit: 1,
       now: await effectRetryClock(seeder.db, { effectIds: [retirement.id] }),
     });
-    expect(await env.waitUntilBlocked(finalizer)).toContain(cleanupWriter.pid);
-    const [beforeCommit] = await env.readCommitted<{ state: string }>(
-      "SELECT state FROM task_effects WHERE id = $1",
-      [retirement.id],
+    const settlement = Promise.allSettled([sweep]);
+    try {
+      expect(await env.waitUntilBlocked(finalizer, { operation: sweep })).toContain(holder.pid);
+      expect(await observe()).toEqual([{ archived: false, outcome: null, agent_ids: [] }]);
+      expect(
+        await env.readCommitted("SELECT state FROM task_effects WHERE id=$1", [retirement.id]),
+      ).toEqual([{ state: "leased" }]);
+    } finally {
+      await holder.query("ROLLBACK");
+      await settlement;
+      await seeder.query(
+        "DROP TRIGGER gate_retirement_removal ON agent_data_removals; DROP FUNCTION gate_retirement_removal()",
+      );
+    }
+    expect(await sweep).toMatchObject({ claimed: 1, completed: 1, failed: 0 });
+    expect(await observe()).toEqual([
+      {
+        archived: true,
+        outcome: "error",
+        agent_ids: owners.filter(({ runtimeId }) => runtimeId !== null).map(({ id }) => id),
+      },
+    ]);
+    expect(
+      await env.readCommitted(
+        `SELECT r.agent_id, r.runtime_id, r.scope, r.attempted_at
+         FROM agent_data_removals r JOIN agents a ON a.id=r.agent_id
+        WHERE a.task_id=$1 ORDER BY r.agent_id`,
+        [fixture.childId],
+      ),
+    ).toEqual(
+      owners.flatMap(({ id, runtimeId }) =>
+        runtimeId === null
+          ? []
+          : [{ agent_id: id, runtime_id: runtimeId, scope: "checkout", attempted_at: null }],
+      ),
     );
-    expect(beforeCommit?.state).toBe("leased");
-    allowCleanupCommit.release();
-    await expect(cleanupSettlement).resolves.toMatchObject({ outcome: "applied" });
-    const settled = await racedSweep;
-    expect(settled).toMatchObject({ claimed: 1, completed: 1, failed: 0 });
-    const [afterCommit] = await env.readCommitted<{ state: string }>(
-      "SELECT state FROM task_effects WHERE id = $1",
-      [retirement.id],
-    );
-    expect(afterCommit?.state).toBe("succeeded");
+    expect(
+      await env.readCommitted("SELECT state FROM task_effects WHERE id=$1", [retirement.id]),
+    ).toEqual([{ state: "succeeded" }]);
   });
 
   it("serializes source finding decisions behind replacement admission without a deadlock", async () => {
