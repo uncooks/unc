@@ -204,7 +204,11 @@ import { insertChatFailureEvent } from "@/server/engine/chat-failure-events";
 import { externalFailureFromError } from "@/server/external-failure";
 import { ExternalAdmissionSupersededError } from "@/server/external-failure/types";
 import { EffectLeaseLostError } from "@/server/task-state/effects/handler-fence";
-import { admitEvidence, retirePinnedRequests } from "@/server/integrations/forge/ci-demand";
+import {
+  admitEvidence,
+  prelockEvidenceAccount,
+  retirePinnedRequests,
+} from "@/server/integrations/forge/ci-demand";
 export type GitPushRequestRow = typeof gitPushRequests.$inferSelect;
 export function pinnedFence(row: Pick<GitPushRequestRow, "credentialFence">) {
   const f = row.credentialFence;
@@ -2151,9 +2155,15 @@ async function driveGitPushInner(
   };
 
   try {
+    let nonWaiting = options.nonWaiting;
     if (row.origin === "publication") {
       const hold = landingHoldForE2e(row.taskId, row.id, "beforeSend");
-      if (hold) await hold;
+      if (hold) {
+        await hold;
+        // Background work can hold the task row at release. Wait it out, so the
+        // released test send always reaches its owner check.
+        nonWaiting = undefined;
+      }
     }
     const send = () => {
       // A bridge invocation may dispatch remotely; its owner supplies any unsent proof.
@@ -2161,7 +2171,7 @@ async function driveGitPushInner(
       return sendRepoRuntimeCommand(db, resolution.target, command, {
         timeoutMs: GIT_PUSH_START_ACK_TIMEOUT_MS,
         commandId: wireCommandId(row.id),
-        nonWaiting: options.nonWaiting,
+        nonWaiting,
         coverageFence: counted.coverageFence,
         pushAnchor: anchor ?? undefined,
         userCredential: counted.userCredential,
@@ -2422,6 +2432,9 @@ export async function settleGitPush(
   };
   const result = await settle(
     runner.transaction(async (tx) => {
+      // Only a reported success can admit evidence below.
+      if (input.authenticatedReport && input.outcome.state === "succeeded")
+        await prelockEvidenceAccount(tx, target.projectId);
       await lockProjectRow(tx, target.projectId, "share");
       return boundary.mutateInTransaction(tx, target.taskId, async (ownerTx) => {
         // Check the current identity before a failed goal root advances its sequence.

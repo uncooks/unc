@@ -949,14 +949,19 @@ async function processClaimedIntegrationDeliveryInternal(
         await prepareMessageTextAttachment(db, context.delivery, caught.text);
         continue;
       }
-      const error =
-        signedProof && contentPrepared && attempt === 2 && describeDbError(caught)?.code === "55P03"
+      // Staged routing refuses to wait for the account's credential rows, so all three
+      // tries can fall inside one short transaction, such as a runtime reconnecting.
+      const locksBusy =
+        lane === "staged-forge" && attempt === 2 && describeDbError(caught)?.code === "55P03";
+      const error = locksBusy
+        ? signedProof && contentPrepared
           ? new RoutingDeferred("tag_evidence_busy")
-          : caught instanceof LifecyclePolicyBusyError
-            ? new RoutingDeferred("lifecycle_policy_busy")
-            : caught instanceof ExternalCauseBusyError
-              ? new RoutingDeferred("external_cause_busy")
-              : caught;
+          : new RoutingDeferred("routing_locks_busy")
+        : caught instanceof LifecyclePolicyBusyError
+          ? new RoutingDeferred("lifecycle_policy_busy")
+          : caught instanceof ExternalCauseBusyError
+            ? new RoutingDeferred("external_cause_busy")
+            : caught;
       const [committed] = await db
         .select({ status: integrationInboxDeliveries.status })
         .from(integrationInboxDeliveries)

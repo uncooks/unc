@@ -432,6 +432,7 @@ import {
 import { TaskOwnerMutationConflictError } from "@/server/task-state/owner-mutations";
 import {
   runGuardedTerminalCommand,
+  StaleTerminalProposalPhaseError,
   TerminalPreconditionFailedError,
 } from "@/server/task-state/terminal-writers";
 import {
@@ -2483,6 +2484,7 @@ export const taskOrchestrationRouter = router({
       } catch (error) {
         if (
           error instanceof TerminalPreconditionFailedError ||
+          error instanceof StaleTerminalProposalPhaseError ||
           (error instanceof Error && error.name === "TerminalPreconditionFailedError")
         ) {
           throw new TRPCError({

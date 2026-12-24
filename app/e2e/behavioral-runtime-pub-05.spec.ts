@@ -114,6 +114,11 @@ test("PUB-05", async ({ page }, testInfo) => {
         await expect(page.getByTestId("sidebar-result-findings")).not.toHaveAccessibleName(
           /^Accepted/,
         );
+        // Archive must be the first to see the merge, so the periodic poll stays parked.
+        await state.holdRequestPoll({
+          sha: observed.sha,
+          requestId: String(provider.mergeRequest(1).id),
+        });
         const merged = await provider.mergeOnProvider(1);
         const withheldHook = hooks.mergeRequestHook(1);
         expect(provider.branchHead("main")).toBe(merged.sha);

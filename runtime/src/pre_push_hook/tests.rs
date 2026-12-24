@@ -215,7 +215,7 @@ fn a_failing_hook_blocks_the_push_and_reports_its_output() {
 fn no_hook_or_a_non_executable_hook_lets_the_push_proceed() {
     let fx = Fixture::new();
     let head = fx.commit("no hook yet");
-    assert_eq!(resolve_hook(&fx.worktree).unwrap(), None);
+    assert_eq!(resolve_hook(&fx.worktree, "pre-push").unwrap(), None);
     assert_eq!(fx.checked_push(LONG).expect("push"), head);
 
     let marker = fx.seen.path().join("ran");
@@ -223,7 +223,7 @@ fn no_hook_or_a_non_executable_hook_lets_the_push_proceed() {
         &format!("#!/bin/sh\ntouch {}\nexit 1\n", marker.display()),
         0o644,
     );
-    assert_eq!(resolve_hook(&fx.worktree).unwrap(), None);
+    assert_eq!(resolve_hook(&fx.worktree, "pre-push").unwrap(), None);
     assert_eq!(fx.checked_push(LONG).expect("push"), head);
     assert!(!marker.exists(), "a non-executable hook ran");
     assert_eq!(fx.forge_feature(), Some(head));
@@ -234,7 +234,7 @@ fn a_hook_path_resolves_through_relative_core_hooks_path() {
     let fx = Fixture::new();
     fx.hook("exit 0");
     assert_eq!(
-        resolve_hook(&fx.worktree).unwrap(),
+        resolve_hook(&fx.worktree, "pre-push").unwrap(),
         Some(fx.worktree.join(".githooks/pre-push"))
     );
 }

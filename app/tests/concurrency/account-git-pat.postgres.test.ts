@@ -195,7 +195,7 @@ import {
 import { handleRuntimeSignal } from "@/server/runtime/signals";
 import { lockExternalCauseMutation } from "@/server/external-failure/mutation-fence";
 import { actionCredentials, taskActionsContext } from "../helpers/action-envelope";
-import { useFakeContentionClock } from "../helpers/contention-clock";
+import { withSpentContentionBudget, useFakeContentionClock } from "../helpers/contention-clock";
 import { awaitGateBeforeSettle, makeGate } from "../helpers/db-gate";
 import {
   assertSessionConnectionFree,
@@ -4516,7 +4516,7 @@ describePostgres("account Git PAT authority races", () => {
         retry.arrive();
         return retry.released;
       });
-      const pending = executeMachine(job, item);
+      const pending = withSpentContentionBudget(() => executeMachine(job, item));
       let before: Awaited<ReturnType<typeof f.read>>;
       try {
         await awaitGateBeforeSettle(retry, pending, "unfinished CI release");
@@ -4573,6 +4573,37 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
+  it.each(["ci", "delivery"] as const)(
+    "bounded Forge finishes %s in the same run once a colliding lane frees the task",
+    async (lane) => {
+      const f = await pinnedFixture();
+      const id = lane === "ci" ? f.id : await armFixtureRequest(f);
+      await writer.query("update forge_ci_head_states set due_at=to_timestamp(1) where id=$1", [
+        f.id,
+      ]);
+      const job = createForgeMachineJobs(reader.db, machine()).jobs.find(
+        (j) => j.name === "forge-pinned-" + lane,
+      );
+      if (!job) throw Error(lane);
+      const [item] = await job.claim(reader.db, { limit: 1 });
+      expect(item).toMatchObject({ id });
+      if (!item) throw Error("missing item");
+      using pause = vi.spyOn(contentionRetryClock, "sleep").mockImplementation(async () => {
+        await holder.query("rollback");
+      });
+      await holder.query("begin");
+      try {
+        await holder.query("select id from tasks where id=$1 for update", [f.taskId]);
+        expect(await executeMachine(job, item)).toEqual({ next: null });
+      } finally {
+        await holder.query("rollback");
+      }
+      expect(pause).toHaveBeenCalled();
+      expect(f.sends).toEqual([lane === "ci" ? "readCommitChecks" : "getPullRequest"]);
+      expect(await job.claim(reader.db, { limit: 1 })).toEqual([]);
+    },
+  );
+
   it("bounded Forge reoffers a deferred CI read after claim outside both busy windows", async () => {
     const f = await pinnedFixture();
     await writer.query("update forge_ci_head_states set due_at=to_timestamp(5)");
@@ -4603,7 +4634,9 @@ describePostgres("account Git PAT authority races", () => {
         await holder.query("rollback");
       }
     });
-    expect(await executeMachine(job, item)).toEqual({ next: null });
+    expect(await withSpentContentionBudget(() => executeMachine(job, item))).toEqual({
+      next: null,
+    });
     expect(f.sends).toEqual([]);
     expect(await f.read()).toMatchObject({
       claimToken: null,
@@ -4896,7 +4929,7 @@ describePostgres("account Git PAT authority races", () => {
       const [start] = await writer.query<{ at: string }>("select clock_timestamp()::text as at");
       if (!start) throw Error("missing poll start");
       await holder.query("begin");
-      const pending = machineTick("delivery");
+      const pending = withSpentContentionBudget(() => machineTick("delivery"));
       try {
         await awaitGateBeforeSettle(retry, pending, "receipt disposition");
         expect(pause).toHaveBeenCalledOnce();

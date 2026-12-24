@@ -433,15 +433,6 @@ pub fn fsync_gitdir_enabled() -> bool {
     FSYNC_GITDIR.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Flush a worktree's index after a libgit2 checkout or reset wrote it.
-/// libgit2's index writer ignores the gitdir fsync option, and an index left
-/// empty by a VM kill breaks every git command in that worktree.
-pub fn sync_index(repo: &Repository) -> std::io::Result<()> {
-    let path = repo.path().join("index");
-    std::fs::File::open(&path)?.sync_all()?;
-    std::fs::File::open(repo.path())?.sync_all()
-}
-
 #[derive(Clone, Copy)]
 pub struct FetchDeadline(Instant);
 
@@ -1078,20 +1069,13 @@ fn refresh_local_default(
         Err(error) => return Err(error),
     };
 
-    // Read each worktree's symbolic HEAD, including an unborn branch, as
-    // bytes: a branch whose name is not UTF-8 is not the default. An
-    // unreadable registration prevents maintenance until it can be inspected.
-    for name in repo.worktrees()?.iter() {
-        let name = name?.ok_or_else(|| git2::Error::from_str("non-UTF-8 worktree name"))?;
-        let worktree = repo.find_worktree(name)?;
-        let checkout = Repository::open_from_worktree(&worktree)?;
-        if checkout.find_reference("HEAD")?.symbolic_target_bytes() == Some(local_ref.as_bytes())
-            || crate::repo::operation_branch_holds(checkout.path(), crate::repo::BranchUse::Write)
-                .map_err(|error| git2::Error::from_str(&error))?
-                .contains(branch)
-        {
-            return Ok(());
-        }
+    // An agent workdir whose registration is unreadable prevents maintenance
+    // until it can be inspected.
+    if crate::repo::branch_holder(repo.path(), None, branch, crate::repo::BranchUse::Write)
+        .map_err(|error| git2::Error::from_str(&error))?
+        .is_some()
+    {
+        return Ok(());
     }
 
     match repo.find_reference(local_ref) {

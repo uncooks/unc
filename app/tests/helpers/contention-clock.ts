@@ -1,5 +1,5 @@
 import { vi } from "vitest";
-import { contentionRetryClock } from "@/server/db/retry";
+import { contentionRetryClock, SHARED_CONTENTION_RETRY } from "@/server/db/retry";
 
 /**
  * Drive `retryWhileBusy` defaults from a fake clock that only sleeps advance,
@@ -21,6 +21,22 @@ export function useFakeContentionClock() {
       sleepSpy.mockRestore();
     },
   };
+}
+
+/**
+ * Run with every clock read on the previous read's deadline: a shared-policy retry
+ * gives up after one attempt, and only a retry without a deadline ever sleeps.
+ */
+export async function withSpentContentionBudget<T>(run: () => Promise<T>): Promise<T> {
+  let now = 0;
+  const clock = vi
+    .spyOn(contentionRetryClock, "now")
+    .mockImplementation(() => (now += SHARED_CONTENTION_RETRY.budgetMs));
+  try {
+    return await run();
+  } finally {
+    clock.mockRestore();
+  }
 }
 
 /**

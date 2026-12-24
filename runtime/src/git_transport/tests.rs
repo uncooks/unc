@@ -1768,36 +1768,97 @@ fn tracking_fetch_preserves_ahead_and_diverged_defaults_and_origin_starts_use_re
 }
 
 #[test]
-fn tracking_fetch_preserves_a_checked_out_default() {
+fn tracking_fetch_preserves_a_default_that_an_agent_workdir_holds() {
+    // Only ASCII whitespace ends the name in a `HEAD`.
+    for branch in ["main", "main\u{a0}"] {
+        for rebasing in [false, true] {
+            let forge = TestForge::start(ForgeOptions::default());
+            let initial = seed_repo(&forge, "repo");
+            if branch != "main" {
+                git(&forge.repo_path("repo"), &["branch", "-m", "main", branch]);
+            }
+            let (dir, bare) = runtime_clone(&forge, "repo");
+            let local = format!("refs/heads/{branch}");
+            // An agent's own worktree on the default never holds it.
+            let other = dir.path().join("worktrees/clone/scratch");
+            git(&bare, &["worktree", "add", other.to_str().unwrap(), branch]);
+            let first = commit_on(&forge.repo_path("repo"), branch, "first-update");
+            fetch(&bare, &forge.url("repo"), &token(), FAST)
+                .result
+                .unwrap();
+            assert_eq!(git(&bare, &["rev-parse", &local]), first);
+
+            git(&other, &["checkout", "--detach"]);
+            let checkout = dir.path().join("worktrees/clone/7");
+            git(
+                &bare,
+                &["worktree", "add", checkout.to_str().unwrap(), branch],
+            );
+            if rebasing {
+                git(&checkout, &["checkout", "--detach"]);
+                let state = bare.join("worktrees/7/rebase-merge");
+                std::fs::create_dir(&state).unwrap();
+                std::fs::write(
+                    state.join("update-refs"),
+                    format!("{local}\n{first}\n{initial}\n"),
+                )
+                .unwrap();
+            }
+            std::fs::write(checkout.join("README"), "uncommitted work\n").unwrap();
+            let second = commit_on(&forge.repo_path("repo"), branch, "second-update");
+            fetch(&bare, &forge.url("repo"), &token(), FAST)
+                .result
+                .unwrap();
+            assert_eq!(git(&bare, &["rev-parse", &local]), first);
+            assert_eq!(
+                git(
+                    &bare,
+                    &["rev-parse", &format!("refs/remotes/origin/{branch}")]
+                ),
+                second
+            );
+            assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), first);
+            assert_eq!(
+                std::fs::read_to_string(checkout.join("README")).unwrap(),
+                "uncommitted work\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn default_refresh_reports_an_agent_workdir_it_cannot_inspect() {
     let forge = TestForge::start(ForgeOptions::default());
     let initial = seed_repo(&forge, "repo");
     let (dir, bare) = runtime_clone(&forge, "repo");
-    let checkout = dir.path().join("main-checkout");
-    git(
-        &bare,
-        &["worktree", "add", checkout.to_str().unwrap(), "main"],
-    );
-    std::fs::write(checkout.join("README"), "uncommitted work\n").unwrap();
-    let remote = commit_on(&forge.repo_path("repo"), "main", "remote-update");
-    fetch(&bare, &forge.url("repo"), &token(), FAST)
-        .result
-        .unwrap();
-    let repo = Repository::open_bare(&bare).unwrap();
-    assert_eq!(
-        repo.refname_to_id("refs/heads/main").unwrap().to_string(),
-        initial
-    );
-    assert_eq!(
-        repo.refname_to_id("refs/remotes/origin/main")
-            .unwrap()
-            .to_string(),
-        remote
-    );
-    assert_eq!(git(&checkout, &["rev-parse", "HEAD"]), initial);
-    assert_eq!(
-        std::fs::read_to_string(checkout.join("README")).unwrap(),
-        "uncommitted work\n"
-    );
+    for (name, broken) in [("scratch", false), ("7", true)] {
+        let checkout = dir.path().join("worktrees/clone").join(name);
+        git(
+            &bare,
+            &["worktree", "add", "--detach", checkout.to_str().unwrap()],
+        );
+        std::fs::write(bare.join("worktrees").join(name).join("HEAD"), "ref:\n").unwrap();
+        let before = git(&bare, &["rev-parse", "refs/heads/main"]);
+        let remote = commit_on(&forge.repo_path("repo"), "main", name);
+        let warnings = fetch_with_warnings(&bare, &forge.url("repo"), &token(), None, FAST, None)
+            .result
+            .unwrap();
+        let now = git(&bare, &["rev-parse", "refs/heads/main"]);
+        if broken {
+            assert_eq!(
+                warnings,
+                [FetchWarning {
+                    substep: FetchSubstep::LocalDefault,
+                    cause: crate::types::RuntimeFailureCause::GitCommandFailed,
+                }]
+            );
+            assert_eq!(now, before);
+        } else {
+            assert_eq!(warnings, []);
+            assert_eq!(now, remote);
+            assert_ne!(now, initial);
+        }
+    }
 }
 
 #[test]
@@ -2675,35 +2736,6 @@ fn loose_ref_validity_matches_libgit2() {
             "{content:?}"
         );
     }
-}
-
-/// libgit2's index writer never fsyncs; a linked worktree's index lives in
-/// its own gitdir, which `sync_index` flushes after a reset.
-#[test]
-fn sync_index_flushes_a_linked_worktree_index_after_a_reset() {
-    let forge = TestForge::start(ForgeOptions::default());
-    seed_repo(&forge, "repo");
-    let (dir, bare) = runtime_clone(&forge, "repo");
-    let wt = dir.path().join("wt");
-    git(
-        &bare,
-        &["worktree", "add", "--detach", wt.to_str().unwrap(), "main"],
-    );
-    let checkout = git2::Repository::open(&wt).unwrap();
-    let head = checkout.head().unwrap().peel_to_commit().unwrap();
-    checkout
-        .reset(head.as_object(), git2::ResetType::Hard, None)
-        .unwrap();
-    assert!(checkout.path().join("index").is_file());
-    assert!(checkout.path().starts_with(bare.join("worktrees")));
-    sync_index(&checkout).unwrap();
-
-    let empty = tempfile::tempdir().unwrap();
-    let unborn = git2::Repository::init_bare(empty.path()).unwrap();
-    assert!(
-        sync_index(&unborn).is_err(),
-        "a missing index is an error, not a silent no-op"
-    );
 }
 
 #[test]

@@ -257,7 +257,8 @@ test("RES-06 Worker work is not integrated", async ({ page }, testInfo) => {
           const { operations } = await fixture.seeded.client.e2e.inspectPinnedPublication.query(
             state.owner,
           );
-          expect(operations).toMatchObject([
+          // A create a busy local lock refused before sending closes its row; the retry opens another.
+          expect(operations.filter((op) => !op.evidence?.knownUnsent)).toMatchObject([
             {
               sha: landings[0]?.headSha,
               evidence: { firstPushId: landings[0]?.id },

@@ -92,7 +92,11 @@ import {
   type RecordedResultDocumentRepair,
 } from "./document-repair";
 import { associateWireframeReferencesInTransaction } from "@/server/engine/wireframe-ref-ingress";
-import { admitEvidence, retirePinnedRequests } from "@/server/integrations/forge/ci-demand";
+import {
+  admitEvidence,
+  prelockEvidenceAccount,
+  retirePinnedRequests,
+} from "@/server/integrations/forge/ci-demand";
 
 export interface CommitResultSubmissionInput {
   taskId: string;
@@ -453,6 +457,7 @@ export async function commitResultSubmission(
           // eslint-disable-next-line @typescript-eslint/no-restricted-types -- Drizzle transactions intentionally omit only the root handle marker.
           const tx = rawTx as unknown as AppDb;
 
+          if (input.repository) await prelockEvidenceAccount(rawTx, input.projectId);
           await prelockResultSubmissionProviderAuthority(tx, {
             projectId: input.projectId,
             taskId: input.taskId,

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { accessChanged, placeableAccount, type Attachment } from "./machine-access";
 import type { AppDb } from "@/server/db/client";
+import { startContentionRetry } from "@/server/db/retry";
 import { restartBatch, restartItem } from "@/server/git/forge-recovery";
 import { retryDirectById } from "@/server/git/remote-hook-delivery";
 import type { DueWorkJob } from "@/server/scheduler/due-work";
@@ -111,12 +112,19 @@ function laneJob(lane: Lane, run: (item: Candidate) => Promise<boolean>) {
       signal?.throwIfAborted();
       active.add(item.id);
       const progress = { done: false };
-      try {
-        await restartBatch(() =>
+      const attempt = () =>
+        restartBatch(() =>
           restartItem(async () => {
             progress.done = await run(item);
           }),
         );
+      try {
+        // Lanes poll on one shared cadence and take the same task row without
+        // waiting. Left for the next poll, colliding items would collide again.
+        const retry = startContentionRetry();
+        do {
+          progress.done = false;
+        } while ((await attempt()) && (await retry.next()) && !signal?.aborted);
         return { next: null };
       } finally {
         active.delete(item.id);

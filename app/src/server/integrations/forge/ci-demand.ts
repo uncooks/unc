@@ -22,10 +22,12 @@ import {
 } from "./ci-pinned-owners";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import {
+  accounts,
   artifacts,
   forgeCiHeadStates,
   gitPushRequests,
   integrationInbox,
+  projects,
   resultAttemptPublications,
   resultAttempts,
   tasks,
@@ -426,6 +428,20 @@ async function writeDemand(
     producer.hint("ci", head.id);
   }
   return true;
+}
+
+/**
+ * `admitEvidence` takes the account. A caller that holds the task by then takes
+ * the account here first, before the project and task: a cancel holds the
+ * account while it waits for the task.
+ */
+export async function prelockEvidenceAccount(tx: Tx, projectId: string) {
+  await tx
+    .select({ id: accounts.id })
+    .from(accounts)
+    .innerJoin(projects, eq(projects.accountId, accounts.id))
+    .where(eq(projects.id, projectId))
+    .for("share", { of: accounts });
 }
 
 /** False denotes inapplicable evidence, never a failed durable write. */

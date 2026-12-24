@@ -100,8 +100,11 @@ test("PUB-02 A lost create response, then a merge on GitLab", async ({ page }, i
         const result = required(await state.waitForAttempts(1), "Submitted Result");
         const attempt = required(result.attempts[0], "Submitted attempt");
         let publicationEffectId = "";
+        // A create a busy local lock refused before sending closes its row; the retry opens another.
         const journal = async () =>
-          (await fixture.seeded.client.e2e.inspectPinnedPublication.query(state.owner)).operations;
+          (
+            await fixture.seeded.client.e2e.inspectPinnedPublication.query(state.owner)
+          ).operations.filter((op) => !op.evidence?.knownUnsent);
         let operationId = "";
 
         await test.step("PUB-02-Create-Outcome-Unknown", async () => {
