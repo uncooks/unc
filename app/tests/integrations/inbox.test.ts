@@ -1,3 +1,4 @@
+import { confirmTestAgentDataRemoval } from "../helpers/runtime-fixtures";
 import { barrier } from "../helpers/postgres";
 import { TickWatchdogExpiredError } from "@/server/lib/tick-watchdog";
 import { createDecisionGroupJob } from "@/server/integrations/routing/decision-groups";
@@ -1469,6 +1470,14 @@ describe("channel connection identity", () => {
   });
 });
 
+async function confirmCoordinatorCheckout(taskId: string) {
+  const [owner] = await db
+    .select({ id: agents.id, runtimeId: agents.runtimeId })
+    .from(agents)
+    .where(and(eq(agents.taskId, taskId), eq(agents.wireName, "coordinator")));
+  if (owner?.runtimeId) await confirmTestAgentDataRemoval(db, owner.runtimeId, owner.id);
+}
+
 describe("registered channel destinations", () => {
   const privateDestination = () => ({
     privacy: "private" as const,
@@ -1546,7 +1555,7 @@ describe("registered channel destinations", () => {
       .update(agents)
       .set({ runtimeId: routingRuntimeId })
       .where(eq(agents.id, s.coordinator.id));
-    const closed = await runGuardedTerminalCommand(db, {
+    await runGuardedTerminalCommand(db, {
       taskId: s.taskId,
       commandId: randomUUID(),
       ingress: "browser",
@@ -1557,36 +1566,7 @@ describe("registered channel destinations", () => {
         closure: { outcome: "success", cause: "user" },
       },
     });
-    const [owner] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
-    if (owner?.lastLifecycleEventId && owner.turnIncarnationId && owner.runtimeId) {
-      const previousLifecycleEventId = owner.lastLifecycleEventId;
-      const spawnIncarnationId = owner.turnIncarnationId;
-      const runtimeId = routingRuntimeId;
-      const { appendAndProjectAgentLifecycle } = await import("@/server/lifecycle/projector");
-      await db.transaction((tx) =>
-        appendAndProjectAgentLifecycle(tx, {
-          taskId: s.taskId,
-          agentId: owner.id,
-          previousLifecycleEventId,
-          dedupeKey: `registered-dm-exit:${closed.eventId}`,
-          source: "runtime",
-          payload: {
-            type: "AgentLifecycleExited",
-            agentId: owner.id,
-            runtimeId,
-            executionGeneration: owner.executionGeneration,
-            spawnIncarnationId,
-            exitCode: 0,
-            signal: null,
-            reason: "stopped",
-          },
-        }),
-      );
-    }
-    await db
-      .update(taskEffects)
-      .set({ state: "succeeded" })
-      .where(eq(taskEffects.taskId, s.taskId));
+    await confirmTestAgentDataRemoval(db, routingRuntimeId, s.coordinator.id);
   }
 
   it("persists a private origin's owner and revisions and rejects another member before materialization", async () => {
@@ -3173,10 +3153,7 @@ describe("frozen routing claim profiles", () => {
         closure: { outcome: "success", cause: "user" },
       },
     });
-    await db
-      .update(taskEffects)
-      .set({ state: "succeeded" })
-      .where(eq(taskEffects.taskId, s.taskId));
+    await confirmTestAgentDataRemoval(db, routingRuntimeId, s.coordinator.id);
     expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
     expect((await delivery(first.deliveryId))?.status).toBe("pending");
     await processIntegrationDelivery(db, first.deliveryId ?? "");
@@ -3854,7 +3831,7 @@ describe("terminal routing claim and input fences", () => {
 });
 
 describe("fenced integration reopen", () => {
-  async function closedOwner(branch: "claim" | "resolver") {
+  async function closedOwner(branch: "claim" | "resolver", { removalPending = false } = {}) {
     const { installLegacyTaskStatusPreset } = await import("../helpers/task-state-preset");
     await installLegacyTaskStatusPreset(db, s.taskId, "running");
 
@@ -3936,33 +3913,7 @@ describe("fenced integration reopen", () => {
         closure: { outcome: "success", cause: "user" },
       },
     });
-    const [owner] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
-    if (!owner) throw new Error("Missing owner");
-    const { appendAndProjectAgentLifecycle } = await import("@/server/lifecycle/projector");
-    if (owner.lastLifecycleEventId && owner.turnIncarnationId && owner.runtimeId)
-      await db.transaction((tx) =>
-        appendAndProjectAgentLifecycle(tx, {
-          taskId: s.taskId,
-          agentId: owner.id,
-          previousLifecycleEventId: owner.lastLifecycleEventId,
-          dedupeKey: `integration-test-exit:${closed.eventId}`,
-          source: "runtime",
-          payload: {
-            type: "AgentLifecycleExited",
-            agentId: owner.id,
-            runtimeId: routingRuntimeId,
-            executionGeneration: owner.executionGeneration,
-            spawnIncarnationId: owner.turnIncarnationId ?? "",
-            exitCode: 0,
-            signal: null,
-            reason: "stopped",
-          },
-        }),
-      );
-    await db
-      .update(taskEffects)
-      .set({ state: "succeeded" })
-      .where(eq(taskEffects.taskId, s.taskId));
+    if (!removalPending) await confirmTestAgentDataRemoval(db, routingRuntimeId, s.coordinator.id);
     return closed;
   }
   it.each(["claim", "resolver"] as const)(
@@ -3989,9 +3940,8 @@ describe("fenced integration reopen", () => {
       else expect(await db.select().from(taskSubscriptions)).toHaveLength(0);
     },
   );
-  it("defers blocked cleanup durably and delivers after disposition completes", async () => {
-    await closedOwner("claim");
-    await db.update(taskEffects).set({ state: "pending" }).where(eq(taskEffects.taskId, s.taskId));
+  it("defers while checkout removal is pending and delivers after confirmation", async () => {
+    await closedOwner("claim", { removalPending: true });
     const admitted = await admit(occurrence());
     await processIntegrationDelivery(db, admitted.deliveryId ?? "");
     const deferred = await delivery(admitted.deliveryId);
@@ -4010,10 +3960,7 @@ describe("fenced integration reopen", () => {
       reason: "blocked_pending_disposition",
     });
     expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
-    await db
-      .update(taskEffects)
-      .set({ state: "succeeded" })
-      .where(eq(taskEffects.taskId, s.taskId));
+    await confirmTestAgentDataRemoval(db, routingRuntimeId, s.coordinator.id);
     await db
       .update(integrationInboxDeliveries)
       .set({
@@ -4036,9 +3983,8 @@ describe("fenced integration reopen", () => {
       ),
     ).toHaveLength(1);
   });
-  it("settles exhausted deferred cleanup with its durable refusal reason", async () => {
-    await closedOwner("claim");
-    await db.update(taskEffects).set({ state: "pending" }).where(eq(taskEffects.taskId, s.taskId));
+  it("settles an exhausted delivery with its durable removal deferral reason", async () => {
+    await closedOwner("claim", { removalPending: true });
     const admitted = await admit(occurrence());
     await processIntegrationDelivery(db, admitted.deliveryId ?? "");
     await db
@@ -4699,33 +4645,7 @@ describe("acceptance flows", () => {
         closure: outcome === "error" ? { outcome, cause: "runtime" } : { outcome, cause: "user" },
       },
     });
-    const [owner] = await db
-      .select()
-      .from(agents)
-      .where(and(eq(agents.taskId, taskId), eq(agents.wireName, "coordinator")));
-    if (owner?.lastLifecycleEventId && owner.turnIncarnationId && owner.runtimeId) {
-      const { appendAndProjectAgentLifecycle } = await import("@/server/lifecycle/projector");
-      await db.transaction((tx) =>
-        appendAndProjectAgentLifecycle(tx, {
-          taskId,
-          agentId: owner.id,
-          previousLifecycleEventId: owner.lastLifecycleEventId,
-          dedupeKey: `acceptance-exit:${closed.eventId}`,
-          source: "runtime",
-          payload: {
-            type: "AgentLifecycleExited",
-            agentId: owner.id,
-            runtimeId: owner.runtimeId ?? "",
-            executionGeneration: owner.executionGeneration,
-            spawnIncarnationId: owner.turnIncarnationId ?? "",
-            exitCode: 0,
-            signal: null,
-            reason: "stopped",
-          },
-        }),
-      );
-    }
-    await db.update(taskEffects).set({ state: "succeeded" }).where(eq(taskEffects.taskId, taskId));
+    if (outcome !== "error") await confirmCoordinatorCheckout(taskId);
     return closed;
   }
   async function userReopen(taskId: string, terminalEventId: string) {
@@ -7832,33 +7752,7 @@ describe("acceptance criteria", () => {
       actionOwner: { ownerKind: "task", ownerId: null },
       proposal: { type: "close", fromPhase: state.phase, closure: { outcome, cause: "user" } },
     });
-    const [owner] = await db
-      .select()
-      .from(agents)
-      .where(and(eq(agents.taskId, taskId), eq(agents.wireName, "coordinator")));
-    if (owner?.lastLifecycleEventId && owner.turnIncarnationId && owner.runtimeId) {
-      const { appendAndProjectAgentLifecycle } = await import("@/server/lifecycle/projector");
-      await db.transaction((tx) =>
-        appendAndProjectAgentLifecycle(tx, {
-          taskId,
-          agentId: owner.id,
-          previousLifecycleEventId: owner.lastLifecycleEventId,
-          dedupeKey: `ac-exit:${result.eventId}`,
-          source: "runtime",
-          payload: {
-            type: "AgentLifecycleExited",
-            agentId: owner.id,
-            runtimeId: owner.runtimeId ?? "",
-            executionGeneration: owner.executionGeneration,
-            spawnIncarnationId: owner.turnIncarnationId ?? "",
-            exitCode: 0,
-            signal: null,
-            reason: "stopped",
-          },
-        }),
-      );
-    }
-    await db.update(taskEffects).set({ state: "succeeded" }).where(eq(taskEffects.taskId, taskId));
+    if (outcome !== "error") await confirmCoordinatorCheckout(taskId);
     return result;
   }
   async function pendingFor(deliveryId: string) {
@@ -10450,33 +10344,7 @@ describe("edited input terminal obligations", () => {
         closure: outcome === "error" ? { outcome, cause: "runtime" } : { outcome, cause: "user" },
       },
     });
-    const [owner] = await db
-      .select()
-      .from(agents)
-      .where(and(eq(agents.taskId, taskId), eq(agents.wireName, "coordinator")));
-    if (owner?.lastLifecycleEventId && owner.turnIncarnationId && owner.runtimeId) {
-      const { appendAndProjectAgentLifecycle } = await import("@/server/lifecycle/projector");
-      await db.transaction((tx) =>
-        appendAndProjectAgentLifecycle(tx, {
-          taskId,
-          agentId: owner.id,
-          previousLifecycleEventId: owner.lastLifecycleEventId,
-          dedupeKey: `acceptance-exit:${closed.eventId}`,
-          source: "runtime",
-          payload: {
-            type: "AgentLifecycleExited",
-            agentId: owner.id,
-            runtimeId: owner.runtimeId ?? "",
-            executionGeneration: owner.executionGeneration,
-            spawnIncarnationId: owner.turnIncarnationId ?? "",
-            exitCode: 0,
-            signal: null,
-            reason: "stopped",
-          },
-        }),
-      );
-    }
-    await db.update(taskEffects).set({ state: "succeeded" }).where(eq(taskEffects.taskId, taskId));
+    if (outcome !== "error") await confirmCoordinatorCheckout(taskId);
     return closed;
   }
 
@@ -11158,33 +11026,7 @@ describe("core human document ingress", () => {
           closure: { outcome: "success", cause: "user" },
         },
       });
-      const [owner] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
-      if (owner?.lastLifecycleEventId && owner.turnIncarnationId) {
-        const { appendAndProjectAgentLifecycle } = await import("@/server/lifecycle/projector");
-        await db.transaction((tx) =>
-          appendAndProjectAgentLifecycle(tx, {
-            taskId: s.taskId,
-            agentId: owner.id,
-            previousLifecycleEventId: owner.lastLifecycleEventId,
-            dedupeKey: randomUUID(),
-            source: "runtime",
-            payload: {
-              type: "AgentLifecycleExited",
-              agentId: owner.id,
-              runtimeId: routingRuntimeId,
-              executionGeneration: owner.executionGeneration,
-              spawnIncarnationId: owner.turnIncarnationId ?? "",
-              exitCode: 0,
-              signal: null,
-              reason: "stopped",
-            },
-          }),
-        );
-      }
-      await db
-        .update(taskEffects)
-        .set({ state: "succeeded" })
-        .where(eq(taskEffects.taskId, s.taskId));
+      await confirmTestAgentDataRemoval(db, routingRuntimeId, s.coordinator.id);
       const input = human(`Reopen and read ${doc.wire}${exact ? "-1" : ""}`);
       input.payload = { taskId: s.taskId };
       const result = await admitAndProcessNow(input);

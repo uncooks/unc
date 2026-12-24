@@ -1,3 +1,4 @@
+import { confirmTestAgentDataRemoval } from "../helpers/runtime-fixtures";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import {
   HOST_RUNTIME_CAPABILITIES,
@@ -125,7 +126,7 @@ import {
 } from "@/server/engine/review";
 import { spawnCoordinatorAndDeliverTask } from "@/server/engine/scheduled-dispatch";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
-import { cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
+import { removalPending } from "@/server/engine/agent-data-removal";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { projectRouter } from "@/server/trpc/routers/project";
 import { roleRouter } from "@/server/trpc/routers/role";
@@ -640,7 +641,7 @@ describe("scoped advisory execution selection", () => {
   });
 
   it.each(["finite", "conversational"] as const)(
-    "%s closed legacy target does not respawn without a canonical follow-up owner",
+    "%s closed legacy target does not respawn while its checkout removal is pending",
     async (lifecycle) => {
       const { db, pglite } = await createTestDatabase();
       try {
@@ -678,7 +679,9 @@ describe("scoped advisory execution selection", () => {
           commandId: `test:close:${s.taskId}`,
           ingress: "scheduler",
         });
-        await cleanupTaskWorktrees(db, s.taskId, null);
+        expect(await removalPending(db, runtimeId, spawned.id)).toMatchObject({
+          scope: "checkout",
+        });
         await db
           .update(agents)
           .set({ sessionId: "resume-session" })
@@ -699,7 +702,11 @@ describe("scoped advisory execution selection", () => {
               });
 
         if (lifecycle === "conversational") {
-          expect(result).toEqual({ reopened: false, respawned: false });
+          expect(result).toMatchObject({
+            reopened: false,
+            respawned: false,
+            removalWait: { until: expect.any(Date) as Date },
+          });
         } else {
           expect(result).toMatchObject({
             outcome: "blocked_pending_disposition",
@@ -851,12 +858,9 @@ describe("scoped advisory execution selection", () => {
         .where(eq(agents.id, s.coordinator.id));
       const projectCaller = projectRouter.createCaller(ctxFor(db, s));
       await projectCaller.removeLink({ projectId: s.projectId, targetProjectId: targetId });
-      const invalidationCommands = vi
-        .mocked(sendRuntimeCommand)
-        .mock.calls.map(([, command]) => command.type);
-      expect(invalidationCommands).toEqual(
-        expect.arrayContaining(["StopAgent", "RemoveWorktree", "PurgeAgentSession"]),
-      );
+      expect(await removalPending(db, runtimeId, s.coordinator.id)).toMatchObject({
+        scope: "agent",
+      });
       await expect(respawnAgent(db, s.coordinator.id)).rejects.toThrow(
         /scope|link|invalid|unavailable|development task/i,
       );
@@ -876,6 +880,9 @@ describe("scoped advisory execution selection", () => {
       await expect(respawnAgent(db, s.coordinator.id)).rejects.toThrow(/manual|invalid|start/i);
       vi.mocked(sendRuntimeCommand).mockClear();
 
+      await expect(respawnAgent(db, s.coordinator.id, { manual: true })).rejects.toThrow(/removal/);
+      expect(lastSpawnCommand()).toBeUndefined();
+      await confirmTestAgentDataRemoval(db, runtimeId, s.coordinator.id, "agent");
       await respawnAgent(db, s.coordinator.id, { manual: true });
 
       expect(lastSpawnCommand()).toMatchObject({
@@ -938,12 +945,9 @@ describe("scoped advisory execution selection", () => {
       await projectRouter
         .createCaller(ctxFor(db, s))
         .removeLink({ projectId: s.projectId, targetProjectId: targetId });
-      const invalidationCommands = vi
-        .mocked(sendRuntimeCommand)
-        .mock.calls.map(([, command]) => command.type);
-      expect(invalidationCommands).toEqual(
-        expect.arrayContaining(["StopAgent", "RemoveWorktree", "PurgeAgentSession"]),
-      );
+      expect(await removalPending(db, runtimeId, s.coordinator.id)).toMatchObject({
+        scope: "agent",
+      });
       await roleRouter.createCaller(ctxFor(db, s)).update({
         projectId: s.projectId,
         id: s.coordinatorRoleId,
@@ -958,6 +962,9 @@ describe("scoped advisory execution selection", () => {
       });
       vi.mocked(sendRuntimeCommand).mockClear();
 
+      await expect(respawnAgent(db, s.coordinator.id, { manual: true })).rejects.toThrow(/removal/);
+      expect(lastSpawnCommand()).toBeUndefined();
+      await confirmTestAgentDataRemoval(db, runtimeId, s.coordinator.id, "agent");
       await respawnAgent(db, s.coordinator.id, { manual: true });
 
       expect(lastSpawnCommand()).toMatchObject({

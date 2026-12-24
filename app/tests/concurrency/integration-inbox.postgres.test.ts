@@ -1,3 +1,4 @@
+import { confirmTestAgentDataRemoval } from "../helpers/runtime-fixtures";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { attachTestRemote } from "../helpers/postgres-task-state";
@@ -59,7 +60,6 @@ import {
   forgeCiHeadStates,
   taskSubscriptions,
   taskChannels,
-  taskEffects,
   taskInputMailbox,
   pendingAgentInputs,
   integrationInboxDeliveries,
@@ -2471,32 +2471,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     });
   }
   async function finishDisposition(f: Owner) {
-    const [owner] = await seed.db.select().from(agents).where(eq(agents.id, f.coordinator.id));
-    if (!owner) throw new Error("Missing coordinator");
-    if (owner.lastLifecycleEventId && owner.turnIncarnationId)
-      await seed.db.transaction((tx) =>
-        appendAndProjectAgentLifecycle(tx, {
-          taskId: f.taskId,
-          agentId: owner.id,
-          previousLifecycleEventId: owner.lastLifecycleEventId,
-          dedupeKey: `inbox-race-exit:${randomUUID()}`,
-          source: "runtime",
-          payload: {
-            type: "AgentLifecycleExited",
-            agentId: owner.id,
-            runtimeId: f.runtimeId,
-            executionGeneration: owner.executionGeneration,
-            spawnIncarnationId: owner.turnIncarnationId ?? "",
-            exitCode: 0,
-            signal: null,
-            reason: "stopped",
-          },
-        }),
-      );
-    await seed.db
-      .update(taskEffects)
-      .set({ state: "succeeded" })
-      .where(eq(taskEffects.taskId, f.taskId));
+    await confirmTestAgentDataRemoval(seed.db, f.runtimeId, f.coordinator.id);
   }
   async function admitOwner(f: Owner) {
     const a = await seed.db.transaction((tx) => admitPreparedInboxOccurrence(tx, f.occurrence()));
