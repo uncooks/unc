@@ -1,9 +1,6 @@
 import { carryMail } from "@/server/integrations/routing/owed-input";
 import { executionGitRepository } from "@/server/git/verified-repository-owner";
-import {
-  EXECUTION_REPO_INVALIDATED,
-  readInvalidatedSessionOwner,
-} from "@/server/engine/agent-execution-repo";
+import { EXECUTION_REPO_INVALIDATED } from "@/server/engine/agent-execution-repo";
 import { purgeRepository, type SessionPurgeOwner } from "@/server/engine/session-purge-owner";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -1101,6 +1098,7 @@ async function runGuardedTerminalCommandInTransaction(
     const sessionOwners: SessionPurgeOwner[] = [];
     if (input.cleanup.purgeSessions) {
       for (const agent of cleanupOwners) {
+        if (agent.errorType === EXECUTION_REPO_INVALIDATED) continue;
         if (
           agent.runtimeId === null &&
           agent.worktreePath === "" &&
@@ -1114,20 +1112,11 @@ async function runGuardedTerminalCommandInTransaction(
           worktreePath: agent.worktreePath,
           ...purgeRepository(agent.executionRepo),
         };
-        if (agent.errorType === EXECUTION_REPO_INVALIDATED) {
-          const invalidated = await readInvalidatedSessionOwner(tx, {
-            ...agent,
-            taskId: task.id,
-            turnIncarnationId: agent.spawnIncarnationId,
-          });
-          sessionOwners.push(invalidated?.owner ?? address);
-        } else {
-          sessionOwners.push({
-            ...address,
-            executionGeneration: agent.executionGeneration,
-            spawnIncarnationId: agent.spawnIncarnationId,
-          });
-        }
+        sessionOwners.push({
+          ...address,
+          executionGeneration: agent.executionGeneration,
+          spawnIncarnationId: agent.spawnIncarnationId,
+        });
       }
     }
     effects = [

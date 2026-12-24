@@ -54,7 +54,6 @@ import { publishInsertedTaskEvent, insertTaskEventRowIfAbsent } from "@/server/e
 import {
   armAgentSpawnRepairInTransaction,
   invalidatedStartTarget,
-  INVALIDATION_CLEANUP_GUIDANCE,
   clearErrorOccurrenceForManualStart,
   dispatchManualAgentSpawnEffect,
   publishArmedAgentSpawnRepair,
@@ -71,10 +70,7 @@ import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import { commitOptionalTaskCardMutation } from "@/server/task-state/card-publication";
 import { armLifecycleEffects, preallocateEffectIntents } from "@/server/task-state/effects/arm";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
-import {
-  EXECUTION_REPO_INVALIDATED,
-  driveInvalidatedStartCleanup,
-} from "@/server/engine/agent-execution-repo";
+import { EXECUTION_REPO_INVALIDATED } from "@/server/engine/agent-execution-repo";
 import {
   lockReplacementStartFailureParentRows,
   type ReplacementStartFailureParentLocks,
@@ -526,12 +522,7 @@ export async function requestBrowserAgentRespawn(
         "Manual replacement requires an exact process incarnation",
       );
     }
-    if (agent.errorType === EXECUTION_REPO_INVALIDATED && agent.turnIncarnationId === null) {
-      throw new BrowserAgentActionStateError(
-        "Execution cleanup lacks exact incarnation authority. " + INVALIDATION_CLEANUP_GUIDANCE,
-      );
-    }
-    let wakeCleanup: typeof agents.$inferSelect | undefined;
+    let wakeReplacement: typeof agents.$inferSelect | undefined;
     if (state.phase === "assess" && state.assessMode === "dormant" && task.workflowId !== null) {
       const [coordinator] = await tx
         .select()
@@ -547,15 +538,17 @@ export async function requestBrowserAgentRespawn(
           );
         if (
           !coordinator.runtimeId ||
-          !coordinator.turnIncarnationId ||
           coordinator.pid !== null ||
           coordinator.state !== "errored" ||
           agent.pid !== null
         )
-          throw new BrowserAgentActionStateError(
-            "Execution cleanup requires the exact stopped owner. " + INVALIDATION_CLEANUP_GUIDANCE,
-          );
-        wakeCleanup = coordinator;
+          throw new BrowserAgentActionStateError("Starting requires the exact stopped coordinator");
+        const decision = await agentDataLaunchDecision(tx, coordinator.runtimeId, coordinator.id);
+        if (decision.kind !== "clear")
+          return {
+            removalWait: decision.kind === "failed" ? decision.error : REMOVAL_WAIT_MESSAGE,
+          };
+        wakeReplacement = coordinator;
       }
     }
     const invalidated = agent.errorType === EXECUTION_REPO_INVALIDATED;
@@ -564,10 +557,10 @@ export async function requestBrowserAgentRespawn(
     if (invalidated && (!agent.runtimeId || agent.pid !== null))
       throw new BrowserAgentActionStateError("Execution cleanup requires the exact stopped owner");
     const replacement = invalidated ? await invalidatedStartTarget(tx, task, agent) : null;
-    const wakeTarget = wakeCleanup
-      ? wakeCleanup.id === agent.id
+    const wakeTarget = wakeReplacement
+      ? wakeReplacement.id === agent.id
         ? replacement
-        : await invalidatedStartTarget(tx, task, wakeCleanup)
+        : await invalidatedStartTarget(tx, task, wakeReplacement)
       : null;
     const exactFirstStart =
       agent.runtimeId !== null && agent.turnIncarnationId !== null
@@ -656,7 +649,7 @@ export async function requestBrowserAgentRespawn(
         recipient: task,
         manualInvalidationBinding: wakeTarget?.binding,
       });
-      if (wakeCleanup && (wake.wakeOwnerAgentId !== wakeCleanup.id || !wake.attemptId))
+      if (wakeReplacement && (wake.wakeOwnerAgentId !== wakeReplacement.id || !wake.attemptId))
         throw new BrowserAgentActionConflictError("Dormant coordinator owner changed");
       dormantWake = wake.resumed;
       wakeOwnerAgentId = wake.wakeOwnerAgentId;
@@ -712,7 +705,7 @@ export async function requestBrowserAgentRespawn(
         executionGeneration: agent.executionGeneration,
         restartBudget: "manual_reset",
         ...(replacement ? { invalidationBinding: replacement.binding } : {}),
-        ...(wakeCleanup && wakeAttemptId ? { coordinatorWakeId: wakeAttemptId } : {}),
+        ...(wakeReplacement && wakeAttemptId ? { coordinatorWakeId: wakeAttemptId } : {}),
         ...(continueTurn ? { continueTurn: true as const } : {}),
       });
       if (!armed) throw new BrowserAgentActionConflictError("Agent process owner changed");
@@ -824,8 +817,6 @@ export async function requestBrowserAgentRespawn(
     return {
       replayed: false as const,
       armed,
-      wakeCleanup,
-      invalidatedOwner: invalidated ? agent : null,
       replacementStopId,
       restartLossId,
       resetEvent,
@@ -857,7 +848,6 @@ export async function requestBrowserAgentRespawn(
       if (admitted.dormantWake) {
         await ensurePendingInputsDrainableForTask(db, input.taskId);
       } else if (admitted.wakeAttemptId !== null && admitted.wakeOwnerAgentId !== null) {
-        if (admitted.wakeCleanup) await driveInvalidatedStartCleanup(db, admitted.wakeCleanup);
         await dispatchDormantWakeRepair(db, {
           taskId: input.taskId,
           agentId: admitted.wakeOwnerAgentId,
@@ -867,8 +857,6 @@ export async function requestBrowserAgentRespawn(
       if (admitted.armed) {
         await publishArmedAgentSpawnRepair(db, admitted.armed);
         try {
-          if (admitted.invalidatedOwner)
-            await driveInvalidatedStartCleanup(db, admitted.invalidatedOwner);
           await dispatchManualAgentSpawnEffect(
             db,
             {

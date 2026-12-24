@@ -206,7 +206,6 @@ describePostgres("ActiveAgents bounded task-local persistence", () => {
       runtimeId,
       signal,
       authority: sessionAuthority(runtimeId, connectionId, 1),
-      refireExecutionInvalidationFence: () => Promise.resolve(),
     };
 
     await reconcileActiveAgents(seeder.db, input);
@@ -370,7 +369,6 @@ describePostgres("ActiveAgents bounded task-local persistence", () => {
       runtimeId,
       signal,
       authority: sessionAuthority(runtimeId, connectionId, 1),
-      refireExecutionInvalidationFence: () => Promise.resolve(),
     });
 
     expect(admitted).toBe(false);

@@ -449,7 +449,6 @@ describePostgres("invalidation StopAgent proof under concurrent exit and reconne
           ],
           session.connectionId,
         ),
-        refireExecutionInvalidationFence: () => Promise.resolve(),
       });
     const listing = async () =>
       must(

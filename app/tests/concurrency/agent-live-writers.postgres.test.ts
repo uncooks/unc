@@ -572,7 +572,6 @@ describePostgres("production live writers honor process occupancy", () => {
           ),
           authority: sessionAuthority(projection.runtimeId, connectionId, 1),
           isSessionAuthoritative: () => true,
-          refireExecutionInvalidationFence: () => Promise.resolve(),
         }),
       ),
     ).resolves.toMatchObject({ accepted: true, skippedTaskIds: [] });

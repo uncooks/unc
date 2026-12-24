@@ -8,7 +8,7 @@ import { requestDispatch } from "@/server/scheduler/wakeups";
 import type { Tx } from "@/server/task-state/tx";
 
 type RemovalRow = typeof agentDataRemovals.$inferSelect;
-type RemovalRequest = Pick<RemovalRow, "agentId" | "runtimeId" | "scope">;
+export type RemovalRequest = Pick<RemovalRow, "agentId" | "runtimeId" | "scope">;
 const REMOVAL_PRIORITY_INTERVAL_SECONDS = 60;
 export const AGENT_DATA_REMOVAL_FAILURE_CODE = "agent_data_removal_failed";
 export const REMOVAL_WAIT_MESSAGE = "Agent data removal is pending; try again";

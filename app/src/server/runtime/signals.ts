@@ -261,9 +261,7 @@ import { CLEARED_RETRY_MARKER, isRetiredAgent } from "@/server/db/lifecycle";
 import { retryMarkerAfterProcessLoss } from "@/server/db/agent-retry";
 import {
   EXECUTION_REPO_INVALIDATED,
-  ensureExecutionInvalidationTeardown,
   executionRepoIsReadOnly,
-  type ExecutionInvalidationLiveWitness,
 } from "@/server/engine/agent-execution-repo";
 import type { WireSignal } from "@/server/db/json-types";
 import type { RuntimeSignal } from "@/server/runtime/protocol";
@@ -530,155 +528,6 @@ export const RUNTIME_SIGNAL_AUTHORITY_CLASSIFICATION = {
   GitPushSshPermissionRequested: "fenced",
   RepoFetchDue: "fenced",
 } as const satisfies Record<RuntimeSignal["type"], RuntimeSignalAuthorityClassification>;
-
-/**
- * Reassert the durable repository-invalidation fence and tear down any process that survived it.
- *
- * Two DIFFERENT generations are in play and conflating them is silent failure.
- *
- * The durable repair below CASes on the ROW's generation: it is a pure function
- * of the row's own marker, so it must claim exactly the row it read.
- *
- * The teardown commands are fenced on the generation of the process actually
- * ALIVE, which is not always the row's. Invalidation bumps the row to N+1 while
- * a supervisor that spawned at N keeps running and never learns about the bump.
- * Addressing that process as N+1 fails twice over: the runtime rejects the
- * StopAgent outright (`runtime/src/engine/mod.rs:1407`), and the follow-up
- * RemoveWorktree is then refused too, because the agent is still live
- * (`mod.rs:1580`). The row would read repaired while nothing was torn down.
- * `invalidateAgentExecutionTargets` and `verifySpawnExecutionGeneration`
- * (engine/agent-execution-repo.ts) already fence their own teardown on the
- * pre-bump generation for this reason; so does the `ActiveAgents`
- * stale-generation branch below, which uses the snapshot's generation.
- *
- * The default keeps the callers that DO observe the post-bump generation — the
- * `ActiveAgents` present-at-fenced-generation and absent-from-snapshot arms —
- * unchanged.
- */
-async function refireExecutionInvalidationFence(
-  db: ReturnType<typeof getDb>,
-  agent: typeof agents.$inferSelect,
-  _worktreePath = agent.worktreePath,
-  _teardownGeneration = agent.executionGeneration,
-  authority?: SessionAuthority,
-  deferRuntimeEffect?: (effect: () => Promise<void>) => void,
-  liveWitness?: ExecutionInvalidationLiveWitness,
-): Promise<void> {
-  if (liveWitness && !authority) return;
-  // Fence the durable repair as one short write. Do not hold the authority
-  // lock while awaiting runtime commands: dispatch has its own synchronous
-  // session fence, and a replacement handshake must remain able to proceed.
-  const repairInTransaction = async (writer: Tx) => {
-    const [task] = await writer
-      .select({ id: tasks.id })
-      .from(tasks)
-      .where(eq(tasks.id, agent.taskId))
-      .for(TASK_ROW_LOCK)
-      .limit(1);
-    const [state] = await writer
-      .select({ taskId: taskStates.taskId })
-      .from(taskStates)
-      .where(eq(taskStates.taskId, agent.taskId))
-      .for("update")
-      .limit(1);
-    const [current] = await writer
-      .select()
-      .from(agents)
-      .where(
-        and(
-          eq(agents.id, agent.id),
-          eq(agents.taskId, agent.taskId),
-          eq(agents.errorType, EXECUTION_REPO_INVALIDATED),
-          eq(agents.executionGeneration, agent.executionGeneration),
-        ),
-      )
-      .for("update")
-      .limit(1);
-    if (task === undefined || state === undefined || current === undefined) return undefined;
-    const stoppedAt = new Date();
-    const transition = await mutateRelationalTaskPresentationInTransaction(
-      writer,
-      {
-        taskId: agent.taskId,
-        commandId: `execution-invalidation-refire:${String(agent.id)}:${String(agent.executionGeneration)}`,
-        kind: "recompute_projections",
-        ingress: "runtime_signal",
-        payloadHash: hashTaskStatePayload({
-          agentId: agent.id,
-          executionGeneration: agent.executionGeneration,
-          errorType: EXECUTION_REPO_INVALIDATED,
-        }),
-      },
-      serializeProjectionMutationInput({
-        ownerMutations: [
-          {
-            ownerKind: "agent",
-            ownerId: agent.id,
-            expected: {
-              state: current.state,
-              pid: current.pid,
-              errorType: EXECUTION_REPO_INVALIDATED,
-              executionGeneration: current.executionGeneration,
-              intentionalStopAt: current.intentionalStopAt,
-              stopReason: current.stopReason,
-            },
-            changes: {
-              state: "errored",
-              pid: null,
-              errorType: EXECUTION_REPO_INVALIDATED,
-              executionGeneration: current.executionGeneration,
-              intentionalStopAt: current.intentionalStopAt ?? stoppedAt,
-              stopReason: EXECUTION_REPO_INVALIDATED,
-            },
-          },
-        ],
-      }),
-    );
-    const [updated] = await writer
-      .select()
-      .from(agents)
-      .where(
-        and(
-          eq(agents.id, agent.id),
-          eq(agents.errorType, EXECUTION_REPO_INVALIDATED),
-          eq(agents.executionGeneration, agent.executionGeneration),
-        ),
-      )
-      .limit(1);
-    return updated === undefined ? undefined : { current: updated, transition };
-  };
-  const repair = (writer: AppDbOrTx) => {
-    if ("$client" in writer) return writer.transaction(repairInTransaction);
-    return repairInTransaction(writer);
-  };
-  const fenced = authority ? await authority.runFenced(db, repair) : await repair(db);
-  if (!fenced) return;
-  const teardown = async () => {
-    if (!fenced.transition.replayed) {
-      await publishCommittedTaskMutationWithoutPreImage(deferRuntimeEffect ? getDb() : db, {
-        taskId: fenced.current.taskId,
-        signals: [{ tag: "agentChanged" }, { tag: "taskChanged" }],
-      });
-    }
-    // `db` is the receipt transaction when this repair was classified inside
-    // handleRuntimeSignalCore. Deferred effects run only after that transaction
-    // commits, so retaining it here produces a closed-transaction handle and
-    // strands the durable stop until another sweep. Re-enter through the root
-    // database for the post-commit effect pass.
-    const reconciliation =
-      liveWitness && authority ? { witness: liveWitness, authority } : undefined;
-    await ensureExecutionInvalidationTeardown(
-      deferRuntimeEffect ? getDb() : db,
-      fenced.current,
-      reconciliation,
-    );
-  };
-  if (deferRuntimeEffect) {
-    deferRuntimeEffect(teardown);
-    return;
-  }
-  await teardown();
-}
 
 /**
  * Fire-and-forget: stop the preview tunnel for an agent (if any) and clean up
@@ -4746,41 +4595,6 @@ async function handleRuntimeSignalCore(
           }
         }
         if (owned.length === 0) {
-          // Off-generation, so it supplies no data. It is still evidence that a
-          // process for this id is alive on this runtime at the generation it
-          // names — and on a row bearing the durable repository-invalidation
-          // marker, that is enough to re-assert the fence and retry teardown.
-          //
-          // The durable write is a pure function of the row (refire CASes on
-          // the row's OWN generation and its own marker), so nothing from this
-          // signal reaches the row and a row that has since recovered fails
-          // both predicates. Only the teardown commands take the signal's
-          // generation, because that is the incarnation proven alive.
-          //
-          // Strictly older only: a report from a generation the row has not
-          // reached is not evidence about anything we may stop.
-          if (signal.type === "AgentStateChanged") {
-            const [stale] = await db
-              .select()
-              .from(agents)
-              .where(and(eq(agents.id, scopedAgentId), eq(agents.runtimeId, runtimeId)))
-              .limit(1);
-            if (
-              stale?.errorType === EXECUTION_REPO_INVALIDATED &&
-              stale.executionGeneration > generation
-            ) {
-              await refireExecutionInvalidationFence(
-                db,
-                stale,
-                stale.worktreePath,
-                generation,
-                authority,
-                deferRuntimeEffect,
-              );
-            }
-          }
-          // Unconditional: falling through would only be rejected a second time
-          // by the case-local generation fence in `AgentStateChanged`.
           dropAtExecutionFence("execution_generation_mismatch", scopedAgentId, {
             signal_generation: generation,
           });
@@ -6112,21 +5926,7 @@ async function handleRuntimeSignalCore(
               // The agent row is always fetched in the idle branch — we reuse it for the
               // nudge_loop guard below, avoiding a separate pre-check SELECT.
               const agentRow = [fencedAgent];
-              // Repository invalidation is fenced by its durable error marker,
-              // not by a transient state value. A socket close or out-of-order
-              // signal may have painted the row `unknown`; runtime-reported idle
-              // must still restore `errored` and tear down the surviving process.
-              if (agentRow[0]?.errorType === EXECUTION_REPO_INVALIDATED) {
-                await refireExecutionInvalidationFence(
-                  db,
-                  agentRow[0],
-                  agentRow[0].worktreePath,
-                  agentRow[0].executionGeneration,
-                  authority,
-                  deferRuntimeEffect,
-                );
-                break;
-              }
+              if (fencedAgent.errorType === EXECUTION_REPO_INVALIDATED) break;
               // Loop circuit breaker preservation: if the DB has the agent pinned
               // in nudge_loop-errored, do not let runtime-reported idle overwrite it.
               // Re-fire StopAgent (the process may still be running if the original
@@ -7155,17 +6955,7 @@ async function handleRuntimeSignalCore(
                   break;
                 }
                 const fenced = (await db.select().from(agents).where(generationFence).limit(1))[0];
-                if (fenced?.errorType === EXECUTION_REPO_INVALIDATED) {
-                  await refireExecutionInvalidationFence(
-                    db,
-                    fenced,
-                    fenced.worktreePath,
-                    fenced.executionGeneration,
-                    authority,
-                    deferRuntimeEffect,
-                  );
-                  break;
-                }
+                if (fenced?.errorType === EXECUTION_REPO_INVALIDATED) break;
                 // Each cause names its own stop reason. Sending the loop-budget
                 // string for every blocked transition is how a validator with
                 // `system_input_count = 0` got killed two seconds after spawn.
@@ -8836,21 +8626,6 @@ async function handleRuntimeSignalCore(
             ...(useLegacyPromptAuthority
               ? { isSessionAuthoritative: ctx.isSessionAuthoritative }
               : {}),
-            refireExecutionInvalidationFence: (
-              agent,
-              worktreePath,
-              teardownGeneration,
-              liveWitness,
-            ) =>
-              refireExecutionInvalidationFence(
-                db,
-                agent,
-                worktreePath,
-                teardownGeneration,
-                authority,
-                deferRuntimeEffect,
-                liveWitness,
-              ),
           });
           const execution = signalExecution.getStore();
           if (execution) execution.snapshotAdmission = outcome;

@@ -3883,7 +3883,6 @@ describe("runtime process effect dispatch", () => {
                 ],
             authority.connectionId,
           ),
-          refireExecutionInvalidationFence: () => Promise.resolve(),
         });
         const expectedState = absent ? "unknown" : starting ? "working" : "idle";
         expect(await readOwner()).toMatchObject({

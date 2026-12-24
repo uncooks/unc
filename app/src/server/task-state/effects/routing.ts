@@ -1,4 +1,3 @@
-import { invalidationStopShouldResume } from "./stop-journal";
 import { verifiedGitRepositorySchema } from "@/server/git/verified-repository-owner";
 import { handlePrCloseEffect } from "@/server/engine/results/pr-cleanup";
 import type { ChatFailureNotice, StoredFailureNotice } from "@/server/engine/chat-failure-events";
@@ -258,7 +257,6 @@ export type EffectHandlerResult =
   | { outcome: "not_implemented_in_wave_1" };
 
 export interface EffectHandlerContext {
-  workspaceDeletion?: import("@/server/engine/workspace-deletion").InvalidationOwner;
   sendWitness?: SendWitness;
   db: AppDb;
   now?: Date;
@@ -731,10 +729,10 @@ async function handleDbRepair(
         return deferred ? { outcome: "retry_scheduled" } : { outcome: "lost_lease" };
       }
       switch (recovered) {
-        case "waiting_cleanup":
+        case "waiting_removal":
           return {
             outcome: "waiting",
-            reason: "Waiting for invalidated execution cleanup",
+            reason: "Waiting for agent data removal",
             diagnosticOwner: { agentId: targetAgentId },
           };
         case "retryable_no_runtime":
@@ -1828,21 +1826,6 @@ export const reconcileRuntimeEffectOwner: RuntimeOwnerReconciliationProvider = a
     typeof effect.payload.goalAcceptanceFreezeToken === "string"
       ? effect.payload.goalAcceptanceFreezeToken
       : null;
-  const invalidationCleanup =
-    effect.effectKind === "runtime_stop" &&
-    typeof effect.payload === "object" &&
-    effect.payload !== null &&
-    "executionInvalidationCleanup" in effect.payload &&
-    typeof effect.payload.executionInvalidationCleanup === "object" &&
-    effect.payload.executionInvalidationCleanup !== null
-      ? effect.payload.executionInvalidationCleanup
-      : null;
-  const supersedingGeneration =
-    invalidationCleanup !== null &&
-    "supersedingExecutionGeneration" in invalidationCleanup &&
-    typeof invalidationCleanup.supersedingExecutionGeneration === "number"
-      ? invalidationCleanup.supersedingExecutionGeneration
-      : null;
   // A closed owner's teardown owns the frozen execution even if this recycle
   // lost its lease after send. Supersession needs no recycle continuation.
   if (
@@ -1925,18 +1908,6 @@ export const reconcileRuntimeEffectOwner: RuntimeOwnerReconciliationProvider = a
             : { spawnIncarnationId: owner.turnIncarnationId }),
           ...(effect.turnEpoch === null ? {} : { turnEpoch: owner.turnEpoch }),
         };
-  if (
-    supersedingGeneration !== null &&
-    invalidationCleanup !== null &&
-    owner.runtimeId === effect.runtimeId &&
-    owner.executionGeneration === supersedingGeneration &&
-    owner.turnIncarnationId === effect.spawnIncarnationId &&
-    owner.errorType === "execution_repo_invalidated"
-  ) {
-    return (await invalidationStopShouldResume(db, effect.id))
-      ? { status: "confirmed_continuation", expected, observed, checkedAgainstPersistedOwner: true }
-      : { status: "unavailable" };
-  }
   if (
     owner.runtimeId !== effect.runtimeId ||
     owner.executionGeneration !== effect.executionGeneration ||

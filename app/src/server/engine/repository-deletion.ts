@@ -2,7 +2,6 @@ import type { AppDb } from "@/server/db/client";
 import {
   adoptRepositoryHooks,
   claimRepositoryWork,
-  driveLinkedCleanup,
   repositoryWorkSettled,
   hasStagedMutation,
 } from "./deletion-work";
@@ -12,10 +11,9 @@ import {
   settleReplies,
   pendingReplies,
 } from "../integrations/forge/deletion-replies";
-import { createRemoteDeletion, prefix, type RemoteDeletionOwner } from "./remote-deletion";
+import { createRemoteDeletion, type RemoteDeletionOwner } from "./remote-deletion";
 
 interface Work {
-  linked: Awaited<ReturnType<typeof claimRepositoryWork>>;
   replies: Awaited<ReturnType<typeof claimReplies>>;
 }
 type Proof = Awaited<ReturnType<typeof readReply>>[];
@@ -24,11 +22,10 @@ export function repositoryDeletionOwner(db: AppDb): RemoteDeletionOwner<Work, Pr
     pending: hasStagedMutation,
     adopt: adoptRepositoryHooks,
     async claim(tx, claim) {
-      const linked = await claimRepositoryWork(tx, claim);
-      return { linked, replies: await claimReplies(tx, claim) };
+      await claimRepositoryWork(tx, claim);
+      return { replies: await claimReplies(tx, claim) };
     },
-    async reconcile(claim, { linked, replies }) {
-      await driveLinkedCleanup(db, linked, (tx) => prefix(tx, claim), claim);
+    reconcile(claim, { replies }) {
       return Promise.all(replies.map((row) => readReply(db, claim, row)));
     },
     async settle(tx, claim, { replies }, proofs) {

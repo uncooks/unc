@@ -1763,7 +1763,6 @@ describe("idle-agent-fork-wake", () => {
             runtimeId: s.runtimeId,
             signal: snapshot,
             authority: sessionAuthority(s.runtimeId, `test:${s.runtimeId}`, 1),
-            refireExecutionInvalidationFence: () => Promise.resolve(),
           });
           await rejectForkContextsForRuntime(db, s.runtimeId);
           await continuation;

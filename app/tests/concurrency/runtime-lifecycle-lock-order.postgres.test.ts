@@ -750,7 +750,6 @@ describePostgres("runtime lifecycle lock order", () => {
           runtimeId: f.runtimeId,
           authority: f.authority,
           signal: snapshot(),
-          refireExecutionInvalidationFence: () => Promise.resolve(),
         });
       const firstOp =
         first === "pause"
@@ -896,7 +895,6 @@ describePostgres("runtime lifecycle lock order", () => {
         f.authority.connectionId,
         { streamEpoch: f.streamEpoch, stateSequenceHighWater: 2 },
       ),
-      refireExecutionInvalidationFence: () => Promise.resolve(),
     });
     vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
       if (args[1].type === "StopAgent") {
@@ -1115,7 +1113,6 @@ describePostgres("runtime lifecycle lock order", () => {
             t.authority.connectionId,
             { streamEpoch: t.streamEpoch, stateSequenceHighWater: 0 },
           ),
-          refireExecutionInvalidationFence: () => Promise.resolve(),
         });
       const firstOp = firstWriter === "nudge" ? t.nudge(gate.db) : reconcile(gate.db);
       const firstSettled = Promise.allSettled([firstOp]);

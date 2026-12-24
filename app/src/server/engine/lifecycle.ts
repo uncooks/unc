@@ -255,7 +255,6 @@ import {
   failSpawnExecutionGeneration,
   insertSpawnFailureMarkerEvent,
   parkUnsentSpawnExecutionGeneration,
-  requireExecutionInvalidationTeardown,
   resolveNewAgentExecutionTarget,
   resolveStoredAgentExecutionTarget,
   assertSpawnGitExecution,
@@ -5266,7 +5265,7 @@ export async function respawnAgent(
 
   const loadPreparation = async (reader: AppDb, startingAgent: typeof agents.$inferSelect) => {
     const db = reader;
-    let agent = startingAgent;
+    const agent = startingAgent;
     const project = snapshot.project;
     if (!project) throw new McpToolError("project not found");
 
@@ -5290,7 +5289,15 @@ export async function respawnAgent(
         );
       if (agent.executionRepo?.kind === "git" && agent.executionRepo.legacyPark) throw err;
       if (!opts?.manual || !(err instanceof ExecutionRepoUnavailableError)) throw err;
-      agent = await requireExecutionInvalidationTeardown(db, agent);
+      if (agent.errorType !== EXECUTION_REPO_INVALIDATED || agent.pid !== null) throw err;
+      const runtimeId = agent.runtimeId;
+      if (runtimeId !== null) {
+        const removal = await db.transaction((tx) =>
+          agentDataLaunchDecision(tx, runtimeId, agent.id),
+        );
+        if (removal.kind !== "clear")
+          throw new AgentDataRemovalPendingError(removal.kind === "failed" ? removal.error : null);
+      }
       executionTarget = await resolveNewAgentExecutionTarget(
         db,
         project.id,

@@ -1,3 +1,5 @@
+import { agentDataLaunchDecision } from "./agent-data-removal";
+import { agentDataResetValues } from "./agent-data-removal-settlement";
 import { legacyParkedResume, wakeIncarnation } from "./legacy-park";
 import { EXECUTION_REPO_INVALIDATED } from "./agent-execution-repo";
 import { isSpawnFailureFence } from "@/lib/agent-error-kind";
@@ -936,7 +938,7 @@ export async function recoverDormantConversationWake(
   | "settled_without_wake"
   | "lost_lease"
   | "already_converged"
-  | "waiting_cleanup"
+  | "waiting_removal"
   | "retryable_no_runtime"
   | "retryable_inadmissible"
   | { refused: string }
@@ -1085,10 +1087,14 @@ export async function recoverDormantConversationWake(
     if (!agent || agent.executionGeneration !== identity.executionGeneration)
       return { kind: "obsolete" } as const;
     if (binding) {
+      if (agent.runtimeId !== null) {
+        const removal = await agentDataLaunchDecision(tx, agent.runtimeId, agent.id);
+        if (removal.kind === "failed") return { kind: "refused", reason: removal.error } as const;
+        if (removal.kind === "wait") return { kind: "removal" } as const;
+      }
       if (!lockedTask || !(await ownsBoundRepair(tx))) return { kind: "lost" } as const;
       const check = await checkInvalidatedCoordinator(tx, lockedTask, agent, binding);
       if (check.outcome === "refused") return { kind: "refused", reason: check.reason } as const;
-      if (check.outcome === "retryable") return { kind: "cleanup" } as const;
     } else if (agent.errorType === EXECUTION_REPO_INVALIDATED) return { kind: "obsolete" } as const;
     if (isSpawnFailureFence(agent.errorType)) return { kind: "obsolete" } as const;
     // If the exit beat this attempt's handoff, retry from the stopped owner.
@@ -1120,7 +1126,7 @@ export async function recoverDormantConversationWake(
   });
   if (prepared.kind === "refused") return { refused: prepared.reason };
   if (prepared.kind === "lost") return "lost_lease";
-  if (prepared.kind === "cleanup") return "waiting_cleanup";
+  if (prepared.kind === "removal") return "waiting_removal";
   if (prepared.kind === "no_demand") return prepared.outcome;
   if (prepared.kind === "obsolete") return "already_converged";
   if (prepared.kind === "blocked") return "retryable_inadmissible";
@@ -1332,6 +1338,7 @@ export async function recoverDormantConversationWake(
               ...(park ? { executionRepo: park } : {}),
               ...(replacement
                 ? {
+                    ...agentDataResetValues("agent", replacement.snapshot),
                     executionRepo: replacement.snapshot,
                     executionProjectId: replacement.snapshot.projectId,
                     errorType: null,
