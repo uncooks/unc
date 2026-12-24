@@ -379,13 +379,6 @@ async function ageTask(db: TestDb, taskId: string, days: number): Promise<void> 
   await db.update(tasks).set({ taskDataRetentionDueAt: new Date() }).where(eq(tasks.id, taskId));
 }
 
-function commandCalls(type: string): { runtimeId: string; command: RuntimeCommandBody }[] {
-  return vi
-    .mocked(sendRuntimeCommand)
-    .mock.calls.filter(([, command]) => command.type === type)
-    .map(([runtimeId, command]) => ({ runtimeId, command }));
-}
-
 async function taskRow(db: TestDb, taskId: string): Promise<typeof tasks.$inferSelect | undefined> {
   return (await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1))[0];
 }
@@ -3423,8 +3416,7 @@ describe("drainRetentionJobs — resting conversations", () => {
     expect(await readTaskStatus(db, (await taskRow(db, noMarker.taskId))?.id)).toBe("review");
   });
 
-  // Scratch cleanup uses the frozen execution path and never needs a Git route.
-  it("reaps on a REPO-LESS project, addressing the runtime commands without a repo", async () => {
+  it("records full removal on a repo-less project and keeps shared memory", async () => {
     const s = await scaffoldTask(db, {
       taskStatus: "running",
       withWorker: false,
@@ -3433,23 +3425,14 @@ describe("drainRetentionJobs — resting conversations", () => {
     const memoryId = await addSharedMemory(db, s);
     const execution = await parkConversation(db, s, 100);
 
-    const summary = await drainRetentionJobs(db);
-    await runEffectSweep(db, {
-      lane: "runtime",
-      kinds: ["agent_session_purge", "worktree_cleanup"],
+    expect((await drainRetentionJobs(db)).conversationsReaped).toBe(1);
+    expect(await readTaskStatus(db, s.taskId)).toBe("completed");
+    expect(await removalPending(db, execution.runtimeId, s.coordinator.id)).toMatchObject({
+      scope: "agent",
     });
-
-    expect(summary.conversationsReaped).toBe(1);
-    expect(await readTaskStatus(db, (await taskRow(db, s.taskId))?.id)).toBe("completed");
     expect((await db.select().from(memories).where(eq(memories.id, memoryId)))[0]?.id).toBe(
       memoryId,
     );
-    // No repo on either reclaim command — the runtime reads that as "scratch
-    // workspace", which is exactly where a repo-less agent's cwd and transcript are.
-    expectExactSessionPurges(s.taskId, execution, "scratch");
-    const removals = commandCalls("RemoveWorktree");
-    expect(removals).toHaveLength(execution.executions.length);
-    expect(removals.every((r) => !("repoUrl" in r.command) || !r.command.repoUrl)).toBe(true);
   });
 
   it("never reaps a kind='goal' task, even shaped like a parked conversation", async () => {
@@ -3466,31 +3449,40 @@ describe("drainRetentionJobs — resting conversations", () => {
     expect(await readTaskStatus(db, (await taskRow(db, s.taskId))?.id)).toBe("review");
   });
 
-  it("rolls the claim back when the reclaim throws, so the next run retries", async () => {
-    // A failed reclaim must not leave a `completed` task whose data was never
-    // reclaimed: it would no longer match this pass's `status='review'` predicate
-    // and would be invisible to it forever (and to the archived pass too, when
-    // that project has retention disabled).
+  it("rolls back expiration when removal cannot be recorded and retries", async () => {
     const s = await scaffoldTask(db, { taskStatus: "running", withWorker: false });
     const memoryId = await addSharedMemory(db, s);
-    await parkConversation(db, s, 100);
-    vi.mocked(cleanupTaskWorktrees).mockRejectedValueOnce(new Error("reclaim exploded"));
+    const { runtimeId } = await parkConversation(db, s, 100);
+    try {
+      await db.execute(sql`
+        CREATE FUNCTION fail_removal_insert() RETURNS trigger LANGUAGE plpgsql
+        AS $$ BEGIN RAISE EXCEPTION 'test removal write failure'; END; $$
+      `);
+      await db.execute(sql`
+        CREATE TRIGGER fail_removal_insert BEFORE INSERT ON agent_data_removals
+        FOR EACH ROW EXECUTE FUNCTION fail_removal_insert()
+      `);
+      expect(await drainDueJob(db, "conversation-retention")).toMatchObject({ failed: 1 });
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+        phase: "assess",
+        assessMode: "dormant",
+      });
+      expect(await removalPending(db, runtimeId, s.coordinator.id)).toBeUndefined();
+    } finally {
+      await db.execute(sql`DROP TRIGGER IF EXISTS fail_removal_insert ON agent_data_removals`);
+      await db.execute(sql`DROP FUNCTION IF EXISTS fail_removal_insert()`);
+    }
 
-    const summary = await drainRetentionJobs(db);
-
-    expect(summary.conversationsReaped).toBe(1);
-    const after = await taskRow(db, s.taskId);
-    expect(await readTaskStatus(db, after?.id)).toBe("completed");
-    expect(await readTaskFinishedAt(db, after?.id)).not.toBeNull();
+    const due = must(
+      (await taskRow(db, s.taskId))?.conversationRetentionDueAt,
+      "retention retry deadline",
+    );
+    expect((await drainRetentionJobs(db, due)).conversationsReaped).toBe(1);
+    expect(await readTaskStatus(db, s.taskId)).toBe("completed");
+    expect(await removalPending(db, runtimeId, s.coordinator.id)).toMatchObject({ scope: "agent" });
     expect((await db.select().from(memories).where(eq(memories.id, memoryId)))[0]?.id).toBe(
       memoryId,
     );
-    expect(await db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId))).toEqual(
-      expect.arrayContaining([expect.objectContaining({ effectKind: "worktree_cleanup" })]),
-    );
-    const retry = await drainRetentionJobs(db);
-    expect(retry.conversationsReaped).toBe(0);
-    expect(await readTaskStatus(db, (await taskRow(db, s.taskId))?.id)).toBe("completed");
   });
 
   it("restores the parked state when durable Slack terminal arming fails", async () => {

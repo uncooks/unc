@@ -363,7 +363,7 @@ export async function retireAgent(
   // the second pass catches a spawn that landed during the first stop. Bounded
   // at two — this is a race window, not a fight.
   let stopped = false;
-  const removal = { pending: false };
+  let pendingCleanup = false;
   let live: typeof agents.$inferSelect | undefined;
   // Re-derived at the top of every pass rather than read once: the resurrection
   // this loop exists to catch is a manual Start, which is also the one action
@@ -374,14 +374,16 @@ export async function retireAgent(
   for (let pass = 0; pass < 2; pass++) {
     // A repository-invalidated row retains its marker. Its removal owns the
     // old process, which need not have the incarnation now on the row.
-    removal.pending = false;
+    const pending = new Set<number>();
     const claimIntent = (writer: AppDb, owner: typeof agents.$inferSelect) =>
       claimAgentRowWithFence(writer, {
         agent: owner,
         onClaimed: async (tx, claimed) => {
-          removal.pending =
+          if (
             claimed.runtimeId !== null &&
-            (await removalPending(tx, claimed.runtimeId, claimed.id)) !== undefined;
+            (await removalPending(tx, claimed.runtimeId, claimed.id))
+          )
+            pending.add(claimed.id);
 
           const [role] = claimed.roleId
             ? await tx
@@ -455,13 +457,14 @@ export async function retireAgent(
           return claimIntent(tx, owner);
         })
       : await claimIntent(db, observed);
+    pendingCleanup = pending.has(agent.id);
     const executionInvalidated = claim.invalidated;
     observed = claim.updated ?? claim.observed;
     live = claim.updated ?? live;
     const rid = live?.runtimeId ?? claim.observed.runtimeId ?? agent.runtimeId;
 
     // A normal retirement also stops an in-flight spawn without a pid.
-    if (!executionInvalidated && !removal.pending && rid && isRuntimeConnected(rid)) {
+    if (!executionInvalidated && !pendingCleanup && rid && isRuntimeConnected(rid)) {
       try {
         await executeStopAgent({ ...(live ?? claim.observed), runtimeId: rid });
         stopped = true;
@@ -502,7 +505,7 @@ export async function retireAgent(
     );
   }
 
-  if (!removal.pending && observed.stopReason === RETIRED_STOP_REASON) {
+  if (!pendingCleanup && observed.stopReason === RETIRED_STOP_REASON) {
     await cleanWorkspaceForStoppedAgent(db, observed);
   }
 
@@ -529,7 +532,7 @@ export async function retireAgent(
     signals: [{ tag: "agentChanged" }, { tag: "taskChanged" }],
   });
 
-  return { ...released, pendingRuntimeCleanup: removal.pending };
+  return { ...released, pendingRuntimeCleanup: pendingCleanup };
 }
 
 /**

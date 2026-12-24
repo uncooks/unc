@@ -87,13 +87,13 @@ describe("fenced runtime sweeps", () => {
             taskId: s.taskId,
             roleId: s.coordinatorRoleId,
             runtimeId,
-            state: "unknown",
+            state: "unknown" as const,
             turnIncarnationId: crypto.randomUUID(),
             worktreePath: "",
             branchName: "child",
             wireName: `owner_${String(index + 1)}`,
             instanceIndex: index + 2,
-            agentConfig: { type: "claude", model: "sonnet" },
+            agentConfig: { type: "claude", model: "sonnet" } as const,
           })),
         );
       }
