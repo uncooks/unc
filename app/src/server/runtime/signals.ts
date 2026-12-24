@@ -8761,13 +8761,6 @@ async function handleRuntimeSignalCore(
                     eq(agents.executionGeneration, generation),
                     eq(agents.sessionId, signal.sessionId),
                     eq(agents.sessionProvisional, true),
-                    or(
-                      isNull(agents.runtimeSpawnTerminalIncarnationId),
-                      and(
-                        isNotNull(agents.turnIncarnationId),
-                        sql`${agents.runtimeSpawnTerminalIncarnationId} IS DISTINCT FROM ${signal.spawnIncarnationId ?? null}`,
-                      ),
-                    ),
                   ),
                 ),
             );

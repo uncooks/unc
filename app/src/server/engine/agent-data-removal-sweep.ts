@@ -75,6 +75,10 @@ export async function sweepRuntimeAgentData(
       );
     });
   }
+  if (page && page.next !== null && cursor) {
+    cursor.after = page.next;
+    return true;
+  }
   await cleanRetiredRuntimeWorkspaces(db, runtimeId, {
     authority,
     admission,
@@ -90,8 +94,7 @@ export async function sweepRuntimeAgentData(
       throw error;
     warn(runtimeId, "branch pruning failed", error instanceof Error ? error : String(error));
   }
-  if (cursor) cursor.after = page?.next ?? null;
-  if (page && page.next !== null && cursor) return true;
+  if (cursor) cursor.after = null;
   const finishedAt = await opts.now();
   await writer.transaction(async (tx) => {
     await tx

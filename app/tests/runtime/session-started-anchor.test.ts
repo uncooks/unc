@@ -153,7 +153,7 @@ describe("SessionStarted → sessionStartedAt", () => {
     }
   });
 
-  it("uses the checkout-removal ACK before session signals and fences the ended run", async () => {
+  it("promotes the retained checkout session without restoring the ended run", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const accountId = crypto.randomUUID();
@@ -202,16 +202,20 @@ describe("SessionStarted → sessionStartedAt", () => {
         sessionStarted(agentId, "late-session", { replacesSessionId: "ack-session" }),
         fakeCtx(runtimeId),
       );
-      await handleRuntimeSignal(
-        {
-          type: "SessionResumable",
-          agentId: String(agentId),
-          executionGeneration: 0,
-          spawnIncarnationId: TEST_SPAWN_INCARNATION_ID,
-          sessionId: "ack-session",
-        },
-        fakeCtx(runtimeId),
-      );
+      const promote = (sessionId: string) =>
+        handleRuntimeSignal(
+          {
+            type: "SessionResumable",
+            agentId: String(agentId),
+            executionGeneration: 0,
+            spawnIncarnationId: TEST_SPAWN_INCARNATION_ID,
+            sessionId,
+          },
+          fakeCtx(runtimeId),
+        );
+      await promote("another-session");
+      expect((await read())?.sessionProvisional).toBe(true);
+      await promote("ack-session");
       await handleRuntimeSignal(
         {
           type: "AgentSpawned",
@@ -225,7 +229,7 @@ describe("SessionStarted → sessionStartedAt", () => {
       );
       expect(await read()).toMatchObject({
         sessionId: reset?.sessionId,
-        sessionProvisional: reset?.sessionProvisional,
+        sessionProvisional: false,
         sessionStartedAt: reset?.sessionStartedAt,
         turnIncarnationId: null,
         pid: null,

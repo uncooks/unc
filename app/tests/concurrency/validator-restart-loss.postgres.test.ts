@@ -1,3 +1,5 @@
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
+import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
 import { retireAgent } from "@/server/engine/agent-retire";
 import {
   handleRuntimeSignal,
@@ -64,6 +66,7 @@ interface RestartFixture {
   planId: string;
   roundId: string;
   validatorId: number;
+  validatorRoleName: string;
   passA: string;
 }
 
@@ -139,6 +142,7 @@ describePostgres("a validator restart capturing the passes its stopped process o
       planId: submitted.planId,
       roundId: opened.roundId,
       validatorId: validator.agent.id,
+      validatorRoleName: validator.roleName,
       passA: pass.validationId,
     };
   }
@@ -203,6 +207,57 @@ describePostgres("a validator restart capturing the passes its stopped process o
     );
     return Object.fromEntries(rows.map((row) => [row.id, row.status]));
   }
+
+  it("settles the exact removed pass and admits a new validation without a crash", async () => {
+    const f = await fixture();
+    const [before] = await seeder.db.select().from(agents).where(eq(agents.id, f.validatorId));
+    if (!before?.runtimeId) throw new Error("Missing validator runtime");
+    const runtimeId = before.runtimeId;
+    await seeder.db.transaction((tx) =>
+      requestAgentDataRemoval(tx, [
+        {
+          runtimeId,
+          agentId: f.validatorId,
+          scope: "checkout",
+        },
+      ]),
+    );
+    const row = await removalPending(seeder.db, runtimeId, f.validatorId);
+    if (!row) throw new Error("Missing removal");
+    await settleAgentDataRemoval(seeder.db, row, { done: true });
+    const prefix = `validator_restart_loss:${row.id}`;
+    expect(await capturedIds(f, prefix)).toEqual([f.passA]);
+    await settleRepair(f, prefix);
+    expect((await statuses(f.passA, f.passA))[f.passA]).not.toBe("running");
+    const [agent] = await seeder.db.select().from(agents).where(eq(agents.id, f.validatorId));
+    expect(agent).toMatchObject({
+      pid: null,
+      turnIncarnationId: null,
+      restartAttempts: before.restartAttempts,
+      autoStartCount: before.autoStartCount,
+    });
+    await connectTestRuntime(seeder.db, runtimeId);
+    const reopened = await openRound(seeder.db, {
+      target: { kind: "plan", taskId: f.scaffold.taskId, planId: f.planId },
+      requester: {
+        kind: "coordinator",
+        validatorOwnerTaskId: f.scaffold.taskId,
+        requestedByAgentId: f.scaffold.coordinator.id,
+        requesterTaskId: f.scaffold.taskId,
+      },
+      passes: [
+        {
+          roleSlug: f.validatorRoleName,
+          assignment: "Retry the validation",
+          purpose: "fresh",
+        },
+      ],
+      commandId: `round-${ulid()}`,
+    });
+    const next = reopened.validations[0];
+    expect(next?.validationId).not.toBe(f.passA);
+    expect(next?.status).toBe("running");
+  });
 
   it("does not capture a pass committed after the Start", async () => {
     const f = await fixture();

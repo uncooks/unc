@@ -1,3 +1,5 @@
+import { sendAgentDataRemovals } from "@/server/engine/agent-data-removal-dispatch";
+import { claimDueWakeups } from "@/server/scheduler/wakeups";
 import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { fixtureGitProbe, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
@@ -68,7 +70,7 @@ import {
 } from "@/server/engine/spawn-repair";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
-import { deliverOrQueueToAgent } from "@/server/engine/delivery";
+import { dispatchPendingInputsForAgent, deliverOrQueueToAgent } from "@/server/engine/delivery";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { ulid } from "ulid";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
@@ -478,69 +480,220 @@ describePostgres("agent spawn claim uniqueness", () => {
     return { agentId, effect, leaseToken };
   }
 
-  it("an early removal ACK re-arms an unsent start at the same scheduler time", async () => {
+  it.each(["delayed", "older due", "older held"] as const)(
+    "re-arms an unsent start at the same scheduler time (%s removal)",
+    async (backlog) => {
+      const task = await fixture();
+      const request = await leasedRequest(task);
+      const converted = await recoverAgentSpawn(first.db, {
+        taskId: task.taskId,
+        identity: { agentId: request.agentId, executionGeneration: 0 },
+        effect: request.effect,
+      });
+      if (converted.outcome !== "already_settled" || !converted.childEffectId)
+        throw new Error("Missing repair child");
+      const id = converted.childEffectId;
+      const [child] = await first.db.select().from(taskEffects).where(eq(taskEffects.id, id));
+      if (!child?.runtimeId || !child.spawnIncarnationId) throw new Error("Missing child owner");
+      const runtimeId = child.runtimeId;
+      const readOwner = () => first.db.select().from(agents).where(eq(agents.id, request.agentId));
+      const [before] = await readOwner();
+      const now = new Date(Date.now() + 10_000);
+      const retryAt = new Date(now.getTime() + (backlog === "delayed" ? 60 * 60_000 : -1_000));
+      await first.db.transaction(async (tx) => {
+        await tx
+          .select({ id: agents.id })
+          .from(agents)
+          .where(eq(agents.id, request.agentId))
+          .for("update");
+        await requestAgentDataRemoval(tx, [
+          { agentId: request.agentId, runtimeId, scope: "checkout" },
+        ]);
+        await tx
+          .update(agentDataRemovals)
+          .set({ attemptedAt: now, retryAt })
+          .where(eq(agentDataRemovals.agentId, request.agentId));
+      });
+      if (backlog !== "delayed") {
+        const oldest = new Date(now.getTime() - 3_000);
+        if (backlog === "older due") {
+          await first.db.execute(sql`
+          INSERT INTO agent_data_removals (runtime_id,agent_id,scope,created_at,retry_at)
+          SELECT ${runtimeId}, 2000000000 + n, 'agent', ${oldest.toISOString()}::timestamptz, ${oldest.toISOString()}::timestamptz
+          FROM generate_series(1,2000) n
+        `);
+        } else {
+          await first.db.execute(sql`
+          WITH inserted AS (
+            INSERT INTO agents (task_id,runtime_id,role_id,state,agent_config,worktree_path,branch_name,wire_name,instance_index)
+            SELECT a.task_id, a.runtime_id, a.role_id, 'unknown', a.agent_config, '', '', 'held-' || n, n+1
+              FROM agents a CROSS JOIN generate_series(1,250) n WHERE a.id=${request.agentId}
+            RETURNING id,task_id
+          ), forks AS (
+            INSERT INTO fork_spawn_attempts
+              (attempt_id,root_attempt_id,task_id,agent_id,runtime_id,generation,incarnation,repo_expiries,source_session_id,source_agent_id,runtime_command_id,state)
+            SELECT 'held-' || id,'held-' || id,task_id,${request.agentId},${runtimeId},0,gen_random_uuid()::text,'[]', 'source',id,gen_random_uuid()::text,'waiting_slot'
+            FROM inserted
+          )
+          INSERT INTO agent_data_removals (runtime_id,agent_id,scope,created_at,retry_at)
+          SELECT ${runtimeId},id,'agent',${oldest.toISOString()}::timestamptz,${oldest.toISOString()}::timestamptz FROM inserted
+        `);
+        }
+      }
+      const commands = vi.mocked(sendRuntimeCommand);
+      commands.mockClear();
+      await runEffectSweep(first.db, { effectIds: [id], now });
+      const [deferred] = await first.db.select().from(taskEffects).where(eq(taskEffects.id, id));
+      expect(deferred).toMatchObject({
+        state: "pending",
+        attempts: child.attempts,
+        availableAt: backlog === "delayed" ? retryAt : new Date(now.getTime() + 1000),
+        dispatchedAt: null,
+      });
+      expect(
+        commands.mock.calls.filter(([, command]) => command.type === "SpawnAgent"),
+      ).toHaveLength(0);
+      const row = await removalPending(first.db, runtimeId, request.agentId);
+      if (!row) throw new Error("Missing removal");
+      if (backlog === "delayed") {
+        await settleAgentDataRemoval(second.db, row, {
+          done: true,
+          session: { id: "old-run", resumable: true },
+        });
+      } else {
+        expect(row.wanted).toBe(true);
+        const local = {
+          runtimeId,
+          connectionId: "spawn-repair-connection",
+          activeConnectionSeq: 1,
+        };
+        const [service] = await claimDueWakeups(first.db, {
+          lane: "service",
+          now,
+          limit: 1,
+          localSessions: [local],
+        });
+        if (!service) throw new Error("Missing removal service lease");
+        const firstBatch: number[] = [];
+        commands.mockImplementation(async (...args) => {
+          await runSendBoundary(args);
+          const [, command] = args;
+          if (command.type === "RemoveAgent" || command.type === "RemoveCheckout") {
+            firstBatch.push(command.agentId);
+            if (command.agentId === request.agentId) {
+              // Leave the large fixture queued, without running thousands of unrelated removals.
+              await second.db.execute(sql`
+              UPDATE agent_data_removals SET retry_at = ${new Date(now.getTime() + 60_000).toISOString()}::timestamptz
+              WHERE runtime_id = ${runtimeId} AND agent_id <> ${request.agentId}
+            `);
+            }
+            return {
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: "remove",
+              accepted: true,
+              result: { done: true },
+            };
+          }
+          return {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: "spawn",
+            accepted: true,
+          };
+        });
+        await sendAgentDataRemovals(
+          {
+            db: first.db,
+            runtimeId,
+            authority: sessionAuthority(runtimeId, local.connectionId, 1),
+            leaseToken: service.leaseToken,
+            leaseNow: () => now,
+          },
+          (owner, answer) => settleAgentDataRemoval(first.db, owner, answer),
+        );
+        expect(firstBatch).toContain(request.agentId);
+        expect(firstBatch.length).toBeLessThanOrEqual(2);
+      }
+      expect((await readOwner())[0]).toMatchObject({
+        state: before?.state,
+        turnIncarnationId: child.spawnIncarnationId,
+        sessionId: before?.sessionId,
+        worktreePath: "",
+      });
+      const [ready] = await first.db.select().from(taskEffects).where(eq(taskEffects.id, id));
+      expect(ready?.availableAt.getTime()).toBeLessThanOrEqual(now.getTime());
+      await runEffectSweep(first.db, { effectIds: [id], now });
+      expect(
+        commands.mock.calls.filter(([, command]) => command.type === "SpawnAgent"),
+      ).toHaveLength(1);
+    },
+  );
+
+  it("delivers an input unclaimed by removal only once to the successor run", async () => {
     const task = await fixture();
-    const request = await leasedRequest(task);
-    const converted = await recoverAgentSpawn(first.db, {
+    const agentId = task.worker?.id ?? 0;
+    const runtimeId = `spawn-repair-runtime-${String(taskNumber)}`;
+    const predecessor = crypto.randomUUID();
+    const successor = crypto.randomUUID();
+    const inputId = ulid();
+    const oldDelivery = crypto.randomUUID();
+    await first.db
+      .update(agents)
+      .set({
+        runtimeId,
+        state: "working",
+        pid: 432,
+        turnIncarnationId: predecessor,
+      })
+      .where(eq(agents.id, agentId));
+    await first.db.insert(pendingAgentInputs).values({
+      id: inputId,
       taskId: task.taskId,
-      identity: { agentId: request.agentId, executionGeneration: 0 },
-      effect: request.effect,
+      targetAgentId: agentId,
+      payload: "carry forward",
+      kind: "review_notice",
+      dispatchClaimedAt: new Date(),
+      deliveryAttemptId: oldDelivery,
+      sentSpawnIncarnationId: predecessor,
     });
-    if (converted.outcome !== "already_settled" || !converted.childEffectId)
-      throw new Error("Missing repair child");
-    const id = converted.childEffectId;
-    const [child] = await first.db.select().from(taskEffects).where(eq(taskEffects.id, id));
-    if (!child?.runtimeId || !child.spawnIncarnationId) throw new Error("Missing child owner");
-    const runtimeId = child.runtimeId;
-    const readOwner = () => first.db.select().from(agents).where(eq(agents.id, request.agentId));
-    const [before] = await readOwner();
-    const now = new Date(Date.now() + 10_000);
-    const retryAt = new Date(now.getTime() + 60 * 60_000);
-    await first.db.transaction(async (tx) => {
-      await tx
-        .select({ id: agents.id })
-        .from(agents)
-        .where(eq(agents.id, request.agentId))
-        .for("update");
-      await requestAgentDataRemoval(tx, [
-        { agentId: request.agentId, runtimeId, scope: "checkout" },
-      ]);
-      await tx
-        .update(agentDataRemovals)
-        .set({ attemptedAt: now, retryAt })
-        .where(eq(agentDataRemovals.agentId, request.agentId));
+    await first.db.transaction((tx) =>
+      requestAgentDataRemoval(tx, [{ runtimeId, agentId, scope: "checkout" }]),
+    );
+    const removal = await removalPending(first.db, runtimeId, agentId);
+    if (!removal) throw new Error("Missing removal");
+    await settleAgentDataRemoval(second.db, removal, { done: true });
+    const readInput = async () =>
+      (
+        await first.db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, inputId))
+      )[0];
+    expect(await readInput()).toMatchObject({
+      dispatchClaimedAt: null,
+      deliveryAttemptId: null,
+      sentSpawnIncarnationId: null,
     });
+    await first.db
+      .update(agents)
+      .set({
+        state: "idle",
+        pid: 433,
+        turnIncarnationId: successor,
+      })
+      .where(eq(agents.id, agentId));
     const commands = vi.mocked(sendRuntimeCommand);
     commands.mockClear();
-    await runEffectSweep(first.db, { effectIds: [id], now });
-    const [deferred] = await first.db.select().from(taskEffects).where(eq(taskEffects.id, id));
-    expect(deferred).toMatchObject({
-      state: "pending",
-      attempts: child.attempts,
-      availableAt: retryAt,
-      dispatchedAt: null,
-    });
-    expect(commands.mock.calls.filter(([, command]) => command.type === "SpawnAgent")).toHaveLength(
-      0,
-    );
-    const row = await removalPending(first.db, runtimeId, request.agentId);
-    if (!row) throw new Error("Missing removal");
-    await settleAgentDataRemoval(second.db, row, {
-      done: true,
-      session: { id: "old-run", resumable: true },
-    });
-    expect((await readOwner())[0]).toMatchObject({
-      state: before?.state,
-      turnIncarnationId: child.spawnIncarnationId,
-      sessionId: before?.sessionId,
-      worktreePath: "",
-    });
-    const [ready] = await first.db.select().from(taskEffects).where(eq(taskEffects.id, id));
-    expect(ready?.availableAt.getTime()).toBeLessThanOrEqual(now.getTime());
-    await runEffectSweep(first.db, { effectIds: [id], now });
-    expect(commands.mock.calls.filter(([, command]) => command.type === "SpawnAgent")).toHaveLength(
-      1,
-    );
+    const drain = () =>
+      dispatchPendingInputsForAgent(first.db, agentId, { permitSocketAuthorityFallback: true });
+    await drain();
+    await drain();
+    const sent = commands.mock.calls
+      .map(([, command]) => command)
+      .filter((command) => command.type === "SendInput");
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ expectedSpawnIncarnationId: successor });
+    const claimed = await readInput();
+    expect(claimed?.deliveryAttemptId).not.toBe(oldDelivery);
+    expect(claimed?.sentSpawnIncarnationId).toBe(successor);
   });
 
   it("reports a hard removal refusal without charging a send or losing queued input", async () => {

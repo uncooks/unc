@@ -1,5 +1,5 @@
 import { requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
-import { checkRuntimeServiceSafetySql } from "@/server/scheduler/due-work-jobs";
+import { checkRuntimeSafety, checkRuntimeServiceSafetySql } from "@/server/scheduler/due-work-jobs";
 import { runRuntimeServicePass } from "@/server/scheduler/runtime-service-pass";
 import { DEFAULT_POLL_GUARDRAIL_SETTINGS } from "@/lib/guardrails";
 import type { AgentLifecycleEventPayload } from "@/lib/lifecycle-events";
@@ -9,6 +9,7 @@ import {
   pollGuardrailEpisodes,
   runtimes,
   schedulerWakeups,
+  schedulerServiceWakeups,
   taskEffects,
   tasks,
 } from "@/server/db/schema";
@@ -41,6 +42,7 @@ import {
   observeTestDatabase,
   type LoggedQuery,
 } from "../helpers/db";
+import { connectTestRuntime } from "../helpers/runtime-fixtures";
 import { scaffoldTask } from "../helpers/fixtures";
 import { checkedSpyOn, runSendBoundary } from "../helpers/runtime-command-mocks";
 import { NOW, seedSchedulerRuntime } from "../helpers/scheduler-foundation";
@@ -135,9 +137,20 @@ describe("runtime pass SQL clock bindings", () => {
       });
       const cursor = known.coordinator.id;
       const orphan = 990_002;
+      vi.mocked(runtimeHasCapability).mockImplementation(
+        (_, capability) => capability === PRUNE_BRANCHES_CAPABILITY,
+      );
       vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
         await runSendBoundary(args);
         const [, command] = args;
+        if (command.type === "PruneBranches")
+          return {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: "prune-paged",
+            accepted: true,
+            result: { deleted: 0, failed: 0, reposSkipped: 0 },
+          };
         if (command.type !== "ListAgentIds") throw new Error("Unexpected sweep command");
         expect(command.after === null || command.after === cursor).toBe(true);
         return {
@@ -166,6 +179,9 @@ describe("runtime pass SQL clock bindings", () => {
       const page = await runRuntimeServicePass(first, { db, now: () => NOW });
       expect(page).toMatchObject({ more: true, continuation: true, nextDueAt: NOW });
       expect(await db.select().from(agentDataRemovals)).toEqual([]);
+      expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command.type)).toEqual([
+        "ListAgentIds",
+      ]);
       await completeWakeup(db, local.runtimeId, first.leaseToken, {
         ...page,
         lane: "service",
@@ -175,9 +191,19 @@ describe("runtime pass SQL clock bindings", () => {
       expect(await runRuntimeServicePass(await claim(), { db, now: () => NOW })).toMatchObject({
         more: false,
       });
-      expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command)).toEqual([
+      expect(
+        vi
+          .mocked(sendRuntimeCommand)
+          .mock.calls.filter(([, command]) => command.type === "ListAgentIds")
+          .map(([, command]) => command),
+      ).toEqual([
         { type: "ListAgentIds", after: null },
         { type: "ListAgentIds", after: cursor },
+      ]);
+      expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command.type)).toEqual([
+        "ListAgentIds",
+        "ListAgentIds",
+        "PruneBranches",
       ]);
       expect(await db.select().from(agentDataRemovals)).toMatchObject([
         { agentId: orphan, runtimeId: local.runtimeId, scope: "agent" },
@@ -240,6 +266,56 @@ describe("runtime pass SQL clock bindings", () => {
       await destroyTestDatabase(pglite);
     }
   });
+
+  it.each([false, true])(
+    "discovers an unannounced migration row on a connected runtime (sweep disabled=%s)",
+    async (disabled) => {
+      vi.stubEnv("WORKTREE_SWEEP_DISABLED", String(disabled));
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const session = await seedSchedulerRuntime(db, "unannounced-removal", NOW);
+        await db
+          .update(runtimes)
+          .set({ status: "disconnected", worktreeSweepDueAt: new Date(NOW.getTime() + 60_000) })
+          .where(eq(runtimes.id, session.runtimeId));
+        const agentId = 990_004;
+        await db.insert(agentDataRemovals).values({
+          runtimeId: session.runtimeId,
+          agentId,
+          scope: "agent",
+          createdAt: NOW,
+          retryAt: NOW,
+        });
+        expect(await db.select().from(schedulerServiceWakeups)).toEqual([]);
+        const connected = await connectTestRuntime(db, session.runtimeId, { now: NOW });
+        await checkRuntimeSafety(db, session.runtimeId, NOW);
+        const [wake] = await claimDueWakeups(db, {
+          lane: "service",
+          localSessions: [connected],
+          now: NOW,
+          limit: 1,
+        });
+        if (!wake) throw new Error("No service wake for the unannounced removal");
+        vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+          await runSendBoundary(args);
+          return {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: "unannounced-removal",
+            accepted: true,
+            result: { done: true },
+          };
+        });
+        await runRuntimeServicePass(wake, { db, now: () => NOW });
+        expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command)).toEqual([
+          { type: "RemoveAgent", agentId },
+        ]);
+        expect(await db.select().from(agentDataRemovals)).toEqual([]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("re-arms the service lane for a single delayed removal with listing disabled", async () => {
     vi.stubEnv("WORKTREE_SWEEP_DISABLED", "true");
