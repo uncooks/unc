@@ -49,7 +49,7 @@ import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
-import { signUpAndCreateOrganization } from "../helpers/fixtures";
+import { scaffoldTask, signUpAndCreateOrganization } from "../helpers/fixtures";
 import { seedIdleDreamTask } from "../helpers/idle-dream-wake";
 import {
   acceptRuntimeCommand,
@@ -59,6 +59,7 @@ import {
 import { seedSchedulerRuntime } from "../helpers/scheduler-foundation";
 import { projectGitEnvelope as envelopeForProject } from "../helpers/secrets";
 import { currentRuntimeConnectionMock } from "../helpers/runtime-connection-mocks";
+import { createTestRuntime } from "../helpers/runtime-fixtures";
 
 vi.mock("@/server/runtime/connection", { spy: true });
 vi.mock("@/server/runtime/commands", { spy: true });
@@ -1281,6 +1282,43 @@ describe("e2e behavioral scenario fixtures", () => {
       code: "NOT_FOUND",
     });
     expect(await readWakeups()).toEqual(before);
+  });
+
+  it("applies the completed-task removal receipt before clearing the agent's runtime binding", async () => {
+    const { runtimeId } = await createTestRuntime(db, { accountId });
+    const { runtimeId: replacementRuntimeId } = await createTestRuntime(db, { accountId });
+    const f = await scaffoldTask(db, {
+      accountId,
+      userId,
+      taskStatus: "completed",
+      coordinatorState: "unknown",
+      withWorker: false,
+      withRuntime: { coordinatorRuntimeId: runtimeId },
+    });
+    await db
+      .update(agents)
+      .set({ sessionId: "retained-session" })
+      .where(eq(agents.id, f.coordinator.id));
+    await db.insert(agentDataRemovals).values({
+      agentId: f.coordinator.id,
+      runtimeId,
+      scope: "agent",
+    });
+    const owner = { projectId: f.projectId, taskId: f.taskId };
+    await expect(
+      caller.e2e.retireCoordinatorFixture({
+        ...owner,
+        coordinatorAgentId: f.coordinator.id,
+        replacementRuntimeId,
+      }),
+    ).resolves.toMatchObject({ ok: true, retiredAgentIds: [f.coordinator.id] });
+    await expect(
+      caller.e2e.settleTaskAgentDataRemovals({ ...owner, observe: true }),
+    ).resolves.toEqual({ remaining: [] });
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.coordinator.id));
+    expect(agent).toMatchObject({ runtimeId: null, pid: null, worktreePath: "", sessionId: null });
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, f.taskId));
+    expect(task?.runtimeId).toBe(replacementRuntimeId);
   });
 
   it("waits for a rearmed publication retry gate before dispatch and settlement", async () => {
