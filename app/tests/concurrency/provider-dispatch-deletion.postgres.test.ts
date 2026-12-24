@@ -527,7 +527,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
     ["journal secret", "secrets", "scope_id", "integration", "dispatch"],
     ["journal key", "account_keys", "account_id", "account", "dispatch"],
     ["journal remote", "project_git_remotes", "id", "remote", "dispatch"],
-    ["artifact remote", "project_git_remotes", "id", "remote", "dispatch"],
+    ["artifact project", "projects", "id", "project", "dispatch"],
     ["artifact coverage gate", "git coverage", "account", "account", "dispatch"],
     ["journal project timeout", "projects", "id", "project", "dispatch"],
     ["journal task timeout", "tasks", "id", "task", "dispatch"],
@@ -585,6 +585,11 @@ describePostgres("provider dispatch leases and hard deletion", () => {
       clock.sleep.mockImplementation(async (ms) => {
         await advance(ms);
         expect(sent).toEqual(phase === "dispatch" ? [] : ["getPullRequest"]);
+        if (label === "artifact project") {
+          const refused = observed.queries.filter((q) => q.errorCode === "55P03");
+          expect(refused).toHaveLength(1);
+          expect(refused[0]?.sql).toMatch(/from projects\b[\s\S]*for share nowait/i);
+        }
         expect(await s.receipts()).toEqual([]);
         await release();
       });
@@ -621,6 +626,33 @@ describePostgres("provider dispatch leases and hard deletion", () => {
       }
     },
   );
+
+  it("reads artifact Archive status while a webhook writer holds the remote row", async () => {
+    const s = await archiveFixture("artifact", "merged");
+    const clock = useFakeContentionClock();
+    let held = false;
+    const release = async () => {
+      if (!held) return;
+      await second.query("ROLLBACK");
+      held = false;
+    };
+    const sent = stubArchiveStatus(s, { afterRead: release });
+    try {
+      await second.query("BEGIN");
+      held = true;
+      const rows = await second.query("SELECT id FROM project_git_remotes WHERE id=$1 FOR UPDATE", [
+        s.ref.remoteId,
+      ]);
+      expect(rows).toHaveLength(1);
+      await expect(s.archive()).resolves.toMatchObject({ outcome: "success" });
+      expect(clock.sleep).not.toHaveBeenCalled();
+      expect(sent).toEqual(["getPullRequest"]);
+      expect(await s.receipts()).toHaveLength(1);
+    } finally {
+      await release();
+      clock.restore();
+    }
+  });
 
   it("waits behind the external cause gate and clears the failure after sending one Archive read", async () => {
     const s = await archiveFixture();
