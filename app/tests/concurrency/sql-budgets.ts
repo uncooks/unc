@@ -76,7 +76,7 @@ export type AcceptanceFlow =
   | "goalie-accept";
 export type MutationFlow = "approve-plan" | "answer-question" | "start-task";
 export type McpFlow = "ask-agent" | "assign";
-export type ProductFlow = AcceptanceFlow | MutationFlow | McpFlow;
+export type ProductFlow = AcceptanceFlow | MutationFlow | McpFlow | "cancel-task";
 /**
  * `replay`: the warm run's command identity re-sent after settlement.
  * `retry`: the same authenticated MCP invocation is re-sent after settlement;
@@ -98,6 +98,7 @@ export type ProductCheckpoint =
   | "admission"
   | "accepted"
   | "memoryApply"
+  | "removalService"
   | "frame"
   | "response"
   | "settled"
@@ -410,27 +411,27 @@ export const SQL_BUDGETS: {
         // Admission runs the member acceptance gates: frozen-input provider
         // authorities before the task row, then their recheck under it.
         auth: COLD_AUTH,
-        admission: bc(47, 4, 11),
-        accepted: bc(616, 42, 110),
+        admission: bc(45, 4, 11),
+        accepted: bc(606, 40, 99),
         memoryApply: bc(43, 3, 4),
         // Two lease statements for the status send; one extension for the mutation send.
         settled: b(370, 21),
-        toSettled: b(416, 25),
-        due: b(571, 65),
-        teardown: b(377, 31),
-        total: b(1357, 120),
+        toSettled: b(415, 25),
+        due: bc(466, 47, 103),
+        teardown: bc(357, 31, 126),
+        total: bc(1238, 103, 299),
       },
       warm: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: WARM_AUTH,
-        admission: bc(40, 3, 9),
-        accepted: bc(609, 41, 108),
+        admission: bc(38, 3, 9),
+        accepted: bc(599, 39, 97),
         memoryApply: bc(43, 3, 4),
         settled: b(370, 21),
-        toSettled: b(409, 24),
-        due: b(571, 65),
-        teardown: b(377, 31),
-        total: b(1350, 119),
+        toSettled: b(408, 24),
+        due: bc(466, 47, 103),
+        teardown: bc(357, 31, 126),
+        total: bc(1231, 102, 297),
       },
       replay: {
         auth: WARM_AUTH,
@@ -462,7 +463,7 @@ export const SQL_BUDGETS: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: null,
         admission: null,
-        accepted: bc(612, 41, 108),
+        accepted: bc(602, 39, 97),
         memoryApply: bc(46, 3, 4),
         settled: null,
         toSettled: null,
@@ -477,7 +478,7 @@ export const SQL_BUDGETS: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: null,
         admission: null,
-        accepted: bc(1056, 65, 132),
+        accepted: bc(1046, 63, 121),
         memoryApply: bc(490, 27, 28),
         settled: null,
         toSettled: null,
@@ -494,8 +495,8 @@ export const SQL_BUDGETS: {
       warm: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: null,
-        admission: bc(175, 5, 11),
-        accepted: bc(158, 1, 7),
+        admission: bc(166, 5, 10),
+        accepted: bc(148, 1, 6),
         memoryApply: null,
         settled: null,
         toSettled: null,
@@ -509,9 +510,9 @@ export const SQL_BUDGETS: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: null,
         // Cumulative admission includes the same five acceptance authority statements.
-        admission: bc(177, 5, 11),
+        admission: bc(168, 5, 10),
         // Three validator pause probes and two bounded terminal pause-owner reads.
-        accepted: bc(160, 1, 7),
+        accepted: bc(150, 1, 6),
         memoryApply: null,
         settled: null,
         toSettled: null,
@@ -538,24 +539,24 @@ export const SQL_BUDGETS: {
       cold: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: COLD_AUTH,
-        admission: bc(170, 6, 13),
-        accepted: bc(153, 2, 9),
+        admission: bc(161, 6, 12),
+        accepted: bc(143, 2, 8),
         settled: NONE,
-        toSettled: b(170, 6),
-        due: b(347, 45),
-        teardown: b(372, 31),
-        total: b(885, 81),
+        toSettled: b(161, 6),
+        due: bc(257, 30, 74),
+        teardown: bc(352, 31, 121),
+        total: bc(770, 67, 207),
       },
       warm: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: WARM_AUTH,
-        admission: bc(163, 5, 11),
-        accepted: bc(146, 1, 7),
+        admission: bc(154, 5, 10),
+        accepted: bc(136, 1, 6),
         settled: NONE,
-        toSettled: b(163, 5),
-        due: b(347, 45),
-        teardown: b(372, 31),
-        total: b(878, 80),
+        toSettled: b(154, 5),
+        due: bc(257, 30, 74),
+        teardown: bc(352, 31, 121),
+        total: bc(763, 66, 205),
       },
       replay: {
         auth: WARM_AUTH,
@@ -572,24 +573,24 @@ export const SQL_BUDGETS: {
       cold: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: COLD_AUTH,
-        admission: bc(122, 5, 13),
-        accepted: bc(106, 2, 9),
+        admission: bc(119, 5, 12),
+        accepted: bc(102, 2, 8),
         settled: NONE,
-        toSettled: b(122, 5),
-        due: b(123, 21),
-        teardown: b(107, 8),
-        total: b(352, 34),
+        toSettled: b(119, 5),
+        due: bc(51, 9, 18),
+        teardown: bc(73, 7, 22),
+        total: bc(243, 21, 52),
       },
       warm: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: WARM_AUTH,
-        admission: bc(115, 4, 11),
-        accepted: bc(99, 1, 7),
+        admission: bc(112, 4, 10),
+        accepted: bc(95, 1, 6),
         settled: NONE,
-        toSettled: b(115, 4),
-        due: b(123, 21),
-        teardown: b(107, 8),
-        total: b(345, 33),
+        toSettled: b(112, 4),
+        due: bc(51, 9, 18),
+        teardown: bc(73, 7, 22),
+        total: bc(236, 20, 50),
       },
       replay: {
         auth: WARM_AUTH,
@@ -614,29 +615,29 @@ export const SQL_BUDGETS: {
       cold: {
         // Pause scope ownership, terminal hold cleanup and exact stop evidence stay in their measured phases.
         auth: b(13, 1),
-        admission: bc(331, 22, 70),
-        accepted: bc(301, 18, 67),
+        admission: bc(327, 20, 62),
+        accepted: bc(297, 16, 59),
         settled: NONE,
-        toSettled: b(347, 25),
+        toSettled: b(343, 23),
         // Advisory and final quiescence pause predicates share no authority across the
         // wait; the child's closed notice admits and wakes the goal coordinator.
-        due: b(214, 23),
+        due: bc(203, 20, 50),
         // The child's last runtime_stop step lands before or after its
         // AgentExited signal: a 5-statement no-op check or an 8-statement
         // write, in the same transactions. Warm shares the pin.
-        teardown: b(120, 10),
-        total: b(684, 58),
+        teardown: bc(159, 14, 31),
+        total: b(705, 57),
       },
       warm: {
         // Pause scope ownership, terminal hold cleanup and exact stop evidence stay in their measured phases.
         auth: b(13, 1),
-        admission: bc(331, 22, 70),
-        accepted: bc(301, 18, 67),
+        admission: bc(327, 20, 62),
+        accepted: bc(297, 16, 59),
         settled: NONE,
-        toSettled: b(347, 25),
-        due: b(214, 23),
-        teardown: b(120, 10),
-        total: b(684, 58),
+        toSettled: b(343, 23),
+        due: bc(203, 20, 50),
+        teardown: bc(159, 14, 31),
+        total: b(705, 57),
       },
       replay: {
         auth: b(13, 1),
@@ -649,21 +650,37 @@ export const SQL_BUDGETS: {
         total: b(71, 6),
       },
     },
+    "cancel-task": {
+      warm: {
+        auth: WARM_AUTH,
+        response: bc(97, 6, 27),
+        settled: NONE,
+        toSettled: bc(97, 6, 27),
+        due: bc(82, 11, 27),
+        teardown: bc(68, 7, 17),
+        total: bc(247, 24, 71),
+      },
+      replay: {
+        auth: WARM_AUTH,
+        due: NONE,
+        teardown: NONE,
+      },
+    },
     "approve-plan": {
       cold: {
         auth: COLD_AUTH,
-        frame: b(119, 6),
+        frame: b(120, 6),
         settled: b(1, 0),
-        toSettled: b(120, 6),
+        toSettled: b(121, 6),
         due: b(32, 6),
         teardown: NONE,
         total: b(152, 12),
       },
       warm: {
         auth: WARM_AUTH,
-        frame: b(112, 5),
+        frame: b(113, 5),
         settled: b(1, 0),
-        toSettled: b(113, 5),
+        toSettled: b(114, 5),
         due: b(32, 6),
         teardown: NONE,
         total: b(145, 11),
@@ -1427,8 +1444,8 @@ export const PRODUCT_CHECKOUT_BUDGETS: Partial<
 > = {
   "goalie-accept": {
     // The child transition's socket-free claim, publication and settlement own these checkouts.
-    cold: { toSettled: 75, due: 51, total: 154 },
-    warm: { toSettled: 75, due: 51, total: 154 },
+    cold: { toSettled: 67, due: 50, total: 148 },
+    warm: { toSettled: 67, due: 50, total: 148 },
     replay: { toSettled: 26, due: 0, total: 26 },
   },
   "ask-agent": {

@@ -52,6 +52,7 @@ import { getAuth, resetAuthForTests } from "@/server/auth/auth";
 import { setTestDb, type AppDb } from "@/server/db/client";
 import * as dbRetry from "@/server/db/retry";
 import {
+  agentDataRemovals,
   agents,
   appRelations,
   externalFailureBlockedWork,
@@ -69,6 +70,7 @@ import {
   resultAttempts,
   resultInputInvalidationIntents,
   runtimes,
+  schedulerServiceWakeups,
   taskEffects,
   taskHandoffs,
   tasks,
@@ -76,7 +78,6 @@ import {
   webhookDeliveries,
 } from "@/server/db/schema";
 import { closedTaskOrphanSql } from "@/server/engine/pending-input-outbox";
-import { recycleWedgedCleanupSql } from "@/server/engine/recycle-wedged-cleanup-repair";
 import { releasedResultPublicationSql } from "@/server/engine/results/publication-request";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { ACTIVE_GIT_PUSH_STATES } from "@/server/engine/git-push-requests";
@@ -94,7 +95,7 @@ import {
   browserPublications,
   installBrowserPublications,
 } from "@/server/replica/browser";
-import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
+import { localReadySessions, resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
 import {
   controlPlaneToRuntimeMessageSchema,
   RUNTIME_PROTOCOL_VERSION,
@@ -114,6 +115,8 @@ import {
 } from "@/server/db/schema";
 import * as dueWorkColumns from "@/server/scheduler/due-work-columns";
 import { registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
+import { runRuntimeServicePass } from "@/server/scheduler/runtime-service-pass";
+import { claimDueWakeups, completeWakeup } from "@/server/scheduler/wakeups";
 import { idleClaimProbe, sharesIdleProbeTurn } from "@/server/scheduler/idle-claim-probe";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import * as deferredDispatch from "@/server/task-state/effects/deferred-dispatch";
@@ -486,7 +489,6 @@ const SPECIAL_DUE_JOBS: Record<string, string> = {
   "external-failure-unblock-sweep": "external_failure_blocked_work",
   "stranded-spawn-failed-reconcile": "task_effects",
   "closed-task-pending-input-orphans": "pending_agent_inputs.closed_task_orphans",
-  "recycle-wedged-cleanup-repair": "task_effects.recycle_wedged_cleanup",
   "released-result-publication-repair": "result_attempts.released_publication",
   // Routed task auto-start owns a durable marker independently of runtime agent admission.
   "routed-task-auto-start": "tasks.routed_start",
@@ -629,9 +631,6 @@ export interface Peer {
   /** Exact freeze target whose exit receipt completes before its stop ACK. */
   freezeStopAgentId?: number;
   freezeStopActions: { commandId: string; stage: string }[];
-  /** Terminal-cleanup ordering, independent of validator recycling. */
-  terminalStopOrder?: "ack-first" | "exit-first";
-  terminalStopActions: { commandId: string; stage: string }[];
   /** Dedicated socket regressions only; unset preserves the immediate ACK/exit race. */
   validatorRecycleOrder?: "ack-first" | "exit-first" | "exit-first-once";
   validatorRecycleActions: { commandId: string; stage: string; signalId?: string }[];
@@ -889,6 +888,8 @@ export interface SqlBudgetHarnessOptions {
    * effect step) at every drain step.
    */
   runtimeEffects?: boolean;
+  /** Drain durable removal work through the runtime scheduler service lane. */
+  runtimeRemovals?: boolean;
   /** Handshake capabilities of every fake runtime (default: incarnation + delivery correlation). */
   capabilities?: readonly string[];
   /**
@@ -937,7 +938,9 @@ export interface CloseOptions {
  * post-commit deliveries (`runAfterCommit`), effect handlers, runtime signal
  * handlers, due jobs and unscoped socket/timer work.
  */
-const BACKGROUND_LABEL = /^(delivery:|effect:|signal:|due:|idle:|periodic:)/;
+export const AGENT_DATA_REMOVAL_LABEL = "service:agent-data-removal";
+
+const BACKGROUND_LABEL = /^(delivery:|effect:|signal:|service:|due:|idle:|periodic:)/;
 
 /** Whether a statement was issued by the request's own async path (auth through the response). */
 export function isRequestPathLabel(label: string | undefined): boolean {
@@ -962,7 +965,7 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
   const ownershipFrames: SqlOwnedFrame[] = [];
   const receiptOwners: SqlReceiptOwner[] = [];
   const pendingSignals = new Map<string, { done: Promise<void>; resolve: () => void }>();
-  const terminalExits = new Map<string, () => void>();
+  const recycleExits = new Map<string, () => void>();
   const spawnReceipts = new Map<string, { commandId: string; done: Promise<void> }>();
   const spawnReceiptActions: {
     commandId: string;
@@ -1147,9 +1150,9 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
                   stage: "completed",
                   at: performance.now(),
                 });
-                const exit = terminalExits.get(effect?.id ?? "");
+                const exit = recycleExits.get(effect?.id ?? "");
                 if (exit) {
-                  terminalExits.delete(effect?.id ?? "");
+                  recycleExits.delete(effect?.id ?? "");
                   exit();
                 }
               }),
@@ -1179,6 +1182,12 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
           return [...query.matchAll(/SELECT \$(\d+)::text AS idle_probe_job, EXISTS\(/g)].map(
             ([, parameter]) => Number(parameter) - 1,
           );
+        if (
+          options.runtimeRemovals &&
+          query.startsWith('select "id" from "agent_data_removals" where') &&
+          query.endsWith("for update")
+        )
+          return [2];
         if (!options.publicationMarkerOrigins) return false;
         if (/^(?:insert into|delete from) "replica_publication_recoveries"/i.test(query))
           return true;
@@ -1784,16 +1793,6 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
         ).map((row) => ({ id: row.id, deadline: NOW, detail: "released unpublished Result" })),
     },
     {
-      name: "task_effects.recycle_wedged_cleanup",
-      read: async () =>
-        (
-          await observer
-            .select({ id: taskEffects.id })
-            .from(taskEffects)
-            .where(recycleWedgedCleanupSql)
-        ).map((row) => ({ id: row.id, deadline: NOW, detail: "recycle-wedged closure cleanup" })),
-    },
-    {
       name: "tasks.routed_start",
       read: async () =>
         (
@@ -2194,12 +2193,37 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
     }[];
   }
 
+  async function scopeRemovals(scope: RunScope) {
+    if (!options.runtimeRemovals || !scope.runtimeIds.length) return [];
+    return observer
+      .select({
+        id: agentDataRemovals.id,
+        runtimeId: agentDataRemovals.runtimeId,
+        retryAt: agentDataRemovals.retryAt,
+        serviceDueAt: schedulerServiceWakeups.dueAt,
+        serviceRetryAt: schedulerServiceWakeups.retryNotBefore,
+      })
+      .from(agentDataRemovals)
+      .leftJoin(
+        schedulerServiceWakeups,
+        eq(schedulerServiceWakeups.runtimeId, agentDataRemovals.runtimeId),
+      )
+      .where(inArray(agentDataRemovals.runtimeId, scope.runtimeIds));
+  }
+
   async function openDemand(scope: RunScope, baseline: Set<string>): Promise<DemandItem[]> {
     return [
       ...(await demand()).filter(
         (item) => !baseline.has(item.key) && !SELF_REARMING.has(item.descriptor),
       ),
       ...(await inputObligations(scope)),
+      ...(await scopeRemovals(scope)).map((row) => ({
+        key: `agent_data_removals:${row.id}`,
+        descriptor: "agent_data_removals",
+        id: row.id,
+        deadline: latest(row.retryAt, row.serviceDueAt, row.serviceRetryAt),
+        detail: `runtime=${row.runtimeId} retryAt=${row.retryAt.toISOString()}`,
+      })),
     ];
   }
 
@@ -2333,11 +2357,72 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
           });
           if (ran) report.ran.push("runtime-effects");
         }
+      const removals = await scopeRemovals(scope);
+      if (removals.length) {
+        const tick = new Date(Math.max(clock.getTime(), (await dbNow()).getTime()));
+        const runtimeIds = new Set(
+          removals
+            .filter((row) => latest(row.retryAt, row.serviceDueAt, row.serviceRetryAt) <= tick)
+            .map((row) => row.runtimeId),
+        );
+        if (runtimeIds.size > 0) {
+          const start = sqlMark(trace);
+          const framesBefore = frames.length;
+          const claimed = await drainRuntimeRemovals(runtimeIds, tick);
+          await settle(scope.sockets);
+          const queries = trace.queries.slice(start.queries);
+          report.ran.push(AGENT_DATA_REMOVAL_LABEL);
+          report.ticks.push({
+            step,
+            job: AGENT_DATA_REMOVAL_LABEL,
+            clock: tick.toISOString(),
+            claimed,
+            statements: queries.length,
+            transactions: queries.filter((q) => q.kind === "begin").length,
+            frames: frames.slice(framesBefore).map((frame) => frame.type),
+          });
+        }
+      }
       await scope.afterDrainStep?.(clock);
     }
     throw new Error(
       `due work did not close in ${String(steps)} steps:\n${listItems(await openDemand(scope, baseline))}`,
     );
+  }
+
+  /** Drive the real service claim, pass and completion at the selected frontier. */
+  async function drainRuntimeRemovals(
+    runtimeIds: ReadonlySet<string>,
+    clock: Date,
+  ): Promise<number> {
+    return inSqlPhase(AGENT_DATA_REMOVAL_LABEL, async () => {
+      const sessions = localReadySessions().filter((session) => runtimeIds.has(session.runtimeId));
+      const passes = await claimDueWakeups(db, {
+        lane: "service",
+        limit: runtimeIds.size,
+        localSessions: sessions,
+        now: clock,
+      });
+      expect(passes.map((wakeup) => wakeup.runtimeId).sort()).toEqual([...runtimeIds].sort());
+      for (const wakeup of passes) {
+        const { nextDueAt, selfRearm, continuation } = await runRuntimeServicePass(wakeup, {
+          db,
+          now: () => clock,
+        });
+        expect(
+          await completeWakeup(db, wakeup.runtimeId, wakeup.leaseToken, {
+            lane: "service",
+            nextDueAt,
+            selfRearm,
+            continuation,
+            selfRearmWhenDue: true,
+            failed: false,
+            now: clock,
+          }),
+        ).toBe(true);
+      }
+      return passes.length;
+    });
   }
 
   /**
@@ -2522,7 +2607,6 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
       hold: null,
       held: [],
       responders: new Map(),
-      terminalStopActions: [],
       freezeStopActions: [],
       validatorRecycleActions: [],
       ack: (commandId) => {
@@ -2623,6 +2707,8 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
     peer.responders.set("CheckoutReviewHead", {
       ackResult: (command) => ({ headSha: String(command.sha).toLowerCase() }),
     });
+    peer.responders.set("RemoveCheckout", { ackResult: () => ({ done: true }) });
+    peer.responders.set("RemoveAgent", { ackResult: () => ({ done: true }) });
     // A stopped agent exits at the exact incarnation the stop named.
     peer.responders.set("StopAgent", {
       after: (command) => {
@@ -2636,7 +2722,7 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
       peer.commands.push({ commandId: parsed.data.commandId, type: command.type, command });
       if (
         command.type === "StopAgent" &&
-        command.keepWorktree === true &&
+        command.reason === "goal acceptance freeze" &&
         String(command.agentId) === String(peer.freezeStopAgentId)
       ) {
         const commandId = parsed.data.commandId;
@@ -2652,11 +2738,9 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
       }
       const recycle = activeRecycleStops.get(parsed.data.commandId);
       if (peer.validatorRecycleOrder && recycle && command.type === "StopAgent") {
-        // Wire identity AND the active durable token distinguish validator
-        // recycling from other keepWorktree stops and terminal cleanup.
+        // The wire identity and the active durable token distinguish validator recycling.
         expect(command).toMatchObject({
           agentId: recycle.agentId,
-          keepWorktree: true,
           expectedExecutionGeneration: recycle.executionGeneration,
           expectedSpawnIncarnationId: recycle.spawnIncarnationId,
         });
@@ -2693,45 +2777,7 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
         } else {
           // The real stop handler's confirmation commits before the old exit.
           // Opt-in only: never defer exits in the default responder.
-          terminalExits.set(recycle.id, () => {
-            record("effect-completed");
-            void emitExit();
-          });
-          record("ack");
-          ack(commandId, false);
-        }
-        return;
-      }
-      // Qualified Git cleanup keeps the tree until the separate removal command.
-      if (
-        peer.terminalStopOrder &&
-        command.type === "StopAgent" &&
-        command.reason === "task terminal"
-      ) {
-        const commandId = parsed.data.commandId;
-        const record = (stage: string) => peer.terminalStopActions.push({ commandId, stage });
-        const emitExit = () => {
-          record("exit");
-          const signalId = exit(command);
-          return must(pendingSignals.get(signalId), "terminal exit predecessor").done.then(() => {
-            record("exit-completed");
-          });
-        };
-        if (peer.terminalStopOrder === "exit-first") {
-          void emitExit().then(() => {
-            record("ack");
-            ack(commandId, false);
-          });
-        } else {
-          const effectId = commandId.replace(/:stop$/, "");
-          expect(
-            effectActions.some(
-              (a) =>
-                a.effectId === effectId && a.kind === "worktree_cleanup" && a.stage === "started",
-            ),
-            "terminal stop belongs to an active cleanup",
-          ).toBe(true);
-          terminalExits.set(effectId, () => {
+          recycleExits.set(recycle.id, () => {
             record("effect-completed");
             void emitExit();
           });
@@ -2895,6 +2941,13 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
       .where(eq(runtimes.id, runtime.runtimeId));
     const peer = await connectPeer(runtime, opts.extraCapabilities);
     await reportLiveAgents(peer, live, incarnation);
+    if (options.runtimeRemovals) {
+      // The periodic inventory sweep is not owned by a closure.
+      await observer
+        .update(runtimes)
+        .set({ worktreeSweepDueAt: sql`date_trunc('milliseconds', now()) + interval '1 day'` })
+        .where(eq(runtimes.id, runtime.runtimeId));
+    }
     const ui = await openBrowserSocket(`/ws/ui?taskId=${scaffold.taskId}`, account.cookie);
     await settle([ui.ws, account.user]);
     expect(hasUiTaskSubscribers(scaffold.taskId)).toBe(true);
@@ -3559,6 +3612,11 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
     settle,
     observeStagedDelivery,
     waitForRuntimeSignals,
+    async waitForSqlPoolIdle(): Promise<void> {
+      await waitFor(() => pool.totalCount === pool.idleCount && pool.waitingCount === 0, {
+        message: "the runtime wait retains a PostgreSQL connection",
+      });
+    },
     dbNow,
     drainDue,
     catalogLap,

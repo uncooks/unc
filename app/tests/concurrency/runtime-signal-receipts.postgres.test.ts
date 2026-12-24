@@ -6889,7 +6889,7 @@ describePostgres("runtime socket delayed-query load", () => {
       }
       throw new Error("load did not quiesce");
     };
-    let worktreePages = 0;
+    const inventoryCursors: (number | null)[] = [];
     try {
       ws.on("message", (raw) => {
         const frame = JSON.parse(
@@ -6923,7 +6923,8 @@ describePostgres("runtime socket delayed-query load", () => {
               command.data.command.agentId,
             ]);
         }
-        if (command.success && command.data.command.type === "ListAgentIds") worktreePages++;
+        if (command.success && command.data.command.type === "ListAgentIds")
+          inventoryCursors.push(command.data.command.after);
         if (frame.kind === "command" && frame.commandId)
           ws.send(
             JSON.stringify({
@@ -6932,12 +6933,7 @@ describePostgres("runtime socket delayed-query load", () => {
               commandId: frame.commandId,
               accepted: true,
               ...(command.success && command.data.command.type === "ListAgentIds"
-                ? {
-                    result: listAgentIdsResultSchema.parse({
-                      ids: [],
-                      next: null,
-                    }),
-                  }
+                ? { result: listAgentIdsResultSchema.parse({ ids: [], next: null }) }
                 : {}),
             }),
           );
@@ -7786,25 +7782,30 @@ describePostgres("runtime socket delayed-query load", () => {
       expect(candidateTotal, "wave pins compose").toEqual(witnessPins.wave);
       // Normal-pass accounting excludes inventory work. Exercise the independent
       // service pass after trace.stop(), without charging it to normal load.
-      expect(worktreePages).toBe(0);
+      expect(inventoryCursors).toEqual([]);
+      const servicePass = async () => {
+        await requestDispatch(db, runtime.runtimeId, { lane: "service" });
+        const [serviceWakeup] = await claimDueWakeups(db, {
+          lane: "service",
+          localSessions: [session],
+          limit: 1,
+        });
+        if (!serviceWakeup) throw new Error("missing service wakeup");
+        const serviceResult = await runRuntimeServicePass(serviceWakeup, { db });
+        await completeWakeup(db, serviceWakeup.runtimeId, serviceWakeup.leaseToken, {
+          lane: "service",
+          nextDueAt: serviceResult.nextDueAt,
+          failed: false,
+        });
+      };
       await db
         .update(runtimes)
         .set({ worktreeSweepDueAt: null })
         .where(eq(runtimes.id, runtime.runtimeId));
-      await requestDispatch(db, runtime.runtimeId, { lane: "service" });
-      const [serviceWakeup] = await claimDueWakeups(db, {
-        lane: "service",
-        localSessions: [session],
-        limit: 1,
-      });
-      if (!serviceWakeup) throw new Error("missing service inventory wakeup");
-      const serviceResult = await runRuntimeServicePass(serviceWakeup, { db });
-      await completeWakeup(db, serviceWakeup.runtimeId, serviceWakeup.leaseToken, {
-        lane: "service",
-        nextDueAt: serviceResult.nextDueAt,
-        failed: false,
-      });
-      expect(worktreePages).toBeGreaterThan(0);
+      await servicePass();
+      expect(inventoryCursors).toEqual([null]);
+      await servicePass();
+      expect(inventoryCursors).toEqual([null]);
     } finally {
       producer.stopped = true;
       if (timer) clearInterval(timer);

@@ -39,7 +39,7 @@ import { requestPendingInputDrain } from "./delivery";
 import { armValidatorRestartLoss } from "./manual-agent-replacement";
 import {
   settleExitedIncarnationInputs,
-  unclaimPendingInputsForIncarnation,
+  unclaimPendingInputsUnderOwnerLock,
 } from "./pending-input-outbox";
 import { endActivePollGuardrailEpisodeInTransaction } from "./poll-guardrails";
 import { endedSpawnReservationValues } from "./spawn-reservation";
@@ -272,7 +272,7 @@ async function settleRemovedProcess(tx: Tx, row: Removal, agent: Agent, state: S
   await settleRuntimeStopsFromRemoval(tx, exact);
   const pause = await findTaskPauseStop(tx, exact);
   if (pause) await settleTaskPauseStopEvidence(tx, pause, { kind: "absent", id: row.id });
-  else await unclaimPendingInputsForIncarnation(tx, agent.id, incarnation);
+  else await unclaimPendingInputsUnderOwnerLock(tx, agent.id, incarnation);
   await endActivePollGuardrailEpisodeInTransaction(tx, agent.id, "agent_stopped");
   await armValidatorRestartLoss(tx, {
     taskId: agent.taskId,

@@ -1,3 +1,5 @@
+import { removalPending } from "@/server/engine/agent-data-removal";
+import { FOLLOWUP_REMOVAL_WAIT_CODE } from "@/server/engine/agent-data-removal-state";
 import { confirmTestAgentDataRemoval } from "../helpers/runtime-fixtures";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
@@ -35,7 +37,7 @@ import {
 import { dbNow } from "@/server/db/sql-clock";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
-import type { DueWorkOutcome } from "@/server/scheduler/due-work";
+import { executeDueWorkItem, type DueWorkOutcome } from "@/server/scheduler/due-work";
 import { integrationReceipts } from "@/server/db/schema";
 import { registerFixtureIdentityProvider } from "../helpers/fixture-provider-extensions";
 import {
@@ -61,6 +63,7 @@ import {
   taskSubscriptions,
   taskChannels,
   taskInputMailbox,
+  taskEffects,
   pendingAgentInputs,
   integrationInboxDeliveries,
   integrationOutbox,
@@ -4044,26 +4047,122 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     },
   );
 
-  it("INB-05-ReopenDeferral: pending disposition defers durably, then delivers exactly once", async () => {
+  it("INB-05-ReopenDeferral: checkout removal waits without spending a retry, then delivers once", async () => {
     const f = await runningOwner();
     await closeOwner(first.db, f);
+    expect(await removalPending(seed.db, f.runtimeId, f.coordinator.id)).toMatchObject({
+      scope: "checkout",
+    });
     const a = await admitOwner(f);
+    const [started] = await env.readCommitted<{ at: Date }>(
+      "SELECT date_trunc('milliseconds', clock_timestamp()) AS at",
+    );
+    if (!started) throw new Error("Missing database clock");
     await processIntegrationDelivery(second.db, a.deliveryId);
     const [deferred] = await env.readCommitted<{
-      status: string;
-      decision: string | null;
-      retry_last_error: string;
-      due_at: Date;
-      retry_scheduled: boolean;
+      due_at: Date | null;
+      routing_trace: { step: string; reason: string }[];
     }>(
-      "SELECT status, decision, retry_last_error, retry_attempts, claim_token, settled_at, due_at, due_at = retry_not_before AND retry_not_before = retry_first_failed_at + interval '1 second' AS retry_scheduled FROM integration_inbox_deliveries WHERE id = $1",
-      [a.deliveryId],
+      `SELECT status, decision, retry_attempts, retry_first_failed_at, retry_last_error,
+              retry_not_before, claim_token, settled_at, due_at, routing_trace,
+              due_at BETWEEN $2::timestamptz + interval '60 seconds'
+                 AND date_trunc('milliseconds', clock_timestamp()) + interval '60 seconds' AS recheck_scheduled
+       FROM integration_inbox_deliveries WHERE id = $1`,
+      [a.deliveryId, started.at],
     );
     expect(deferred).toMatchObject({
       status: "pending",
       decision: null,
-      retry_last_error: "deferred:blocked_pending_disposition",
+      retry_attempts: 0,
+      retry_first_failed_at: null,
+      retry_last_error: null,
+      retry_not_before: null,
+      claim_token: null,
+      settled_at: null,
+      recheck_scheduled: true,
+    });
+    expect(deferred?.routing_trace.at(-1)).toMatchObject({
+      step: "deferred",
+      reason: FOLLOWUP_REMOVAL_WAIT_CODE,
+    });
+    expect(
+      await env.readCommitted(
+        "SELECT id FROM pending_agent_inputs WHERE integration_delivery_id = $1",
+        [a.deliveryId],
+      ),
+    ).toEqual([]);
+
+    await finishDisposition(f);
+    expect(await removalPending(seed.db, f.runtimeId, f.coordinator.id)).toBeUndefined();
+    const [scheduled] = await env.readCommitted<{ due_at: Date | null }>(
+      "SELECT due_at FROM integration_inbox_deliveries WHERE id = $1",
+      [a.deliveryId],
+    );
+    if (!scheduled?.due_at || !deferred?.due_at)
+      throw new Error("Missing removal recheck deadline");
+    expect(scheduled.due_at.getTime()).toBeLessThanOrEqual(deferred.due_at.getTime());
+    const job = createIntegrationDeliveryJob(second.db);
+    const claimed = await job.claim(second.db, { limit: 32, now: scheduled.due_at });
+    const delivery = claimed.find(({ id }) => id === a.deliveryId);
+    try {
+      if (!delivery) throw new Error("Missing scheduled recheck");
+      await executeDueWorkItem(job, delivery);
+    } finally {
+      const releases = claimed
+        .filter(({ id }) => id !== a.deliveryId)
+        .flatMap((other) => job.release?.(other) ?? []);
+      if (releases.length > 0) {
+        await second.db.transaction(async (tx) => {
+          for (const release of releases) await release(tx);
+        });
+      }
+    }
+    await expectSameReopenedOwner(f, a.deliveryId);
+    await processIntegrationDelivery(first.db, a.deliveryId);
+    await expectSameReopenedOwner(f, a.deliveryId);
+  });
+
+  it("INB-05-ReopenDeferral: retained scratch awaiting an exact stop spends an ordinary retry", async () => {
+    const f = await runningOwner();
+    const worktreePath = `/repos/agents/${String(f.coordinator.id)}/scratch`;
+    const incarnation = randomUUID();
+    await seed.db
+      .update(agents)
+      .set({
+        executionRepo: { kind: "scratch", projectId: f.projectId, readOnly: false },
+        executionProjectId: f.projectId,
+        worktreePath,
+        branchName: "",
+        state: "working",
+        pid: 4321,
+        turnIncarnationId: incarnation,
+      })
+      .where(eq(agents.id, f.coordinator.id));
+    await closeOwner(first.db, f);
+    expect(await removalPending(seed.db, f.runtimeId, f.coordinator.id)).toBeUndefined();
+    const [stop] = await seed.db
+      .select()
+      .from(taskEffects)
+      .where(and(eq(taskEffects.taskId, f.taskId), eq(taskEffects.effectKind, "runtime_stop")));
+    expect(stop).toMatchObject({
+      state: "pending",
+      spawnIncarnationId: incarnation,
+      payload: { workspaceRetention: { worktreePath } },
+    });
+    const a = await admitOwner(f);
+    await processIntegrationDelivery(second.db, a.deliveryId);
+    const [retry] = await env.readCommitted(
+      `SELECT status, decision, retry_attempts, retry_last_error, claim_token, settled_at,
+              due_at = retry_not_before
+              AND retry_not_before = retry_first_failed_at + interval '1 second' AS retry_scheduled
+       FROM integration_inbox_deliveries WHERE id = $1`,
+      [a.deliveryId],
+    );
+    expect(retry).toMatchObject({
+      status: "pending",
+      decision: null,
       retry_attempts: 1,
+      retry_last_error: "deferred:blocked_pending_disposition",
       claim_token: null,
       settled_at: null,
       retry_scheduled: true,
@@ -4074,11 +4173,6 @@ describePostgres("INB-05 integration inbox concurrency", () => {
         [a.deliveryId],
       ),
     ).toEqual([]);
-    await finishDisposition(f);
-    await retryDelivery(a.deliveryId);
-    await expectSameReopenedOwner(f, a.deliveryId);
-    await processIntegrationDelivery(first.db, a.deliveryId);
-    await expectSameReopenedOwner(f, a.deliveryId);
   });
 
   function routerContext(db: AppDb, f: Owner) {
@@ -7016,7 +7110,10 @@ describePostgres("INB-05 integration inbox concurrency", () => {
           expect((await outboxRow(root.id)).status).toBe("unconfirmed");
           await seed.db
             .update(integrationOutbox)
-            .set({ reconcileDueAt: sql`clock_timestamp()`, reconcileRetryAfter: null })
+            .set({
+              reconcileDueAt: sql`clock_timestamp() - interval '1 second'`,
+              reconcileRetryAfter: null,
+            })
             .where(eq(integrationOutbox.id, root.id));
           fixtureOutboundControls.reconcile = async () => {
             await provider.wait();

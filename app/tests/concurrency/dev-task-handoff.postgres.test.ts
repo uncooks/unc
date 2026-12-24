@@ -1,3 +1,5 @@
+import { removalPending } from "@/server/engine/agent-data-removal";
+import { FOLLOWUP_REMOVAL_WAIT_CODE } from "@/server/engine/agent-data-removal-state";
 import { mockFixtureGitStart } from "../helpers/verified-git-execution";
 import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { insertFixtureCredential } from "../helpers/fixture-authority";
@@ -5,7 +7,7 @@ import { taskHeavySlicesRouter } from "@/server/trpc/routers/task-heavy-slices";
 
 import { describeDbError } from "@/server/db/error";
 
-import { connectTestRuntime } from "../helpers/runtime-fixtures";
+import { confirmTestAgentDataRemoval, connectTestRuntime } from "../helpers/runtime-fixtures";
 import { memberRouter } from "@/server/trpc/routers/member";
 
 import { ulid } from "ulid";
@@ -16,7 +18,7 @@ import type { TRPCContext } from "@/server/trpc/init";
 
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 
-import { materializeHandoffNotices } from "@/server/engine/handoff-notices";
+import { createHandoffReturnJob, materializeHandoffNotices } from "@/server/engine/handoff-notices";
 
 import { createIntegrationOutboxDispatchJob } from "@/server/integrations/outbound/processor";
 
@@ -868,6 +870,7 @@ describePostgres("development handoff: authority fences on existing records", ()
       .where(eq(taskHandoffs.targetTaskId, second.taskId));
     if (!handoff2) throw new Error("second handoff missing");
     await closeHandoffFixtureTask(seed.db, f.source.taskId);
+    await confirmTestAgentDataRemoval(seed.db, f.runtimeId, f.source.coordinator.id);
     await Promise.all([
       dispatchHandoffReturn(actor.db, f.handoff.id),
       dispatchHandoffReturn(other.db, handoff2.id),
@@ -905,6 +908,65 @@ describePostgres("development handoff: authority fences on existing records", ()
         and(eq(taskEffects.taskId, f.source.taskId), eq(taskEffects.effectKind, "runtime_wake")),
       );
     expect(wakes).toHaveLength(1);
+  });
+
+  it("holds an offline return until removal confirmation then enqueues it once", async () => {
+    const f = await scaffoldHandoffReturn(seed.db);
+    await seed.db
+      .update(runtimes)
+      .set({
+        status: "disconnected",
+        activeConnectionId: null,
+        activeConnectionSeq: null,
+        connectionLeaseAt: null,
+      })
+      .where(eq(runtimes.id, f.runtimeId));
+    await closeHandoffFixtureTask(remover.db, f.source.taskId);
+
+    const job = createHandoffReturnJob(actor.db);
+    const handoff = async () =>
+      (await seed.db.select().from(taskHandoffs).where(eq(taskHandoffs.id, f.handoff.id)))[0];
+    const inputs = () =>
+      seed.db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.refId, f.handoff.id));
+    const removal = await removalPending(seed.db, f.runtimeId, f.source.coordinator.id);
+    expect(removal?.scope).toBe("checkout");
+    await dispatchHandoffReturn(actor.db, f.handoff.id);
+    await dispatchHandoffReturn(other.db, f.handoff.id);
+    const waiting = await handoff();
+    expect(waiting).toMatchObject({
+      returnState: "admitted",
+      coordinatorLastError: FOLLOWUP_REMOVAL_WAIT_CODE,
+      coordinatorAttempts: f.handoff.coordinatorAttempts,
+      coordinatorClaimToken: null,
+      pendingInputId: null,
+      reopenEventId: null,
+    });
+    expect(await inputs()).toEqual([]);
+    expect((await resolveTaskState(seed.db, f.source.taskId))?.phase).toBe("closed");
+
+    await connectTestRuntime(seed.db, f.runtimeId, {
+      session: { runtimeId: f.runtimeId, connectionId: CONNECTION_ID, activeConnectionSeq: 1 },
+    });
+    await confirmTestAgentDataRemoval(seed.db, f.runtimeId, f.source.coordinator.id);
+    const woken = (await handoff())?.coordinatorNextAttemptAt;
+    const deferred = waiting?.coordinatorNextAttemptAt;
+    if (!woken || !deferred) throw new Error("Missing return deadline");
+    expect(woken.getTime()).toBeLessThan(deferred.getTime());
+    const claimed = (await job.claim(actor.db, { limit: 500, now: woken })).find(
+      ({ id }) => id === f.handoff.id,
+    );
+    if (!claimed) throw new Error("Confirmed removal did not wake the return");
+    await executeDueWorkItem(job, claimed);
+    await dispatchHandoffReturn(other.db, f.handoff.id);
+    const [queued] = await inputs();
+    expect(await inputs()).toHaveLength(1);
+    expect(queued?.payload).toContain(f.handoff.targetTitle);
+    expect(await handoff()).toMatchObject({
+      returnState: "enqueued",
+      pendingInputId: queued?.id,
+      coordinatorLastError: null,
+    });
+    expect((await resolveTaskState(seed.db, f.source.taskId))?.cycle).toBe(2);
   });
 
   it.each(["completed", "cancelled", "failed", "deleted"] as const)(
@@ -969,6 +1031,8 @@ describePostgres("development handoff: authority fences on existing records", ()
     const closed = await closeDone;
     if (closed[0].status === "rejected") throw closed[0].reason;
     await returnDone;
+    if (status === "completed")
+      await confirmTestAgentDataRemoval(seed.db, f.runtimeId, f.source.coordinator.id);
     await dispatchHandoffReturn(actor.db, f.handoff.id);
     const [row] = await seed.db
       .select()
@@ -1100,6 +1164,7 @@ describePostgres("development handoff: authority fences on existing records", ()
   it("a second success-close after the one return reopen settles and never resurrects", async () => {
     const f = await scaffoldHandoffReturn(seed.db);
     await closeHandoffFixtureTask(remover.db, f.source.taskId);
+    await confirmTestAgentDataRemoval(seed.db, f.runtimeId, f.source.coordinator.id);
     await dispatchHandoffReturn(actor.db, f.handoff.id);
     const [initial] = await seed.db
       .select()
@@ -1182,6 +1247,7 @@ describePostgres("development handoff: authority fences on existing records", ()
   it("duplicate workers for one closed-source return enqueue and reopen only once", async () => {
     const f = await scaffoldHandoffReturn(seed.db);
     await closeHandoffFixtureTask(seed.db, f.source.taskId);
+    await confirmTestAgentDataRemoval(seed.db, f.runtimeId, f.source.coordinator.id);
     const holder = await env.session("duplicate return holder");
     await holder.query("BEGIN");
     await holder.query("SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE", [f.source.taskId]);
@@ -1225,6 +1291,7 @@ describePostgres("development handoff: authority fences on existing records", ()
   it("member removal wins the Canvas/runtime authority prefix before a return reopen", async () => {
     const f = await scaffoldHandoffReturn(seed.db);
     await closeHandoffFixtureTask(seed.db, f.source.taskId);
+    await confirmTestAgentDataRemoval(seed.db, f.runtimeId, f.source.coordinator.id);
     const entered = barrier();
     const release = barrier();
     const revoked = remover.db.transaction(async (tx) => {

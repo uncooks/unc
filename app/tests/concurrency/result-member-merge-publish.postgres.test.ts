@@ -70,7 +70,11 @@ import {
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
-import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import {
+  confirmTestAgentDataRemoval,
+  connectTestRuntime,
+  createTestRuntime,
+} from "../helpers/runtime-fixtures";
 import { nowaitProbe } from "../helpers/postgres-lock-probes";
 import {
   recordResultDocumentProposalConflict,
@@ -744,10 +748,7 @@ describePostgres("member merge publish races", () => {
         defaultBranch: "main",
         readOnly: false,
       } as const;
-      await seed.db
-        .update(taskEffects)
-        .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
-        .where(and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "runtime_stop")));
+      await confirmTestAgentDataRemoval(seed.db, runtimeId, coordinator.id);
       await seed.db
         .update(agents)
         .set({

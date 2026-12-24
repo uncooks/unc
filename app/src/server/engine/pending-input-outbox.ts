@@ -1384,6 +1384,15 @@ export async function unclaimPendingInputsForIncarnation(
       .from(tasks)
       .where(eq(tasks.id, owner.taskId))
       .for(TASK_ROW_LOCK);
+  return unclaimPendingInputsUnderOwnerLock(tx, agentId, spawnIncarnationId);
+}
+
+/** Release claims for a proven-dead incarnation; the caller holds the task and agent locks. */
+export async function unclaimPendingInputsUnderOwnerLock(
+  tx: Tx,
+  agentId: number,
+  spawnIncarnationId: string,
+): Promise<number> {
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- delivery claim metadata of a proven-dead incarnation.
   const unclaimed = await tx
     .update(pendingAgentInputs)
