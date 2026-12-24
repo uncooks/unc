@@ -878,18 +878,25 @@ pub fn worktree_add_branch_with_eviction_policy(
     )
 }
 
-/// The commit a checkout starts from.
-fn start_commit<'repo>(
+/// The commit a checkout starts from. `failed` converts every other Git error.
+fn start_commit<'repo, E: From<WorktreeCliError>>(
     repo: &'repo git2::Repository,
     start: &str,
-) -> Result<git2::Commit<'repo>, git2::Error> {
+    failed: impl Fn(git2::Error) -> E,
+) -> Result<git2::Commit<'repo>, E> {
     match start.strip_prefix("origin/") {
         // Never let DWIM fall back to a tag or local branch after a remote rename.
-        Some(parent) => repo
-            .find_reference(&format!("refs/remotes/origin/{parent}"))?
-            .peel_to_commit(),
-        None => repo.revparse_single(start)?.peel_to_commit(),
+        Some(parent) => match repo.find_reference(&format!("refs/remotes/origin/{parent}")) {
+            Err(error) if error.code() == git2::ErrorCode::NotFound => {
+                return Err(WorktreeCliError::BaseBranchMissing(parent.into()).into())
+            }
+            reference => reference.and_then(|reference| reference.peel_to_commit()),
+        },
+        None => repo
+            .revparse_single(start)
+            .and_then(|object| object.peel_to_commit()),
     }
+    .map_err(failed)
 }
 
 pub(crate) struct CrossMountStart {
@@ -921,7 +928,7 @@ pub(crate) fn preflight_cross_mount(
         (Some((branch, _)), Some(BranchUse::Attach)) => repo
             .find_reference(&format!("refs/heads/{branch}"))?
             .peel_to_commit()?,
-        _ => start_commit(&repo, start)?,
+        _ => start_commit(&repo, start, RuntimeError::from)?,
     };
     commit.tree()?;
     Ok(CrossMountStart {
@@ -959,13 +966,13 @@ pub(crate) fn add_branch_at_destination(
         Err(error) => return Err(failed(error)),
     };
     let commit = match (usage, &existing) {
-        (BranchUse::Attach, Some(reference)) => reference.peel_to_commit(),
+        (BranchUse::Attach, Some(reference)) => reference.peel_to_commit().map_err(failed)?,
         (BranchUse::Attach, None) => return Err(changed()),
         (BranchUse::Write, _) => {
-            start_commit(&repo, selected.as_ref().map_or(start_point, |s| &s.commit))
+            let start = selected.as_ref().map_or(start_point, |s| &s.commit);
+            start_commit(&repo, start, failed)?
         }
     }
-    .map_err(failed)?
     .id();
     if selected.is_some_and(|s| s.commit != commit.to_string()) {
         return Err(changed());
