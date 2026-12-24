@@ -19,7 +19,7 @@ pub(crate) fn prune_endpoint_key(url: &str) -> std::io::Result<String> {
 pub(crate) use store::assigned_tip;
 pub use store::{RepoLayout, RepoStore, ResolvedRepo, StoreOwnerMarker};
 
-use crate::safe_remove::PassPinnedRoots;
+use crate::safe_remove::{PassPinnedRoots, PinnedRoot};
 use crate::timing::{DeadlineCommand, LOCAL_GIT_TIMEOUT};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1984,95 +1984,170 @@ fn registration_branch_holds(dir: &Path, usage: BranchUse) -> Result<HashSet<Str
     Ok(holds)
 }
 
-/// Remove only registrations whose exact managed checkout has disappeared.
-pub(crate) fn recover_missing_registrations(
-    bare: &crate::safe_remove::PinnedRoot,
-    worktrees: &crate::safe_remove::PinnedRoot,
-    bucket: &str,
-) -> std::io::Result<()> {
-    use crate::safe_remove::PinnedRoot;
+fn registration_parent(root: &PinnedRoot, name: &Path) -> std::io::Result<Option<PinnedRoot>> {
+    match root.child(name, false) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn registration_link(
+    directory: &PinnedRoot,
+    file: &str,
+    prefix: &[u8],
+) -> std::io::Result<PathBuf> {
     use std::{
         ffi::OsStr,
         io::{self, Read},
         os::unix::ffi::OsStrExt,
     };
-    fn optional_dir(root: &PinnedRoot, name: &Path) -> io::Result<Option<PinnedRoot>> {
-        match root.child(name, false) {
-            Ok(dir) => Ok(Some(dir)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
+    const MAX_LINK: u64 = 4096;
+    let mut bytes = Vec::new();
+    directory
+        .open_regular(Path::new(file))?
+        .take(MAX_LINK + 1)
+        .read_to_end(&mut bytes)?;
+    let link = bytes
+        .strip_prefix(prefix)
+        .unwrap_or_default()
+        .trim_ascii_end();
+    if bytes.len() as u64 > MAX_LINK
+        || link.is_empty()
+        || link.contains(&0)
+        || link.contains(&b'\n')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Git backlink",
+        ));
+    }
+    Ok(lexically_normalized(
+        &directory.path().join(OsStr::from_bytes(link)),
+    ))
+}
+
+fn scan_registrations(
+    root: &PinnedRoot,
+    mut visit: impl FnMut(&Path, &PinnedRoot) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(root.descriptor_path())? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            let name = entry.file_name();
+            let name = Path::new(&name);
+            if let Some(dir) = registration_parent(root, name)? {
+                visit(name, &dir)?;
+            }
         }
     }
-    fn named(directory: &PinnedRoot, file: &str, prefix: &[u8]) -> Option<PathBuf> {
-        const MAX_LINK: u64 = 4096;
-        let mut bytes = Vec::new();
-        directory
-            .open_regular(Path::new(file))
-            .ok()?
-            .take(MAX_LINK + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() as u64 > MAX_LINK {
-            return None;
+    Ok(())
+}
+
+/// Find registrations whose backlink names this checkout or a checkout in its scratch.
+pub(crate) fn scan_agent_registrations(
+    bare: &PinnedRoot,
+    worktrees: &Path,
+    scratch: &Path,
+    agent: &str,
+    check: impl Fn() -> std::io::Result<()>,
+    mut visit: impl FnMut(&PinnedRoot, &Path) -> std::io::Result<()>,
+    warned: &mut bool,
+) -> std::io::Result<()> {
+    use std::{ffi::OsStr, io};
+    let Some(root) = registration_parent(bare, Path::new("worktrees"))? else {
+        return Ok(());
+    };
+    scan_registrations(&root, |name, dir| {
+        check()?;
+        let link = match registration_link(dir, "gitdir", b"") {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if !*warned && name == Path::new(agent) {
+                    tracing::warn!(agent_id = agent, path = %dir.path().display(), "Git registration has no backlink");
+                    *warned = true;
+                }
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("Git registration {}: {error}", dir.path().display()),
+                ))
+            }
+            Ok(link) => link,
+        };
+        let Some(checkout) = link
+            .parent()
+            .filter(|_| link.file_name() == Some(OsStr::new(".git")))
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid Git registration link: {}", dir.path().display()),
+            ));
+        };
+        if checkout.starts_with(scratch)
+            || checkout.strip_prefix(worktrees).is_ok_and(|relative| {
+                let mut parts = relative.iter();
+                parts.next().is_some()
+                    && parts.next() == Some(OsStr::new(agent))
+                    && parts.next().is_none()
+            })
+        {
+            visit(&root, name)?;
         }
-        let bytes = bytes.strip_prefix(prefix)?.trim_ascii_end();
-        if bytes.is_empty() || bytes.contains(&0) || bytes.contains(&b'\n') {
-            return None;
-        }
-        Some(lexically_normalized(
-            &directory.path().join(OsStr::from_bytes(bytes)),
-        ))
-    }
-    let Some(registrations) = optional_dir(bare, Path::new("worktrees"))? else {
+        Ok(())
+    })?;
+    root.sync_directory()
+}
+
+/// Remove only registrations whose exact managed checkout has disappeared.
+pub(crate) fn recover_missing_registrations(
+    bare: &PinnedRoot,
+    worktrees: &PinnedRoot,
+    bucket: &str,
+) -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    let Some(registrations) = registration_parent(bare, Path::new("worktrees"))? else {
         return Ok(());
     };
     let mut live_backlinks = HashSet::new();
-    if let Some(bucket_dir) = optional_dir(worktrees, Path::new(bucket))? {
+    if let Some(bucket_dir) = registration_parent(worktrees, Path::new(bucket))? {
         for entry in std::fs::read_dir(bucket_dir.descriptor_path())? {
             let entry = entry?;
             let name = entry.file_name();
             if entry.file_type()?.is_dir() && is_agent_dir_name(&name) {
-                if let Some(checkout) = optional_dir(&bucket_dir, Path::new(&name))? {
-                    if let Some(registration) = named(&checkout, ".git", b"gitdir: ") {
+                if let Some(checkout) = registration_parent(&bucket_dir, Path::new(&name))? {
+                    if let Ok(registration) = registration_link(&checkout, ".git", b"gitdir: ") {
                         live_backlinks.insert(registration);
                     }
                 }
             }
         }
     }
-    for entry in std::fs::read_dir(registrations.descriptor_path())? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let name = entry.file_name();
-        let name = Path::new(&name);
-        let Some(registration) = optional_dir(&registrations, name)? else {
-            continue;
-        };
+    scan_registrations(&registrations, |name, registration| {
         if live_backlinks.contains(registration.path()) {
-            continue;
+            return Ok(());
         }
-        let Some(link) = named(&registration, "gitdir", b"") else {
-            continue;
+        let Ok(link) = registration_link(registration, "gitdir", b"") else {
+            return Ok(());
         };
         let Some(checkout) = link.parent() else {
-            continue;
+            return Ok(());
         };
         let Ok(relative) = checkout.strip_prefix(worktrees.path()) else {
-            continue;
+            return Ok(());
         };
         let [std::path::Component::Normal(repo), std::path::Component::Normal(id)] =
             relative.components().collect::<Vec<_>>()[..]
         else {
-            continue;
+            return Ok(());
         };
         if repo != bucket || !is_agent_dir_name(id) || link.file_name() != Some(OsStr::new(".git"))
         {
-            continue;
+            return Ok(());
         }
         if !matches!(worktrees.directory_identity(relative), Ok(None)) {
-            continue;
+            return Ok(());
         }
         let removed = registration
             .identity()
@@ -2083,8 +2158,8 @@ pub(crate) fn recover_missing_registrations(
         if let Err(error) = removed {
             tracing::warn!(bucket, name = %name.display(), %error, "could not unregister missing managed checkout");
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// `path` as registrations name it: under the real path of its folder. The

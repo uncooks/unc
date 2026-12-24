@@ -1,309 +1,89 @@
-use std::collections::BTreeSet;
-use std::ffi::OsStr;
-use std::fs;
-use std::io::{self, Read, Seek};
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use std::{fs, io};
 
-use tokio::{sync::Mutex, time::Instant};
-use uuid::Uuid;
+use tokio::time::Instant;
 
 use super::{
     file_executor, AgentId, ClaimedWorkspaces, Incomplete, RemovalDeadline, RuntimeEngine, Scope,
 };
-use crate::blocking::BlockingExecutor;
-use crate::engine::{
-    agent_sessions::{
-        ConversationRecords, RemovalMove, RemovalPath, RemovalRecord, RemovalRegistration,
-        RemovalRoot,
-    },
-    CleanupRoots,
-};
+use crate::engine::{agent_sessions::list::SessionLists, agent_trash, CleanupRoots};
 use crate::safe_remove::PinnedRoot;
-use crate::timing::{run_with_deadline, LOCAL_GIT_TIMEOUT};
-use crate::ws_client::{
-    ArchivedCheckoutLocation, ExitedAgentRecord, SessionExecution, SessionLocator, SessionRepo,
-};
 
 const REPOSITORY_LOCK_WAIT_LIMIT: Duration = Duration::from_secs(10);
-const MAX_BACKLINK_BYTES: u64 = 16 * 1024;
-const MAX_SNAPSHOT_CONFIG_BYTES: u64 = 1024 * 1024;
 
 impl RuntimeEngine {
-    async fn preserve_checkout_for_export(
-        &self,
-        roots: &CleanupRoots,
-        agent: &AgentId,
-        checkouts: &[PathBuf],
-        kept: Option<&str>,
-        deadline: RemovalDeadline,
-    ) -> Result<(), Incomplete> {
-        let Some(store) = self.signal_tx.durable_store() else {
-            return Ok(());
-        };
-        deadline.check(agent, "read checkout export evidence")?;
-        let failed = |error: io::Error| {
-            tracing::error!(agent_id = %agent, %error, "could not preserve the kept checkout session");
-            Incomplete::Blocked("The runtime could not save the kept session's export details.")
-        };
-        let locator = store
-            .session_locator(agent.0.clone())
-            .await
-            .map_err(failed)?;
-        let mut exits: Vec<_> = self
-            .exited_agents
-            .read()
-            .await
-            .values()
-            .filter(|r| r.agent_id == agent.0 && !r.review_reservation)
-            .cloned()
-            .collect();
-        if let Ok(Some(park)) = store.legacy_review(agent.0.clone()).await {
-            if !exits.contains(&park) {
-                exits.push(park);
-            }
-        }
-        exits.sort_by_key(|r| {
-            std::cmp::Reverse((
-                r.execution_generation.unwrap_or_default(),
-                r.ordinal.unwrap_or_default(),
-            ))
-        });
-        let known = kept.map(str::to_owned).or_else(|| {
-            exits
-                .iter()
-                .find_map(|r| r.live_session_facts.session_id.clone())
-        });
-        let usable = locator.as_ref().is_some_and(|l| {
-            (known.is_none() || l.session_id == known)
-                && (l.archived_checkout.is_some()
-                    || (l.session_id.is_some()
-                        && l.execution
-                            .as_ref()
-                            .and_then(|e| e.cwd.as_ref())
-                            .is_some_and(|cwd| Path::new(cwd).is_absolute())))
-        });
-        if usable {
-            return Ok(());
-        }
-        let execution = store
-            .session_execution(agent.0.clone())
-            .await
-            .map_err(failed)?;
-        let execution = execution.filter(|e| {
-            e.cwd.as_ref().is_some_and(|p| Path::new(p).is_absolute())
-                && !exits.iter().any(|r| {
-                    exact_session_exit(r, e)
-                        && r.live_session_facts
-                            .session_id
-                            .as_ref()
-                            .is_some_and(|session| Some(session) != known.as_ref())
-                })
-        });
-        let exit = exits
-            .iter()
-            .find(|r| {
-                r.live_session_facts.session_id == known
-                    && execution.as_ref().is_none_or(|e| exact_session_exit(r, e))
-            })
-            .cloned();
-        let workspace = if let Some(execution) = &execution {
-            Some(ArchivedCheckoutLocation {
-                cwd: execution.cwd.clone().unwrap(),
-                repo: execution.repo.clone(),
-            })
-        } else {
-            let roots = roots.clone();
-            let paths = checkouts.to_vec();
-            let agent_id = agent.clone();
-            let evidence = exit.clone();
-            move_io(
-                agent,
-                deadline,
-                "verify checkout export address",
-                move || {
-                    Ok(verified_export_workspace(
-                        &roots,
-                        &agent_id,
-                        paths,
-                        evidence.as_ref(),
-                    ))
-                },
-            )
-            .await?
-        };
-        let Some(workspace) = workspace else {
-            tracing::info!(agent_id = %agent, "no verified checkout address to preserve for export");
-            return Ok(());
-        };
-        let generation = execution
-            .as_ref()
-            .map(|e| e.key.generation)
-            .or_else(|| exit.as_ref().and_then(|r| r.execution_generation))
-            .unwrap_or_default();
-        deadline.check(agent, "save checkout export address")?;
-        store
-            .persist_checkout_removal_locator(SessionLocator {
-                agent_id: agent.0.clone(),
-                revision: Uuid::new_v4(),
-                generation,
-                ordinal: exit.as_ref().and_then(|r| r.ordinal).unwrap_or_default(),
-                git: workspace.repo.is_some(),
-                cwd: None,
-                rollout: exit
-                    .as_ref()
-                    .and_then(|r| r.live_session_facts.codex_rollout.clone()),
-                session_id: known,
-                execution,
-                archived_checkout: Some(workspace),
-            })
-            .await
-            .map_err(failed)
-    }
-
     pub(super) async fn move_agent_data(
         &self,
         agent: &AgentId,
         scope: Scope,
         workspace: &ClaimedWorkspaces,
         deadline: RemovalDeadline,
+        lists: Arc<SessionLists>,
     ) -> Result<Option<super::RetainedCheckoutSession>, Incomplete> {
-        let (Some(roots), Some(records)) =
-            (self.cleanup_roots.clone(), self.conversation_records())
-        else {
+        let Some(roots) = self.cleanup_roots.clone() else {
             return Ok(None);
         };
-        let open = {
-            let records = records.clone();
-            let id = agent.clone();
-            move_io(agent, deadline, "find open removal record", move || {
-                records.open_removal(&id)
-            })
-            .await?
-        };
-
-        let kept_session = if scope == Scope::Checkout
-            && open
-                .as_ref()
-                .is_none_or(|(_, r)| r.scope == Scope::Checkout)
-        {
-            let session = self.retained_checkout_session(agent, deadline).await?;
-            self.preserve_checkout_for_export(
-                &roots,
-                agent,
-                &workspace.checkouts,
-                session.as_ref().map(|s| s.id.as_str()),
-                deadline,
-            )
-            .await?;
-            session
-        } else {
-            None
-        };
-        self.settle_removal_service_records(agent, deadline).await?;
-
-        let (disk, removal_id, record) = {
-            let records = records.clone();
-            let roots = roots.clone();
-            let agent_id = agent.clone();
-            let checkouts = workspace.checkouts.clone();
-            move_io(agent, deadline, "record agent data moves", move || {
-                let (id, mut record) =
-                    open.unwrap_or_else(|| (Uuid::new_v4(), RemovalRecord::new(&agent_id)));
-                if scope == Scope::Agent {
-                    record.scope = Scope::Agent;
-                }
-                let providers = crate::agent_env::provider_homes();
-                let disk = MoveDisk::open(
-                    roots,
-                    record.scope,
-                    &providers.opencode_data.join("opencode"),
-                )?;
-                disk.discover_moves(id, &mut record, checkouts, deadline)?;
-                if record.scope == Scope::Checkout
-                    && record.moves.is_empty()
-                    && record.registrations.is_empty()
-                {
-                    return Ok((disk, None, record));
-                }
-                if record.scope == Scope::Agent {
-                    records.give_up_journal(id, &mut record)?;
-                } else {
-                    records.update_removal(id, Some(record.clone()), |current| {
-                        *current = record.clone();
-                        Ok(())
-                    })?;
-                }
-                Ok((disk, Some(id), record))
-            })
-            .await?
-        };
-        let Some(id) = removal_id else {
-            self.retire_removed_workspace(agent, false, deadline)
-                .await?;
-            return Ok(kept_session);
-        };
-
-        let mut buckets = BTreeSet::new();
-        for entry in &record.moves {
-            if entry.source.root == RemovalRoot::Worktrees {
-                if let Some(bucket) = entry
-                    .source
-                    .path
-                    .components()
-                    .next()
-                    .and_then(|b| b.as_os_str().to_str())
-                {
-                    buckets.insert(bucket.to_owned());
-                }
-            }
-        }
-        buckets.extend(record.registrations.iter().map(|r| r.bucket.clone()));
-        let mut locks = Vec::new();
-        for bucket in buckets {
-            deadline.check(agent, "find repository lock")?;
-            locks.push(RepositoryLock {
-                mutex: roots.repo_locks.try_lock_normalized(&bucket).await,
-                bucket,
-            });
-        }
-        let full = record.scope == Scope::Agent;
-        let old_cutoff = record.cutoff_seconds;
-        RecordedMove {
-            disk,
-            id,
-            record,
-            records: records.clone(),
-            locks,
-        }
-        .run(agent, deadline, file_executor())
-        .await?;
-        self.retire_removed_workspace(agent, full, deadline).await?;
-        if full {
-            let cutoff = if let Some(cutoff) = old_cutoff {
-                cutoff
-            } else {
-                let records = records.clone();
-                move_io(agent, deadline, "save search cutoff", move || {
-                    records.update_removal(id, None, |r| {
-                        Ok(r.schedule_search(chrono::Utc::now().timestamp_millis()))
-                    })
-                })
-                .await?
-            };
-            await_search_cutoff(agent, deadline, cutoff).await?;
-        }
-        move_io(agent, deadline, "close removal record", move || {
-            records.update_removal(id, None, |r| {
-                r.closed = true;
-                Ok(())
-            })
+        let id = agent.clone();
+        let reservation = self.trash_wake.reserve();
+        let disk = move_io(agent, deadline, move || {
+            let trash = roots
+                .runtime_private
+                .child(Path::new(agent_trash::RUNTIME_TRASH), true)?;
+            let target = trash.child(Path::new(&reservation.id.to_string()), true)?;
+            Ok(Arc::new(MoveDisk {
+                opencode: agent_trash::opencode_root(&roots.runtime_private)?,
+                roots,
+                reservation,
+                trash,
+                target,
+                agent: id,
+            }))
         })
         .await?;
-        Ok(kept_session)
+
+        let mut wait_left = REPOSITORY_LOCK_WAIT_LIMIT;
+        for checkout in &workspace.checkouts {
+            let bucket = checkout
+                .iter()
+                .next()
+                .expect("checkout has a bucket")
+                .to_string_lossy();
+            let checkout = checkout.clone();
+            disk.in_repo(&bucket, deadline, &mut wait_left, move |disk| {
+                disk.move_checkout(&checkout, deadline)
+            })
+            .await?;
+        }
+        let stores = {
+            let disk = disk.clone();
+            move_io(agent, deadline, move || {
+                disk.move_private_and_scan(deadline)
+            })
+            .await?
+        };
+        for bucket in stores {
+            let store = bucket.clone();
+            disk.in_repo(&bucket, deadline, &mut wait_left, move |disk| {
+                disk.unregister(&store, deadline)
+            })
+            .await?;
+        }
+        self.settle_removal_service_records(agent, deadline).await?;
+        self.retire_removed_workspace(agent, scope == Scope::Agent, deadline)
+            .await?;
+        move_io(agent, deadline, move || {
+            disk.sync_moves(deadline)?;
+            if scope == Scope::Checkout {
+                return lists.retained_current(&disk.agent);
+            }
+            lists.hand_off(&disk.agent, disk.reservation.id)?;
+            Ok(None)
+        })
+        .await
     }
 
     async fn retire_removed_workspace(
@@ -336,123 +116,254 @@ impl RuntimeEngine {
     }
 }
 
-fn exact_session_exit(record: &ExitedAgentRecord, execution: &SessionExecution) -> bool {
-    record.agent_id == execution.key.agent_id
-        && record.execution_generation == Some(execution.key.generation)
-        && record.spawn_incarnation_id == Some(execution.key.incarnation)
+struct MoveDisk {
+    roots: CleanupRoots,
+    opencode: Option<PinnedRoot>,
+    reservation: Arc<agent_trash::Reservation>,
+    trash: PinnedRoot,
+    target: PinnedRoot,
+    agent: AgentId,
 }
 
-fn verified_export_workspace(
-    roots: &CleanupRoots,
-    agent: &AgentId,
-    checkouts: Vec<PathBuf>,
-    exit: Option<&ExitedAgentRecord>,
-) -> Option<ArchivedCheckoutLocation> {
-    let qualify = |cwd: PathBuf| -> io::Result<ArchivedCheckoutLocation> {
-        let scratch = roots.agents.path().join(&agent.0).join("scratch");
-        let cwd_text = cwd
-            .to_str()
-            .ok_or_else(|| io::Error::other("checkout path is not UTF-8"))?
-            .to_owned();
-        if cwd.canonicalize()? != cwd {
-            return Err(io::Error::other("checkout path is not canonical"));
-        }
-        let repo = if cwd == scratch {
-            roots
-                .agents
-                .child(&Path::new(&agent.0).join("scratch"), false)?;
-            None
-        } else {
-            let bucket = cwd
-                .parent()
-                .and_then(Path::file_name)
-                .and_then(OsStr::to_str)
-                .ok_or_else(|| io::Error::other("checkout has no Git store bucket"))?;
-            let resolved = roots
-                .repo_store
-                .lookup_bucket(bucket)?
-                .ok_or_else(|| io::Error::other("checkout has no recorded Git repository"))?;
-            if resolved.layout().worktree_path(&agent.0)? != cwd {
-                return Err(io::Error::other(
-                    "checkout is outside its recorded Git repository",
-                ));
-            }
-            roots.repo_store.open_workspace(&resolved, &cwd)?;
-            Some(SessionRepo {
-                endpoint_key: resolved.marker().endpoint_key.clone(),
-                owner: resolved.marker().owner.clone(),
+impl MoveDisk {
+    async fn in_repo(
+        self: &Arc<Self>,
+        bucket: &str,
+        deadline: RemovalDeadline,
+        wait_left: &mut Duration,
+        op: impl Fn(&Self) -> io::Result<()> + Send + Sync + 'static,
+    ) -> Result<(), Incomplete> {
+        let mutex = self.roots.repo_locks.try_lock_normalized(bucket).await;
+        let op = Arc::new(op);
+        loop {
+            let (disk, lock, op) = (self.clone(), mutex.clone(), op.clone());
+            if move_io(&self.agent, deadline, move || {
+                let Ok(_lock) = lock.try_lock() else {
+                    return Ok(false);
+                };
+                op(&disk).map(|()| true)
             })
-        };
-        Ok(ArchivedCheckoutLocation {
-            cwd: cwd_text,
-            repo,
-        })
-    };
-    if let Some(exit) = exit {
-        let root = if exit.bare_repo.is_some() {
-            &roots.worktrees
-        } else {
-            &roots.agents
-        };
-        if let Some(path) = exit.worktree.as_ref() {
-            let cwd = root.path().join(&path.relative);
-            if crate::engine::session_paths::witness_path(roots, exit, &cwd).is_ok() {
-                if let Ok(workspace) = qualify(cwd) {
-                    return Some(workspace);
+            .await?
+            {
+                return Ok(());
+            }
+            let started = Instant::now();
+            let until = (started + *wait_left).min(deadline.0);
+            #[cfg(test)]
+            tests::report_repository_wait(&self.agent, bucket);
+            if let Ok(guard) = tokio::time::timeout_at(until, mutex.lock()).await {
+                drop(guard);
+                let now = Instant::now();
+                if now < until {
+                    *wait_left -= now - started;
+                    continue;
                 }
             }
+            tracing::info!(agent_id = %self.agent, repository = bucket, "agent removal repository lock wait expired");
+            return Err(Incomplete::Busy);
         }
     }
-    let scratch = roots.agents.path().join(&agent.0).join("scratch");
-    let mut verified = checkouts.into_iter().chain([scratch]).filter_map(|path| {
-        qualify(path.clone()).map_err(|error| {
-            tracing::debug!(agent_id = %agent, path = %path.display(), %error, "checkout does not provide export evidence");
-        }).ok()
-    });
-    let first = verified.next();
-    if verified.next().is_some() {
-        None
-    } else {
-        first
+
+    fn move_checkout(&self, checkout: &Path, deadline: RemovalDeadline) -> io::Result<()> {
+        let leaf = OsStr::new(&self.agent.0);
+        let bucket = checkout.iter().next().expect("checkout has a bucket");
+        let Some(source) =
+            agent_trash::optional(self.roots.worktrees.child(Path::new(bucket), false))?
+        else {
+            return Ok(());
+        };
+        if agent_trash::optional(source.descriptor_path().join(leaf).symlink_metadata())?
+            .is_some_and(|entry| entry.is_dir())
+        {
+            if let Some(opencode) = &self.opencode {
+                self.move_snapshots(opencode, &source.path().join(leaf), deadline)?;
+            }
+        }
+        let mut name = OsString::from("checkout-");
+        name.push(bucket);
+        rename(&source, leaf, &self.target, &name)
+    }
+
+    fn move_snapshots(
+        &self,
+        opencode: &PinnedRoot,
+        checkout: &Path,
+        deadline: RemovalDeadline,
+    ) -> io::Result<()> {
+        let Some(snapshots) = agent_trash::optional(opencode.child(Path::new("snapshot"), false))?
+        else {
+            return Ok(());
+        };
+        let hash = snapshot_key(checkout);
+        for source in child_dirs(&snapshots)? {
+            check_time(deadline)?;
+            let source = source?;
+            if source.directory_identity(Path::new(&hash))?.is_some() {
+                let trash = opencode.child(Path::new(agent_trash::OPENCODE_TRASH), true)?;
+                let dest = trash.child(Path::new(&self.reservation.id.to_string()), true)?;
+                let mut name = OsString::from(&hash);
+                name.push("-");
+                name.push(source.path().file_name().expect("project name"));
+                rename(&source, OsStr::new(&hash), &dest, &name)?;
+                trash.sync_directory()?;
+                opencode.sync_directory()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn move_private_and_scan(&self, deadline: RemovalDeadline) -> io::Result<Vec<String>> {
+        let leaf = OsStr::new(&self.agent.0);
+        rename(&self.roots.agents, leaf, &self.target, OsStr::new("agent"))?;
+        rename(
+            &self.roots.runtime_private,
+            leaf,
+            &self.target,
+            OsStr::new("runtime"),
+        )?;
+        let mut matched = Vec::new();
+        let mut warned = false;
+        for entry in fs::read_dir(self.roots.repos.descriptor_path())? {
+            check_time(deadline)?;
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(bucket) = name
+                .to_str()
+                .and_then(|s| s.strip_suffix(".git"))
+                .filter(|s| super::super::is_safe_filename(s))
+            else {
+                continue;
+            };
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let Some(bare) = self.roots.repo_store.bare(bucket)? else {
+                continue;
+            };
+            let mut found = false;
+            self.registrations(&bare, deadline, &mut warned, |_, _| {
+                found = true;
+                Ok(())
+            })?;
+            if found {
+                matched.push(bucket.to_owned());
+            }
+        }
+        Ok(matched)
+    }
+
+    fn unregister(&self, bucket: &str, deadline: RemovalDeadline) -> io::Result<()> {
+        let Some(bare) = self.roots.repo_store.bare(bucket)? else {
+            return Ok(());
+        };
+        self.registrations(&bare, deadline, &mut true, |root, name| {
+            let target = format!("git-{}", snapshot_key(&Path::new(bucket).join(name)));
+            rename(root, name.as_os_str(), &self.target, OsStr::new(&target))?;
+            if agent_trash::optional(root.descriptor_path().join(name).symlink_metadata())?
+                .is_some()
+            {
+                return Err(io::Error::other(format!(
+                    "Git registration remains: {}",
+                    root.path().join(name).display()
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    fn registrations(
+        &self,
+        bare: &PinnedRoot,
+        deadline: RemovalDeadline,
+        warned: &mut bool,
+        visit: impl FnMut(&PinnedRoot, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        crate::repo::scan_agent_registrations(
+            bare,
+            self.roots.worktrees.path(),
+            &self.roots.agents.path().join(&self.agent.0).join("scratch"),
+            &self.agent.0,
+            || check_time(deadline),
+            visit,
+            warned,
+        )
+    }
+
+    fn sync_moves(&self, deadline: RemovalDeadline) -> io::Result<()> {
+        self.roots.agents.sync_directory()?;
+        sync_children(&self.roots.worktrees, deadline)?;
+        sync_children(&self.trash, deadline)?;
+        self.roots.runtime_private.sync_directory()?;
+        if let Some(opencode) = &self.opencode {
+            for name in ["snapshot", agent_trash::OPENCODE_TRASH] {
+                if let Some(root) = agent_trash::optional(opencode.child(Path::new(name), false))? {
+                    sync_children(&root, deadline)?;
+                }
+            }
+            opencode.sync_directory()?;
+        }
+        Ok(())
     }
 }
 
-async fn await_search_cutoff(
-    agent: &AgentId,
-    deadline: RemovalDeadline,
-    cutoff: i64,
-) -> Result<(), Incomplete> {
-    loop {
-        deadline.check(agent, "wait for conversation search cutoff")?;
-        let remain = cutoff
-            .saturating_mul(1_000)
-            .saturating_sub(chrono::Utc::now().timestamp_millis());
-        if remain <= 0 {
-            return Ok(());
-        }
-        let until = tokio::time::Instant::now() + Duration::from_millis(remain as u64);
-        tokio::time::sleep_until(until.min(deadline.0)).await;
+fn child_dirs(root: &PinnedRoot) -> io::Result<impl Iterator<Item = io::Result<PinnedRoot>> + '_> {
+    Ok(fs::read_dir(root.descriptor_path())?.filter_map(|entry| {
+        let open = || {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                return Ok(None);
+            }
+            agent_trash::optional(root.child(Path::new(&entry.file_name()), false))
+        };
+        open().transpose()
+    }))
+}
+
+fn sync_children(root: &PinnedRoot, deadline: RemovalDeadline) -> io::Result<()> {
+    for dir in child_dirs(root)? {
+        check_time(deadline)?;
+        dir?.sync_directory()?;
     }
+    root.sync_directory()
+}
+
+fn rename(from: &PinnedRoot, name: &OsStr, to: &PinnedRoot, target: &OsStr) -> io::Result<()> {
+    if let Err(error) = from.move_entry_to(name, to, target) {
+        if error.kind() != io::ErrorKind::NotFound
+            || !from
+                .descriptor_path()
+                .join(name)
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "rename {} into {}: {error}",
+                    from.path().join(name).display(),
+                    to.path().display()
+                ),
+            ));
+        }
+    }
+    to.sync_directory().and(from.sync_directory())
+}
+
+fn snapshot_key(path: &Path) -> String {
+    use std::fmt::Write as _;
+    let mut hash = String::with_capacity(40);
+    for byte in openssl::sha::sha1(path.as_os_str().as_bytes()) {
+        write!(hash, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    hash
 }
 
 async fn move_io<T: Send + 'static>(
     agent: &AgentId,
     deadline: RemovalDeadline,
-    phase: &'static str,
     job: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> Result<T, Incomplete> {
-    move_io_on(file_executor(), agent, deadline, phase, job).await
-}
-
-async fn move_io_on<T: Send + 'static>(
-    executor: &BlockingExecutor,
-    agent: &AgentId,
-    deadline: RemovalDeadline,
-    phase: &'static str,
-    job: impl FnOnce() -> io::Result<T> + Send + 'static,
-) -> Result<T, Incomplete> {
-    deadline.check(agent, phase)?;
-    let result = executor
+    let result = file_executor()
         .run(move || {
             check_time(deadline)?;
             job()
@@ -461,670 +372,36 @@ async fn move_io_on<T: Send + 'static>(
         .map_err(io::Error::other)
         .and_then(|result| result);
     result.map_err(|error| {
-        if error.kind() == io::ErrorKind::WouldBlock {
-            tracing::debug!(agent_id = %agent, phase, %error, "agent removal is busy");
-            Incomplete::Busy
-        } else if error.kind() == io::ErrorKind::TimedOut {
-            tracing::error!(agent_id = %agent, phase, %error, "agent removal deadline elapsed");
+        tracing::error!(agent_id = %agent, %error, "could not move agent data");
+        if matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ) {
             Incomplete::Busy
         } else {
-            tracing::error!(agent_id = %agent, phase, %error, "could not move agent data");
             Incomplete::Blocked("The runtime could not move the agent's files.")
         }
     })
 }
 
 fn check_time(deadline: RemovalDeadline) -> io::Result<()> {
-    if tokio::time::Instant::now() >= deadline.0 {
+    if Instant::now() >= deadline.0 {
         return Err(io::ErrorKind::TimedOut.into());
     }
     Ok(())
 }
 
-struct RepositoryLock {
-    bucket: String,
-    mutex: Arc<Mutex<()>>,
-}
-
-enum ApplyOutcome {
-    Applied,
-    RepositoryBusy(usize),
-}
-
-struct RecordedMove {
-    disk: MoveDisk,
-    id: Uuid,
-    record: RemovalRecord,
-    records: ConversationRecords,
-    locks: Vec<RepositoryLock>,
-}
-
-impl RecordedMove {
-    async fn run(
-        self,
-        agent: &AgentId,
-        deadline: RemovalDeadline,
-        executor: &BlockingExecutor,
-    ) -> Result<(), Incomplete> {
-        let this = Arc::new(self);
-        let mut wait_left = REPOSITORY_LOCK_WAIT_LIMIT;
-        loop {
-            let job = this.clone();
-            let outcome = move_io_on(
-                executor,
-                agent,
-                deadline,
-                "move agent data and unregister checkouts",
-                move || job.try_apply(deadline),
-            )
-            .await?;
-            let ApplyOutcome::RepositoryBusy(index) = outcome else {
-                return Ok(());
-            };
-            let repo = &this.locks[index];
-            let started = Instant::now();
-            let until = (started + wait_left).min(deadline.0);
-            #[cfg(test)]
-            tests::report_repository_wait(agent, &repo.bucket);
-            // The async wait learns that the lock is free; only the file job
-            // may hold it while changing the checkout or Git registration.
-            if started < until {
-                if let Ok(guard) = tokio::time::timeout_at(until, repo.mutex.lock()).await {
-                    drop(guard);
-                    let now = Instant::now();
-                    if now < until {
-                        wait_left -= now - started;
-                        continue;
-                    }
-                }
-            }
-            tracing::info!(agent_id = %agent, repository = %repo.bucket, "agent removal repository lock wait expired");
-            return Err(Incomplete::Busy);
-        }
-    }
-
-    fn try_apply(&self, deadline: RemovalDeadline) -> io::Result<ApplyOutcome> {
-        {
-            let mut guards = Vec::with_capacity(self.locks.len());
-            for (index, repo) in self.locks.iter().enumerate() {
-                let Ok(guard) = repo.mutex.clone().try_lock_owned() else {
-                    return Ok(ApplyOutcome::RepositoryBusy(index));
-                };
-                guards.push(guard);
-            }
-            self.disk.apply(self.id, &self.record, deadline)?;
-        }
-        if let Some(epoch) = self.record.released_journal {
-            self.records
-                .journal_moved(&AgentId::new(&self.record.agent_id), epoch)?;
-        }
-        Ok(ApplyOutcome::Applied)
-    }
-}
-
-struct MoveDisk {
-    roots: CleanupRoots,
-    opencode: Option<PinnedRoot>,
-}
-
-impl MoveDisk {
-    fn open(roots: CleanupRoots, scope: Scope, opencode: &Path) -> io::Result<Self> {
-        let opencode = if scope == Scope::Agent {
-            optional(PinnedRoot::admit(opencode, false))?
-        } else {
-            None
-        };
-        Ok(Self { roots, opencode })
-    }
-
-    fn discover_moves(
-        &self,
-        id: Uuid,
-        record: &mut RemovalRecord,
-        checkouts: Vec<PathBuf>,
-        deadline: RemovalDeadline,
-    ) -> io::Result<()> {
-        let agent = record.agent_id.clone();
-        let leaf = Path::new(&agent);
-        for (root, path) in [(RemovalRoot::Agents, leaf), (RemovalRoot::Runtime, leaf)] {
-            self.add_if_present(
-                id,
-                record,
-                RemovalPath {
-                    root,
-                    path: path.into(),
-                },
-                deadline,
-            )?;
-        }
-        for checkout in checkouts {
-            let relative = checkout
-                .strip_prefix(self.roots.worktrees.path())
-                .map_err(io::Error::other)?;
-            self.add_if_present(
-                id,
-                record,
-                RemovalPath {
-                    root: RemovalRoot::Worktrees,
-                    path: relative.into(),
-                },
-                deadline,
-            )?;
-        }
-        for registration in self.registrations(&agent, deadline)? {
-            if !record.registrations.contains(&registration) {
-                record.registrations.push(registration);
-            }
-        }
-        if record.scope == Scope::Agent {
-            self.add_if_present(
-                id,
-                record,
-                RemovalPath {
-                    root: RemovalRoot::Runtime,
-                    path: Path::new(".sessions").join(leaf),
-                },
-                deadline,
-            )?;
-            for path in self.snapshot_stores(&agent, &record.registrations, deadline)? {
-                self.add_if_present(
-                    id,
-                    record,
-                    RemovalPath {
-                        root: RemovalRoot::OpenCode,
-                        path,
-                    },
-                    deadline,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    fn add_if_present(
-        &self,
-        id: Uuid,
-        record: &mut RemovalRecord,
-        source: RemovalPath,
-        deadline: RemovalDeadline,
-    ) -> io::Result<()> {
-        check_time(deadline)?;
-        if !self.exists(&source)? {
-            return Ok(());
-        }
-        for prior in record
-            .moves
-            .iter()
-            .rev()
-            .filter(|entry| entry.source == source)
-        {
-            if !self.exists(&prior.target)? {
-                return Ok(());
-            }
-        }
-        let (root, folder) = if source.root == RemovalRoot::OpenCode {
-            (RemovalRoot::OpenCode, ".unc-trash")
-        } else {
-            (RemovalRoot::Runtime, ".trash")
-        };
-        let path = Path::new(folder)
-            .join(id.to_string())
-            .join(format!("move-{}", record.moves.len()));
-        record.moves.push(RemovalMove {
-            source,
-            target: RemovalPath { root, path },
-        });
-        // A newly observed source belongs to this removal and needs a fresh cutoff.
-        record.cutoff_seconds = None;
-        Ok(())
-    }
-
-    fn root(&self, root: RemovalRoot) -> io::Result<&PinnedRoot> {
-        match root {
-            RemovalRoot::Worktrees => Ok(&self.roots.worktrees),
-            RemovalRoot::Agents => Ok(&self.roots.agents),
-            RemovalRoot::Runtime => Ok(&self.roots.runtime_private),
-            RemovalRoot::OpenCode => self.opencode.as_ref().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "OpenCode data root is absent")
-            }),
-        }
-    }
-
-    fn exists(&self, entry: &RemovalPath) -> io::Result<bool> {
-        let (parent, name) = parent_and_name(&entry.path)?;
-        let Some(parent) = optional(self.root(entry.root).and_then(|root| child(root, parent)))?
-        else {
-            return Ok(false);
-        };
-        Ok(optional(fs::symlink_metadata(parent.descriptor_path().join(name)))?.is_some())
-    }
-
-    fn apply(&self, id: Uuid, record: &RemovalRecord, deadline: RemovalDeadline) -> io::Result<()> {
-        for (index, entry) in record.moves.iter().enumerate() {
-            check_time(deadline)?;
-            self.validate_source(record, &entry.source)?;
-            self.move_entry(id, index, entry)?;
-        }
-        for registration in &record.registrations {
-            check_time(deadline)?;
-            if registration.name.components().count() != 1
-                || !matches!(
-                    registration.name.components().next(),
-                    Some(Component::Normal(_))
-                )
-                || !self.owns_checkout(&record.agent_id, &registration.checkout)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid Git registration in removal record",
-                ));
-            }
-            self.unregister(registration)?;
-        }
-        for entry in &record.moves {
-            check_time(deadline)?;
-            if self.exists(&entry.source)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "new data appeared at a removal source",
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_source(&self, record: &RemovalRecord, source: &RemovalPath) -> io::Result<()> {
-        parent_and_name(&source.path)?;
-        let leaf = Path::new(&record.agent_id);
-        let valid = match source.root {
-            RemovalRoot::Agents => source.path == leaf,
-            RemovalRoot::Runtime => {
-                source.path == leaf
-                    || (record.scope == Scope::Agent
-                        && source.path == Path::new(".sessions").join(leaf))
-            }
-            RemovalRoot::Worktrees => {
-                source.path.components().count() == 2
-                    && source.path.file_name() == Some(leaf.as_os_str())
-            }
-            RemovalRoot::OpenCode => {
-                record.scope == Scope::Agent
-                    && source.path.starts_with("snapshot")
-                    && source.path.components().count() == 3
-            }
-        };
-        if !valid {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid removal source",
-            ));
-        }
-        Ok(())
-    }
-
-    fn move_entry(&self, id: Uuid, index: usize, entry: &RemovalMove) -> io::Result<()> {
-        let (expected_root, expected_dir) = if entry.source.root == RemovalRoot::OpenCode {
-            (RemovalRoot::OpenCode, ".unc-trash")
-        } else {
-            (RemovalRoot::Runtime, ".trash")
-        };
-        if entry.target.root != expected_root
-            || entry.target.path
-                != Path::new(expected_dir)
-                    .join(id.to_string())
-                    .join(format!("move-{index}"))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid removal move target",
-            ));
-        }
-        let (source_dir, source_name) = parent_and_name(&entry.source.path)?;
-        let source_root = self.root(entry.source.root)?;
-        let source = optional(child(source_root, source_dir))?;
-        let found = match &source {
-            Some(source) => optional(fs::symlink_metadata(
-                source.descriptor_path().join(source_name),
-            ))?
-            .is_some(),
-            None => false,
-        };
-        let (target_dir, target_name) = parent_and_name(&entry.target.path)?;
-        let target_root = self.root(expected_root)?;
-        let target = if found || self.exists(&entry.target)? {
-            let trash = target_root.child(Path::new(expected_dir), true)?;
-            let target = target_root.child(target_dir, true)?;
-            target_root.sync_directory()?;
-            trash.sync_directory()?;
-            target
-        } else {
-            return Ok(());
-        };
-        if found
-            && optional(fs::symlink_metadata(
-                target.descriptor_path().join(target_name),
-            ))?
-            .is_none()
-        {
-            source
-                .as_ref()
-                .unwrap()
-                .move_entry_to(source_name, &target, target_name)
-                .map_err(|error| {
-                    io::Error::new(
-                        error.kind(),
-                        format!(
-                            "rename {} into {}: {error}",
-                            source_root.path().join(&entry.source.path).display(),
-                            target_root.path().join(&entry.target.path).display()
-                        ),
-                    )
-                })?;
-        }
-        // Repeat both syncs even when the rename is already visible.
-        target.sync_directory()?;
-        if let Some(parent) = source {
-            parent.sync_directory()?;
-        }
-        Ok(())
-    }
-
-    fn registrations(
-        &self,
-        agent: &str,
-        deadline: RemovalDeadline,
-    ) -> io::Result<Vec<RemovalRegistration>> {
-        let mut found = Vec::new();
-        scan_store_entries(&self.roots.repos, agent, deadline, |entry| {
-            let os_name = entry.file_name();
-            let Some(bucket) = os_name
-                .to_str()
-                .and_then(|s| s.strip_suffix(".git"))
-                .filter(|s| super::super::is_safe_filename(s))
-            else {
-                return Ok(());
-            };
-            if !entry.file_type()?.is_dir() {
-                return Ok(());
-            }
-            let Some(bare) = self.roots.repo_store.bare(bucket)? else {
-                return Ok(());
-            };
-            let Some(registrations) = optional(bare.child(Path::new("worktrees"), false))? else {
-                return Ok(());
-            };
-            scan_store_entries(&registrations, agent, deadline, |entry| {
-                if !entry.file_type()?.is_dir() {
-                    return Ok(());
-                }
-                let name = PathBuf::from(entry.file_name());
-                let Some(dir) = optional(registrations.child(&name, false))? else {
-                    return Ok(());
-                };
-                let Some(checkout) = registration_checkout(&dir)? else {
-                    return Ok(());
-                };
-                if self.owns_checkout(agent, &checkout) {
-                    found.push(RemovalRegistration {
-                        bucket: bucket.into(),
-                        name,
-                        checkout,
-                        identity: dir.identity()?,
-                    });
-                }
-                Ok(())
-            })
-        })?;
-        Ok(found)
-    }
-
-    fn owns_checkout(&self, agent: &str, checkout: &Path) -> bool {
-        let Some(relative) = checkout.strip_prefix(self.roots.repos.path()).ok() else {
-            return false;
-        };
-        let mut parts = relative.components();
-        match parts.next().map(|c| c.as_os_str().to_str()) {
-            Some(Some("worktrees")) => {
-                parts.next().is_some()
-                    && parts.next().is_some_and(|p| p.as_os_str() == agent)
-                    && parts.next().is_none()
-            }
-            Some(Some("agents")) => {
-                parts.next().is_some_and(|p| p.as_os_str() == agent)
-                    && parts.next().is_some_and(|p| p.as_os_str() == "scratch")
-            }
-            _ => false,
-        }
-    }
-
-    fn unregister(&self, registration: &RemovalRegistration) -> io::Result<()> {
-        let Some(bare) = self.roots.repo_store.bare(&registration.bucket)? else {
-            return Ok(());
-        };
-        let Some(root) = optional(bare.child(Path::new("worktrees"), false))? else {
-            return Ok(());
-        };
-        if let Some(dir) = optional(root.child(&registration.name, false))? {
-            if dir.identity()? == registration.identity
-                && registration_checkout(&dir)?.as_ref() == Some(&registration.checkout)
-            {
-                root.remove_private_dir_if_identity(&registration.name, registration.identity)?;
-            }
-        }
-        if root.directory_identity(&registration.name)? == Some(registration.identity) {
-            return Err(io::Error::other(format!(
-                "Git registration still present: {}",
-                root.path().join(&registration.name).display()
-            )));
-        }
-        root.sync_directory()
-    }
-
-    fn snapshot_stores(
-        &self,
-        agent: &str,
-        registrations: &[RemovalRegistration],
-        deadline: RemovalDeadline,
-    ) -> io::Result<Vec<PathBuf>> {
-        let Some(opencode) = &self.opencode else {
-            return Ok(Vec::new());
-        };
-        let Some(snapshots) = optional(opencode.child(Path::new("snapshot"), false))? else {
-            return Ok(Vec::new());
-        };
-        let mut found = Vec::new();
-        scan_store_entries(&snapshots, agent, deadline, |project| {
-            if !project.file_type()?.is_dir() {
-                return Ok(());
-            }
-            let name = PathBuf::from(project.file_name());
-            let Some(project) = optional(snapshots.child(&name, false))? else {
-                return Ok(());
-            };
-            scan_store_entries(&project, agent, deadline, |store| {
-                if !store.file_type()?.is_dir() {
-                    return Ok(());
-                }
-                let leaf = PathBuf::from(store.file_name());
-                let Some(store) = optional(project.child(&leaf, false))? else {
-                    return Ok(());
-                };
-                if let Some(checkout) = snapshot_worktree(&store, agent, deadline)? {
-                    let managed = checkout.starts_with(self.roots.worktrees.path())
-                        && self.owns_checkout(agent, &checkout);
-                    let scratch = self.roots.agents.path().join(agent).join("scratch");
-                    if managed
-                        || checkout == scratch
-                        || registrations.iter().any(|r| r.checkout == checkout)
-                    {
-                        found.push(Path::new("snapshot").join(&name).join(leaf));
-                    }
-                }
-                Ok(())
-            })
-        })?;
-        Ok(found)
-    }
-}
-
-/// Discovery needs positive evidence. An invalid entry cannot authorize a
-/// move or unregister, and does not invalidate evidence from other stores.
-fn scan_store_entries(
-    root: &PinnedRoot,
-    agent: &str,
-    deadline: RemovalDeadline,
-    mut inspect: impl FnMut(fs::DirEntry) -> io::Result<()>,
-) -> io::Result<()> {
-    check_time(deadline)?;
-    for entry in fs::read_dir(root.descriptor_path())? {
-        check_time(deadline)?;
-        let (path, result) = match entry {
-            Ok(entry) => (root.path().join(entry.file_name()), inspect(entry)),
-            Err(error) => (root.path().to_path_buf(), Err(error)),
-        };
-        if let Err(error) = result {
-            check_time(deadline)?;
-            tracing::warn!(agent_id = agent, path = %path.display(), %error, "skipping unreadable entry during removal discovery");
-        }
-    }
-    check_time(deadline)
-}
-
-fn parent_and_name(path: &Path) -> io::Result<(&Path, &OsStr)> {
-    if !path.components().all(|c| matches!(c, Component::Normal(_))) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid relative move path",
-        ));
-    }
-    path.parent()
-        .zip(path.file_name())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "move path has no leaf"))
-}
-
-fn child(root: &PinnedRoot, path: &Path) -> io::Result<PinnedRoot> {
-    if path.as_os_str().is_empty() {
-        Ok(root.clone())
-    } else {
-        root.child(path, false)
-    }
-}
-
-fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
-    match result {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        result => result.map(Some),
-    }
-}
-
-/// A backlink (absolute or relative to its registration) must name a .git file.
-fn registration_checkout(dir: &PinnedRoot) -> io::Result<Option<PathBuf>> {
-    let Some(file) = optional(dir.open_regular(Path::new("gitdir")))? else {
-        return Ok(None);
-    };
-    let mut bytes = Vec::new();
-    file.take(MAX_BACKLINK_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_BACKLINK_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Git registration backlink is too long",
-        ));
-    }
-    let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-    let path = dir.path().join(OsStr::from_bytes(bytes));
-    if path.file_name() != Some(OsStr::new(".git")) {
-        return Ok(None);
-    }
-    Ok(path.parent().map(lexical_path))
-}
-
-fn snapshot_worktree(
-    store: &PinnedRoot,
-    agent: &str,
-    deadline: RemovalDeadline,
-) -> io::Result<Option<PathBuf>> {
-    let Some(mut config) = optional(store.open_regular(Path::new("config")))? else {
-        return Ok(None);
-    };
-    let mut bytes = Vec::new();
-    (&mut config)
-        .take(MAX_SNAPSHOT_CONFIG_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_SNAPSHOT_CONFIG_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "OpenCode snapshot config is too large",
-        ));
-    }
-    // Managed worktree paths include the literal agent id.
-    if !bytes
-        .windows(agent.len())
-        .any(|part| part == agent.as_bytes())
-    {
-        return Ok(None);
-    }
-    config.rewind()?;
-    check_time(deadline)?;
-    let output = run_with_deadline(
-        Command::new("git")
-            .args([
-                "config",
-                "--no-includes",
-                "--file",
-                "-",
-                "--get",
-                "core.worktree",
-            ])
-            .stdin(Stdio::from(config))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null()),
-        LOCAL_GIT_TIMEOUT.min(
-            deadline
-                .0
-                .saturating_duration_since(tokio::time::Instant::now()),
-        ),
-    )?;
-    match output.status.code() {
-        Some(0) => {
-            let bytes = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
-            let path = Path::new(OsStr::from_bytes(bytes));
-            Ok((!bytes.is_empty()).then(|| lexical_path(&store.path().join(path))))
-        }
-        Some(1) => Ok(None),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "invalid OpenCode snapshot config at {}",
-                store.path().display()
-            ),
-        )),
-    }
-}
-
-fn lexical_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            _ => out.push(part),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timing::LOCAL_GIT_TIMEOUT;
     use crate::{
         blocking::{DelayGate, ReleaseGateOnDrop},
         engine::agent_sessions::Provider,
-        types::Command as RuntimeCommand,
     };
-    use std::cell::RefCell;
+    use std::{cell::RefCell, collections::BTreeSet, path::PathBuf, process::Command};
     use tokio::{sync::mpsc, task::JoinHandle};
+    use uuid::Uuid;
 
     type RepositoryWait = (AgentId, String);
 
@@ -1166,166 +443,11 @@ mod tests {
     fn fixture() -> (tempfile::TempDir, RuntimeEngine) {
         let dir = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(dir.path().join("repos")));
-        engine
-            .conversation_records()
-            .unwrap()
-            .import_legacy(&[])
-            .unwrap();
         (dir, engine)
     }
 
     fn deadline() -> RemovalDeadline {
-        RemovalDeadline(tokio::time::Instant::now() + super::super::REMOVAL_TIME_LIMIT)
-    }
-
-    #[tokio::test]
-    async fn both_scopes_wait_for_legacy_evidence() {
-        let dir = tempfile::tempdir().unwrap();
-        let repos = dir.path().join("repos");
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
-        let files = repos.join("agents/123");
-        fs::create_dir(&files).unwrap();
-        let agent = AgentId::new("123");
-        for scope in [Scope::Checkout, Scope::Agent] {
-            let result = engine.remove_agent_data(agent.clone(), scope).await;
-            assert_eq!(
-                result,
-                serde_json::json!({"done": false, "retrySoon": true})
-            );
-            assert!(files.is_dir());
-            assert!(engine
-                .conversation_records()
-                .unwrap()
-                .removal_records()
-                .unwrap()
-                .is_empty());
-        }
-    }
-
-    #[tokio::test]
-    async fn startup_recovery_unblocks_removal_and_preserves_known_session_with_no_exit() {
-        let dir = tempfile::tempdir().unwrap();
-        let repos = dir.path().join("repos");
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
-        let records = engine.conversation_records().unwrap();
-        let store = Arc::new(
-            crate::ws_client::DurableSignalStore::open_for_runtime(
-                dir.path(),
-                "01TEST00000000000000000000",
-                dir.path().join("codex"),
-                Some(records.clone()),
-                crate::blocking::short_executor().clone(),
-                #[cfg(feature = "test-support")]
-                None,
-            )
-            .await
-            .unwrap(),
-        );
-        engine
-            .install_durable_signal_store(store.clone())
-            .await
-            .unwrap();
-        for with_execution in [true, false] {
-            let agent = AgentId::new(if with_execution { "123" } else { "124" });
-            let scratch = repos.join("agents").join(&agent.0).join("scratch");
-            fs::create_dir_all(&scratch).unwrap();
-            records
-                .started(&agent, Provider::Claude, "kept", true, None)
-                .await
-                .unwrap();
-            if with_execution {
-                let inc = Uuid::new_v4();
-                engine
-                    .begin_session_attempt(&agent, "1", Some(1), Some(inc))
-                    .await
-                    .unwrap();
-                engine
-                    .record_session_cwd(&agent, "1", Some(1), Some(inc), None, &scratch)
-                    .await
-                    .unwrap();
-            }
-            let result = engine
-                .remove_agent_data(agent.clone(), Scope::Checkout)
-                .await;
-            assert_eq!(result["done"], true);
-            assert_eq!(result["session"]["id"], "kept");
-            assert!(!scratch.exists());
-            let locator = store.session_locator(agent.0).await.unwrap().unwrap();
-            assert_eq!(locator.execution.is_some(), with_execution);
-            assert_eq!(Path::new(&locator.archived_checkout.unwrap().cwd), scratch);
-            assert_eq!(locator.session_id.as_deref(), Some("kept"));
-        }
-        let unknown = AgentId::new("125");
-        let result = engine
-            .remove_agent_data(unknown.clone(), Scope::Checkout)
-            .await;
-        assert_eq!(result, serde_json::json!({"done": true}));
-        assert!(store.session_locator(unknown.0).await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn open_checkout_record_resumes_and_upgrades_after_a_partial_move() {
-        let (dir, engine) = fixture();
-        let repos = dir.path().join("repos");
-        let agent = AgentId::new("123");
-        let checkout = repos.join("worktrees/store/123");
-        let private = repos.join("runtime/123");
-        let artifacts = repos.join("agents/123");
-        for path in [&checkout, &private, &artifacts] {
-            fs::create_dir_all(path).unwrap();
-            fs::write(path.join("marker"), "first").unwrap();
-        }
-        let roots = engine.cleanup_roots.clone().unwrap();
-        let records = engine.conversation_records().unwrap();
-        records
-            .started(&agent, Provider::Claude, "kept", true, None)
-            .await
-            .unwrap();
-        let disk = MoveDisk::open(roots, Scope::Checkout, dir.path()).unwrap();
-        let id = Uuid::new_v4();
-        let mut record = RemovalRecord::new(&agent);
-        disk.discover_moves(id, &mut record, vec![checkout.clone()], deadline())
-            .unwrap();
-        records
-            .update_removal(id, Some(record.clone()), |_| Ok(()))
-            .unwrap();
-
-        // Simulate exit after a rename, with the remaining moves only in the record.
-        disk.move_entry(id, 0, &record.moves[0]).unwrap();
-        assert!(!artifacts.exists());
-        fs::create_dir(&artifacts).unwrap();
-        fs::write(artifacts.join("marker"), "second").unwrap();
-        drop((records, disk, engine));
-        let reopened = RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
-        let records = reopened.conversation_records().unwrap();
-        records.import_legacy(&[]).unwrap();
-
-        let result = reopened
-            .handle_command(RuntimeCommand::RemoveAgent {
-                agent_id: agent.clone(),
-            })
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(result, serde_json::json!({"done": true}));
-        assert!(!checkout.exists() && !private.exists() && !artifacts.exists());
-        let installed = records.removal_records().unwrap();
-        assert_eq!(installed.len(), 1);
-        let done = &installed[&id];
-        assert!(done.closed);
-        assert_eq!(done.scope, Scope::Agent);
-        assert!(done.conversations.contains_key("kept"));
-        assert!(done.cutoff_seconds.unwrap() <= chrono::Utc::now().timestamp());
-        let artifact_moves: Vec<_> = done
-            .moves
-            .iter()
-            .filter(|m| m.source.root == RemovalRoot::Agents)
-            .collect();
-        assert_eq!(artifact_moves.len(), 2);
-        for (m, expected) in artifact_moves.into_iter().zip(["first", "second"]) {
-            let data = repos.join("runtime").join(&m.target.path).join("marker");
-            assert_eq!(fs::read_to_string(data).unwrap(), expected);
-        }
+        RemovalDeadline(Instant::now() + super::super::REMOVAL_TIME_LIMIT)
     }
 
     fn git(path: &Path, args: &[&OsStr]) {
@@ -1417,91 +539,6 @@ mod tests {
             ],
         );
         assert!(checkout.join(".git").is_file());
-    }
-
-    #[tokio::test]
-    async fn removal_skips_unreadable_foreign_repositories_and_overlong_backlinks() {
-        use std::os::unix::fs::symlink;
-
-        let (dir, engine) = fixture();
-        let repos = dir.path().join("repos");
-        let bare = repos.join("one.git");
-        let agent = AgentId::new("123");
-        let checkout = repos.join("worktrees/one/123");
-        let registration = staged_registration(&bare, &checkout, "feature");
-        let unknown = bare.join("worktrees/unknown");
-        fs::create_dir(&unknown).unwrap();
-        let oversized = vec![b'x'; MAX_BACKLINK_BYTES as usize + 1];
-        fs::write(unknown.join("gitdir"), &oversized).unwrap();
-
-        let foreign = repos.join("foreign.git");
-        let foreign_data = dir.path().join("foreign-registrations");
-        fs::create_dir(&foreign).unwrap();
-        fs::create_dir(&foreign_data).unwrap();
-        fs::write(foreign_data.join("keep"), "foreign").unwrap();
-        // The scan refuses to follow an unpinned worktrees folder.
-        symlink(&foreign_data, foreign.join("worktrees")).unwrap();
-
-        let result = engine.remove_agent_data(agent, Scope::Checkout).await;
-        assert_eq!(result, serde_json::json!({"done": true}));
-        assert!(!checkout.exists() && !registration.exists());
-        assert_eq!(fs::read(unknown.join("gitdir")).unwrap(), oversized);
-        assert_eq!(
-            fs::read_link(foreign.join("worktrees")).unwrap(),
-            foreign_data
-        );
-        assert_eq!(
-            fs::read_to_string(foreign_data.join("keep")).unwrap(),
-            "foreign"
-        );
-    }
-
-    #[tokio::test]
-    async fn unregister_failure_keeps_the_open_removal_and_retry_finishes_it() {
-        use std::os::unix::fs::symlink;
-        let (dir, engine) = fixture();
-        let roots = engine.cleanup_roots.clone().unwrap();
-        let repos = roots.repos.path().to_path_buf();
-        let id = Uuid::new_v4();
-        let agent = AgentId::new("123");
-        let checkout = repos.join("worktrees/one/123");
-        let registration = staged_registration(&repos.join("one.git"), &checkout, "feature");
-        let disk = MoveDisk::open(roots, Scope::Checkout, dir.path()).unwrap();
-        let records = engine.conversation_records().unwrap();
-        let mut record = RemovalRecord::new(&agent);
-        disk.discover_moves(id, &mut record, vec![checkout.clone()], deadline())
-            .unwrap();
-        records
-            .update_removal(id, Some(record), |_| Ok(()))
-            .unwrap();
-        let parked = dir.path().join("registration-backup");
-        fs::rename(&registration, &parked).unwrap();
-        symlink(&parked, &registration).unwrap();
-
-        let first = engine
-            .remove_agent_data(agent.clone(), Scope::Checkout)
-            .await;
-        assert_eq!(first["done"], false);
-        assert!(!checkout.exists());
-        assert!(!records.removal(id).unwrap().unwrap().closed);
-        assert!(parked.is_dir());
-        let moved = repos
-            .join("runtime/.trash")
-            .join(id.to_string())
-            .join("move-0");
-        assert!(moved.is_dir());
-        engine.start_agent_trash().unwrap().finish().await;
-        assert!(
-            moved.is_dir(),
-            "the worker must leave open removal files in place"
-        );
-        assert!(!records.removal(id).unwrap().unwrap().closed);
-        fs::remove_file(&registration).unwrap();
-        fs::rename(parked, &registration).unwrap();
-        let second = engine.remove_agent_data(agent, Scope::Checkout).await;
-        assert_eq!(second, serde_json::json!({"done": true}));
-        assert!(records.removal(id).unwrap().unwrap().closed);
-        assert!(!registration.exists());
     }
 
     #[tokio::test]
@@ -1607,6 +644,18 @@ mod tests {
             }
         }
         assert!(!other_checkout.exists() && !other_registration.exists());
+        let starting = AgentId::new("127");
+        let mut signals = engine.subscribe_signals();
+        engine
+            .handle_command(crate::engine::tests::mock_spawn_command(
+                &starting,
+                1,
+                Uuid::new_v4(),
+            ))
+            .await
+            .unwrap();
+        crate::engine::tests::wait_for_replacement_spawn(&starting, &mut signals).await;
+
         detached_registration(&bare, &sibling);
         drop(repository);
         for answer in [first.await.unwrap(), second_command.await.unwrap()] {
@@ -1615,6 +664,7 @@ mod tests {
         assert!(sibling.join(".git").is_file());
         assert!(!checkout.exists() && !registration.exists());
         assert!(!second_checkout.exists() && !second_registration.exists());
+        engine.stop_all_agents().await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -1666,248 +716,428 @@ mod tests {
             elapsed <= REPOSITORY_LOCK_WAIT_LIMIT + Duration::from_millis(1),
             "{elapsed:?}"
         );
-        for path in [checkout, registration, linked, linked_registration] {
-            assert!(path.exists(), "missing {}", path.display());
-        }
-        let (_, open) = engine
-            .conversation_records()
-            .unwrap()
-            .open_removal(&agent)
-            .unwrap()
-            .unwrap();
-        assert!(!open.closed);
-        assert_eq!(open.registrations.len(), 2);
+        assert!(!checkout.exists() && !linked.exists());
+        assert!(!registration.exists() && linked_registration.exists());
     }
 
     #[tokio::test]
-    async fn a_move_queued_for_file_workers_does_not_hold_the_repository_lock() {
+    async fn queued_move_cannot_own_the_repo_lock_and_caller_cancellation_does_not_free_trash() {
         let (dir, engine) = fixture();
-        let roots = engine.cleanup_roots.clone().unwrap();
-        let bare = dir.path().join("repos/one.git");
+        let roots = engine.cleanup_roots.as_ref().unwrap();
         let checkout = dir.path().join("repos/worktrees/one/123");
-        let registration = staged_registration(&bare, &checkout, "feature");
+        staged_registration(&dir.path().join("repos/one.git"), &checkout, "test");
         let agent = AgentId::new("123");
-        let records = engine.conversation_records().unwrap();
-        let id = Uuid::new_v4();
-        let disk = MoveDisk::open(roots.clone(), Scope::Checkout, dir.path()).unwrap();
-        let mut record = RemovalRecord::new(&agent);
-        disk.discover_moves(id, &mut record, vec![checkout.clone()], deadline())
-            .unwrap();
-        records
-            .update_removal(id, Some(record.clone()), |_| Ok(()))
-            .unwrap();
         let lock = roots.repo_locks.try_lock_normalized("one").await;
-        let sibling = lock.clone().lock_owned().await;
 
-        let executor = BlockingExecutor::new(2);
+        let held = lock.lock().await;
         let mut waits = repository_waits();
-        let mut command = tokio::spawn({
-            let executor = executor.clone();
-            let lock = lock.clone();
-            async move {
-                RecordedMove {
-                    disk,
-                    id,
-                    record,
-                    records,
-                    locks: vec![RepositoryLock {
-                        bucket: "one".into(),
-                        mutex: lock,
-                    }],
-                }
-                .run(&agent, deadline(), &executor)
-                .await
-                .is_ok()
-            }
-        });
-        let (agent, bucket) = wait_for_repository(&mut waits, &mut command).await;
-        assert_eq!((agent.0.as_str(), bucket.as_str()), ("123", "one"));
+        let mut caller = checkout_removal(&engine, &agent);
+        assert_eq!(
+            wait_for_repository(&mut waits, &mut caller).await,
+            (agent.clone(), "one".into())
+        );
 
         let gate = Arc::new(DelayGate::default());
         let _release = ReleaseGateOnDrop(gate.clone());
+        let files = file_executor();
         let workers: Vec<_> = (0..2)
             .map(|_| {
                 let gate = gate.clone();
-                tokio::spawn(executor.run(move || gate.wait()))
+                tokio::spawn(files.run(move || gate.wait()))
             })
             .collect();
         gate.wait_for_entries(2).await;
-        drop(sibling);
-        // Wait for the retried job to queue, then take the lock before a worker is free.
-        while executor.waiting() == 0 {
-            assert!(!command.is_finished());
-            tokio::task::yield_now().await;
-        }
-        let operation = lock
-            .try_lock_owned()
-            .expect("a queued move must not hold Git's lock");
-        assert!(checkout.exists() && registration.exists());
-        drop(operation);
+        drop(held);
+        let held = tokio::time::timeout(Duration::from_secs(5), lock.lock())
+            .await
+            .expect("a queued file move must not hold Git's lock");
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        let trash = roots.runtime_private.path().join(".trash");
+        let active = fs::read_dir(trash).unwrap().next().unwrap().unwrap().path();
+        engine
+            .start_agent_trash(|_| async { BTreeSet::new() })
+            .unwrap()
+            .finish()
+            .await;
+        assert!(active.exists());
+        assert!(checkout.exists());
+
+        drop(held);
         gate.release();
         for worker in workers {
             worker.await.unwrap().unwrap();
         }
-        assert!(command.await.unwrap());
-        assert!(!checkout.exists() && !registration.exists());
+        while engine.session_uses.read(&agent).is_none() {
+            tokio::task::yield_now().await;
+        }
+        assert!(!checkout.exists());
     }
 
     #[tokio::test]
-    async fn closed_removal_never_answers_a_new_run_at_the_same_path() {
+    async fn missing_gitdir_does_not_authorize_removing_a_neighbors_registration() {
+        let (dir, engine) = fixture();
+        let bare = dir.path().join("repos/one.git");
+        let neighbor = dir.path().join("repos/agents/124/scratch/deps/123");
+        let registration = staged_registration(&bare, &neighbor, "neighbor");
+        fs::remove_file(registration.join("gitdir")).unwrap();
+
+        let answer = engine
+            .remove_agent_data(AgentId::new("123"), Scope::Agent)
+            .await;
+        assert_eq!(answer["done"], true, "{answer}");
+        assert!(registration.exists());
+        git(
+            &neighbor,
+            &[OsStr::new("status"), OsStr::new("--porcelain")],
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_registration_does_not_hand_off_the_list_and_retry_finds_it_without_checkout(
+    ) {
+        let (dir, engine) = fixture();
+        let checkout = dir.path().join("repos/worktrees/one/123");
+        let registration =
+            staged_registration(&dir.path().join("repos/one.git"), &checkout, "test");
+        let backlink = registration.join("gitdir");
+        let agent = AgentId::new("123");
+        let lists = engine.session_lists().unwrap();
+        lists
+            .started(&agent, Provider::Opencode, "session", None, false, None)
+            .unwrap();
+
+        let good = fs::read(&backlink).unwrap();
+        fs::write(&backlink, [b'x'; 4097]).unwrap();
+        let answer = engine.remove_agent_data(agent.clone(), Scope::Agent).await;
+        assert_eq!(answer["done"], false, "{answer}");
+        assert!(registration.exists() && !checkout.exists());
+        assert!(lists
+            .check_source(&agent, Provider::Opencode, "session")
+            .is_ok());
+
+        fs::write(backlink, good).unwrap();
+        let answer = engine.remove_agent_data(agent.clone(), Scope::Agent).await;
+        assert_eq!(answer["done"], true, "{answer}");
+        assert!(!registration.exists());
+        assert!(lists
+            .check_source(&agent, Provider::Opencode, "session")
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn restart_repeats_a_full_removal_across_each_disk_cut() {
+        for cut in 0..=6 {
+            let (dir, engine) = fixture();
+            let repos = dir.path().join("repos");
+            let roots = engine.cleanup_roots.clone().unwrap();
+            let checkout = repos.join("worktrees/one/123");
+            let registration = staged_registration(&repos.join("one.git"), &checkout, "test");
+            let agent = AgentId::new("123");
+            let lists = engine.session_lists().unwrap();
+            lists
+                .started(&agent, Provider::Opencode, "session", None, false, None)
+                .unwrap();
+            for path in ["runtime/123", "agents/123/scratch", "agents/124/scratch"] {
+                fs::create_dir_all(repos.join(path)).unwrap();
+            }
+            if cut >= 1 {
+                let batch = Uuid::new_v4();
+                let target = roots
+                    .runtime_private
+                    .child(&Path::new(".trash").join(batch.to_string()), true)
+                    .unwrap();
+                if cut >= 2 {
+                    // Simulate an interrupted move before the source and target fsyncs.
+                    fs::rename(&checkout, target.path().join("checkout-one")).unwrap();
+                }
+                if cut >= 3 {
+                    fs::rename(repos.join("agents/123"), target.path().join("agent")).unwrap();
+                    fs::rename(repos.join("runtime/123"), target.path().join("runtime")).unwrap();
+                }
+                if cut >= 4 {
+                    fs::rename(&registration, target.path().join("registration")).unwrap();
+                }
+                if cut >= 5 {
+                    engine
+                        .retire_removed_workspace(&agent, true, deadline())
+                        .await
+                        .unwrap();
+                }
+                if cut >= 6 {
+                    lists.hand_off(&agent, batch).unwrap();
+                }
+            }
+            drop(engine);
+            let restarted = RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
+            let response = restarted.remove_agent_data(agent, Scope::Agent).await;
+            assert_eq!(response["done"], true, "cut {cut}: {response}");
+            assert!(!checkout.exists() && !registration.exists());
+            assert!(!repos.join("runtime/123").exists());
+            assert!(!repos.join("agents/123").exists());
+            assert!(repos.join("agents/124/scratch").exists());
+            let mut ids = Vec::new();
+            for entry in fs::read_dir(repos.join("runtime/.trash")).unwrap() {
+                let id = Uuid::parse_str(entry.unwrap().file_name().to_str().unwrap()).unwrap();
+                ids.extend(
+                    restarted
+                        .session_lists()
+                        .unwrap()
+                        .pending(id)
+                        .unwrap()
+                        .into_iter()
+                        .map(|entry| entry.key.id),
+                );
+            }
+            assert_eq!(ids, ["session"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn checkout_keeps_current_and_second_run_gets_a_different_trash_batch() {
         let (dir, engine) = fixture();
         let repos = dir.path().join("repos");
         let agent = AgentId::new("123");
-        let path = repos.join("worktrees/store/123");
-        for bytes in ["first", "second"] {
-            fs::create_dir_all(&path).unwrap();
-            fs::write(path.join("marker"), bytes).unwrap();
-            let result = engine
-                .remove_agent_data(agent.clone(), Scope::Checkout)
-                .await;
-            assert_eq!(result, serde_json::json!({"done": true}));
-            assert!(!path.exists());
-        }
-        let found = engine
-            .conversation_records()
-            .unwrap()
-            .removal_records()
+        let data = repos.join("agents/123");
+        let lists = engine.session_lists().unwrap();
+        lists
+            .started(&agent, Provider::Opencode, "kept", None, false, None)
             .unwrap();
-        assert_eq!(found.len(), 2);
-        let mut markers = BTreeSet::new();
-        for record in found.values() {
-            assert!(record.closed);
-            let target = &record.moves[0].target.path;
-            markers.insert(
-                fs::read_to_string(repos.join("runtime").join(target).join("marker")).unwrap(),
-            );
+        for (marker, scope) in [("first", Scope::Checkout), ("second", Scope::Agent)] {
+            fs::create_dir(&data).unwrap();
+            fs::write(data.join(marker), b"payload").unwrap();
+            let answer = engine.remove_agent_data(agent.clone(), scope).await;
+            assert_eq!(answer["done"], true, "{answer}");
+            if scope == Scope::Checkout {
+                assert_eq!(answer["session"]["id"], "kept");
+            }
         }
+        let trash = repos.join("runtime/.trash");
+        let batches: Vec<_> = fs::read_dir(trash)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(batches.len(), 2);
+        for marker in ["first", "second"] {
+            assert!(batches
+                .iter()
+                .any(|entry| entry.join("agent").join(marker).exists()));
+        }
+        assert!(batches
+            .iter()
+            .any(|entry| entry.join("conversations.json").exists()));
+    }
+
+    #[tokio::test]
+    async fn rename_failure_cannot_ack_or_hand_off_and_does_not_delete_the_source() {
+        let (dir, engine) = fixture();
+        let roots = engine.cleanup_roots.clone().unwrap();
+        let target = roots
+            .runtime_private
+            .child(Path::new(".trash/test-batch"), true)
+            .unwrap();
+        fs::create_dir(target.path().join("agent")).unwrap();
+        let agent = AgentId::new("123");
+        let source = dir.path().join("repos/agents/123");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("keep"), b"keep").unwrap();
+        assert!(rename(
+            &roots.agents,
+            OsStr::new("123"),
+            &target,
+            OsStr::new("agent")
+        )
+        .is_err());
+        assert_eq!(fs::read(source.join("keep")).unwrap(), b"keep");
+        assert!(!target.path().join("conversations.json").exists());
+
+        // Block the trash root itself, so the real command cannot start moving.
+        let trash = roots
+            .runtime_private
+            .path()
+            .join(agent_trash::RUNTIME_TRASH);
+        fs::rename(&trash, trash.with_extension("blocked")).unwrap();
+        fs::write(&trash, b"not a directory").unwrap();
+        let answer = engine.remove_agent_data(agent, Scope::Agent).await;
+        assert_eq!(answer["done"], false, "{answer}");
+        assert!(source.join("keep").exists());
+    }
+    #[tokio::test]
+    async fn failed_list_sync_and_new_discovery_replay_into_two_batches() {
+        let (dir, engine) = fixture();
+        let repos = dir.path().join("repos");
+        let lists = engine.session_lists().unwrap();
+        let agent = AgentId::new("123");
+        lists
+            .started(&agent, Provider::Opencode, "old", None, false, None)
+            .unwrap();
+        lists
+            .fail_handoff_sync
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let first = engine.remove_agent_data(agent.clone(), Scope::Agent).await;
+        assert_eq!(first["done"], false, "{first}");
+        lists.add_found(
+            &repos,
+            [(
+                Provider::Opencode,
+                "found".into(),
+                repos.join("agents/123/scratch"),
+            )],
+        );
+        let second = engine.remove_agent_data(agent, Scope::Agent).await;
+        assert_eq!(second["done"], true, "{second}");
+
+        let batches: BTreeSet<_> = fs::read_dir(repos.join("runtime/.trash"))
+            .unwrap()
+            .map(|entry| {
+                let id = Uuid::parse_str(entry.unwrap().file_name().to_str().unwrap()).unwrap();
+                let pending = lists.pending(id).unwrap();
+                assert_eq!(pending.len(), 1);
+                pending.into_iter().next().unwrap().key.id
+            })
+            .collect();
+        assert_eq!(batches, BTreeSet::from(["old".into(), "found".into()]));
+    }
+
+    #[test]
+    fn snapshot_key_matches_opencode_1_19_6() {
         assert_eq!(
-            markers,
-            BTreeSet::from(["first".to_owned(), "second".to_owned()])
+            snapshot_key(Path::new(
+                "/tmp/unc-opencode-snapshot-example/worktrees/example/42"
+            )),
+            "d29b27546446bc47405762271ea8111235ad2f4b",
         );
     }
 
     #[tokio::test]
-    async fn full_removal_gives_up_the_conversation_after_a_closed_checkout_removal() {
+    async fn moves_snapshot_created_by_installed_opencode() {
+        use axum::{http::header::CONTENT_TYPE, routing::post, Router};
+
         let (dir, engine) = fixture();
-        let agent = AgentId::new("123");
-        let records = engine.conversation_records().unwrap();
-        records
-            .started(&agent, Provider::Opencode, "retained", true, None)
+        let roots = engine.cleanup_roots.clone().unwrap();
+        let checkout = roots.worktrees.path().join("one/123");
+        staged_registration(&roots.repos.path().join("one.git"), &checkout, "test");
+        let local = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", local.local_addr().unwrap());
+        let reply = concat!(
+            "data: {\"id\":\"id\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Done\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"id\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(
+                local,
+                Router::new().route(
+                    "/v1/chat/completions",
+                    post(move || async move { ([(CONTENT_TYPE, "text/event-stream")], reply) }),
+                ),
+            )
             .await
             .unwrap();
-        fs::create_dir_all(dir.path().join("repos/agents/123/scratch")).unwrap();
-        let checkout = engine
-            .remove_agent_data(agent.clone(), Scope::Checkout)
-            .await;
-        assert_eq!(checkout["session"]["id"], "retained");
-        assert!(records.current(&agent).unwrap().is_some());
-        let done = engine.remove_agent_data(agent.clone(), Scope::Agent).await;
-        assert_eq!(done, serde_json::json!({"done": true}));
-        assert!(records.current(&agent).unwrap().is_none());
-        let entries = records.removal_records().unwrap();
-        assert_eq!(entries.len(), 2);
-        let full = entries.values().find(|r| r.scope == Scope::Agent).unwrap();
-        assert!(full.closed);
-        assert_eq!(full.conversations["retained"], Some(Provider::Opencode));
-        assert!(full.pending_search.contains(&Provider::Opencode));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn unmovable_checkout_is_not_deleted_or_acknowledged() {
-        use std::os::unix::fs::MetadataExt;
-        let (dir, engine) = fixture();
-        let Ok(other_device) = tempfile::tempdir_in("/dev/shm") else {
-            return;
+        });
+        let config = serde_json::json!({
+            "model": "probe/test", "snapshot": true,
+            "provider": { "probe": {
+                "npm": "@ai-sdk/openai-compatible", "name": "Probe",
+                "options": { "baseURL": base, "apiKey": "test-key" },
+                "models": { "test": { "name": "Test", "limit": { "context": 100000, "output": 1000 } } }
+            }}
+        });
+        let mut cli = tokio::process::Command::new("opencode");
+        cli.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("OPENCODE_CONFIG_CONTENT", config.to_string())
+            .env("OPENCODE_DISABLE_MODELS_FETCH", "true")
+            .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
+            .current_dir(&checkout)
+            .args(["run", "--format", "json", "Answer with Done"])
+            .kill_on_drop(true);
+        for (key, name) in [
+            ("HOME", "home"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("XDG_STATE_HOME", "state"),
+        ] {
+            let path = dir.path().join(name);
+            fs::create_dir(&path).unwrap();
+            cli.env(key, path);
+        }
+        let result = tokio::time::timeout(Duration::from_secs(30), cli.output())
+            .await
+            .unwrap();
+        server.abort();
+        let output = match result {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                eprintln!("Skipping: OpenCode CLI is not installed");
+                return;
+            }
+            result => result.unwrap(),
         };
-        if fs::metadata(dir.path()).unwrap().dev()
-            == fs::metadata(other_device.path()).unwrap().dev()
-        {
-            return;
-        }
-        let mut roots = engine.cleanup_roots.clone().unwrap();
-        roots.worktrees = PinnedRoot::admit(other_device.path(), false).unwrap();
-        let checkout = roots.worktrees.path().join("one/123");
-        fs::create_dir_all(&checkout).unwrap();
-        fs::write(checkout.join("keep"), "files").unwrap();
-        let disk = MoveDisk::open(roots, Scope::Checkout, dir.path()).unwrap();
-        let agent = AgentId::new("123");
-        let id = Uuid::new_v4();
-        let mut record = RemovalRecord::new(&agent);
-        disk.discover_moves(id, &mut record, vec![checkout.clone()], deadline())
-            .unwrap();
-        let records = engine.conversation_records().unwrap();
-        records
-            .update_removal(id, Some(record.clone()), |_| Ok(()))
-            .unwrap();
-        assert!(disk.apply(id, &record, deadline()).is_err());
-        assert_eq!(fs::read_to_string(checkout.join("keep")).unwrap(), "files");
-        assert!(!records.removal(id).unwrap().unwrap().closed);
-    }
-
-    #[test]
-    fn opencode_snapshot_moves_only_with_its_exact_old_checkout_and_on_its_volume() {
-        let (dir, engine) = fixture();
-        let cross = tempfile::tempdir_in("/dev/shm")
-            .or_else(|_| tempfile::tempdir())
-            .unwrap();
-        let roots = engine.cleanup_roots.clone().unwrap();
-        let opencode = cross.path().join("opencode");
-        let checkout = roots.worktrees.path().join("bucket/123");
-        let unrelated = roots.worktrees.path().join("bucket/123-similar");
-        let old = opencode.join("snapshot/project/old");
-        let other = opencode.join("snapshot/project/other");
-        let broken = opencode.join("snapshot/project/broken");
-        let unrelated_broken = opencode.join("snapshot/project/unrelated-broken");
-        for (store, worktree) in [(&old, checkout), (&other, unrelated)] {
-            fs::create_dir_all(store).unwrap();
-            fs::write(
-                store.join("config"),
-                format!("[core]\nworktree = {}\n", worktree.display()),
-            )
-            .unwrap();
-        }
-        fs::create_dir(&broken).unwrap();
-        fs::create_dir(&unrelated_broken).unwrap();
-        // A substring match is not ownership evidence, nor is a broken config.
-        let broken_config = "[core\nworktree = /other/1234\n";
-        let unrelated_config = "[core\nworktree = /other/789\n";
-        fs::write(broken.join("config"), broken_config).unwrap();
-        fs::write(unrelated_broken.join("config"), unrelated_config).unwrap();
-        let broken_store = PinnedRoot::admit(&broken, false).unwrap();
-        let unrelated_store = PinnedRoot::admit(&unrelated_broken, false).unwrap();
-        assert!(snapshot_worktree(&broken_store, "123", deadline()).is_err());
-        assert!(snapshot_worktree(&unrelated_store, "123", deadline())
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let opencode = PinnedRoot::admit(&dir.path().join("data/opencode"), false).unwrap();
+        let project = fs::read_dir(opencode.path().join("snapshot"))
             .unwrap()
-            .is_none());
-        let disk = MoveDisk::open(roots, Scope::Agent, &opencode).unwrap();
-        let id = Uuid::new_v4();
-        let mut record = RemovalRecord::new(&AgentId::new("123"));
-        record.scope = Scope::Agent;
-        disk.discover_moves(id, &mut record, Vec::new(), deadline())
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let actual = fs::read_dir(&project)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let neighbor = project.join("another-checkout");
+        fs::create_dir(&neighbor).unwrap();
+        let reservation = engine.trash_wake.reserve();
+        let trash = roots
+            .runtime_private
+            .child(Path::new(".trash"), true)
             .unwrap();
-        assert_eq!(record.moves.len(), 1);
-        disk.apply(id, &record, deadline()).unwrap();
-        assert!(!old.exists() && other.is_dir());
-        assert_eq!(
-            fs::read_to_string(broken.join("config")).unwrap(),
-            broken_config
-        );
-        assert_eq!(
-            fs::read_to_string(unrelated_broken.join("config")).unwrap(),
-            unrelated_config
-        );
-        fs::create_dir(&old).unwrap();
-        assert!(old.is_dir());
-        assert!(opencode
-            .join(&record.moves[0].target.path)
-            .join("config")
-            .is_file());
-        // The archive is relative to the provider root, not to the repos volume.
-        assert!(!dir
+        let target = trash
+            .child(Path::new(&reservation.id.to_string()), true)
+            .unwrap();
+        let dest = opencode
             .path()
-            .join("repos/runtime")
-            .join(&record.moves[0].target.path)
-            .exists());
+            .join(".unc-trash")
+            .join(reservation.id.to_string());
+        let agent = AgentId::new("123");
+        let mut disk = MoveDisk {
+            roots,
+            opencode: Some(opencode.clone()),
+            reservation,
+            trash,
+            target,
+            agent,
+        };
+        disk.move_snapshots(&opencode, &checkout, deadline())
+            .unwrap();
+        assert!(!actual.exists());
+        assert!(
+            checkout.exists(),
+            "crash cut between snapshot and checkout moves"
+        );
+        assert!(neighbor.exists());
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+
+        disk.reservation = engine.trash_wake.reserve();
+        disk.target = disk
+            .trash
+            .child(Path::new(&disk.reservation.id.to_string()), true)
+            .unwrap();
+        disk.move_checkout(Path::new("one/123"), deadline())
+            .unwrap();
+        disk.unregister("one", deadline()).unwrap();
+        disk.sync_moves(deadline()).unwrap();
+        assert!(!checkout.exists());
+        assert!(!actual.exists());
+        assert!(neighbor.exists());
+        assert_eq!(fs::read_dir(dest).unwrap().count(), 1);
     }
 }

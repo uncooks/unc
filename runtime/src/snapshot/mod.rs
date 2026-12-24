@@ -1040,116 +1040,6 @@ impl SnapshotRuntime {
             }
         }
     }
-    pub(crate) async fn capture_for_agent_removal(
-        self: &Arc<Self>,
-        agent: &AgentId,
-        paths: Vec<PathBuf>,
-        stopped: std::collections::HashSet<PathBuf>,
-        executor: &crate::blocking::BlockingExecutor,
-        deadline: tokio::time::Instant,
-    ) -> io::Result<Option<OwnedMutexGuard<()>>> {
-        let Some(config) = self.config() else {
-            return Ok(None);
-        };
-        let permit = tokio::time::timeout_at(deadline, self.builds.acquire_agent(&agent.0))
-            .await
-            .map_err(|_| io::ErrorKind::TimedOut)?;
-        let this = self.clone();
-        let agent = agent.clone();
-        executor
-            .run(move || {
-                let check = || {
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(io::Error::from(io::ErrorKind::TimedOut));
-                    }
-                    Ok(())
-                };
-                check()?;
-                let queued = entries(&config).unwrap_or_else(|error| {
-                    tracing::warn!(agent_id = %agent, path = %config.root.display(), %error, "could not read queued snapshots for removal");
-                    this.report_capture_failure(
-                        RuntimeFailureScope::Runtime {}, RuntimeFailureCause::DiskIo, error,
-                    );
-                    Vec::new()
-                });
-                let mut pending_scopes = std::collections::HashSet::new();
-                for (file, entry) in queued {
-                    if entry.context.agent_id != agent.0
-                        || !paths.contains(&entry.context.worktree)
-                        || entry.archive.is_some()
-                        || entry.terminal_failure.is_some()
-                    {
-                        continue;
-                    }
-                    check()?;
-                    pending_scopes.insert((entry.context.key(), entry.scope.clone()));
-                    let _ = this.build_on_worker(&file, &entry, Instant::now());
-                }
-                for path in paths {
-                    if stopped.contains(&path) {
-                        continue;
-                    }
-                    check()?;
-                    let contexts = this
-                        .retained_contexts(|ctx| ctx.agent_id == agent.0 && ctx.worktree == path);
-                    if contexts.is_empty() && path.join(".git").exists() && !head_detached(&path) {
-                        let key = format!("path:{}", path.display());
-                        if this.missing_final_contexts.lock().unwrap().insert(key) {
-                            this.report_capture_failure(
-                                RuntimeFailureScope::Runtime {},
-                                RuntimeFailureCause::Unknown,
-                                "final snapshot has no retained identity",
-                            );
-                        }
-                    }
-                    for ctx in contexts {
-                        if this
-                            .contexts
-                            .lock()
-                            .unwrap()
-                            .get(&ctx.key())
-                            .is_none_or(|record| record.state.final_captured)
-                        {
-                            continue;
-                        }
-                        let mut settled = true;
-                        let mut jobs = Vec::new();
-                        for &scope in final_scopes(&ctx) {
-                            check()?;
-                            if pending_scopes.contains(&(ctx.key(), scope.to_owned())) {
-                                continue;
-                            }
-                            match this.enqueue_final_scope(&config, &ctx, scope) {
-                                Ok(Some(job)) => jobs.push(job),
-                                Ok(None) => (),
-                                Err(error) => {
-                                    this.report_final_capture_once(
-                                        &ctx,
-                                        RuntimeFailureCause::DiskIo,
-                                        error,
-                                    );
-                                    settled = false;
-                                }
-                            }
-                        }
-                        if settled {
-                            if let Some(record) = this.contexts.lock().unwrap().get_mut(&ctx.key())
-                            {
-                                record.state.final_captured = true;
-                            }
-                        }
-                        for (file, entry) in jobs {
-                            check()?;
-                            let _ = this.build_on_worker(&file, &entry, Instant::now());
-                        }
-                    }
-                }
-                check()?;
-                Ok(Some(permit))
-            })
-            .await
-            .map_err(io::Error::other)?
-    }
 
     fn enqueue_final_scope(
         &self,
@@ -2422,94 +2312,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removal_snapshot_deadline_keeps_running_build_and_reuses_it_on_retry() {
-        let (_dir, runtime, ctx) = fixture();
-        fs::write(ctx.worktree.join("a"), "last change before removal\n").unwrap();
-        let held = runtime.hold_next_build_for_test();
-        let executor = crate::blocking::BlockingExecutor::new(2);
-        crate::test_clock::frozen(async {
-            let time_limit = Duration::from_secs(60);
-            let capture = tokio::spawn({
-                let runtime = runtime.clone();
-                let path = ctx.worktree.clone();
-                let executor = executor.clone();
-                async move {
-                    runtime
-                        .capture_for_agent_removal(
-                            &AgentId::new("1"),
-                            vec![path],
-                            HashSet::new(),
-                            &executor,
-                            tokio::time::Instant::now() + time_limit,
-                        )
-                        .await
-                }
-            });
-            held.0.wait_for_entries(1).await;
-            tokio::time::advance(time_limit).await;
-            assert!(
-                !capture.is_finished(),
-                "the lane cannot finish while the build reads files"
-            );
-            held.0.release();
-            assert_eq!(
-                capture.await.unwrap().unwrap_err().kind(),
-                io::ErrorKind::TimedOut
-            );
-            let _retained_permit = runtime
-                .capture_for_agent_removal(
-                    &AgentId::new("1"),
-                    vec![ctx.worktree.clone()],
-                    HashSet::new(),
-                    &executor,
-                    tokio::time::Instant::now() + time_limit,
-                )
-                .await
-                .unwrap()
-                .unwrap();
-            assert_two_archives(&runtime);
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn removal_joins_a_supervisor_snapshot_past_its_budget() {
-        let (_dir, runtime, ctx) = fixture();
-        let held = runtime.hold_next_build_for_test();
-        let executor = crate::blocking::BlockingExecutor::new(2);
-        crate::test_clock::frozen(async {
-            let capture = tokio::spawn({
-                let runtime = runtime.clone();
-                let incarnation = ctx.spawn_incarnation_id;
-                async move {
-                    runtime
-                        .capture_final_snapshot("1", Some(7), Some(incarnation), None)
-                        .await
-                }
-            });
-            held.0.wait_for_entries(1).await;
-            tokio::time::advance(FINAL_SNAPSHOT_CAPTURE_BUDGET + Duration::from_secs(1)).await;
-            capture.await.unwrap();
-            let agent = AgentId::new("1");
-            let removal = runtime.capture_for_agent_removal(
-                &agent,
-                vec![ctx.worktree.clone()],
-                HashSet::from([ctx.worktree.clone()]),
-                &executor,
-                tokio::time::Instant::now() + Duration::from_secs(60),
-            );
-            tokio::pin!(removal);
-            assert!(futures_util::poll!(removal.as_mut()).is_pending());
-            held.0.release();
-            let _permit = removal.await.unwrap().unwrap();
-            let archived = entries(&runtime.config().unwrap()).unwrap();
-            assert_eq!(archived.len(), 1);
-            assert!(archived[0].1.archive.is_some());
-        })
-        .await;
-    }
-
-    #[tokio::test]
     async fn final_waiter_behind_a_busy_agent_leaves_room_for_another_agent() {
         let _executor = crate::blocking::isolate_test_executors(2, 1);
         let (dir, runtime, first) = fixture();
@@ -3113,13 +2915,8 @@ mod tests {
         assert!(config.root.join("queue").join(e.archive.unwrap()).exists());
     }
     #[tokio::test]
-    async fn checkout_removal_captures_retained_identity_before_move() {
+    async fn checkout_removal_does_not_capture_a_stopped_checkout() {
         let (_dir, engine, runtime, wt, _incarnation) = retained_owner_fixture();
-        engine
-            .conversation_records()
-            .unwrap()
-            .import_legacy(&[])
-            .unwrap();
         let answer = engine
             .handle_command(crate::types::Command::RemoveCheckout {
                 agent_id: AgentId::new("1"),
@@ -3129,7 +2926,7 @@ mod tests {
             .unwrap();
         assert_eq!(answer["done"], true);
         assert!(!wt.exists());
-        assert_two_archives(&runtime);
+        assert!(entries(&runtime.config().unwrap()).unwrap().is_empty());
         runtime.reconcile();
         assert_owner_retired(&runtime);
     }

@@ -91,8 +91,7 @@ pub(crate) use outbox::MAX_SUPERSEDED_KEYS;
 pub(crate) use outbox::{
     ArchivedCheckoutLocation, DurableLiveSessionFacts, DurableRelativePath, DurableSignalStore,
     ExitedAgentDisposition, ExitedAgentKey, ExitedAgentPhase, ExitedAgentRecord,
-    ExitedAgentTerminalKind, ReviewProof, SessionExecution, SessionExecutionKey, SessionLocator,
-    SessionRepo,
+    ExitedAgentTerminalKind, ReviewProof, SessionExecution, SessionExecutionKey, SessionRepo,
 };
 
 /// How long `begin_shutdown` waits for a live session to write its draining
@@ -830,14 +829,8 @@ impl WsClient {
             // received removals in the receiver, lane queues, or running.
             let removals = crate::engine::agent_removal::MAX_AGENT_REMOVALS
                 .saturating_sub(self.removal_slots.available_permits());
-            let counts = self
-                .engine
-                .conversation_records()
-                .and_then(|records| records.trash_counts());
             tracing::warn!(
                 removals,
-                open_trash = ?counts.map(|(open, _)| open),
-                total_trash = ?counts.map(|(_, total)| total),
                 "revoked access drain interrupted; leaving pending removals and trash"
             );
         }
@@ -930,7 +923,9 @@ impl WsClient {
                 }
             };
 
-        let mut trash = self.engine.start_agent_trash();
+        let mut trash = self
+            .engine
+            .start_agent_trash(|_| async { Default::default() });
         loop {
             tracing::info!(url = %self.config.url, "connecting to control plane");
 
@@ -4256,7 +4251,9 @@ mod tests {
         let private = repos.join("agents/15");
         std::fs::create_dir(&private).unwrap();
         std::fs::write(private.join("output"), "data").unwrap();
-        let mut trash = engine.start_agent_trash().unwrap();
+        let mut trash = engine
+            .start_agent_trash(|_| async { Default::default() })
+            .unwrap();
         let removing = AgentId::new("15");
         let (stop, release_stop) = engine
             .install_held_stop_agent_for_test(removing, 1, Uuid::new_v4())
