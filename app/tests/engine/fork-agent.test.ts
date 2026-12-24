@@ -52,6 +52,7 @@ import { ulid } from "ulid";
 import { z } from "zod";
 import WebSocket from "../helpers/runtime-test-websocket";
 import {
+  agentDataRemovals,
   accountIntegrations,
   accountIntegrationProjects,
   forkSpawnAttempts,
@@ -2188,7 +2189,7 @@ describe("fork_agent spawn settlement", () => {
     }
   });
 
-  it("stops the launched incarnation when the capture fails after SpawnAgent", async () => {
+  it("queues removal for the launched fork when the capture fails after SpawnAgent", async () => {
     const { db, pglite } = await createTestDatabase();
     const { port, close } = await startRuntimeWsTestServer();
     let ws: WebSocket | undefined;
@@ -2211,21 +2212,16 @@ describe("fork_agent spawn settlement", () => {
       const fork = await forkRow(db, forkResult.agent_id);
       expect(fork.state).toBe("errored");
       expect(fork.stopReason).toBe(FORK_SETUP_FAILED_STOP_REASON);
-      expect(fork.forkCleanupAttemptId).not.toBeNull();
-
-      const spawn = mockRt.commands.find(
-        (c): c is SpawnAgentCommand => c.type === "SpawnAgent" && c.agentId === String(fork.id),
-      );
-      const stops = mockRt.commands.filter(
-        (c) => c.type === "StopAgent" && c.agentId === String(fork.id),
-      );
-      expect(stops).toEqual([
-        expect.objectContaining({
-          keepWorktree: false,
-          expectedExecutionGeneration: fork.executionGeneration,
-          expectedSpawnIncarnationId: must(spawn, "fork SpawnAgent").spawnIncarnationId,
-        }),
-      ]);
+      expect(fork.forkCleanupAttemptId).toBeNull();
+      expect(
+        await db.select().from(agentDataRemovals).where(eq(agentDataRemovals.agentId, fork.id)),
+      ).toMatchObject([{ runtimeId: fork.runtimeId, agentId: fork.id, scope: "agent" }]);
+      expect(
+        await db.select().from(forkSpawnAttempts).where(eq(forkSpawnAttempts.agentId, fork.id)),
+      ).toMatchObject([{ state: "failed", dueAt: null, claimToken: null, claimUntil: null }]);
+      expect(
+        mockRt.commands.filter((c) => c.type === "StopAgent" && c.agentId === String(fork.id)),
+      ).toEqual([]);
     } finally {
       if (ws) ws.close();
       await close();
