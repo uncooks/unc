@@ -2062,11 +2062,8 @@ pub(super) struct DurableSignalOutbox {
     /// Every Codex candidate and marker on disk, maintained the same way.
     codex: Box<CodexIndex>,
     codex_home: OwnedFd,
-    conversations: Option<ConversationRecords>,
-    conversation_copies: BTreeSet<String>,
-    logged_bad_copies: BTreeSet<String>,
-    #[cfg(test)]
-    fail_conversation_copy_read: bool,
+    /// Conversation records and staged recovery copies.
+    conversations: Box<ConversationState>,
     agent_tasks: AgentTasks,
     #[cfg(test)]
     fail_after_codex_candidate_fsync: bool,
@@ -2079,9 +2076,23 @@ pub(super) struct DurableSignalOutbox {
     #[cfg(test)]
     fail_append_dir_sync: bool,
     #[cfg(test)]
-    pending_lookup_budget: Option<usize>,
+    pending_lookup_probe: Box<PendingLookupProbe>,
+}
+
+#[derive(Debug)]
+struct ConversationState {
+    records: Option<ConversationRecords>,
+    copies: BTreeSet<String>,
+    logged_bad_copies: BTreeSet<String>,
     #[cfg(test)]
-    pending_lookups: usize,
+    fail_copy_read: bool,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct PendingLookupProbe {
+    budget: Option<usize>,
+    count: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -2670,7 +2681,7 @@ impl DurableSignalOutbox {
                 &expected.session_id,
             )?
             .ok_or_else(|| redacted_error("codex session candidate is missing"))?;
-        if let Some(records) = &self.conversations {
+        if let Some(records) = &self.conversations.records {
             records.codex_resumable(&candidate.agent_id, &candidate.session_id)?;
         }
         if candidate.materialized {
@@ -3762,11 +3773,13 @@ impl DurableSignalOutbox {
             exited,
             codex: Box::default(),
             codex_home,
-            conversations: conversations.cloned(),
-            conversation_copies,
-            logged_bad_copies: BTreeSet::new(),
-            #[cfg(test)]
-            fail_conversation_copy_read: false,
+            conversations: Box::new(ConversationState {
+                records: conversations.cloned(),
+                copies: conversation_copies,
+                logged_bad_copies: BTreeSet::new(),
+                #[cfg(test)]
+                fail_copy_read: false,
+            }),
             agent_tasks: Arc::new(RwLock::new(agent_tasks)),
             #[cfg(test)]
             fail_after_codex_candidate_fsync: false,
@@ -3777,9 +3790,7 @@ impl DurableSignalOutbox {
             #[cfg(test)]
             fail_append_dir_sync: false,
             #[cfg(test)]
-            pending_lookup_budget: None,
-            #[cfg(test)]
-            pending_lookups: 0,
+            pending_lookup_probe: Box::default(),
         };
         for (&ordinal, entry) in &outbox.entries {
             match &entry.agent_id {
@@ -3914,7 +3925,7 @@ impl DurableSignalOutbox {
         let mut staged = Vec::new();
         let mut retry = None;
         let mut invalid_copies = Vec::new();
-        for name in &self.conversation_copies {
+        for name in &self.conversations.copies {
             match self.read_conversation_copy(name) {
                 Ok(pending) => {
                     claims.extend(pending);
@@ -3923,12 +3934,12 @@ impl DurableSignalOutbox {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => staged.push(name.clone()),
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                     invalid_copies.push(name.clone());
-                    if self.logged_bad_copies.insert(name.clone()) {
+                    if self.conversations.logged_bad_copies.insert(name.clone()) {
                         tracing::error!(file = %name, %error, "set aside invalid conversation recovery claims");
                     }
                 }
                 Err(error) => {
-                    if self.logged_bad_copies.insert(name.clone()) {
+                    if self.conversations.logged_bad_copies.insert(name.clone()) {
                         tracing::error!(file = %name, %error, "cannot read staged conversation recovery claims");
                     }
                     retry = Some(error);
@@ -3942,7 +3953,7 @@ impl DurableSignalOutbox {
                 .and_then(|_| sync_dir(&self.dir))
             {
                 Ok(()) => {
-                    self.conversation_copies.remove(&name);
+                    self.conversations.copies.remove(&name);
                 }
                 Err(error) => retry = Some(error),
             }
@@ -3979,7 +3990,7 @@ impl DurableSignalOutbox {
                             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                             Err(error) => return Err(error),
                         }
-                        self.conversation_copies.remove(&name);
+                        self.conversations.copies.remove(&name);
                     }
                     sync_dir(&self.dir)?;
                 }
@@ -4004,7 +4015,7 @@ impl DurableSignalOutbox {
 
     fn read_conversation_copy(&self, name: &str) -> io::Result<Vec<LegacyClaim>> {
         #[cfg(test)]
-        if self.fail_conversation_copy_read {
+        if self.conversations.fail_copy_read {
             return Err(io::Error::from_raw_os_error(libc::EMFILE));
         }
         let stat = unix_fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(os_error)?;
@@ -4052,7 +4063,7 @@ impl DurableSignalOutbox {
         let name = format!("{CONVERSATION_COPY_PREFIX}{}.json", Uuid::new_v4());
         write_atomic(&self.dir, &name, segment, false)?;
         sync_dir(&self.dir)?;
-        self.conversation_copies.insert(name);
+        self.conversations.copies.insert(name);
         segment.truncate(1);
         Ok(())
     }
@@ -4662,10 +4673,11 @@ impl DurableSignalOutbox {
 
     #[cfg(test)]
     fn count_pending_lookup(&mut self) {
-        self.pending_lookups += 1;
-        if let Some(budget) = self.pending_lookup_budget {
+        let probe = &mut self.pending_lookup_probe;
+        probe.count += 1;
+        if let Some(budget) = probe.budget {
             assert!(
-                self.pending_lookups <= budget,
+                probe.count <= budget,
                 "pending traversal exceeded {budget} candidate lookups"
             );
         }
@@ -6322,7 +6334,7 @@ mod tests {
             .unwrap(),
         );
         assert!(store.lock().unwrap().meta.legacy_conversations_captured);
-        assert_eq!(store.lock().unwrap().conversation_copies.len(), 1);
+        assert_eq!(store.lock().unwrap().conversations.copies.len(), 1);
         engine
             .install_durable_signal_store(store.clone())
             .await
@@ -6353,7 +6365,7 @@ mod tests {
             .await
             .unwrap(),
         );
-        assert!(store.lock().unwrap().conversation_copies.is_empty());
+        assert!(store.lock().unwrap().conversations.copies.is_empty());
         assert!(fs::read_to_string(blocked.join("41"))
             .unwrap()
             .contains("staged-thread"));
@@ -6510,7 +6522,7 @@ mod tests {
             outbox
                 .import_conversations(&records, vec![claim], true)
                 .unwrap();
-            assert_eq!(outbox.conversation_copies.len(), 1);
+            assert_eq!(outbox.conversations.copies.len(), 1);
             fs::remove_file(&blocked).unwrap();
             if restart {
                 drop(outbox);
@@ -6528,7 +6540,7 @@ mod tests {
                     .import_conversations(&records, Vec::new(), false)
                     .unwrap();
             }
-            assert!(outbox.conversation_copies.is_empty());
+            assert!(outbox.conversations.copies.is_empty());
             assert!(fs::read_to_string(blocked.join("41"))
                 .unwrap()
                 .contains("survives-repair"));
@@ -6552,8 +6564,8 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(outbox.conversation_copies.is_empty());
-        assert!(outbox.logged_bad_copies.contains(&name));
+        assert!(outbox.conversations.copies.is_empty());
+        assert!(outbox.conversations.logged_bad_copies.contains(&name));
 
         outbox
             .stage_conversations(&[LegacyClaim {
@@ -6567,16 +6579,16 @@ mod tests {
                 current: true,
             }])
             .unwrap();
-        outbox.fail_conversation_copy_read = true;
+        outbox.conversations.fail_copy_read = true;
         assert!(outbox
             .import_conversations(&records, Vec::new(), false)
             .is_err());
-        assert_eq!(outbox.conversation_copies.len(), 1);
-        outbox.fail_conversation_copy_read = false;
+        assert_eq!(outbox.conversations.copies.len(), 1);
+        outbox.conversations.fail_copy_read = false;
         outbox
             .import_conversations(&records, Vec::new(), false)
             .unwrap();
-        assert!(outbox.conversation_copies.is_empty());
+        assert!(outbox.conversations.copies.is_empty());
         assert!(fs::read_to_string(work.path().join(".sessions/41"))
             .unwrap()
             .contains("kept-after-retry"));
@@ -7871,15 +7883,18 @@ mod tests {
         assert_eq!(zero.ordinal, 0);
         reopened.acknowledge(&zero, zero.signal_id).unwrap();
 
-        reopened.pending_lookup_budget = Some(1);
-        reopened.pending_lookups = 0;
+        reopened.pending_lookup_probe.budget = Some(1);
+        reopened.pending_lookup_probe.count = 0;
         let sparse = reopened.pending().unwrap().unwrap();
         assert_eq!(sparse.ordinal, attacker_ordinal);
-        assert_eq!(reopened.pending_lookups, 1);
+        assert_eq!(reopened.pending_lookup_probe.count, 1);
         reopened.acknowledge(&sparse, sparse.signal_id).unwrap();
-        reopened.pending_lookups = 0;
+        reopened.pending_lookup_probe.count = 0;
         assert!(reopened.pending().unwrap().is_none());
-        assert_eq!(reopened.pending_lookups, 1, "empty lookup is counted");
+        assert_eq!(
+            reopened.pending_lookup_probe.count, 1,
+            "empty lookup is counted"
+        );
     }
 
     #[tokio::test]
