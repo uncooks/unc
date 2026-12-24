@@ -89,10 +89,11 @@ use delivery::{
 #[cfg(test)]
 pub(crate) use outbox::MAX_SUPERSEDED_KEYS;
 pub(crate) use outbox::{
-    DurableLiveSessionFacts, DurableRelativePath, DurableSignalStore, ExitedAgentDisposition,
-    ExitedAgentKey, ExitedAgentPhase, ExitedAgentRecord, ExitedAgentTerminalKind, RetainedItem,
-    ReviewProof, SessionExecution, SessionExecutionKey, SessionPurgeReceipt, SessionPurgeTargets,
-    SessionRepo, SpawnCleanupRecord, WorktreeCleanupPhase, WorktreeCleanupRecord,
+    ArchivedCheckoutLocation, DurableLiveSessionFacts, DurableRelativePath, DurableSignalStore,
+    ExitedAgentDisposition, ExitedAgentKey, ExitedAgentPhase, ExitedAgentRecord,
+    ExitedAgentTerminalKind, RetainedItem, ReviewProof, SessionExecution, SessionExecutionKey,
+    SessionLocator, SessionPurgeReceipt, SessionPurgeTargets, SessionRepo, SpawnCleanupRecord,
+    WorktreeCleanupPhase, WorktreeCleanupRecord,
 };
 
 /// How long `begin_shutdown` waits for a live session to write its draining

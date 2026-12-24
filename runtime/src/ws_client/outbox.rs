@@ -64,7 +64,7 @@ const PRIVATE_FILE: Mode = Mode::from_raw_mode(0o600);
 
 mod retention;
 mod session;
-pub(crate) use retention::RetainedItem;
+pub(crate) use retention::{ArchivedCheckoutLocation, RetainedItem, SessionLocator};
 pub(crate) use session::{
     ReviewProof, SessionExecution, SessionExecutionKey, SessionPurgeReceipt, SessionPurgeTargets,
     SessionRepo,
@@ -77,6 +77,8 @@ struct OutboxMeta {
     state_sequence_high_water: u64,
     head: u64,
     next: u64,
+    #[serde(default)]
+    legacy_conversations_captured: bool,
 }
 
 /// A control-plane `signalReject` for one retained entry: the refusal can
@@ -2748,6 +2750,45 @@ impl DurableSignalOutbox {
         Ok(stale.len())
     }
 
+    fn retire_removed_agent_codex_records(&mut self, agent: &str) -> io::Result<()> {
+        let Some(dir) = self.codex_metadata_dir(false)? else {
+            return Ok(());
+        };
+        let candidates: Vec<_> = self
+            .codex
+            .candidates
+            .iter()
+            .filter(|(_, c)| c.agent_id == agent)
+            .map(|(name, c)| (name.clone(), c.clone()))
+            .collect();
+        let markers: Vec<_> = self
+            .codex
+            .markers
+            .iter()
+            .filter(|(_, m)| m.agent_id == agent)
+            .map(|(name, m)| (name.clone(), m.clone()))
+            .collect();
+        for (name, candidate) in candidates {
+            self.repair_codex_candidate(&dir, candidate)?;
+            match unlink_name(&dir, &name) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            self.codex.remove_candidate(&name);
+        }
+        for (name, marker) in markers {
+            self.repair_codex_marker(&dir, marker)?;
+            match unlink_name(&dir, &name) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            self.codex.remove_marker(&name);
+        }
+        sync_dir(&dir)
+    }
+
     fn store_codex_candidate(
         &mut self,
         dir: &OwnedFd,
@@ -4168,7 +4209,7 @@ impl DurableSignalOutbox {
                     telemetry_unlinked = true;
                 }
                 Ok(ReadEnvelope(json, envelope, bytes)) => {
-                    if conversations.is_some() {
+                    if conversations.is_some() && !meta.legacy_conversations_captured {
                         if let Some(claim) = legacy_signal_claim(&envelope.signal, ordinal) {
                             conversation_claims.push(claim);
                         }
@@ -4322,8 +4363,18 @@ impl DurableSignalOutbox {
         }
         outbox.load_codex_index()?;
         if let Some(records) = conversations {
-            outbox.collect_conversations(&exited_records, &mut conversation_claims);
+            let capture = !outbox.meta.legacy_conversations_captured;
+            if capture {
+                outbox.collect_conversations(&exited_records, &mut conversation_claims);
+            }
             outbox.import_conversations(records, conversation_claims, true)?;
+            if capture {
+                // Every source is now in the journal or in a synced retry copy.
+                // Do not mine pending delivery envelopes again after a removal
+                // gives up the conversations they describe.
+                outbox.meta.legacy_conversations_captured = true;
+                outbox.persist_meta()?;
+            }
         }
         // An ACKed record keeps its ordinal after its entry is gone. A later
         // append must never reuse it: repair would unlink the new entry as
@@ -5688,6 +5739,7 @@ fn fresh_meta() -> OutboxMeta {
         state_sequence_high_water: 0,
         head: 0,
         next: 0,
+        legacy_conversations_captured: false,
     }
 }
 
@@ -6538,6 +6590,212 @@ mod tests {
     const RUNTIME_ID: &str = "01TEST00000000000000000000";
 
     #[tokio::test]
+    async fn full_removal_keeps_queued_session_signals_without_reimport_after_trash() {
+        use crate::engine::RuntimeEngine;
+        let work = tempfile::tempdir().unwrap();
+        let repos = work.path().join("repos");
+        let codex = work.path().join(TEST_CODEX_HOME);
+        let agent_id = AgentId::new("41");
+        let store = DurableSignalStore::open(work.path(), RUNTIME_ID)
+            .await
+            .unwrap();
+        store
+            .publish_codex_candidate(
+                codex_started("41", 1, "old-thread"),
+                "sessions/old.jsonl".into(),
+            )
+            .await
+            .unwrap();
+        store
+            .persist(Signal::SessionResumable {
+                agent_id: agent_id.clone(),
+                execution_generation: Some(1),
+                spawn_incarnation_id: Some(Uuid::new_v4()),
+                session_id: "old-thread".into(),
+            })
+            .await
+            .unwrap();
+        let pending = store.pending_window(vec![], 10, 10).await.unwrap();
+        assert_eq!(pending.entries.len(), 2);
+        drop(store);
+
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
+        let store = Arc::new(
+            DurableSignalStore::open_for_runtime(
+                work.path(),
+                RUNTIME_ID,
+                codex.clone(),
+                engine.conversation_records(),
+                crate::blocking::short_executor().clone(),
+                #[cfg(feature = "test-support")]
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(store.lock().unwrap().meta.legacy_conversations_captured);
+        engine
+            .install_durable_signal_store(store.clone())
+            .await
+            .unwrap();
+        let journal = repos.join("runtime/.sessions/41");
+        assert!(fs::read_to_string(&journal).unwrap().contains("old-thread"));
+        let result = engine
+            .handle_command(crate::types::Command::RemoveAgent { agent_id })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, serde_json::json!({"done": true}));
+        assert!(store
+            .codex_candidate("41".into(), 1, "old-thread".into())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!journal.exists());
+        drop((engine, store));
+
+        let trash = repos.join("runtime/.trash");
+        for entry in fs::read_dir(trash).unwrap() {
+            fs::remove_dir_all(entry.unwrap().path()).unwrap();
+        }
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos));
+        let store = DurableSignalStore::open_for_runtime(
+            work.path(),
+            RUNTIME_ID,
+            codex,
+            engine.conversation_records(),
+            crate::blocking::short_executor().clone(),
+            #[cfg(feature = "test-support")]
+            None,
+        )
+        .await
+        .unwrap();
+        let after = store.pending_window(vec![], 10, 10).await.unwrap();
+        assert_eq!(
+            after
+                .entries
+                .iter()
+                .map(|e| (e.ordinal, e.signal_id))
+                .collect::<Vec<_>>(),
+            pending
+                .entries
+                .iter()
+                .map(|e| (e.ordinal, e.signal_id))
+                .collect::<Vec<_>>()
+        );
+        assert!(!journal.exists());
+    }
+
+    #[tokio::test]
+    async fn legacy_conversation_recovery_is_idempotent_before_the_capture_marker() {
+        let work = tempfile::tempdir().unwrap();
+        let runtime = work.path().join("runtime");
+        let open_records = || {
+            ConversationRecords::new(crate::safe_remove::PinnedRoot::admit(&runtime, true).unwrap())
+        };
+        let seed = DurableSignalStore::open(work.path(), RUNTIME_ID)
+            .await
+            .unwrap();
+        seed.persist(codex_started("41", 1, "captured-thread"))
+            .await
+            .unwrap();
+        drop(seed);
+        let open = |records: &ConversationRecords| {
+            DurableSignalOutbox::open_with_recovery_gate(
+                work.path(),
+                RUNTIME_ID,
+                work.path().join(TEST_CODEX_HOME),
+                Some(records),
+                None,
+            )
+            .unwrap()
+        };
+        let mut outbox = open(&open_records());
+        let journal = runtime.join(".sessions/41");
+        let prior = fs::read(&journal).unwrap();
+        assert!(outbox.meta.legacy_conversations_captured);
+        outbox.meta.legacy_conversations_captured = false;
+        outbox.persist_meta().unwrap();
+        drop(outbox);
+
+        let recovered = open(&open_records());
+        assert!(recovered.meta.legacy_conversations_captured);
+        assert_eq!(fs::read(journal).unwrap(), prior);
+    }
+
+    #[tokio::test]
+    async fn removal_waits_for_staged_legacy_retry_after_the_capture_marker() {
+        use crate::engine::RuntimeEngine;
+        use crate::types::Command;
+        let work = tempfile::tempdir().unwrap();
+        let repos = work.path().join("repos");
+        let codex = work.path().join(TEST_CODEX_HOME);
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
+        let blocked = repos.join("runtime/.sessions");
+        fs::write(&blocked, "cannot open journal directory").unwrap();
+        let seed = DurableSignalStore::open(work.path(), RUNTIME_ID)
+            .await
+            .unwrap();
+        seed.persist(codex_started("41", 1, "staged-thread"))
+            .await
+            .unwrap();
+        drop(seed);
+        let store = Arc::new(
+            DurableSignalStore::open_for_runtime(
+                work.path(),
+                RUNTIME_ID,
+                codex.clone(),
+                engine.conversation_records(),
+                crate::blocking::short_executor().clone(),
+                #[cfg(feature = "test-support")]
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(store.lock().unwrap().meta.legacy_conversations_captured);
+        assert_eq!(store.lock().unwrap().conversation_copies.len(), 1);
+        engine
+            .install_durable_signal_store(store.clone())
+            .await
+            .unwrap();
+        let remove = Command::RemoveCheckout {
+            agent_id: AgentId::new("41"),
+        };
+        let busy = engine
+            .handle_command(remove.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(busy, serde_json::json!({"done": false, "retrySoon": true}));
+        drop((engine, store));
+        fs::remove_file(&blocked).unwrap();
+
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos));
+        let store = Arc::new(
+            DurableSignalStore::open_for_runtime(
+                work.path(),
+                RUNTIME_ID,
+                codex,
+                engine.conversation_records(),
+                crate::blocking::short_executor().clone(),
+                #[cfg(feature = "test-support")]
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(store.lock().unwrap().conversation_copies.is_empty());
+        assert!(fs::read_to_string(blocked.join("41"))
+            .unwrap()
+            .contains("staged-thread"));
+        engine.install_durable_signal_store(store).await.unwrap();
+        let result = engine.handle_command(remove).await.unwrap().unwrap();
+        assert_eq!(result["done"], true);
+        assert_eq!(result["session"]["id"], "staged-thread");
+    }
+
+    #[tokio::test]
     async fn legacy_conversation_recovery_copies_every_source_before_outbox_repair() {
         let work = tempfile::tempdir().unwrap();
         let runtime = work.path().join("runtime");
@@ -6556,6 +6814,7 @@ mod tests {
             rollout: None,
             session_id: Some("locator".into()),
             execution: None,
+            archived_checkout: None,
         });
         write_atomic(
             &outbox.dir,

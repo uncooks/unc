@@ -302,6 +302,62 @@ impl ExitedIndex {
 }
 
 impl DurableSignalStore {
+    /// Retire the local owner after all moves and exact unregisters succeed;
+    /// unacknowledged terminals remain in the FIFO with their original identity.
+    pub(crate) async fn retire_removed_agent_workspace(
+        &self,
+        id: String,
+        full: bool,
+    ) -> io::Result<Vec<ExitedAgentRecord>> {
+        let persisted = self.persisted_tx.clone();
+        self.writer
+            .run(move |o| {
+                let keys = o.exited.by_agent.get(&id).cloned().unwrap_or_default();
+                for key in &keys {
+                    let Some(mut exit) = o.exited.records.get(key).cloned() else {
+                        continue;
+                    };
+                    exit.keep_worktree = false;
+                    exit.physical_cleanup_complete = true;
+                    exit.service_disposition = ExitedAgentDisposition::Cleaned;
+                    exit.worktree_disposition = ExitedAgentDisposition::Cleaned;
+                    o.update_exited_agent(exit)?;
+                    if full {
+                        if let Some(mut exit) = o.exited.records.get(key).cloned() {
+                            if exit.live_session_facts != DurableLiveSessionFacts::default() {
+                                exit.live_session_facts = DurableLiveSessionFacts::default();
+                                o.write_exited_agent(&exit)?;
+                            }
+                        }
+                    }
+                }
+                if let Some(mut agent) = o.exited.sidecars.session_journal.agents.get(&id).cloned()
+                {
+                    if agent.review.is_some() || (full && agent.execution.is_some()) {
+                        agent.review = None;
+                        if full {
+                            agent.execution = None;
+                        }
+                        o.write_session_entry(Entry::Agent(agent))?;
+                    }
+                }
+                if full {
+                    if let Some(revision) = o.exited.sidecars.sessions.get(&id).map(|l| l.revision)
+                    {
+                        o.retire_session_locator(&id, revision)?;
+                    }
+                    o.retire_removed_agent_codex_records(&id)?;
+                    persisted.send_replace(o.meta.next);
+                }
+                Ok(keys
+                    .iter()
+                    .filter_map(|key| o.exited.records.get(key).cloned())
+                    .collect())
+            })
+            .await
+            .map_err(|_| redacted_error("agent workspace retirement failed"))?
+    }
+
     pub(crate) async fn begin_session_execution(&self, key: SessionExecutionKey) -> io::Result<()> {
         self.writer
             .run(move |o| {

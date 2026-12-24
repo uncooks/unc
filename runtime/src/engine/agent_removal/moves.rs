@@ -19,22 +19,156 @@ use crate::engine::{
 };
 use crate::safe_remove::PinnedRoot;
 use crate::timing::{run_with_deadline, LOCAL_GIT_TIMEOUT};
+use crate::ws_client::{
+    ArchivedCheckoutLocation, ExitedAgentRecord, SessionExecution, SessionLocator, SessionRepo,
+};
 
 const MAX_BACKLINK_BYTES: u64 = 16 * 1024;
 const MAX_SNAPSHOT_CONFIG_BYTES: u64 = 1024 * 1024;
 
 impl RuntimeEngine {
+    async fn preserve_checkout_for_export(
+        &self,
+        roots: &CleanupRoots,
+        agent: &AgentId,
+        checkouts: &[PathBuf],
+        kept: Option<&str>,
+        deadline: RemovalDeadline,
+    ) -> Result<(), Incomplete> {
+        let Some(store) = self.signal_tx.durable_store() else {
+            return Ok(());
+        };
+        deadline.check(agent, "read checkout export evidence")?;
+        let failed = |error: io::Error| {
+            tracing::error!(agent_id = %agent, %error, "could not preserve the kept checkout session");
+            Incomplete::Blocked("The runtime could not save the kept session's export details.")
+        };
+        let locator = store
+            .session_locator(agent.0.clone())
+            .await
+            .map_err(failed)?;
+        let mut exits: Vec<_> = self
+            .exited_agents
+            .read()
+            .await
+            .values()
+            .filter(|r| r.agent_id == agent.0 && !r.review_reservation)
+            .cloned()
+            .collect();
+        if let Ok(Some(park)) = store.legacy_review(agent.0.clone()).await {
+            if !exits.contains(&park) {
+                exits.push(park);
+            }
+        }
+        exits.sort_by_key(|r| {
+            std::cmp::Reverse((
+                r.execution_generation.unwrap_or_default(),
+                r.ordinal.unwrap_or_default(),
+            ))
+        });
+        let known = kept.map(str::to_owned).or_else(|| {
+            exits
+                .iter()
+                .find_map(|r| r.live_session_facts.session_id.clone())
+        });
+        let usable = locator.as_ref().is_some_and(|l| {
+            (known.is_none() || l.session_id == known)
+                && (l.archived_checkout.is_some()
+                    || (l.session_id.is_some()
+                        && l.execution
+                            .as_ref()
+                            .and_then(|e| e.cwd.as_ref())
+                            .is_some_and(|cwd| Path::new(cwd).is_absolute())))
+        });
+        if usable {
+            return Ok(());
+        }
+        let execution = store
+            .session_execution(agent.0.clone())
+            .await
+            .map_err(failed)?;
+        let execution = execution.filter(|e| {
+            e.cwd.as_ref().is_some_and(|p| Path::new(p).is_absolute())
+                && !exits.iter().any(|r| {
+                    exact_session_exit(r, e)
+                        && r.live_session_facts
+                            .session_id
+                            .as_ref()
+                            .is_some_and(|session| Some(session) != known.as_ref())
+                })
+        });
+        let exit = exits
+            .iter()
+            .find(|r| {
+                r.live_session_facts.session_id == known
+                    && execution.as_ref().is_none_or(|e| exact_session_exit(r, e))
+            })
+            .cloned();
+        let workspace = if let Some(execution) = &execution {
+            Some(ArchivedCheckoutLocation {
+                cwd: execution.cwd.clone().unwrap(),
+                repo: execution.repo.clone(),
+            })
+        } else {
+            let roots = roots.clone();
+            let paths = checkouts.to_vec();
+            let agent_id = agent.clone();
+            let evidence = exit.clone();
+            move_io(
+                agent,
+                deadline,
+                "verify checkout export address",
+                move || {
+                    Ok(verified_export_workspace(
+                        &roots,
+                        &agent_id,
+                        paths,
+                        evidence.as_ref(),
+                    ))
+                },
+            )
+            .await?
+        };
+        let Some(workspace) = workspace else {
+            tracing::info!(agent_id = %agent, "no verified checkout address to preserve for export");
+            return Ok(());
+        };
+        let generation = execution
+            .as_ref()
+            .map(|e| e.key.generation)
+            .or_else(|| exit.as_ref().and_then(|r| r.execution_generation))
+            .unwrap_or_default();
+        deadline.check(agent, "save checkout export address")?;
+        store
+            .persist_checkout_removal_locator(SessionLocator {
+                agent_id: agent.0.clone(),
+                revision: Uuid::new_v4(),
+                generation,
+                ordinal: exit.as_ref().and_then(|r| r.ordinal).unwrap_or_default(),
+                git: workspace.repo.is_some(),
+                cwd: None,
+                rollout: exit
+                    .as_ref()
+                    .and_then(|r| r.live_session_facts.codex_rollout.clone()),
+                session_id: known,
+                execution,
+                archived_checkout: Some(workspace),
+            })
+            .await
+            .map_err(failed)
+    }
+
     pub(super) async fn move_agent_data(
         &self,
         agent: &AgentId,
         scope: Scope,
         workspace: &ClaimedWorkspaces,
         deadline: RemovalDeadline,
-    ) -> Result<(), Incomplete> {
+    ) -> Result<Option<super::RetainedCheckoutSession>, Incomplete> {
         let (Some(roots), Some(records)) =
             (self.cleanup_roots.clone(), self.conversation_records())
         else {
-            return Ok(());
+            return Ok(None);
         };
         let open = {
             let records = records.clone();
@@ -45,7 +179,24 @@ impl RuntimeEngine {
             .await?
         };
 
-        // Keep exit and park evidence available until the checkout locator is saved.
+        let kept_session = if scope == Scope::Checkout
+            && open
+                .as_ref()
+                .is_none_or(|(_, r)| r.scope == Scope::Checkout)
+        {
+            let session = self.retained_checkout_session(agent, deadline).await?;
+            self.preserve_checkout_for_export(
+                &roots,
+                agent,
+                &workspace.checkouts,
+                session.as_ref().map(|s| s.id.as_str()),
+                deadline,
+            )
+            .await?;
+            session
+        } else {
+            None
+        };
         self.settle_removal_service_records(agent, deadline).await?;
 
         let (disk, removal_id, record) = {
@@ -85,7 +236,9 @@ impl RuntimeEngine {
             .await?
         };
         let Some(id) = removal_id else {
-            return Ok(());
+            self.retire_removed_workspace(agent, false, deadline)
+                .await?;
+            return Ok(kept_session);
         };
 
         let mut buckets = BTreeSet::new();
@@ -128,6 +281,7 @@ impl RuntimeEngine {
             )
             .await?;
         }
+        self.retire_removed_workspace(agent, full, deadline).await?;
         if full {
             let cutoff = if let Some(cutoff) = old_cutoff {
                 cutoff
@@ -148,7 +302,118 @@ impl RuntimeEngine {
                 Ok(())
             })
         })
-        .await
+        .await?;
+        Ok(kept_session)
+    }
+
+    async fn retire_removed_workspace(
+        &self,
+        agent: &AgentId,
+        full: bool,
+        deadline: RemovalDeadline,
+    ) -> Result<(), Incomplete> {
+        deadline.check(agent, "retire workspace ownership")?;
+        if let Some(store) = self.signal_tx.durable_store() {
+            let remaining = store.retire_removed_agent_workspace(agent.0.clone(), full).await.map_err(|error| {
+                tracing::error!(agent_id = %agent, %error, "could not retire removed workspace ownership");
+                Incomplete::Blocked("The runtime could not clear the removed workspace's ownership.")
+            })?;
+            let mut exits = self.exited_agents.write().await;
+            exits.retain(|key, _| &key.agent_id != agent);
+            for record in remaining {
+                exits.insert(
+                    crate::engine::CleanupExecutionKey {
+                        agent_id: agent.clone(),
+                        execution_generation: record.execution_generation,
+                        spawn_incarnation_id: record.spawn_incarnation_id,
+                    },
+                    record,
+                );
+            }
+        }
+        self.workspace_identities.write().await.remove(agent);
+        Ok(())
+    }
+}
+
+fn exact_session_exit(record: &ExitedAgentRecord, execution: &SessionExecution) -> bool {
+    record.agent_id == execution.key.agent_id
+        && record.execution_generation == Some(execution.key.generation)
+        && record.spawn_incarnation_id == Some(execution.key.incarnation)
+}
+
+fn verified_export_workspace(
+    roots: &CleanupRoots,
+    agent: &AgentId,
+    checkouts: Vec<PathBuf>,
+    exit: Option<&ExitedAgentRecord>,
+) -> Option<ArchivedCheckoutLocation> {
+    let qualify = |cwd: PathBuf| -> io::Result<ArchivedCheckoutLocation> {
+        let scratch = roots.agents.path().join(&agent.0).join("scratch");
+        let cwd_text = cwd
+            .to_str()
+            .ok_or_else(|| io::Error::other("checkout path is not UTF-8"))?
+            .to_owned();
+        if cwd.canonicalize()? != cwd {
+            return Err(io::Error::other("checkout path is not canonical"));
+        }
+        let repo = if cwd == scratch {
+            roots
+                .agents
+                .child(&Path::new(&agent.0).join("scratch"), false)?;
+            None
+        } else {
+            let bucket = cwd
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(OsStr::to_str)
+                .ok_or_else(|| io::Error::other("checkout has no Git store bucket"))?;
+            let resolved = roots
+                .repo_store
+                .lookup_bucket(bucket)?
+                .ok_or_else(|| io::Error::other("checkout has no recorded Git repository"))?;
+            if resolved.layout().worktree_path(&agent.0)? != cwd {
+                return Err(io::Error::other(
+                    "checkout is outside its recorded Git repository",
+                ));
+            }
+            roots.repo_store.open_workspace(&resolved, &cwd)?;
+            Some(SessionRepo {
+                endpoint_key: resolved.marker().endpoint_key.clone(),
+                owner: resolved.marker().owner.clone(),
+            })
+        };
+        Ok(ArchivedCheckoutLocation {
+            cwd: cwd_text,
+            repo,
+        })
+    };
+    if let Some(exit) = exit {
+        let root = if exit.bare_repo.is_some() {
+            &roots.worktrees
+        } else {
+            &roots.agents
+        };
+        if let Some(path) = exit.worktree.as_ref() {
+            let cwd = root.path().join(&path.relative);
+            if crate::engine::session_paths::witness_path(roots, exit, &cwd).is_ok() {
+                if let Ok(workspace) = qualify(cwd) {
+                    return Some(workspace);
+                }
+            }
+        }
+    }
+    let scratch = roots.agents.path().join(&agent.0).join("scratch");
+    let mut verified = checkouts.into_iter().chain([scratch]).filter_map(|path| {
+        qualify(path.clone()).map_err(|error| {
+            tracing::debug!(agent_id = %agent, path = %path.display(), %error, "checkout does not provide export evidence");
+        }).ok()
+    });
+    let first = verified.next();
+    if verified.next().is_some() {
+        None
+    } else {
+        first
     }
 }
 
@@ -256,6 +521,11 @@ impl MoveDisk {
                 deadline,
             )?;
         }
+        for registration in self.registrations(&agent, deadline)? {
+            if !record.registrations.contains(&registration) {
+                record.registrations.push(registration);
+            }
+        }
         if record.scope == Scope::Agent {
             self.add_if_present(
                 id,
@@ -266,7 +536,7 @@ impl MoveDisk {
                 },
                 deadline,
             )?;
-            for path in self.snapshot_stores(&agent, deadline)? {
+            for path in self.snapshot_stores(&agent, &record.registrations, deadline)? {
                 self.add_if_present(
                     id,
                     record,
@@ -276,11 +546,6 @@ impl MoveDisk {
                     },
                     deadline,
                 )?;
-            }
-        }
-        for registration in self.registrations(&agent, deadline)? {
-            if !record.registrations.contains(&registration) {
-                record.registrations.push(registration);
             }
         }
         Ok(())
@@ -582,7 +847,12 @@ impl MoveDisk {
         root.sync_directory()
     }
 
-    fn snapshot_stores(&self, agent: &str, deadline: RemovalDeadline) -> io::Result<Vec<PathBuf>> {
+    fn snapshot_stores(
+        &self,
+        agent: &str,
+        registrations: &[RemovalRegistration],
+        deadline: RemovalDeadline,
+    ) -> io::Result<Vec<PathBuf>> {
         let Some(opencode) = &self.opencode else {
             return Ok(Vec::new());
         };
@@ -611,7 +881,13 @@ impl MoveDisk {
                     continue;
                 };
                 if let Some(checkout) = snapshot_worktree(&store, deadline)? {
-                    if self.owns_checkout(agent, &checkout) {
+                    let managed = checkout.starts_with(self.roots.worktrees.path())
+                        && self.owns_checkout(agent, &checkout);
+                    let scratch = self.roots.agents.path().join(agent).join("scratch");
+                    if managed
+                        || checkout == scratch
+                        || registrations.iter().any(|r| r.checkout == checkout)
+                    {
                         found.push(Path::new("snapshot").join(&name).join(leaf));
                     }
                 }
@@ -775,6 +1051,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_recovery_unblocks_removal_and_preserves_known_session_with_no_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let repos = dir.path().join("repos");
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.clone()));
+        let records = engine.conversation_records().unwrap();
+        let store = Arc::new(
+            crate::ws_client::DurableSignalStore::open_for_runtime(
+                dir.path(),
+                "01TEST00000000000000000000",
+                dir.path().join("codex"),
+                Some(records.clone()),
+                crate::blocking::short_executor().clone(),
+                #[cfg(feature = "test-support")]
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        engine
+            .install_durable_signal_store(store.clone())
+            .await
+            .unwrap();
+        for with_execution in [true, false] {
+            let agent = AgentId::new(if with_execution { "123" } else { "124" });
+            let scratch = repos.join("agents").join(&agent.0).join("scratch");
+            fs::create_dir_all(&scratch).unwrap();
+            records
+                .started(&agent, Provider::Claude, "kept", true, None)
+                .await
+                .unwrap();
+            if with_execution {
+                let inc = Uuid::new_v4();
+                engine
+                    .begin_session_attempt(&agent, "1", Some(1), Some(inc))
+                    .await
+                    .unwrap();
+                engine
+                    .record_session_cwd(&agent, "1", Some(1), Some(inc), None, &scratch)
+                    .await
+                    .unwrap();
+            }
+            let result = engine
+                .remove_agent_data(agent.clone(), Scope::Checkout)
+                .await;
+            assert_eq!(result["done"], true);
+            assert_eq!(result["session"]["id"], "kept");
+            assert!(!scratch.exists());
+            let locator = store.session_locator(agent.0).await.unwrap().unwrap();
+            assert_eq!(locator.execution.is_some(), with_execution);
+            assert_eq!(Path::new(&locator.archived_checkout.unwrap().cwd), scratch);
+            assert_eq!(locator.session_id.as_deref(), Some("kept"));
+        }
+        let unknown = AgentId::new("125");
+        let result = engine
+            .remove_agent_data(unknown.clone(), Scope::Checkout)
+            .await;
+        assert_eq!(result, serde_json::json!({"done": true}));
+        assert!(store.session_locator(unknown.0).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn open_checkout_record_resumes_and_upgrades_after_a_partial_move() {
         let (dir, engine) = fixture();
         let repos = dir.path().join("repos");
@@ -931,6 +1268,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unregister_failure_keeps_the_open_removal_and_retry_finishes_it() {
+        use std::os::unix::fs::symlink;
+        let (dir, engine) = fixture();
+        let roots = engine.cleanup_roots.clone().unwrap();
+        let repos = roots.repos.path().to_path_buf();
+        let id = Uuid::new_v4();
+        let agent = AgentId::new("123");
+        let checkout = repos.join("worktrees/one/123");
+        let registration = staged_registration(&repos.join("one.git"), &checkout, "feature");
+        let disk = MoveDisk::open(roots, Scope::Checkout, dir.path()).unwrap();
+        let records = engine.conversation_records().unwrap();
+        let mut record = RemovalRecord::new(&agent);
+        disk.discover_moves(id, &mut record, vec![checkout.clone()], deadline())
+            .unwrap();
+        records
+            .update_removal(id, Some(record), |_| Ok(()))
+            .unwrap();
+        let parked = dir.path().join("registration-backup");
+        fs::rename(&registration, &parked).unwrap();
+        symlink(&parked, &registration).unwrap();
+
+        let first = engine
+            .remove_agent_data(agent.clone(), Scope::Checkout)
+            .await;
+        assert_eq!(first["done"], false);
+        assert!(!checkout.exists());
+        assert!(!records.removal(id).unwrap().unwrap().closed);
+        assert!(parked.is_dir());
+        fs::remove_file(&registration).unwrap();
+        fs::rename(parked, &registration).unwrap();
+        let second = engine.remove_agent_data(agent, Scope::Checkout).await;
+        assert_eq!(second, serde_json::json!({"done": true}));
+        assert!(records.removal(id).unwrap().unwrap().closed);
+        assert!(!registration.exists());
+    }
+
+    #[tokio::test]
+    async fn removal_leaves_the_checkout_in_place_behind_a_same_repository_operation() {
+        let (dir, engine) = fixture();
+        let roots = engine.cleanup_roots.as_ref().unwrap();
+        let bare = dir.path().join("repos/one.git");
+        let agent = AgentId::new("123");
+        let checkout = dir.path().join("repos/worktrees/one/123");
+        let sibling = dir.path().join("repos/worktrees/one/124");
+        let registration = staged_registration(&bare, &checkout, "feature");
+        let repository = roots.repo_locks.acquire_normalized("one").await;
+        let result = engine
+            .remove_agent_data(agent.clone(), Scope::Checkout)
+            .await;
+        assert_eq!(
+            result,
+            serde_json::json!({"done": false, "retrySoon": true})
+        );
+        assert!(checkout.exists() && registration.exists());
+        git(
+            &bare,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("--detach"),
+                sibling.as_os_str(),
+            ],
+        );
+        drop(repository);
+        let result = engine.remove_agent_data(agent, Scope::Checkout).await;
+        assert_eq!(result["done"], true);
+        assert!(sibling.join(".git").is_file());
+        assert!(!checkout.exists() && !registration.exists());
+    }
+
+    #[tokio::test]
     async fn closed_removal_never_answers_a_new_run_at_the_same_path() {
         let (dir, engine) = fixture();
         let repos = dir.path().join("repos");
@@ -963,6 +1371,65 @@ mod tests {
             markers,
             BTreeSet::from(["first".to_owned(), "second".to_owned()])
         );
+    }
+
+    #[tokio::test]
+    async fn full_removal_gives_up_the_conversation_after_a_closed_checkout_removal() {
+        let (dir, engine) = fixture();
+        let agent = AgentId::new("123");
+        let records = engine.conversation_records().unwrap();
+        records
+            .started(&agent, Provider::Opencode, "retained", true, None)
+            .await
+            .unwrap();
+        fs::create_dir_all(dir.path().join("repos/agents/123/scratch")).unwrap();
+        let checkout = engine
+            .remove_agent_data(agent.clone(), Scope::Checkout)
+            .await;
+        assert_eq!(checkout["session"]["id"], "retained");
+        assert!(records.current(&agent).unwrap().is_some());
+        let done = engine.remove_agent_data(agent.clone(), Scope::Agent).await;
+        assert_eq!(done, serde_json::json!({"done": true}));
+        assert!(records.current(&agent).unwrap().is_none());
+        let entries = records.removal_records().unwrap();
+        assert_eq!(entries.len(), 2);
+        let full = entries.values().find(|r| r.scope == Scope::Agent).unwrap();
+        assert!(full.closed);
+        assert_eq!(full.conversations["retained"], Some(Provider::Opencode));
+        assert!(full.pending_search.contains(&Provider::Opencode));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unmovable_checkout_is_not_deleted_or_acknowledged() {
+        use std::os::unix::fs::MetadataExt;
+        let (dir, engine) = fixture();
+        let Ok(other_device) = tempfile::tempdir_in("/dev/shm") else {
+            return;
+        };
+        if fs::metadata(dir.path()).unwrap().dev()
+            == fs::metadata(other_device.path()).unwrap().dev()
+        {
+            return;
+        }
+        let mut roots = engine.cleanup_roots.clone().unwrap();
+        roots.worktrees = PinnedRoot::admit(other_device.path(), false).unwrap();
+        let checkout = roots.worktrees.path().join("one/123");
+        fs::create_dir_all(&checkout).unwrap();
+        fs::write(checkout.join("keep"), "files").unwrap();
+        let disk = MoveDisk::open(roots, Scope::Checkout, dir.path()).unwrap();
+        let agent = AgentId::new("123");
+        let id = Uuid::new_v4();
+        let mut record = RemovalRecord::new(&agent);
+        disk.discover_moves(id, &mut record, vec![checkout.clone()], deadline())
+            .unwrap();
+        let records = engine.conversation_records().unwrap();
+        records
+            .update_removal(id, Some(record.clone()), |_| Ok(()))
+            .unwrap();
+        assert!(disk.apply(id, &record, &[], deadline()).is_err());
+        assert_eq!(fs::read_to_string(checkout.join("keep")).unwrap(), "files");
+        assert!(!records.removal(id).unwrap().unwrap().closed);
     }
 
     #[test]

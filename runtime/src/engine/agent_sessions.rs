@@ -681,6 +681,7 @@ impl ConversationRecords {
     }
 
     /// The caller orders imports by agent, generation and ordinal.
+    #[cfg(test)]
     pub(crate) fn import_legacy(&self, claims: &[LegacyClaim]) -> io::Result<()> {
         self.import_legacy_chunk(claims, true)
     }
@@ -950,13 +951,18 @@ impl ConversationRecords {
         &self,
         agent: &AgentId,
     ) -> io::Result<Option<(Uuid, RemovalRecord)>> {
-        self.with_index(|index, ready| {
-            if !ready {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "conversation recovery is incomplete",
-                ));
-            }
+        if !self
+            .state
+            .lock()
+            .map_err(|_| invalid("conversation journal lock poisoned"))?
+            .legacy_ready
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "conversation recovery is incomplete",
+            ));
+        }
+        self.with_index(|index, _| {
             let mut matching = index
                 .removals
                 .iter()

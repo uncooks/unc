@@ -4,7 +4,7 @@ use crate::types::{RetainedEntry, RetainedScope};
 
 const PREFIX: &str = "metadata.retention.v1.";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SessionLocator {
     pub agent_id: String,
     pub revision: Uuid,
@@ -17,6 +17,16 @@ pub(crate) struct SessionLocator {
     pub session_id: Option<String>,
     #[serde(default)]
     pub execution: Option<SessionExecution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_checkout: Option<ArchivedCheckoutLocation>,
+}
+
+/// A checked or durably recorded cwd for transcript reads, not a launch or
+/// review witness. The checkout can be gone when this address is used.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ArchivedCheckoutLocation {
+    pub cwd: String,
+    pub repo: Option<SessionRepo>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -97,6 +107,9 @@ impl Sidecars {
                 || l.rollout
                     .as_ref()
                     .is_some_and(|p| !valid_relative_path(p, 16))
+                || l.archived_checkout
+                    .as_ref()
+                    .is_some_and(|c| !Path::new(&c.cwd).is_absolute())
             {
                 return Err(redacted_error("invalid session locator"));
             }
@@ -145,6 +158,9 @@ impl DurableSignalOutbox {
             .and_then(|r| r.signal_id)
             .unwrap_or(execution.key.incarnation);
         if let Some(old) = self.exited.sidecars.sessions.get(&execution.key.agent_id) {
+            if old.archived_checkout.is_some() && old.generation >= rank.0 {
+                return Ok(());
+            }
             if (old.generation, old.ordinal) > rank {
                 return Err(redacted_error("newer session locator already exists"));
             }
@@ -168,6 +184,7 @@ impl DurableSignalOutbox {
                 .and_then(|r| r.live_session_facts.session_id.clone()),
             rollout: record.and_then(|r| r.live_session_facts.codex_rollout),
             execution: Some(execution),
+            archived_checkout: None,
         }))
     }
 
@@ -222,7 +239,10 @@ impl DurableSignalOutbox {
             .sidecars
             .sessions
             .get(&r.agent_id)
-            .is_some_and(|l| (l.generation, l.ordinal) >= rank)
+            .is_some_and(|l| {
+                (l.generation, l.ordinal) >= rank
+                    || (l.archived_checkout.is_some() && l.generation >= rank.0)
+            })
             && !self
                 .exited
                 .by_agent
@@ -251,6 +271,7 @@ impl DurableSignalOutbox {
                             && Some(e.key.incarnation) == r.spawn_incarnation_id
                     })
                     .cloned(),
+                archived_checkout: None,
             }))?;
         }
         Ok(())
@@ -526,6 +547,25 @@ impl DurableSignalStore {
             .run(move |o| o.exited.sidecars.sessions.get(&id).cloned())
             .await
             .map_err(|_| redacted_error("session locator lookup failed"))
+    }
+
+    pub(crate) async fn persist_checkout_removal_locator(
+        &self,
+        locator: SessionLocator,
+    ) -> io::Result<()> {
+        self.writer
+            .run(move |outbox| {
+                let sidecar = Sidecar::Session(locator.clone());
+                let name = sidecar.name();
+                outbox.write_sidecar(sidecar)?;
+                let (bytes, _) = read_regular_file(&outbox.dir, &name, MAX_EXITED_AGENT_BYTES)?;
+                match serde_json::from_slice::<Sidecar>(&bytes)? {
+                    Sidecar::Session(readback) if readback == locator => Ok(()),
+                    _ => Err(redacted_error("checkout session locator readback failed")),
+                }
+            })
+            .await
+            .map_err(|_| redacted_error("checkout session locator persistence failed"))?
     }
     pub(crate) async fn retire_locator(&self, id: String, expected: Uuid) -> io::Result<()> {
         self.writer

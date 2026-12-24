@@ -1145,6 +1145,251 @@ async fn publish_legacy_park(
 }
 
 #[tokio::test]
+async fn checkout_removal_preserves_park_only_export_across_restart() {
+    const RUNTIME: &str = "01TEST00000000000000000000";
+    let dir = tempfile::tempdir().unwrap();
+    let agent = AgentId::new("4971");
+    let engine = test_engine(dir.path());
+    let (url, owner, binding, checkout) = tests::init_export_git_checkout(&engine, &agent);
+    let roots = engine.cleanup_roots.as_ref().unwrap();
+    let bare = roots
+        .repo_store
+        .lookup(&binding)
+        .unwrap()
+        .unwrap()
+        .layout()
+        .bare_path();
+    let codex = roots.codex_home.path().to_path_buf();
+    let store = Arc::new(
+        DurableSignalStore::open_for_runtime(
+            dir.path(),
+            RUNTIME,
+            codex.clone(),
+            engine.conversation_records(),
+            crate::blocking::short_executor().clone(),
+            #[cfg(feature = "test-support")]
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    publish_legacy_park(
+        &engine,
+        &store,
+        &agent,
+        Uuid::new_v4(),
+        &checkout,
+        &bare,
+        Some("sess-1".into()),
+        false,
+    )
+    .await;
+    assert!(store
+        .session_execution(agent.0.clone())
+        .await
+        .unwrap()
+        .is_none());
+    let remove = Command::RemoveCheckout {
+        agent_id: agent.clone(),
+    };
+    let locator_file = dir
+        .path()
+        .join(".unc/runtime-signal-outbox-v6")
+        .join(RUNTIME)
+        .join("metadata.retention.v1.session.4971.json");
+    fs::create_dir(&locator_file).unwrap();
+    let failed = Box::pin(engine.handle_command(remove.clone()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed["done"], false);
+    assert!(checkout.exists());
+    assert!(store
+        .legacy_review(agent.0.clone())
+        .await
+        .unwrap()
+        .is_some());
+    fs::remove_dir(&locator_file).unwrap();
+
+    let done = Box::pin(engine.handle_command(remove))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done["done"], true);
+    assert!(!checkout.exists());
+    assert!(store
+        .legacy_review(agent.0.clone())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        store.pending().await.unwrap().is_some(),
+        "the unacknowledged terminal must remain queued"
+    );
+    drop((engine, store));
+
+    let reopened = test_engine(dir.path());
+    let store = Arc::new(
+        DurableSignalStore::open_for_runtime(
+            dir.path(),
+            RUNTIME,
+            codex,
+            reopened.conversation_records(),
+            crate::blocking::short_executor().clone(),
+            #[cfg(feature = "test-support")]
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    reopened
+        .install_durable_signal_store(store.clone())
+        .await
+        .unwrap();
+    let stored = store
+        .session_locator(agent.0.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.session_id.as_deref(), Some("sess-1"));
+    assert!(!stored.archived_checkout.unwrap().cwd.is_empty());
+    let (server, events, mut uploaded) = tests::export_test_server().await;
+    Box::pin(reopened.handle_command(Command::ExportAgentSession {
+        agent_id: agent,
+        adapter: "codex".into(),
+        session_id: Some("sess-1".into()),
+        repo_url: Some(url),
+        verified_owner: Some(owner),
+        worktree_path: None,
+        export_id: "removed-park".into(),
+        events_url: format!("{server}/events"),
+        upload_url: format!("{server}/upload"),
+        manifest: "{}".into(),
+    }))
+    .await
+    .unwrap();
+    events.add_permits(1);
+    let zip = tests::read_export_test_zip(&mut uploaded).await;
+    assert!(
+        zip.iter()
+            .any(|(path, content)| path.starts_with("transcript/codex/")
+                && content.contains("sess-1"))
+    );
+}
+
+#[tokio::test]
+async fn checkout_removal_allows_a_normal_launch_after_a_legacy_review_park() {
+    const RUNTIME: &str = "01TEST00000000000000000000";
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin");
+    let repos = dir.path().join("repos");
+    fs::create_dir(&origin).unwrap();
+    fs::create_dir(&repos).unwrap();
+    git(&origin, &["init", "-b", "goal/source"]);
+    git(&origin, &["commit", "--allow-empty", "-m", "seed"]);
+    let url = origin.to_str().unwrap();
+    let agent_id = AgentId::new("4972");
+    let bare = repo::ensure_bare_clone(&repos, url, "", None).unwrap();
+    let checkout = repo::worktree_dir_for(&repos, url, &agent_id.0);
+    fs::create_dir_all(checkout.parent().unwrap()).unwrap();
+    git(
+        &bare,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "goal/replacement",
+            checkout.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let engine = test_engine(dir.path());
+    engine
+        .repo_store()
+        .unwrap()
+        .lookup(&repo::RepoBinding::local(&origin).unwrap())
+        .unwrap()
+        .unwrap();
+    let store = Arc::new(
+        DurableSignalStore::open_for_runtime(
+            dir.path(),
+            RUNTIME,
+            dir.path().join("codex"),
+            engine.conversation_records(),
+            crate::blocking::short_executor().clone(),
+            #[cfg(feature = "test-support")]
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    publish_legacy_park(
+        &engine,
+        &store,
+        &agent_id,
+        Uuid::new_v4(),
+        &checkout,
+        &bare,
+        None,
+        true,
+    )
+    .await;
+    let remove = Command::RemoveCheckout {
+        agent_id: agent_id.clone(),
+    };
+    assert_eq!(
+        Box::pin(engine.handle_command(remove.clone()))
+            .await
+            .unwrap()
+            .unwrap()["done"],
+        true
+    );
+    assert!(!checkout.exists());
+    let inc = Uuid::new_v4();
+    let mut launch = tests::mock_spawn_command(&agent_id, 2, inc);
+    if let Command::SpawnAgent { git, .. } = &mut launch {
+        let mut config = tests::git_for_expected_parent(false, None);
+        config.repo_url = url.into();
+        config.verified_owner = tests::spawn_test_owner("local");
+        *git = Some(config);
+    }
+    let mut signals = engine.subscribe_signals();
+    Box::pin(engine.handle_command(launch)).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match signals.recv().await.unwrap() {
+                Signal::AgentSpawned {
+                    spawn_incarnation_id: Some(found),
+                    ..
+                } if found == inc => break,
+                Signal::SpawnFailed { error, .. } => panic!("{error}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(checkout.join(".git").exists());
+    assert_eq!(
+        Box::pin(engine.handle_command(remove))
+            .await
+            .unwrap()
+            .unwrap()["done"],
+        true
+    );
+    assert!(!checkout.exists());
+    assert_eq!(
+        engine
+            .conversation_records()
+            .unwrap()
+            .removal_records()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn legacy_plan_wake_reopens_the_parked_checkout() {
     legacy_wake(ParkedWake::Plan).await;
 }
