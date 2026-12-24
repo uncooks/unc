@@ -394,6 +394,7 @@ import {
   validateDirectHumanTaskRefsInTransaction,
 } from "@/server/engine/document-ref-ingress";
 import {
+  AttachmentDestinationNotFoundError,
   lockTaskRefAttachmentAuthorityInTransaction,
   lockTaskRefAttachmentOwnersInTransaction,
 } from "@/server/engine/task-ref-attachments";
@@ -1966,6 +1967,10 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
       const committed = await channelAttachmentBoundary(() =>
         retryWhileBusy(() => withLifecyclePolicyRetry(ctx.db, () => ctx.db.transaction(commit)), {
           isBusy: (error) => error instanceof NormalWorkPreparationChangedError,
+        }).catch((error: Error) => {
+          if (error instanceof AttachmentDestinationNotFoundError)
+            throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+          throw error;
         }),
       );
       const { emitted, attachmentNotices, mentions, routeMentions } = committed;

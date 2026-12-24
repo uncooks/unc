@@ -386,6 +386,12 @@ export async function lockTaskRefAttachmentAuthorityInTransaction(
   state.authorityLocked = true;
 }
 
+export class AttachmentDestinationNotFoundError extends McpToolError {
+  constructor() {
+    super("Attachment destination not found");
+  }
+}
+
 /** Root task phase. Include other participating owner IDs via extraTaskIds. */
 export async function lockTaskRefAttachmentOwnersInTransaction(
   tx: Tx,
@@ -409,7 +415,16 @@ export async function lockTaskRefAttachmentOwnersInTransaction(
       .where(inArray(tasks.id, taskIds))
       .orderBy(...parentFirstTaskOrder)
       .for(TASK_ROW_LOCK);
-    if (rows.length !== taskIds.length) throw new NormalWorkPreparationChangedError();
+    if (rows.length !== taskIds.length) {
+      const lockedIds = new Set(rows.map(({ id }) => id));
+      if (
+        states.some(
+          ({ discovery }) => discovery.input.taskId && !lockedIds.has(discovery.input.taskId),
+        )
+      )
+        throw new AttachmentDestinationNotFoundError();
+      throw new NormalWorkPreparationChangedError();
+    }
   }
   for (const state of states) state.ownerHolders.add(tx);
 }

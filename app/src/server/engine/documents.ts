@@ -3092,16 +3092,17 @@ export async function saveDocumentAsHuman(
         version: newVersion,
         rationale,
       });
-      return docAfter;
+      // The write owns this revision through commit, even if retention deletes it next.
+      return { projectId: docAfter.projectId, view: await toView(tx, docAfter) };
     }),
   );
 
   await publishDocumentChanged(db, result.projectId);
   await publishDocumentTaskChanges(db, {
-    documentIds: [result.id],
+    documentIds: [result.view.id],
     sources: ["documents", "document_revisions", "document_changelog"],
   });
-  return toView(db, result);
+  return result.view;
 }
 
 export interface CreateDocumentAsHumanInput {
