@@ -1418,6 +1418,46 @@ describePostgres("task-owned retention concurrency", () => {
         : { acceptedResultId: to.resultId, acceptedResultState: "accepted" as const }),
     };
   }
+
+  it("locks nullable Result edges only for the requested retention members", async () => {
+    const member = await accepted(await seedArchivedRetentionTask(seed.db));
+    const other = await accepted(await sibling(member, 2));
+    const item = edgeValues(member, other, "task"); // No acceptedResultId.
+    const reviewId = ulid();
+    await seed.db.insert(resultItems).values(item);
+    await seed.db.insert(resultReviews).values({
+      id: reviewId,
+      projectId: member.projectId,
+      taskId: member.taskId,
+      resultId: member.resultId,
+      attemptId: member.attemptId,
+      decision: "accept",
+      state: "pending",
+      goalieAgentId: null,
+      ingress: "browser",
+      commandId: reviewId,
+      requestHash: "a".repeat(64),
+      actionRevision: 1,
+    });
+    const writer = await env.session("nullable retention edge holder");
+    const read = (ids: string[]) =>
+      seed.db.transaction((tx) => retentionGroup.lockTaskRetentionResultLinks(tx, ids));
+    for (const [table, id] of [
+      ["result_items", item.id],
+      ["result_reviews", reviewId],
+    ] as const) {
+      await writer.query("BEGIN");
+      try {
+        await writer.query(`SELECT id FROM ${table} WHERE id=$1 FOR UPDATE`, [id]);
+        await expect(read([])).resolves.toBeUndefined();
+        await expect(read([member.taskId])).rejects.toMatchObject({ cause: { code: "55P03" } });
+      } finally {
+        await writer.query("ROLLBACK");
+      }
+    }
+    await expect(read([member.taskId])).resolves.toBeUndefined();
+  });
+
   const incomingItemKinds = ["task", "related_result", "repository_snapshot", "artifact"] as const;
   type IncomingItemKind = (typeof incomingItemKinds)[number];
   async function incomingItemEdge(
@@ -1967,6 +2007,14 @@ describePostgres("task-owned retention concurrency", () => {
       if (edge === "source") await expect(retaining).resolves.toBeNull();
       else {
         expect(await retaining).toMatchObject({ error: { name: "LockContentionBusyError" } });
+        await seed.db.insert(pendingAgentInputs).values({
+          id: ulid(),
+          taskId: recipient.taskId,
+          targetAgentId: member.coordinator.id,
+          sourceChildTaskId: null,
+          kind: "review_notice",
+          payload: "No handoff source",
+        });
         expect(await runTaskDataRetention(cleaner.db, claim, now)).toBeNull();
         expect(await seed.db.$count(pendingAgentInputs)).toBe(0);
         const [survivor] = await seed.db.select().from(tasks).where(eq(tasks.id, source.taskId));

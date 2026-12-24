@@ -197,7 +197,7 @@ async function lockRetentionDependents(tx: Tx, taskIds: string[]): Promise<void>
   await lock(
     pendingAgentInputs,
     pendingAgentInputs.id,
-    or(pendingInputRecipients(tx, taskIds), task(pendingAgentInputs.sourceChildTaskId)),
+    or(pendingInputRecipients(taskIds), task(pendingAgentInputs.sourceChildTaskId)),
   );
   await lock(memoryStages, memoryStages.id, task(memoryStages.ownerTaskId));
   await lock(
@@ -369,23 +369,30 @@ async function healOrphanedRetentionWork(db: AppDb, taskIds: string[]): Promise<
 }
 
 /** Inputs can name a member agent even when their recipient task is outside the component. */
-function pendingInputRecipients(tx: Tx, taskIds: string[]) {
+function pendingInputRecipients(taskIds: string[]) {
   return or(
     inArray(pendingAgentInputs.taskId, taskIds),
-    inArray(
-      pendingAgentInputs.targetAgentId,
-      tx.select({ id: agents.id }).from(agents).where(inArray(agents.taskId, taskIds)),
-    ),
+    sql`${pendingAgentInputs.targetAgentId} = ANY(ARRAY(
+      SELECT ${agents.id} FROM ${agents} WHERE ${inArray(agents.taskId, taskIds)}
+    ))`,
   );
 }
 
 /** Capture surviving handoff sources before entering the ordered task owner batch. */
 async function capturePendingInputRelease(tx: Tx, taskIds: string[]) {
-  const sources = await tx
-    .selectDistinct({ id: tasks.id, projectId: tasks.projectId })
+  const sourceIds = tx
+    .selectDistinct({ id: pendingAgentInputs.sourceChildTaskId })
     .from(pendingAgentInputs)
-    .innerJoin(tasks, eq(tasks.id, pendingAgentInputs.sourceChildTaskId))
-    .where(and(notInArray(tasks.id, taskIds), pendingInputRecipients(tx, taskIds)))
+    .where(
+      and(
+        pendingInputRecipients(taskIds),
+        notInArray(pendingAgentInputs.sourceChildTaskId, taskIds),
+      ),
+    );
+  const sources = await tx
+    .select({ id: tasks.id, projectId: tasks.projectId })
+    .from(tasks)
+    .where(sql`${tasks.id} = ANY(ARRAY(${sourceIds}))`)
     .orderBy(tasks.id);
   return sources;
 }

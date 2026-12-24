@@ -141,12 +141,18 @@ export async function lockTaskRetentionResultLinks(tx: Tx, taskIds: string[]): P
     .where(ownedAttempts)
     .orderBy(resultAttempts.id)
     .for("update", { noWait: true });
+  // Build each owned ID set once so incoming edges can use index conditions inside the OR.
   const attemptIds = tx.select({ id: resultAttempts.id }).from(resultAttempts).where(ownedAttempts);
+  const resultIds = tx.select({ id: taskResults.id }).from(taskResults).where(ownedResults);
+  const agentIds = tx.select({ id: agents.id }).from(agents).where(inArray(agents.taskId, taskIds));
   await tx
     .select({ id: tasks.id })
     .from(tasks)
     .where(
-      or(inArray(tasks.goalTaskId, taskIds), inArray(tasks.replacementSourceAttemptId, attemptIds)),
+      or(
+        inArray(tasks.goalTaskId, taskIds),
+        sql`${tasks.replacementSourceAttemptId} = ANY(ARRAY(${attemptIds}))`,
+      ),
     )
     .orderBy(...parentFirstTaskOrder)
     // oxlint-disable-next-line unc/no-task-row-for-update -- Existing incoming graph links must stay stable until deletion.
@@ -156,14 +162,11 @@ export async function lockTaskRetentionResultLinks(tx: Tx, taskIds: string[]): P
     .from(resultItems)
     .where(
       or(
-        inArray(resultItems.attemptId, attemptIds),
+        sql`${resultItems.attemptId} = ANY(ARRAY(${attemptIds}))`,
         inArray(resultItems.directTaskId, taskIds),
         inArray(resultItems.snapshotSourceTaskId, taskIds),
         inArray(resultItems.artifactTaskId, taskIds),
-        inArray(
-          resultItems.acceptedResultId,
-          tx.select({ id: taskResults.id }).from(taskResults).where(ownedResults),
-        ),
+        sql`${resultItems.acceptedResultId} = ANY(ARRAY(${resultIds}))`,
       ),
     )
     .orderBy(resultItems.id)
@@ -175,10 +178,7 @@ export async function lockTaskRetentionResultLinks(tx: Tx, taskIds: string[]): P
       or(
         inArray(resultReviews.taskId, taskIds),
         inArray(resultReviews.owningGoalTaskId, taskIds),
-        inArray(
-          resultReviews.goalieAgentId,
-          tx.select({ id: agents.id }).from(agents).where(inArray(agents.taskId, taskIds)),
-        ),
+        sql`${resultReviews.goalieAgentId} = ANY(ARRAY(${agentIds}))`,
       ),
     )
     .orderBy(resultReviews.id)

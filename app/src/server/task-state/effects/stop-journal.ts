@@ -32,13 +32,15 @@ export function isUnexcludedStopSql() {
 }
 
 function exactExitSql(exitId?: string) {
-  return sql`EXISTS (
-    SELECT 1 FROM ${events}
+  // Probe the journal for each candidate stop, not the stop table for a journal join.
+  return sql`(
+    SELECT true FROM ${events}
     WHERE ${journalAddress(effectAddress())}
       AND ${events.eventType} = 'AgentLifecycleExited' AND ${events.source} = 'runtime'
       AND ${events.payload}->>'executionGeneration' = ${taskEffects.executionGeneration}::text
       ${exitId === undefined ? sql.empty() : sql`AND ${events.id} = ${exitId}`}
-  )`;
+    LIMIT 1
+  ) IS TRUE`;
 }
 
 function eligiblePlainStopSql() {

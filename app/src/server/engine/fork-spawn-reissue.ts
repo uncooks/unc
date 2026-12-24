@@ -261,12 +261,15 @@ function obsoleteForkSourceSql(attempt: SQL): SQL {
 
 /** A retained capture needs no source wake. A blocked wake is cleanup work. */
 function forkSourceLaunchBlockedSql(attempt: SQL) {
-  return sql`NOT ${attempt}.reissued AND EXISTS (
-    SELECT 1 FROM ${agents} source
+  // Probe this fork's source before checking debt; keep the older-fork scan
+  // from turning the negative check into a join over unrelated agents.
+  return sql`NOT ${attempt}.reissued AND (
+    SELECT true FROM ${agents} source
     WHERE source.id = ${attempt}.source_agent_id AND source.runtime_id = ${attempt}.runtime_id
       AND (source.pid IS NULL OR source.stop_reason = ${IDLE_TTL_STOP_REASON})
       AND NOT ${noAgentDataRemovalSql(sql`source.runtime_id`, sql`source.id`)}
-  )`;
+    LIMIT 1
+  ) IS TRUE`;
 }
 
 /** A live lease still counts as demand after claim clears the due timestamp. */

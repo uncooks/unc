@@ -13149,6 +13149,12 @@ export const slackCanvasPublicationDocuments = pgTable(
     ),
     index("slack_canvas_publication_documents_owner_idx").on(t.accountId, t.actorUserId),
     index("slack_canvas_publication_documents_host_idx").on(t.hostTaskId),
+    index("slack_canvas_publication_documents_owner_task_idx")
+      .on(t.documentOwnerTaskId)
+      .where(sql`${t.documentOwnerTaskId} IS NOT NULL`),
+    index("slack_canvas_publication_documents_destination_task_idx").on(
+      sql`(${t.destination}->>'taskId')`,
+    ),
   ],
 );
 

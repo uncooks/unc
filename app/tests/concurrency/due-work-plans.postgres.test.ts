@@ -698,6 +698,37 @@ async function seedPublicationBacklog(
     ANALYZE result_attempts; ANALYZE artifacts; ANALYZE validation_rounds`);
 }
 
+async function seedRetentionHistory(client: Client) {
+  // An exact retention owner should be cheap even when the instance has many
+  // unrelated effects, push receipts and Canvas grants. Spread the history over
+  // the existing structural tasks so task-key selectivity is realistic.
+  await client.query(`
+    INSERT INTO task_effects (id, task_id, effect_kind, target, origin_cycle, state)
+    SELECT 'retention-effect-' || id || '-' || n, id, 'db_repair', id, 1, 'succeeded'
+    FROM tasks CROSS JOIN generate_series(1,10) n WHERE id LIKE 'guard-struct-task-%';
+    INSERT INTO git_push_requests (id, task_id, project_id, runtime_id, coordinator_agent_id,
+      repo_url, git_provider, default_branch, branch, origin, timeout_seconds, deadline_at,
+      completed_at, state)
+    SELECT 'retention-push-' || id || '-' || n, id, project_id, 'retention-history', 1,
+      'https://github.com/fixture/history', 'github', 'main', 'branch', 'manual', 60, now(),
+      now(), 'succeeded'
+    FROM tasks CROSS JOIN generate_series(1,10) n WHERE id LIKE 'guard-struct-task-%';
+    INSERT INTO slack_canvas_publication_documents
+      (request_id, account_id, host_task_id, actor_user_id, document_id, document_project_id,
+       document_owner_task_id, lineage_id, provider_scope_id, installation, destination, principal,
+       materialized_at)
+    SELECT md5(t.id || '-' || n)::uuid, p.account_id, t.id, t.created_by,
+      'retention-canvas-' || t.id || '-' || n, t.project_id,
+      CASE WHEN n % 2 = 0 THEN 'guard-struct-task-' || (t.number % 2000 + 1) END,
+      'lineage', 'scope', '{}',
+      jsonb_build_object('taskId', 'guard-struct-task-' || ((t.number + 1) % 2000 + 1)),
+      '{}', now()
+    FROM tasks t JOIN projects p ON p.id = t.project_id
+    CROSS JOIN generate_series(1,10) n WHERE t.id LIKE 'guard-struct-task-%';
+    ANALYZE task_effects; ANALYZE git_push_requests; ANALYZE slack_canvas_publication_documents
+  `);
+}
+
 type PlanDatabase = ReturnType<typeof drizzle<typeof appRelations>>;
 
 async function seedPinnedPollTask(
@@ -1950,6 +1981,8 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
     try {
       await seedStructuralBacklog(observer, fixture);
       await seedPublicationBacklog(observer, fixture);
+      await seedRetentionHistory(observer);
+      let witnessedCanvasEdges = false;
       for (const entry of captured) {
         try {
           const item = bySql.get(entry.sql);
@@ -1965,6 +1998,32 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
             values: entry.parameters ?? [],
             withinTransaction: true,
           });
+          if (
+            !witnessedCanvasEdges &&
+            entry.key.startsWith("task-data-retention ") &&
+            entry.sql.includes('from "slack_canvas_publication_documents" where') &&
+            entry.parameters?.length === 3
+          ) {
+            const canvas = await explain(observer, entry.sql, {
+              values: Array.from({ length: 3 }, () => "guard-struct-task-20"),
+              withinTransaction: true,
+              defaultPlanner: true,
+              analyzed: true,
+            });
+            expect(canvas["Actual Rows"]).toBe(25);
+            expect(
+              nodes(canvas)
+                .find((node) => node["Node Type"] === "BitmapOr")
+                ?.Plans?.map((node) => node["Index Name"]),
+            ).toEqual(
+              expect.arrayContaining([
+                "slack_canvas_publication_documents_host_idx",
+                "slack_canvas_publication_documents_owner_task_idx",
+                "slack_canvas_publication_documents_destination_task_idx",
+              ]),
+            );
+            witnessedCanvasEdges = true;
+          }
           for (const issue of duePlanViolations(
             root,
             guardRulesFor(relations, item, entry.parameters),
@@ -1974,9 +2033,13 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
           problems.add(`${entry.key}: ${String(error)}`);
         }
       }
+      expect(witnessedCanvasEdges, "real retention Canvas OR plan").toBe(true);
     } finally {
       await observer.query("ROLLBACK");
       await reclaimStructuralBacklog(observer);
+      await observer.query(
+        "VACUUM (ANALYZE) task_effects, git_push_requests, slack_canvas_publication_documents",
+      );
     }
     expect([...problems]).toEqual([]);
   }, 120_000);
