@@ -113,12 +113,9 @@ export async function ensureSelectedBaseBranchAvailable(
   if (!normalized.ok || normalized.value !== recipe.branch)
     throw new GitProviderError("Invalid base branch.");
   const target = await createSelectedBranchProvider(db, selected, recipe);
-  // One existence read. An existing branch only needs its signing check; a
-  // missing one needs this caller's own fresh, committed clear before creation.
-  if ((await target.provider.checkBranch(recipe.branch)).exists) {
-    await assertSelectedRemoteBranchRules(db, target, recipe.branch, { firstStart: true });
-    return;
-  }
+  // Creation pushes, so a missing branch needs this caller's own fresh,
+  // committed clear. An existing one is only read.
+  if ((await target.provider.checkBranch(recipe.branch)).exists) return;
   await settleSelectedMissingBranchPolicy(db, target, recipe.branch);
   await target.provider.pushBranch({
     branchName: recipe.branch,

@@ -2237,14 +2237,15 @@ describe("goal base consent and branch policy", () => {
         retryAttempts: 0,
       });
       expect(pushesOf("feat/old")).toEqual([]);
-      // The existing branch needs no evidence: one lookup, no creation.
+      // The existing branch is only looked up, whatever its rules say: no creation.
       existing.add("feat/present");
-      ordinary.set("feat/present", false);
+      ordinary.set("feat/present", true);
       const existingBase = await startConsented("feat/present");
       await runEffectSweep(db, { effectIds: [existingBase.provision.id] });
       expect(await provisionRow(existingBase.provision.id)).toMatchObject({ state: "succeeded" });
       expect(lookup.mock.calls.filter(([branch]) => branch === "feat/present")).toHaveLength(1);
       expect(policy.mock.calls.filter(([branch]) => branch === "feat/present")).toEqual([]);
+      expect(rules).not.toHaveBeenCalledWith("feat/present");
       expect(pushesOf("feat/present")).toEqual([]);
       // The capable runtime returns.
       evidence = () => Promise.resolve({ requiresSignedCommits: false });
@@ -2268,23 +2269,6 @@ describe("goal base consent and branch policy", () => {
         },
       ];
       expect(await failuresOf(denied.goal)).toEqual(accessFailure);
-
-      for (const mixed of [false, true]) {
-        const branch = mixed ? "feat/mixed" : "feat/appeared";
-        const pending = await startConsented(branch);
-        existing.add(branch);
-        rules.mockResolvedValueOnce({
-          requiresSignedCommits: true,
-          ...(mixed ? { credentialRejected: true } : {}),
-        });
-        await runEffectSweep(db, { effectIds: [pending.provision.id] });
-        expect(await provisionRow(pending.provision.id)).toMatchObject({ state: "dead" });
-        expect(await failuresOf(pending.goal)).toEqual(
-          mixed ? accessFailure : signingFailure(branch),
-        );
-        expect(pushesOf(branch)).toEqual([]);
-        expect(await storedRule(branch)).toBe(true);
-      }
 
       // Exercise the send binder and wire error classification with a tracked 401.
       const tracked = await startConsented("feat/tracked");

@@ -61,6 +61,7 @@ import {
   integrationOutbox,
   integrationInboxDeliveries,
   pendingAgentInputs,
+  projectBranchRules,
   projectGitRemotes,
   projects,
   resultAttemptPublications,
@@ -96,6 +97,8 @@ import {
   settleGitPush,
   sweepGitPushDeadlines,
 } from "@/server/engine/git-push-requests";
+import * as gitPushRequestsEngine from "@/server/engine/git-push-requests";
+import { signedCommitsBaseMessage } from "@/lib/connection-label";
 import { resolvedCredentialIdentity } from "@/server/git/credential-identity";
 import { mcpSetTaskProgress } from "@/server/engine/goal-tools";
 import { sweepIdleAgentProcesses } from "@/server/engine/idle-agent-park";
@@ -290,6 +293,7 @@ type ProviderCommand = Extract<RuntimeCommandBody, { type: "ProviderOp" }>;
 let replies: ProviderReplies;
 let opened: PullRequestStatus | undefined;
 const providerSends = vi.fn<(command: ProviderCommand) => void>();
+const branchRules = vi.fn<(branch: string) => Promise<{ requiresSignedCommits: boolean | null }>>();
 
 function setProviderReplies(next: ProviderReplies) {
   replies = next;
@@ -300,7 +304,8 @@ function mockRuntime(implementation: RuntimeSend) {
     const [, command] = args;
     if (command.type !== "ProviderOp") return implementation(...args);
     const op = command.op;
-    if (!command.pinnedPublication && op.type !== "probe") return implementation(...args);
+    if (!command.pinnedPublication && op.type !== "probe" && op.type !== "branch_rules")
+      return implementation(...args);
     // Stand in for the socket only: a refusal before the write must not run a provider reply.
     await runSendBoundary(args, () => {
       providerSends(command);
@@ -316,6 +321,9 @@ function mockRuntime(implementation: RuntimeSend) {
       switch (op.type) {
         case "probe":
           value = { gitProvider: command.provider, repoId: "7", defaultBranch: "main" };
+          break;
+        case "branch_rules":
+          value = await branchRules(op.branch);
           break;
         case "findPullRequests":
           value =
@@ -416,6 +424,7 @@ describe("exact Result publication outbox", () => {
     replies = {};
     opened = undefined;
     providerSends.mockClear();
+    branchRules.mockReset();
     vi.mocked(authorityForRuntime).mockImplementation(
       (runtimeId) => publicationAuthorities.get(runtimeId) ?? null,
     );
@@ -2455,7 +2464,12 @@ describe("exact Result publication outbox", () => {
         // A stale pre-lock owner observation must not defer an already settled goal.
         const ownerRead = vi
           .spyOn(goalPublicationOwner, "loadGoalPublicationOwner")
-          .mockResolvedValueOnce({ id: goalEffect.id, state: "leased" });
+          .mockResolvedValueOnce({
+            id: goalEffect.id,
+            state: "leased",
+            failureNotice: null,
+            lastError: null,
+          });
         try {
           expect(await runPublication(db, seeded.taskId)).toEqual({ outcome: "settled" });
           expect(
@@ -3976,6 +3990,247 @@ describe("exact Result publication outbox", () => {
     } finally {
       await destroyTestDatabase(pglite);
     }
+  });
+
+  describe("a recorded signed-commits rule", () => {
+    let f: Awaited<ReturnType<typeof fixture>>;
+    let result: Awaited<ReturnType<typeof submit>>;
+    let runtimeId: string;
+    let provider: ReturnType<typeof providerForHead>;
+    beforeEach(async () => {
+      f = await fixture(2360);
+      runtimeId = await attachRuntime(f.db, f.seeded);
+      result = await submit(f.db, f.seeded, "recorded-signing-rule");
+      provider = providerForHead(f.headSha);
+    });
+    afterEach(() => destroyTestDatabase(f.pglite));
+
+    async function recordRule(branch = "main", requiresSignedCommits = true) {
+      const { anchor } = await requireRemoteSelection(f.db, f.seeded.remote, "automation");
+      await f.db.insert(projectBranchRules).values({
+        projectId: f.seeded.projectId,
+        remoteId: f.seeded.remote.remoteId,
+        repoUrl: anchor.repoUrl,
+        gitProvider: anchor.provider,
+        branch,
+        requiresSignedCommits,
+        checkedAt: new Date(),
+      });
+    }
+    const recorded = async () =>
+      (await f.db.select().from(projectBranchRules)).map((rule) => rule.requiresSignedCommits);
+    const pushes = () =>
+      f.db
+        .select()
+        .from(gitPushRequests)
+        .where(eq(gitPushRequests.taskId, f.seeded.taskId))
+        .orderBy(gitPushRequests.createdAt);
+    const landedHeads = async () =>
+      (await f.db.select().from(artifacts).where(eq(artifacts.taskId, f.seeded.taskId)))
+        .filter((artifact) => artifact.type === "branch-pushed")
+        .map((artifact) => (artifact.refData as { sha?: string }).sha);
+    const view = () =>
+      loadResultPublicationView(f.db, { taskId: f.seeded.taskId, attemptId: result.attemptId });
+    const run = () => runPublication(f.db, f.seeded.taskId);
+
+    async function expectRefused(branch = "main") {
+      const reason = signedCommitsBaseMessage(branch);
+      expect(await effect(f.db, f.seeded.taskId)).toMatchObject({
+        state: "dead",
+        lastError: reason,
+      });
+      expect(await view()).toMatchObject({ state: "failed", retryable: true, failure: reason });
+      expect(await chatFailures(f.db, f.seeded.taskId)).toEqual([
+        { type: "SystemPublicationFailed", reason },
+      ]);
+      expect(await recorded()).toEqual([true]);
+      expect(provider.createPullRequest).not.toHaveBeenCalled();
+    }
+    async function expectPublished() {
+      expect(await effect(f.db, f.seeded.taskId)).toMatchObject({ state: "succeeded" });
+      expect(await view()).toMatchObject({
+        state: "designated",
+        designation: { pullRequestNumber: 95, submittedHeadSha: f.headSha },
+      });
+      expect(provider.createPullRequest).toHaveBeenCalledOnce();
+    }
+    async function retryLifted() {
+      branchRules.mockReset().mockResolvedValue({ requiresSignedCommits: false });
+      expect(
+        await retryResultPublication(f.db, {
+          projectId: f.seeded.projectId,
+          taskId: f.seeded.taskId,
+          resultId: result.resultId,
+          attemptId: result.attemptId,
+        }),
+      ).toMatchObject({ status: "queued", replayed: false });
+      await run();
+      expect(branchRules).toHaveBeenCalledOnce();
+      expect(await recorded()).toEqual([false]);
+      await expectPublished();
+    }
+    /** Land the push, with its pull request still to open. */
+    async function landWithoutPullRequest() {
+      const push = cachedPush(f.headSha);
+      provider.findPullRequests.mockRejectedValueOnce(
+        new GitProviderError("provider unavailable", 503, "transient"),
+      );
+      await run();
+      expect(await effect(f.db, f.seeded.taskId)).toMatchObject({ state: "pending" });
+      expect(await pushes()).toMatchObject([{ state: "succeeded", headSha: f.headSha }]);
+      return push;
+    }
+
+    /** Start the push on a runtime that has not reported its outcome yet. */
+    async function startPush() {
+      mockRuntime(async (...args) => {
+        const pushId = must(args[4], "push id");
+        await args[6]?.(() => undefined);
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: pushId,
+          accepted: true,
+          result: { pushId, started: true },
+        };
+      });
+      await run();
+      const running = must((await pushes())[0], "running push");
+      expect(running).toMatchObject({ sendAttempts: 1, completedAt: null });
+      return running;
+    }
+
+    it("is read again before the push, and a lifted rule publishes", async () => {
+      await recordRule();
+      const push = cachedPush(f.headSha);
+      branchRules.mockImplementation(() => {
+        expect(push.executions()).toBe(0);
+        return Promise.resolve({ requiresSignedCommits: false });
+      });
+      const effectIds = [(await effect(f.db, f.seeded.taskId)).id];
+      await runEffectSweep(f.db, { effectIds, now: await effectRetryClock(f.db, { effectIds }) });
+      expect(branchRules.mock.calls).toEqual([["main"]]);
+      expect(await recorded()).toEqual([false]);
+      expect(push.executions()).toBe(1);
+      await expectPublished();
+    });
+
+    it.each([
+      { read: "still in force on the base", branch: "main", refusal: null },
+      { read: "still in force on the head", branch: "b1", refusal: null },
+      { read: "unreadable", branch: "main", refusal: 403 },
+    ])("$read ends the publication before its push; Retry publishes once lifted", async (rule) => {
+      await recordRule(rule.branch);
+      const push = cachedPush(f.headSha);
+      branchRules.mockImplementation(() =>
+        rule.refusal
+          ? Promise.reject(new GitProviderError("GitHub API error: Forbidden", rule.refusal))
+          : Promise.resolve({ requiresSignedCommits: true }),
+      );
+      await run();
+      expect(await pushes()).toEqual([]);
+      await expectRefused(rule.branch);
+      await retryLifted();
+      expect(push.executions()).toBe(1);
+    });
+
+    it("recorded as not required is not read", async () => {
+      await recordRule("main", false);
+      cachedPush(f.headSha);
+      await run();
+      expect(branchRules).not.toHaveBeenCalled();
+      await expectPublished();
+    });
+
+    it("settles a push an earlier attempt left unsent", async () => {
+      const issuance = mockPushIssuance(f.seeded, () =>
+        Promise.reject(new GitProviderError("installation token unavailable", 503)),
+      );
+      const push = cachedPush(f.headSha);
+      await run();
+      expect(await pushes()).toMatchObject([{ state: "dispatching", sendAttempts: 0 }]);
+      issuance.mockRestore();
+      await recordRule();
+      branchRules.mockResolvedValue({ requiresSignedCommits: true });
+      await run();
+      expect(await pushes()).toMatchObject([{ state: "failed", sendAttempts: 0 }]);
+      await expectRefused();
+      await retryLifted();
+      expect(await pushes()).toMatchObject([{ state: "failed" }, { state: "succeeded" }]);
+      expect(push.executions()).toBe(1);
+    });
+
+    it("keeps a landed push recorded when it stops the pull request", async () => {
+      const push = await landWithoutPullRequest();
+      await recordRule();
+      branchRules.mockResolvedValue({ requiresSignedCommits: true });
+      await run();
+      expect(branchRules).toHaveBeenCalledOnce();
+      expect(await pushes()).toMatchObject([{ state: "succeeded" }]);
+      expect(await landedHeads()).toEqual([f.headSha]);
+      await expectRefused();
+      await retryLifted();
+      expect(await pushes()).toHaveLength(1);
+      expect(push.executions()).toBe(1);
+    });
+
+    it.each([false, true])(
+      "is read by the attempt that saw the push running and then land (in force=%s)",
+      async (requiresSignedCommits) => {
+        const running = await startPush();
+        await recordRule();
+        branchRules.mockResolvedValue({ requiresSignedCommits });
+        const settles = gitPushRequestsEngine.deferUntilGitPushSettles;
+        const wait = vi
+          .spyOn(gitPushRequestsEngine, "deferUntilGitPushSettles")
+          .mockImplementationOnce(async (...args) => {
+            expect(branchRules).not.toHaveBeenCalled();
+            await reportSuccessfulPush(f.db, running.id, f.headSha);
+            return settles(...args);
+          });
+        await run();
+        expect(wait).toHaveBeenCalledOnce();
+        expect(branchRules).toHaveBeenCalledOnce();
+        expect(await pushes()).toMatchObject([{ state: "succeeded", sendAttempts: 1 }]);
+        expect(await landedHeads()).toEqual([f.headSha]);
+        if (requiresSignedCommits) await expectRefused();
+        else await expectPublished();
+      },
+    );
+
+    it("waits for a runtime to read it, without a failure in the chat", async () => {
+      await reportSuccessfulPush(f.db, (await startPush()).id, f.headSha);
+      await recordRule();
+      branchRules.mockResolvedValue({ requiresSignedCommits: false });
+      const connected = await f.db.select().from(runtimes);
+      await f.db.update(runtimes).set({ status: "idle" });
+      vi.mocked(isRuntimeConnected).mockReturnValue(false);
+      vi.mocked(authorityForRuntime).mockReturnValue(null);
+      await run();
+      expect(branchRules).not.toHaveBeenCalled();
+      expect(await effect(f.db, f.seeded.taskId)).toMatchObject({ state: "pending" });
+      expect(await view()).toMatchObject({
+        state: "failed",
+        retryable: true,
+        failure: new RuntimeRequiredError().message,
+      });
+      expect(await chatFailures(f.db, f.seeded.taskId)).toEqual([]);
+      expect(await recorded()).toEqual([true]);
+
+      const { status } = must(
+        connected.find(({ id }) => id === runtimeId),
+        "publication runtime",
+      );
+      await f.db.update(runtimes).set({ status }).where(eq(runtimes.id, runtimeId));
+      vi.mocked(isRuntimeConnected).mockReturnValue(true);
+      vi.mocked(authorityForRuntime).mockImplementation(
+        (id) => publicationAuthorities.get(id) ?? null,
+      );
+      await run();
+      expect(branchRules).toHaveBeenCalledOnce();
+      expect(await pushes()).toMatchObject([{ state: "succeeded", sendAttempts: 1 }]);
+      await expectPublished();
+    });
   });
 
   describe("exact Result push credential attribution", () => {

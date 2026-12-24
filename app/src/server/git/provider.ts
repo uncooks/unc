@@ -540,7 +540,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
               }
             : undefined;
         const permissionAttempt =
-          op.type === "checkUserPushAccess" && options.dispatchLease
+          (op.type === "checkUserPushAccess" || op.type === "branch_rules") && options.dispatchLease
             ? { lease: options.dispatchLease, callBudgetMs: deadlineMs }
             : undefined;
         if (
@@ -1954,7 +1954,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               ));
             if (permissionAttempt) {
               if (
-                op.type !== "checkUserPushAccess" ||
+                (op.type !== "checkUserPushAccess" && op.type !== "branch_rules") ||
                 setupActor ||
                 historicalRead ||
                 !anchor.projectId ||

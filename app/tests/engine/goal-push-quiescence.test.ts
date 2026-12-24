@@ -3,7 +3,16 @@ import { publicFailureReason } from "@/server/engine/chat-failure-copy";
 import { installTestCodeTarget } from "../helpers/code-target";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
+import * as currentPush from "@/server/task-state/effects/current-push";
 import { loadCurrentPushId } from "@/server/task-state/effects/current-push";
+import { signedCommitsBaseMessage, SIGNED_COMMITS_SETTINGS_SUFFIX } from "@/lib/connection-label";
+import { submitResult } from "@/server/engine/results/service";
+import {
+  loadResultPublicationView,
+  retryResultPublication,
+} from "@/server/engine/results/publication";
+import { answerResultProbe, resultProbeRuntimeIds } from "../helpers/result-probe-runtime";
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import {
   driveGitPush,
   startCoordinatorPush,
@@ -30,7 +39,7 @@ import { connectTestRuntime } from "../helpers/runtime-fixtures";
  * push-on-Result-only: the merged waves reach origin as the goalie works, while
  * `goal_reached_publish` owns the single PR after the goal enters `assess`.
  */
-import { describe, expect, it, beforeEach, vi } from "vitest";
+import { afterEach, describe, expect, it, beforeEach, onTestFinished, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
@@ -39,6 +48,8 @@ import {
   artifacts,
   events,
   gitPushRequests,
+  projectBranchRules,
+  projectGitRemotes,
   taskEffects,
   tasks,
   taskStates,
@@ -130,6 +141,8 @@ const mockFindPullRequests = vi.fn(
     Promise.resolve([]),
 );
 const mockGetPullRequest = vi.fn<(number: number) => Promise<PullRequestStatus>>();
+const mockBranchRules =
+  vi.fn<(branch: string) => Promise<{ requiresSignedCommits: boolean | null }>>();
 let opened: PullRequestStatus | undefined;
 
 async function sendGoalCommand(...args: Parameters<typeof sendRuntimeCommand>) {
@@ -148,6 +161,9 @@ async function sendGoalCommand(...args: Parameters<typeof sendRuntimeCommand>) {
     switch (op.type) {
       case "probe":
         value = { gitProvider: "github", repoId: "7", defaultBranch: "main" };
+        break;
+      case "branch_rules":
+        value = await mockBranchRules(op.branch);
         break;
       case "findPullRequests":
         expect(op.expectedRepositoryId).toBe("7");
@@ -232,6 +248,7 @@ beforeEach(() => {
   mockFindPullRequests.mockReset();
   mockFindPullRequests.mockResolvedValue([]);
   opened = undefined;
+  mockBranchRules.mockReset();
   mockGetPullRequest.mockReset().mockImplementation((number) => {
     if (!opened || opened.number !== number) throw new Error("Missing exact fixture PR");
     return Promise.resolve(opened);
@@ -723,6 +740,308 @@ describe("goal_reached_publish PR creation", () => {
       setMockGitPushOutcome(null);
       await destroyTestDatabase(pglite);
     }
+  });
+
+  describe("a recorded signed-commits rule", () => {
+    type Goal = Awaited<ReturnType<typeof reachedGoal>>;
+    const LANDED = "a".repeat(40);
+    let db: Db;
+    let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
+    beforeEach(async () => {
+      ({ db, pglite } = await createTestDatabase());
+    });
+    afterEach(async () => {
+      setMockGitPushOutcome(null);
+      await destroyTestDatabase(pglite);
+    });
+
+    async function recordRule({ s }: Goal, branch = "goals-487") {
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+      const [remote] = await db
+        .select()
+        .from(projectGitRemotes)
+        .where(eq(projectGitRemotes.id, task?.remoteId ?? ""));
+      if (!remote) throw new Error("goal remote missing");
+      await db.insert(projectBranchRules).values({
+        projectId: s.projectId,
+        remoteId: remote.id,
+        repoUrl: remote.repoUrl,
+        gitProvider: remote.gitProvider,
+        branch,
+        requiresSignedCommits: true,
+        checkedAt: new Date(),
+      });
+    }
+    const recorded = async () =>
+      (await db.select().from(projectBranchRules)).map((rule) => rule.requiresSignedCommits);
+    const pushes = ({ effect }: Goal) =>
+      db
+        .select()
+        .from(gitPushRequests)
+        .where(eq(gitPushRequests.ownerEffectId, effect.id))
+        .orderBy(gitPushRequests.createdAt);
+    const sentPushes = () =>
+      vi.mocked(sendRuntimeCommand).mock.calls.filter(([, command]) => command.type === "GitPush")
+        .length;
+    const landedHeads = async ({ s }: Goal) =>
+      (await db.select().from(artifacts).where(eq(artifacts.taskId, s.taskId)))
+        .filter((artifact) => artifact.type === "branch-pushed")
+        .map((artifact) => (artifact.refData as { sha?: string }).sha);
+    async function expectRefused(goal: Goal, branch = "goals-487") {
+      const [owner] = await db.select().from(taskEffects).where(eq(taskEffects.id, goal.effect.id));
+      expect(owner).toMatchObject({ state: "dead", lastError: signedCommitsBaseMessage(branch) });
+      expect(
+        (await pushFailureEvents(db, goal.s.taskId)).map(({ payload }) => payload),
+      ).toMatchObject([{ reason: signedCommitsBaseMessage(branch) }]);
+      expect(await recorded()).toEqual([true]);
+      expect(mockCreatePullRequest).not.toHaveBeenCalled();
+      expect((await prState(db, goal.s.taskId)).prArtifacts).toEqual([]);
+    }
+    async function expectPublished(goal: Goal) {
+      const [owner] = await db.select().from(taskEffects).where(eq(taskEffects.id, goal.effect.id));
+      expect(owner).toMatchObject({ state: "succeeded" });
+      expect(mockCreatePullRequest).toHaveBeenCalledOnce();
+      expect((await prState(db, goal.s.taskId)).prArtifacts.map((pr) => pr.prNumber)).toEqual([42]);
+      expect(sentPushes()).toBe(1);
+    }
+    /** Land the goal's push, with its pull request still to open. */
+    async function landWithoutPullRequest(goal: Goal) {
+      mockFindPullRequests.mockRejectedValueOnce(
+        new GitProviderError("GitHub API error: Service Unavailable", 503, "transient"),
+      );
+      expect(await runReachedEffect(db, goal.effect.id)).toMatchObject({ state: "pending" });
+      expect(await pushes(goal)).toMatchObject([{ state: "succeeded", headSha: LANDED }]);
+    }
+
+    it("is read again before the push, and a lifted rule publishes", async () => {
+      const goal = await reachedGoal(db);
+      await recordRule(goal);
+      mockBranchRules.mockResolvedValue({ requiresSignedCommits: false });
+      await runReachedEffect(db, goal.effect.id);
+      expect(mockBranchRules.mock.calls).toEqual([["goals-487"]]);
+      expect(await recorded()).toEqual([false]);
+      await expectPublished(goal);
+    });
+
+    it.each(["goals-487", "b1"])(
+      "still in force on %s ends the push before it starts",
+      async (branch) => {
+        const goal = await reachedGoal(db);
+        await recordRule(goal, branch);
+        mockBranchRules.mockResolvedValue({ requiresSignedCommits: true });
+        await runReachedEffect(db, goal.effect.id);
+        expect(mockBranchRules.mock.calls).toEqual([[branch]]);
+        expect(await pushes(goal)).toEqual([]);
+        await expectRefused(goal, branch);
+      },
+    );
+
+    it("settles a push an earlier attempt left unsent", async () => {
+      const goal = await reachedGoal(db);
+      const pushId = await loadCurrentPushId(db, goal.effect.id, "goal_reached_publish");
+      expect(
+        await startCoordinatorPush(db, {
+          taskId: goal.s.taskId,
+          origin: "goal",
+          ownerEffectId: goal.effect.id,
+          pushId,
+        }),
+      ).toMatchObject({ started: true });
+      await recordRule(goal);
+      mockBranchRules.mockResolvedValue({ requiresSignedCommits: true });
+      await runReachedEffect(db, goal.effect.id);
+      expect(await pushes(goal)).toMatchObject([
+        { id: pushId, state: "failed", errorClass: "transient", sendAttempts: 0 },
+      ]);
+      expect(sentPushes()).toBe(0);
+      await expectRefused(goal);
+    });
+
+    it("keeps a landed push recorded when it stops the pull request", async () => {
+      const goal = await reachedGoal(db);
+      await landWithoutPullRequest(goal);
+      await recordRule(goal);
+      mockBranchRules.mockResolvedValue({ requiresSignedCommits: true });
+      await runReachedEffect(db, goal.effect.id);
+      expect(mockBranchRules).toHaveBeenCalledOnce();
+      expect(await pushes(goal)).toMatchObject([{ state: "succeeded" }]);
+      expect(await landedHeads(goal)).toEqual([LANDED]);
+      expect(sentPushes()).toBe(1);
+      await expectRefused(goal);
+    });
+
+    it.each([false, true])(
+      "is read by the attempt that saw the push running and then land (in force=%s)",
+      async (requiresSignedCommits) => {
+        const goal = await reachedGoal(db);
+        setMockGitPushOutcome(() => "no-report");
+        expect(await runReachedEffect(db, goal.effect.id)).toMatchObject({ state: "pending" });
+        const [running] = await pushes(goal);
+        if (!running) throw new Error("goal push missing");
+        expect(running).toMatchObject({ sendAttempts: 1, completedAt: null });
+        await recordRule(goal);
+        mockBranchRules.mockResolvedValue({ requiresSignedCommits });
+
+        // The report lands after the attempt loaded the running push, and
+        // before its wait reads the push again.
+        let report: Promise<object> | undefined;
+        let looked = false;
+        const lookup = currentPush.loadCurrentPushId;
+        const lookups = vi.spyOn(currentPush, "loadCurrentPushId").mockImplementation((...args) => {
+          looked = true;
+          return lookup(...args);
+        });
+        onTestFinished(() => {
+          lookups.mockRestore();
+        });
+        const observed = new Proxy(db, {
+          get(target, key, receiver): Db[keyof Db] {
+            if (key !== "transaction") return Reflect.get(target, key, receiver) as Db[keyof Db];
+            return (async (body: Parameters<Db["transaction"]>[0]) => {
+              if (looked)
+                await (report ??= settleGitPush(db, {
+                  pushId: running.id,
+                  runtimeId: running.runtimeId,
+                  authenticatedReport: { branch: running.branch },
+                  outcome: { state: "succeeded", headSha: LANDED },
+                }));
+              return db.transaction(body);
+            }) as Db["transaction"];
+          },
+        });
+        await runReachedEffect(observed, goal.effect.id);
+        expect(report).toBeDefined();
+        expect(mockBranchRules).toHaveBeenCalledOnce();
+        expect(await landedHeads(goal)).toEqual([LANDED]);
+        expect(sentPushes()).toBe(1);
+        if (requiresSignedCommits) await expectRefused(goal);
+        else await expectPublished(goal);
+      },
+    );
+
+    describe("with a Result", () => {
+      /** Submit the goal's Result from its connected coordinator. */
+      async function submit({ s }: Goal) {
+        await db.insert(artifacts).values({
+          ...(await allocateProjectArtifactSerial(db, s.taskId)),
+          id: ulid(),
+          taskId: s.taskId,
+          agentId: s.coordinator.id,
+          type: "commit",
+          title: "Goal head",
+          refData: { sha: LANDED, branch: "b1", message: "Goal head" },
+        });
+        const [coordinator] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+        if (!coordinator?.runtimeId) throw new Error("goal runtime missing");
+        resultProbeRuntimeIds.add(coordinator.runtimeId);
+        vi.mocked(sendRuntimeCommand).mockImplementation(answerResultProbe(sendGoalCommand));
+        const { resultId, attemptId } = await submitResult(
+          db,
+          {
+            taskId: s.taskId,
+            projectId: s.projectId,
+            coordinatorAgentId: s.coordinator.id,
+            executionGeneration: 0,
+          },
+          { commandId: `goal-result-${s.taskId}`, summary: "Goal complete", include: [] },
+        );
+        return { projectId: s.projectId, taskId: s.taskId, resultId, attemptId };
+      }
+      async function runResult({ s }: Goal) {
+        const [row] = await db
+          .select()
+          .from(taskEffects)
+          .where(
+            and(eq(taskEffects.taskId, s.taskId), eq(taskEffects.effectKind, "result_publish")),
+          );
+        if (!row) throw new Error("publication effect missing");
+        return runReachedEffect(db, row.id);
+      }
+      /** The Result waits for the restarted goal step, which wakes it. */
+      async function publishThroughOwner(goal: Goal) {
+        expect(await runResult(goal)).toMatchObject({ state: "pending", lastError: null });
+        expect(await runReachedEffect(db, goal.effect.id)).toMatchObject({ state: "succeeded" });
+        expect(await runResult(goal)).toMatchObject({ state: "succeeded" });
+      }
+
+      it("lifted before submission publishes without Retry", async () => {
+        const goal = await reachedGoal(db);
+        await recordRule(goal);
+        mockBranchRules.mockResolvedValueOnce({ requiresSignedCommits: true });
+        await runReachedEffect(db, goal.effect.id);
+        await expectRefused(goal);
+
+        const result = await submit(goal);
+        mockBranchRules.mockResolvedValueOnce({ requiresSignedCommits: false });
+        await publishThroughOwner(goal);
+        await expectPublished(goal);
+        expect(mockBranchRules).toHaveBeenCalledTimes(2);
+        expect(await loadResultPublicationView(db, result)).toMatchObject({
+          state: "designated",
+          designation: { pullRequestNumber: 42, submittedHeadSha: LANDED },
+        });
+      });
+
+      it("lifted after the Result failed publishes on Retry, reusing the landed push", async () => {
+        const goal = await reachedGoal(db);
+        await landWithoutPullRequest(goal);
+        await recordRule(goal);
+        mockBranchRules.mockResolvedValue({ requiresSignedCommits: true });
+        await runReachedEffect(db, goal.effect.id);
+        await expectRefused(goal);
+
+        const result = await submit(goal);
+        expect(await runResult(goal)).toMatchObject({ state: "dead" });
+        expect(await loadResultPublicationView(db, result)).toMatchObject({
+          state: "failed",
+          retryable: true,
+          failure: signedCommitsBaseMessage("goals-487"),
+        });
+
+        mockBranchRules.mockResolvedValue({ requiresSignedCommits: false });
+        expect(
+          await retryResultPublication(db, { ...result, actorUserId: goal.s.userId }),
+        ).toMatchObject({ status: "queued" });
+        await publishThroughOwner(goal);
+        await expectPublished(goal);
+        expect(await loadResultPublicationView(db, result)).toMatchObject({ state: "designated" });
+      });
+
+      it.each([
+        { refusal: "a signing rule", signing: true },
+        { refusal: "another missing access", signing: false },
+      ])("restarts a push stopped at admission only for $refusal", async ({ signing }) => {
+        const goal = await reachedGoal(db);
+        const lastError = signing
+          ? `Branch "goals-487"${SIGNED_COMMITS_SETTINGS_SUFFIX}`
+          : "Connect GitHub to push.";
+        await db
+          .update(taskEffects)
+          .set({
+            state: "dead",
+            lastError,
+            retryGaveUpAt: new Date(),
+            retryLastError: lastError,
+            failureNotice: { stage: "goal_push_start", pushId: null, cause: "access_missing" },
+          })
+          .where(eq(taskEffects.id, goal.effect.id));
+        await recordRule(goal);
+        mockBranchRules.mockResolvedValue({ requiresSignedCommits: false });
+        await submit(goal);
+        if (signing) {
+          await publishThroughOwner(goal);
+          await expectPublished(goal);
+          return;
+        }
+        await runResult(goal);
+        const [owner] = await db
+          .select()
+          .from(taskEffects)
+          .where(eq(taskEffects.id, goal.effect.id));
+        expect(owner).toMatchObject({ state: "dead", lastError });
+        expect(await pushes(goal)).toEqual([]);
+      });
+    });
   });
 
   it("recovers a journaled PR after its confirmation read fails, with no second create", async () => {

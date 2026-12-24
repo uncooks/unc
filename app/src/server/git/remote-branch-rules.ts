@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   GITHUB_APP_ADMINISTRATION_READ_REQUIRED,
   signedCommitsBaseMessage,
@@ -26,7 +26,7 @@ import {
 import type { RuntimeGitProvider } from "./provider";
 import { createRemoteProvider, type SelectedBranchProvider } from "./remote-credentials";
 import type { RemoteHookTarget } from "./remote-hook-contracts";
-import { RuntimeRequiredError } from "./runtime-required";
+import { isRuntimeAbsentError, RuntimeRequiredError } from "./runtime-required";
 import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import { GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY } from "@/server/runtime/protocol";
 import { limitLockWaits } from "@/server/runtime/authority-gate";
@@ -446,14 +446,13 @@ export async function assertSelectedRemoteBranchRules(
   db: AppDb,
   { anchor, provider }: SelectedBranchProvider,
   branch: string,
-  options?: Pick<SettlementOptions, "firstStart">,
 ): Promise<void> {
   const { observed, stored, contended } = await settleOnlineSigningObservation(
     db,
     anchor,
     branch,
     () => observeSigningRule(provider, branch),
-    { branchIndependent: true, ...options },
+    { branchIndependent: true },
   );
   if (contended)
     throw new GitProviderError(
@@ -462,6 +461,93 @@ export async function assertSelectedRemoteBranchRules(
       "transient",
     );
   if (observed ?? stored) throw new SignedCommitsRequiredError(branch);
+}
+
+/** What a publication may do about the signing rules recorded for its branches. */
+export type RecordedSigningRules =
+  | { outcome: "clear" }
+  | { outcome: "required"; branch: string }
+  | { outcome: "no_runtime" };
+
+/**
+ * Before a publication: read each recorded signing rule of `branches` again;
+ * without one, nothing is sent. `clear` once every rule reads as lifted, which
+ * also updates the record. `required` names a branch whose rule is in force or
+ * could not be read, and `no_runtime` waits for one; both keep the record.
+ * Stale repository identity and contention throw.
+ */
+export async function recheckRecordedSigningRules(
+  db: AppDb,
+  ref: RemoteRef,
+  branches: readonly string[],
+): Promise<RecordedSigningRules> {
+  assertRuntimeIoOutsideTransaction("ProviderOp");
+  const recorded = await db
+    .select({ branch: projectBranchRules.branch })
+    .from(projectBranchRules)
+    .where(
+      and(
+        eq(projectBranchRules.projectId, ref.projectId),
+        eq(projectBranchRules.remoteId, ref.remoteId),
+        inArray(projectBranchRules.branch, [...branches]),
+        eq(projectBranchRules.requiresSignedCommits, true),
+      ),
+    )
+    .orderBy(projectBranchRules.branch);
+  const [first] = recorded;
+  if (!first) return { outcome: "clear" };
+  const { anchor } = await remoteBranchRuleSelection(db, ref);
+  if (!anchor) return { outcome: "required", branch: first.branch };
+  const provider = await createRemoteProvider(db, ref, anchor, { branchIndependent: true });
+  for (const { branch } of recorded) {
+    const lifted = await rereadSigningRule(db, anchor, provider, branch);
+    if (lifted !== true)
+      return lifted === null ? { outcome: "no_runtime" } : { outcome: "required", branch };
+  }
+  return { outcome: "clear" };
+}
+
+/** Whether the rule now reads as lifted; `null` when no runtime could read it. */
+async function rereadSigningRule(
+  db: AppDb,
+  anchor: RemoteAnchor,
+  provider: Pick<RuntimeGitProvider, "branchRules">,
+  branch: string,
+): Promise<boolean | null> {
+  const read = { runtimeAbsent: false };
+  const watched: typeof provider = {
+    branchRules: async (name) => {
+      try {
+        return await provider.branchRules(name);
+      } catch (error) {
+        read.runtimeAbsent = isRuntimeAbsentError(error as Error);
+        throw error;
+      }
+    },
+  };
+  const settled = await settleOnlineSigningObservation(
+    db,
+    anchor,
+    branch,
+    () => {
+      read.runtimeAbsent = false;
+      return observeSigningRule(watched, branch);
+    },
+    { branchIndependent: true },
+  ).catch((error: Error) => {
+    // The forge refused the read, so the recorded rule stands.
+    if (error instanceof GitProviderError && !(error instanceof CoverageChangedError)) return null;
+    throw error;
+  });
+  if (!settled) return false;
+  if (settled.contended)
+    throw new GitProviderError(
+      "The branch's signing policy could not be confirmed yet.",
+      503,
+      "transient",
+    );
+  if (!(settled.observed ?? settled.stored)) return true;
+  return read.runtimeAbsent ? null : false;
 }
 
 function refresh(db: AppDb, ref: RemoteRef, { anchor }: RemoteBranchTarget, branch: string) {

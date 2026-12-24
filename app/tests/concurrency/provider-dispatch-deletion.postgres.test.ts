@@ -1148,7 +1148,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
     }
   });
 
-  function holdProviderRead(hold = true, leaseId?: string) {
+  function holdProviderRead(hold = true, leaseId?: string, value: object = { allowed: true }) {
     const entered = barrier();
     const release = barrier();
     const sent: string[] = [];
@@ -1172,7 +1172,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
         kind: "commandAck",
         commandId: args[4] ?? "test",
         accepted: true,
-        result: { ok: true, value: { allowed: true } },
+        result: { ok: true, value },
       };
     });
     return {
@@ -1232,6 +1232,12 @@ describePostgres("provider dispatch leases and hard deletion", () => {
         userId: "123",
         login: "reviewer",
       }),
+    );
+
+  /** The signing-rule read a publication effect makes before it pushes. */
+  const effectRuleRead = (db: AppDb, remote: RemoteRef, ref: { id: string; leaseToken: string }) =>
+    withProviderEffectDispatch(db, ref, async () =>
+      (await createRemoteProvider(db, remote)).branchRules("main"),
     );
 
   /** Begin one lease the way a provider dispatch prelude does, then read its high-water. */
@@ -1385,6 +1391,37 @@ describePostgres("provider dispatch leases and hard deletion", () => {
     ).toEqual([]);
     runtime.release();
     await read;
+  });
+
+  it("sends an effect's signing-rule read under its lease, and refuses it during deletion", async () => {
+    const s = await fixture();
+    const held = await leasedEffect(s.taskId);
+    const runtime = holdProviderRead(true, held.id, { requiresSignedCommits: false });
+    const read = effectRuleRead(first.db, s.ref, held);
+    await Promise.race([runtime.entered, read]);
+    expect(runtime.sent).toEqual(["branch_rules"]);
+    expect(runtime.leases).toEqual([expect.any(String)]);
+    await expect(deleteProject(second.db, s)).resolves.toEqual({ status: "deleting" });
+
+    const late = await leasedEffect(s.taskId);
+    await expect(effectRuleRead(seed.db, s.ref, late)).rejects.toThrow(
+      /Connection changed|Project is being deleted/i,
+    );
+    expect(runtime.sent).toEqual(["branch_rules"]);
+    runtime.release();
+    await expect(read).resolves.toMatchObject({ requiresSignedCommits: false });
+  });
+
+  it("refuses an effect's signing-rule read once its lease is lost", async () => {
+    const s = await fixture();
+    const lost = await leasedEffect(s.taskId);
+    const runtime = holdProviderRead(false, undefined, { requiresSignedCommits: false });
+    await seed.query("UPDATE task_effects SET lease_token = $2 WHERE id = $1", [
+      lost.id,
+      `lease-${ulid()}`,
+    ]);
+    await expect(effectRuleRead(first.db, s.ref, lost)).rejects.toThrow();
+    expect(runtime.sent).toEqual([]);
   });
 
   it("never shortens an earlier live effect dispatch lease on a retry", async () => {

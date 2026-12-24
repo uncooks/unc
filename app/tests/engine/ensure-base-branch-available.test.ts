@@ -211,13 +211,17 @@ describe("pinned base branch policy", () => {
     expect(await observations()).toMatchObject([{ remoteId: siblingId }]);
     mockRules.mockResolvedValueOnce({ requiresSignedCommits: true });
     await expect(checkSelectedBaseBranch(db, target)).rejects.toThrow("requires signed commits");
-    expect(mockCheckBranch).not.toHaveBeenCalled();
-    // An existing branch keeps the retained veto through an unknown read.
-    mockCheckBranch.mockResolvedValue({ exists: true });
+    // An unknown read keeps the retained veto.
     mockRules.mockRejectedValueOnce(new RuntimeRequiredError());
-    await expect(ensureSelectedBaseBranchAvailable(db, target, provision)).rejects.toThrow(
+    await expect(checkSelectedBaseBranch(db, target)).rejects.toThrow(
       'Branch "release/v2" requires signed commits',
     );
+    expect(mockCheckBranch).not.toHaveBeenCalled();
+    // A start on a branch that exists asks nothing about its rules.
+    mockRules.mockClear();
+    mockCheckBranch.mockResolvedValue({ exists: true });
+    await expect(ensureSelectedBaseBranchAvailable(db, target, provision)).resolves.toBeUndefined();
+    expect(mockRules).not.toHaveBeenCalled();
     expect(await observations()).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ remoteId: selected.ref.remoteId, requiresSignedCommits: true }),
@@ -225,7 +229,6 @@ describe("pinned base branch policy", () => {
     );
 
     mockRules.mockResolvedValueOnce({ requiresSignedCommits: false });
-    await expect(ensureSelectedBaseBranchAvailable(db, target, provision)).resolves.toBeUndefined();
     await expect(checkSelectedBaseBranch(db, selected, { branch })).resolves.toEqual({
       exists: true,
     });
@@ -239,7 +242,7 @@ describe("pinned base branch policy", () => {
         }),
       ]),
     );
-    expect(mockCheckBranch.mock.calls).toEqual([[branch], [branch], [branch]]);
+    expect(mockCheckBranch.mock.calls).toEqual([[branch], [branch]]);
     expect(mockPolicyEvidence).not.toHaveBeenCalled();
     expect(mockPushBranch).not.toHaveBeenCalled();
   });
@@ -360,7 +363,7 @@ describe("pinned base branch policy", () => {
     mockRules.mockRejectedValueOnce(mismatch).mockRejectedValueOnce(unauthorized);
     await expect(checkSelectedBaseBranch(db, selected)).rejects.toBe(mismatch);
     expect(mockCheckBranch).not.toHaveBeenCalled();
-    mockCheckBranch.mockResolvedValue({ exists: true });
+    mockCheckBranch.mockResolvedValue({ exists: false });
     await expect(ensureSelectedBaseBranchAvailable(db, selected, recipe)).rejects.toBe(
       unauthorized,
     );
