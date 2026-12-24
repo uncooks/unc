@@ -2087,11 +2087,30 @@ describePostgres("remote webhook transport", () => {
         );
         expect(await remove()).toEqual({ status: "deleting" });
         for (const remoteId of ["rb", "rc"]) await detachHook(remoteId);
+        const child = { kind: "project" as const, accountId, projectId: id };
+        const childJob = createRepositoryRoot(first.db).automation.jobs.deletion;
+        await first.query(
+          "update hard_deletion_requests set due_at=to_timestamp(1),retry_not_before=null where id=$1",
+          [id],
+        );
+        expect(await childJob.claim(first.db, { limit: 1, target: child })).toHaveLength(1);
         const take = () =>
           repositoryDeletionProcedures(first.db)
             .account.createCaller(browserContext())
             .delete({ accountId });
         expect(await take()).toEqual({ status: "deleting" });
+        expect(
+          await first.query(
+            "select due_at from hard_deletion_requests where kind='project' and id=$1",
+            [id],
+          ),
+        ).toEqual([{ due_at: null }]);
+        // An expired child claim and a late scheduler wake cannot retake deletion from the account.
+        await first.query(
+          "update hard_deletion_requests set claim_until=to_timestamp(1),due_at=to_timestamp(1),retry_not_before=null where id=$1",
+          [id],
+        );
+        expect(await childJob.claim(first.db, { limit: 1, target: child })).toEqual([]);
         await first.query(
           "update integration_outbox set provider_dispatch_lease_until=null,reconcile_retry_after=null; update hard_deletion_requests set due_at=to_timestamp(1),retry_not_before=null",
         );
@@ -10868,117 +10887,77 @@ describePostgres("remote webhook transport", () => {
         .where(eq(projectGitRemotes.id, remoteId));
     }
 
-    it("fences workspace pending at the physical send", async () => {
-      const { scaffoldTask } = await import("../helpers/fixtures");
-      const commands = await import("@/server/runtime/commands");
-      const invalidation = await import("@/server/engine/agent-execution-repo");
-      await disconnectRuntime();
-      const host = await scaffoldTask(first.db, {
-        accountId,
-        userId,
-        withWorker: false,
-        withRuntime: { coordinatorRuntimeId: runtimeId },
-      });
-      const id = "linked";
-      await first.db.insert(projects).values({ id, accountId, slug: id });
-      await first.db
-        .update(agents)
-        .set({
-          turnIncarnationId: randomUUID(),
-          executionGeneration: 3,
-          executionProjectId: id,
-          executionRepo: {
-            kind: "git",
-            gitProvider: "github",
-            repoUrl: "https://github.com/o/r",
-            defaultBranch: "main",
-            projectId: id,
-            readOnly: true,
-          },
-          worktreePath: "/workspace",
-        })
-        .where(eq(agents.id, host.coordinator.id))
-        .returning();
-      const project = repositoryDeletionProcedures(first.db).project.createCaller(browserContext());
-      const remove = () => project.deleteForAccount({ accountId, id });
-      const account = repositoryDeletionProcedures(second.db).account.createCaller({
-        ...browserContext(),
-        db: second.db,
-      });
-      const frames = () =>
-        runtimeCommands.filter((x) =>
-          ["StopAgent", "RemoveWorktree", "PurgeAgentSession"].includes(x),
-        );
-
-      expect(await remove()).toEqual({ status: "deleting" });
-      expect(
-        await first.query("select state from task_effects where effect_kind='runtime_stop'"),
-      ).toEqual([{ state: "pending" }]);
-      await first.query(
-        "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
-      );
-      await reconnect();
-
-      const at = "StopAgent";
-      const send = commands.sendRuntimeCommand;
-      let tookOver = false;
-      using spy = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(
-        async (...args) => {
-          if (args[1].type === at && !tookOver) {
-            tookOver = true;
-            expect(await account.delete({ accountId })).toEqual({ status: "deleting" });
-          }
-          return send(...args);
-        },
-      );
-      expect(await remove()).toEqual({ status: "deleting" });
-      expect(tookOver).toBe(true);
-      expect(spy).toHaveBeenCalled();
-
-      expect(frames()).toEqual([]);
-      {
-        const [current] = await first.db
-          .select()
-          .from(agents)
+    it.each(["live", "unconfirmed"] as const)(
+      "commits project deletion without a removal ACK from a connected runtime (%s)",
+      async (kind) => {
+        const { scaffoldTask } = await import("../helpers/fixtures");
+        const host = await scaffoldTask(first.db, {
+          accountId,
+          userId,
+          withWorker: false,
+          withRuntime: { coordinatorRuntimeId: runtimeId },
+        });
+        const id = "linked";
+        await first.db.insert(projects).values({ id, accountId, slug: id });
+        await first.db
+          .update(agents)
+          .set({
+            ...(kind === "live"
+              ? { state: "working", pid: 4242 }
+              : { state: "unknown", pid: null, processUnconfirmedAt: now() }),
+            turnIncarnationId: randomUUID(),
+            executionGeneration: 3,
+            executionProjectId: id,
+            executionRepo: {
+              kind: "git",
+              gitProvider: "github",
+              repoUrl: "https://github.com/o/r",
+              defaultBranch: "main",
+              projectId: id,
+              readOnly: true,
+            },
+            worktreePath: "/workspace",
+          })
           .where(eq(agents.id, host.coordinator.id));
-        await invalidation.ensureExecutionInvalidationTeardown(
-          first.db,
-          must(current, "linked execution"),
+
+        const project = repositoryDeletionProcedures(first.db).project.createCaller(
+          browserContext(),
         );
-        expect(frames()).toEqual([]);
-      }
-      expect(
-        await first.query("select due_at from hard_deletion_requests where kind='project'"),
-      ).toEqual([{ due_at: null }]);
-      await first.query(
-        "update hard_deletion_requests set claim_until=to_timestamp(1) where kind='project'",
-      );
-      await first.query(
-        "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1) where kind='account'",
-      );
-      // A late child wake must not race the account that supersedes it.
-      await first.query(
-        "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1) where kind='project'",
-      );
-      const job = createRepositoryRoot(first.db).automation.jobs.deletion;
-      expect(
-        await job.claim(first.db, {
-          limit: 1,
-          target: { kind: "project", accountId, projectId: id },
-        }),
-      ).toEqual([]);
-      const result = await account.delete({ accountId });
-      expect(
-        result,
-        JSON.stringify({
-          frames: frames(),
-          effects: await first.query(
-            "select state,last_error from task_effects where effect_kind='runtime_stop'",
+        expect(await project.deleteForAccount({ accountId, id })).toEqual({ status: "deleted" });
+
+        expect(await second.db.$count(projects, eq(projects.id, id))).toBe(0);
+        expect(await second.db.$count(tasks, eq(tasks.id, host.taskId))).toBe(1);
+        expect(
+          await second.db.select().from(agents).where(eq(agents.id, host.coordinator.id)),
+        ).toMatchObject([
+          { errorType: "execution_repo_invalidated", executionGeneration: 4, pid: null },
+        ]);
+        expect(
+          await second.query(
+            "select agent_id,runtime_id,scope,attempted_at from agent_data_removals where agent_id=$1",
+            [host.coordinator.id],
           ),
-        }),
-      ).toEqual({ status: "deleted" });
-      expect(frames()).toContain("PurgeAgentSession");
-    });
+        ).toEqual([
+          {
+            agent_id: host.coordinator.id,
+            runtime_id: runtimeId,
+            scope: "agent",
+            attempted_at: null,
+          },
+        ]);
+        expect(
+          await second.query(
+            "select id from task_effects where agent_id=$1 and effect_kind='runtime_stop'",
+            [String(host.coordinator.id)],
+          ),
+        ).toEqual([]);
+        expect(
+          runtimeCommands.filter((type) =>
+            ["StopAgent", "RemoveWorktree", "PurgeAgentSession"].includes(type),
+          ),
+        ).toEqual([]);
+      },
+    );
 
     async function removeUnhooked({ target: { projectId, remoteId } }: Remote) {
       await detachHook(remoteId);
