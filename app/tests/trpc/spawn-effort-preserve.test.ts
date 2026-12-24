@@ -1,4 +1,4 @@
-import { mockFixtureGitStart } from "../helpers/verified-git-execution";
+import { mockFixtureGitProbe } from "../helpers/verified-git-execution";
 import { setProjectManagerRole, seedManagerWorkflow } from "@/server/engine/manager-workflow";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { updateTaskPolicy } from "../helpers/fixtures";
@@ -63,7 +63,7 @@ import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { actionCredentials } from "../helpers/action-envelope";
 
 beforeEach(async () => {
-  await mockFixtureGitStart();
+  await mockFixtureGitProbe();
   vi.mocked(connectionModule.isRuntimeConnected).mockReturnValue(true);
   checkedSpyOn(commandsModule, "sendRuntimeCommand").mockImplementation(
     async (

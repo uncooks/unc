@@ -1,4 +1,4 @@
-import { mockFixtureGitStart } from "../helpers/verified-git-execution";
+import { mockFixtureGitProbe } from "../helpers/verified-git-execution";
 import * as connectionModule from "@/server/runtime/connection";
 import * as commandsModule from "@/server/runtime/commands";
 import * as lifecycleModule from "@/server/engine/lifecycle";
@@ -53,7 +53,7 @@ import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { actionCredentials } from "../helpers/action-envelope";
 
 beforeEach(async () => {
-  await mockFixtureGitStart();
+  await mockFixtureGitProbe();
   vi.mocked(connectionModule.isRuntimeConnected).mockReturnValue(true);
   checkedSpyOn(connectionModule, "sendCommandWithAck").mockImplementation(acceptCommandWithAck);
   checkedSpyOn(commandsModule, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);

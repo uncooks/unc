@@ -16,7 +16,11 @@ import type {
   NormalizedOccurrence,
   InboxOccurrence,
 } from "../routing/registry";
-import { RoutingRefusal, RoutingIdentityChanged } from "../routing/settlement-errors";
+import {
+  RoutingDeferred,
+  RoutingIdentityChanged,
+  RoutingRefusal,
+} from "../routing/settlement-errors";
 import {
   forgePayloadSchema,
   forgeConnectionKey,
@@ -140,20 +144,39 @@ export const resolveForgeSender: NonNullable<IntegrationProvider["resolveSender"
   const identity = await resolveForgeIdentity(tx, frozen, inbox.actor.providerUserId);
   return identity?.userId ?? { pending_identity: true };
 };
+/** Whether the provider refused the connection's own credential, which says nothing about the person. */
+function refusedConnection(error: Error): error is RoutingRefusal {
+  return (
+    error instanceof RoutingRefusal &&
+    error.reason !== "repository_identity_mismatch" &&
+    error.external !== undefined &&
+    error.external.failure.errorClass !== "not_found"
+  );
+}
+/** Whether a failed permission read still says that the person cannot write. */
+function deniesWrite(error: Error, starting: boolean) {
+  if (error instanceof RoutingRefusal) return error.reason !== "repository_identity_mismatch";
+  if (!(error instanceof GitProviderError)) return false;
+  if (starting) return error.errorClass === "not_found";
+  return (
+    ["forbidden", "not_found", "unauthorized"].includes(error.errorClass ?? "") ||
+    [401, 403, 404].includes(error.statusCode ?? 0)
+  );
+}
 export async function prepareForgeWriteWitness(
   db: AppDb,
   frozen: ForgeRoutingAuthority,
   providerUserId: string,
   login: string,
   clientFactory: ForgeRoutingClientFactory,
-  options?: { signal?: AbortSignal },
+  { signal, starting = false }: { signal?: AbortSignal; starting?: boolean } = {},
 ): Promise<ForgePermissionWitness> {
   if ("mode" in frozen && !forgeIdSchema.safeParse(providerUserId).success)
     throw new RoutingRefusal("context_only");
   const link = await resolveForgeIdentity(db, frozen, providerUserId);
   const verifiedLogin = link?.forgeLogin ?? login;
   ensureInboundFailureRegistry();
-  const client = inboundForgeClient(db, frozen, clientFactory, options);
+  const client = inboundForgeClient(db, frozen, clientFactory, { signal });
   let canWrite = false;
   try {
     canWrite =
@@ -174,15 +197,11 @@ export async function prepareForgeWriteWitness(
             }),
           );
   } catch (error) {
-    if (error instanceof RoutingRefusal && error.reason === "repository_identity_mismatch")
-      throw error;
-    if (
-      !(error instanceof RoutingRefusal) &&
-      (!(error instanceof GitProviderError) ||
-        (!["forbidden", "not_found", "unauthorized"].includes(error.errorClass ?? "") &&
-          ![401, 403, 404].includes(error.statusCode ?? 0)))
-    )
-      throw error;
+    if (!(error instanceof Error)) throw error;
+    // A refusal would withdraw the start; deferred, it is tried again.
+    if (starting && refusedConnection(error))
+      throw new RoutingDeferred(error.reason, error.external);
+    if (!deniesWrite(error, starting)) throw error;
   }
   return {
     authority: frozen,
@@ -247,7 +266,7 @@ export async function verifyForgeWriteWitness(
 export function createForgePermissionWitness(
   clientFactory: ForgeRoutingClientFactory,
 ): NonNullable<IntegrationProvider["permissionWitness"]> {
-  return async (db, occurrence) => {
+  return async (db, occurrence, options) => {
     if (occurrence.envelope.actor.isBot || occurrence.envelope.actor.machine) return null;
     const frozen = await readOccurrenceAuthority(db, occurrence);
     const payload = forgePayloadSchema.safeParse(occurrence.payload);
@@ -271,6 +290,7 @@ export function createForgePermissionWitness(
           ? occurrence.envelope.subject.actorLogin
           : "",
         clientFactory,
+        options,
       );
     } catch (error) {
       if (error instanceof GitProviderError && error.errorClass === "repository_identity_mismatch")

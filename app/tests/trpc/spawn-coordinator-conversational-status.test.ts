@@ -1,4 +1,4 @@
-import { mockFixtureGitStart } from "../helpers/verified-git-execution";
+import { mockFixtureGitProbe } from "../helpers/verified-git-execution";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
 /**
@@ -64,7 +64,7 @@ import { actionCredentials } from "../helpers/action-envelope";
 import { readTaskStatus } from "../helpers/task-lifecycle";
 
 beforeEach(async () => {
-  await mockFixtureGitStart();
+  await mockFixtureGitProbe();
   process.env.VITEST = "true";
 });
 

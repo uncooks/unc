@@ -1,5 +1,5 @@
 import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
-import { mockFixtureGitStart } from "../helpers/verified-git-execution";
+import { mockFixtureGitProbe } from "../helpers/verified-git-execution";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { fullGitShaSchema } from "@/server/db/json-types";
@@ -75,7 +75,6 @@ import {
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import {
   HOST_RUNTIME_CAPABILITIES,
-  PINNED_START_BRANCH_CHECK_CAPABILITY,
   REPOSITORY_BOUND_BRANCHES_CAPABILITY,
   type RuntimeCommandBody,
 } from "@/server/runtime/protocol";
@@ -481,7 +480,8 @@ describePostgres("setup task owner mutation authority", () => {
     }
     await expect(pending).rejects.toThrow("fixed");
     const { runtimeId } = await createTestRuntime(seeder.db, { accountId: fixture.accountId });
-    await connectTestRuntime(seeder.db, runtimeId, { localReady: false });
+    // Only a runtime that cannot take work holds the start back.
+    await seeder.query("UPDATE runtimes SET status='disconnected' WHERE id=$1", [runtimeId]);
     await seeder.query("UPDATE tasks SET source='schedule', runtime_id=$2 WHERE id=$1", [
       row.id,
       runtimeId,
@@ -491,6 +491,7 @@ describePostgres("setup task owner mutation authority", () => {
       "fixed",
     );
     expect(await startRoutedTask(seeder.db, row.id)).toBe("waiting");
+    await connectTestRuntime(seeder.db, runtimeId, { localReady: false });
     expect(await saved(row.id)).toMatchObject({
       remoteId: origin.id,
       baseBranch: "trunk",
@@ -555,8 +556,8 @@ describePostgres("setup task owner mutation authority", () => {
   it.each(["code", "answer", "branch"] as const)(
     "rejects a stale start after a %s edit",
     async (change) => {
-      await mockFixtureGitStart();
-      const f = await seedConvertedStart("main", undefined, false, true);
+      await mockFixtureGitProbe();
+      const f = await seedConvertedStart("main");
       if (change === "code")
         await updateTaskPolicy(seeder.db, f.task.id, { deliveryCode: "not_required" });
       const starter = await env.session("stale " + change);
@@ -585,12 +586,7 @@ describePostgres("setup task owner mutation authority", () => {
     },
   );
 
-  async function seedConvertedStart(
-    secondBase = "other/main",
-    kind?: "goal",
-    selected = false,
-    combined = false,
-  ) {
+  async function seedConvertedStart(secondBase = "other/main", kind?: "goal", selected = false) {
     const { registerStubRuntimeSocket } = await import("@/server/runtime/connection");
     const f = await scaffoldTask(seeder.db, {
       taskStatus: "created",
@@ -609,9 +605,7 @@ describePostgres("setup task owner mutation authority", () => {
         })
       : await seedPinnedGithubCredential(seeder.db, f.accountId, [a, b]);
     const { runtimeId } = await createTestRuntime(seeder.db, { accountId: f.accountId });
-    const capabilities = combined
-      ? [...boundBranchHostCapabilities, PINNED_START_BRANCH_CHECK_CAPABILITY]
-      : boundBranchHostCapabilities;
+    const capabilities = boundBranchHostCapabilities;
     await seeder.db.update(runtimes).set({ capabilities }).where(eq(runtimes.id, runtimeId));
     const session = registerStubRuntimeSocket(runtimeId, capabilities);
     await connectTestRuntime(seeder.db, runtimeId, { session });
@@ -935,29 +929,14 @@ describePostgres("setup task owner mutation authority", () => {
       const { resetRuntimeConnectionsForTests } = await import("@/server/runtime/connection");
       const commands = await import("@/server/runtime/commands");
       const send = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(
-        async (...args) => {
-          const ack = await acceptRuntimeCommand(...args);
-          const command = args[1];
-          if (command.type === "ProviderOp" && command.op.type === "checkStartBranch")
-            return {
-              ...ack,
-              result: {
-                ok: true,
-                value: {
-                  signing: { ok: true, value: { requiresSignedCommits: false } },
-                  existence: { ok: true, value: { exists: true } },
-                },
-              },
-            };
-          return ack;
-        },
+        acceptRuntimeCommand,
       );
       const entered = barrier();
       const release = barrier();
       let drained: Promise<void> | undefined;
       let edited: Promise<void> | undefined;
       try {
-        const fixture = await seedConvertedStart("other/main", undefined, false, true);
+        const fixture = await seedConvertedStart("other/main");
         const { f, a, b, task } = fixture;
         const starter = await env.session("converted setup starter");
         const editor = await env.session("converted setup editor");
@@ -1106,19 +1085,6 @@ describePostgres("setup task owner mutation authority", () => {
             });
             return acceptRuntimeCommand(args[0], command);
           }
-          if (command.type === "ProviderOp" && command.op.type === "checkStartBranch") {
-            await runSendBoundary(args, () => undefined);
-            return {
-              ...(await acceptRuntimeCommand(...args)),
-              result: {
-                ok: true,
-                value: {
-                  signing: { ok: true, value: { requiresSignedCommits: false } },
-                  existence: { ok: true, value: { exists: true } },
-                },
-              },
-            };
-          }
           const ack = await acceptRuntimeCommand(...args);
           if (command.type === "ProviderOp" && command.op.type === "checkBranch")
             return { ...ack, result: { ok: true, value: { exists: true } } };
@@ -1132,12 +1098,7 @@ describePostgres("setup task owner mutation authority", () => {
       let heldAgent: PostgresSession | undefined;
       let heldCredential: PostgresSession | undefined;
       try {
-        const fixture = await seedConvertedStart(
-          "main",
-          undefined,
-          change.startsWith("grant"),
-          true,
-        );
+        const fixture = await seedConvertedStart("main", undefined, change.startsWith("grant"));
         const { f, a, b, task, credential } = fixture;
         const starter = await env.session("marked pinned spawn");
         const writer = await env.session("repository writer at physical spawn");
@@ -1407,7 +1368,7 @@ describePostgres("setup task owner mutation authority", () => {
     kind: "edit",
     mcpRole: "manager" | "coordinator" = "manager",
   ): Promise<void> {
-    await mockFixtureGitStart();
+    await mockFixtureGitProbe();
     const fixture = await seedRaceFixture(`${kind}-first`);
     const editor = await env.session(`${kind}-first-editor`);
     const starter = await env.session(`${kind}-first-starter`);
@@ -1459,7 +1420,7 @@ describePostgres("setup task owner mutation authority", () => {
     kind: "edit",
     mcpRole: "manager" | "coordinator" = "coordinator",
   ): Promise<void> {
-    await mockFixtureGitStart();
+    await mockFixtureGitProbe();
     const fixture = await seedRaceFixture(`start-first-${kind}`);
     const starter = await env.session(`start-first-${kind}-starter`);
     const editor = await env.session(`start-first-${kind}-editor`);

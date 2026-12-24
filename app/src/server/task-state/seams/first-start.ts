@@ -9,10 +9,7 @@ import { hasFirstStartRecoverySuccessor } from "@/server/task-state/effects/firs
 import { firstStartProvisionEffectIdSchema } from "@/lib/task-state/first-start-provision";
 import { TRPCError } from "@trpc/server";
 import { runtimeTaskEligibleSql } from "@/server/runtime/ownership";
-import { dbErrorLogText } from "@/server/db/error";
-import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
 import {
-  retryWhileBusy,
   withDbRetry,
   LOCK_TIMEOUT_CONTENTION_RETRY,
   SHARED_CONTENTION_RETRY,
@@ -20,7 +17,6 @@ import {
 import { limitLockWaits, withLimitedLockWaits } from "@/server/runtime/authority-gate";
 import { withSchedulerAdmission } from "@/server/scheduler/admission-context";
 import type { TerminalPrecondition } from "@/server/task-state/terminal-writers";
-import { isLockContention } from "@/server/task-state/effects/lock-contention";
 import { promptSnapshotFingerprint } from "@/lib/agent-rules";
 import type { JsonValue } from "@/lib/json-value";
 import { hasManagerAuthority } from "@/lib/manager-authority";
@@ -95,13 +91,11 @@ import { preCreateWorkflowAgents } from "@/server/engine/plan";
 
 import { resolveResultPolicy } from "@/server/engine/results/policy";
 import {
-  checkPinnedFirstStartBranch,
   isRuntimeEligibleForTask,
   runtimeTaskEligibilitySql,
 } from "@/server/engine/runtime-pinning";
 import {
   taskRepositoryFromRemote,
-  assertPinnedRepositoryConnection,
   taskRepositoryIdentity,
   assertPinnedRepositoryReady,
   pinnedRepositoryMatchesSnapshot,
@@ -175,7 +169,6 @@ import { isDeepStrictEqual } from "node:util";
 import { ulid } from "ulid";
 import { z } from "zod";
 import { failForgeAssignment } from "@/server/engine/pending-input-outbox";
-import { readSelectedStartBranch } from "@/server/git/remote-credentials";
 
 export const firstStartActionEnvelopeSchema = z
   .object({
@@ -1492,14 +1485,14 @@ async function executeCanonicalFirstStartInOutboxBoundary(
   db: AppDb,
   input: CanonicalFirstStartInput,
 ): Promise<{ agentId: number; spawned: true; replayed: boolean }> {
-  // For the shared code that opens its own transactions: the provider and the legacy backfill.
+  // For the legacy backfill, which opens its own transactions.
   const bounded = withLimitedLockWaits(db, input.signal);
   const startDb = input.signal ? withSchedulerAdmission(db, { signal: input.signal }) : db;
   // The legacy backfill is a writer, not an advisory read.
   const prepare = async (reader: AppDb, allowLegacyBackfill = false) => {
     input.signal?.throwIfAborted();
     const prepared = await prepareFirstStart(reader, input, allowLegacyBackfill);
-    const { taskRepository, currentGoalStartWitness } = prepared;
+    const { taskRepository } = prepared;
     const boundProvision =
       taskRepository?.kind === "pinned" &&
       input.task.codeTarget === null &&
@@ -1508,30 +1501,12 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       input.task.replacementSourceAttemptId === null
         ? await readSelectedBaseProvisionIntent(reader, input.task, taskRepository)
         : null;
-    if (taskRepository?.kind === "pinned") {
-      // A grant admits an exact prerequisite, not a write. The prerequisite
-      // checks signing and confirms absence before it can create anything.
-      // Inherited local branches and exact SHAs are checked by checkout, not
-      // a forge lookup of a possibly unrelated branch with the same name.
-      if (
-        !boundProvision &&
-        currentGoalStartWitness.goalTaskId === null &&
-        input.task.startPointRequestSha === null &&
-        input.task.replacementSourceAttemptId === null
-      ) {
-        const selected = await readSelectedStartBranch(reader, taskRepository);
-        assertPinnedRepositoryConnection(taskRepository, selected.connection);
-        return {
-          prepared,
-          boundProvision,
-          branchCheck: { ...taskRepository, prepareProvider: () => selected.provider(bounded) },
-        };
-      }
+    // Stored readiness only: the checkout is where a missing base branch is found.
+    if (taskRepository?.kind === "pinned")
       await assertPinnedRepositoryReady(reader, taskRepository);
-    }
-    return { prepared, boundProvision, branchCheck: null };
+    return { prepared, boundProvision };
   };
-  const { prepared, boundProvision, branchCheck } = await withReadConnection(startDb, (reader) =>
+  const { prepared, boundProvision } = await withReadConnection(startDb, (reader) =>
     prepare(
       input.signal && reader !== startDb
         ? withSchedulerAdmission(reader, { signal: input.signal })
@@ -1560,33 +1535,6 @@ async function executeCanonicalFirstStartInOutboxBoundary(
     resultContract,
     launchRuntime,
   } = prepared;
-  if (branchCheck) {
-    input.signal?.throwIfAborted();
-    try {
-      // The check only reads from the provider, so all of it can run again.
-      const checked = await retryWhileBusy(
-        () => {
-          input.signal?.throwIfAborted();
-          return checkPinnedFirstStartBranch(startDb, branchCheck, input.runtimeId);
-        },
-        {
-          ...startContention(input.ingress),
-          isBusy: (error) => error instanceof Error && isLockContention(error),
-        },
-      );
-      if (!checked.exists) throw new Error(`Branch "${branchCheck.baseBranch}" does not exist`);
-    } catch (error) {
-      input.signal?.throwIfAborted();
-      if (error instanceof Error && isLockContention(error))
-        throw new LockContentionBusyError({ cause: error });
-      // A database error message quotes the statement and its values.
-      const message =
-        error instanceof Error && dbErrorLogText(error) === undefined
-          ? error.message
-          : "Repository branch could not be checked";
-      throw new TRPCError({ code: "PRECONDITION_FAILED", message, cause: error });
-    }
-  }
   input.signal?.throwIfAborted();
   await input.hooks?.afterPromptPreparation?.();
   let { assignmentPayload, firstStartParentBranch, firstStartExpectedParentSha, effectiveLaunch } =

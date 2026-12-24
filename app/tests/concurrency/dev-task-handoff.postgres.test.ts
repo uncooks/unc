@@ -1,4 +1,4 @@
-import { mockFixtureGitStart } from "../helpers/verified-git-execution";
+import { mockFixtureGitProbe } from "../helpers/verified-git-execution";
 import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { insertFixtureCredential } from "../helpers/fixture-authority";
 import { taskHeavySlicesRouter } from "@/server/trpc/routers/task-heavy-slices";
@@ -823,7 +823,7 @@ describePostgres("development handoff: authority fences on existing records", ()
     await connectTestRuntime(seed.db, f.runtimeId, {
       session: { runtimeId: f.runtimeId, connectionId: CONNECTION_ID, activeConnectionSeq: 1 },
     });
-    await mockFixtureGitStart();
+    await mockFixtureGitProbe();
     const created = await create(f);
     expect(created.started).toBe(true);
     const [handoff] = await seed.db

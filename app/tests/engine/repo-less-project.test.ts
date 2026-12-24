@@ -193,10 +193,6 @@ beforeEach(() => {
   vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockResolvedValue({
     requiresSignedCommits: false,
   });
-  vi.spyOn(RuntimeGitProvider.prototype, "checkStartBranch").mockResolvedValue({
-    signing: { ok: true, value: { requiresSignedCommits: false } },
-    existence: { ok: true, value: { exists: true } },
-  });
   vi.spyOn(RuntimeGitProvider.prototype, "checkBranch").mockResolvedValue({ exists: true });
 });
 

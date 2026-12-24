@@ -577,16 +577,6 @@ export function forgeRuntimeResults(rest: ForgeRest): FakeProviderOpResults {
         repoId: scalar((await request(base)).id),
       },
     }),
-    checkStartBranch: async ({ op }) => {
-      if (!(await identity(op.expectedRepositoryId))) return mismatch;
-      return {
-        ok: true,
-        value: {
-          signing: { ok: true, value: { requiresSignedCommits: null } },
-          existence: { ok: true, value: { exists: rest.hasBranch(op.branch) } },
-        },
-      };
-    },
     checkUserPushAccess: () => ({ ok: true, value: { allowed: true } }),
     branch_rules: () => ({ ok: true, value: { requiresSignedCommits: null } }),
     checkBranch: () => ({ ok: true, value: { exists: true } }),

@@ -1,4 +1,4 @@
-import { mockFixtureGitStart } from "../helpers/verified-git-execution";
+import { mockFixtureGitProbe } from "../helpers/verified-git-execution";
 import { fixtureExecution } from "../helpers/fixtures";
 import * as rowLocks from "@/server/db/row-lock-busy";
 import { waitFor } from "../helpers/assert";
@@ -508,7 +508,7 @@ describePostgres("production live writers honor process occupancy", () => {
   });
 
   it("defers canonical starts behind reservations and admits a reported snapshot process", async () => {
-    await mockFixtureGitStart();
+    await mockFixtureGitProbe();
     const direct = await fixture({ contenderStatus: "created" });
     const [directTask] = await session.db
       .select()

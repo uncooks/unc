@@ -1,6 +1,5 @@
 import { PROVIDER_COMMAND_ACK_SLACK_MS } from "@/server/runtime/command-timeouts";
 import { requestFenceSchema, type RequestFence } from "@/server/integrations/forge/request-schema";
-import { rejectInstallationEnvelope } from "./github-app/installation-token-cache";
 import { isDeepStrictEqual } from "node:util";
 import { restarting, boundWait } from "@/server/git/forge-recovery";
 import {
@@ -29,7 +28,6 @@ import {
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
   createSendWitness,
-  isLockContention,
   withUnsentDispatchContention,
   withUnsentDispatchContentionRetry,
   type SendWitness,
@@ -60,7 +58,6 @@ import {
 } from "@/server/db/provider-dispatch-lease";
 import { forgeWireIdSchema } from "@/server/git/forge-schemas";
 import type { AppDb } from "@/server/db/client";
-import { withReadConnection } from "@/server/db/read-connection";
 import type { Tx } from "@/server/task-state/tx";
 import { dispatchPolicySchema } from "@/server/runtime/dispatch-policy-schema";
 import {
@@ -77,13 +74,10 @@ import {
 } from "@/server/integrations/forge/ci-pinned-fence";
 import {
   lockProjectCoverage,
-  lockStartPatCoverage,
   checkRetainedAccess,
   lockRemoteCoverage,
   finishRemoteFence,
   currentRemoteSelection,
-  staticStartPatCandidate,
-  withStartPatFence,
   type RemoteAnchor,
   originalReplySelection,
 } from "./remote-connection";
@@ -101,10 +95,9 @@ import {
   SCOPED_GITLAB_CI,
   providerOperationCapability,
   BRANCH_RULE_CREDENTIALS_CAPABILITY,
-  PINNED_START_BRANCH_CHECK_CAPABILITY,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
 } from "@/server/runtime/protocol";
-import { and, eq, getColumns, inArray, or, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, or, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { bindingMatches, gitTransportTokenBinding, type SealedEnvelope } from "@/lib/sealed-secret";
 import { runtimes, tasks, taskStates, taskEffects } from "@/server/db/schema";
@@ -148,11 +141,7 @@ import {
 } from "@/server/runtime/connection";
 import { SessionSupersededError } from "@/server/runtime/session-authority";
 import { effectiveGitRepoUrl, parseGitHubRepoUrl, parseGitLabRepoUrl } from "@/server/git/repo-url";
-import {
-  isRuntimeConnectedDb,
-  runtimeAsleepSql,
-  runtimeConnectedSql,
-} from "@/server/runtime/presence";
+import { isRuntimeConnectedDb, runtimeAsleepSql } from "@/server/runtime/presence";
 import {
   providerOpResultSchemas,
   type GitlabProjectsCursor,
@@ -209,27 +198,6 @@ interface DeadlineOptions {
   dispatchLease?: ProviderDispatchLease;
   deadlineAt?: number;
   signal?: AbortSignal;
-}
-type StartBranchLane<T> = { ok: true; value: T } | { ok: false; error: Error };
-interface StartBranchProbe {
-  signing: StartBranchLane<{
-    requiresSignedCommits: boolean | null;
-    credentialRejected?: true;
-  }>;
-  existence: StartBranchLane<{ exists: boolean }>;
-}
-interface StartBranchDispatch {
-  executionRuntimeId: string;
-  taskId: string;
-  tryStaticStartPat?: true;
-  runtime: Awaited<ReturnType<typeof selectRuntimeForProviderOp>>;
-  existenceCredential?: ResolvedGitCredential;
-}
-function earliestCredentialExpiry(credentials: readonly ResolvedGitCredential[]) {
-  const expiresAt = Math.min(
-    ...credentials.map((credential) => credential.expiresAt?.getTime() ?? Infinity),
-  );
-  return Number.isFinite(expiresAt) ? expiresAt : null;
 }
 
 function credentialOp(op: ProviderOperation): GitCredentialOp {
@@ -448,7 +416,6 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     budgetMs: number,
     witness: SendWitness,
     initialCredential?: ResolvedGitCredential,
-    startBranch?: StartBranchDispatch,
   ): Promise<T> {
     options = {
       ...this.defaults,
@@ -488,15 +455,13 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
             : undefined;
     for (let attempt = 0; ; attempt += 1) {
       if (options.signal?.aborted) throw unsentProviderDeadline("Repository operation cancelled");
-      const runtime =
-        startBranch?.runtime ??
-        (await selectRuntimeForProviderOp(this.db, {
-          ...this.snapshot,
-          requiredCapability: this.snapshot.publication
-            ? PINNED_PUBLICATION_CAPABILITY
-            : (pinnedCapability ?? operationCapability),
-          requiredCapabilities,
-        }));
+      const runtime = await selectRuntimeForProviderOp(this.db, {
+        ...this.snapshot,
+        requiredCapability: this.snapshot.publication
+          ? PINNED_PUBLICATION_CAPABILITY
+          : (pinnedCapability ?? operationCapability),
+        requiredCapabilities,
+      });
       const authority = authorityForRuntime(runtime.id);
       if (
         !authority ||
@@ -512,25 +477,21 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       // carry the full effective route.
       const repoUrl = endpoint.pathname === "/" ? endpoint.origin : endpoint.href;
       const sendAttempt = async (): Promise<T> => {
-        const existenceCredential = startBranch?.existenceCredential;
-        const credentials = existenceCredential ? [credential, existenceCredential] : [credential];
-        for (const candidate of credentials) {
-          const matchesProvider =
-            this.snapshot.provider === "github"
-              ? candidate.authScheme === "github_token"
-              : candidate.authScheme === "gitlab_private_token" ||
-                candidate.authScheme === "gitlab_oauth";
-          if (
-            !matchesProvider ||
-            (candidate.envelope.bind.purpose === "git-token" &&
-              !bindingMatches(candidate.envelope.bind, gitTransportTokenBinding(repoUrl)))
-          )
-            throw new ProviderCredentialBindingError();
-          await validateGitCredentialEnvelope(this.db, {
-            ...this.snapshot,
-            envelope: candidate.envelope,
-          });
-        }
+        const matchesProvider =
+          this.snapshot.provider === "github"
+            ? credential.authScheme === "github_token"
+            : credential.authScheme === "gitlab_private_token" ||
+              credential.authScheme === "gitlab_oauth";
+        if (
+          !matchesProvider ||
+          (credential.envelope.bind.purpose === "git-token" &&
+            !bindingMatches(credential.envelope.bind, gitTransportTokenBinding(repoUrl)))
+        )
+          throw new ProviderCredentialBindingError();
+        await validateGitCredentialEnvelope(this.db, {
+          ...this.snapshot,
+          envelope: credential.envelope,
+        });
         if (options.signal?.aborted) throw unsentProviderDeadline("Repository operation cancelled");
         const deadlineMs = Math.max(
           0,
@@ -549,7 +510,6 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
           provider: this.snapshot.provider,
           repoUrl,
           token: credential.envelope,
-          ...(existenceCredential ? { existenceToken: existenceCredential.envelope } : {}),
           authScheme: credential.authScheme,
           deadlineMs,
           op,
@@ -619,23 +579,15 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
                     ciRead: this.snapshot.ciRead,
                     confidentialChannel: this.snapshot.confidentialChannel,
                     restartRead: restarting() ? true : undefined,
-                    ...(forgeCapability || startBranch
+                    ...(forgeCapability
                       ? { forgeCommandDigest: remoteCommandDigest(command) }
-                      : {}),
-                    ...(startBranch
-                      ? {
-                          startBranchTaskId: startBranch.taskId,
-                          executionRuntimeId: startBranch.executionRuntimeId,
-                          tryStaticStartPat: startBranch.tryStaticStartPat,
-                          existenceKid: existenceCredential?.envelope.kid,
-                        }
                       : {}),
                     setupActor: this.snapshot.setupActor,
                     historicalRead: options.historicalRead,
                     permissionAttempt,
                     replyAttempt,
                     kid: credential.envelope.kid,
-                    expiresAt: earliestCredentialExpiry(credentials),
+                    expiresAt: credential.expiresAt?.getTime() ?? null,
                   })
                 : providerDispatchPolicy.fence(context, {
                     ...common,
@@ -746,7 +698,6 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
               diagnostic: error.diagnostic,
             });
           if (
-            op.type !== "checkStartBranch" &&
             !(publication && op.type === "createPullRequest") &&
             attempt === 0 &&
             credential.expiresAt !== null &&
@@ -756,13 +707,6 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
               (error.class === "merge_refused" && error.httpStatus === 401))
           )
             throw new ProviderCredentialRetryError();
-          if (
-            op.type === "checkStartBranch" &&
-            op.credentialMode !== "split" &&
-            credential.principal === "github_app" &&
-            error.class === "unauthorized"
-          )
-            rejectInstallationEnvelope(credential.envelope);
           const failure = providerError(error, this.snapshot.provider, op);
           if (
             publication?.operationId &&
@@ -942,142 +886,6 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       { type: "checkBranch", branch, ...this.frozenPermissionIdentity() },
       providerOpResultSchemas.checkBranch,
     );
-  }
-  async checkStartBranch(
-    input: { branch: string; runtimeId: string; taskId: string; tryStaticStartPat?: true },
-    classifySigningFailure: (error: Error) => void,
-  ): Promise<StartBranchProbe> {
-    const { remote, accountId } = this.snapshot;
-    if (!remote?.remoteId || this.snapshot.taskId !== input.taskId || this.snapshot.baseProvision)
-      throw new CoverageChangedError();
-    const prepare = async (reader?: AppDb) => {
-      const runtime = await selectRuntimeForProviderOp(reader ?? this.db, {
-        accountId,
-        executionRuntimeId: input.runtimeId,
-        requiredCapability: PINNED_START_BRANCH_CHECK_CAPABILITY,
-      });
-      const scope = { branch: input.branch, expectedRepositoryId: this.expectedRepositoryId() };
-      const signingOp = { type: "branch_rules", ...scope } as const;
-      const existenceOp = { type: "checkBranch", ...scope } as const;
-      let signingError: Error | undefined;
-      let existenceError: Error | undefined;
-      let signingCredential: ResolvedGitCredential | undefined;
-      let existenceCredential: ResolvedGitCredential | undefined;
-      try {
-        signingCredential = await this.resolveOperationCredential(signingOp, false, reader);
-      } catch (error) {
-        signingError = error as Error;
-        classifySigningFailure(signingError);
-      }
-      if (remote.kind === "github_app" || !signingCredential) {
-        try {
-          existenceCredential = await this.resolveOperationCredential(existenceOp, false, reader);
-        } catch (error) {
-          // Nothing was sent: the start reads both answers again after contention.
-          if (error instanceof CoverageChangedError || isLockContention(error as Error))
-            throw error;
-          existenceError = error as Error;
-        }
-      } else existenceCredential = signingCredential;
-      return {
-        runtime,
-        scope,
-        signingOp,
-        existenceOp,
-        signingCredential,
-        existenceCredential,
-        signingError,
-        existenceError,
-      };
-    };
-    // Both PAT lanes are DB-only; release this checkout before the dispatch
-    // boundary. App token minting retains its independent I/O and checkouts.
-    const {
-      runtime,
-      scope,
-      signingOp,
-      existenceOp,
-      signingCredential,
-      existenceCredential,
-      signingError,
-      existenceError,
-    } =
-      staticStartPatCandidate(remote) && "$client" in this.db
-        ? await withReadConnection(this.db, prepare)
-        : await prepare();
-    const credential = signingCredential ?? existenceCredential;
-    if (!credential) {
-      if (!signingError || !existenceError) throw new CoverageChangedError();
-      return {
-        signing: { ok: false, error: signingError },
-        existence: { ok: false, error: existenceError },
-      };
-    }
-    const credentialMode: Extract<
-      ProviderOperation,
-      { type: "checkStartBranch" }
-    >["credentialMode"] = !signingCredential
-      ? "existenceOnly"
-      : !existenceCredential
-        ? "signingOnly"
-        : remote.kind === "github_app"
-          ? "split"
-          : undefined;
-    const op = {
-      type: "checkStartBranch",
-      ...scope,
-      ...(credentialMode ? { credentialMode } : {}),
-    } as const;
-    checkRemoteOperation(remote, op);
-    const result = await this.runUntracked(
-      op,
-      providerOpResultSchemas.checkStartBranch,
-      { readOnly: true },
-      20_000,
-      createSendWitness(),
-      credential,
-      {
-        runtime,
-        taskId: input.taskId,
-        executionRuntimeId: input.runtimeId,
-        tryStaticStartPat: input.tryStaticStartPat,
-        existenceCredential: credentialMode === "split" ? existenceCredential : undefined,
-      },
-    );
-    if (!!result.signing !== !!signingCredential || !!result.existence !== !!existenceCredential)
-      throw new GitProviderError("Runtime returned an invalid repository result");
-    if (remote.kind === "github_app") {
-      if (
-        signingCredential &&
-        result.signing &&
-        (result.signing.ok
-          ? result.signing.value.credentialRejected
-          : result.signing.error.class === "unauthorized")
-      )
-        rejectInstallationEnvelope(signingCredential.envelope);
-      if (
-        existenceCredential &&
-        result.existence &&
-        !result.existence.ok &&
-        result.existence.error.class === "unauthorized"
-      )
-        rejectInstallationEnvelope(existenceCredential.envelope);
-    }
-    const lane = <T>(
-      result: { ok: true; value: T } | { ok: false; error: ProviderError } | null,
-      localError: Error | undefined,
-      component: ProviderOperation,
-    ): StartBranchLane<T> => {
-      if (result?.ok) return result;
-      if (result)
-        return { ok: false, error: providerError(result.error, remote.provider, component) };
-      if (!localError) throw new CoverageChangedError();
-      return { ok: false, error: localError };
-    };
-    return {
-      signing: lane(result.signing, signingError, signingOp),
-      existence: lane(result.existence, existenceError, existenceOp),
-    };
   }
   pushBranch(input: Types.PushBranchInput) {
     return this.run(
@@ -1688,22 +1496,14 @@ const providerDispatchPolicy = defineDispatchPolicy(
   },
 );
 
-export async function assertProviderRuntime(
-  tx: Tx,
-  runtime: { id: string },
-  accountId: string,
-  options?: { projectConnected: true },
-) {
+export async function assertProviderRuntime(tx: Tx, runtime: { id: string }, accountId: string) {
   const runtimePredicate = eq(runtimes.id, runtime.id);
   const [current] = await acquireRowLocks(tx, {
     site: "provider dispatch runtime",
     ids: [runtime.id],
     lock: (db) =>
       db
-        .select({
-          ...getColumns(runtimes),
-          ...(options?.projectConnected ? { connected: runtimeConnectedSql() } : {}),
-        })
+        .select()
         .from(runtimes)
         .where(runtimePredicate)
         .for("share", { skipLocked: true })
@@ -1715,10 +1515,7 @@ export async function assertProviderRuntime(
       ),
   });
   const refusal = await runtimeDispatchRefusal(current, runtime.id, {
-    connected: () =>
-      options?.projectConnected
-        ? Promise.resolve(current?.connected === true)
-        : isRuntimeConnectedDb(tx, runtime.id),
+    connected: () => isRuntimeConnectedDb(tx, runtime.id),
     sessionReady: () =>
       localReadySessions().some(
         (session) =>
@@ -1933,6 +1730,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     existenceKid: z.string().optional(),
     startBranchTaskId: z.string().optional(),
     executionRuntimeId: z.string().optional(),
+    // Sent by replicas of the previous release; the ordinary locks below serve it.
     tryStaticStartPat: z.literal(true).optional(),
     expiresAt: z.number().nullable(),
     op: providerOperationSchema,
@@ -1959,7 +1757,6 @@ const remoteDispatchPolicy = defineDispatchPolicy(
       existenceKid,
       startBranchTaskId,
       executionRuntimeId,
-      tryStaticStartPat,
       expiresAt,
       op,
       deadlineAt,
@@ -2006,21 +1803,11 @@ const remoteDispatchPolicy = defineDispatchPolicy(
             return command;
           })()
         : null;
-    const staticStart =
-      startBranch &&
-      tryStaticStartPat === true &&
-      !setupActor &&
-      !historicalRead &&
-      !ciRead &&
-      !replyAttempt &&
-      !permissionAttempt &&
-      !confidentialChannel &&
-      !restartRead;
     return withUnsentDispatchContentionRetry(
       "remote provider dispatch",
       (send) =>
         withLockSite("remote provider dispatch", () =>
-          withStartPatFence(db, anchor, staticStart, async (tx, staticPat) => {
+          db.transaction(async (tx) => {
             if (restartRead) await boundWait(tx);
             else if (limitWaits) await limitLockWaits(tx);
             const scoped =
@@ -2032,25 +1819,14 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               sessionGate: async () => {
                 if (historicalRead) await lockHistoricalRead(tx, anchor, historicalRead);
                 if (setupActor) await lockRemoteSetupDispatch(tx, anchor, setupActor);
-                if (!staticPat)
-                  await lockRuntimeAuthorityGates(tx, [runtime.id], "share", { noWait: true });
-                await authority.assertHeld(tx, staticPat ? { nonWaiting: true } : undefined);
+                await lockRuntimeAuthorityGates(tx, [runtime.id], "share", { noWait: true });
+                await authority.assertHeld(tx);
               },
               nonWaiting: historicalRead || restartRead ? true : undefined,
             };
-            const finishStaticPat = staticPat
-              ? await lockStartPatCoverage(tx, anchor, options)
-              : undefined;
-            if (!finishStaticPat) {
-              if (scoped) await lockProjectCoverage(tx, anchor.accountId, [scoped], options);
-              else await lockRemoteCoverage(tx, anchor.accountId, options);
-            }
-            await assertProviderRuntime(
-              tx,
-              runtime,
-              anchor.accountId,
-              staticPat ? { projectConnected: true } : undefined,
-            );
+            if (scoped) await lockProjectCoverage(tx, anchor.accountId, [scoped], options);
+            else await lockRemoteCoverage(tx, anchor.accountId, options);
+            await assertProviderRuntime(tx, runtime, anchor.accountId);
             if (startBranch) {
               if (
                 !startBranchTaskId ||
@@ -2157,27 +1933,25 @@ const remoteDispatchPolicy = defineDispatchPolicy(
             const selection = deletion ? await originalReplySelection(tx, anchor) : null;
             const now =
               selection?.nowMs ??
-              (finishStaticPat
-                ? (await finishStaticPat()).nowMs
-                : await finishRemoteFence(
-                    tx,
-                    anchor,
-                    !setupActor?.recovery && op.type === "verifyGitPatRepository"
-                      ? op.expectedRepositoryId
+              (await finishRemoteFence(
+                tx,
+                anchor,
+                !setupActor?.recovery && op.type === "verifyGitPatRepository"
+                  ? op.expectedRepositoryId
+                  : undefined,
+                "read",
+                {
+                  branchIndependent:
+                    forgeCommand !== null ||
+                    op.type === "resolveTagCommit" ||
+                    (op.type === "checkBranch" && !setupActor?.branchEdit) ||
+                    op.type === "checkUserPushAccess" ||
+                    (anchor.remoteId !== null && op.type === "branch_rules")
+                      ? true
                       : undefined,
-                    "read",
-                    {
-                      branchIndependent:
-                        forgeCommand !== null ||
-                        op.type === "resolveTagCommit" ||
-                        (op.type === "checkBranch" && !setupActor?.branchEdit) ||
-                        op.type === "checkUserPushAccess" ||
-                        (anchor.remoteId !== null && op.type === "branch_rules")
-                          ? true
-                          : undefined,
-                      expectedRecoveryVersion: setupActor?.recovery?.version,
-                    },
-                  ));
+                  expectedRecoveryVersion: setupActor?.recovery?.version,
+                },
+              ));
             if (permissionAttempt) {
               if (
                 op.type !== "checkUserPushAccess" ||

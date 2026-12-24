@@ -55,7 +55,6 @@ import {
   originalReplySelection,
   finishRemoteFence,
   lockRemoteCoverage,
-  readRemoteCredentialConnectionAndAnchor,
   requireRemoteSelection,
   type RemoteAnchor,
   type RemoteRef,
@@ -460,10 +459,9 @@ export async function createRemoteProvider(
 
 export interface SelectedBranchProvider {
   anchor: RemoteAnchor;
-  tryStaticStartPat?: true;
   provider: Pick<
     RuntimeGitProvider,
-    "branchRules" | "branchPolicyEvidence" | "checkBranch" | "checkStartBranch" | "pushBranch"
+    "branchRules" | "branchPolicyEvidence" | "checkBranch" | "pushBranch"
   >;
 }
 
@@ -474,35 +472,7 @@ export async function createSelectedBranchProvider(
   recipe?: BaseBranchProvisionPayload,
 ): Promise<SelectedBranchProvider> {
   const { anchor } = await requireRemoteSelection(db, selected.ref);
-  return bindSelectedBranchProvider(db, selected, anchor, recipe);
-}
-
-/** Pinned Start uses one matching advisory readiness and credential snapshot. Its
- * provider still obtains independent reservation and socket authority. */
-export async function readSelectedStartBranch(db: AppDb, selected: PinnedExecutionRepository) {
-  const resolved = await readRemoteCredentialConnectionAndAnchor(db, selected.ref, true);
-  return {
-    connection: resolved?.connection ?? null,
-    provider: (owner: AppDb) =>
-      bindSelectedBranchProvider(
-        owner,
-        selected,
-        resolved?.anchor ?? null,
-        undefined,
-        resolved?.tryStaticStartPat,
-      ),
-  };
-}
-
-function bindSelectedBranchProvider(
-  db: AppDb,
-  selected: PinnedExecutionRepository,
-  anchor: RemoteAnchor | null,
-  recipe?: BaseBranchProvisionPayload,
-  tryStaticStartPat?: boolean,
-): SelectedBranchProvider {
   if (
-    !anchor ||
     anchor.repoUrl !== selected.repoUrl ||
     anchor.provider !== selected.verifiedOwner.provider ||
     anchor.forgeRepoId !== selected.verifiedOwner.repositoryId
@@ -510,7 +480,6 @@ function bindSelectedBranchProvider(
     throw new CoverageChangedError();
   return {
     anchor,
-    ...(tryStaticStartPat ? { tryStaticStartPat: true as const } : {}),
     provider: provider(db, anchor, undefined, {
       kind: "execution",
       taskId: selected.taskWitness?.id,

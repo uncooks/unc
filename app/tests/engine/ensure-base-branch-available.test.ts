@@ -172,9 +172,6 @@ describe("pinned base branch policy", () => {
           branchRules: mockRules,
           branchPolicyEvidence: mockPolicyEvidence,
           checkBranch: mockCheckBranch,
-          checkStartBranch: () => {
-            throw new Error("Provisioning cannot use the ordinary Start check");
-          },
           pushBranch: mockPushBranch,
         },
       }),

@@ -19,33 +19,19 @@ const target = {
   forgeRepoId: sql`t.forge_repo_id`,
 };
 
-function patCandidateWhere(t: ConnectionTargetSql, potential = false) {
-  const patGranted = potential
-    ? sql`p.account_id=${t.accountId} AND p.disabled_at IS NULL`
-    : coverageIntegrationEligibleSql(
-        {
-          id: sql`p.id`,
-          accountId: sql`p.account_id`,
-          disabledAt: sql`p.disabled_at`,
-          accessMode: sql`p.access_mode`,
-        },
-        t,
-      );
+function patCandidateWhere(t: ConnectionTargetSql) {
+  const patGranted = coverageIntegrationEligibleSql(
+    {
+      id: sql`p.id`,
+      accountId: sql`p.account_id`,
+      disabledAt: sql`p.disabled_at`,
+      accessMode: sql`p.access_mode`,
+    },
+    t,
+  );
   return sql`p.provider='git_pat' AND ${patGranted} AND p.config->>'provider'=t.provider
       AND p.config->>'origin'=t.origin
       AND p.coverage @> jsonb_build_array(jsonb_build_object('repoUrlKey',t.url_key))`;
-}
-
-/** A negative structural proof; deliberately ignore any competitor's grant,
- * secret, key and clock so those cannot turn a nonmatch into a winner. */
-export function startPatDisjointSql(winner: SQL) {
-  return sql`NOT EXISTS (
-    SELECT 1 FROM (${githubAppCandidatesSql(target, true)}) app WHERE app.integration_id<>${winner}
-    UNION ALL SELECT 1 FROM (${gitlabBotCandidatesSql(target, true, true)}) bot
-      WHERE bot.integration_id<>${winner}
-    UNION ALL SELECT 1 FROM account_integrations p
-      WHERE ${patCandidateWhere(target, true)} AND p.id<>${winner}
-  )`;
 }
 
 export function remoteCandidateJoins(integrationId?: string, gitlabOnly = false) {

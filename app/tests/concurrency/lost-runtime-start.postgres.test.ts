@@ -42,7 +42,6 @@ import {
 } from "@/server/runtime/connection";
 import {
   controlPlaneToRuntimeMessageSchema,
-  PINNED_START_BRANCH_CHECK_CAPABILITY,
   RUNTIME_PROTOCOL_VERSION,
   type RuntimeCommandBody,
 } from "@/server/runtime/protocol";
@@ -99,7 +98,6 @@ interface Peer {
   streamEpoch: string;
   commands: { commandId: string; command: RuntimeCommandBody }[];
   autoAck: boolean;
-  autoAckBranch: boolean;
   ackedCommands: string[];
   ack: (commandId: string, result?: JsonValue) => void;
   signal: (signal: object) => void;
@@ -123,7 +121,6 @@ async function connectPeer(
     instanceId: string;
     autoAck: boolean;
     protocolVersion?: number;
-    pinnedFirstStart?: boolean;
   },
 ): Promise<Peer> {
   const ws = new WebSocket(`ws://127.0.0.1:${String(port)}/ws/runtime`);
@@ -143,7 +140,6 @@ async function connectPeer(
     streamEpoch: crypto.randomUUID(),
     commands: [],
     autoAck: opts.autoAck,
-    autoAckBranch: true,
     ackedCommands: [],
     ack: (commandId, result) => {
       send({
@@ -181,24 +177,6 @@ async function connectPeer(
     // The test peer stands in for a provider at this exact route. Lifecycle ACKs
     // can still be controlled independently to model an unacked spawn or wake.
     if (
-      opts.pinnedFirstStart &&
-      command.type === "ProviderOp" &&
-      command.op.type === "checkStartBranch"
-    ) {
-      expect(command).toMatchObject({
-        provider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
-        repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
-        op: { branch: "main", expectedRepositoryId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId },
-      });
-      if (peer.autoAckBranch)
-        peer.ack(commandId, {
-          ok: true,
-          value: {
-            signing: { ok: true, value: { requiresSignedCommits: false } },
-            existence: { ok: true, value: { exists: true } },
-          },
-        });
-    } else if (
       command.type === "ProviderOp" &&
       command.op.type === "probe" &&
       command.provider === FIXTURE_GIT_ROUTE.verifiedOwner.provider &&
@@ -216,7 +194,7 @@ async function connectPeer(
     connectionId: peer.connectionId,
     apiKey: runtime.apiKey,
     version: "test",
-    capabilities: opts.pinnedFirstStart ? [PINNED_START_BRANCH_CHECK_CAPABILITY] : [],
+    capabilities: [],
     availableAdapters: ADAPTERS,
   });
   send(opts.protocolVersion === undefined ? handshake : { ...handshake, v: opts.protocolVersion });
@@ -283,7 +261,6 @@ async function startProcess(
   opts: {
     instanceId: string;
     autoAck: boolean;
-    pinnedFirstStart?: boolean;
     report?: Parameters<typeof activeAgentsSignal>[0];
   },
 ): Promise<Peer> {
@@ -545,7 +522,6 @@ describePostgres("lost runtime commands", () => {
       await withHarness(`first start contention ${table} ${phase}`, async (db, port, idle) => {
         const s = await seedFirstStart(db);
         const peer = await startProcess(port, db, s, {
-          pinnedFirstStart: true,
           instanceId: crypto.randomUUID(),
           autoAck: true,
         });
@@ -582,7 +558,7 @@ describePostgres("lost runtime commands", () => {
           ]);
           holding = true;
         };
-        // Intercept only the committed mark, not its transaction or the actual send.
+        // Hold right after the committed claim or mark, not inside its transaction or the send.
         const dispatchedDb = new Proxy(worker.db, {
           get(source, property, receiver) {
             // eslint-disable-next-line @typescript-eslint/no-unsafe-return -- transparent database proxy.
@@ -590,9 +566,9 @@ describePostgres("lost runtime commands", () => {
             return async <T>(body: Parameters<Db["transaction"]>[0]): Promise<T> => {
               const result = await source.transaction(body);
               if (
-                phase === "after markDispatched" &&
                 !holding &&
-                (await effectRow(db, spawn.id)).attemptState === "dispatched"
+                (await effectRow(db, spawn.id)).attemptState ===
+                  (phase === "after markDispatched" ? "dispatched" : "claimed")
               ) {
                 expect(
                   peer.commands.filter(({ command }) => command.type === "SpawnAgent"),
@@ -605,29 +581,8 @@ describePostgres("lost runtime commands", () => {
         });
         let sweep: ReturnType<typeof runEffectSweep> | undefined;
         try {
-          if (phase === "before markDispatched") peer.autoAckBranch = false;
           sweep = runEffectSweep(dispatchedDb, { effectIds: [spawn.id] });
           const drained = Promise.allSettled([sweep]);
-          if (phase === "before markDispatched") {
-            // Hold the row after the branch check left the socket but before
-            // the start can mark dispatch. This targets the start's lock,
-            // rather than the independent provider dispatch fence.
-            const probe = await waitFor(() =>
-              peer.commands.find(
-                ({ command }) =>
-                  command.type === "ProviderOp" && command.op.type === "checkStartBranch",
-              ),
-            );
-            await hold();
-            peer.autoAckBranch = true;
-            peer.ack(probe.commandId, {
-              ok: true,
-              value: {
-                signing: { ok: true, value: { requiresSignedCommits: false } },
-                existence: { ok: true, value: { exists: true } },
-              },
-            });
-          }
           await env.waitUntilBlocked(worker, { operation: sweep });
           expect(await sweep).toMatchObject({ claimed: 1, failed: 0, ambiguous: 0 });
           await drained;
@@ -955,7 +910,6 @@ describePostgres("lost runtime commands", () => {
       const a = await startProcess(port, db, s, {
         instanceId: crypto.randomUUID(),
         autoAck: true,
-        pinnedFirstStart: true,
       });
       const spawn = await dispatchFirstStart(db, s);
       expect(await effectRow(db, spawn.id)).toMatchObject({
@@ -968,7 +922,6 @@ describePostgres("lost runtime commands", () => {
       const b = await startProcess(port, db, s, {
         instanceId: crypto.randomUUID(),
         autoAck: true,
-        pinnedFirstStart: true,
       });
       await waitFor(async () => (await effectRow(db, spawn.id)).state === "pending", {
         message: "the lost first start was never re-armed",
@@ -1014,7 +967,6 @@ describePostgres("lost runtime commands", () => {
     await withHarness("lost start stale after read", async (db, port) => {
       const s = await seedFirstStart(db);
       const a = await startProcess(port, db, s, {
-        pinnedFirstStart: true,
         instanceId: crypto.randomUUID(),
         autoAck: true,
       });
@@ -1162,7 +1114,6 @@ describePostgres("lost runtime commands", () => {
     await withHarness("atomicity", async (db, port, idle) => {
       const s = await seedFirstStart(db);
       const a = await startProcess(port, db, s, {
-        pinnedFirstStart: true,
         instanceId: crypto.randomUUID(),
         autoAck: true,
       });

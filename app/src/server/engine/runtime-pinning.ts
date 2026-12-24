@@ -38,7 +38,6 @@ import type { TaskEntityMutationCommit } from "@/server/task-state/entity-mutati
 import type { Tx } from "@/server/task-state/tx";
 import {
   assertSelectedRemoteBranchRules,
-  settleFirstStartBranch,
   settleSelectedMissingBranchPolicy,
 } from "@/server/git/remote-branch-rules";
 
@@ -99,26 +98,6 @@ export async function checkSelectedBaseBranch(
     db,
     await createSelectedBranchProvider(db, selected),
     opts?.branch ?? selected.baseBranch,
-  );
-}
-
-export async function checkPinnedFirstStartBranch(
-  db: AppDb,
-  selected: PinnedExecutionRepository & { prepareProvider?: () => SelectedBranchProvider },
-  runtimeId: string,
-) {
-  const { baseBranch: branch, taskWitness } = selected;
-  const normalized = normalizeBranchName(branch);
-  if (!normalized.ok || normalized.value !== branch || !taskWitness)
-    throw new GitProviderError("Invalid base branch.");
-  return settleFirstStartBranch(
-    db,
-    selected.prepareProvider?.() ?? (await createSelectedBranchProvider(db, selected)),
-    {
-      branch,
-      runtimeId,
-      taskId: taskWitness.id,
-    },
   );
 }
 
