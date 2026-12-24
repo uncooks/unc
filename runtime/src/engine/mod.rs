@@ -16899,6 +16899,158 @@ esac
     }
 
     #[tokio::test]
+    async fn export_rediscovers_claude_after_compacted_v36_spawn_failure() {
+        use crate::ws_client::{DurableSignalStore, ExitedAgentDisposition, ExitedAgentPhase};
+
+        const RUNTIME: &str = "01TEST00000000000000000000";
+        const SESSION: &str = "00000000-0000-4000-8000-000000000031";
+        let disk = tempfile::tempdir().unwrap();
+        let home = disk.path().canonicalize().unwrap();
+        let repos = home.join("repos");
+        let homes = crate::agent_env::ProviderHomes::from_env(|_| None, &home, home.clone());
+        let new_engine =
+            || engine_with_test_cleanup_roots(&repos, &homes.claude_config, &homes.codex_home);
+        let agent = AgentId::new("31");
+        let engine = new_engine();
+        let roots = engine.cleanup_roots.as_ref().unwrap();
+        let relative = std::path::Path::new("31/scratch");
+        let cwd = roots.agents.path().join(relative);
+        std::fs::create_dir_all(&cwd).unwrap();
+        let project = crate::adapter::claude_jsonl::project_dir_for_exact_cwd(&cwd);
+        let project = roots
+            .claude_projects
+            .path()
+            .join(project.file_name().unwrap());
+        std::fs::create_dir_all(&project).unwrap();
+        let transcript = format!(
+            "{}\n",
+            serde_json::json!({"type":"original","cwd":cwd,"sessionId":SESSION})
+        );
+        std::fs::write(project.join(format!("{SESSION}.jsonl")), transcript).unwrap();
+        let runtime_dir = roots.runtime_private.path().join("31/spawn");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::write(
+            runtime_dir.join("config.json"),
+            serde_json::to_vec(
+                &serde_json::json!({"adapter":"claude","agentId":"31","executionGeneration":0,
+                                "sessionId":SESSION,"workingDir":cwd}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let incarnation = uuid::Uuid::new_v4();
+        let terminal = Signal::SpawnFailed {
+            failed_repo_url: None,
+            agent_id: agent.clone(),
+            execution_generation: Some(0),
+            spawn_incarnation_id: Some(incarnation),
+            error: "interrupted launch".into(),
+            error_class: None,
+        };
+        let stamp = |root, path, identity| {
+            RuntimeEngine::durable_relative_path(root, path, identity).unwrap()
+        };
+        let mut record = RuntimeEngine::exited_agent_record(
+            &agent,
+            Some(0),
+            Some(incarnation),
+            &terminal,
+            Some(stamp(
+                &roots.agents,
+                relative,
+                roots.agents.directory_identity(relative).unwrap(),
+            )),
+            None,
+            Some(stamp(
+                &roots.runtime_private,
+                std::path::Path::new("31"),
+                None,
+            )),
+            Some(stamp(&roots.agents, std::path::Path::new("31"), None)),
+            Default::default(),
+        )
+        .unwrap();
+        record.version = 3;
+        record.superseded = (0..2)
+            .map(|_| (Some(0), Some(uuid::Uuid::new_v4())))
+            .collect();
+        let store = Arc::new(DurableSignalStore::open(&home, RUNTIME).await.unwrap());
+        engine
+            .install_durable_signal_store(store.clone())
+            .await
+            .unwrap();
+        store.register_agent_task(&agent.0, "1").await.unwrap();
+        engine
+            .begin_session_attempt(&agent, "1", Some(0), Some(incarnation))
+            .await
+            .unwrap();
+        engine
+            .record_session_cwd(&agent, "1", Some(0), Some(incarnation), None, &cwd)
+            .await
+            .unwrap();
+        let prepared = store.prepare_exited_agent(record, terminal).await.unwrap();
+        let mut published = store.publish_exited_agent(&prepared).await.unwrap();
+        let pending = store.pending().await.unwrap().unwrap();
+        assert!(store
+            .acknowledge(&pending, pending.signal_id)
+            .await
+            .unwrap());
+        published.service_disposition = ExitedAgentDisposition::Cleaned;
+        let compacted = store.update_exited_agent(published).await.unwrap();
+        assert_eq!(compacted.phase, ExitedAgentPhase::ServicesCleaned);
+        assert!(compacted.envelope_json.is_none());
+        assert!(compacted.live_session_facts.session_id.is_none());
+        assert_eq!(store.pending_exited_agents().await.unwrap().len(), 1);
+        drop((engine, store));
+
+        let engine = new_engine();
+        engine
+            .install_durable_signal_store_at(&home, RUNTIME, homes.codex_home.clone())
+            .await
+            .unwrap();
+        let lists = engine.session_lists().unwrap();
+        let provider = agent_sessions::Provider::Claude;
+        assert!(lists.check_source(&agent, provider, SESSION).is_err());
+        let found = agent_sessions::providers::list_conversations(
+            provider,
+            homes,
+            crate::blocking::short_executor().clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(found, [(provider, SESSION.into(), cwd.clone())]);
+        lists.add_found(&repos, found);
+        let hint = lists.check_source(&agent, provider, SESSION).unwrap();
+        assert!(hint.found && hint.folder.is_none());
+
+        let (server, events, mut uploaded) = export_test_server().await;
+        for kept in [true, false] {
+            if !kept {
+                drop(engine.claim_agent_operation(&agent).await);
+                std::fs::remove_dir(&cwd).unwrap();
+            }
+            Box::pin(engine.handle_command(Command::ExportAgentSession {
+                agent_id: agent.clone(),
+                adapter: "claude".into(),
+                session_id: Some(SESSION.into()),
+                repo_url: None,
+                verified_owner: None,
+                worktree_path: kept.then(|| cwd.to_str().unwrap().into()),
+                export_id: uuid::Uuid::new_v4().to_string(),
+                events_url: format!("{server}/events"),
+                upload_url: format!("{server}/upload"),
+                manifest: "{}".into(),
+            }))
+            .await
+            .unwrap();
+            events.add_permits(1);
+            let zip = read_export_test_zip(&mut uploaded).await;
+            assert!(zip[&format!("transcript/claude/{SESSION}.jsonl")].contains("original"));
+        }
+    }
+
+    #[tokio::test]
     async fn export_registered_parked_git_checkout_requires_exact_session() {
         let disk = tempfile::tempdir().unwrap();
         let engine = engine_with_test_cleanup_roots(

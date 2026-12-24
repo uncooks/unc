@@ -228,7 +228,8 @@ impl SessionLists {
         self.record(agent, Entry::new(provider, id, folder), false)
     }
 
-    /// Require the named source's own entry without creating or promoting one.
+    /// Accept an owned entry or an uncontested hint in the named source's list.
+    /// This does not claim the conversation or promote the hint.
     pub(crate) fn check_source(
         &self,
         agent: &AgentId,
@@ -239,13 +240,26 @@ impl SessionLists {
             provider: Some(provider),
             id: id.into(),
         };
-        self.index
-            .lock()
-            .unwrap()
-            .get(&live(agent)?)?
-            .and_then(|list| list.owned(&key))
-            .cloned()
-            .ok_or_else(missing)
+        let index = self.index.lock().unwrap();
+        let list = index.get(&live(agent)?)?.ok_or_else(missing)?;
+        if let Some(entry) = list.owned(&key) {
+            return Ok(entry.clone());
+        }
+        let hint = list
+            .entries
+            .iter()
+            .find(|entry| entry.found && entry.key == key)
+            .ok_or_else(missing)?;
+        if index.has(&key, OWNED, false)
+            || index.has(&key, TRASH, false)
+            || index
+                .lists
+                .iter()
+                .any(|(location, list)| matches!(location, Location::Live(_)) && list.is_err())
+        {
+            return Err(missing());
+        }
+        Ok(hint.clone())
     }
 
     /// Claim the provider's successful start and persist its current address before publication.
@@ -713,23 +727,48 @@ mod tests {
     }
 
     #[test]
-    fn found_hints_do_not_own_or_authorize_exports_and_start_can_promote_one() {
+    fn found_hints_authorize_only_the_named_source_without_ownership_or_trash() {
         let (temp, _runtime, lists) = fixture();
         let a = AgentId::new("41");
         let b = AgentId::new("42");
         let folder = temp.path().join("agents/41/scratch/inside");
         lists.add_found(temp.path(), [(P, SESSION.into(), folder.clone())]);
-        assert!(lists.check_source(&a, P, SESSION).is_err());
+        let hint = lists.check_source(&a, P, SESSION).unwrap();
+        assert!(hint.found);
+        assert!(hint.folder.is_none());
+        assert!(lists.check_source(&b, P, SESSION).is_err());
+        assert!(lists.check_source(&a, Provider::Claude, SESSION).is_err());
         assert!(lists.retained_current(&a).unwrap().is_none());
         lists.before_use(&b, P, SESSION, None).unwrap();
+        assert!(!lists.check_source(&b, P, SESSION).unwrap().found);
+        assert!(lists.check_source(&a, P, SESSION).is_err());
         let old = batch(&lists);
         lists.hand_off(&b, old).unwrap();
+        assert!(lists.check_source(&a, P, SESSION).is_err());
         assert_eq!(lists.pending(old).unwrap()[0].key.id, SESSION);
         assert!(lists.before_use(&a, P, SESSION, Some(&folder)).is_err());
         lists.add_found(temp.path(), [(P, "other".into(), folder.clone())]);
         lists.before_use(&a, P, "other", Some(&folder)).unwrap();
         assert!(!lists.check_source(&a, P, "other").unwrap().found);
         assert!(lists.retained_current(&a).unwrap().is_none());
+    }
+
+    #[test]
+    fn unreadable_live_list_blocks_the_hint_fallback_but_not_own_entries() {
+        let (temp, runtime, lists) = fixture();
+        let agent = AgentId::new("41");
+        lists.add_found(
+            temp.path(),
+            [(P, SESSION.into(), temp.path().join("agents/41/scratch"))],
+        );
+        lists.before_use(&agent, P, "known", None).unwrap();
+        lists
+            .sessions
+            .write_regular_atomic(Path::new("42"), b"{")
+            .unwrap();
+        let reopened = SessionLists::load(&runtime).unwrap();
+        assert!(reopened.check_source(&agent, P, SESSION).is_err());
+        assert!(!reopened.check_source(&agent, P, "known").unwrap().found);
     }
 
     #[test]

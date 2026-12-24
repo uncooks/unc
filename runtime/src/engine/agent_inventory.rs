@@ -390,7 +390,10 @@ mod tests {
             engine.list_agent_ids_inner(None).await.unwrap().ids,
             [42, 43]
         );
-        assert!(lists.check_source(&AgentId::new("43"), p, "found").is_err());
+        let agent = AgentId::new("43");
+        let hint = lists.check_source(&agent, p, "found").unwrap();
+        assert!(hint.found);
+        assert!(lists.retained_current(&agent).unwrap().is_none());
     }
 
     #[tokio::test(start_paused = true)]
