@@ -1,3 +1,6 @@
+import { agentDataRemovals } from "@/server/db/schema";
+import { requestAgentDataRemoval, removalPending } from "@/server/engine/agent-data-removal";
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { handleTerminalMemoryRepair } from "@/server/engine/memory/terminal-repair";
@@ -1776,7 +1779,22 @@ describe("reopenCompletedTaskForAgent", () => {
     }
   });
 
-  it("holds a closed owner until its terminal cleanup disposition settles", async () => {
+  async function requestCheckoutRemoval(
+    db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
+    taskId: string,
+    agentId: number,
+    runtimeId: string,
+    scope: "checkout" | "agent" = "checkout",
+  ) {
+    await db.transaction(async (tx) => {
+      await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, taskId)).for(TASK_ROW_LOCK);
+      await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("update");
+      await requestAgentDataRemoval(tx, [{ agentId, runtimeId, scope }]);
+    });
+    return must(await removalPending(db, runtimeId, agentId), "checkout removal");
+  }
+
+  it("holds a closed owner until its checkout removal is confirmed", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { taskStatus: "completed", coordinatorState: "unknown" });
@@ -1786,7 +1804,8 @@ describe("reopenCompletedTaskForAgent", () => {
         .from(agents)
         .where(eq(agents.id, s.coordinator.id))
         .limit(1);
-      if (!coord) throw new Error("no coordinator");
+      if (!coord?.runtimeId) throw new Error("no coordinator runtime");
+      const row = await requestCheckoutRemoval(db, s.taskId, coord.id, coord.runtimeId);
 
       await expect(
         reopenCompletedTaskForAgent(db, s.taskId, coord, { userId: "u1", source: "user" }),
@@ -1797,6 +1816,11 @@ describe("reopenCompletedTaskForAgent", () => {
           .from(taskFollowupCycleOwners)
           .where(eq(taskFollowupCycleOwners.taskId, s.taskId)),
       ).toHaveLength(0);
+      expect(await removalPending(db, row.runtimeId, row.agentId)).toMatchObject({ wanted: true });
+      await settleAgentDataRemoval(db, row, { done: true });
+      await expect(
+        reopenCompletedTaskForAgent(db, s.taskId, coord, { userId: s.userId, source: "user" }),
+      ).resolves.toMatchObject({ outcome: "reopened", reopened: true });
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -1862,7 +1886,7 @@ describe("reopenCompletedTaskForAgent", () => {
     }
   });
 
-  it("waits for accepted Code cleanup before advancing the follow-up cycle", async () => {
+  it("waits for a Code removal before advancing the follow-up cycle", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { taskStatus: "running", coordinatorState: "working" });
@@ -1886,7 +1910,8 @@ describe("reopenCompletedTaskForAgent", () => {
         eagerDevNotification: false,
       });
       const [owner] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
-      if (!owner) throw new Error("Code owner missing");
+      if (!owner?.runtimeId) throw new Error("Code owner runtime missing");
+      await requestCheckoutRemoval(db, s.taskId, owner.id, owner.runtimeId);
       expect(
         await reopenCompletedTaskForAgent(db, s.taskId, owner, {
           userId: s.userId,
@@ -2295,7 +2320,7 @@ describe("reopenCompletedTaskForAgent", () => {
     }
   });
 
-  it("waits for cleanup even after the same Code owner's stop succeeded", async () => {
+  it("waits for removal even after the same Code owner's stop succeeded", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { taskStatus: "running", coordinatorState: "unknown" });
@@ -2333,6 +2358,7 @@ describe("reopenCompletedTaskForAgent", () => {
         payload: { reason: "successful Code closure", keepWorktree: false },
       });
 
+      await requestCheckoutRemoval(db, s.taskId, owner.id, owner.runtimeId);
       await expect(
         reopenCompletedTaskForAgent(db, s.taskId, owner, {
           userId: s.userId,
@@ -2358,73 +2384,149 @@ describe("reopenCompletedTaskForAgent", () => {
     }
   });
 
-  it("waits for every worker cleanup in the closing cycle", async () => {
+  it("does not wait for a worker's checkout removal to reopen the coordinator", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
         taskStatus: "running",
-        coordinatorState: "working",
+        coordinatorState: "unknown",
         workerState: "working",
       });
-      if (!s.worker) throw new Error("worker missing");
-      await setupWithRuntime(db, s.accountId, s.coordinator.id, s.taskId);
-      const open = await resolveTaskState(db, s.taskId);
-      if (!open) throw new Error("open state missing");
-      await claimTaskCloseTransition(db, s.taskId, {
-        status: "completed",
-        cause: "user",
-        commandId: "browser:multi-agent-followup",
-        ingress: "browser",
-        expectedRevision: open.revision,
-        eagerDevNotification: false,
-      });
-      const closed = await resolveTaskState(db, s.taskId);
-      if (closed?.phase !== "closed") throw new Error("closed state missing");
-      const [closedProjection] = await db
-        .select({ lifecycleEventId: taskStates.lastLifecycleEventId })
-        .from(taskStates)
-        .where(eq(taskStates.taskId, s.taskId));
-      if (!closedProjection?.lifecycleEventId) throw new Error("closed lifecycle owner missing");
-      await db
-        .update(taskEffects)
-        .set({ state: "succeeded" })
-        .where(
-          eq(taskEffects.originKey, lifecycleEffectOriginKey(closedProjection.lifecycleEventId)),
-        );
-      const [workerCleanup] = await db
-        .select({ id: taskEffects.id })
-        .from(taskEffects)
-        .where(
-          sql`${taskEffects.originKey} = ${lifecycleEffectOriginKey(closedProjection.lifecycleEventId)} and ${taskEffects.target} = ${String(s.worker.id)} and ${taskEffects.effectKind} = 'worktree_cleanup'`,
-        )
-        .limit(1);
-      if (!workerCleanup) throw new Error("worker cleanup missing");
-      await db
-        .update(taskEffects)
-        .set({ state: "pending" })
-        .where(eq(taskEffects.id, workerCleanup.id));
+      const worker = must(s.worker, "worker missing");
+      const runtimeId = await setupWithRuntime(db, s.accountId, s.coordinator.id, s.taskId);
+      await db.update(agents).set({ runtimeId }).where(eq(agents.id, worker.id));
+      await closeTaskWithLifecycle(db, s.taskId);
+      const row = await requestCheckoutRemoval(db, s.taskId, worker.id, runtimeId);
       const [coord] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
       if (!coord) throw new Error("coordinator missing");
-
       await expect(
-        reopenCompletedTaskForAgent(db, s.taskId, coord, {
-          userId: s.userId,
-          source: "user",
-        }),
-      ).resolves.toMatchObject({ outcome: "blocked_pending_disposition", reopened: false });
-      expect(await resolveTaskState(db, s.taskId)).toMatchObject({ phase: "closed", cycle: 1 });
-
-      await db
-        .update(taskEffects)
-        .set({ state: "succeeded" })
-        .where(eq(taskEffects.id, workerCleanup.id));
-      await expect(
-        reopenCompletedTaskForAgent(db, s.taskId, coord, {
-          userId: s.userId,
-          source: "user",
-        }),
-      ).resolves.toMatchObject({ outcome: "reopened", reopened: true });
+        reopenCompletedTaskForAgent(db, s.taskId, coord, { userId: s.userId, source: "user" }),
+      ).resolves.toMatchObject({ outcome: "reopened" });
+      expect(await removalPending(db, row.runtimeId, row.agentId)).toMatchObject({ id: row.id });
     } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("keeps a stored follow-up pending without spending attempts while its runtime is offline", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const unregister = registerSchedulerDueWorkJobs(db);
+    try {
+      const s = await scaffoldTask(db, { taskStatus: "completed", coordinatorState: "unknown" });
+      const runtimeId = await setupWithRuntime(db, s.accountId, s.coordinator.id, s.taskId);
+      const row = await requestCheckoutRemoval(db, s.taskId, s.coordinator.id, runtimeId);
+      await db.update(runtimes).set({ status: "disconnected" }).where(eq(runtimes.id, runtimeId));
+      const text = "One more thing after removal.";
+      const chat = await seedCoveringUserChat(db, s.taskId, text);
+      let now = new Date();
+      await db
+        .update(events)
+        .set({
+          payload: {
+            type: "UserChat",
+            userId: s.userId,
+            text,
+            followupIntent: { kind: "closed_success_followup", cycle: 1 },
+          },
+          followupRepairAt: now,
+        })
+        .where(eq(events.id, chat));
+      for (let pass = 0; pass <= 25; pass++) {
+        await runDueWorkJobBatch(db, "followup-recovery", { now });
+        const [event] = await db.select().from(events).where(eq(events.id, chat));
+        const retryAt = new Date(now.getTime() + 60_000);
+        expect(event).toMatchObject({
+          followupInputEnqueuedAt: null,
+          followupRepairAt: retryAt,
+          followupRetryAttempts: 0,
+          followupRetryNotBefore: null,
+        });
+        await runDueWorkJobBatch(db, "followup-recovery", { now: new Date(retryAt.getTime() - 1) });
+        expect(
+          (await db.select().from(events).where(eq(events.id, chat)))[0]?.followupRepairAt,
+        ).toEqual(retryAt);
+        now = new Date(retryAt.getTime() + 3_600_000);
+      }
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({ phase: "closed", cycle: 1 });
+      await connectTestRuntime(db, runtimeId);
+      await settleAgentDataRemoval(db, row, { done: true });
+      const [woken] = await db.select().from(events).where(eq(events.id, chat));
+      await runDueWorkJobBatch(db, "followup-recovery", {
+        now: must(woken?.followupRepairAt, "follow-up wake"),
+      });
+      expect(woken?.followupRepairAt?.getTime()).toBeLessThan(now.getTime() - 3_600_000);
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({ phase: "execute", cycle: 2 });
+      expect(
+        await db
+          .select()
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.triggeringEventId, chat)),
+      ).toHaveLength(1);
+    } finally {
+      unregister();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("reopens after a removal failure and keeps the follow-up queued with a visible start error", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const unregister = registerSchedulerDueWorkJobs(db);
+    try {
+      const s = await scaffoldTask(db, { taskStatus: "completed", coordinatorState: "unknown" });
+      const runtimeId = await setupWithRuntime(db, s.accountId, s.coordinator.id, s.taskId);
+      const removal = await requestCheckoutRemoval(db, s.taskId, s.coordinator.id, runtimeId);
+      const error = "Checkout filesystem is unavailable";
+      await db
+        .update(agentDataRemovals)
+        .set({
+          lastError: error,
+          attemptedAt: sql`now()`,
+          retryAt: sql`now() + interval '1 hour'`,
+        })
+        .where(eq(agentDataRemovals.id, removal.id));
+      const text = "Keep this message after Start.";
+      const chat = await seedCoveringUserChat(db, s.taskId, text);
+      await db
+        .update(events)
+        .set({
+          payload: {
+            type: "UserChat",
+            userId: s.userId,
+            text,
+            followupIntent: { kind: "closed_success_followup", cycle: 1 },
+          },
+          followupRepairAt: new Date(),
+        })
+        .where(eq(events.id, chat));
+      await runDueWorkJobBatch(db, "followup-recovery");
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject({ phase: "execute", cycle: 2 });
+      const [wake] = await db
+        .select()
+        .from(taskEffects)
+        .where(and(eq(taskEffects.taskId, s.taskId), eq(taskEffects.effectKind, "runtime_wake")));
+      await runEffectSweep(db, {
+        effectIds: [must(wake, "follow-up wake").id],
+        kinds: ["runtime_wake"],
+      });
+      const [failed] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+      expect(failed).toMatchObject({
+        errorType: "spawn_failed",
+        lastErrorProviderCode: "agent_data_removal_failed",
+        lastErrorMessage: error,
+      });
+      const input = () =>
+        db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.triggeringEventId, chat));
+      const [waiting] = await input();
+      expect(waiting).toMatchObject({ deliveryAttemptId: null });
+      expect(waiting?.payload).toContain(text);
+      expect(await removalPending(db, runtimeId, s.coordinator.id)).toMatchObject({
+        id: removal.id,
+      });
+      await settleAgentDataRemoval(db, removal, { done: true });
+      await runDueWorkJobBatch(db, "followup-recovery");
+      expect(await input()).toHaveLength(1);
+    } finally {
+      unregister();
       await destroyTestDatabase(pglite);
     }
   });
@@ -2552,12 +2654,19 @@ describe("reopenCompletedTaskForAgent", () => {
     return { s, chat, cleanups, continuation, drain, settleAllBut, runFollowup };
   }
 
-  it("cleans up 285 agents once per cycle and reopens after the last cleanup", async () => {
+  it("cleans up 285 agents once per cycle and reopens after the coordinator removal", async () => {
     const { db, pglite } = await createTestDatabase();
     const unregister = registerSchedulerDueWorkJobs(db);
     try {
       const { s, cleanups, continuation, drain, settleAllBut, runFollowup } =
         await closeWithTeardownTail(db, { owners: 285, firstId: 10_001 });
+      const [coord] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+      const removal = await requestCheckoutRemoval(
+        db,
+        s.taskId,
+        s.coordinator.id,
+        must(coord?.runtimeId, "coordinator runtime"),
+      );
       const tail = await drain(1);
       const targets = (await cleanups(1)).map((row) => row.target);
       expect(targets).toHaveLength(285);
@@ -2592,6 +2701,7 @@ describe("reopenCompletedTaskForAgent", () => {
       expect(await runFollowup()).toEqual({ inputs: [], wakes: [] });
       expect(await resolveTaskState(db, s.taskId)).toMatchObject({ phase: "closed", cycle: 1 });
       await db.update(taskEffects).set({ state: "succeeded" }).where(eq(taskEffects.id, last.id));
+      await settleAgentDataRemoval(db, removal, { done: true });
       const reopened = await runFollowup();
       expect(reopened.inputs).toHaveLength(1);
       expect(reopened.wakes).toHaveLength(1);
@@ -2626,6 +2736,14 @@ describe("reopenCompletedTaskForAgent", () => {
         firstId: 2_147_483_400,
         mode: "conversation",
       });
+      const [coord] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+      const removal = await requestCheckoutRemoval(
+        db,
+        s.taskId,
+        s.coordinator.id,
+        must(coord?.runtimeId, "coordinator runtime"),
+        "agent",
+      );
       const closed = must(await resolveTaskState(db, s.taskId), "closed state");
       const [projection] = await db
         .select()
@@ -2664,6 +2782,7 @@ describe("reopenCompletedTaskForAgent", () => {
         .update(taskEffects)
         .set({ state: "succeeded" })
         .where(eq(taskEffects.id, pending.id));
+      await settleAgentDataRemoval(db, removal, { done: true });
       const reopened = await runFollowup();
       expect(reopened.inputs).toHaveLength(1);
       expect(reopened.wakes).toHaveLength(1);

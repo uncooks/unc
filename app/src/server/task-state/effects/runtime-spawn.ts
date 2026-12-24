@@ -1825,22 +1825,10 @@ async function handleRuntimeStartAttempt(
             ),
           )
           .limit(1);
-        const [cleanup] = await db
-          .select({ id: taskEffects.id })
-          .from(taskEffects)
-          .where(
-            and(
-              eq(taskEffects.taskId, attempt.taskId),
-              eq(taskEffects.effectKind, "worktree_cleanup"),
-              eq(taskEffects.target, String(attempt.agentId)),
-              inArray(taskEffects.state, ["pending", "leased", "ambiguous"]),
-            ),
-          )
-          .limit(1);
-        if (push || cleanup)
+        if (push)
           return {
             outcome: "waiting",
-            reason: "Code target reopen waits for push and worktree cleanup",
+            reason: "Code target reopen waits for a push already in progress",
           };
       }
       if (!preflight?.connected) {

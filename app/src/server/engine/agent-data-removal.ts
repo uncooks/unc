@@ -10,8 +10,17 @@ import type { Tx } from "@/server/task-state/tx";
 type RemovalRow = typeof agentDataRemovals.$inferSelect;
 type RemovalRequest = Pick<RemovalRow, "agentId" | "runtimeId" | "scope">;
 const REMOVAL_PRIORITY_INTERVAL_SECONDS = 60;
+export const REMOVAL_FORK_HOLD_MS = 15 * 60_000;
+
 export const AGENT_DATA_REMOVAL_FAILURE_CODE = "agent_data_removal_failed";
 export const REMOVAL_WAIT_MESSAGE = "Agent data removal is pending; try again";
+export const DOCUMENT_REPAIR_REMOVAL_WAIT =
+  "Post-merge document repair waits for agent data removal";
+const REMOVAL_RECHECK_MIN_MS = 60_000;
+
+export function nextRemovalRecheckAt(now: Date, until: Date): Date {
+  return new Date(Math.max(now.getTime() + REMOVAL_RECHECK_MIN_MS, until.getTime()));
+}
 
 export class AgentDataRemovalPendingError extends CommandNotDispatchedError {
   constructor(lastError: string | null) {
@@ -70,8 +79,10 @@ export function noAgentDataRemovalSql(
       AND ${agentDataRemovals.agentId} = ${agentId})`;
 }
 
-// oxlint-disable-next-line typescript/no-restricted-types -- Accepts a caught exception from local or relayed dispatch.
-export function isAgentDataRemovalPendingError(error: unknown): error is Error {
+export function isAgentDataRemovalPendingError(
+  // oxlint-disable-next-line typescript/no-restricted-types -- Accepts a caught exception from local or relayed dispatch.
+  error: unknown,
+): error is AgentDataRemovalPendingError {
   return (
     error instanceof AgentDataRemovalPendingError ||
     (error instanceof Error && error.name === "AgentDataRemovalPendingError")

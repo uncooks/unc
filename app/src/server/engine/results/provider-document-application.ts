@@ -1,3 +1,9 @@
+import {
+  DOCUMENT_REPAIR_REMOVAL_WAIT,
+  nextRemovalRecheckAt,
+  removalPending,
+} from "@/server/engine/agent-data-removal";
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { armResultAcceptOutcomeNotice } from "@/server/engine/result-accept-outcome-notice";
 import type { ResultReviewAbandonmentCode } from "@/server/db/schema";
 import { authorizeCollabParentPublication } from "./collab-parent-authority";
@@ -2463,6 +2469,37 @@ export async function transitionRecordedResultDocumentRepair(
       return { outcome: "repository_refused", reason: error.message } as const;
     throw error;
   });
+  if (reopened.outcome === "blocked_pending_disposition" && reopened.removalWait) {
+    const scheduled = await settleEffectOwnerMutation(db, effect, async (tx) => {
+      // Hold the agent through the rearm so a concurrent removal completion
+      // either wakes this effect or has already taken away the dependency.
+      const [owner] = await tx
+        .select({ runtimeId: agents.runtimeId })
+        .from(agents)
+        .where(and(eq(agents.taskId, payload.taskId), eq(agents.id, coordinator.id)))
+        .for("update");
+      const row = owner?.runtimeId
+        ? await removalPending(tx, owner.runtimeId, coordinator.id)
+        : undefined;
+      const active = await lockActiveEffectLeaseForCommit(tx, { id: effect.id, leaseToken });
+      if (active.outcome !== "applied") return { outcome: "lost_lease" };
+      const now = await dueWorkTime(tx);
+      const [rearmed] = await rearmEffect(tx, effect.id, {
+        availableAt: row ? nextRemovalRecheckAt(now, row.retryAt) : now,
+        predicate: eq(taskEffects.leaseToken, leaseToken),
+        changes: {
+          attempts: sql`greatest(0, ${taskEffects.attempts} - 1)`,
+          lastError: row
+            ? row.lastError
+              ? `${DOCUMENT_REPAIR_REMOVAL_WAIT}: ${row.lastError}`
+              : DOCUMENT_REPAIR_REMOVAL_WAIT
+            : null,
+        },
+      });
+      return { outcome: rearmed ? "applied" : "lost_lease", effect: rearmed };
+    });
+    return { outcome: scheduled.outcome === "applied" ? "retry_scheduled" : "lost_lease" };
+  }
   if (reopened.outcome === "repository_refused") {
     const scheduled = await settleEffectOwnerMutation(db, effect, async (tx) => {
       const active = await lockActiveEffectLeaseForCommit(tx, { id: effect.id, leaseToken });
@@ -2490,7 +2527,7 @@ export async function transitionRecordedResultDocumentRepair(
       reopened.outcome === "already_open"
         ? "post-merge document repair found an unowned follow-up cycle"
         : reopened.outcome === "blocked_pending_disposition"
-          ? "post-merge document repair is waiting for task cleanup"
+          ? "post-merge document repair is waiting for the task to finish closing"
           : "post-merge document repair task is not reopenable",
   };
 }

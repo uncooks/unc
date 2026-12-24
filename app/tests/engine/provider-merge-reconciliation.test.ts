@@ -1,3 +1,7 @@
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { agentDataRemovals } from "@/server/db/schema";
+import { requestAgentDataRemoval, removalPending } from "@/server/engine/agent-data-removal";
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
 import type { Tx } from "@/server/task-state/tx";
 import { handleRepositoryLineageProbe } from "@/server/engine/results/repository-lineage-probe";
@@ -1132,7 +1136,22 @@ function memberMergeInput(f: Awaited<ReturnType<typeof seedPublishedResult>>, co
  * record a post-merge repair. The task is closed and ready for a follow-up
  * reopen; the repair effect has run once and holds a stale lease.
  */
-async function seedRecordedPostmergeRepair(db: AppDb) {
+async function requestDocumentRepairCheckoutRemoval(db: AppDb, taskId: string, agentId: number) {
+  const runtimeId = await db.transaction(async (tx) => {
+    await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, taskId)).for(TASK_ROW_LOCK);
+    const [agent] = await tx
+      .select({ runtimeId: agents.runtimeId })
+      .from(agents)
+      .where(eq(agents.id, agentId))
+      .for("update");
+    const runtimeId = must(agent?.runtimeId, "document repair runtime");
+    await requestAgentDataRemoval(tx, [{ agentId, runtimeId, scope: "checkout" }]);
+    return runtimeId;
+  });
+  return must(await removalPending(db, runtimeId, agentId), "document repair checkout removal");
+}
+
+async function seedRecordedPostmergeRepair(db: AppDb, removalError?: string) {
   const f = await seedPublishedResultWithNativeUpdateProposal(db, 23);
   const { base, proposal } = f.source;
   const merged = {
@@ -1200,17 +1219,23 @@ async function seedRecordedPostmergeRepair(db: AppDb) {
       (event) => event.eventType === "ResultDocumentApplicationStarted",
     ),
   ).toHaveLength(1);
+  const removal = await requestDocumentRepairCheckoutRemoval(
+    db,
+    f.seeded.taskId,
+    f.seeded.coordinator.id,
+  );
+  if (removalError) {
+    await db
+      .update(agentDataRemovals)
+      .set({
+        lastError: removalError,
+        attemptedAt: sql`now()`,
+        retryAt: sql`now() + interval '1 hour'`,
+      })
+      .where(eq(agentDataRemovals.id, removal.id));
+  }
   const [effect] = await claimEffects(db, { kinds: ["result_document_apply"], limit: 1 });
   if (!effect) throw new Error("repair-owned document application effect missing");
-  await expect(handleResultDocumentApplyEffect(db, effect)).resolves.toMatchObject({
-    outcome: "retryable",
-  });
-  expect(
-    await db
-      .select({ state: documentProposals.state })
-      .from(documentProposals)
-      .where(eq(documentProposals.id, proposal.id)),
-  ).toEqual([{ state: "conflicted" }]);
   expect(
     await db
       .select({ state: resultAttempts.state })
@@ -1271,20 +1296,31 @@ async function seedRecordedPostmergeRepair(db: AppDb) {
     .set({ acceptedHeadSha: f.submittedHeadSha })
     .where(eq(resultReviews.id, review.id));
 
-  const [closedCoordinator] = await db
-    .select()
-    .from(agents)
-    .where(eq(agents.id, f.seeded.coordinator.id));
-  if (!closedCoordinator?.runtimeId) throw new Error("closed coordinator runtime missing");
-  await db
-    .update(taskEffects)
-    .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
-    .where(
-      and(
-        eq(taskEffects.taskId, f.seeded.taskId),
-        inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
-      ),
-    );
+  await expect(handleResultDocumentApplyEffect(db, effect)).resolves.toMatchObject({
+    outcome: "retry_scheduled",
+  });
+  expect(
+    await db
+      .select({ state: documentProposals.state })
+      .from(documentProposals)
+      .where(eq(documentProposals.id, proposal.id)),
+  ).toEqual([{ state: "conflicted" }]);
+  const [deferred] = await db.select().from(taskEffects).where(eq(taskEffects.id, effect.id));
+  expect(deferred).toMatchObject({
+    state: "pending",
+    retryAttempts: 0,
+    attempts: effect.attempts - 1,
+    lastError: expect.stringContaining(removalError ?? "waits for agent data removal"),
+  });
+  expect(
+    await db.select().from(taskStates).where(eq(taskStates.taskId, f.seeded.taskId)),
+  ).toMatchObject([{ phase: "closed", cycle: 1 }]);
+  await settleAgentDataRemoval(db, removal, { done: true });
+  const [woken] = await db.select().from(taskEffects).where(eq(taskEffects.id, effect.id));
+  expect(must(woken, "woken document repair").availableAt.getTime()).toBeLessThan(
+    must(deferred, "deferred repair").availableAt.getTime(),
+  );
+  const closedCoordinator = { id: removal.agentId, runtimeId: removal.runtimeId };
   await db
     .update(agents)
     .set({ state: "unknown", runtimeId: null, pid: null, worktreePath: "" })
@@ -3355,16 +3391,17 @@ describe("provider receipt Result reconciliation", () => {
             rationale: "Exercise exact document base",
           },
         );
-        if (when === "before") await handleInboxPrEvent(db, f, terminal(f, "merged"));
+        if (when === "before") {
+          await handleInboxPrEvent(db, f, terminal(f, "merged"));
+          await requestDocumentRepairCheckoutRemoval(db, f.seeded.taskId, f.seeded.coordinator.id);
+        }
         const [effect] = await claimEffects(db, { kinds: ["result_document_apply"], limit: 1 });
         if (!effect) throw new Error("Document repair effect missing");
-        await expect(handleResultDocumentApplyEffect(db, effect)).resolves.toMatchObject({
-          outcome: "retryable",
-          error:
-            when === "after"
-              ? "document proposal base is no longer current"
-              : "post-merge document repair is waiting for task cleanup",
-        });
+        await expect(handleResultDocumentApplyEffect(db, effect)).resolves.toMatchObject(
+          when === "after"
+            ? { outcome: "retryable", error: "document proposal base is no longer current" }
+            : { outcome: "retry_scheduled" },
+        );
         expect(
           (
             await db.select().from(documentProposals).where(eq(documentProposals.id, proposal.id))
@@ -10173,6 +10210,31 @@ describe("a provider merge settles the open Result of the cycle it closes", () =
       }
     },
   );
+
+  it("records the removal failure for document repair, then repairs as soon as removal is confirmed", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { f, effect, mergePullRequest } = await seedRecordedPostmergeRepair(
+        db,
+        "Checkout is locked by the filesystem",
+      );
+      const [leased] = await claimEffects(db, {
+        kinds: ["result_document_apply"],
+        effectIds: [effect.id],
+        limit: 1,
+      });
+      if (!leased) throw new Error("confirmed removal did not wake the repair");
+      await expect(handleResultDocumentApplyEffect(db, leased)).resolves.toEqual({
+        outcome: "settled",
+      });
+      expect(
+        await db.select().from(taskStates).where(eq(taskStates.taskId, f.seeded.taskId)),
+      ).toMatchObject([{ phase: "execute", cycle: 2 }]);
+      expect(mergePullRequest).toHaveBeenCalledOnce();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
 
   it("compensates a leased post-merge repair whose Result a follow-up reopen cancelled", async () => {
     const { db, pglite } = await createTestDatabase();

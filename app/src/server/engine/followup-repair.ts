@@ -1,3 +1,5 @@
+import { nextRemovalRecheckAt } from "@/server/engine/agent-data-removal";
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import type { AppDb } from "@/server/db/client";
 import { events, pendingAgentInputs, projects, taskStates, tasks, users } from "@/server/db/schema";
 import { readCodeTargetRecoveryClosedOwner } from "@/server/engine/code-target-launch";
@@ -15,7 +17,8 @@ export type SuccessfulFollowupRepairResult =
   | "recovered"
   | "already_converged"
   | "retryable_pending_disposition"
-  | "refused";
+  | "refused"
+  | { next: Date; preserveRetry: true };
 
 type FollowupSource = Extract<(typeof events.$inferSelect)["payload"], { type: "UserChat" }>;
 
@@ -23,6 +26,7 @@ type FollowupSource = Extract<(typeof events.$inferSelect)["payload"], { type: "
 export async function recoverSuccessfulFollowupInput(
   db: AppDb,
   eventId: string,
+  now?: Date,
 ): Promise<SuccessfulFollowupRepairResult> {
   const [snapshot] = await db
     .select({ event: events, task: tasks, project: projects, state: taskStates })
@@ -96,7 +100,14 @@ export async function recoverSuccessfulFollowupInput(
     },
   );
   const outcome = reopened.outcome;
-  if (outcome === "blocked_pending_disposition") return "retryable_pending_disposition";
+  if (outcome === "blocked_pending_disposition") {
+    if (reopened.removalWait)
+      return {
+        next: nextRemovalRecheckAt(await dueWorkTime(db, now), reopened.removalWait.until),
+        preserveRetry: true,
+      };
+    return "retryable_pending_disposition";
+  }
   if (outcome === "not_reopenable") return "refused";
   if (pending) {
     await db
@@ -117,7 +128,7 @@ export async function recoverSuccessfulFollowupInput(
   return inserted ? "recovered" : "already_converged";
 }
 
-/** Scheduler repair for source events waiting on terminal cleanup or a concurrent reopen. */
+/** Scheduler repair for source events waiting on agent data removal or a concurrent reopen. */
 export async function sweepSuccessfulFollowupInputs(db: AppDb): Promise<void> {
   const candidates = await db
     .select({ id: events.id })
