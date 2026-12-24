@@ -1791,7 +1791,7 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
     use unc_runtime::adapter::claude_jsonl::jsonl_path_for;
     use unc_runtime::repo::{self, RepoBinding, RepoStore};
     use unc_runtime::safe_remove::PinnedRoot;
-    use unc_runtime::types::{ForkSource, RetainedEntry};
+    use unc_runtime::types::ForkSource;
 
     // Isolate the process-wide transcript lookup from parallel test runtimes.
     const CHILD: &str = "UNC_V35_UPGRADE_TEST_CHILD";
@@ -1909,21 +1909,6 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
         )
         .await
         .unwrap();
-    let page = engine
-        .handle_command(Command::ListRetainedMetadata {
-            page_size: 16,
-            cursor: None,
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    let retained: Vec<RetainedEntry> = serde_json::from_value(page["entries"].clone()).unwrap();
-    assert!(retained.iter().any(|entry| matches!(entry,
-        RetainedEntry::Workspace { agent_id, execution_generation: Some(1), spawn_incarnation_id: Some(incarnation), path, .. }
-        if agent_id == &source.0 && *incarnation == legacy_incarnation
-            && std::path::Path::new(path) == legacy_cwd.as_path()
-    )), "the upgraded runtime must load the exact parked v35 execution: {retained:?}");
-
     // Start the collider first, at the same branch name, so it cannot depend
     // on a live handle to protect the recovered store.
     let mut signals = engine.subscribe_signals();
@@ -2102,35 +2087,14 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
     })
     .await
     .expect("resumed source parked");
-    let remove = |url: &str| Command::RemoveWorktree {
-        repo_url: Some(url.into()),
-        verified_owner: Some(repo_owner::local()),
-        worktree_path: legacy_cwd.to_str().unwrap().into(),
-        expected_agent_id: Some(source.clone()),
-        expected_execution_generation: Some(generation),
-        expected_spawn_incarnation_id: Some(resumed_incarnation),
-    };
-    let raw = serde_json::from_value(json!({
-        "type": "RemoveWorktree",
-        "repoUrl": url_a,
-        "verifiedOwner": repo_owner::local(),
-        "worktreePath": legacy_cwd,
-        "expectedAgentId": source.0,
-        "expectedExecutionGeneration": generation,
-        "expectedSpawnIncarnationId": resumed_incarnation,
-    }))
-    .unwrap();
-    let rejection = unc_runtime::wire::wire_command_to_command(raw)
-        .expect_err("the local fixture binding must never be accepted on the wire");
-    assert!(
-        rejection.contains("invalid git repository route"),
-        "{rejection}"
-    );
-
-    engine
-        .handle_command(remove(url_a))
+    let answer = engine
+        .handle_command(Command::RemoveCheckout {
+            agent_id: source.clone(),
+        })
         .await
-        .expect("exact legacy checkout cleanup");
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer["done"], true, "{answer}");
     assert!(!legacy_cwd.exists());
     assert!(
         source_jsonl.is_file(),
@@ -2336,78 +2300,6 @@ async fn review_fences_live_and_parked_checkout_identity_even_at_the_same_commit
     assert!(matches!(result, Signal::SpawnFailed { .. }), "{result:?}");
     assert!(!other_path.parent().unwrap().join(&id.0).exists());
     assert_eq!(fs::read(path.join("notes")).unwrap(), b"keep");
-}
-
-#[tokio::test]
-async fn review_proof_survives_session_purge_but_not_exact_worktree_removal() {
-    let origin = tempfile::tempdir().unwrap();
-    init_repo(origin.path());
-    let url = origin.path().to_str().unwrap();
-    git_output(origin.path(), &["branch", "release"]);
-    let sha = git_head(origin.path());
-    let repos = tempfile::tempdir().unwrap();
-    let engine = durable_engine(repos.path()).await;
-    let mut signals = engine.subscribe_signals();
-    let id = AgentId::new("review-cleanup");
-    let start = |n| review_spawn_command(&id, url, &sha, n, uuid::Uuid::from_u128(n.into()), None);
-    let path = checkout_path(&spawn_outcome(&engine, &mut signals, start(1)).await);
-    stop_keep_worktree(&engine, &mut signals, &id).await;
-    fs::write(path.join("notes"), "keep").unwrap();
-    engine
-        .handle_command(Command::PurgeAgentSession {
-            agent_id: id.clone(),
-            repo_url: Some(url.into()),
-            verified_owner: Some(repo_owner::local()),
-            task_id: "1".into(),
-            expected_execution_generation: 1,
-            expected_spawn_incarnation_id: uuid::Uuid::from_u128(1),
-            worktree_path: Some(path.to_str().unwrap().into()),
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        checkout_path(&spawn_outcome(&engine, &mut signals, start(2)).await),
-        path
-    );
-    assert_eq!(fs::read(path.join("notes")).unwrap(), b"keep");
-    engine
-        .handle_command(Command::StopAgent {
-            agent_id: id.clone(),
-            reason: None,
-            keep_worktree: false,
-            expected_execution_generation: Some(2),
-            expected_spawn_incarnation_id: Some(uuid::Uuid::from_u128(2)),
-        })
-        .await
-        .unwrap();
-    assert!(!path.exists());
-    assert_eq!(
-        checkout_path(&spawn_outcome(&engine, &mut signals, start(3)).await),
-        path
-    );
-    stop_keep_worktree(&engine, &mut signals, &id).await;
-    let remove = Command::RemoveWorktree {
-        repo_url: Some(url.into()),
-        verified_owner: Some(repo_owner::local()),
-        worktree_path: path.to_str().unwrap().into(),
-        expected_agent_id: Some(id.clone()),
-        expected_execution_generation: Some(3),
-        expected_spawn_incarnation_id: Some(uuid::Uuid::from_u128(3)),
-    };
-    engine.handle_command(remove.clone()).await.unwrap();
-    assert!(!path.exists());
-    assert_eq!(
-        checkout_path(&spawn_outcome(&engine, &mut signals, start(4)).await),
-        path
-    );
-    stop_keep_worktree(&engine, &mut signals, &id).await;
-    fs::write(path.join("notes"), "replacement").unwrap();
-    let _ = engine.handle_command(remove).await;
-    assert_eq!(
-        checkout_path(&spawn_outcome(&engine, &mut signals, start(5)).await),
-        path
-    );
-    assert_eq!(fs::read(path.join("notes")).unwrap(), b"replacement");
 }
 
 /// An old store without an owner record, plus hand-made worktrees wherever an

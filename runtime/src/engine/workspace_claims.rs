@@ -250,28 +250,6 @@ impl RuntimeEngine {
         .await
     }
 
-    #[cfg(test)]
-    pub(super) async fn ensure_workspace_idle(
-        &self,
-        keys: WorkspaceClaimKeys,
-        operation: &'static str,
-    ) -> Result<()> {
-        self.admit_workspace_removal(keys, operation, false, None)
-            .await
-            .map(|_| ())
-    }
-
-    pub(super) async fn claim_workspace_removal(
-        &self,
-        keys: WorkspaceClaimKeys,
-        operation: &'static str,
-    ) -> Result<Arc<WorkspaceClaimLease>> {
-        Ok(self
-            .admit_workspace_removal(keys, operation, true, None)
-            .await?
-            .expect("removal admission installs a lease"))
-    }
-
     pub(super) async fn claim_agent_checkout_removal(
         &self,
         keys: WorkspaceClaimKeys,

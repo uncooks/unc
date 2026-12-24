@@ -17,7 +17,6 @@ pub mod messages;
 mod model_resolution_tests;
 pub mod process_tree;
 pub(super) mod repo_preparation;
-mod retention;
 mod review;
 #[cfg(test)]
 mod review_tests;
@@ -105,14 +104,6 @@ const CLEAN_WORKTREE_MAX_TIMEOUT_SECS: u64 = 300;
 /// letting the spawn proceed then would put an agent in a directory a live
 /// command is still deleting from.
 const CLEAN_WORKTREE_CANCEL_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a `Completed` worktree cleanup record keeps turning a replay of its
-/// exact RemoveWorktree into a no-op. The control plane gives up a failing
-/// runtime effect within a day and re-checks the agent row before each
-/// dispatch, so a week is far past the last replay it can send.
-const COMPLETED_WORKTREE_CLEANUP_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// Least time between two prunes of expired `Completed` records while the
-/// runtime runs; startup always prunes.
-const COMPLETED_WORKTREE_CLEANUP_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub(crate) const STOP_AGENT_COMPLETION_TIMEOUT: Duration = Duration::from_secs(90);
 const _: () = assert!(
     crate::snapshot::FINAL_SNAPSHOT_CAPTURE_BUDGET.as_nanos()
@@ -2196,12 +2187,6 @@ pub struct RuntimeEngine {
     /// Canonical cwd used to key adapter transcript stores. Retained after
     /// StopAgent so export/purge never reconstruct it from a stale root name.
     workspace_identities: Arc<RwLock<HashMap<AgentId, WorkspaceIdentity>>>,
-    /// Durable, exact command evidence for worktree cleanup that has crossed
-    /// the point where the worktree itself no longer proves ownership.
-    worktree_cleanups:
-        Arc<RwLock<HashMap<CleanupExecutionKey, crate::ws_client::WorktreeCleanupRecord>>>,
-    /// When expired `Completed` cleanup records were last pruned.
-    worktree_cleanups_pruned_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     #[cfg(test)]
     service_phase_gate: Arc<std::sync::Mutex<Option<ServicePhaseGate>>>,
     #[cfg(test)]
@@ -2217,8 +2202,6 @@ pub struct RuntimeEngine {
     #[cfg(test)]
     predecessor_stop_gate: AgentDelayGate,
     #[cfg(test)]
-    cleanup_unlink_gate: Arc<std::sync::Mutex<Option<Arc<crate::blocking::DelayGate>>>>,
-    #[cfg(test)]
     cleanup_artifact_gate: Arc<std::sync::Mutex<Option<Arc<crate::blocking::DelayGate>>>>,
     #[cfg(test)]
     spawn_phase_gate: Arc<std::sync::Mutex<Option<SpawnPhaseGate>>>,
@@ -2232,8 +2215,6 @@ pub struct RuntimeEngine {
     linked_store_lock_blocked: Arc<[tokio::sync::Notify; 2]>,
     #[cfg(test)]
     prewarm_mock: bool,
-    #[cfg(test)]
-    pub(crate) fail_next_remove_worktree_artifact_cleanup: Arc<AtomicBool>,
     /// Report this directory as foreign-owned from every ownership scan: a
     /// non-root test cannot create a directory owned by another uid.
     #[cfg(test)]
@@ -2259,13 +2240,11 @@ pub struct RuntimeEngine {
 
 /// One in-flight `CleanWorktree`.
 ///
-/// A cleanup is always the loser: `SpawnAgent` and `RemoveWorktree` cancel it
+/// A cleanup is always the loser: Launch and removal cancel it
 /// and wait for the reap, because a half-cleaned tree is only missing build
 /// artifacts while a command deleting files under a starting agent is a
 /// corrupted workspace.
 struct CleanReservation {
-    generation: u64,
-    path: std::path::PathBuf,
     /// Process-group id of the `sh -c` child (== pid, it is `setsid`'d).
     pgid: i32,
     /// Set by a canceller before it kills the group, so the cleanup task
@@ -2289,7 +2268,6 @@ struct CleanupRoots {
     #[cfg(all(test, target_os = "linux"))]
     inject_checkout_exdev: bool,
     #[cfg(test)]
-    fail_after_checkpoint: Arc<AtomicBool>,
     #[cfg(test)]
     fail_after_unlink: Arc<AtomicBool>,
     signals: Option<SignalSender>,
@@ -2421,7 +2399,6 @@ impl CleanupRoots {
         Ok(Self {
             repo_locks: Arc::new(RepoLockMap::new()),
             #[cfg(test)]
-            fail_after_checkpoint: Arc::default(),
             #[cfg(all(test, target_os = "linux"))]
             isolated_checkout_stage: false,
             #[cfg(all(test, target_os = "linux"))]
@@ -3696,8 +3673,6 @@ impl RuntimeEngine {
             // the runtime does not advertise `opencode-auth-v1`.
             opencode_auth: crate::adapter::OpencodeAuthState::new(None),
             workspace_identities: Arc::new(RwLock::new(HashMap::new())),
-            worktree_cleanups: Arc::new(RwLock::new(HashMap::new())),
-            worktree_cleanups_pruned_at: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             status_probe_gate: Default::default(),
             #[cfg(test)]
@@ -3713,8 +3688,6 @@ impl RuntimeEngine {
             #[cfg(test)]
             service_phase_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
-            cleanup_unlink_gate: Arc::new(std::sync::Mutex::new(None)),
-            #[cfg(test)]
             cleanup_artifact_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             spawn_phase_gate: Arc::new(std::sync::Mutex::new(None)),
@@ -3728,8 +3701,6 @@ impl RuntimeEngine {
             linked_store_lock_blocked: Arc::default(),
             #[cfg(test)]
             prewarm_mock: false,
-            #[cfg(test)]
-            fail_next_remove_worktree_artifact_cleanup: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             force_foreign_dir: Arc::new(std::sync::Mutex::new(None)),
         }
@@ -5046,45 +5017,6 @@ impl RuntimeEngine {
         Ok(changed)
     }
 
-    /// Make the agent dir above `<agent>/scratch` searchable again before
-    /// RemoveWorktree observes the scratch tree. A container that bound the
-    /// agent dir can leave it `0700` under its own uid (or the agent can
-    /// `chmod 000` it), and then the scratch dir's identity, which the owner
-    /// checks rest on, cannot be read at all. Only a dir no live, spawning or
-    /// deferred execution uses is touched. When it cannot be unblocked the removal is
-    /// refused as [`RuntimeError::CleanupPermissionDenied`].
-    async fn unblock_scratch_parent(
-        &self,
-        agents_root: &crate::safe_remove::PinnedRoot,
-        relative: &std::path::Path,
-    ) -> Result<()> {
-        let probe_root = agents_root.clone();
-        let probe = relative.to_path_buf();
-        let denied = blocking_phase(move || {
-            Ok(probe_root
-                .directory_identity(&probe)
-                .err()
-                .filter(|error| error.kind() == std::io::ErrorKind::PermissionDenied))
-        })
-        .await?;
-        let Some(denied) = denied else {
-            return Ok(());
-        };
-        let boundary = reclaim_boundary(true, relative);
-        let Some(owner) = boundary.to_str().map(str::to_owned) else {
-            return Ok(());
-        };
-        match self
-            .unblock_agent_trees(&owner, &[(agents_root.clone(), boundary)])
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(blocked) => Err(RuntimeError::CleanupPermissionDenied(format!(
-                "RemoveWorktree workspace identity check failed: {denied}; {blocked}"
-            ))),
-        }
-    }
-
     /// The first directory in `targets` owned by another uid, described.
     async fn first_foreign_dir(
         &self,
@@ -5326,16 +5258,6 @@ impl RuntimeEngine {
             .cloned()
     }
 
-    #[cfg(test)]
-    async fn exited_export_metadata(
-        &self,
-        agent_id: &AgentId,
-        roots: &CleanupRoots,
-    ) -> Result<ExitedSessionMetadata> {
-        self.export_metadata_for_session(agent_id, roots, None)
-            .await
-    }
-
     async fn export_metadata_for_session(
         &self,
         agent_id: &AgentId,
@@ -5508,144 +5430,6 @@ impl RuntimeEngine {
             .with_codex_fork_read(Some(self.begin_fork_read(source).unwrap()))
     }
 
-    fn worktree_cleanup_key(
-        record: &crate::ws_client::WorktreeCleanupRecord,
-    ) -> CleanupExecutionKey {
-        CleanupExecutionKey {
-            agent_id: AgentId::new(record.agent_id.clone()),
-            execution_generation: Some(record.execution_generation),
-            spawn_incarnation_id: Some(record.spawn_incarnation_id),
-        }
-    }
-
-    /// Delete `Completed` cleanup records older than
-    /// [`COMPLETED_WORKTREE_CLEANUP_RETENTION`] from the store and from
-    /// `worktree_cleanups`. `force` skips the hourly gate (startup). A failure
-    /// only logs: an expired record that survives costs disk, not safety.
-    async fn prune_completed_worktree_cleanups(
-        &self,
-        store: &crate::ws_client::DurableSignalStore,
-        force: bool,
-    ) {
-        {
-            let mut pruned_at = self
-                .worktree_cleanups_pruned_at
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let now = std::time::Instant::now();
-            if !force
-                && pruned_at.is_some_and(|last| {
-                    now.duration_since(last) < COMPLETED_WORKTREE_CLEANUP_PRUNE_INTERVAL
-                })
-            {
-                return;
-            }
-            *pruned_at = Some(now);
-        }
-        let Some(cutoff) = SystemTime::now().checked_sub(COMPLETED_WORKTREE_CLEANUP_RETENTION)
-        else {
-            return;
-        };
-        let expired = match store.prune_completed_worktree_cleanups(cutoff).await {
-            Ok(expired) => expired,
-            Err(error) => {
-                tracing::warn!("pruning completed worktree cleanup records failed: {error}");
-                return;
-            }
-        };
-        if expired.is_empty() {
-            return;
-        }
-        let mut worktree_cleanups = self.worktree_cleanups.write().await;
-        for record in &expired {
-            let key = Self::worktree_cleanup_key(record);
-            if worktree_cleanups.get(&key) == Some(record) {
-                worktree_cleanups.remove(&key);
-            }
-        }
-        tracing::info!(
-            count = expired.len(),
-            "pruned expired completed worktree cleanup records"
-        );
-    }
-
-    async fn check_removal_receipt(
-        &self,
-        roots: &CleanupRoots,
-        record: &crate::ws_client::WorktreeCleanupRecord,
-        relative: &std::path::Path,
-        scratch: bool,
-        binding: Option<&repo::RepoBinding>,
-    ) -> Result<()> {
-        use crate::ws_client::WorktreeCleanupPhase;
-        let scratch_alias = binding.is_none()
-            && is_scratch_alias(record, scratch, relative)
-            && matches!(
-                record.phase,
-                WorktreeCleanupPhase::WorktreeRemoved | WorktreeCleanupPhase::Completed
-            );
-        if (!scratch_alias
-            && (record.agent_scratch != scratch
-                || record.worktree_relative.as_str() != relative.as_os_str()))
-            || !cleanup_record_roots_match(&roots.agents, &roots.runtime_private, record).await?
-        {
-            return Err(RuntimeError::Other(
-                "RemoveWorktree cleanup receipt identity mismatch".into(),
-            ));
-        }
-        if let Some((binding, proof)) = binding.zip(record.repo_fingerprint) {
-            workspace_removal::check_repo_fingerprint(binding, proof)?;
-        }
-        Ok(())
-    }
-
-    async fn persist_worktree_cleanup(
-        &self,
-        record: crate::ws_client::WorktreeCleanupRecord,
-    ) -> Result<()> {
-        if let Some(store) = self.durable_store.read().await.clone() {
-            store
-                .upsert_worktree_cleanup(record.clone())
-                .await
-                .map_err(|error| {
-                    RuntimeError::Other(format!(
-                        "RemoveWorktree cleanup evidence persistence failed: {error}"
-                    ))
-                })?;
-        }
-        self.worktree_cleanups
-            .write()
-            .await
-            .insert(Self::worktree_cleanup_key(&record), record);
-        Ok(())
-    }
-
-    /// Rebuild `workspace_identities` from the durable exited-agent records.
-    ///
-    /// `workspace_identities` is the canonical workspace path of each agent's
-    /// last physical workspace, for workspace ownership and cleanup. Session
-    /// commands use independent exact cwd evidence for transcript stores.
-    /// Spawn fills this cache, and it is process
-    /// memory, so a restart empties it. `ExitedAgentRecord` carries the
-    /// worktree as a root-relative path, and a KEPT worktree sits at `Retained`
-    /// until something removes the tree, so the record survives the restarts
-    /// that would otherwise lose the path.
-    ///
-    /// A record is admitted only when it still describes what is on disk:
-    ///
-    /// * **The directory must still be the exact inode the record named.** The
-    ///   exit stamped `target_device`/`target_inode` through
-    ///   `directory_identity`, so a tree removed and recreated at the same
-    ///   relative path is a different inode and recovers nothing. A record that
-    ///   predates those fields carries `0/0` and is refused for the same reason.
-    /// * **One execution per agent, chosen by evidence rather than by readdir
-    ///   order.** Records are named per `(agent, generation, incarnation)`, so
-    ///   one agent can have several. `(generation, ordinal)` orders them; the
-    ///   outbox ordinal orders exits inside one generation. Two records that
-    ///   tie there and disagree on the incarnation install nothing.
-    ///
-    /// Runs before any spawn can install an entry of its own, and skips any
-    /// record whose root identity no longer matches.
     async fn recover_workspace_identities(&self, records: &[crate::ws_client::ExitedAgentRecord]) {
         if records.is_empty() {
             return;
@@ -5850,13 +5634,6 @@ impl RuntimeEngine {
         store: Arc<crate::ws_client::DurableSignalStore>,
         sweep_exports: bool,
     ) -> std::io::Result<()> {
-        self.prune_completed_worktree_cleanups(&store, true).await;
-        let recovered_worktree_cleanups = store.pending_worktree_cleanups().await?;
-        let mut worktree_cleanups = self.worktree_cleanups.write().await;
-        for record in recovered_worktree_cleanups {
-            worktree_cleanups.insert(Self::worktree_cleanup_key(&record), record);
-        }
-        drop(worktree_cleanups);
         let recovered_exited = self
             .retire_replaced_exited_worktrees(&store, store.pending_exited_agents().await?)
             .await;
@@ -6608,7 +6385,7 @@ impl RuntimeEngine {
     /// the child to be reaped.
     ///
     /// Called before a `SpawnAgent` reserves the workspace and before a
-    /// `RemoveWorktree` deletes it. The cleanup always loses: it is disk
+    /// removal moves it. The cleanup always loses: it is disk
     /// hygiene, and a half-cleaned tree is only missing build artifacts, while
     /// an agent starting up in a directory something else is deleting from is a
     /// workspace nobody can reason about.
@@ -8785,16 +8562,7 @@ impl RuntimeEngine {
                 Ok(Some(result))
             }
             Command::ListAgentIds { after } => self.list_agent_ids(after).await,
-            Command::ListRetainedMetadata { page_size, cursor } => {
-                self.retained_metadata_page(page_size, cursor).await
-            }
             Command::PruneBranches { repos } => self.prune_branches(repos).await,
-            Command::ReconcileRetainedMetadata { entry, scope } => {
-                let engine = self.clone();
-                tokio::spawn(async move { engine.reconcile_retained(entry, scope).await })
-                    .await
-                    .map_err(|e| RuntimeError::Other(format!("retained cleanup failed: {e}")))?
-            }
             Command::ConfigureToolchains {
                 toolchains,
                 repo_retention_days,
@@ -8937,10 +8705,6 @@ impl RuntimeEngine {
                     }
                 })
             }
-            cmd @ Command::RemoveWorktree { .. } => {
-                self.run_workspace_cleanup(cmd, command_id.map(str::to_owned))
-                    .await
-            }
             Command::CleanWorktree {
                 worktree_path,
                 command,
@@ -8960,7 +8724,7 @@ impl RuntimeEngine {
                     .clone();
                 let pinned_worktrees = clean_roots.worktrees.clone();
                 let wt = std::path::PathBuf::from(&worktree_path);
-                // Confinement, identical to RemoveWorktree: strip the pinned
+                // Strip the pinned
                 // root, require the `<bucket>/<agent>` layout, then canonicalise
                 // and re-check so a symlink is judged on its target.
                 let relative = wt
@@ -9008,10 +8772,8 @@ impl RuntimeEngine {
                 };
                     Ok(canonical)
                 }).await?;
-                // The check RemoveWorktree does not need. A delete of the wrong
-                // directory still deletes a worktree; an arbitrary command in
-                // the wrong directory runs a project's shell wherever a stale
-                // path points. Worktree dirs are named by agent id
+                // Run the shell only in the requested agent's workspace.
+                // Worktree dirs are named by agent id
                 // (`repo::worktree_dir_for`), so the leaf IS the identity, and a
                 // command whose leaf disagrees with `expectedAgentId` is
                 // addressing a workspace it was not authorised for.
@@ -9033,8 +8795,7 @@ impl RuntimeEngine {
                 })
                 .await?
                 {
-                    // Already gone is a legitimate no-op, exactly as it is for
-                    // RemoveWorktree — there is nothing left to shrink.
+                    // There is nothing left to clean.
                     return Ok(None);
                 }
 
@@ -9155,8 +8916,6 @@ impl RuntimeEngine {
                     cleaning.insert(
                         expected_agent_id.clone(),
                         CleanReservation {
-                            generation: expected_execution_generation,
-                            path: canonical.clone(),
                             pgid: child_pgid,
                             cancelled: cancelled.clone(),
                             done: done.clone(),
@@ -9245,98 +9004,22 @@ impl RuntimeEngine {
                 );
                 Ok(None)
             }
-            Command::ListWorktrees {
-                repo_url,
-                verified_owner,
-                include_sizes,
-                page_size,
-                cursor,
-                check_paths,
-            } => {
-                if self.repos_dir.is_none() {
-                    return Err(RuntimeError::Other(
-                        "--repos-dir required for ListWorktrees".into(),
-                    ));
-                };
-                let binding = workspace_removal::verified_binding(repo_url, verified_owner)?;
-                let repo_store = self.repo_store()?.clone();
-                if let Some(paths) = check_paths {
-                    if binding.is_some() {
-                        return Err(RuntimeError::Other(
-                            "ListWorktrees exact path probes cannot be filtered".into(),
-                        ));
-                    }
-                    let roots = self.cleanup_roots.as_ref().ok_or_else(|| {
+            Command::ListWorktrees { check_paths } => {
+                let root = self
+                    .cleanup_roots
+                    .as_ref()
+                    .ok_or_else(|| {
                         RuntimeError::Other("ListWorktrees requires admitted repos root".into())
-                    })?;
-                    let root = roots.repos.clone();
-                    let agents_root = roots.agents.clone();
-                    let runtime_root = roots.runtime_private.clone();
-                    let (missing_paths, artifact_free_paths) =
-                        crate::blocking::run_blocking(move || {
-                            worktree::check_missing_worktree_paths(
-                                &root,
-                                &agents_root,
-                                &runtime_root,
-                                paths,
-                            )
-                        })
-                        .await
-                        .map_err(|e| {
-                            RuntimeError::Other(format!("ListWorktrees check panicked: {e}"))
-                        })?;
-                    return Ok(Some(serde_json::json!({
-                        "entries": [],
-                        "unparsed": [],
-                        "nextCursor": null,
-                        "missingPaths": missing_paths,
-                        "artifactFreePaths": artifact_free_paths,
-                    })));
-                }
-                let roots = self.cleanup_roots.as_ref().ok_or_else(|| {
-                    RuntimeError::Other("ListWorktrees requires admitted repos root".into())
-                })?;
-                let root = roots.worktrees.clone();
-                let agents_root = roots.agents.clone();
-                let guard = if let Some(binding) = binding.as_ref() {
-                    let bucket = repo_store.provisional(binding)?.bucket().to_owned();
-                    Some(self.repo_locks.acquire_normalized(&bucket).await)
-                } else {
-                    None
-                };
-
-                // With `include_sizes` the walk touches every file in every
-                // worktree — a large, purely blocking stat workload (~155s on
-                // a real host). Keep it off the async runtime so it can't
-                // stall other commands or the WS liveness ping, which would
-                // drop the connection and look like a runtime crash rather
-                // than a slow command. Cheap either way, so unconditional.
-                let listing = crate::blocking::run_blocking(move || {
-                    let _guard = guard;
-                    worktree::list_worktrees_for_store(
-                        &repo_store,
-                        &root,
-                        &agents_root,
-                        binding.as_ref(),
-                        include_sizes,
-                        page_size,
-                        cursor.as_deref(),
-                    )
+                    })?
+                    .repos
+                    .clone();
+                let missing_paths = blocking_phase(move || {
+                    Ok(worktree::check_missing_worktree_paths(&root, check_paths))
                 })
-                .await
-                .map_err(|e| RuntimeError::Other(format!("ListWorktrees walk panicked: {e}")))?
-                .map_err(RuntimeError::Other)?;
-
-                tracing::info!(
-                    entries = listing.entries.len(),
-                    unparsed = listing.unparsed.len(),
-                    include_sizes,
-                    "ListWorktrees: enumerated"
-                );
-                let value = serde_json::to_value(&listing).map_err(|e| {
-                    RuntimeError::Other(format!("ListWorktrees: serialise result: {e}"))
-                })?;
-                Ok(Some(value))
+                .await?;
+                Ok(Some(serde_json::json!({
+                    "missingPaths": missing_paths,
+                })))
             }
             Command::WorktreeStatus {
                 agent_id,
@@ -11189,641 +10872,6 @@ impl RuntimeEngine {
                         .into(),
                 ))
             }
-            cmd @ Command::PurgeAgentSession { .. } => {
-                self.run_workspace_cleanup(cmd, command_id.map(str::to_owned))
-                    .await
-            }
-        }
-    }
-
-    async fn run_workspace_cleanup(
-        &self,
-        cmd: Command,
-        command_id: Option<String>,
-    ) -> Result<Option<serde_json::Value>> {
-        let engine = self.clone();
-        // The task owns the operation even if its command/session waiter is
-        // dropped. Blocking jobs also retain its claims and capacity leases.
-        tokio::spawn(async move { engine.execute_workspace_cleanup(cmd, command_id).await })
-            .await
-            .map_err(|e| RuntimeError::Other(format!("workspace cleanup task failed: {e}")))?
-    }
-
-    async fn execute_workspace_cleanup(
-        &self,
-        cmd: Command,
-        command_id: Option<String>,
-    ) -> Result<Option<serde_json::Value>> {
-        match cmd {
-            Command::RemoveWorktree {
-                repo_url,
-                verified_owner,
-                worktree_path,
-                expected_agent_id,
-                expected_execution_generation,
-                expected_spawn_incarnation_id,
-            } => {
-                if self.repos_dir.is_none() {
-                    return Err(RuntimeError::Other(
-                        "--repos-dir required for RemoveWorktree".into(),
-                    ));
-                };
-                let binding = workspace_removal::verified_binding(repo_url, verified_owner)?;
-                let wt = std::path::PathBuf::from(&worktree_path);
-                match (
-                    expected_agent_id.as_ref(),
-                    expected_execution_generation,
-                    expected_spawn_incarnation_id,
-                ) {
-                    (Some(_), Some(_), _) | (None, None, None) => {}
-                    _ => {
-                        return Err(RuntimeError::Other(
-                            "RemoveWorktree requires agent and generation together; spawn incarnation is optional only for legacy owners".into(),
-                        ));
-                    }
-                }
-                let roots = self
-                    .cleanup_roots
-                    .as_ref()
-                    .ok_or_else(|| RuntimeError::Other("cleanup roots were not admitted".into()))?;
-                let agent_scratch = wt.strip_prefix(roots.agents.path()).is_ok();
-                if agent_scratch && binding.is_some() {
-                    return Err(RuntimeError::Other(
-                        "RemoveWorktree scratch is not a Git checkout".into(),
-                    ));
-                }
-                let pinned_worktrees = if agent_scratch {
-                    roots.agents.clone()
-                } else {
-                    roots.worktrees.clone()
-                };
-                let pinned_agents = roots.agents.clone();
-                let pinned_runtime = roots.runtime_private.clone();
-                let relative = wt
-                    .strip_prefix(pinned_worktrees.path())
-                    .map_err(|_| {
-                        RuntimeError::Other(format!(
-                            "RemoveWorktree rejected: {} is outside pinned workspace roots",
-                            wt.display()
-                        ))
-                    })?
-                    .to_owned();
-                let parts: Vec<_> = relative.components().collect();
-                if parts.len() != 2 || (agent_scratch && parts[1].as_os_str() != "scratch") {
-                    return Err(RuntimeError::Other(
-                        "RemoveWorktree rejected: path is outside the required workspace layout"
-                            .into(),
-                    ));
-                }
-                let exact_key = match (
-                    expected_agent_id.as_ref(),
-                    expected_execution_generation,
-                    expected_spawn_incarnation_id,
-                ) {
-                    (Some(owner), Some(generation), Some(incarnation)) => {
-                        Some(CleanupExecutionKey {
-                            agent_id: owner.clone(),
-                            execution_generation: Some(generation),
-                            spawn_incarnation_id: Some(incarnation),
-                        })
-                    }
-                    _ => None,
-                };
-                if let Some(key) = exact_key.as_ref() {
-                    let receipt = self.worktree_cleanups.read().await.get(key).cloned();
-                    if let Some(record) = receipt {
-                        self.check_removal_receipt(
-                            roots,
-                            &record,
-                            &relative,
-                            agent_scratch,
-                            binding.as_ref(),
-                        )
-                        .await?;
-                        if record.phase == crate::ws_client::WorktreeCleanupPhase::Completed {
-                            return Ok(None);
-                        }
-                    }
-                }
-                // The per-agent artifacts dir shares the WORKTREE's lifetime —
-                // it holds the PTY recording `ExportAgentSession` reads — and it
-                // sits outside the worktrees root, so nothing below reclaims it
-                // and it has to be removed explicitly. WHERE that happens is
-                // load-bearing twice over, hence the two call sites below rather
-                // than one convenient one up here:
-                //
-                //  * AFTER the confinement check. Absent an `expectedAgentId`
-                //    the owner is otherwise guessed from `worktree_path`'s leaf
-                //    name, which is caller-supplied — `{worktree_path:
-                //    "/tmp/77", expectedAgentId: None}` would delete live agent
-                //    77's recording and only THEN reject the command for being
-                //    outside the root.
-                //  * AFTER cleanup SUCCEEDS. A failed removal leaves the
-                //    worktree on disk for the orphan sweeper to retry; deleting
-                //    the recording first makes that retry needlessly lossy. An
-                //    orphaned recording is reclaimed by a later teardown, a
-                //    deleted one is gone.
-                // A command that names its agent must name that agent's own
-                // workspace, so the artifact cleanup below and the worktree
-                // removal agree on whose files they delete.
-                if let Some(owner) = expected_agent_id.as_ref() {
-                    let path_owner = if agent_scratch {
-                        relative
-                            .components()
-                            .next()
-                            .and_then(|part| part.as_os_str().to_str())
-                    } else {
-                        relative.file_name().and_then(|part| part.to_str())
-                    };
-                    if path_owner != Some(owner.0.as_str()) {
-                        return Err(RuntimeError::Other(format!(
-                            "RemoveWorktree owner path mismatch for agent {owner}"
-                        )));
-                    }
-                }
-                if let Some(owner) = expected_agent_id.as_ref() {
-                    let cleaning = self
-                        .cleaning
-                        .read()
-                        .await
-                        .get(owner)
-                        .map(|r| (r.generation, r.path.clone(), r.done.clone()));
-                    if let Some((generation, path, done)) = cleaning {
-                        if Some(generation) != expected_execution_generation
-                            || path.as_os_str() != wt.as_os_str()
-                        {
-                            return Err(review::mismatch());
-                        }
-                        // CleanWorktree holds the store lock until reaped. Pin
-                        // its reservation and recheck under our own claim below.
-                        let roots = roots.clone();
-                        let relative = relative.clone();
-                        let key = exact_key.clone();
-                        blocking_phase(move || {
-                            workspace_removal::check_removal_owner(&roots, &relative, key.as_ref())
-                        })
-                        .await?;
-                        self.cancel_clean_reservation(owner, Some(done)).await?;
-                    }
-                }
-                let cleanup_permit = crate::blocking::acquire_cleanup_permit().await;
-                let claim_keys = self
-                    .workspace_claim_keys(expected_agent_id.clone(), &wt, true)
-                    .await?;
-                let lease = self
-                    .claim_workspace_removal(claim_keys, "RemoveWorktree")
-                    .await?;
-                let lifetime: Arc<dyn Send + Sync> = Arc::new((lease, cleanup_permit));
-                return crate::blocking::with_operation_lifetime(lifetime, async {
-                let mut cleanup_record = match exact_key.as_ref() {
-                    Some(key) => self.worktree_cleanups.read().await.get(key).cloned(),
-                    None => None,
-                };
-                if let Some(record) = cleanup_record.as_ref() {
-                    self.check_removal_receipt(
-                        roots, record, &relative, agent_scratch, binding.as_ref(),
-                    ).await?;
-                    if record.phase == crate::ws_client::WorktreeCleanupPhase::Completed {
-                        return Ok(None);
-                    }
-                }
-                if agent_scratch {
-                    self.unblock_scratch_parent(&pinned_agents, &relative).await?;
-                }
-                let metadata_root = pinned_worktrees.clone();
-                let metadata_relative = relative.clone();
-                let metadata_wt = wt.clone();
-                let (canonical, existed, current_workspace_identity, durable_path) = blocking_phase(move || {
-                let path_root_still_matches = metadata_root
-                    .path()
-                    .canonicalize()
-                    .is_ok_and(|p| p == metadata_root.path());
-                let canonical = match path_root_still_matches
-                    .then(|| metadata_wt.canonicalize())
-                    .transpose()
-                {
-                    Ok(Some(resolved)) => {
-                        let resolved_relative = resolved.strip_prefix(metadata_root.path()).map_err(|_| {
-                            RuntimeError::Other(format!("RemoveWorktree rejected: {} resolves outside pinned worktrees root", metadata_wt.display()))
-                        })?;
-                        if resolved_relative.components().count() != 2
-                            || (agent_scratch
-                                && resolved_relative.file_name()
-                                    != Some(std::ffi::OsStr::new("scratch")))
-                        {
-                            return Err(RuntimeError::Other("RemoveWorktree rejected: resolved path is outside the required layout".into()));
-                        }
-                        resolved
-                    }
-                    Ok(None) | Err(_) => metadata_root.path().join(&metadata_relative),
-                };
-                let current_workspace_identity = metadata_root
-                    .directory_identity(&metadata_relative)
-                    .map_err(|error| {
-                        RuntimeError::Other(format!(
-                            "RemoveWorktree cleanup failed: workspace identity check: {error}"
-                        ))
-                    })?;
-                let existed = current_workspace_identity.is_some();
-                let durable_path = Self::durable_relative_path(
-                    &metadata_root,
-                    &metadata_relative,
-                    current_workspace_identity,
-                )
-                .map_err(|error| {
-                    RuntimeError::Other(format!(
-                        "RemoveWorktree cleanup evidence preparation failed: {error}"
-                    ))
-                })?;
-                    Ok((canonical, existed, current_workspace_identity, durable_path))
-                }).await?;
-                if let Some(record) = cleanup_record.as_ref() {
-                    // A Git cleanup can still owe witness retirement as well
-                    // as agent and runtime cleanup after the physical checkpoint.
-                    // The scratch tree lies inside that agent dir, so
-                    // the sweep's scratch command for the same exact key is
-                    // the remaining work of this record, not another
-                    // workspace: it runs the rest of the cleanup and completes
-                    // the record. Its path differs from the recorded one by
-                    // construction, so only the roots are compared.
-                    let finishes_record = record.phase
-                        == crate::ws_client::WorktreeCleanupPhase::WorktreeRemoved
-                        && is_scratch_alias(record, agent_scratch, &relative);
-                    let identity_matches = finishes_record
-                        || record.worktree_relative == durable_path.relative
-                            && record.root_device == durable_path.root_device
-                            && record.root_inode == durable_path.root_inode;
-                    let workspace_matches = match record.phase {
-                        crate::ws_client::WorktreeCleanupPhase::Pending => {
-                            current_workspace_identity.is_none_or(|(device, inode)| {
-                                device == record.workspace_device && inode == record.workspace_inode
-                            })
-                        }
-                        crate::ws_client::WorktreeCleanupPhase::WorktreeRemoved => {
-                            finishes_record || current_workspace_identity.is_none()
-                        }
-                        crate::ws_client::WorktreeCleanupPhase::Completed => true,
-                    };
-                    if !identity_matches
-                        || !workspace_matches
-                        || (record.agent_scratch != agent_scratch && !finishes_record)
-                        || !cleanup_record_roots_match(&pinned_agents, &pinned_runtime, record)
-                            .await?
-                    {
-                        return Err(RuntimeError::Other(format!(
-                            "RemoveWorktree cleanup evidence mismatch for agent {}",
-                            record.agent_id
-                        )));
-                    }
-                }
-                let expected_workspace = cleanup_record.as_ref().map(|record| {
-                    (record.workspace_device, record.workspace_inode)
-                }).or(current_workspace_identity);
-                let workspace_phase_done = cleanup_record.as_ref().is_some_and(|record| {
-                    record.phase == crate::ws_client::WorktreeCleanupPhase::WorktreeRemoved
-                });
-                let canonical_owner = existed
-                    .then(|| {
-                        if agent_scratch {
-                            canonical.parent().and_then(|p| p.file_name())
-                        } else {
-                            canonical.file_name()
-                        }
-                        .and_then(|n| n.to_str())
-                        .map(str::to_string)
-                    })
-                    .flatten();
-                if !agent_scratch && !workspace_phase_done {
-                    let guard = self.repo_locks.acquire_normalized(workspace_removal::bucket(&relative)?).await;
-                    let roots = roots.clone();
-                    let relative = relative.clone();
-                    let binding = binding.clone();
-                    let key = exact_key.clone();
-                    git_blocking_phase(move || {
-                        let _guard = guard;
-                        workspace_removal::check_removal_owner(&roots, &relative, key.as_ref())?;
-                        // Session evidence below names the recorded repository.
-                        if let Some(Err(error)) = binding.map(|b| roots.repo_store.lookup(&b)) {
-                            tracing::warn!(%error, "removing a worktree without its Git store record");
-                        }
-                        Ok(())
-                    }).await?;
-                }
-                if existed && !workspace_phase_done {
-                    let owner = expected_agent_id.clone()
-                        .or_else(|| canonical_owner.clone().map(AgentId::new))
-                        .ok_or_else(|| RuntimeError::Other("RemoveWorktree has no workspace owner".into()))?;
-                    self.persist_command_session_before_removal(
-                        &owner, expected_execution_generation, expected_spawn_incarnation_id, &wt,
-                    ).await?;
-                }
-                let repo_fingerprint = cleanup_record
-                    .as_ref()
-                    .and_then(|record| record.repo_fingerprint)
-                    .or_else(|| binding.as_ref().map(workspace_removal::binding_fingerprint));
-                if let Some(record) = cleanup_record.as_mut() {
-                    if record.repo_fingerprint.is_none() && repo_fingerprint.is_some() {
-                        record.version = 3;
-                        record.repo_fingerprint = repo_fingerprint;
-                        self.persist_worktree_cleanup(record.clone()).await?;
-                    }
-                }
-                // Admission above guarantees an owner always carries a generation.
-                if let (Some(agent_id), Some(generation)) =
-                    (expected_agent_id.as_ref(), expected_execution_generation)
-                {
-                    self.signal_tx
-                        .snapshots
-                        .capture_final_owner_snapshot(
-                            &agent_id.0,
-                            generation,
-                            expected_spawn_incarnation_id,
-                            std::path::Path::new(&worktree_path),
-                        )
-                        .await;
-                } else {
-                    self.signal_tx
-                        .snapshots
-                        .capture_final_path(std::path::Path::new(&worktree_path))
-                        .await;
-                }
-
-
-                // Fsync the original target identity before unlink. An already
-                // absent qualified target pins absence, never the inode of a
-                // future workspace.
-                if cleanup_record.is_none() {
-                    let admitted = current_workspace_identity.or_else(|| repo_fingerprint.map(|_| (0, 0)));
-                    if let (Some(key), Some((workspace_device, workspace_inode))) =
-                        (exact_key.as_ref(), admitted)
-                    {
-                        let generation = key.execution_generation.ok_or_else(|| {
-                            RuntimeError::Other("missing exact cleanup generation".into())
-                        })?;
-                        let incarnation = key.spawn_incarnation_id.ok_or_else(|| {
-                            RuntimeError::Other("missing exact cleanup incarnation".into())
-                        })?;
-                        let agents_root = pinned_agents.clone();
-                        let runtime_root = pinned_runtime.clone();
-                        let relative = std::path::PathBuf::from(&key.agent_id.0);
-                        let (agent_root, runtime_root) = blocking_phase(move || {
-                            Ok((
-                                Self::durable_relative_path(
-                                    &agents_root, &relative, agents_root.directory_identity(&relative)?,
-                                )
-                                    .map_err(|e| RuntimeError::Other(e.to_string()))?,
-                                Self::durable_relative_path(
-                                    &runtime_root, &relative, runtime_root.directory_identity(&relative)?,
-                                ).map_err(|e| RuntimeError::Other(e.to_string()))?,
-                            ))
-                        })
-                        .await?;
-                        let record = crate::ws_client::WorktreeCleanupRecord {
-                            version: if repo_fingerprint.is_some() { 3 } else { 2 },
-                            agent_id: key.agent_id.0.clone(),
-                            execution_generation: generation,
-                            spawn_incarnation_id: incarnation,
-                            worktree_relative: durable_path.relative.clone(),
-                            agent_scratch,
-                            agent_root,
-                            runtime_root,
-                            root_device: durable_path.root_device,
-                            root_inode: durable_path.root_inode,
-                            workspace_device,
-                            workspace_inode,
-                            repo_fingerprint,
-                            phase: crate::ws_client::WorktreeCleanupPhase::Pending,
-                        };
-                        self.persist_worktree_cleanup(record.clone()).await?;
-                        cleanup_record = Some(record);
-                    }
-                }
-                // Containers label their reclaim helper with the owning agent;
-                // an ownerless orphan path still gets a stable label.
-                let reclaim_owner = expected_agent_id
-                    .as_ref()
-                    .map(|id| id.0.clone())
-                    .or_else(|| canonical_owner.clone())
-                    .unwrap_or_else(|| "orphan".into());
-                let worktree_targets = vec![(
-                    pinned_worktrees.clone(),
-                    reclaim_boundary(agent_scratch, &relative),
-                )];
-                let remove_worktree = {
-                    let engine = self.clone();
-                    let receipt = cleanup_record.clone();
-                    let roots = roots.clone();
-                    let pinned_worktrees = pinned_worktrees.clone();
-                    let key = exact_key.clone();
-                    let relative = relative.clone();
-                    move || {
-                        if workspace_phase_done {
-                            return Ok(());
-                        }
-                        if pinned_worktrees.directory_identity(&relative)? != current_workspace_identity {
-                            return Err(RuntimeError::Other("RemoveWorktree workspace identity changed".into()));
-                        }
-                        if agent_scratch {
-                            workspace_removal::unlink_agent_subtree(
-                                &roots, &relative, expected_workspace, None,
-                            )
-                        } else {
-                            workspace_removal::unlink_with_checkpoint(
-                                &roots, &relative, expected_workspace, key.as_ref(),
-                                receipt.clone().map(|r| (&engine, r)),
-                            )
-                        }
-                    }
-                };
-                self.with_foreign_reclaim(&reclaim_owner, &worktree_targets, || {
-                    let remove_worktree = remove_worktree.clone();
-                    // A scratch retry must settle the original Git witness under
-                    // the bucket lock selected by the durable receipt.
-                    let git_relative = match cleanup_record.as_ref() {
-                        Some(record) => (!record.agent_scratch)
-                            .then(|| std::path::Path::new(&record.worktree_relative)),
-                        None => (!agent_scratch).then_some(relative.as_path()),
-                    };
-                    let lock_bucket = git_relative.map(workspace_removal::bucket);
-                    async move {
-                        let repo_guard = match lock_bucket.transpose()? {
-                            Some(bucket) => Some(self.repo_locks.acquire_normalized(bucket).await),
-                            None => None,
-                        };
-                        #[cfg(test)]
-                        let gate = self.cleanup_unlink_gate.lock().unwrap().clone();
-                        git_blocking_phase(move || {
-                            let _repo_guard = repo_guard;
-                            #[cfg(test)]
-                            if let Some(gate) = gate { gate.wait(); }
-                            remove_worktree()
-                        }).await.map_err(|e| {
-                            RuntimeError::Other(format!("RemoveWorktree cleanup failed: {e}"))
-                        })
-                    }
-                })
-                .await?;
-                // The workspace is unlinked: retire its snapshot contexts
-                // before the fallible artifact cleanup below can end the
-                // command. A path an identity-free retry finds already gone
-                // is retired the same way.
-                let snapshots = self.signal_tx.snapshots.clone();
-                if let Err(error) = blocking_phase(move || {
-                    snapshots.reconcile();
-                    Ok(())
-                })
-                .await
-                {
-                    tracing::warn!(%error, "snapshot context reconcile after worktree removal failed");
-                }
-                // The Removing claim survives through the operation and its
-                // blocking jobs, excluding same-agent or same-workspace spawn
-                // admission until removal and artifact cleanup finish.
-                if let Some(record) = cleanup_record.as_mut() {
-                    record.phase = crate::ws_client::WorktreeCleanupPhase::WorktreeRemoved;
-                    self.persist_worktree_cleanup(record.clone()).await?;
-                }
-                // Cleanup succeeded — the `??` above returned early otherwise —
-                // so the workspace really is gone and the recording has nothing
-                // left to describe. `expectedAgentId` wins when the control
-                // plane sent one; otherwise fall back to the confined path's
-                // own leaf.
-                if let Some(owner) = expected_agent_id
-                    .as_ref()
-                    .map(|a| a.0.as_str())
-                    .or(canonical_owner.as_deref())
-                {
-                    let owner = owner.to_owned();
-                    let owner_for_agent = owner.clone();
-                    #[cfg(test)]
-                    if self
-                        .fail_next_remove_worktree_artifact_cleanup
-                        .swap(false, Ordering::SeqCst)
-                    {
-                        return Err(RuntimeError::Other(
-                            "artifact cleanup failed: injected test failure".into(),
-                        ));
-                    }
-                    let agent_targets = vec![(
-                        pinned_agents.clone(),
-                        std::path::PathBuf::from(&owner_for_agent),
-                    )];
-                    let parent_root = pinned_agents.clone();
-                    let parent_path = std::path::PathBuf::from(&owner_for_agent);
-                    let pinned_artifacts = cleanup_record.as_ref().filter(|record| record.version == 3);
-                    let admitted_parent = cleanup_record.as_ref().map(|record| {
-                        (record.agent_root.target_device, record.agent_root.target_inode)
-                    }).filter(|identity| *identity != (0, 0));
-                    let require_parent_match = pinned_artifacts.is_some() || admitted_parent.is_some();
-                    let expected_parent = blocking_phase(move || {
-                        let found = parent_root.directory_identity(&parent_path)?;
-                        if found.is_some() && require_parent_match && found != admitted_parent {
-                            return Err(RuntimeError::Other("RemoveWorktree agent root was replaced".into()));
-                        }
-                        Ok(found)
-                    }).await?;
-                    let remove_agent_dir = {
-                        let roots = roots.clone();
-                        #[cfg(test)]
-                        let gate = self.cleanup_artifact_gate.lock().unwrap().clone();
-                        move || {
-                            #[cfg(test)]
-                            if let Some(gate) = gate.as_ref() { gate.wait(); }
-                            let relative = std::path::Path::new(&owner_for_agent);
-                            let found = roots.agents.directory_identity(relative)?;
-                            if found.is_some() && found != expected_parent {
-                                return Err(RuntimeError::Other("RemoveWorktree agent root was replaced".into()));
-                            }
-                            workspace_removal::unlink_agent_subtree(&roots, relative, expected_parent, None)
-                                .map_err(|error| RuntimeError::Other(format!("agent cleanup failed: {error}")))
-                        }
-                    };
-                    self.with_foreign_reclaim(&owner, &agent_targets, || {
-                        let remove_agent_dir = remove_agent_dir.clone();
-                        async move {
-                            crate::blocking::run_blocking(remove_agent_dir)
-                                .await
-                                .map_err(|e| {
-                                    RuntimeError::Other(format!(
-                                        "artifact cleanup task panicked: {e}"
-                                    ))
-                                })?
-                        }
-                    })
-                    .await?;
-                    let admitted_runtime = pinned_artifacts.map(|record| {
-                        (record.runtime_root.target_device, record.runtime_root.target_inode)
-                    });
-                    blocking_phase(move || {
-                        let path = std::path::Path::new(&owner);
-                        if let Some(identity) = admitted_runtime {
-                            return match pinned_runtime.directory_identity(path)? {
-                                None => Ok(()),
-                                Some(found) if found == identity => {
-                                    pinned_runtime.remove_dir_all_if_identity(path, identity.0, identity.1)?;
-                                    Ok(())
-                                }
-                                Some(_) => Err(RuntimeError::Other("RemoveWorktree runtime root was replaced".into())),
-                            };
-                        }
-                        pinned_runtime
-                            .remove_dir_all(path)
-                            .or_else(|e| {
-                                (e.kind() == std::io::ErrorKind::NotFound)
-                                    .then_some(())
-                                    .ok_or(e)
-                            })
-                            .map_err(|e| {
-                                RuntimeError::Other(format!("runtime cleanup failed: {e}"))
-                            })?;
-                        Ok(())
-                    })
-                    .await?;
-                }
-                if let Some(record) = cleanup_record.as_mut() {
-                    record.phase = crate::ws_client::WorktreeCleanupPhase::Completed;
-                    self.persist_worktree_cleanup(record.clone()).await?;
-                }
-                let mut workspace_identities = self.workspace_identities.write().await;
-                if let Some(owner) = expected_agent_id.as_ref() {
-                    workspace_identities.remove(owner);
-                } else if let Some(owner) = canonical_owner.as_deref() {
-                    workspace_identities.remove(&AgentId::new(owner));
-                }
-                drop(workspace_identities);
-                if cleanup_record.is_some() {
-                    if let Some(store) = self.durable_store.read().await.clone() {
-                        self.prune_completed_worktree_cleanups(&store, false).await;
-                    }
-                }
-                Ok(None)
-                }).await;
-            }
-            Command::PurgeAgentSession {
-                repo_url,
-                verified_owner,
-                task_id,
-                expected_execution_generation,
-                expected_spawn_incarnation_id,
-                worktree_path,
-                agent_id,
-            } => {
-                let hints = session_paths::SessionHints::new(
-                    repo_url.as_deref(),
-                    verified_owner.as_ref(),
-                    worktree_path,
-                )?;
-                self.purge_session(
-                    agent_id,
-                    task_id,
-                    expected_execution_generation,
-                    expected_spawn_incarnation_id,
-                    hints,
-                    command_id,
-                )
-                .await
-            }
-            _ => unreachable!("workspace cleanup command"),
         }
     }
 
@@ -13639,36 +12687,6 @@ fn filesystem_operation(
     }
 }
 
-/// Whether a RemoveWorktree for `relative` names the scratch tree inside the
-/// agent dir of `record`, a git-worktree cleanup record: `<agent>/scratch`
-/// below the agents root, for the record's own agent.
-fn is_scratch_alias(
-    record: &crate::ws_client::WorktreeCleanupRecord,
-    agent_scratch: bool,
-    relative: &std::path::Path,
-) -> bool {
-    agent_scratch
-        && !record.agent_scratch
-        && relative == std::path::Path::new(&record.agent_id).join("scratch")
-}
-
-async fn cleanup_record_roots_match(
-    agents: &crate::safe_remove::PinnedRoot,
-    runtime: &crate::safe_remove::PinnedRoot,
-    record: &crate::ws_client::WorktreeCleanupRecord,
-) -> Result<bool> {
-    let agents = agents.clone();
-    let runtime = runtime.clone();
-    let record = record.clone();
-    blocking_phase(move || {
-        Ok(
-            RuntimeEngine::durable_root_matches(&agents, &record.agent_root)
-                && RuntimeEngine::durable_root_matches(&runtime, &record.runtime_root),
-        )
-    })
-    .await
-}
-
 /// A metadata-only selection; never switch buckets once a command has
 /// selected a physical lock or a workspace.
 #[derive(Clone)]
@@ -14365,7 +13383,7 @@ async fn perform_spawn_inner(
     let root_files = files.clone();
     let root_ops = filesystem_ops.clone();
     let root_notify = filesystem_notify.clone();
-    let (mut fresh_roots, runtime_root, scratch_root, created_scratch, created_runtime) =
+    let (mut fresh_roots, runtime_root, scratch_root, created_scratch) =
         blocking_phase(move || {
             let _root_phase_op = _agent_root_op;
             let agent_relative = std::path::Path::new(&root_agent_id);
@@ -14400,13 +13418,7 @@ async fn perform_spawn_inner(
                 )
                 .map_err(|e| RuntimeError::Other(format!("SpawnAgent file {}: {e}", file.path)))?;
             }
-            Ok((
-                fresh_roots,
-                runtime_root,
-                scratch_root,
-                created_scratch,
-                created_runtime,
-            ))
+            Ok((fresh_roots, runtime_root, scratch_root, created_scratch))
         })
         .await?;
     let agent_dir = agent_root.path().to_path_buf();
@@ -14538,13 +13550,6 @@ async fn perform_spawn_inner(
                         .unwrap_or(false)
             }
         };
-        let first_clone_candidate = execution_generation == Some(0)
-            && !is_resume
-            && fork_from.is_none()
-            && created_agent_root
-            && created_runtime;
-        let clone_failed = Arc::new(AtomicBool::new(false));
-        let record_git = first_clone_candidate.then(|| gc.clone());
         let bucket = selection.layout.bucket().to_owned();
         let operation_progress = repo_locks.progress(&bucket).await;
         let operation_rx = operation_progress.subscribe();
@@ -14726,7 +13731,6 @@ async fn perform_spawn_inner(
                 .expect("Git spawn has admitted roots");
             let add_pin = checkout_pin.clone();
             let checkout_relative = selection.layout.worktree_relative(&agent_id.0)?;
-            let clone_failed = clone_failed.clone();
             git_blocking_phase(move || {
                 let mut warnings = Vec::new();
                 let _repo_guard = repo_guard;
@@ -14757,7 +13761,6 @@ async fn perform_spawn_inner(
                             Some(&preparation),
                         );
                         if clone.is_err() {
-                            clone_failed.store(true, Ordering::SeqCst);
                         }
                         clone
                     })?;
@@ -15144,35 +14147,13 @@ async fn perform_spawn_inner(
             })
             .await
         };
-        let result = match repo_preparation::observe_repo(
-            preparation_future,
-            operation_rx,
-            &progress_tx,
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                if let Some(git) = record_git
-                    .as_ref()
-                    .filter(|_| clone_failed.load(Ordering::SeqCst))
-                {
-                    if let Err(persist_error) = engine
-                        .record_prelaunch_no_session(
-                            &agent_id,
-                            &task_id,
-                            execution_generation,
-                            spawn.spawn_incarnation_id,
-                            git,
-                        )
-                        .await
-                    {
-                        tracing::warn!(agent = %agent_id, %persist_error, "initial clone failure could not be recorded as no-session");
-                    }
-                }
-                return Err(error.with_failed_repo(&spawn_repo_url));
-            }
-        };
+        let result =
+            match repo_preparation::observe_repo(preparation_future, operation_rx, &progress_tx)
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => return Err(error.with_failed_repo(&spawn_repo_url)),
+            };
         tracing::info!(agent = %agent_id, elapsed_ms = preparation_started.elapsed().as_millis() as u64,
             "spawn repository preparation completed");
         let Some((checkout, created, checked_head, warnings, checkout_root, marker)) = result
@@ -17108,176 +16089,16 @@ mod tests {
         let repos = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
         let id = AgentId::new("operation-remove");
-        let wt = make_wt(repos.path(), &id.0);
         let lease = engine.claim_agent_operation(&id).await;
-        let keys = engine
-            .workspace_claim_keys(Some(id.clone()), &wt, false)
-            .await
-            .unwrap();
-        assert!(matches!(
-            engine.ensure_workspace_idle(keys.clone(), "test").await,
-            Err(RuntimeError::WorkspaceCleanupInProgress)
-        ));
-        assert!(matches!(
-            engine.claim_workspace_removal(keys, "test").await,
-            Err(RuntimeError::WorkspaceCleanupInProgress)
-        ));
+        let command = || Command::RemoveCheckout {
+            agent_id: id.clone(),
+        };
+        let response = engine.handle_command(command()).await.unwrap().unwrap();
+        assert_eq!(response["done"], false);
+        assert_eq!(response["retrySoon"], true);
         drop(lease);
-        engine
-            .handle_command(remove_worktree_command(&wt, &id, false))
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn workspace_cleanup_claim_fences_spawn_without_blocking_another_agent() {
-        let _executors = crate::blocking::isolate_test_executors(4, 4);
-        let repos = tempfile::tempdir().unwrap();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
-        let id = AgentId::new("claim-owner");
-        let wt = make_wt(repos.path(), &id.0);
-        let gate = Arc::new(crate::blocking::DelayGate::default());
-        let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
-        *engine.cleanup_unlink_gate.lock().unwrap() = Some(gate.clone());
-        let job = tokio::spawn({
-            let engine = engine.clone();
-            let cmd = remove_worktree_command(&wt, &id, false);
-            async move { engine.handle_command(cmd).await }
-        });
-        tokio::time::timeout(Duration::from_secs(10), gate.wait_for_entries(1))
-            .await
-            .unwrap();
-        for git in [false, true] {
-            let mut cmd = mock_spawn_command(&id, 2, uuid::Uuid::new_v4());
-            if git {
-                if let Command::SpawnAgent { git, .. } = &mut cmd {
-                    *git = Some(GitConfig {
-                        repo_url: "https://example.com/another/repo".into(),
-                        verified_owner: spawn_test_owner("https://example.com"),
-                        git_token: Default::default(),
-                        auth_scheme: None,
-                        worktree: WorktreeKind::Detached {
-                            parent_branch: "main".into(),
-                        },
-                        user_name: None,
-                        user_email: None,
-                    });
-                }
-            }
-            let err = engine.handle_command(cmd).await.unwrap_err();
-            assert_eq!(err.error_code(), Some("workspace_cleanup_in_progress"));
-        }
-        assert!(!engine.spawning.read().await.contains_key(&id));
-        assert!(!engine.mcp_proxies.read().await.contains_key(&id));
-        assert!(!repos.path().join("agents").join(&id.0).exists());
-        let other = AgentId::new("claim-unrelated");
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            engine.handle_command(mock_spawn_command(&other, 1, uuid::Uuid::new_v4())),
-        )
-        .await
-        .expect("unrelated admission must not wait for deletion")
-        .unwrap();
-        gate.release();
-        job.await.unwrap().unwrap();
-        // The successful operation releases both agent and path claims.
-        engine
-            .handle_command(mock_spawn_command(&id, 2, uuid::Uuid::new_v4()))
-            .await
-            .unwrap();
-        engine.stop_all_agents().await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn workspace_cleanup_claim_outlives_dropped_remove_and_purge_waiters() {
-        let _executors = crate::blocking::isolate_test_executors(4, 4);
-        for purge in [false, true] {
-            let repos = tempfile::tempdir().unwrap();
-            let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
-            let id = AgentId::new(if purge {
-                "claim-purge-cancel"
-            } else {
-                "claim-remove-cancel"
-            });
-            let wt = make_wt(repos.path(), &id.0);
-            let scratch = repo::scratch_workspace_dir_for(repos.path(), &id.0);
-            let project = crate::adapter::claude_jsonl::project_dir_for(&scratch);
-            if purge {
-                std::fs::create_dir_all(&project).unwrap();
-                std::fs::write(project.join("session.jsonl"), "data").unwrap();
-            }
-            let artifact = repos.path().join("agents").join(&id.0).join("artifact");
-            std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
-            std::fs::write(&artifact, "data").unwrap();
-            let gate = Arc::new(crate::blocking::DelayGate::default());
-            let artifacts = Arc::new(crate::blocking::DelayGate::default());
-            let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
-            let _release_artifacts = crate::blocking::ReleaseGateOnDrop(artifacts.clone());
-            *engine.cleanup_unlink_gate.lock().unwrap() = Some(gate.clone());
-            *engine.cleanup_artifact_gate.lock().unwrap() = Some(artifacts.clone());
-            let incarnation = uuid::Uuid::new_v4();
-            let cmd = if purge {
-                let durable = Arc::new(
-                    crate::ws_client::DurableSignalStore::open(
-                        repos.path(),
-                        "01TEST00000000000000000000",
-                    )
-                    .await
-                    .unwrap(),
-                );
-                engine.install_durable_signal_store(durable).await.unwrap();
-                test_session_witness(&engine, &id, 0, incarnation, &scratch).await;
-                test_purge_command(&id, 0, incarnation)
-            } else {
-                remove_worktree_command(&wt, &id, false)
-            };
-            let waiter = tokio::spawn({
-                let engine = engine.clone();
-                async move { engine.handle_command(cmd).await }
-            });
-            tokio::time::timeout(Duration::from_secs(10), gate.wait_for_entries(1))
-                .await
-                .unwrap();
-            waiter.abort();
-            let _ = waiter.await;
-            let busy = || mock_spawn_command(&id, 1, uuid::Uuid::new_v4());
-            assert!(matches!(
-                engine.handle_command(busy()).await,
-                Err(RuntimeError::WorkspaceCleanupInProgress)
-            ));
-            gate.release();
-            tokio::time::timeout(Duration::from_secs(10), artifacts.wait_for_entries(1))
-                .await
-                .unwrap();
-            assert!(artifact.exists());
-            assert!(matches!(
-                engine.handle_command(busy()).await,
-                Err(RuntimeError::WorkspaceCleanupInProgress)
-            ));
-            artifacts.release();
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    let keys = engine
-                        .workspace_claim_keys(Some(id.clone()), &scratch, false)
-                        .await
-                        .unwrap();
-                    if let Ok(lease) = engine
-                        .workspace_claims
-                        .try_claim(keys, WorkspaceClaimKind::SpawnAdmission)
-                    {
-                        drop(lease);
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            assert!(!artifact.exists());
-            if purge {
-                assert!(!project.exists());
-            }
-        }
+        let response = engine.handle_command(command()).await.unwrap().unwrap();
+        assert_eq!(response["done"], true);
     }
 
     #[tokio::test]
@@ -17286,13 +16107,6 @@ mod tests {
         let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
         let id = AgentId::new("claim-failed");
         let wt = make_wt(repos.path(), &id.0);
-        engine
-            .fail_next_remove_worktree_artifact_cleanup
-            .store(true, Ordering::SeqCst);
-        assert!(engine
-            .handle_command(remove_worktree_command(&wt, &id, false))
-            .await
-            .is_err());
         let keys = engine
             .workspace_claim_keys(Some(id.clone()), &wt, false)
             .await
@@ -17314,94 +16128,16 @@ mod tests {
             .workspace_claims
             .try_claim(alias_keys, WorkspaceClaimKind::Removing)
             .is_err());
-        for target in [&wt, &alias] {
-            let rejected = engine
-                .handle_command(Command::RemoveWorktree {
-                    repo_url: None,
-                    verified_owner: None,
-                    worktree_path: target.to_string_lossy().into_owned(),
-                    expected_agent_id: None,
-                    expected_execution_generation: None,
-                    expected_spawn_incarnation_id: None,
-                })
-                .await
-                .unwrap_err();
-            assert_eq!(rejected.error_code(), Some("workspace_cleanup_in_progress"));
-            assert!(wt.exists());
-        }
-        drop(lease);
-        engine
-            .handle_command(remove_worktree_command(&wt, &id, false))
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn workspace_cleanup_claim_serializes_repo_unlink_and_prune() {
-        let _executors = crate::blocking::isolate_test_executors(4, 4);
-        let repos = tempfile::tempdir().unwrap();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
-        let id = AgentId::new("claim-repo");
-        let url = "https://example.com/org/repo.git";
-        let (origin, _) = init_expected_parent_repo();
-        let selected = initialize_command_test_store(&engine, url, origin.path());
-        let wt = selected.worktree_path(&id).unwrap();
-        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
-        worktree::worktree_add_branch(
-            &selected.layout.bare_path(),
-            &wt,
-            "cleanup",
-            "HEAD",
-            false,
-            false,
-        )
-        .unwrap();
-        let bucket = selected.layout.bucket();
-        let repo_guard = engine.repo_locks.acquire_normalized(bucket).await;
-        let gate = Arc::new(crate::blocking::DelayGate::default());
-        let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
-        *engine.cleanup_unlink_gate.lock().unwrap() = Some(gate.clone());
-        let mut cmd = remove_worktree_command(&wt, &id, false);
-        if let Command::RemoveWorktree {
-            repo_url,
-            verified_owner,
-            ..
-        } = &mut cmd
-        {
-            *repo_url = Some(url.into());
-            *verified_owner = Some(test_command_owner(url));
-        }
-        let job = tokio::spawn({
-            let engine = engine.clone();
-            async move { engine.handle_command(cmd).await }
-        });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), gate.wait_for_entries(1))
-                .await
-                .is_err()
-        );
+        let command = || Command::RemoveCheckout {
+            agent_id: id.clone(),
+        };
+        let busy = engine.handle_command(command()).await.unwrap().unwrap();
+        assert_eq!(busy["done"], false);
+        assert_eq!(busy["retrySoon"], true);
         assert!(wt.exists());
-        drop(repo_guard);
-        tokio::time::timeout(Duration::from_secs(10), gate.wait_for_entries(1))
-            .await
-            .unwrap();
-        assert!(engine
-            .repo_locks
-            .try_acquire_for_test(bucket)
-            .await
-            .is_none());
-        assert!(engine
-            .repo_locks
-            .try_acquire_for_test("https://example.com/other/repo")
-            .await
-            .is_some());
-        gate.release();
-        job.await.unwrap().unwrap();
-        assert!(engine
-            .repo_locks
-            .try_acquire_for_test(bucket)
-            .await
-            .is_some());
+        drop(lease);
+        let done = engine.handle_command(command()).await.unwrap().unwrap();
+        assert_eq!(done["done"], true);
     }
 
     #[tokio::test]
@@ -19138,7 +17874,7 @@ esac
         }
     }
 
-    /// The check `RemoveWorktree` does not need. Worktree dirs are named by
+    /// Worktree dirs are named by
     /// agent id, so a stale command naming agent-1 while pointing at agent-2's
     /// directory is addressing a workspace it was never authorised for — and
     /// unlike a misdirected delete, this one runs arbitrary shell there.
@@ -19159,7 +17895,7 @@ esac
         );
     }
 
-    /// Same confinement as `RemoveWorktree`: a path outside the pinned worktrees
+    /// A path outside the pinned worktrees
     /// root is an error ack, never a silent skip.
     #[tokio::test]
     async fn clean_worktree_rejects_a_path_outside_the_worktrees_root() {
@@ -19429,485 +18165,6 @@ esac
         .expect("only the same-bucket command should wait for cancellation");
     }
 
-    /// `RemoveWorktree` reclaims an orphaned worktree directory — one git can
-    /// no longer see because its `<bare>/worktrees/<id>` metadata is gone — and
-    /// acks success only once the disk is actually free.
-    #[tokio::test]
-    async fn remove_worktree_reclaims_orphan_and_acks_ok() {
-        let repos = tempfile::tempdir().unwrap();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let wt = repos.path().join("worktrees").join("repo").join("agent-1");
-        std::fs::create_dir_all(wt.join("node_modules")).unwrap();
-
-        let result = engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_str().unwrap().to_string(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await;
-
-        assert!(result.is_ok(), "orphan removal should ack ok: {result:?}");
-        assert!(!wt.exists(), "orphaned worktree must be reclaimed");
-
-        // Idempotent: the path is already gone, which is a legitimate no-op.
-        let again = engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_str().unwrap().to_string(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await;
-        assert!(again.is_ok(), "already-gone worktree must still ack ok");
-    }
-
-    /// The control plane is the only authority on which execution owns a
-    /// stopped agent's workspace: an agent never changes runtime and a runtime
-    /// has one control-plane connection. A cached path from a different
-    /// incarnation does not block a removal once nothing on this runtime runs
-    /// in the tree.
-    #[tokio::test]
-    async fn cleanup_removes_a_stopped_workspace_cached_for_another_incarnation() {
-        let repos = tempfile::tempdir().unwrap();
-        let claude = tempfile::tempdir().unwrap();
-        let codex = tempfile::tempdir().unwrap();
-        let agent_id = AgentId::new("replacement-agent");
-        let repos_root = std::fs::canonicalize(repos.path()).unwrap();
-        let wt = repos_root
-            .join("agents")
-            .join(agent_id.0.as_str())
-            .join("scratch");
-        std::fs::create_dir_all(&wt).unwrap();
-        std::fs::write(wt.join("resume-state.json"), b"stopped tree").unwrap();
-        let engine = engine_with_test_cleanup_roots(&repos_root, claude.path(), codex.path());
-        engine
-            .workspace_identities
-            .write()
-            .await
-            .insert(agent_id.clone(), WorkspaceIdentity { path: wt.clone() });
-
-        engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_string_lossy().into_owned(),
-                expected_agent_id: Some(agent_id.clone()),
-                expected_execution_generation: Some(1),
-                expected_spawn_incarnation_id: Some(
-                    uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap(),
-                ),
-            })
-            .await
-            .expect("a stopped workspace is removable by the control plane's tuple");
-
-        assert!(!wt.exists());
-        assert!(engine
-            .workspace_identities
-            .read()
-            .await
-            .get(&agent_id)
-            .is_none());
-    }
-
-    /// The control plane's generation can move without a spawn — a confirmed
-    /// validator recycle bumps `execution_generation` and leaves
-    /// `turn_incarnation_id` on the execution that actually ran. Cleanup minted
-    /// from that row then names a generation this runtime never executed. The
-    /// incarnation still names the right execution, and that is what decides.
-    #[tokio::test]
-    async fn cleanup_accepts_matching_incarnation_when_control_plane_generation_drifted() {
-        let repos = tempfile::tempdir().unwrap();
-        let claude = tempfile::tempdir().unwrap();
-        let codex = tempfile::tempdir().unwrap();
-        let agent_id = AgentId::new("recycled-validator");
-        // Canonical, and created before the roots are admitted: the engine pins
-        // its roots canonically, and on macOS a temp dir arrives under `/var`, a
-        // symlink to `/private/var`. A raw temp path fails containment before it
-        // ever reaches the ownership fence this test is about.
-        let repos_root = std::fs::canonicalize(repos.path()).unwrap();
-        let wt = repos_root
-            .join("agents")
-            .join(agent_id.0.as_str())
-            .join("scratch");
-        std::fs::create_dir_all(&wt).unwrap();
-        std::fs::write(wt.join("resume-state.json"), b"stale tree").unwrap();
-        let engine = engine_with_test_cleanup_roots(&repos_root, claude.path(), codex.path());
-        let incarnation = uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000003").unwrap();
-
-        // What the runtime actually ran and holds a tombstone for.
-        engine
-            .workspace_identities
-            .write()
-            .await
-            .insert(agent_id.clone(), WorkspaceIdentity { path: wt.clone() });
-
-        let result = engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_string_lossy().into_owned(),
-                expected_agent_id: Some(agent_id),
-                // One ahead of anything this runtime ever executed.
-                expected_execution_generation: Some(1),
-                expected_spawn_incarnation_id: Some(incarnation),
-            })
-            .await;
-
-        assert!(
-            result.is_ok(),
-            "generation drift must not refuse: {result:?}"
-        );
-        assert!(!wt.exists(), "the worktree the command named must be gone");
-    }
-
-    /// A runtime killed without a graceful shutdown writes no exited record for
-    /// the agents it was running, so after the restart it holds nothing about
-    /// them. The control plane's exact cleanup for such an agent must still
-    /// remove the worktree and its artifacts instead of being refused forever.
-    #[tokio::test]
-    async fn exact_cleanup_after_restart_without_ownership_fact_removes_workspace() {
-        let repos = tempfile::tempdir().unwrap();
-        let claude = tempfile::tempdir().unwrap();
-        let codex = tempfile::tempdir().unwrap();
-        let agent_id = AgentId::new("killed-with-runtime");
-        let repos_root = std::fs::canonicalize(repos.path()).unwrap();
-        let wt = repos_root
-            .join("agents")
-            .join(agent_id.0.as_str())
-            .join("scratch");
-        std::fs::create_dir_all(&wt).unwrap();
-        std::fs::write(wt.join("target-debug"), b"build artifacts").unwrap();
-        let arts = crate::agent_paths::runtime_dir_for(&repos_root, &agent_id.0);
-        std::fs::create_dir_all(&arts).unwrap();
-
-        let restarted = engine_with_test_cleanup_roots(&repos_root, claude.path(), codex.path());
-        assert!(restarted.workspace_identities.read().await.is_empty());
-        restarted
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_string_lossy().into_owned(),
-                expected_agent_id: Some(agent_id),
-                expected_execution_generation: Some(1),
-                expected_spawn_incarnation_id: Some(
-                    uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap(),
-                ),
-            })
-            .await
-            .expect("exact cleanup must not need a runtime ownership fact");
-
-        assert!(!wt.exists());
-        assert!(!arts.exists(), "the artifacts dir goes with the worktree");
-    }
-
-    /// A command naming one agent must not delete another agent's workspace,
-    /// since the artifact cleanup runs for the named agent.
-    #[tokio::test]
-    async fn exact_cleanup_refuses_a_path_owned_by_another_agent() {
-        let repos = tempfile::tempdir().unwrap();
-        let claude = tempfile::tempdir().unwrap();
-        let codex = tempfile::tempdir().unwrap();
-        let repos_root = std::fs::canonicalize(repos.path()).unwrap();
-        let wt = repos_root
-            .join("agents")
-            .join("other-agent")
-            .join("scratch");
-        std::fs::create_dir_all(&wt).unwrap();
-        let engine = engine_with_test_cleanup_roots(&repos_root, claude.path(), codex.path());
-
-        let err = engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_string_lossy().into_owned(),
-                expected_agent_id: Some(AgentId::new("named-agent")),
-                expected_execution_generation: Some(1),
-                expected_spawn_incarnation_id: Some(uuid::Uuid::new_v4()),
-            })
-            .await
-            .expect_err("a path owned by another agent must be refused");
-
-        assert!(err.to_string().contains("owner path mismatch"));
-        assert!(wt.exists());
-    }
-
-    /// A record whose worktree was kept sits at `Retained` and is never
-    /// deleted, so it is still on disk when the runtime comes back, and
-    /// `install_durable_signal_store` turns it back into the cached
-    /// `workspace_identities` path.
-    #[tokio::test]
-    async fn recovered_workspace_identity_lets_an_exact_cleanup_through_after_restart() {
-        let disk = tempfile::tempdir().unwrap();
-        let repos = tempfile::tempdir().unwrap();
-        let claude = tempfile::tempdir().unwrap();
-        let codex = tempfile::tempdir().unwrap();
-        let agent_id = AgentId::new("recovered-owner");
-        let incarnation = uuid::Uuid::new_v4();
-        let wt = repos
-            .path()
-            .join("agents")
-            .join(agent_id.0.as_str())
-            .join("scratch");
-        std::fs::create_dir_all(&wt).unwrap();
-        std::fs::write(wt.join("target-debug"), b"build artifacts").unwrap();
-        {
-            let engine = engine_with_test_cleanup_roots(repos.path(), claude.path(), codex.path());
-            let store = Arc::new(
-                crate::ws_client::DurableSignalStore::open(
-                    disk.path(),
-                    "01TEST00000000000000000000",
-                )
-                .await
-                .unwrap(),
-            );
-            engine.install_durable_signal_store(store).await.unwrap();
-            test_session_witness(&engine, &agent_id, 7, incarnation, &wt).await;
-            engine.agents.write().await.insert(
-                agent_id.clone(),
-                fake_supervisor_handle_for_identity(
-                    &agent_id,
-                    None,
-                    Some(wt.clone()),
-                    Some(7),
-                    Some(incarnation),
-                ),
-            );
-            // keep_worktree: the tree stays, which is precisely the case whose
-            // identity used to be lost with the process that held it.
-            engine
-                .retire_exact_agent(
-                    &agent_id,
-                    Some(7),
-                    Some(incarnation),
-                    Signal::AgentExited {
-                        agent_id: agent_id.clone(),
-                        execution_generation: Some(7),
-                        spawn_incarnation_id: Some(incarnation),
-                        exit_code: Some(0),
-                        signal: None,
-                        exit_reason: ExitReason::Clean,
-                    },
-                    true,
-                )
-                .await
-                .unwrap();
-        }
-
-        let restarted = engine_with_test_cleanup_roots(repos.path(), claude.path(), codex.path());
-        let reopened = Arc::new(
-            crate::ws_client::DurableSignalStore::open(disk.path(), "01TEST00000000000000000000")
-                .await
-                .unwrap(),
-        );
-        restarted
-            .install_durable_signal_store(reopened)
-            .await
-            .unwrap();
-
-        let recovered = restarted.workspace_identities.read().await;
-        assert_eq!(
-            recovered
-                .get(&agent_id)
-                .map(|identity| identity.path.clone()),
-            Some(wt.clone())
-        );
-        // Only what the records actually name.
-        assert_eq!(recovered.len(), 1);
-        drop(recovered);
-        restarted
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_string_lossy().into_owned(),
-                expected_agent_id: Some(agent_id),
-                expected_execution_generation: Some(7),
-                expected_spawn_incarnation_id: Some(incarnation),
-            })
-            .await
-            .expect("exact cleanup after restart removes the kept tree");
-        assert!(!wt.exists());
-    }
-
-    #[tokio::test]
-    async fn exact_cleanup_retries_artifacts_after_worktree_removal() {
-        let repos = tempfile::tempdir().unwrap();
-        let agent_id = AgentId::new("partial-cleanup");
-        let incarnation = uuid::Uuid::new_v4();
-        let wt = repos
-            .path()
-            .join("agents")
-            .join(agent_id.0.as_str())
-            .join("scratch");
-        std::fs::create_dir_all(&wt).unwrap();
-        let artifacts = crate::agent_paths::runtime_dir_for(repos.path(), &agent_id.0);
-        std::fs::create_dir_all(&artifacts).unwrap();
-        std::fs::write(artifacts.join("recording.cast"), b"recording").unwrap();
-
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        engine
-            .workspace_identities
-            .write()
-            .await
-            .insert(agent_id.clone(), WorkspaceIdentity { path: wt.clone() });
-        engine
-            .fail_next_remove_worktree_artifact_cleanup
-            .store(true, Ordering::SeqCst);
-
-        let first = engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_string_lossy().into_owned(),
-                expected_agent_id: Some(agent_id.clone()),
-                expected_execution_generation: Some(4),
-                expected_spawn_incarnation_id: Some(incarnation),
-            })
-            .await
-            .expect_err("the injected artifact cleanup failure must reject the command");
-        assert!(first.to_string().contains("artifact cleanup failed"));
-        assert!(!wt.exists(), "the workspace stage completed");
-        assert!(
-            artifacts.exists(),
-            "the failed artifact stage remains retryable"
-        );
-        assert!(engine
-            .workspace_identities
-            .read()
-            .await
-            .contains_key(&agent_id));
-
-        engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_string_lossy().into_owned(),
-                expected_agent_id: Some(agent_id.clone()),
-                expected_execution_generation: Some(4),
-                expected_spawn_incarnation_id: Some(incarnation),
-            })
-            .await
-            .expect("the exact retry must finish artifact cleanup");
-        assert!(!artifacts.exists());
-        assert!(!engine
-            .workspace_identities
-            .read()
-            .await
-            .contains_key(&agent_id));
-    }
-
-    /// An agent dir holding a `0000` directory, as a container that chmods
-    /// its bind mount leaves behind.
-    fn agent_with_locked_dir(repos: &std::path::Path, agent_id: &AgentId) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let agent = repos.join("agents").join(agent_id.0.as_str());
-        std::fs::create_dir_all(agent.join("scratch")).unwrap();
-        std::fs::create_dir_all(agent.join("pg")).unwrap();
-        std::fs::write(agent.join("pg/.s.PGSQL.5432.lock"), b"1").unwrap();
-        std::fs::set_permissions(agent.join("pg"), std::fs::Permissions::from_mode(0o000)).unwrap();
-        agent
-    }
-
-    #[tokio::test]
-    async fn remove_worktree_repairs_own_locked_directories_and_finishes() {
-        if rustix::process::geteuid().is_root() {
-            return;
-        }
-        let repos = tempfile::tempdir().unwrap();
-        let agent_id = AgentId::new("locked-own");
-        let agent = agent_with_locked_dir(repos.path(), &agent_id);
-        let wt = agent.join("scratch");
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-
-        engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_string_lossy().into_owned(),
-                expected_agent_id: Some(agent_id.clone()),
-                expected_execution_generation: Some(1),
-                expected_spawn_incarnation_id: Some(uuid::Uuid::new_v4()),
-            })
-            .await
-            .expect("own directories are repaired in-process");
-        assert!(!agent.exists());
-    }
-
-    #[tokio::test]
-    async fn remove_worktree_without_an_owned_daemon_rejects_foreign_trees_permanently() {
-        use std::os::unix::fs::PermissionsExt;
-        if rustix::process::geteuid().is_root() {
-            return;
-        }
-        let repos = tempfile::tempdir().unwrap();
-        let agent_id = AgentId::new("locked-foreign");
-        let agent = agent_with_locked_dir(repos.path(), &agent_id);
-        let wt = agent.join("scratch");
-        // Every removal repairs an own `0000` dir in place, so the stand-in for
-        // a foreign tree is a denial no repair of the target reaches: the
-        // agents root itself refuses the final rmdir.
-        let agents = repos.path().join("agents");
-        std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        *engine.force_foreign_dir.lock().unwrap() = Some(crate::docker::reclaim::ForeignDir {
-            relative: std::path::PathBuf::from("locked-foreign/pg"),
-            uid: 999,
-            gid: 1000,
-            mode: 0o1775,
-        });
-
-        let error = engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_string_lossy().into_owned(),
-                expected_agent_id: Some(agent_id.clone()),
-                expected_execution_generation: Some(1),
-                expected_spawn_incarnation_id: Some(uuid::Uuid::new_v4()),
-            })
-            .await
-            .expect_err("a foreign directory with no daemon to reclaim it is permanent");
-        assert_eq!(
-            error.error_code(),
-            Some(crate::types::error::CLEANUP_PERMISSION_DENIED)
-        );
-        let message = error.to_string();
-        assert!(message.contains("agent cleanup failed"), "{message}");
-        assert!(
-            message.contains("locked-foreign/pg is uid 999 gid 1000 mode 1775"),
-            "{message}"
-        );
-        assert!(message.contains("no docker daemon owned"), "{message}");
-        std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _ = std::fs::set_permissions(agent.join("pg"), std::fs::Permissions::from_mode(0o700));
-    }
-
-    /// A Go module cache: `0555` directories, `0444` files, `dir` included.
-    fn read_only_go_tree(dir: &std::path::Path) {
-        use std::os::unix::fs::PermissionsExt;
-        let module = dir.join("pkg/mod/example.com/m@v1.2.3");
-        std::fs::create_dir_all(module.join("sub")).unwrap();
-        std::fs::write(module.join("sub/a.go"), b"package sub").unwrap();
-        std::fs::set_permissions(
-            module.join("sub/a.go"),
-            std::fs::Permissions::from_mode(0o444),
-        )
-        .unwrap();
-        let mut current = module.join("sub");
-        loop {
-            std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o555)).unwrap();
-            if current == dir {
-                break;
-            }
-            current = current.parent().unwrap().to_path_buf();
-        }
-    }
-
     async fn durable_cleanup_engine(
         repos: &std::path::Path,
         disk: &std::path::Path,
@@ -19924,463 +18181,6 @@ esac
         engine
     }
 
-    async fn durable_cleanup_records(
-        engine: &RuntimeEngine,
-    ) -> Vec<crate::ws_client::WorktreeCleanupRecord> {
-        let store = engine.durable_store.read().await.clone().unwrap();
-        store.pending_worktree_cleanups().await.unwrap()
-    }
-
-    pub(super) fn exact_remove_worktree(
-        wt: &std::path::Path,
-        agent_id: &AgentId,
-        generation: u64,
-        incarnation: uuid::Uuid,
-    ) -> Command {
-        Command::RemoveWorktree {
-            repo_url: None,
-            verified_owner: None,
-            worktree_path: wt.to_string_lossy().into_owned(),
-            expected_agent_id: Some(agent_id.clone()),
-            expected_execution_generation: Some(generation),
-            expected_spawn_incarnation_id: Some(incarnation),
-        }
-    }
-
-    /// Read-only trees (Go's `0555` module cache in the agent dir, and the same
-    /// shape in the worktree and runtime dir) are removed by their owner, and
-    /// the exact cleanup record reaches `Completed`.
-    #[tokio::test]
-    async fn remove_worktree_removes_read_only_go_module_caches_and_completes() {
-        if rustix::process::geteuid().is_root() {
-            return;
-        }
-        let repos = tempfile::tempdir().unwrap();
-        let disk = tempfile::tempdir().unwrap();
-        let agent_id = AgentId::new("go-cache");
-        let incarnation = uuid::Uuid::new_v4();
-        let wt = repos
-            .path()
-            .join("worktrees/bucket")
-            .join(agent_id.0.as_str());
-        let agent = crate::agent_paths::agent_dir_for(repos.path(), &agent_id.0);
-        let runtime = crate::agent_paths::runtime_dir_for(repos.path(), &agent_id.0);
-        std::fs::create_dir_all(&wt).unwrap();
-        read_only_go_tree(&wt.join("vendor-cache"));
-        std::fs::create_dir_all(agent.join("scratch")).unwrap();
-        read_only_go_tree(&agent.join("tools/gopath"));
-        read_only_go_tree(&runtime.join("playwright-cache"));
-        let engine = durable_cleanup_engine(repos.path(), disk.path()).await;
-        test_session_witness(&engine, &agent_id, 3, incarnation, &wt).await;
-
-        engine
-            .handle_command(exact_remove_worktree(&wt, &agent_id, 3, incarnation))
-            .await
-            .expect("read-only trees are removable by their owner");
-
-        assert!(!wt.exists());
-        assert!(!agent.exists());
-        assert!(!runtime.exists());
-        let records = durable_cleanup_records(&engine).await;
-        assert_eq!(records.len(), 1);
-        assert_eq!(
-            records[0].phase,
-            crate::ws_client::WorktreeCleanupPhase::Completed
-        );
-    }
-
-    /// A scratch command for the same exact key as a git cleanup record at
-    /// `WorktreeRemoved` finishes that record, and repeating it, before or
-    /// after a restart, deletes nothing.
-    #[tokio::test]
-    async fn a_scratch_cleanup_finishes_a_git_record_left_at_worktree_removed() {
-        let repos = tempfile::tempdir().unwrap();
-        let disk = tempfile::tempdir().unwrap();
-        let agent_id = AgentId::new("stuck-git");
-        let incarnation = uuid::Uuid::new_v4();
-        let wt = repos
-            .path()
-            .join("worktrees/bucket")
-            .join(agent_id.0.as_str());
-        let agent = crate::agent_paths::agent_dir_for(repos.path(), &agent_id.0);
-        let scratch = agent.join("scratch");
-        let runtime = crate::agent_paths::runtime_dir_for(repos.path(), &agent_id.0);
-        std::fs::create_dir_all(&wt).unwrap();
-        std::fs::create_dir_all(&scratch).unwrap();
-        std::fs::write(scratch.join("plan.md"), b"plan").unwrap();
-        std::fs::create_dir_all(&runtime).unwrap();
-        std::fs::write(runtime.join("pty-recording.cast"), b"recording").unwrap();
-        let engine = durable_cleanup_engine(repos.path(), disk.path()).await;
-        test_session_witness(&engine, &agent_id, 5, incarnation, &wt).await;
-        engine
-            .fail_next_remove_worktree_artifact_cleanup
-            .store(true, Ordering::SeqCst);
-        engine
-            .handle_command(exact_remove_worktree(&wt, &agent_id, 5, incarnation))
-            .await
-            .expect_err("the injected artifact failure stops after the worktree");
-        assert!(!wt.exists());
-        let records = durable_cleanup_records(&engine).await;
-        assert_eq!(
-            records[0].phase,
-            crate::ws_client::WorktreeCleanupPhase::WorktreeRemoved
-        );
-
-        engine
-            .handle_command(exact_remove_worktree(&scratch, &agent_id, 5, incarnation))
-            .await
-            .expect("the scratch command is the remaining work of the record");
-        assert!(!agent.exists());
-        assert!(!runtime.exists());
-        let records = durable_cleanup_records(&engine).await;
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].worktree_relative, format!("bucket/{agent_id}"));
-        assert_eq!(
-            records[0].phase,
-            crate::ws_client::WorktreeCleanupPhase::Completed
-        );
-
-        std::fs::create_dir_all(&scratch).unwrap();
-        std::fs::write(scratch.join("replacement"), b"keep").unwrap();
-        engine
-            .handle_command(exact_remove_worktree(&scratch, &agent_id, 5, incarnation))
-            .await
-            .expect("a completed scratch replay succeeds");
-        assert!(scratch.join("replacement").exists());
-
-        let restarted = durable_cleanup_engine(repos.path(), disk.path()).await;
-        restarted
-            .handle_command(exact_remove_worktree(&scratch, &agent_id, 5, incarnation))
-            .await
-            .expect("a completed scratch replay succeeds after restart");
-        assert!(scratch.join("replacement").exists());
-    }
-
-    /// Backdate the file of every durable cleanup record for `agent` past the
-    /// retention window.
-    fn age_cleanup_records(disk: &std::path::Path, agent: &AgentId) {
-        // Test agent ids are plain `[a-z-]`, which the record name keeps as is.
-        let prefix = format!("metadata.worktree-cleanup.v1.{}.", agent.0);
-        let old =
-            SystemTime::now() - COMPLETED_WORKTREE_CLEANUP_RETENTION - Duration::from_secs(60);
-        let mut aged = 0;
-        let mut pending = vec![disk.to_path_buf()];
-        while let Some(dir) = pending.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
-                let path = entry.path();
-                if entry.file_type().unwrap().is_dir() {
-                    pending.push(path);
-                } else if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                    std::fs::File::options()
-                        .write(true)
-                        .open(&path)
-                        .unwrap()
-                        .set_modified(old)
-                        .unwrap();
-                    aged += 1;
-                }
-            }
-        }
-        assert!(aged > 0, "no cleanup record for {agent}");
-    }
-
-    /// Completed records answer replays for a week, then go. Unfinished
-    /// records stay whatever their age.
-    #[tokio::test]
-    async fn expired_completed_cleanup_records_are_pruned() {
-        let repos = tempfile::tempdir().unwrap();
-        let disk = tempfile::tempdir().unwrap();
-        let engine = durable_cleanup_engine(repos.path(), disk.path()).await;
-        let worktree =
-            |agent: &AgentId| repos.path().join("worktrees/bucket").join(agent.0.as_str());
-        let expired = AgentId::new("expired");
-        let fresh = AgentId::new("fresh");
-        let stuck = AgentId::new("stuck");
-        let late = AgentId::new("late");
-        for agent in [&expired, &fresh, &stuck, &late] {
-            std::fs::create_dir_all(worktree(agent)).unwrap();
-        }
-        let incarnation = uuid::Uuid::new_v4();
-        for agent in [&expired, &fresh, &stuck, &late] {
-            test_session_witness(&engine, agent, 1, incarnation, &worktree(agent)).await;
-        }
-        for agent in [&expired, &fresh] {
-            engine
-                .handle_command(exact_remove_worktree(
-                    &worktree(agent),
-                    agent,
-                    1,
-                    incarnation,
-                ))
-                .await
-                .unwrap();
-        }
-        engine
-            .fail_next_remove_worktree_artifact_cleanup
-            .store(true, Ordering::SeqCst);
-        engine
-            .handle_command(exact_remove_worktree(
-                &worktree(&stuck),
-                &stuck,
-                1,
-                incarnation,
-            ))
-            .await
-            .expect_err("the injected artifact failure stops after the worktree");
-        age_cleanup_records(disk.path(), &expired);
-        age_cleanup_records(disk.path(), &stuck);
-
-        let restarted = durable_cleanup_engine(repos.path(), disk.path()).await;
-        let mut kept: Vec<_> = durable_cleanup_records(&restarted)
-            .await
-            .into_iter()
-            .map(|record| (record.agent_id, record.phase))
-            .collect();
-        kept.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(
-            kept,
-            vec![
-                (
-                    "fresh".to_string(),
-                    crate::ws_client::WorktreeCleanupPhase::Completed
-                ),
-                (
-                    "stuck".to_string(),
-                    crate::ws_client::WorktreeCleanupPhase::WorktreeRemoved
-                ),
-            ]
-        );
-        assert_eq!(restarted.worktree_cleanups.read().await.len(), 2);
-
-        // While running, a completion prunes at most once per interval.
-        age_cleanup_records(disk.path(), &fresh);
-        restarted
-            .handle_command(exact_remove_worktree(
-                &worktree(&late),
-                &late,
-                1,
-                incarnation,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(durable_cleanup_records(&restarted).await.len(), 3);
-        *restarted.worktree_cleanups_pruned_at.lock().unwrap() =
-            Some(std::time::Instant::now() - COMPLETED_WORKTREE_CLEANUP_PRUNE_INTERVAL);
-        std::fs::create_dir_all(worktree(&late)).unwrap();
-        test_session_witness(&restarted, &late, 2, incarnation, &worktree(&late)).await;
-        restarted
-            .handle_command(exact_remove_worktree(
-                &worktree(&late),
-                &late,
-                2,
-                incarnation,
-            ))
-            .await
-            .unwrap();
-        let mut kept: Vec<_> = durable_cleanup_records(&restarted)
-            .await
-            .into_iter()
-            .map(|record| (record.agent_id, record.execution_generation))
-            .collect();
-        kept.sort();
-        assert_eq!(
-            kept,
-            vec![
-                ("late".to_string(), 1),
-                ("late".to_string(), 2),
-                ("stuck".to_string(), 1),
-            ]
-        );
-        let key = CleanupExecutionKey {
-            agent_id: fresh.clone(),
-            execution_generation: Some(1),
-            spawn_incarnation_id: Some(incarnation),
-        };
-        assert!(!restarted.worktree_cleanups.read().await.contains_key(&key));
-    }
-
-    /// The scratch alias finishes only a git record whose worktree is already
-    /// gone. A different workspace for the same key is still refused.
-    #[tokio::test]
-    async fn cleanup_evidence_still_rejects_workspaces_the_record_does_not_cover() {
-        let repos = tempfile::tempdir().unwrap();
-        let disk = tempfile::tempdir().unwrap();
-        let agent_id = AgentId::new("other-workspace");
-        let incarnation = uuid::Uuid::new_v4();
-        let wt = repos
-            .path()
-            .join("worktrees/bucket")
-            .join(agent_id.0.as_str());
-        let other = repos
-            .path()
-            .join("worktrees/other")
-            .join(agent_id.0.as_str());
-        let scratch = crate::agent_paths::agent_dir_for(repos.path(), &agent_id.0).join("scratch");
-        std::fs::create_dir_all(&wt).unwrap();
-        std::fs::create_dir_all(&other).unwrap();
-        std::fs::create_dir_all(&scratch).unwrap();
-        let engine = durable_cleanup_engine(repos.path(), disk.path()).await;
-        test_session_witness(&engine, &agent_id, 2, incarnation, &wt).await;
-        engine
-            .fail_next_remove_worktree_artifact_cleanup
-            .store(true, Ordering::SeqCst);
-        engine
-            .handle_command(exact_remove_worktree(&wt, &agent_id, 2, incarnation))
-            .await
-            .expect_err("the injected artifact failure stops after the worktree");
-
-        let mut signals = engine.subscribe_signals();
-        let error = engine
-            .handle_command(exact_remove_worktree(&other, &agent_id, 2, incarnation))
-            .await
-            .expect_err("another git workspace is not this record's remaining work");
-        assert!(
-            error
-                .to_string()
-                .contains("cleanup receipt identity mismatch"),
-            "{error}"
-        );
-        assert!(other.exists());
-
-        let key = CleanupExecutionKey {
-            agent_id: agent_id.clone(),
-            execution_generation: Some(2),
-            spawn_incarnation_id: Some(incarnation),
-        };
-        engine
-            .worktree_cleanups
-            .write()
-            .await
-            .get_mut(&key)
-            .unwrap()
-            .phase = crate::ws_client::WorktreeCleanupPhase::Pending;
-        let error = engine
-            .handle_command(exact_remove_worktree(&scratch, &agent_id, 2, incarnation))
-            .await
-            .expect_err("a pending record still owes its own worktree");
-        assert!(
-            error
-                .to_string()
-                .contains("cleanup receipt identity mismatch"),
-            "{error}"
-        );
-        assert!(scratch.exists());
-        assert!(matches!(
-            signals.try_recv(),
-            Err(broadcast::error::TryRecvError::Empty)
-        ));
-    }
-
-    fn remove_worktree_command(wt: &std::path::Path, agent_id: &AgentId, exact: bool) -> Command {
-        Command::RemoveWorktree {
-            repo_url: None,
-            verified_owner: None,
-            worktree_path: wt.to_string_lossy().into_owned(),
-            expected_agent_id: exact.then(|| agent_id.clone()),
-            expected_execution_generation: exact.then_some(1),
-            expected_spawn_incarnation_id: exact.then(uuid::Uuid::new_v4),
-        }
-    }
-
-    #[tokio::test]
-    async fn remove_worktree_observes_and_removes_an_unreadable_workspace_root() {
-        use std::os::unix::fs::PermissionsExt;
-        if rustix::process::geteuid().is_root() {
-            return;
-        }
-        for exact in [true, false] {
-            let repos = tempfile::tempdir().unwrap();
-            let agent_id = AgentId::new("unreadable-root");
-            let wt = repos
-                .path()
-                .join("worktrees")
-                .join("bucket")
-                .join(agent_id.0.as_str());
-            std::fs::create_dir_all(wt.join("pg")).unwrap();
-            std::fs::write(wt.join("pg/PG_VERSION"), b"16").unwrap();
-            std::fs::set_permissions(&wt, std::fs::Permissions::from_mode(0o000)).unwrap();
-            let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-
-            engine
-                .handle_command(remove_worktree_command(&wt, &agent_id, exact))
-                .await
-                .unwrap_or_else(|error| panic!("exact={exact}: {error}"));
-            assert!(!wt.exists(), "exact={exact}");
-        }
-    }
-
-    #[tokio::test]
-    async fn remove_worktree_repairs_an_inaccessible_agent_dir_above_scratch() {
-        use std::os::unix::fs::PermissionsExt;
-        if rustix::process::geteuid().is_root() {
-            return;
-        }
-        for exact in [true, false] {
-            let repos = tempfile::tempdir().unwrap();
-            let agent_id = AgentId::new("locked-agent-dir");
-            let agent = agent_with_locked_dir(repos.path(), &agent_id);
-            std::fs::write(agent.join("scratch/notes"), b"x").unwrap();
-            std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o000)).unwrap();
-            let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-
-            engine
-                .handle_command(remove_worktree_command(
-                    &agent.join("scratch"),
-                    &agent_id,
-                    exact,
-                ))
-                .await
-                .unwrap_or_else(|error| panic!("exact={exact}: {error}"));
-            assert!(
-                !agent.exists(),
-                "exact={exact}: the owner's agent dir goes too"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn remove_worktree_rejects_a_foreign_agent_dir_above_scratch_permanently() {
-        use std::os::unix::fs::PermissionsExt;
-        if rustix::process::geteuid().is_root() {
-            return;
-        }
-        let repos = tempfile::tempdir().unwrap();
-        let agent_id = AgentId::new("foreign-agent-dir");
-        let agent = agent_with_locked_dir(repos.path(), &agent_id);
-        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        *engine.force_foreign_dir.lock().unwrap() = Some(crate::docker::reclaim::ForeignDir {
-            relative: std::path::PathBuf::from("foreign-agent-dir"),
-            uid: 999,
-            gid: 999,
-            mode: 0o700,
-        });
-
-        let error = engine
-            .handle_command(remove_worktree_command(
-                &agent.join("scratch"),
-                &agent_id,
-                true,
-            ))
-            .await
-            .expect_err("an agent dir nobody can reclaim is permanent");
-        assert_eq!(
-            error.error_code(),
-            Some(crate::types::error::CLEANUP_PERMISSION_DENIED)
-        );
-        let message = error.to_string();
-        assert!(
-            message.contains("workspace identity check failed"),
-            "{message}"
-        );
-        assert!(
-            message.contains("foreign-agent-dir is uid 999 gid 999 mode 0700"),
-            "{message}"
-        );
-        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(agent.join("pg"), std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-
     #[test]
     fn only_cleanup_permission_denials_carry_an_error_code() {
         assert_eq!(
@@ -20388,413 +18188,6 @@ esac
             Some("cleanup_permission_denied")
         );
         assert_eq!(RuntimeError::Other("x".into()).error_code(), None);
-    }
-
-    #[tokio::test]
-    async fn exact_exit_allows_remove_replay_and_purge_without_another_stop() {
-        use crate::ws_client::{ExitedAgentDisposition, ExitedAgentPhase, WorktreeCleanupPhase};
-
-        let _executors = crate::blocking::isolate_test_executors(2, 1);
-        let disk = tempfile::tempdir().unwrap();
-        let engine = durable_cleanup_engine(&disk.path().join("repos"), disk.path()).await;
-        let agent = AgentId::new("exit-then-cleanup");
-        let generation = 6;
-        let incarnation = uuid::Uuid::new_v4();
-        let (url, owner, binding, cwd) = init_export_git_checkout(&engine, &agent);
-        engine
-            .begin_session_attempt(&agent, "1", Some(generation), Some(incarnation))
-            .await
-            .unwrap();
-        engine
-            .record_session_cwd(
-                &agent,
-                "1",
-                Some(generation),
-                Some(incarnation),
-                Some(crate::ws_client::SessionRepo {
-                    endpoint_key: binding.endpoint_key().into(),
-                    owner: binding.owner().clone(),
-                }),
-                &cwd,
-            )
-            .await
-            .unwrap();
-
-        let roots = engine.cleanup_roots.as_ref().unwrap();
-        let resolved = roots.repo_store.lookup(&binding).unwrap().unwrap();
-        let transcript_dir = crate::adapter::claude_jsonl::project_dir_for_exact_cwd(&cwd);
-        let transcript = roots
-            .claude_projects
-            .path()
-            .join(transcript_dir.file_name().unwrap());
-        std::fs::create_dir(&transcript).unwrap();
-        std::fs::write(transcript.join("session.jsonl"), "{}\n").unwrap();
-        let mut handle = fake_supervisor_handle_for_identity(
-            &agent,
-            Some(resolved.layout().bare_path()),
-            Some(cwd.clone()),
-            Some(generation),
-            Some(incarnation),
-        );
-        handle.repo_binding = Some(binding);
-        engine.agents.write().await.insert(agent.clone(), handle);
-        engine
-            .retire_exact_agent(
-                &agent,
-                Some(generation),
-                Some(incarnation),
-                Signal::AgentExited {
-                    agent_id: agent.clone(),
-                    execution_generation: Some(generation),
-                    spawn_incarnation_id: Some(incarnation),
-                    exit_code: None,
-                    signal: None,
-                    exit_reason: ExitReason::Stopped,
-                },
-                true,
-            )
-            .await
-            .unwrap();
-        assert!(engine.active_agents().await.is_empty());
-        assert!(
-            cwd.exists(),
-            "the keep-worktree exit must leave the checkout"
-        );
-        let key = CleanupExecutionKey {
-            agent_id: agent.clone(),
-            execution_generation: Some(generation),
-            spawn_incarnation_id: Some(incarnation),
-        };
-        let exit = engine.reload_exited_agent(&key).await.unwrap().unwrap();
-        assert_eq!(exit.phase, ExitedAgentPhase::PublishedPendingAck);
-        assert_eq!(exit.service_disposition, ExitedAgentDisposition::Pending);
-        assert_eq!(exit.worktree_disposition, ExitedAgentDisposition::Retained);
-
-        let remove = || Command::RemoveWorktree {
-            repo_url: Some(url.clone()),
-            verified_owner: Some(owner.clone()),
-            worktree_path: cwd.to_str().unwrap().into(),
-            expected_agent_id: Some(agent.clone()),
-            expected_execution_generation: Some(generation),
-            expected_spawn_incarnation_id: Some(incarnation),
-        };
-        let _ = engine
-            .handle_command_with_id(remove(), Some("remove-after-exit"))
-            .await
-            .unwrap();
-        assert!(!cwd.exists());
-        assert_eq!(
-            durable_cleanup_records(&engine).await[0].phase,
-            WorktreeCleanupPhase::Completed,
-        );
-        engine
-            .handle_command_with_id(remove(), Some("remove-after-exit"))
-            .await
-            .unwrap();
-        assert!(
-            transcript.exists(),
-            "RemoveWorktree does not purge the session"
-        );
-        engine
-            .handle_command_with_id(
-                Command::PurgeAgentSession {
-                    repo_url: Some(url),
-                    verified_owner: Some(owner),
-                    task_id: "1".into(),
-                    expected_execution_generation: generation,
-                    expected_spawn_incarnation_id: incarnation,
-                    worktree_path: Some(cwd.to_str().unwrap().into()),
-                    agent_id: agent,
-                },
-                Some("purge-after-exit"),
-            )
-            .await
-            .unwrap();
-        assert!(!transcript.exists());
-        let exit = engine.reload_exited_agent(&key).await.unwrap().unwrap();
-        assert_eq!(exit.service_disposition, ExitedAgentDisposition::Pending);
-    }
-
-    #[tokio::test]
-    async fn qualified_cleanup_replay_binds_original_owner_across_restart() {
-        let disk = tempfile::tempdir().unwrap();
-        let repos = disk.path().join("repos");
-        let claude = disk.path().join("claude");
-        let codex = disk.path().join("codex");
-        let agent = AgentId::new("329");
-        let generation = 6;
-        let incarnation = uuid::Uuid::new_v4();
-        let engine = engine_with_test_cleanup_roots(&repos, &claude, &codex);
-        let (url, owner, binding, cwd) = init_export_git_checkout(&engine, &agent);
-        let store = || {
-            crate::ws_client::DurableSignalStore::open(disk.path(), "01TEST00000000000000000000")
-        };
-        engine
-            .install_durable_signal_store(Arc::new(store().await.unwrap()))
-            .await
-            .unwrap();
-        engine
-            .begin_session_attempt(&agent, "1", Some(generation), Some(incarnation))
-            .await
-            .unwrap();
-        engine
-            .record_session_cwd(
-                &agent,
-                "1",
-                Some(generation),
-                Some(incarnation),
-                Some(crate::ws_client::SessionRepo {
-                    endpoint_key: binding.endpoint_key().into(),
-                    owner: binding.owner().clone(),
-                }),
-                &cwd,
-            )
-            .await
-            .unwrap();
-        let command = |url: &str, owner: crate::types::VerifiedRepoOwner, incarnation| {
-            Command::RemoveWorktree {
-                repo_url: Some(url.into()),
-                verified_owner: Some(owner),
-                worktree_path: cwd.to_str().unwrap().into(),
-                expected_agent_id: Some(agent.clone()),
-                expected_execution_generation: Some(generation),
-                expected_spawn_incarnation_id: Some(incarnation),
-            }
-        };
-        let alias = "https://www.github.com/ORG/EXPORT.git";
-        let mut wrong = owner.clone();
-        wrong.repository_id = "4243".into();
-        let artifact = engine
-            .cleanup_roots
-            .as_ref()
-            .unwrap()
-            .runtime_private
-            .path()
-            .join(&agent.0);
-        std::fs::create_dir_all(&artifact).unwrap();
-        std::fs::write(artifact.join("original"), b"remove").unwrap();
-
-        // Simulate interruption after unlink but before artifact cleanup.
-        engine
-            .fail_next_remove_worktree_artifact_cleanup
-            .store(true, Ordering::SeqCst);
-        assert!(engine
-            .handle_command(command(&url, owner.clone(), incarnation))
-            .await
-            .is_err());
-        assert!(!cwd.exists());
-        assert!(artifact.join("original").exists());
-        drop(engine);
-
-        let engine = engine_with_test_cleanup_roots(&repos, &claude, &codex);
-        engine
-            .install_durable_signal_store(Arc::new(store().await.unwrap()))
-            .await
-            .unwrap();
-        assert!(engine
-            .handle_command(command(alias, wrong.clone(), incarnation))
-            .await
-            .is_err());
-        assert!(artifact.join("original").exists());
-        engine
-            .handle_command(command(alias, owner.clone(), incarnation))
-            .await
-            .unwrap();
-        assert!(!artifact.exists());
-        drop(engine);
-
-        // A completed replay must not resolve or modify the store/checkout
-        // now at the saved path, even if a different owner claims the receipt.
-        std::fs::create_dir_all(&cwd).unwrap();
-        std::fs::write(cwd.join("replacement"), b"keep").unwrap();
-        std::fs::create_dir_all(&artifact).unwrap();
-        std::fs::write(artifact.join("replacement"), b"keep").unwrap();
-        let engine = engine_with_test_cleanup_roots(&repos, &claude, &codex);
-        engine
-            .install_durable_signal_store(Arc::new(store().await.unwrap()))
-            .await
-            .unwrap();
-        assert!(engine
-            .handle_command(command(alias, wrong.clone(), incarnation))
-            .await
-            .is_err());
-        engine
-            .handle_command(command(alias, owner.clone(), incarnation))
-            .await
-            .unwrap();
-
-        // A completed v2 receipt names no repository and replays as a no-op.
-        let key = CleanupExecutionKey {
-            agent_id: agent.clone(),
-            execution_generation: Some(generation),
-            spawn_incarnation_id: Some(incarnation),
-        };
-        let mut legacy = engine
-            .worktree_cleanups
-            .read()
-            .await
-            .get(&key)
-            .unwrap()
-            .clone();
-        legacy.version = 2;
-        legacy.repo_fingerprint = None;
-        engine.persist_worktree_cleanup(legacy).await.unwrap();
-        engine
-            .handle_command(command(alias, owner, incarnation))
-            .await
-            .unwrap();
-        assert!(cwd.join("replacement").exists());
-        assert!(artifact.join("replacement").exists());
-    }
-
-    #[tokio::test]
-    async fn completed_exact_cleanup_replay_is_a_side_effect_free_success() {
-        let disk = tempfile::tempdir().unwrap();
-        let repos = tempfile::tempdir().unwrap();
-        let claude = tempfile::tempdir().unwrap();
-        let codex = tempfile::tempdir().unwrap();
-        let agent_id = AgentId::new("completed-cleanup");
-        let incarnation = uuid::Uuid::new_v4();
-        let wt = repos
-            .path()
-            .join("agents")
-            .join(agent_id.0.as_str())
-            .join("scratch");
-        std::fs::create_dir_all(&wt).unwrap();
-        {
-            let engine = engine_with_test_cleanup_roots(repos.path(), claude.path(), codex.path());
-            let store = Arc::new(
-                crate::ws_client::DurableSignalStore::open(
-                    disk.path(),
-                    "01TEST00000000000000000000",
-                )
-                .await
-                .unwrap(),
-            );
-            engine.install_durable_signal_store(store).await.unwrap();
-            test_session_witness(&engine, &agent_id, 8, incarnation, &wt).await;
-            engine
-                .workspace_identities
-                .write()
-                .await
-                .insert(agent_id.clone(), WorkspaceIdentity { path: wt.clone() });
-            engine
-                .handle_command(Command::RemoveWorktree {
-                    repo_url: None,
-                    verified_owner: None,
-                    worktree_path: wt.to_string_lossy().into_owned(),
-                    expected_agent_id: Some(agent_id.clone()),
-                    expected_execution_generation: Some(8),
-                    expected_spawn_incarnation_id: Some(incarnation),
-                })
-                .await
-                .expect("the first exact cleanup succeeds");
-        }
-
-        std::fs::create_dir_all(&wt).unwrap();
-        std::fs::write(wt.join("replacement"), b"keep").unwrap();
-        let artifacts = crate::agent_paths::runtime_dir_for(repos.path(), &agent_id.0);
-        std::fs::create_dir_all(&artifacts).unwrap();
-        std::fs::write(artifacts.join("replacement.cast"), b"keep").unwrap();
-        let restarted = engine_with_test_cleanup_roots(repos.path(), claude.path(), codex.path());
-        let reopened = Arc::new(
-            crate::ws_client::DurableSignalStore::open(disk.path(), "01TEST00000000000000000000")
-                .await
-                .unwrap(),
-        );
-        restarted
-            .install_durable_signal_store(reopened)
-            .await
-            .unwrap();
-        restarted
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_string_lossy().into_owned(),
-                expected_agent_id: Some(agent_id),
-                expected_execution_generation: Some(8),
-                expected_spawn_incarnation_id: Some(incarnation),
-            })
-            .await
-            .expect("an uncached completed replay is idempotent");
-        assert!(wt.join("replacement").exists());
-        assert!(artifacts.join("replacement.cast").exists());
-    }
-
-    #[tokio::test]
-    async fn exact_cleanup_recovers_artifact_retry_after_restart() {
-        let disk = tempfile::tempdir().unwrap();
-        let repos = tempfile::tempdir().unwrap();
-        let claude = tempfile::tempdir().unwrap();
-        let codex = tempfile::tempdir().unwrap();
-        let agent_id = AgentId::new("restart-cleanup");
-        let incarnation = uuid::Uuid::new_v4();
-        let wt = repos
-            .path()
-            .join("agents")
-            .join(agent_id.0.as_str())
-            .join("scratch");
-        std::fs::create_dir_all(&wt).unwrap();
-        let artifacts = crate::agent_paths::runtime_dir_for(repos.path(), &agent_id.0);
-        std::fs::create_dir_all(&artifacts).unwrap();
-        std::fs::write(artifacts.join("recording.cast"), b"recording").unwrap();
-
-        {
-            let engine = engine_with_test_cleanup_roots(repos.path(), claude.path(), codex.path());
-            let store = Arc::new(
-                crate::ws_client::DurableSignalStore::open(
-                    disk.path(),
-                    "01TEST00000000000000000000",
-                )
-                .await
-                .unwrap(),
-            );
-            engine.install_durable_signal_store(store).await.unwrap();
-            test_session_witness(&engine, &agent_id, 12, incarnation, &wt).await;
-            engine
-                .workspace_identities
-                .write()
-                .await
-                .insert(agent_id.clone(), WorkspaceIdentity { path: wt.clone() });
-            engine
-                .fail_next_remove_worktree_artifact_cleanup
-                .store(true, Ordering::SeqCst);
-            engine
-                .handle_command(Command::RemoveWorktree {
-                    repo_url: None,
-                    verified_owner: None,
-                    worktree_path: wt.to_string_lossy().into_owned(),
-                    expected_agent_id: Some(agent_id.clone()),
-                    expected_execution_generation: Some(12),
-                    expected_spawn_incarnation_id: Some(incarnation),
-                })
-                .await
-                .expect_err("the first runtime stops between cleanup stages");
-        }
-
-        let restarted = engine_with_test_cleanup_roots(repos.path(), claude.path(), codex.path());
-        let reopened = Arc::new(
-            crate::ws_client::DurableSignalStore::open(disk.path(), "01TEST00000000000000000000")
-                .await
-                .unwrap(),
-        );
-        restarted
-            .install_durable_signal_store(reopened)
-            .await
-            .unwrap();
-        assert!(restarted.workspace_identities.read().await.is_empty());
-        restarted
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_string_lossy().into_owned(),
-                expected_agent_id: Some(agent_id),
-                expected_execution_generation: Some(12),
-                expected_spawn_incarnation_id: Some(incarnation),
-            })
-            .await
-            .expect("durable cleanup evidence must authorize the remaining artifact stage");
-        assert!(!artifacts.exists());
     }
 
     /// Records the recovery has to choose between. Built here rather than
@@ -20997,44 +18390,6 @@ esac
         assert!(engine.workspace_identities.read().await.is_empty());
     }
 
-    #[tokio::test]
-    async fn legacy_cleanup_reclaims_a_stopped_generation_without_incarnation() {
-        let repos = tempfile::tempdir().unwrap();
-        let agent_id = AgentId::new("legacy-stopped-agent");
-        let wt = repos
-            .path()
-            .join("worktrees")
-            .join("repo")
-            .join(agent_id.0.as_str());
-        std::fs::create_dir_all(&wt).unwrap();
-        std::fs::write(wt.join("legacy-state.txt"), b"remove after stop").unwrap();
-
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let result = engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_string_lossy().into_owned(),
-                expected_agent_id: Some(agent_id),
-                expected_execution_generation: Some(7),
-                expected_spawn_incarnation_id: None,
-            })
-            .await;
-
-        assert!(
-            result.is_ok(),
-            "legacy cleanup should ack removal: {result:?}"
-        );
-        assert!(!wt.exists(), "legacy stopped workspace must be reclaimed");
-    }
-
-    /// `PurgeAgentSession` removes the agent's Claude transcript dir, and does so
-    /// via the CANONICALIZED `repos_dir`. The test passes a *symlinked* repos_dir:
-    /// without the canonicalize-first fix the handler would build the cwd from the
-    /// symlink path, `project_dir_for`'s own canonicalize (of the already-gone
-    /// worktree) would fall back to that literal path, and the resulting hash would
-    /// NOT match the dir we pre-create from the canonical path — so the delete would
-    /// miss and this assertion would fail.
     /// Sets an env var for the duration of a test and restores the prior value
     /// (or unsets it) on drop — including on an `assert!` panic, so the override
     /// can never leak into a later test in the shared test binary.
@@ -21139,36 +18494,6 @@ esac
         );
     }
 
-    #[tokio::test]
-    async fn purge_agent_session_requires_repos_dir() {
-        let engine = RuntimeEngine::new();
-        let err = engine
-            .handle_command(test_purge_command(
-                &AgentId::new("agent-1"),
-                0,
-                uuid::Uuid::new_v4(),
-            ))
-            .await
-            .expect_err("missing repos_dir must be rejected");
-        assert!(
-            err.to_string()
-                .contains("--repos-dir required for PurgeAgentSession"),
-            "{err}"
-        );
-    }
-
-    fn test_purge_command(agent: &AgentId, generation: u64, incarnation: uuid::Uuid) -> Command {
-        Command::PurgeAgentSession {
-            repo_url: None,
-            verified_owner: None,
-            task_id: "1".into(),
-            expected_execution_generation: generation,
-            expected_spawn_incarnation_id: incarnation,
-            worktree_path: None,
-            agent_id: agent.clone(),
-        }
-    }
-
     async fn test_session_witness(
         engine: &RuntimeEngine,
         agent: &AgentId,
@@ -21186,52 +18511,6 @@ esac
             .unwrap();
     }
 
-    /// A removal that genuinely fails to free the disk must be *rejected*, not
-    /// acked as a success — otherwise the control plane records the worktree as
-    /// cleaned up while gigabytes stay on disk with nothing left to retry it.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn remove_worktree_propagates_failure_into_ack() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let repos = tempfile::tempdir().unwrap();
-        let parent = repos.path().join("worktrees").join("repo");
-        let wt = parent.join("agent-2");
-        std::fs::create_dir_all(&wt).unwrap();
-        std::fs::write(wt.join("file.txt"), b"data").unwrap();
-
-        let mut perms = std::fs::metadata(&parent).unwrap().permissions();
-        perms.set_mode(0o555);
-        std::fs::set_permissions(&parent, perms).unwrap();
-        // Skip when the mode isn't enforced (running as root).
-        if std::fs::write(parent.join(".probe"), b"x").is_ok() {
-            let _ = std::fs::remove_file(parent.join(".probe"));
-            return;
-        }
-
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let result = engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_str().unwrap().to_string(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await;
-
-        let mut perms = std::fs::metadata(&parent).unwrap().permissions();
-        perms.set_mode(0o755);
-        let _ = std::fs::set_permissions(&parent, perms);
-
-        let err = result.expect_err("unreclaimable worktree must be rejected, not acked ok");
-        assert!(
-            err.to_string().contains("RemoveWorktree cleanup failed"),
-            "ack error should identify the failed cleanup, got: {err}"
-        );
-    }
-
     /// Build `<repos>/worktrees/repo-a/<name>` with some content, returning it.
     #[cfg(test)]
     fn make_wt(repos: &std::path::Path, name: &str) -> std::path::PathBuf {
@@ -21239,610 +18518,6 @@ esac
         std::fs::create_dir_all(wt.join("src")).unwrap();
         std::fs::write(wt.join("src").join("f.bin"), vec![3u8; 32]).unwrap();
         wt
-    }
-
-    /// `repoUrl` omitted: an orphan with a dangling gitdir is unlinked
-    /// directly. There is no bare repo to consult and nothing for git to
-    /// prune, which is exactly why the field can be absent.
-    #[tokio::test]
-    async fn remove_worktree_without_repo_url_unlinks_orphan() {
-        let repos = tempfile::tempdir().unwrap();
-        let wt = make_wt(repos.path(), "77");
-        std::fs::write(wt.join(".git"), "gitdir: /gone/bare.git/worktrees/77").unwrap();
-
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let result = engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_str().unwrap().to_string(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await;
-
-        assert!(result.is_ok(), "orphan unlink should ack ok: {result:?}");
-        assert!(!wt.exists(), "orphan must be removed without a repoUrl");
-    }
-
-    #[tokio::test]
-    async fn identity_free_remove_refuses_live_runtime_path() {
-        let repos = tempfile::tempdir().unwrap();
-        let wt = make_wt(repos.path(), "live-7");
-        let id = AgentId::new("live-owner");
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        engine.agents.write().await.insert(
-            id.clone(),
-            fake_supervisor_handle(&id, None, Some(wt.clone())),
-        );
-
-        let err = engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_string_lossy().into_owned(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await
-            .expect_err("identity-free cleanup must refuse a live runtime path");
-
-        assert!(err.to_string().contains("live agent"), "got: {err}");
-        assert!(wt.join("src/f.bin").exists());
-    }
-
-    #[tokio::test]
-    async fn identity_free_remove_refuses_spawning_runtime_path() {
-        let repos = tempfile::tempdir().unwrap();
-        let wt = make_wt(repos.path(), "spawning-8");
-        let id = AgentId::new("spawning-owner");
-        let join = tokio::spawn(std::future::pending::<()>());
-        let abort = join.abort_handle();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        engine.spawning.write().await.insert(
-            id.clone(),
-            SpawnReservation {
-                checkout: Default::default(),
-                review: false,
-                cancel: Arc::new(AtomicBool::new(false)),
-                keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
-                worktree_relative: None,
-                bare_relative: None,
-                finished: Arc::new(AtomicBool::new(false)),
-                filesystem_ops: Arc::new(AtomicUsize::new(0)),
-                filesystem_notify: Arc::new(tokio::sync::Notify::new()),
-                abort: abort.clone(),
-                record: AgentRecord {
-                    id,
-                    execution_generation: Some(3),
-                    spawn_incarnation_id: Some(uuid::Uuid::new_v4()),
-                    turn_epoch: None,
-                    last_turn_epoch: 0,
-                    pending_delivery_ids: Vec::new(),
-                    delivery_dispositions: Vec::new(),
-                    adapter: "test".into(),
-                    state: AgentState::Starting,
-                    pid: None,
-                    worktree_name: None,
-                    worktree_path: Some(wt.clone()),
-                    last_activity: SystemTime::now(),
-                },
-                queued_inputs: Vec::new(),
-                completion: TerminalCompletion::pending(),
-            },
-        );
-
-        let err = engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_string_lossy().into_owned(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await
-            .expect_err("identity-free cleanup must refuse a spawning runtime path");
-
-        assert!(err.to_string().contains("spawning agent"), "got: {err}");
-        assert!(wt.join("src/f.bin").exists());
-        abort.abort();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn identity_free_remove_refuses_symlink_alias_of_live_runtime_path() {
-        let repos = tempfile::tempdir().unwrap();
-        let wt = make_wt(repos.path(), "live-alias-9");
-        let alias = repos.path().join("worktrees/repo-a/alias-9");
-        std::os::unix::fs::symlink(&wt, &alias).unwrap();
-        let id = AgentId::new("alias-owner");
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        engine.agents.write().await.insert(
-            id.clone(),
-            fake_supervisor_handle(&id, None, Some(wt.clone())),
-        );
-
-        let err = engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: alias.to_string_lossy().into_owned(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await
-            .expect_err("a symlink alias must not hide a live runtime path");
-
-        assert!(err.to_string().contains("live agent"), "got: {err}");
-        assert!(wt.join("src/f.bin").exists());
-        assert!(alias.exists());
-    }
-
-    #[tokio::test]
-    async fn remove_worktree_verifies_binding_and_prunes_only_its_registration() {
-        fn git(args: &[&str], cwd: &std::path::Path) {
-            let ok = std::process::Command::new("git")
-                .arg("-C")
-                .arg(cwd)
-                .args(args)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok, "git {args:?} failed");
-        }
-
-        let src = tempfile::tempdir().unwrap();
-        git(&["init"], src.path());
-        git(&["config", "user.email", "t@t.c"], src.path());
-        git(&["config", "user.name", "t"], src.path());
-        // Override any global commit.gpgsign — parallel gpg signing fails under load.
-        git(&["config", "commit.gpgsign", "false"], src.path());
-        git(&["config", "tag.gpgsign", "false"], src.path());
-        std::fs::write(src.path().join("f.txt"), "a").unwrap();
-        git(&["add", "f.txt"], src.path());
-        git(&["commit", "-m", "init"], src.path());
-
-        for legacy in [true, false] {
-            let repos = tempfile::tempdir().unwrap();
-            let repo_url = "https://example.com/o/repo-x";
-            let unrelated = "https://example.com/o-repo/x";
-            let owner = crate::types::VerifiedRepoOwner {
-                provider: crate::types::GitProviderKind::Gitlab,
-                forge_origin: "https://example.com".into(),
-                repository_id: "55".into(),
-            };
-            let binding =
-                workspace_removal::verified_binding(Some(repo_url.into()), Some(owner.clone()))
-                    .unwrap()
-                    .unwrap();
-            let create = |bare: &std::path::Path| {
-                git(&["init", "--bare", "-b", "main"], bare);
-                git(
-                    &[
-                        "fetch",
-                        src.path().to_str().unwrap(),
-                        "HEAD:refs/heads/main",
-                    ],
-                    bare,
-                );
-                git(&["remote", "add", "origin", binding.endpoint()], bare);
-            };
-            let root = crate::safe_remove::PinnedRoot::admit(repos.path(), false).unwrap();
-            let store = repo::RepoStore::open(root).unwrap();
-            if legacy {
-                let bucket = repo::normalize_repo_name(repo_url);
-                let bare = repos.path().join(format!("{bucket}.git"));
-                std::fs::create_dir(&bare).unwrap();
-                create(&bare);
-            } else {
-                let layout = store.provisional(&binding).unwrap();
-                store
-                    .initialize(&layout, &binding, |bare| {
-                        create(bare.path());
-                        Ok(())
-                    })
-                    .unwrap();
-            }
-            let store = repo::RepoStore::open(store.root().clone()).unwrap();
-            let resolved = store.lookup(&binding).unwrap().unwrap();
-            let bare = resolved.layout().bare_path();
-            let wt = resolved.layout().worktree_path("55").unwrap();
-            let sibling = resolved.layout().worktree_path("56").unwrap();
-            std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
-            worktree::worktree_add_branch(&bare, &wt, "agent-55", "HEAD", false, false).unwrap();
-            worktree::worktree_add_branch(&bare, &sibling, "agent-56", "HEAD", false, false)
-                .unwrap();
-            std::fs::write(sibling.join("dirty"), b"keep me").unwrap();
-            // An interrupted removal leaves a directory without its pointer.
-            std::fs::remove_file(wt.join(".git")).unwrap();
-            drop(store);
-            let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-
-            let list = |url: &str, cursor| Command::ListWorktrees {
-                repo_url: Some(url.into()),
-                verified_owner: Some(owner.clone()),
-                include_sizes: false,
-                page_size: 1,
-                cursor,
-                check_paths: None,
-            };
-            let first = engine
-                .handle_command(list(repo_url, None))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(first["entries"][0]["path"], wt.to_str().unwrap());
-            let cursor = first["nextCursor"].as_str().unwrap().to_owned();
-            let empty = engine
-                .handle_command(list(unrelated, None))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(empty["entries"].as_array().unwrap().len(), 0);
-            assert!(engine
-                .handle_command(list(unrelated, Some(cursor.clone())))
-                .await
-                .is_err());
-            let second = engine
-                .handle_command(list(repo_url, Some(cursor)))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(second["entries"][0]["path"], sibling.to_str().unwrap());
-
-            let remove = |url: &str| Command::RemoveWorktree {
-                repo_url: Some(url.into()),
-                verified_owner: Some(owner.clone()),
-                worktree_path: wt.to_str().unwrap().to_owned(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            };
-            engine.handle_command(remove(repo_url)).await.unwrap();
-            let roots = engine.cleanup_roots.as_ref().unwrap();
-            assert!(!wt.exists());
-            assert_eq!(std::fs::read(sibling.join("dirty")).unwrap(), b"keep me");
-            assert_eq!(
-                std::fs::read_dir(bare.join("worktrees")).unwrap().count(),
-                1
-            );
-            let resolved = roots.repo_store.lookup(&binding).unwrap().unwrap();
-            roots
-                .repo_store
-                .open_workspace(&resolved, &sibling)
-                .unwrap();
-        }
-    }
-
-    /// SECURITY: a path outside `<repos_dir>/worktrees/` is rejected with an
-    /// ack error, and nothing is touched. Without this bound, optional
-    /// `repoUrl` would make `RemoveWorktree` an arbitrary recursive delete
-    /// reachable over the wire.
-    #[tokio::test]
-    async fn remove_worktree_rejects_path_outside_worktrees_root() {
-        let repos = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(repos.path().join("worktrees")).unwrap();
-
-        // A directory that exists but lives outside the worktrees tree.
-        let outside = tempfile::tempdir().unwrap();
-        let victim = outside.path().join("precious");
-        std::fs::create_dir_all(&victim).unwrap();
-        std::fs::write(victim.join("data.txt"), b"do not delete").unwrap();
-
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-
-        for repo_url in [None, Some("https://example.com/o/repo".to_string())] {
-            let with_url = repo_url.is_some();
-            let err = engine
-                .handle_command(Command::RemoveWorktree {
-                    repo_url,
-                    verified_owner: with_url.then(|| crate::types::VerifiedRepoOwner {
-                        provider: crate::types::GitProviderKind::Gitlab,
-                        forge_origin: "https://example.com".into(),
-                        repository_id: "55".into(),
-                    }),
-                    worktree_path: victim.to_str().unwrap().to_string(),
-                    expected_agent_id: None,
-                    expected_execution_generation: None,
-                    expected_spawn_incarnation_id: None,
-                })
-                .await
-                .expect_err("outside path must be rejected (repo_url present: {with_url})");
-            assert!(
-                err.to_string().contains("outside"),
-                "rejection should explain the containment failure (repo_url present: {with_url}), got: {err}"
-            );
-            assert!(
-                victim.join("data.txt").exists(),
-                "nothing outside the worktrees root may be touched"
-            );
-        }
-    }
-
-    /// SECURITY: a symlink inside the worktrees tree pointing outside it is
-    /// rejected on its *resolved* target, not its apparent path — otherwise
-    /// the prefix check would be trivially bypassable.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn remove_worktree_rejects_symlink_escaping_the_root() {
-        let repos = tempfile::tempdir().unwrap();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        std::fs::create_dir_all(repos.path().join("worktrees").join("repo-a")).unwrap();
-
-        let outside = tempfile::tempdir().unwrap();
-        let victim = outside.path().join("precious");
-        std::fs::create_dir_all(&victim).unwrap();
-        std::fs::write(victim.join("data.txt"), b"do not delete").unwrap();
-
-        // Looks like a normal worktree path; actually points out of the tree.
-        let link = repos.path().join("worktrees").join("repo-a").join("99");
-        std::os::unix::fs::symlink(&victim, &link).unwrap();
-
-        let err = engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: link.to_str().unwrap().to_string(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await
-            .expect_err("symlink escaping the root must be rejected");
-
-        assert!(err.to_string().contains("outside"), "got: {err}");
-        assert!(
-            victim.join("data.txt").exists(),
-            "the symlink target must be untouched"
-        );
-        assert!(link.exists(), "the symlink itself must be untouched");
-    }
-
-    /// The ordering bug this pins: the owner used to be guessed from
-    /// `worktree_path`'s leaf name and the artifacts dir deleted BEFORE the
-    /// confinement check, so a command that was then refused for pointing
-    /// outside the root had already destroyed an unrelated agent's recording.
-    #[tokio::test]
-    async fn remove_worktree_outside_the_root_cannot_touch_a_recording() {
-        let repos = tempfile::tempdir().unwrap();
-        // A real (empty) worktrees root, so the rejection below is genuinely
-        // "outside the root" and not merely "the root does not resolve".
-        std::fs::create_dir_all(repos.path().join("worktrees")).unwrap();
-        // Pin the root before other asynchronous test/runtime cleanup can
-        // observe any children created below it.
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let elsewhere = tempfile::tempdir().unwrap();
-        // A directory whose leaf name collides with a real agent id.
-        let decoy = elsewhere.path().join("77");
-        std::fs::create_dir_all(&decoy).unwrap();
-
-        // Agent 77 is alive and well, with a recording worth keeping.
-        let arts = crate::agent_paths::runtime_dir_for(repos.path(), "77");
-        std::fs::create_dir_all(&arts).unwrap();
-        let recording = crate::pty::recorder::pty_recording_path_for(&arts);
-        std::fs::write(&recording, b"{\"version\":2}\n").unwrap();
-
-        let err = engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: decoy.to_string_lossy().into_owned(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await
-            .expect_err("a path outside the worktrees root must be rejected");
-        assert!(err.to_string().contains("outside"), "got: {err}");
-
-        assert!(
-            recording.is_file(),
-            "a REJECTED command must not have deleted agent 77's recording"
-        );
-        assert!(decoy.exists(), "the out-of-root directory is untouched too");
-    }
-
-    /// The second half of the same rule: a removal whose cleanup fails leaves
-    /// the worktree on disk for the orphan sweeper to retry, so destroying the
-    /// recording first would make that retry lossy for no reason.
-    #[tokio::test]
-    async fn remove_worktree_keeps_the_recording_when_cleanup_fails() {
-        let repos = tempfile::tempdir().unwrap();
-        // A FILE where a worktree directory should be: it canonicalises, it is
-        // strictly under the root at the required `<bucket>/<agent>` depth, so
-        // it clears confinement — and then `remove_dir_all` fails on it.
-        let bucket = repos.path().join("agents").join("88");
-        std::fs::create_dir_all(&bucket).unwrap();
-        let not_a_dir = bucket.join("scratch");
-        std::fs::write(&not_a_dir, b"not a directory").unwrap();
-
-        let arts = crate::agent_paths::runtime_dir_for(repos.path(), "88");
-        std::fs::create_dir_all(&arts).unwrap();
-        let recording = crate::pty::recorder::pty_recording_path_for(&arts);
-        std::fs::write(&recording, b"{\"version\":2}\n").unwrap();
-
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let err = engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: not_a_dir.to_string_lossy().into_owned(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await
-            .expect_err("cleanup must fail on a non-directory");
-        assert!(err.to_string().contains("cleanup failed"), "got: {err}");
-
-        assert!(
-            recording.is_file(),
-            "a FAILED cleanup must leave the recording for the retry"
-        );
-    }
-
-    /// The happy path still reclaims it — the fix must not turn the removal
-    /// into a no-op.
-    #[tokio::test]
-    async fn remove_worktree_reclaims_the_recording_after_successful_cleanup() {
-        let repos = tempfile::tempdir().unwrap();
-        let wt = repos.path().join("agents").join("99").join("scratch");
-        std::fs::create_dir_all(wt.join("src")).unwrap();
-
-        let arts = crate::agent_paths::runtime_dir_for(repos.path(), "99");
-        std::fs::create_dir_all(&arts).unwrap();
-        std::fs::write(crate::pty::recorder::pty_recording_path_for(&arts), b"x").unwrap();
-
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_string_lossy().into_owned(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await
-            .expect("removal succeeds");
-
-        assert!(!wt.exists());
-        assert!(!arts.exists(), "the artifacts dir goes with the worktree");
-    }
-
-    #[tokio::test]
-    async fn orphan_sweep_removes_conflict_files_and_version_sidecars() {
-        for scratch in [false, true] {
-            let repos = tempfile::tempdir().unwrap();
-            let agent_root = repos.path().join("agents/77");
-            let memory_root = agent_root.join("project/mem");
-            std::fs::create_dir_all(&memory_root).unwrap();
-            let body = memory_root.join("1.md");
-            let version = memory_root.join(".1.md.version");
-            std::fs::write(
-                &body,
-                "<<<<<<< current\nprivate body\n=======\nproposal\n>>>>>>> proposed",
-            )
-            .unwrap();
-            std::fs::write(&version, "sstage.2").unwrap();
-            let workspace = if scratch {
-                agent_root.join("scratch")
-            } else {
-                repos.path().join("worktrees/repo/77")
-            };
-            std::fs::create_dir_all(&workspace).unwrap();
-            let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-            let inventory = engine
-                .handle_command(Command::ListWorktrees {
-                    repo_url: None,
-                    verified_owner: None,
-                    include_sizes: false,
-                    page_size: 512,
-                    cursor: None,
-                    check_paths: None,
-                })
-                .await
-                .unwrap()
-                .unwrap();
-            let entry = inventory["entries"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|entry| entry["agentId"] == 77)
-                .unwrap();
-            engine
-                .handle_command(Command::RemoveWorktree {
-                    repo_url: None,
-                    verified_owner: None,
-                    worktree_path: entry["path"].as_str().unwrap().to_owned(),
-                    expected_agent_id: None,
-                    expected_execution_generation: None,
-                    expected_spawn_incarnation_id: None,
-                })
-                .await
-                .expect("orphan cleanup must acknowledge only after removing agent files");
-            assert!(!body.exists());
-            assert!(!version.exists());
-            assert!(!agent_root.exists());
-            assert!(!workspace.exists());
-        }
-    }
-
-    /// An identity-free command for an already-gone path names no agent, so it
-    /// may not guess a victim from the path. An exact command names its agent,
-    /// so it reclaims that agent's artifacts even with the tree already gone.
-    #[tokio::test]
-    async fn already_gone_worktree_reclaims_only_a_named_agents_artifacts() {
-        let repos = tempfile::tempdir().unwrap();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-
-        let guessed = crate::agent_paths::runtime_dir_for(repos.path(), "111");
-        std::fs::create_dir_all(&guessed).unwrap();
-        let named = crate::agent_paths::runtime_dir_for(repos.path(), "222");
-        std::fs::create_dir_all(&named).unwrap();
-
-        // Identity-free, path already gone: nothing may be guessed from it.
-        let vanished = repos.path().join("agents").join("111").join("scratch");
-        engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: vanished.to_string_lossy().into_owned(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await
-            .expect("already-gone is a no-op success");
-        assert!(
-            guessed.exists(),
-            "an unvalidatable path must not name a victim"
-        );
-
-        // Identity-bearing after restart: the control-plane tuple names the
-        // owner, so its leftover artifacts go.
-        let vanished2 = repos.path().join("agents").join("222").join("scratch");
-        engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: vanished2.to_string_lossy().into_owned(),
-                expected_agent_id: Some(AgentId::new("222")),
-                expected_execution_generation: Some(1),
-                expected_spawn_incarnation_id: Some(uuid::Uuid::nil()),
-            })
-            .await
-            .expect("exact cleanup of a gone tree succeeds");
-        assert!(!named.exists(), "the named owner's recording goes");
-    }
-
-    /// The worktrees root itself is never deletable as a unit.
-    #[tokio::test]
-    async fn remove_worktree_rejects_the_root_itself() {
-        let repos = tempfile::tempdir().unwrap();
-        let root = repos.path().join("worktrees");
-        std::fs::create_dir_all(root.join("repo-a")).unwrap();
-
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let err = engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: root.to_str().unwrap().to_string(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await
-            .expect_err("the worktrees root must not be removable");
-        assert!(err.to_string().contains("outside"), "got: {err}");
-        assert!(root.join("repo-a").exists());
     }
 
     /// Build a `SupervisorHandle` good enough to exercise `StopAgent`'s
@@ -22599,151 +19274,6 @@ esac
     }
 
     #[tokio::test]
-    async fn reconnect_removal_requires_independent_proof_for_each_checkout() {
-        let disk = tempfile::tempdir().unwrap();
-        let repos = disk.path().join("repos");
-        let claude = disk.path().join("claude");
-        let codex = disk.path().join("codex");
-        let agent = AgentId::new("749");
-        let generation = 4;
-        let incarnation = uuid::Uuid::new_v4();
-        let open_store = || {
-            crate::ws_client::DurableSignalStore::open(disk.path(), "01TEST00000000000000000000")
-        };
-        let engine = engine_with_test_cleanup_roots(&repos, &claude, &codex);
-        engine
-            .install_durable_signal_store(Arc::new(open_store().await.unwrap()))
-            .await
-            .unwrap();
-        let (url, owner, binding, cwd) = init_export_git_checkout(&engine, &agent);
-        let roots = engine.cleanup_roots.as_ref().unwrap();
-        let resolved = roots.repo_store.lookup(&binding).unwrap().unwrap();
-        let original = cwd.clone();
-        let bare = resolved.layout().bare_path();
-        let remove = |path: &std::path::Path, g| Command::RemoveWorktree {
-            repo_url: Some(url.clone()),
-            verified_owner: Some(owner.clone()),
-            worktree_path: path.to_str().unwrap().into(),
-            expected_agent_id: Some(agent.clone()),
-            expected_execution_generation: Some(g),
-            expected_spawn_incarnation_id: Some(incarnation),
-        };
-        let session_repo = crate::ws_client::SessionRepo {
-            endpoint_key: binding.endpoint_key().into(),
-            owner: binding.owner().clone(),
-        };
-        let retire = async |engine: &RuntimeEngine, generation, cwd: &std::path::Path, bare| {
-            engine
-                .begin_session_attempt(&agent, "1", Some(generation), Some(incarnation))
-                .await
-                .unwrap();
-            engine
-                .record_session_cwd(
-                    &agent,
-                    "1",
-                    Some(generation),
-                    Some(incarnation),
-                    Some(session_repo.clone()),
-                    cwd,
-                )
-                .await
-                .unwrap();
-            let mut handle = fake_supervisor_handle_for_identity(
-                &agent,
-                Some(bare),
-                Some(cwd.to_owned()),
-                Some(generation),
-                Some(incarnation),
-            );
-            handle.repo_binding = Some(binding.clone());
-            handle.live_facts.set_session("sess-1", None);
-            engine.agents.write().await.insert(agent.clone(), handle);
-            engine
-                .retire_exact_agent(
-                    &agent,
-                    Some(generation),
-                    Some(incarnation),
-                    Signal::AgentExited {
-                        agent_id: agent.clone(),
-                        execution_generation: Some(generation),
-                        spawn_incarnation_id: Some(incarnation),
-                        exit_code: Some(0),
-                        signal: None,
-                        exit_reason: ExitReason::Clean,
-                    },
-                    true,
-                )
-                .await
-                .unwrap();
-        };
-        retire(&engine, generation, &cwd, bare.clone()).await;
-        engine
-            .handle_command(remove(&original, generation))
-            .await
-            .unwrap();
-        assert!(!original.exists());
-        drop(engine);
-
-        // Model the same repository on an independently adopted legacy layout.
-        // Keep the durable cleanup journal and the agent roots across reconnect.
-        let bucket = repo::normalize_repo_name(&url);
-        std::fs::rename(
-            repos.join(".unc-repo-stores"),
-            disk.path().join("old-index"),
-        )
-        .unwrap();
-        std::fs::rename(bare, repos.join(format!("{bucket}.git"))).unwrap();
-        let engine = engine_with_test_cleanup_roots(&repos, &claude, &codex);
-        engine
-            .install_durable_signal_store(Arc::new(open_store().await.unwrap()))
-            .await
-            .unwrap();
-        let roots = engine.cleanup_roots.as_ref().unwrap();
-        let resolved = roots.repo_store.lookup(&binding).unwrap().unwrap();
-        let cwd = resolved.layout().worktree_path(&agent.0).unwrap();
-        assert_ne!(cwd, original);
-        std::fs::create_dir_all(cwd.parent().unwrap()).unwrap();
-        worktree::worktree_add_branch(
-            &resolved.layout().bare_path(),
-            &cwd,
-            "live",
-            "HEAD",
-            false,
-            false,
-        )
-        .unwrap();
-        let generation = generation + 1;
-        retire(&engine, generation, &cwd, resolved.layout().bare_path()).await;
-        assert!(engine
-            .handle_command(remove(&cwd, generation - 2))
-            .await
-            .is_err());
-        assert!(cwd.exists());
-        engine
-            .handle_command(remove(&original, generation - 1))
-            .await
-            .unwrap();
-        assert!(cwd.exists());
-        engine
-            .handle_command(remove(&cwd, generation))
-            .await
-            .unwrap();
-        assert!(!cwd.exists());
-        engine
-            .handle_command(Command::PurgeAgentSession {
-                repo_url: Some(url),
-                verified_owner: Some(owner),
-                task_id: "1".into(),
-                expected_execution_generation: generation,
-                expected_spawn_incarnation_id: incarnation,
-                worktree_path: Some(cwd.to_str().unwrap().into()),
-                agent_id: agent,
-            })
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
     async fn export_cleaned_git_checkout_requires_the_retained_session_address() {
         let disk = tempfile::tempdir().unwrap();
         let repos = disk.path().join("repos");
@@ -22760,7 +19290,7 @@ esac
             .install_durable_signal_store(Arc::new(open_store().await.unwrap()))
             .await
             .unwrap();
-        let (url, owner, binding, cwd) = init_export_git_checkout(&engine, &agent);
+        let (_url, owner, binding, cwd) = init_export_git_checkout(&engine, &agent);
         let roots = engine.cleanup_roots.as_ref().unwrap();
         let resolved = roots.repo_store.lookup(&binding).unwrap().unwrap();
         let session_repo = crate::ws_client::SessionRepo {
@@ -22817,13 +19347,8 @@ esac
             .await
             .unwrap();
         engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: Some(url.clone()),
-                verified_owner: Some(owner.clone()),
-                worktree_path: cwd.to_str().unwrap().into(),
-                expected_agent_id: Some(agent.clone()),
-                expected_execution_generation: Some(generation),
-                expected_spawn_incarnation_id: Some(incarnation),
+            .handle_command(Command::RemoveCheckout {
+                agent_id: agent.clone(),
             })
             .await
             .unwrap();
@@ -23062,217 +19587,6 @@ esac
     }
 
     #[tokio::test]
-    async fn session_export_metadata_survives_exact_retirement_and_restart() {
-        let disk = tempfile::tempdir().unwrap();
-        let repos = tempfile::tempdir().unwrap();
-        let claude = tempfile::tempdir().unwrap();
-        let codex = tempfile::tempdir().unwrap();
-        let agent_id = AgentId::new("4703");
-        let incarnation = uuid::Uuid::new_v4();
-        let relative_worktree = std::path::Path::new(agent_id.0.as_str()).join("scratch");
-        let worktree = repos.path().join("agents").join(&relative_worktree);
-        std::fs::create_dir_all(&worktree).unwrap();
-        let rollout_relative = std::path::Path::new("sessions").join("rollout.jsonl");
-        // Codex reports paths under the resolved home, as production hands it
-        // the canonical root; macOS temp dirs sit behind `/var -> private/var`.
-        let rollout = codex.path().canonicalize().unwrap().join(&rollout_relative);
-        std::fs::create_dir_all(rollout.parent().unwrap()).unwrap();
-        std::fs::write(&rollout, "{}\n").unwrap();
-        {
-            let engine = engine_with_test_cleanup_roots(repos.path(), claude.path(), codex.path());
-            let store = Arc::new(
-                crate::ws_client::DurableSignalStore::open(
-                    disk.path(),
-                    "01TEST00000000000000000000",
-                )
-                .await
-                .unwrap(),
-            );
-            engine.install_durable_signal_store(store).await.unwrap();
-            test_session_witness(
-                &engine,
-                &agent_id,
-                8,
-                incarnation,
-                &worktree.canonicalize().unwrap(),
-            )
-            .await;
-            let handle = fake_supervisor_handle_for_identity(
-                &agent_id,
-                None,
-                Some(worktree),
-                Some(8),
-                Some(incarnation),
-            );
-            handle.live_facts.set_session("sess-1", Some(&rollout));
-            handle
-                .live_facts
-                .set_http_base_url("http://127.0.0.1:43123");
-            engine.agents.write().await.insert(agent_id.clone(), handle);
-            engine
-                .retire_exact_agent(
-                    &agent_id,
-                    Some(8),
-                    Some(incarnation),
-                    Signal::AgentExited {
-                        agent_id: agent_id.clone(),
-                        execution_generation: Some(8),
-                        spawn_incarnation_id: Some(incarnation),
-                        exit_code: Some(0),
-                        signal: None,
-                        exit_reason: ExitReason::Clean,
-                    },
-                    true,
-                )
-                .await
-                .unwrap();
-        }
-
-        let engine = engine_with_test_cleanup_roots(repos.path(), claude.path(), codex.path());
-        let reopened = Arc::new(
-            crate::ws_client::DurableSignalStore::open(disk.path(), "01TEST00000000000000000000")
-                .await
-                .unwrap(),
-        );
-        engine
-            .install_durable_signal_store(reopened.clone())
-            .await
-            .unwrap();
-        assert!(
-            retained_inventory(&engine).await.is_empty(),
-            "terminal replay is still pending"
-        );
-        let roots = engine.cleanup_roots.as_ref().unwrap();
-        let ExitedSessionMetadata {
-            execution, facts, ..
-        } = engine
-            .exited_export_metadata(&agent_id, roots)
-            .await
-            .unwrap();
-        let captured_worktree = execution.unwrap().cwd.unwrap();
-        assert!(std::path::Path::new(&captured_worktree).ends_with(relative_worktree));
-        assert!(facts
-            .unwrap()
-            .codex_rollout_path
-            .unwrap()
-            .ends_with(rollout_relative));
-        let json = serde_json::to_string(&reopened.pending_exited_agents().await.unwrap()).unwrap();
-        assert!(!json.contains("127.0.0.1"));
-    }
-
-    pub(super) async fn retained_inventory(
-        engine: &RuntimeEngine,
-    ) -> Vec<crate::types::RetainedEntry> {
-        let page = engine
-            .handle_command(Command::ListRetainedMetadata {
-                page_size: 128,
-                cursor: None,
-            })
-            .await
-            .unwrap()
-            .unwrap();
-        serde_json::from_value(page["entries"].clone()).unwrap()
-    }
-
-    #[tokio::test]
-    async fn remove_worktree_unscoped_and_legacy_require_an_original_locator() {
-        let disk = tempfile::tempdir().unwrap();
-        let repos = tempfile::tempdir().unwrap();
-        let engine = durable_cleanup_engine(repos.path(), disk.path()).await;
-        let owner = AgentId::new("41");
-        let incarnation = uuid::Uuid::new_v4();
-        let scratch = engine
-            .cleanup_roots
-            .as_ref()
-            .unwrap()
-            .agents
-            .path()
-            .join("41/scratch");
-        std::fs::create_dir_all(&scratch).unwrap();
-        std::fs::write(scratch.join("dirty"), b"keep until proven").unwrap();
-        let remove = |generation: Option<u64>| Command::RemoveWorktree {
-            repo_url: None,
-            verified_owner: None,
-            worktree_path: scratch.to_str().unwrap().to_owned(),
-            expected_agent_id: generation.map(|_| owner.clone()),
-            expected_execution_generation: generation,
-            expected_spawn_incarnation_id: None,
-        };
-        assert!(engine.handle_command(remove(None)).await.is_err());
-        assert!(scratch.join("dirty").exists());
-        test_session_witness(&engine, &owner, 5, incarnation, &scratch).await;
-        assert!(engine.handle_command(remove(Some(4))).await.is_err());
-        assert!(scratch.join("dirty").exists());
-        engine.handle_command(remove(Some(5))).await.unwrap();
-        assert!(!scratch.exists());
-        let locator = engine
-            .signal_tx
-            .durable_store()
-            .unwrap()
-            .session_locator(owner.0.clone())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            locator.execution.and_then(|e| e.cwd).as_deref(),
-            scratch.to_str()
-        );
-    }
-
-    #[tokio::test]
-    async fn unrelated_verified_repo_does_not_route_scratch_cleanup_through_git() {
-        let repos = tempfile::tempdir().unwrap();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let roots = engine.cleanup_roots.as_ref().unwrap();
-        let scratch = roots.agents.path().join("42/scratch");
-        std::fs::create_dir_all(&scratch).unwrap();
-        std::fs::write(scratch.join("owned"), b"owned").unwrap();
-        let (url, owner, binding, other) = init_export_git_checkout(&engine, &AgentId::new("9"));
-        let verify_other = || {
-            let store = roots.repo_store.lookup(&binding).unwrap().unwrap();
-            roots
-                .repo_store
-                .open_workspace(&store, &other)
-                .unwrap()
-                .identity()
-                .unwrap()
-        };
-        let original = verify_other();
-        let mut signals = engine.subscribe_signals();
-        let error = engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: Some(url),
-                verified_owner: Some(owner),
-                worktree_path: scratch.to_str().unwrap().to_owned(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "RemoveWorktree scratch is not a Git checkout"
-        );
-        assert_eq!(std::fs::read(scratch.join("owned")).unwrap(), b"owned");
-        assert_eq!(verify_other(), original);
-        assert!(matches!(
-            signals.try_recv(),
-            Err(broadcast::error::TryRecvError::Empty)
-        ));
-        engine
-            .handle_command(remove_worktree_command(
-                &scratch,
-                &AgentId::new("42"),
-                false,
-            ))
-            .await
-            .unwrap();
-        assert!(!scratch.exists());
-        assert_eq!(verify_other(), original);
-    }
-
-    #[tokio::test]
     async fn stop_agent_cancels_linked_prepare_while_the_store_is_locked() {
         stop_agent_during_linked_store_wait(LinkedStoreStage::Prepare).await;
     }
@@ -23407,325 +19721,6 @@ esac
             assert!(stores.lookup(&binding).unwrap().is_none());
         }
         drop(fetch_guard);
-    }
-
-    #[tokio::test]
-    async fn retained_cleanup_removes_scratch_with_a_hand_made_checkout() {
-        let f = SupersedeFixture::new("4709").await;
-        let (incarnation, _) = f.retire(0, true).await;
-        test_session_witness(&f.engine, &f.agent_id, 0, incarnation, &f.worktree).await;
-        let hand_made = f.worktree.join("hand-made-checkout");
-        std::fs::create_dir_all(&hand_made).unwrap();
-        std::fs::write(
-            hand_made.join(".git"),
-            b"gitdir: /elsewhere/worktrees/checkout\n",
-        )
-        .unwrap();
-        let entry = retained_inventory(&f.engine)
-            .await
-            .into_iter()
-            .find(|e| matches!(e, crate::types::RetainedEntry::Workspace { .. }))
-            .unwrap();
-        f.engine
-            .reconcile_retained(entry, crate::types::RetainedScope::Agent)
-            .await
-            .unwrap();
-        assert!(!f.agent_dir().exists());
-    }
-
-    #[tokio::test]
-    async fn retained_metadata_preserves_session_locator_until_cp_retires_it() {
-        use crate::types::{RetainedEntry, RetainedScope};
-        let f = SupersedeFixture::new("4701").await;
-        let (incarnation, _) = f.retire(0, true).await;
-        test_session_witness(&f.engine, &f.agent_id, 0, incarnation, &f.worktree).await;
-        let entry = retained_inventory(&f.engine).await.pop().unwrap();
-        let recording = f.agent_dir().join("recording");
-        std::fs::write(&recording, "keep").unwrap();
-        f.engine
-            .reconcile_retained(entry.clone(), RetainedScope::Workspace)
-            .await
-            .unwrap();
-        assert!(!f.worktree.exists());
-        assert!(recording.exists());
-        let f = f.reopen().await;
-        let roots = f.engine.cleanup_roots.as_ref().unwrap();
-        let metadata = f
-            .engine
-            .exited_export_metadata(&f.agent_id, roots)
-            .await
-            .unwrap();
-        let saved_locator = f
-            .store
-            .session_locator(f.agent_id.0.clone())
-            .await
-            .unwrap()
-            .expect("workspace retirement persisted a session locator");
-        assert_eq!(metadata.execution, saved_locator.execution);
-        assert_eq!(
-            metadata.execution.unwrap().cwd.as_deref(),
-            f.worktree.to_str()
-        );
-        assert!(f.store.pending_exited_agents().await.unwrap().is_empty());
-        std::fs::create_dir(&f.worktree).unwrap();
-        f.engine
-            .reconcile_retained(entry, RetainedScope::Workspace)
-            .await
-            .unwrap();
-        assert!(f.worktree.exists());
-        let locator = retained_inventory(&f.engine).await.pop().unwrap();
-        assert!(matches!(locator, RetainedEntry::SessionLocator { .. }));
-        f.engine
-            .reconcile_retained(
-                RetainedEntry::SessionLocator {
-                    agent_id: f.agent_id.0.clone(),
-                    revision: uuid::Uuid::new_v4(),
-                },
-                RetainedScope::Locator,
-            )
-            .await
-            .unwrap();
-        assert_eq!(retained_inventory(&f.engine).await, vec![locator.clone()]);
-        f.engine
-            .reconcile_retained(locator, RetainedScope::Locator)
-            .await
-            .unwrap();
-        assert!(retained_inventory(&f.reopen().await.engine)
-            .await
-            .is_empty());
-    }
-
-    #[tokio::test]
-    async fn retained_metadata_prunes_git_checkout_and_tracks_later_normal_exit() {
-        let f = SupersedeFixture::new("4706").await;
-        let (origin, _) = init_expected_parent_repo();
-        let selected = initialize_command_test_store(
-            &f.engine,
-            "https://example.com/o/retained",
-            origin.path(),
-        );
-        let tree = selected.worktree_path(&f.agent_id).unwrap();
-        let bare = selected.layout.bare_path();
-        std::fs::create_dir_all(tree.parent().unwrap()).unwrap();
-        worktree::worktree_add_branch(&bare, &tree, "parked", "HEAD", false, false).unwrap();
-        let (incarnation, _) = f.retire_at(0, true, Some(bare.clone()), tree.clone()).await;
-        f.engine
-            .begin_session_attempt(&f.agent_id, "1", Some(0), Some(incarnation))
-            .await
-            .unwrap();
-        f.engine
-            .record_session_cwd(
-                &f.agent_id,
-                "1",
-                Some(0),
-                Some(incarnation),
-                Some(crate::ws_client::SessionRepo {
-                    endpoint_key: selected.binding.endpoint_key().into(),
-                    owner: selected.binding.owner().clone(),
-                }),
-                &tree,
-            )
-            .await
-            .unwrap();
-        let entry = retained_inventory(&f.engine)
-            .await
-            .into_iter()
-            .find(|e| matches!(e, crate::types::RetainedEntry::Workspace { .. }))
-            .unwrap();
-        f.engine
-            .reconcile_retained(entry, crate::types::RetainedScope::Workspace)
-            .await
-            .unwrap();
-        assert!(!tree.exists());
-        assert!(!bare.join("worktrees").join(&f.agent_id.0).exists());
-
-        // A later ordinary scratch exit supplies its own locator without
-        // reviving the retired Git workspace or inferring its old path.
-        let (incarnation, _) = f.retire(1, false).await;
-        test_session_witness(&f.engine, &f.agent_id, 1, incarnation, &f.worktree).await;
-        f.stop(1, incarnation, false).await.unwrap();
-        assert!(f.store.pending_exited_agents().await.unwrap().is_empty());
-        let f = f.reopen().await;
-        let locator = f
-            .store
-            .session_locator(f.agent_id.0.clone())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            locator.execution.and_then(|e| e.cwd).as_deref(),
-            f.worktree.to_str()
-        );
-    }
-
-    #[tokio::test]
-    async fn retained_metadata_fences_an_existing_workspace_without_launch_cwd() {
-        let f = SupersedeFixture::new("4710").await;
-        f.retire(0, true).await;
-        let entry = retained_inventory(&f.engine).await.pop().unwrap();
-        let error = f
-            .engine
-            .reconcile_retained(entry, crate::types::RetainedScope::Agent)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("session cwd cannot be proven"));
-        assert!(f.worktree.exists());
-        assert!(f.agent_dir().exists());
-    }
-
-    #[tokio::test]
-    async fn retained_metadata_absent_checkout_retires_even_with_a_broken_bare_clone() {
-        let f = SupersedeFixture::new("4707").await;
-        let bare = f.repos.path().join("repo.git");
-        std::fs::create_dir(&bare).unwrap();
-        std::fs::write(bare.join("config"), "[broken").unwrap();
-        f.retire_at(
-            0,
-            true,
-            Some(bare.clone()),
-            f.repos.path().join("worktrees/repo/4707"),
-        )
-        .await;
-        let entry = retained_inventory(&f.engine).await.pop().unwrap();
-        f.engine
-            .reconcile_retained(entry, crate::types::RetainedScope::Agent)
-            .await
-            .unwrap();
-        assert!(!f.agent_dir().exists());
-        assert_eq!(
-            std::fs::read_to_string(bare.join("config")).unwrap(),
-            "[broken"
-        );
-        // Correct the unadmittable fixture before reopening the volume.
-        std::fs::rename(&bare, bare.with_extension("quarantined")).unwrap();
-        assert!(retained_inventory(&f.reopen().await.engine)
-            .await
-            .is_empty());
-    }
-
-    #[tokio::test]
-    async fn retained_metadata_retires_after_repos_root_moves_without_pruning_new_repo() {
-        let f = SupersedeFixture::new("4708").await;
-        let bare = f.repos.path().join("repo.git");
-        std::fs::create_dir(&bare).unwrap();
-        f.retire_at(
-            0,
-            true,
-            Some(bare.clone()),
-            f.repos.path().join("worktrees/repo/4708"),
-        )
-        .await;
-
-        let moved = tempfile::tempdir().unwrap();
-        let old_repos = moved.path().join("old");
-        std::fs::rename(f.repos.path(), &old_repos).unwrap();
-        std::fs::create_dir(f.repos.path()).unwrap();
-        let f = f.reopen().await;
-        std::fs::create_dir(f.agent_dir()).unwrap();
-        assert!(std::process::Command::new("git")
-            .args(["init", "--bare"])
-            .arg(&bare)
-            .output()
-            .unwrap()
-            .status
-            .success());
-        assert!(std::process::Command::new("git")
-            .current_dir(&bare)
-            .args(["remote", "add", "origin", "https://example.com/o/unrelated"])
-            .status()
-            .unwrap()
-            .success());
-        // Git prunes a registration that has no gitdir file.
-        let unrelated = bare.join("worktrees/unrelated");
-        std::fs::create_dir_all(&unrelated).unwrap();
-        let entry = retained_inventory(&f.engine).await.pop().unwrap();
-        f.engine
-            .reconcile_retained(entry, crate::types::RetainedScope::Agent)
-            .await
-            .unwrap();
-        assert!(unrelated.is_dir());
-        assert!(!f.agent_dir().exists());
-        assert!(old_repos.join("agents/4708/scratch").is_dir());
-        assert!(retained_inventory(&f.reopen().await.engine)
-            .await
-            .is_empty());
-    }
-    #[tokio::test]
-    async fn retained_metadata_partial_cleanup_does_not_remove_replacement_artifacts() {
-        use crate::types::RetainedScope;
-        let f = SupersedeFixture::new("4702").await;
-        std::fs::remove_dir(&f.worktree).unwrap();
-        std::fs::create_dir_all(f.runtime_dir()).unwrap();
-        f.retire(0, true).await;
-        let entry = retained_inventory(&f.engine).await.pop().unwrap();
-        f.store
-            .advance_retirement(entry.clone(), RetainedScope::Agent, 0)
-            .await
-            .unwrap();
-        f.store
-            .advance_retirement(entry.clone(), RetainedScope::Agent, 1)
-            .await
-            .unwrap();
-        std::fs::rename(f.agent_dir(), f.agent_dir().with_extension("held")).unwrap();
-        std::fs::create_dir(f.agent_dir()).unwrap();
-        let sentinel = f.agent_dir().join("replacement");
-        std::fs::write(&sentinel, "keep").unwrap();
-        let f = f.reopen().await;
-        assert_eq!(retained_inventory(&f.engine).await, vec![entry.clone()]);
-        f.engine
-            .reconcile_retained(entry, RetainedScope::Agent)
-            .await
-            .unwrap();
-        assert!(sentinel.exists());
-        assert!(!f.runtime_dir().exists());
-        assert!(retained_inventory(&f.reopen().await.engine)
-            .await
-            .is_empty());
-    }
-
-    #[tokio::test]
-    async fn retained_metadata_inventory_is_paged_and_stale_admission_preserves_reused_directories()
-    {
-        use crate::types::{RetainedEntry, RetainedScope};
-        let f = SupersedeFixture::new("4704").await;
-        std::fs::remove_dir(&f.worktree).unwrap();
-        f.retire(0, true).await;
-        let old = retained_inventory(&f.engine).await.pop().unwrap();
-        std::fs::create_dir(&f.worktree).unwrap();
-        f.retire(1, true).await;
-        let marker = f.agent_dir().join("new");
-        std::fs::write(&marker, "keep").unwrap();
-        assert!(f
-            .engine
-            .reconcile_retained(old, RetainedScope::Agent)
-            .await
-            .is_err());
-        assert!(marker.exists());
-        let mut cursor = None;
-        let mut keys = std::collections::BTreeSet::new();
-        loop {
-            let page = f
-                .engine
-                .handle_command(Command::ListRetainedMetadata {
-                    page_size: 1,
-                    cursor,
-                })
-                .await
-                .unwrap()
-                .unwrap();
-            let entries: Vec<RetainedEntry> =
-                serde_json::from_value(page["entries"].clone()).unwrap();
-            assert_eq!(entries.len(), 1);
-            let RetainedEntry::Workspace { revision, .. } = entries[0] else {
-                panic!("expected retained exit")
-            };
-            assert!(keys.insert(revision));
-            cursor = serde_json::from_value(page["nextCursor"].clone()).unwrap();
-            if cursor.is_none() {
-                break;
-            }
-        }
-        assert_eq!(keys.len(), 2);
     }
 
     /// One agent whose executions all run in the same scratch worktree,
@@ -25725,73 +21720,6 @@ esac
     }
 
     #[tokio::test]
-    async fn stale_generation_cleanup_cannot_touch_installed_replacement() {
-        let repos = tempfile::tempdir().unwrap();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let wt = repos.path().join("worktrees").join("repo-a").join("42");
-        std::fs::create_dir_all(wt.join("src")).unwrap();
-        std::fs::write(wt.join("src").join("replacement.txt"), b"generation 2").unwrap();
-
-        let agent_id = AgentId("42".to_string());
-        engine.agents.write().await.insert(
-            agent_id.clone(),
-            fake_supervisor_handle_for_generation(
-                &agent_id,
-                Some(repos.path().to_path_buf()),
-                Some(wt.clone()),
-                Some(2),
-            ),
-        );
-
-        let stop = engine
-            .handle_command(Command::StopAgent {
-                agent_id: agent_id.clone(),
-                reason: Some("stale generation cleanup".into()),
-                keep_worktree: false,
-                expected_execution_generation: Some(1),
-                expected_spawn_incarnation_id: None,
-            })
-            .await;
-        assert!(stop.is_err(), "stale stop must be rejected");
-        assert!(engine.agents.read().await.contains_key(&agent_id));
-
-        let remove = engine
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_string_lossy().into_owned(),
-                expected_agent_id: Some(agent_id.clone()),
-                expected_execution_generation: Some(1),
-                expected_spawn_incarnation_id: None,
-            })
-            .await;
-        assert!(remove.is_err(), "stale worktree removal must be rejected");
-        assert!(wt.join("src").join("replacement.txt").exists());
-
-        let input = engine
-            .handle_command(Command::SendInput {
-                agent_id: agent_id.clone(),
-                text: "must not reach generation 2".into(),
-                triggering_event_id: None,
-                delivery_attempt_id: None,
-                expected_execution_generation: 1,
-                expected_spawn_incarnation_id: uuid::Uuid::nil(),
-                review_head_sha: None,
-            })
-            .await;
-        assert!(input.is_err(), "stale input must be rejected");
-        let interrupt = engine
-            .handle_command(Command::InterruptAgent {
-                agent_id,
-                expected_execution_generation: Some(1),
-                expected_spawn_incarnation_id: None,
-                expected_turn_epoch: None,
-            })
-            .await;
-        assert!(interrupt.is_err(), "stale interrupt must be rejected");
-    }
-
-    #[tokio::test]
     async fn stale_stop_cannot_touch_same_generation_replacement() {
         let agent_id = AgentId("same-generation-replacement".to_string());
         let armed_incarnation = uuid::Uuid::new_v4();
@@ -27233,82 +23161,6 @@ esac
     }
 
     #[tokio::test]
-    async fn workspace_commands_refuse_while_a_deferred_spawn_owns_the_workspace() {
-        let repos = tempfile::tempdir().unwrap();
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let mut signals = engine.subscribe_signals();
-        let agent_id = AgentId::new("spawn-deferred-guards");
-        let predecessor = uuid::Uuid::new_v4();
-        let successor = uuid::Uuid::new_v4();
-        let (handle, _rx) = handle_for_test(&agent_id, Some((1, predecessor)));
-        let predecessor_completion = handle.completion.clone();
-        engine.agents.write().await.insert(agent_id.clone(), handle);
-        engine
-            .handle_command(mock_spawn_command(&agent_id, 2, successor))
-            .await
-            .unwrap();
-        // The predecessor's handle is gone but its terminal is unpublished:
-        // only the deferred spawn owns the agent and its kept workspace.
-        engine.agents.write().await.remove(&agent_id);
-        assert!(engine.spawning.read().await.is_empty());
-        let roots = engine.cleanup_roots.clone().unwrap();
-        let scratch = repo::scratch_workspace_dir_for(repos.path(), &agent_id.0);
-        std::fs::create_dir_all(&scratch).unwrap();
-        std::fs::write(scratch.join("kept.txt"), "kept").unwrap();
-
-        for (owner, generation, incarnation) in [
-            (Some(agent_id.clone()), Some(1), Some(predecessor)),
-            (None, None, None),
-        ] {
-            let error = engine
-                .handle_command(Command::RemoveWorktree {
-                    repo_url: None,
-                    verified_owner: None,
-                    worktree_path: scratch.display().to_string(),
-                    expected_agent_id: owner,
-                    expected_execution_generation: generation,
-                    expected_spawn_incarnation_id: incarnation,
-                })
-                .await
-                .expect_err("RemoveWorktree must not delete a deferred spawn's workspace");
-            assert!(error.to_string().contains("deferred"), "{error}");
-        }
-        let worktree = roots.worktrees.path().join("bucket").join(&agent_id.0);
-        std::fs::create_dir_all(&worktree).unwrap();
-        let error = engine
-            .handle_command(Command::CleanWorktree {
-                worktree_path: worktree.display().to_string(),
-                command: "true".into(),
-                expected_agent_id: agent_id.clone(),
-                expected_execution_generation: 1,
-                timeout_secs: 5,
-            })
-            .await
-            .expect_err("CleanWorktree must not run in a deferred spawn's workspace");
-        assert!(error.to_string().contains("deferred"), "{error}");
-        let durable = Arc::new(
-            crate::ws_client::DurableSignalStore::open(repos.path(), "01TEST00000000000000000000")
-                .await
-                .unwrap(),
-        );
-        engine.install_durable_signal_store(durable).await.unwrap();
-        let error = engine
-            .handle_command(test_purge_command(&agent_id, 2, successor))
-            .await
-            .expect_err("PurgeAgentSession must not purge a deferred spawn's session");
-        assert!(error.to_string().contains("deferred"), "{error}");
-        assert!(scratch.join("kept.txt").exists());
-
-        predecessor_completion.publish();
-        wait_for_signal(&mut signals, |signal| spawned(signal, successor)).await;
-        assert!(
-            scratch.join("kept.txt").exists(),
-            "the successor starts in the kept workspace"
-        );
-        engine.stop_all_agents().await;
-    }
-
-    #[tokio::test]
     async fn stop_without_keep_before_hand_over_removes_the_kept_workspace_after_the_predecessor_retires(
     ) {
         let repos = tempfile::tempdir().unwrap();
@@ -28603,20 +24455,6 @@ esac
         for _ in 0..2 {
             let (roots, _mount) = admit();
             let store = &roots.repo_store;
-            let listing = worktree::list_worktrees_for_store(
-                store,
-                &roots.worktrees,
-                &roots.agents,
-                Some(&binding),
-                false,
-                10,
-                None,
-            )
-            .unwrap();
-            assert_eq!(listing.entries.len(), 1);
-            assert_eq!(listing.entries[0].agent_id, 17);
-            assert_eq!(listing.entries[0].has_gitdir, registered);
-
             let resolved = store.lookup(&binding).unwrap().unwrap();
             let layout = resolved.layout();
             let relative = layout.worktree_relative("17").unwrap();
@@ -28910,17 +24748,7 @@ esac
         let check_inventory = |engine: &RuntimeEngine, count| {
             let roots = engine.cleanup_roots.as_ref().unwrap();
             let store = &roots.repo_store;
-            let listing = worktree::list_worktrees_for_store(
-                store,
-                &roots.worktrees,
-                &roots.agents,
-                Some(&binding),
-                false,
-                10,
-                None,
-            )
-            .unwrap();
-            assert_eq!(listing.entries.len(), count);
+            assert_eq!(usize::from(path.is_dir()), count);
             assert_eq!(
                 repo::RepoStore::recorded_at(store.root().clone())
                     .unwrap()
@@ -29322,13 +25150,8 @@ esac
             expected_execution_generation: Some(0),
             expected_spawn_incarnation_id: Some(incarnation),
         };
-        let qualified_remove = || Command::RemoveWorktree {
-            repo_url: Some(binding.endpoint().into()),
-            verified_owner: Some(spawn_test_owner("local")),
-            worktree_path: path.to_str().unwrap().into(),
-            expected_agent_id: Some(agent.clone()),
-            expected_execution_generation: Some(0),
-            expected_spawn_incarnation_id: Some(incarnation),
+        let remove = || Command::RemoveCheckout {
+            agent_id: agent.clone(),
         };
         if failed_add || conflict || occupied || early {
             let occupant = empty.then(|| {
@@ -29567,7 +25390,8 @@ esac
             assert_eq!(saved.key.incarnation, incarnation);
             assert_eq!(saved.cwd.as_deref(), path.to_str());
             if matches!(stop_mode, CheckoutStop::QualifiedRemove) {
-                engine.handle_command(qualified_remove()).await.unwrap();
+                let answer = engine.handle_command(remove()).await.unwrap().unwrap();
+                assert_eq!(answer["done"], true, "{answer}");
                 assert!(!path.exists());
                 return;
             }
@@ -31211,7 +27035,7 @@ esac
     }
 
     /// SECURITY: `StopAgent`'s worktree cleanup carries the same containment
-    /// guard as `RemoveWorktree` (`engine/mod.rs` around the `StopAgent` arm).
+    /// guard as ordinary cleanup.
     /// This proves it is actually wired up and not just asserted in a
     /// comment: a `worktree_path` outside `<repos_dir>/worktrees/` — however
     /// it got into the live handle — must be rejected rather than deleted.
@@ -32352,7 +28176,7 @@ esac
             std::io::Read::read_to_string(&mut zip.by_name(name).unwrap(), &mut body).unwrap();
             assert_eq!(body, "final on stop\n");
         }
-        // No RemoveWorktree follows a terminal stop: the build loop's next
+        // Without a separate removal, the build loop's next
         // reconcile retires the context of the deleted worktree.
         engine.signal_tx.snapshots.reconcile();
         for dir in ["contexts", "seq"] {
@@ -32434,56 +28258,6 @@ esac
         assert!(decoy.join("keep").exists());
     }
 
-    /// `ListWorktrees` returns its listing in the ack `result`, in the exact
-    /// camelCase shape the control plane parses.
-    #[tokio::test]
-    async fn list_worktrees_returns_camel_case_result_in_ack() {
-        let repos = tempfile::tempdir().unwrap();
-        let live_meta = repos.path().join("metadata").join("worktrees").join("7");
-        std::fs::create_dir_all(&live_meta).unwrap();
-
-        let wt_a = repos.path().join("worktrees").join("repo-a").join("7");
-        std::fs::create_dir_all(&wt_a).unwrap();
-        std::fs::write(wt_a.join("f.bin"), vec![1u8; 64]).unwrap();
-        std::fs::write(
-            wt_a.join(".git"),
-            format!("gitdir: {}", live_meta.display()),
-        )
-        .unwrap();
-
-        let wt_b = repos.path().join("worktrees").join("repo-b").join("orphan");
-        std::fs::create_dir_all(&wt_b).unwrap();
-
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let result = engine
-            .handle_command(Command::ListWorktrees {
-                repo_url: None,
-                verified_owner: None,
-                include_sizes: true,
-                page_size: 512,
-                cursor: None,
-                check_paths: None,
-            })
-            .await
-            .expect("ListWorktrees should succeed");
-
-        let value = result.expect("ListWorktrees must return a result payload");
-        let entries = value["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0]["repo"], "repo-a");
-        assert_eq!(entries[0]["agentId"], 7);
-        assert_eq!(entries[0]["hasGitdir"], true);
-        // `path` is what makes an orphan reclaimable: it embeds repos_dir,
-        // which the control plane never sees and cannot reconstruct.
-        assert_eq!(entries[0]["path"], wt_a.to_str().unwrap());
-        assert!(entries[0]["sizeBytes"].as_u64().unwrap() >= 64);
-
-        let unparsed = value["unparsed"].as_array().unwrap();
-        assert_eq!(unparsed.len(), 1);
-        assert_eq!(unparsed[0]["repo"], "repo-b");
-        assert_eq!(unparsed[0]["name"], "orphan");
-    }
-
     #[tokio::test]
     async fn list_worktrees_checks_exact_managed_paths() {
         let repos = tempfile::tempdir().unwrap();
@@ -32518,69 +28292,19 @@ esac
         .map(|path| path.to_str().unwrap().to_owned())
         .collect();
         let value = engine
-            .handle_command(Command::ListWorktrees {
-                repo_url: None,
-                verified_owner: None,
-                include_sizes: false,
-                page_size: 1,
-                cursor: None,
-                check_paths: Some(paths),
-            })
+            .handle_command(Command::ListWorktrees { check_paths: paths })
             .await
             .unwrap()
             .unwrap();
         assert_eq!(
             value,
             serde_json::json!({
-                "entries": [], "unparsed": [], "nextCursor": null,
-                "missingPaths": [missing, scratch, missing_with_artifacts, missing_with_private],
-                "artifactFreePaths": [missing, scratch]
+                "missingPaths": [missing, scratch, missing_with_artifacts, missing_with_private]
             })
         );
         assert!(present.is_dir());
         assert!(symlink.symlink_metadata().is_ok());
         assert!(not_dir.is_file());
-    }
-
-    /// The default (`include_sizes: false`) serialises `sizeBytes` as an
-    /// explicit `null` — the key is always present, so a consumer sees "not
-    /// measured" rather than a missing field or a misleading `0`.
-    #[tokio::test]
-    async fn list_worktrees_default_reports_null_size_bytes() {
-        let repos = tempfile::tempdir().unwrap();
-        let wt = repos.path().join("worktrees").join("repo-a").join("3");
-        std::fs::create_dir_all(&wt).unwrap();
-        std::fs::write(wt.join("f.bin"), vec![1u8; 128]).unwrap();
-
-        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-        let value = engine
-            .handle_command(Command::ListWorktrees {
-                repo_url: None,
-                verified_owner: None,
-                include_sizes: false,
-                page_size: 512,
-                cursor: None,
-                check_paths: None,
-            })
-            .await
-            .unwrap()
-            .expect("result payload");
-
-        let entries = value["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 1);
-        assert!(
-            entries[0].get("sizeBytes").is_some(),
-            "sizeBytes key must always be present"
-        );
-        assert!(
-            entries[0]["sizeBytes"].is_null(),
-            "default must be null, got {:?}",
-            entries[0]["sizeBytes"]
-        );
-        // The cheap fields the sweeper actually acts on are still populated.
-        assert_eq!(entries[0]["agentId"], 3);
-        assert_eq!(entries[0]["path"], wt.to_str().unwrap());
-        assert_eq!(entries[0]["hasGitdir"], false);
     }
 
     /// Without `--repos-dir` there is nothing to enumerate — reject, matching
@@ -32590,12 +28314,7 @@ esac
         let engine = RuntimeEngine::new();
         let err = engine
             .handle_command(Command::ListWorktrees {
-                repo_url: None,
-                verified_owner: None,
-                include_sizes: true,
-                page_size: 512,
-                cursor: None,
-                check_paths: None,
+                check_paths: vec!["/missing".into()],
             })
             .await
             .expect_err("must reject without --repos-dir");

@@ -123,16 +123,14 @@ async fn recording_is_written_outside_the_worktree_and_outlives_the_process() {
     );
 
     // Reclaiming the workspace takes the recording with it.
-    eng.handle_command(Command::RemoveWorktree {
-        repo_url: None,
-        verified_owner: None,
-        worktree_path: workspace.to_string_lossy().into_owned(),
-        expected_agent_id: None,
-        expected_execution_generation: None,
-        expected_spawn_incarnation_id: None,
-    })
-    .await
-    .expect("remove worktree");
+    let result = eng
+        .handle_command(Command::RemoveCheckout {
+            agent_id: AgentId::new("1101"),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["done"], true, "{result}");
 
     assert!(
         !artifacts.exists(),

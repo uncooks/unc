@@ -2,39 +2,6 @@
 use super::*;
 use std::path::Path;
 
-pub(super) fn verified_binding(
-    url: Option<String>,
-    owner: Option<crate::types::VerifiedRepoOwner>,
-) -> Result<Option<repo::RepoBinding>> {
-    match (url, owner) {
-        (None, None) => Ok(None),
-        (Some(url), Some(owner)) => Ok(Some(repo_binding_for_command(&url, &owner)?)),
-        _ => Err(RuntimeError::Other(
-            "repoUrl and verifiedOwner must be supplied together".into(),
-        )),
-    }
-}
-
-pub(super) fn repo_fingerprint(endpoint_key: &str, owner: &repo::RepoOwner) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(serde_json::to_vec(&(endpoint_key, owner)).expect("serializable store owner"))
-        .into()
-}
-
-pub(super) fn binding_fingerprint(binding: &repo::RepoBinding) -> [u8; 32] {
-    repo_fingerprint(binding.endpoint_key(), binding.owner())
-}
-
-pub(super) fn check_repo_fingerprint(binding: &repo::RepoBinding, proof: [u8; 32]) -> Result<()> {
-    if binding_fingerprint(binding) == proof {
-        Ok(())
-    } else {
-        Err(RuntimeError::Other(
-            "RemoveWorktree repository ownership mismatch".into(),
-        ))
-    }
-}
-
 pub(super) fn bucket(relative: &Path) -> Result<&str> {
     use std::path::Component::Normal;
     let [Normal(bucket), Normal(agent)] = relative.components().collect::<Vec<_>>()[..] else {
@@ -228,34 +195,6 @@ fn retained_checkout(
     Ok(None)
 }
 
-/// Refuse a removal on behalf of an execution that a later one has replaced.
-/// A checkout retained for that exact execution stays its own to remove.
-pub(super) fn check_removal_owner(
-    roots: &CleanupRoots,
-    relative: &Path,
-    key: Option<&CleanupExecutionKey>,
-) -> Result<()> {
-    let retained = retained_checkout(roots, relative, key)?;
-    let (Some(key), Some(journal)) = (
-        key,
-        roots.signals.as_ref().and_then(SignalSender::durable_store),
-    ) else {
-        return Ok(());
-    };
-    let replaced = tokio::runtime::Handle::current()
-        .block_on(journal.session_attempt(key.agent_id.0.clone()))?
-        .is_some_and(|attempt| {
-            Some(attempt.generation) != key.execution_generation
-                || Some(attempt.incarnation) != key.spawn_incarnation_id
-        });
-    if replaced && retained.is_none() {
-        return Err(RuntimeError::Other(
-            "RemoveWorktree execution owner changed".into(),
-        ));
-    }
-    Ok(())
-}
-
 /// Delete an agent's checkout and prune its registration. Call with the path
 /// claim and the store lock held. `expected` is the directory the caller
 /// observed; a different one at the same path is left alone.
@@ -284,33 +223,6 @@ pub(super) fn unlink_exited_workspace(
     let retained = retained_checkout(roots, relative, Some(owner))?;
     unlink(roots, relative, expected, Some(owner))?;
     settle(roots, Some(owner), retained, Settle::Exited)?;
-    #[cfg(test)]
-    fail_after_unlink(roots)?;
-    Ok(())
-}
-
-/// [`unlink_git_workspace`] for a RemoveWorktree command. Records the physical
-/// removal so that a retry continues after it.
-pub(super) fn unlink_with_checkpoint(
-    roots: &CleanupRoots,
-    relative: &Path,
-    expected: Option<(u64, u64)>,
-    owner: Option<&CleanupExecutionKey>,
-    checkpoint: Option<(&RuntimeEngine, crate::ws_client::WorktreeCleanupRecord)>,
-) -> Result<()> {
-    let retained = retained_checkout(roots, relative, owner)?;
-    unlink(roots, relative, expected, owner)?;
-    settle(roots, owner, retained, Settle::Removed)?;
-    if let Some((engine, mut record)) = checkpoint {
-        record.phase = crate::ws_client::WorktreeCleanupPhase::WorktreeRemoved;
-        tokio::runtime::Handle::current().block_on(engine.persist_worktree_cleanup(record))?;
-        #[cfg(test)]
-        if roots.fail_after_checkpoint.swap(false, Ordering::SeqCst) {
-            return Err(RuntimeError::Other(
-                "injected post-checkpoint interruption".into(),
-            ));
-        }
-    }
     #[cfg(test)]
     fail_after_unlink(roots)?;
     Ok(())
@@ -386,8 +298,6 @@ enum Settle {
     Replaced,
     /// The exit record's own retirement continues.
     Exited,
-    /// A command removed the workspace; nothing later retires the record.
-    Removed,
 }
 
 /// Retire what the journal keeps for a checkout that is now gone.
@@ -413,12 +323,6 @@ fn settle(
         )))?;
         if let Some(mut exit) = exit {
             exit.physical_cleanup_complete = true;
-            if settle == Settle::Removed
-                && exit.bare_repo.as_ref().is_some_and(|b| b.target_inode == 0)
-            {
-                exit.keep_worktree = false;
-                exit.worktree_disposition = crate::ws_client::ExitedAgentDisposition::Cleaned;
-            }
             runtime.block_on(journal.update_exited_agent(exit))?;
         }
     }

@@ -69,9 +69,6 @@ pub(super) fn command_lane_keys(command: &WireCommand) -> Vec<LaneKey> {
             }
             keys
         }
-        WireCommand::RemoveWorktree {
-            expected_agent_id, ..
-        } => vec![expected_agent_id.as_ref().map_or(LaneKey::Global, agent)],
         WireCommand::CleanWorktree {
             expected_agent_id, ..
         } => vec![agent(expected_agent_id)],
@@ -107,13 +104,10 @@ pub(super) fn command_lane_keys(command: &WireCommand) -> Vec<LaneKey> {
         | WireCommand::PresentWireframe { agent_id, .. }
         | WireCommand::ExportAgentSession { agent_id, .. }
         | WireCommand::StartPreviewTunnel { agent_id, .. }
-        | WireCommand::StopPreviewTunnel { agent_id, .. }
-        | WireCommand::PurgeAgentSession { agent_id, .. } => vec![agent(agent_id)],
+        | WireCommand::StopPreviewTunnel { agent_id, .. } => vec![agent(agent_id)],
         WireCommand::SetGitPushSshPermission(_) => vec![LaneKey::SshPushPermission],
         WireCommand::RefuseGitPushCredentialRenewal { .. }
         | WireCommand::RenewGitPushCredential { .. }
-        | WireCommand::ListRetainedMetadata { .. }
-        | WireCommand::ReconcileRetainedMetadata { .. }
         | WireCommand::ListWorktrees { .. }
         | WireCommand::AuthenticateCLI { .. }
         | WireCommand::ProvideAuthInput { .. }
@@ -320,22 +314,6 @@ mod tests {
             "forkFrom": { "sessionId": "s", "agentId": "a", "attemptId": "t" },
         }));
         assert_eq!(keys, [agent("b"), agent("a")]);
-    }
-
-    #[test]
-    fn orphan_reclaim_uses_global_lane_and_owned_reclaim_uses_agent_lane() {
-        assert_eq!(
-            lane_keys(serde_json::json!({ "type": "RemoveWorktree", "worktreePath": "/w" })),
-            [LaneKey::Global]
-        );
-        assert_eq!(
-            lane_keys(serde_json::json!({
-                "type": "RemoveWorktree",
-                "worktreePath": "/w",
-                "expectedAgentId": "a",
-            })),
-            [agent("a")]
-        );
     }
 
     #[test]

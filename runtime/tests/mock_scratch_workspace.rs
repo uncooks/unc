@@ -11,8 +11,7 @@ use std::time::Duration;
 
 use unc_runtime::engine::RuntimeEngine;
 use unc_runtime::types::{
-    AgentId, AgentState, Command, GitProviderKind, McpConfig, McpServerEntry, Signal, SpawnConfig,
-    SpawnFile, VerifiedRepoOwner,
+    AgentId, AgentState, Command, McpConfig, McpServerEntry, Signal, SpawnConfig, SpawnFile,
 };
 
 /// Wait for a specific signal variant to appear, up to `timeout`.
@@ -217,43 +216,6 @@ async fn spawn_provisions_files_and_exports_only_agent_dir_env() {
     stop(&eng, "711", false).await;
 }
 
-#[tokio::test]
-async fn list_worktrees_reports_agent_scratch_path() {
-    let repos = tempfile::tempdir().unwrap();
-    let eng = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
-    let mut sig = eng.subscribe_signals();
-    spawn_scratch_agent(&eng, &mut sig, "712", None).await;
-    let listing = eng
-        .handle_command(Command::ListWorktrees {
-            repo_url: None,
-            verified_owner: None,
-            include_sizes: false,
-            page_size: 20,
-            cursor: None,
-            check_paths: None,
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    let entry = listing["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["agentId"] == 712)
-        .unwrap();
-    assert_eq!(
-        entry["path"],
-        repos
-            .path()
-            .join("agents/712/scratch")
-            .to_string_lossy()
-            .as_ref()
-    );
-    assert_eq!(entry["repo"], "agents");
-    assert_eq!(entry["hasGitdir"], false);
-    stop(&eng, "712", false).await;
-}
-
 /// Two repo-less agents must never share a cwd — the collision (one shared
 /// `.claude/settings.json`, one shared session-file namespace) this whole
 /// layout exists to prevent.
@@ -334,153 +296,31 @@ async fn respawn_reuses_the_same_scratch_workspace_and_its_contents() {
     stop(&eng, "901", false).await;
 }
 
-/// Teardown reaches the scratch workspace under the pinned agents root.
-/// Both teardown routes are covered:
-/// `StopAgent{keepWorktree:false}` for a live agent, and `RemoveWorktree` for
-/// one that is already down. A repository hint cannot authorize Git mutations
-/// for an independently proven scratch workspace.
 #[tokio::test]
-async fn teardown_removes_the_scratch_workspace() {
+async fn checkout_removal_stops_a_live_scratch_agent_and_keeps_other_agents_files() {
     let repos_dir = tempfile::tempdir().unwrap();
     let eng = RuntimeEngine::new().with_repos_dir(Some(repos_dir.path().to_path_buf()));
     let mut sig = eng.subscribe_signals();
-
-    // (a) StopAgent with keepWorktree: false.
     let spawned = spawn_scratch_agent(&eng, &mut sig, "1001", None).await;
-    let (_, path, _) = spawned_parts(&spawned);
-    let path = path.expect("worktree path");
-    fs::write(path.join("garbage.bin"), vec![0u8; 1024]).unwrap();
+    let path = spawned_parts(&spawned).1.unwrap();
+    fs::write(path.join("notes"), b"remove").unwrap();
+    let other = unc_runtime::repo::scratch_workspace_dir_for(repos_dir.path(), "1002");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("notes"), b"keep").unwrap();
 
-    stop(&eng, "1001", false).await;
+    let result = eng
+        .handle_command(Command::RemoveCheckout {
+            agent_id: AgentId::new("1001"),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["done"], true, "{result}");
+    assert!(eng.active_agents().await.is_empty());
     assert!(!repos_dir.path().join("agents/1001").exists());
     assert!(!repos_dir.path().join("runtime/1001").exists());
-    assert!(
-        !path.exists(),
-        "StopAgent{{keepWorktree:false}} must reclaim the scratch workspace"
-    );
-
-    // (b) RemoveWorktree on a dead agent's directory, without a repoUrl
-    // (orphan: the project row is gone).
-    let orphan = unc_runtime::repo::scratch_workspace_dir_for(repos_dir.path(), "1002");
-    fs::create_dir_all(orphan.join("sub")).unwrap();
-    fs::write(orphan.join("sub/file.txt"), b"x").unwrap();
-    eng.handle_command(Command::RemoveWorktree {
-        repo_url: None,
-        verified_owner: None,
-        worktree_path: orphan.to_str().unwrap().to_string(),
-        expected_agent_id: None,
-        expected_execution_generation: None,
-        expected_spawn_incarnation_id: None,
-    })
-    .await
-    .expect("RemoveWorktree (no repoUrl) on a scratch workspace");
-    assert!(!orphan.exists());
-
-    // (c,d) Neither an absent store nor an unregistered legacy bare
-    // authorizes scratch deletion. Retry without Git authority.
-    let bare = repos_dir.path().join(format!(
-        "{}.git",
-        unc_runtime::repo::normalize_repo_name("https://example.com/o/live")
-    ));
-    let st = std::process::Command::new("git")
-        .args(["init", "--bare"])
-        .arg(&bare)
-        .status()
-        .unwrap();
-    assert!(st.success(), "precondition: bare repo created");
-    let mut cleanup_signals = eng.subscribe_signals();
-    for (id, repo) in [("1003", "repo"), ("1004", "live")] {
-        let path = unc_runtime::repo::scratch_workspace_dir_for(repos_dir.path(), id);
-        fs::create_dir_all(&path).unwrap();
-        fs::write(path.join("file.txt"), b"x").unwrap();
-        let remove = |git: bool| Command::RemoveWorktree {
-            repo_url: git.then(|| format!("https://example.com/o/{repo}")),
-            verified_owner: git.then(|| VerifiedRepoOwner {
-                provider: GitProviderKind::Gitlab,
-                forge_origin: "https://example.com".into(),
-                repository_id: "17".into(),
-            }),
-            worktree_path: path.to_str().unwrap().to_string(),
-            expected_agent_id: None,
-            expected_execution_generation: None,
-            expected_spawn_incarnation_id: None,
-        };
-        let error = eng.handle_command(remove(true)).await.unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "RemoveWorktree scratch is not a Git checkout"
-        );
-        assert_eq!(fs::read(path.join("file.txt")).unwrap(), b"x");
-        assert!(matches!(
-            cleanup_signals.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-        ));
-        eng.handle_command(remove(false)).await.unwrap();
-        assert!(!path.exists());
-        assert!(bare.join("HEAD").is_file());
-    }
-
-    // (e) Wire commands must omit the URL for scratch. An empty URL must
-    // never select <repos_dir>/.git, even if the root is itself a Git repo.
-    let repos_git = repos_dir.path().join(".git");
-    let st = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repos_dir.path())
-        .arg("init")
-        .status()
-        .unwrap();
-    assert!(st.success());
-    let empty_url = unc_runtime::repo::scratch_workspace_dir_for(repos_dir.path(), "1005");
-    fs::create_dir_all(&empty_url).unwrap();
-    let command = serde_json::from_value(serde_json::json!({
-        "type": "RemoveWorktree",
-        "repoUrl": "",
-        "worktreePath": empty_url,
-    }))
-    .expect("decode raw command");
-    let error = unc_runtime::wire::wire_command_to_command(command)
-        .expect_err("an empty repo URL must not be admitted");
-    assert!(error.contains("repoUrl and verifiedOwner must be paired"));
-    assert!(empty_url.exists());
-    assert!(
-        repos_git.is_dir(),
-        "an empty repoUrl must not turn <repos_dir>/.git into the bare repo"
-    );
-}
-
-/// `RemoveWorktree`'s path-traversal guard is untouched by this feature: a path
-/// outside `<repos_dir>/worktrees` is still refused, including the
-/// `<repos_dir>/scratch/...` sibling layout the scratch workspace deliberately
-/// does NOT use.
-#[tokio::test]
-async fn teardown_still_rejects_paths_outside_the_worktrees_root() {
-    let repos_dir = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    fs::write(outside.path().join("precious.txt"), b"do not delete").unwrap();
-    let sibling = repos_dir.path().join("scratch").join("42");
-    fs::create_dir_all(&sibling).unwrap();
-
-    let eng = RuntimeEngine::new().with_repos_dir(Some(repos_dir.path().to_path_buf()));
-
-    for path in [outside.path().to_path_buf(), sibling.clone()] {
-        let err = eng
-            .handle_command(Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: path.to_str().unwrap().to_string(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await
-            .expect_err("paths outside <repos_dir>/worktrees must be rejected");
-        assert!(
-            err.to_string().contains("RemoveWorktree rejected"),
-            "got: {err}"
-        );
-    }
-    assert!(outside.path().join("precious.txt").exists());
-    assert!(sibling.exists());
+    assert!(!path.exists());
+    assert_eq!(fs::read(other.join("notes")).unwrap(), b"keep");
 }
 
 /// A repo-less agent can present files from its scratch workspace and other
@@ -535,9 +375,7 @@ async fn scratch_agent_can_present_files_from_agent_dir() {
 }
 
 /// `ActiveAgents` is what the control plane reconciles against after a runtime
-/// reconnect, and it overwrites `agents.worktreePath` with what it finds. It
-/// must therefore carry the real path — a branch name (or nothing) there makes
-/// the later `RemoveWorktree` teardown a silent no-op.
+/// reconnect; that snapshot must carry the actual managed cwd.
 #[tokio::test]
 async fn active_agents_snapshot_reports_the_scratch_workspace_path() {
     let repos_dir = tempfile::tempdir().unwrap();

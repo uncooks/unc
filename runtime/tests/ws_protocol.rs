@@ -1212,7 +1212,6 @@ async fn ordered_worker_delivers_command_acks_in_fifo_order() {
     let engine =
         Arc::new(RuntimeEngine::new().with_repos_dir(Some(tempfile::tempdir().unwrap().keep())));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    // The slow command's path is outside the admitted workspace roots.
     let client = create_client(mock.port, engine, shutdown_rx);
 
     let client_handle = tokio::spawn(async move { client.run().await });
@@ -1224,17 +1223,15 @@ async fn ordered_worker_delivers_command_acks_in_fifo_order() {
     // the same agent. Both execute on that agent's lane in the ordered worker.
     mock.send_command_json(
         serde_json::json!({
-            "type": "RemoveWorktree",
-            "worktreePath": "/nonexistent/wt",
-            "expectedAgentId": "no-such-agent",
-            "expectedExecutionGeneration": 0,
+            "type": "RemoveCheckout",
+            "agentId": 4242,
         }),
         "cmd-slow",
     );
     mock.send_command_json(
         serde_json::json!({
             "type": "SendInput",
-            "agentId": "no-such-agent",
+            "agentId": "4242",
             "text": "hi",
             "expectedExecutionGeneration": 0,
             "expectedSpawnIncarnationId": "550e8400-e29b-41d4-a716-446655440200"
@@ -1246,15 +1243,8 @@ async fn ordered_worker_delivers_command_acks_in_fifo_order() {
     let fast = mock.recv_ack(T).await.expect("fast-command ack missing");
     assert_eq!(slow.command_id, "cmd-slow");
     assert_eq!(fast.command_id, "cmd-fast");
-    assert!(!slow.accepted, "RemoveWorktree outside roots should reject");
-    assert!(
-        slow.error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("outside pinned workspace roots"),
-        "unexpected slow error: {:?}",
-        slow.error
-    );
+    assert!(slow.accepted);
+    assert_eq!(slow.result.unwrap()["done"], true);
 
     assert!(!fast.accepted, "SendInput to unknown agent should reject");
     assert!(

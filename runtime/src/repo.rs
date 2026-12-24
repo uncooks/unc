@@ -944,12 +944,7 @@ fn absolute_repos_dir(repos_dir: &Path) -> PathBuf {
 /// The single directory every agent working tree lives under:
 /// `<repos_dir>/worktrees/`.
 ///
-/// One definition, because three separate invariants rest on the layout being
-/// identical everywhere: the teardown containment guard
-/// ([`crate::worktree::ensure_within_worktrees_root`]), `ListWorktrees`
-/// enumeration (which is how the control plane's sweeper finds leaks), and the
-/// producers below. A second hardcoded `"worktrees"` literal that drifts is a
-/// directory that can be created but never enumerated or reclaimed.
+/// All Git checkout producers and removal must use this root.
 pub fn worktrees_root(repos_dir: &Path) -> PathBuf {
     absolute_repos_dir(repos_dir).join("worktrees")
 }
@@ -961,12 +956,7 @@ pub fn worktrees_root(repos_dir: &Path) -> PathBuf {
 /// this is the checked form — it must be a single safe component (no
 /// separators, not `.` or `..`).
 ///
-/// Enforcement point, deliberately: the `SpawnAgent` **ack path**, which is
-/// where a wire-supplied repo URL first becomes a directory. [`worktree_dir_for`]
-/// itself still takes a raw URL — every other caller (`RemoveWorktree`,
-/// `PurgeAgentSession`, `GitPush`) bounds its result some other way
-/// (`ensure_within_worktrees_root`, the `<claude-config>/projects/` assert),
-/// so this is not a universal gate and should not be read as one.
+/// Use before deriving an on-disk bucket from a repository URL.
 pub fn repo_dir_name(repo_url: &str) -> Option<String> {
     let name = normalize_repo_name(repo_url);
     if crate::engine::is_safe_filename(&name) {
@@ -1817,10 +1807,7 @@ fn read_state_file(path: &Path) -> Result<Option<String>, String> {
 
 /// Whether the worktree registration `dir` is stale by git's own rule for an
 /// unlocked registration: its `gitdir` backlink, an absolute
-/// `<checkout>/.git`, names a `<checkout>` that does not exist. An orphan's
-/// `RemoveWorktree` unlinks the checkout and leaves such a registration. A
-/// checkout moved without `git worktree repair` looks the same; git prunes
-/// that registration too, and the runtime never moves checkouts. A missing,
+/// `<checkout>/.git`, names a `<checkout>` that does not exist. A missing,
 /// relative or malformed backlink, or an unreadable path, is not stale.
 fn checkout_is_gone(dir: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
@@ -2981,9 +2968,6 @@ mod tests {
         );
     }
 
-    /// The scratch workspace shares the `worktrees` root with real worktrees —
-    /// that containment is what teardown (`ensure_within_worktrees_root`) and
-    /// the orphan sweeper (`ListWorktrees`) both depend on.
     #[test]
     fn scratch_workspace_dir_for_layout() {
         let p = scratch_workspace_dir_for(Path::new("/repos"), "42");
@@ -3092,7 +3076,7 @@ mod tests {
     }
 
     /// Every producer of an agent directory must agree on the root the
-    /// teardown guard and `ListWorktrees` use — a drifted literal is a
+    /// checkout removal and path probes use — a drifted literal is a
     /// directory that can be created but never enumerated or reclaimed.
     #[test]
     fn every_agent_dir_shares_one_worktrees_root() {

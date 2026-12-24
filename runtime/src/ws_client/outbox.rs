@@ -64,11 +64,8 @@ const PRIVATE_FILE: Mode = Mode::from_raw_mode(0o600);
 
 mod retention;
 mod session;
-pub(crate) use retention::{ArchivedCheckoutLocation, RetainedItem, SessionLocator};
-pub(crate) use session::{
-    ReviewProof, SessionExecution, SessionExecutionKey, SessionPurgeReceipt, SessionPurgeTargets,
-    SessionRepo,
-};
+pub(crate) use retention::{ArchivedCheckoutLocation, SessionLocator};
+pub(crate) use session::{ReviewProof, SessionExecution, SessionExecutionKey, SessionRepo};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -557,44 +554,12 @@ pub(crate) struct SpawnCleanupRecord {
     pub workspace_inode: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum WorktreeCleanupPhase {
-    Pending,
-    WorktreeRemoved,
-    Completed,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct WorktreeCleanupRecord {
-    pub version: u8,
-    pub agent_id: String,
-    pub execution_generation: u64,
-    pub spawn_incarnation_id: Uuid,
-    pub worktree_relative: String,
-    pub agent_scratch: bool,
-    pub agent_root: DurableRelativePath,
-    pub runtime_root: DurableRelativePath,
-    pub root_device: u64,
-    pub root_inode: u64,
-    pub workspace_device: u64,
-    pub workspace_inode: u64,
-    /// Fingerprint of the verified endpoint key and immutable store owner.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo_fingerprint: Option<[u8; 32]>,
-    pub phase: WorktreeCleanupPhase,
-}
-
 const EXPORT_CLEANUP_PREFIX: &str = "metadata.export-cleanup.";
 const EXPORT_CLEANUP_SUFFIX: &str = ".json";
 const MAX_EXPORT_CLEANUP_BYTES: u64 = 512;
 const SPAWN_CLEANUP_PREFIX: &str = "metadata.spawn-cleanup.v1.";
 const SPAWN_CLEANUP_SUFFIX: &str = ".json";
 const MAX_SPAWN_CLEANUP_BYTES: u64 = 4096;
-const WORKTREE_CLEANUP_PREFIX: &str = "metadata.worktree-cleanup.v1.";
-const WORKTREE_CLEANUP_SUFFIX: &str = ".json";
-const MAX_WORKTREE_CLEANUP_BYTES: u64 = 4096;
 const EXITED_AGENT_PREFIX: &str = "metadata.exited-agent.v1.";
 const EXITED_AGENT_SUFFIX: &str = ".json";
 const MAX_EXITED_AGENT_BYTES: u64 = 64 * 1024;
@@ -873,58 +838,6 @@ fn valid_spawn_cleanup_record(record: &SpawnCleanupRecord) -> bool {
         && identity_valid
         && ((record.workspace_device == 0 && record.workspace_inode == 0)
             || (record.workspace_device != 0 && record.workspace_inode != 0))
-}
-
-fn worktree_cleanup_name(record: &WorktreeCleanupRecord) -> io::Result<String> {
-    if !valid_worktree_cleanup_record(record) {
-        return Err(redacted_error("invalid worktree cleanup identity"));
-    }
-    let name = format!(
-        "{WORKTREE_CLEANUP_PREFIX}{}.{}.{}.{}.{}.{}.{}.{}{WORKTREE_CLEANUP_SUFFIX}",
-        hex_encode(&record.agent_id),
-        record.execution_generation,
-        record.spawn_incarnation_id.simple(),
-        hex_encode(&record.worktree_relative),
-        record.root_device,
-        record.root_inode,
-        record.workspace_device,
-        record.workspace_inode,
-    );
-    if name.len() > 240 {
-        return Err(redacted_error(
-            "worktree cleanup identity exceeds filename limit",
-        ));
-    }
-    Ok(name)
-}
-
-fn valid_worktree_cleanup_record(record: &WorktreeCleanupRecord) -> bool {
-    let relative = Path::new(&record.worktree_relative);
-    let mut components = relative.components();
-    let first = components.next();
-    let leaf = components.next().and_then(|part| part.as_os_str().to_str());
-    (match record.version {
-        2 => record.repo_fingerprint.is_none(),
-        3 => record.repo_fingerprint.is_some() && !record.agent_scratch,
-        _ => false,
-    }) && !record.agent_id.is_empty()
-        && valid_relative_path(&record.agent_root, 1)
-        && valid_relative_path(&record.runtime_root, 1)
-        && record.agent_root.relative == record.agent_id
-        && record.runtime_root.relative == record.agent_id
-        && record.root_device != 0
-        && record.root_inode != 0
-        && ((record.workspace_device != 0 && record.workspace_inode != 0)
-            || (record.version == 3 && record.workspace_device == 0 && record.workspace_inode == 0))
-        && !relative.is_absolute()
-        && first.is_some_and(|part| matches!(part, std::path::Component::Normal(_)))
-        && (if record.agent_scratch {
-            first.is_some_and(|part| part.as_os_str() == record.agent_id.as_str())
-                && leaf == Some("scratch")
-        } else {
-            leaf == Some(record.agent_id.as_str())
-        })
-        && components.next().is_none()
 }
 
 fn exited_agent_name(record: &ExitedAgentRecord) -> io::Result<String> {
@@ -1535,36 +1448,6 @@ impl DurableSignalStore {
             .run(move |outbox| outbox.pending_spawn_cleanups())
             .await
             .map_err(|_| redacted_error("spawn cleanup recovery task failed"))?
-    }
-
-    pub(crate) async fn upsert_worktree_cleanup(
-        &self,
-        record: WorktreeCleanupRecord,
-    ) -> io::Result<()> {
-        self.writer
-            .run(move |outbox| outbox.upsert_worktree_cleanup(&record))
-            .await
-            .map_err(|_| redacted_error("worktree cleanup upsert task failed"))?
-    }
-
-    /// Delete `Completed` worktree cleanup records last written before
-    /// `cutoff`, returning the records removed. See
-    /// [`DurableSignalOutbox::prune_completed_worktree_cleanups`].
-    pub(crate) async fn prune_completed_worktree_cleanups(
-        &self,
-        cutoff: std::time::SystemTime,
-    ) -> io::Result<Vec<WorktreeCleanupRecord>> {
-        self.writer
-            .run(move |outbox| outbox.prune_completed_worktree_cleanups(cutoff))
-            .await
-            .map_err(|_| redacted_error("worktree cleanup prune task failed"))?
-    }
-
-    pub(crate) async fn pending_worktree_cleanups(&self) -> io::Result<Vec<WorktreeCleanupRecord>> {
-        self.writer
-            .run(move |outbox| outbox.pending_worktree_cleanups())
-            .await
-            .map_err(|_| redacted_error("worktree cleanup recovery task failed"))?
     }
 
     #[allow(dead_code)]
@@ -2423,7 +2306,6 @@ pub(crate) struct FlushWaitSnapshot {
 
 #[derive(Debug, Default)]
 struct ExitedIndex {
-    retained: BTreeMap<String, ExitedAgentKey>,
     sidecars: retention::Sidecars,
     records: HashMap<ExitedAgentKey, ExitedAgentRecord>,
     by_agent: HashMap<String, BTreeSet<ExitedAgentKey>>,
@@ -2453,10 +2335,6 @@ impl ExitedIndex {
     fn insert(&mut self, record: ExitedAgentRecord) {
         let key = exited_agent_key(&record);
         self.remove(&key);
-        if retention::eligible(&record) {
-            self.retained
-                .insert(format!("w:{}", record.signal_id.unwrap()), key.clone());
-        }
         if let Some(ordinal) = Self::reserved_ordinal(&record) {
             self.reserved.insert(ordinal);
         }
@@ -2472,10 +2350,6 @@ impl ExitedIndex {
 
     fn remove(&mut self, key: &ExitedAgentKey) -> Option<ExitedAgentRecord> {
         let record = self.records.remove(key)?;
-        if retention::eligible(&record) {
-            self.retained
-                .remove(&format!("w:{}", record.signal_id.unwrap()));
-        }
         if let Some(ordinal) = Self::reserved_ordinal(&record) {
             self.reserved.remove(&ordinal);
         }
@@ -3298,7 +3172,7 @@ impl DurableSignalOutbox {
             self.forget_pending_ordinal(&record.agent_id, ordinal);
         }
         self.mutation_generation = self.mutation_generation.wrapping_add(1);
-        self.forget_cleanup(record.signal_id)
+        Ok(())
     }
 
     fn admit_discard(&self, record: &ExitedAgentRecord) -> io::Result<()> {
@@ -3626,89 +3500,6 @@ impl DurableSignalOutbox {
         Ok(records)
     }
 
-    fn upsert_worktree_cleanup(&self, record: &WorktreeCleanupRecord) -> io::Result<()> {
-        let name = worktree_cleanup_name(record)?;
-        let bytes = redacted_to_vec(record)
-            .map_err(|_| redacted_error("worktree cleanup serialization failed"))?;
-        if bytes.len() as u64 > MAX_WORKTREE_CLEANUP_BYTES {
-            return Err(redacted_error(
-                "worktree cleanup metadata exceeds size limit",
-            ));
-        }
-        write_atomic(&self.dir, &name, &bytes, true)?;
-        sync_dir(&self.dir)
-    }
-
-    /// A `Completed` record exists only so that a replay of its exact command
-    /// succeeds without deleting anything. The control plane stops replaying
-    /// long before `cutoff` (its runtime effects re-check the agent row before
-    /// every dispatch and give up within a day), so older records are deleted.
-    /// Every phase change rewrites the file, so its mtime is the completion
-    /// time. Records in any other phase are evidence for unfinished work and
-    /// are kept whatever their age.
-    #[allow(clippy::unnecessary_cast)] // `st_mtime` is `time_t`, not `i64`, off Linux.
-    fn prune_completed_worktree_cleanups(
-        &self,
-        cutoff: std::time::SystemTime,
-    ) -> io::Result<Vec<WorktreeCleanupRecord>> {
-        let cutoff = cutoff
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_secs() as i64)
-            .unwrap_or(0);
-        let mut expired = Vec::new();
-        for record in self.pending_worktree_cleanups()? {
-            if record.phase != WorktreeCleanupPhase::Completed {
-                continue;
-            }
-            let name = worktree_cleanup_name(&record)?;
-            let written = match unix_fs::statat(&self.dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
-            {
-                Ok(stat) => stat.st_mtime as i64,
-                Err(rustix::io::Errno::NOENT) => continue,
-                Err(error) => return Err(os_error(error)),
-            };
-            if written >= cutoff {
-                continue;
-            }
-            match unlink_name(&self.dir, &name) {
-                Ok(()) => expired.push(record),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
-        if !expired.is_empty() {
-            sync_dir(&self.dir)?;
-        }
-        Ok(expired)
-    }
-
-    fn pending_worktree_cleanups(&self) -> io::Result<Vec<WorktreeCleanupRecord>> {
-        let mut records = Vec::new();
-        visit_directory_names(&self.dir, |name| {
-            let Some(name) = name.to_str() else {
-                return Ok(());
-            };
-            if !name.starts_with(WORKTREE_CLEANUP_PREFIX)
-                || !name.ends_with(WORKTREE_CLEANUP_SUFFIX)
-            {
-                return Ok(());
-            }
-            let Some(record) = read_regular_file(&self.dir, name, MAX_WORKTREE_CLEANUP_BYTES)
-                .ok()
-                .and_then(|(bytes, _)| serde_json::from_slice::<WorktreeCleanupRecord>(&bytes).ok())
-                .filter(valid_worktree_cleanup_record)
-                .filter(|record| {
-                    worktree_cleanup_name(record).is_ok_and(|expected| expected == name)
-                })
-            else {
-                return Ok(());
-            };
-            records.push(record);
-            Ok(())
-        })?;
-        Ok(records)
-    }
-
     fn export_cleanup_name(export_id: &str) -> io::Result<String> {
         if export_id.is_empty()
             || !export_id
@@ -3945,6 +3736,7 @@ impl DurableSignalOutbox {
         let mut conversation_copies = BTreeSet::new();
         let mut sidecars = retention::Sidecars::default();
         let mut agent_tasks = HashMap::new();
+        let mut obsolete_metadata = Vec::new();
 
         visit_directory_names(&dir, |name| {
             let Some(name_str) = name.to_str() else {
@@ -3957,6 +3749,20 @@ impl DurableSignalOutbox {
                 )?;
                 return Ok(());
             };
+            // The import reads ownership journals, locators, exits and pending
+            // signals. Old cleanup instructions are not ownership records.
+            if [
+                "metadata.worktree-cleanup.v1.",
+                "metadata.retention.v1.cleanup.",
+                "metadata.session.v1.purge.",
+            ]
+            .iter()
+            .any(|prefix| name_str.starts_with(prefix))
+                && name_str.ends_with(".json")
+            {
+                obsolete_metadata.push(name);
+                return Ok(());
+            }
             if sidecars.load(&dir, name_str)? {
                 return Ok(());
             }
@@ -4010,27 +3816,6 @@ impl DurableSignalOutbox {
                         redacted_error("spawn cleanup recovery serialization failed")
                     })?;
                     write_atomic(&dir, name_str, &bytes, true)?;
-                }
-                return Ok(());
-            }
-            if name_str.starts_with(WORKTREE_CLEANUP_PREFIX) {
-                let record = read_regular_file(&dir, name_str, MAX_WORKTREE_CLEANUP_BYTES)
-                    .ok()
-                    .and_then(|(bytes, _)| {
-                        serde_json::from_slice::<WorktreeCleanupRecord>(&bytes).ok()
-                    })
-                    .filter(valid_worktree_cleanup_record)
-                    .filter(|record| {
-                        worktree_cleanup_name(record).is_ok_and(|expected| expected == name_str)
-                    });
-                if record.is_none() {
-                    quarantine_name(
-                        &dir,
-                        &quarantine,
-                        &name,
-                        &mut quarantine_state,
-                        &mut recovery,
-                    )?;
                 }
                 return Ok(());
             }
@@ -4396,7 +4181,14 @@ impl DurableSignalOutbox {
         }
         outbox.meta.head = outbox.compute_head();
         outbox.repair_exited_agents(exited_records)?;
-        outbox.repair_cleanup_sidecars()?;
+        if !obsolete_metadata.is_empty() {
+            for name in obsolete_metadata {
+                if let Err(error) = unlink_name(&outbox.dir, &name) {
+                    tracing::warn!(%error, "could not discard obsolete outbox metadata");
+                }
+            }
+            sync_dir(&outbox.dir)?;
+        }
         outbox.repair_superseded()?;
         outbox.repair_codex_publications()?;
         // After publication repair, so an entry it installs keeps its task key.
