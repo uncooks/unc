@@ -875,13 +875,18 @@ impl ConversationRecords {
         &self,
         agent: &AgentId,
     ) -> io::Result<Option<(Uuid, RemovalRecord)>> {
-        self.with_index(|index, ready| {
-            if !ready {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "conversation recovery is incomplete",
-                ));
-            }
+        if !self
+            .state
+            .lock()
+            .map_err(|_| invalid("conversation journal lock poisoned"))?
+            .legacy_ready
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "conversation recovery is incomplete",
+            ));
+        }
+        self.with_index(|index, _| {
             let mut matching = index
                 .removals
                 .iter()

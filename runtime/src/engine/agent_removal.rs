@@ -257,23 +257,10 @@ impl RuntimeEngine {
                 ));
             }
         };
-        deadline.check(agent, "read kept conversation")?;
-        let session = if scope == Scope::Checkout {
-            self.retained_checkout_session(agent, deadline).await?
-        } else {
-            None
-        };
-        // Keep exit and park facts available until the kept session's locator
-        // has been saved by the move operation.
         deadline.check(agent, "move agent data")?;
-        self.move_agent_data(
-            agent,
-            scope,
-            &workspaces,
-            session.as_ref().map(|s| s.id.as_str()),
-            deadline,
-        )
-        .await?;
+        let session = self
+            .move_agent_data(agent, scope, &workspaces, deadline)
+            .await?;
         deadline.check(agent, "finish move")?;
         Ok(session)
     }
