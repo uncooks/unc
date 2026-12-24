@@ -84,9 +84,14 @@ export async function taskLinkMetadata(
 ) {
   const binding = await readTaskBinding(db, task);
   if (binding.kind !== "pinned") return null;
+  const webUrl = remoteWebUrl(binding.savedUrl);
   return {
     bound: true,
-    repoUrl: task.goalTaskId === null ? remoteWebUrl(binding.savedUrl) : null,
+    remoteId: binding.ref.remoteId,
+    webUrl,
+    remoteDefaultBranch: binding.remoteDefaultBranch,
+    /** The address links are built from. A goal child gets none. */
+    repoUrl: task.goalTaskId === null ? webUrl : null,
     gitProvider: binding.verifiedOwner.provider,
     defaultBranch: binding.baseBranch,
     forgeRepoId: binding.verifiedOwner.repositoryId,

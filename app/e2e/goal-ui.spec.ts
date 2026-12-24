@@ -1,8 +1,8 @@
-import { gitLabWebhookRegistrationRequests } from "./helpers/gitlab-webhooks";
 import { fakeGitLabRuntimeResults } from "./helpers/fake-gitlab-runtime";
+import { REPOSITORY_BOUND_PROVISION_CAPABILITIES } from "@/server/runtime/protocol";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page, type Route } from "@playwright/test";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
 import { loginViaApi } from "./helpers/login";
@@ -146,8 +146,13 @@ test.describe("Goals B5 — goal UI", () => {
     fakeRuntime = await connectFakeRuntime(client, origin, {
       name: `goal-ui-rt-${unique}`,
       ackCommands: true,
-      capabilities: [],
-      results: { ProviderOp: fakeGitLabRuntimeResults(fakeGitLab) },
+      capabilities: [...REPOSITORY_BOUND_PROVISION_CAPABILITIES],
+      results: {
+        ProviderOp: {
+          ...fakeGitLabRuntimeResults(fakeGitLab),
+          branch_rules: () => ({ ok: true, value: { requiresSignedCommits: false } }),
+        },
+      },
     });
     const project = await client.e2e.seedRepositoryProject.mutate({
       accountId: seed.organizationId,
@@ -198,8 +203,8 @@ test.describe("Goals B5 — goal UI", () => {
     // connected proves the child-workflow control falls back to runtime
     // capabilities and still renders inherited workflow role configs.
 
-    // A repo-less goal still presents operational progress and child state,
-    // but must not imply that a Git base branch exists or can be amended.
+    // A repo-less goal still presents operational progress, but must not imply
+    // that a Git base branch exists or can be amended.
     const repoLessProject = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `goalui-repoless-${uniqueSuffix()}`,
@@ -236,13 +241,8 @@ test.describe("Goals B5 — goal UI", () => {
       await expect(rightPanel).toBeVisible({ timeout: UI_TIMEOUT });
       await expect(rightPanel.getByText("Progress", { exact: true })).toBeVisible();
       await expect(rightPanel.getByText("67%", { exact: true })).toBeVisible();
-      await expect(rightPanel.getByRole("heading", { name: "Children" })).toBeVisible();
-      // The per-status count badges ("running 1", "completed 1") are gone:
-      // `45303c31` replaced them with the shared `SectionMoreRow` disclosure —
-      // open children as rows, the archived ones behind "<n> done". The child
-      // rows are titled `Child <number>` by `e2e.seedGoalWithChildren`.
-      await expect(rightPanel.getByText(/^Child \d+$/)).toHaveCount(1);
-      await expect(rightPanel.getByTestId("goal-children-more")).toContainText("1 done");
+      // Children need an attached repository, so this goal has none to list.
+      await expect(rightPanel.getByRole("heading", { name: "Children" })).toHaveCount(0);
       await expect(rightPanel.getByTestId("goal-base-branch-trigger")).toHaveCount(0);
       await expect(rightPanel.getByText("Base branch", { exact: true })).toHaveCount(0);
 
@@ -275,11 +275,8 @@ test.describe("Goals B5 — goal UI", () => {
   test.afterAll(async () => {
     try {
       await fakeRuntime?.close();
-      expect(fakeGitLab.requests).toEqual(
-        gitLabWebhookRegistrationRequests(
-          `${new URL(projectBaseURL()).origin}/api/webhooks/${projectId}`,
-        ),
-      );
+      // The fixture attaches the repository directly, so nothing here calls the forge.
+      expect(fakeGitLab.requests).toEqual([]);
       fakeGitLab.assertNoErrors();
     } finally {
       await fakeGitLab.close();
@@ -526,7 +523,7 @@ test.describe("Goals B5 — goal UI", () => {
       projectId,
       taskId: seeded.goalTaskId,
       prNumber: 4242,
-      prUrl: "https://github.com/torvalds/linux/pull/4242",
+      prUrl: `${fakeGitLab.repoUrl}/-/merge_requests/4242`,
       providerId: "4242",
       ciState: "passing",
     });
@@ -981,7 +978,9 @@ test.describe("Goals B5 — goal UI", () => {
     );
   });
 
-  test("Quick Create waits for the current default without losing the brief", async ({ page }) => {
+  test("Quick Create stays usable while the project is read again, and keeps the brief across a blocked default", async ({
+    page,
+  }) => {
     await loginViaApi(page, { email: seed.email, password: seed.password });
     const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
@@ -1029,35 +1028,40 @@ test.describe("Goals B5 — goal UI", () => {
     await editor.fill("preserved through refresh");
     const create = page.getByRole("button", { name: "Create", exact: true });
     await expect(create).toBeEnabled();
-    const arrived = Promise.withResolvers<undefined>();
-    const release = Promise.withResolvers<undefined>();
     let submits = 0;
     page.on("request", (r) => {
       if (r.url().includes("task.createQuick")) submits++;
     });
-    await page.route("**/api/trpc/**", async (route) => {
-      const path = decodeURIComponent(route.request().url().split("?")[0] ?? "");
-      if (path.split("/").at(-1)?.split(",").includes("project.get")) {
-        arrived.resolve(undefined);
-        await release.promise;
-      }
-      await route.continue();
-    });
+    /** Holds every `project.get` answer from the next request on, until released. */
+    const holdProjectReads = async () => {
+      const arrived = Promise.withResolvers<undefined>();
+      const release = Promise.withResolvers<undefined>();
+      const handler = async (route: Route) => {
+        const path = decodeURIComponent(route.request().url().split("?")[0] ?? "");
+        if (path.split("/").at(-1)?.split(",").includes("project.get")) {
+          arrived.resolve(undefined);
+          await release.promise;
+        }
+        await route.fallback();
+      };
+      await page.route("**/api/trpc/**", handler);
+      return {
+        arrived: arrived.promise,
+        release: async () => {
+          release.resolve(undefined);
+          await page.unroute("**/api/trpc/**", handler);
+        },
+      };
+    };
+    const blockedRead = await holdProjectReads();
     try {
       await change("second", "3");
-      await arrived.promise;
-      await expect(create).toBeDisabled();
-      await create.evaluate((button) => {
-        if (button instanceof HTMLButtonElement) button.click();
-      });
-      await editor.press("Control+Enter");
-      const answer = page.getByTestId("quick-create-deliverable-answer");
-      await answer.click();
+      await blockedRead.arrived;
+      await expect(page.getByTestId("quick-create-code-blocked")).toHaveCount(0);
+      await expect(code).toHaveAttribute("aria-pressed", "true");
       await expect(create).toBeEnabled();
-      await code.click();
-      await expect(create).toBeDisabled();
     } finally {
-      release.resolve(undefined);
+      await blockedRead.release();
     }
     const reason = (await client.project.get.query({ id })).connection?.problems[0]?.message;
     if (!reason) throw new Error("Missing blocked reason");
@@ -1068,6 +1072,53 @@ test.describe("Goals B5 — goal UI", () => {
     await expect(create).toBeEnabled();
     await expect(editor).toContainText("preserved through refresh");
     expect(submits).toBe(0);
+
+    const readyRead = await holdProjectReads();
+    try {
+      await client.project.update.mutate({ id, description: "Changed while reading" });
+      await readyRead.arrived;
+      const created = page.waitForResponse((r) => r.url().includes("task.createQuick"));
+      await create.click();
+      expect((await created).ok()).toBe(true);
+      await expect(create).toHaveCount(0);
+    } finally {
+      await readyRead.release();
+    }
+    const [created, ...others] = await client.task.list.query({ projectId: id });
+    expect(others).toEqual([]);
+    if (!created) throw new Error("Quick create saved no task");
+    expect((await client.task.get.query({ projectId: id, id: created.id }))?.brief).toBe(
+      "preserved through refresh",
+    );
+
+    // Create & open from another project reaches the task under the new address
+    // while the popover still shows the project as it was before the rename.
+    await gotoResolved(page, projectBaseURL() + "/api/go/project/" + projectId);
+    await suppressToastPointerEvents(page);
+    await openQuickCreate(page, id);
+    await code.click();
+    await editor.fill("opened after a rename");
+    const createAndOpen = page.getByRole("button", { name: "Create & open", exact: true });
+    await expect(createAndOpen).toBeEnabled();
+    const renamedRead = await holdProjectReads();
+    try {
+      const slug = "renamed-" + uniqueSuffix();
+      await client.project.update.mutate({ id, slug });
+      await renamedRead.arrived;
+      await expect(page.getByTestId(`sidebar-project-link-${id}`)).toHaveAttribute(
+        "href",
+        new RegExp(`/${slug}$`),
+      );
+      await createAndOpen.click();
+      await page.waitForURL(new RegExp(`/${slug}/${String(created.number + 1)}$`), {
+        timeout: UI_TIMEOUT,
+      });
+    } finally {
+      await renamedRead.release();
+    }
+    await expect(page.locator('[contenteditable="true"]').first()).toContainText(
+      "opened after a rename",
+    );
   });
 
   test("collab setup: one Subtasks row per project, each restricting only its own workflows", async ({

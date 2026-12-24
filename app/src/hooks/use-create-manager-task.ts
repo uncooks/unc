@@ -1,14 +1,9 @@
 "use client";
 
-import { useQueryClient } from "@tanstack/react-query";
-import { readCurrentProject } from "@/lib/project-remote-writes";
-
 import { useRef } from "react";
 import { trpc } from "@/components/providers";
-import { useTaskNavigate } from "@/components/task-link";
-import { useProjectSlugs } from "@/contexts/project-slugs";
 import { commandFailure } from "@/lib/command-outbox";
-import { useEntityUrls } from "@/contexts/tenant-host";
+import { useOpenCreatedTask } from "@/hooks/use-open-created-task";
 import type { AgentConfig } from "@/server/db/json-types";
 
 /** What Go needs: the runtime to start on and the coordinator's adapter/model/effort. */
@@ -56,19 +51,12 @@ export function useCreateManagerTask(projectId: string) {
   const createMutation = trpc.task.createManager.useMutation();
   const startMutation = trpc.task.startTask.useMutation();
   const utils = trpc.useUtils();
-  const queryClient = useQueryClient();
-  const { taskPath } = useEntityUrls();
-  const navigate = useTaskNavigate();
-  const slugs = useProjectSlugs().get(projectId);
+  const openCreatedTask = useOpenCreatedTask(projectId);
   const create = async (
     brief: string,
     options: CreateManagerOptions = {},
   ): Promise<CreateManagerResult> => {
     const { open = false, draftId, documentRefs, start } = options;
-    // Resolve an opening destination before creation even while the shared directory loads.
-    const project = open && !slugs ? await readCurrentProject(utils, queryClient, projectId) : null;
-    const accountSlug = slugs?.accountSlug ?? project?.accountSlug;
-    const projectSlug = slugs?.projectSlug ?? project?.slug;
     const key = JSON.stringify([projectId, brief, draftId, documentRefs]);
     if (pending.current?.key !== key) pending.current = { key, commandId: crypto.randomUUID() };
     const created = await createMutation.mutateAsync({
@@ -107,8 +95,7 @@ export function useCreateManagerTask(projectId: string) {
         startError = { message: failure.message, refused: failure.refused };
       }
     }
-    if (open && accountSlug && projectSlug)
-      navigate(taskPath(accountSlug, projectSlug, created.number));
+    if (open) openCreatedTask({ id: created.taskId, number: created.number });
     return { taskId: created.taskId, number: created.number, startError };
   };
   return { create, isPending: createMutation.isPending || startMutation.isPending };

@@ -4,7 +4,7 @@ import { Plus } from "lucide-react";
 
 import { useCreateManagerTask, type ManagerStart } from "@/hooks/use-create-manager-task";
 import { runtimePresenceLabel, runtimePresencePlaceable } from "@/lib/status-tone";
-import { useTaskNavigate } from "@/components/task-link";
+import { useOpenCreatedTask } from "@/hooks/use-open-created-task";
 import { useCallback, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { RuntimeSelect, type RuntimeRow } from "@/components/runtime-select";
 import { AgentPicker } from "@/components/agent-picker";
@@ -14,7 +14,6 @@ import { BriefcaseBusiness, Code2, FileText, MessageSquareText } from "lucide-re
 import { toast } from "sonner";
 import { useAsyncWrite } from "@/hooks/use-async-control";
 import { trpc } from "@/components/providers";
-import { useEntityUrls } from "@/contexts/tenant-host";
 import { useDraftStorage } from "@/hooks/use-draft-storage";
 import { useFileDrop } from "@/hooks/use-file-drop";
 import { useNoteTaskSeen } from "@/hooks/use-mark-task-seen";
@@ -198,8 +197,7 @@ export function QuickCreateForm({
    */
   managerOnly?: boolean;
 }) {
-  const navigateToTask = useTaskNavigate();
-  const { taskPath } = useEntityUrls();
+  const openCreatedTask = useOpenCreatedTask(projectId);
   const briefEditorRef = useRef<MilkdownComposerHandle | null>(null);
   const briefInsertRef = useRef<InsertRef | null>(null);
   const utils = trpc.useUtils();
@@ -250,18 +248,10 @@ export function QuickCreateForm({
     deliveryCode: "required",
     repoUrl: project?.repoUrl ?? null,
   });
-  const connectionProblem = project
+  const codeBlockedReason = project
     ? codeDeliverableBlockedReason({ repoUrl: project.repoUrl, connection: project.connection })
     : null;
-  const codeReady = codeDeliverableAvailable && connectionProblem === null;
-  // Keep the remembered Type selected during a refresh, but never submit
-  // against the previous default while its replacement is unknown.
-  const codeBlockedReason =
-    projectRead.isFetching || projectRead.isPaused
-      ? "Checking repository access…"
-      : projectRead.isError
-        ? "Couldn't check repository access."
-        : connectionProblem;
+  const codeReady = codeDeliverableAvailable && codeBlockedReason === null;
   // Types the project can satisfy, in toggle order: a matching general
   // workflow, and for Code a ready repository; then Manager, which runs on the
   // protected Manager workflow every project has and needs a ready connection.
@@ -274,7 +264,7 @@ export function QuickCreateForm({
     answer: firstOffered === "answer" || restOffered.includes("answer"),
     collab: firstOffered === "collab" || restOffered.includes("collab"),
   };
-  const managerOffered = loaded && !seed && connectionProblem === null;
+  const managerOffered = loaded && !seed && codeBlockedReason === null;
   const firstChoice: QuickCreateIntent | undefined =
     firstOffered ?? (managerOffered ? "manager" : undefined);
   // A remembered Type the project does not offer (Code on a repository whose
@@ -434,8 +424,7 @@ export function QuickCreateForm({
         rotateDraftId();
         reset();
         if (andGo) {
-          // The loaded project names its own path, so every host lands on the task.
-          navigateToTask(taskPath(project.accountSlug, project.slug, task.number));
+          openCreatedTask(task);
           onNavigate?.();
         } else {
           // Plain Create closes the popover and navigates nowhere, so without
@@ -471,8 +460,7 @@ export function QuickCreateForm({
       savedIntent,
       rotateDraftId,
       reset,
-      navigateToTask,
-      taskPath,
+      openCreatedTask,
       onNavigate,
       onCreated,
       onClose,
@@ -667,22 +655,25 @@ export function QuickCreateForm({
           role="status"
           data-testid="quick-create-code-blocked"
         >
-          {projectRead.isError && !projectRead.isFetching ? (
-            <>
-              {codeBlockedReason}
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => {
-                  void projectRead.refetch();
-                }}
-              >
-                Retry
-              </button>
-            </>
-          ) : (
-            codeBlockedReason
-          )}
+          {codeBlockedReason}
+        </p>
+      )}
+      {projectRead.isError && !project && (
+        <p
+          className="text-12 text-[var(--tone-attention)]"
+          role="status"
+          data-testid="quick-create-project-error"
+        >
+          Couldn&apos;t load the project.
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => {
+              void projectRead.refetch();
+            }}
+          >
+            Retry
+          </button>
         </p>
       )}
       {/* The composer's Send is otherwise silently disabled: say why. A code

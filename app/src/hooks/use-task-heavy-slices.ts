@@ -1,6 +1,5 @@
 "use client";
 
-import { currentTaskRepository } from "@/lib/repo-blob-url";
 import { useEffect, useId, useMemo, useState, useSyncExternalStore } from "react";
 import type { inferRouterOutputs } from "@trpc/server";
 import { trpc } from "@/components/providers";
@@ -408,7 +407,7 @@ export function useTaskHeavySlices({
   return {
     data,
     slices: accepted,
-    repository: accepted.taskMeta ? currentTaskRepository(taskMetaQuery) : null,
+    repository: taskMeta?.repository ?? null,
     sliceStates,
     ready,
     entityConfirmed: freshness.entityConfirmed,
