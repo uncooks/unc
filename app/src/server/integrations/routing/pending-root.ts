@@ -173,7 +173,7 @@ async function disposition(
     .update(integrationInboxDeliveries)
     .set({
       status: "held",
-      failureOwnerTaskId: null,
+      ...(waitsForRemoval(delivery) ? { failureOwnerTaskId: null } : {}),
       holdUntil: until,
       dueAt: next,
       retryNotBefore: next,
@@ -281,7 +281,7 @@ export async function holdForgeInput(
     .update(integrationInboxDeliveries)
     .set({
       status: "held",
-      failureOwnerTaskId: null,
+      ...(waitsForRemoval(delivery) ? { failureOwnerTaskId: null } : {}),
       reason,
       holdUntil: until,
       dueAt: until,

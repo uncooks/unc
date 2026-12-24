@@ -1593,6 +1593,31 @@ describe("pending integration roots", () => {
     expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
   });
 
+  it("notifies the proven failure owner when an ordinary retry exhausts during a root hold", async () => {
+    const { deliveryId } = await admit(parentOccurrence());
+    if (!deliveryId) throw new Error("Missing parent reply");
+    const firstFailedAt = new Date(Date.now() - RETRY_GIVE_UP_MS + 60 * 60_000);
+    await db
+      .update(integrationInboxDeliveries)
+      .set({
+        failureOwnerTaskId: s.taskId,
+        retryAttempts: 1,
+        retryFirstFailedAt: firstFailedAt,
+        retryLastError: "lease_expired",
+      })
+      .where(eq(integrationInboxDeliveries.id, deliveryId));
+
+    await processIntegrationDelivery(db, deliveryId);
+    expect(await delivery(deliveryId)).toMatchObject({ status: "held", taskId: null });
+
+    const now = new Date(firstFailedAt.getTime() + RETRY_GIVE_UP_MS + 1);
+    expect(await createIntegrationDeliveryJob(db).claim(db, { limit: 1, now })).toEqual([]);
+    expect(await delivery(deliveryId)).toMatchObject({ status: "settled", reason: "dead_letter" });
+    expect(
+      await db.select().from(events).where(eq(events.eventType, "IntegrationDeliveryFailed")),
+    ).toMatchObject([{ taskId: s.taskId, payload: { deliveryId, reason: "dead_letter" } }]);
+  });
+
   it("does not resurrect expired held replies when the root is confirmed late", async () => {
     const claim = await rootOwner();
     const result = await admit(parentOccurrence());

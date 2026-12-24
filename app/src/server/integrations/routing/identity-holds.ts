@@ -665,7 +665,7 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
       .update(integrationInboxDeliveries)
       .set({
         status: "awaiting_identity",
-        failureOwnerTaskId: null,
+        ...(waitsForRemoval(live) ? { failureOwnerTaskId: null } : {}),
         identityHoldActive: true,
         decision: "awaiting_identity",
         ...binding?.fields,

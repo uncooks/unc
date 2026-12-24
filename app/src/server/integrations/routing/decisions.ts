@@ -300,7 +300,7 @@ export const routeAwaitingDecision: RoutingStageHook = async (db, context) => {
       .update(integrationInboxDeliveries)
       .set({
         status: "awaiting_decision",
-        failureOwnerTaskId: null,
+        ...(waitsForRemoval(live) ? { failureOwnerTaskId: null } : {}),
         decision: "awaiting_decision",
         decisionKey: key,
         decisionGroupId: root?.id ?? null,

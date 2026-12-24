@@ -392,7 +392,7 @@ export async function routeDecisionGroup(
         .update(integrationInboxDeliveries)
         .set({
           status: "awaiting_decision",
-          failureOwnerTaskId: null,
+          ...(waitsForRemoval(live) ? { failureOwnerTaskId: null } : {}),
           decision: "awaiting_decision",
           decisionKey: key,
           decisionGroupId: root.id,
@@ -435,7 +435,7 @@ export async function routeDecisionGroup(
         .update(integrationInboxDeliveries)
         .set({
           status: "awaiting_decision",
-          failureOwnerTaskId: null,
+          ...(waitsForRemoval(live) ? { failureOwnerTaskId: null } : {}),
           decision: "awaiting_decision",
           decisionKey: key,
           decisionGeneration: 1,
