@@ -1,3 +1,5 @@
+import { FOLLOWUP_REMOVAL_WAIT_CODE } from "@/server/engine/agent-data-removal-state";
+import { lockedFollowupRemovalRetryAt } from "@/server/engine/agent-data-removal";
 import { lockProjectCoverage } from "@/server/git/remote-connection";
 import { checkHeldWriter, prepareHeldPrivacy, isHeldRoute } from "../forge/held-route";
 import { owedTaskId, recheckScalarDeferral, retireParkedInput } from "./owed-input";
@@ -68,7 +70,7 @@ import {
   publishHumanTextAttachments,
   type HumanTextAttachments,
 } from "@/server/engine/human-text-attachments";
-import { RoutingIdentityChanged } from "./settlement-errors";
+import { RoutingIdentityChanged, RoutingRemovalDeferred } from "./settlement-errors";
 import { routeIdentityHold, expireStagedIdentities, expireLeasedHold } from "./identity-holds";
 import {
   effectiveInbox,
@@ -994,7 +996,13 @@ async function processClaimedIntegrationDeliveryInternal(
               failureOwnerTaskId: owner,
               routingTrace: [
                 ...live.routingTrace.slice(-63),
-                { step: "deferred", reason: error.reason },
+                {
+                  step: "deferred",
+                  reason:
+                    error instanceof RoutingRemovalDeferred
+                      ? FOLLOWUP_REMOVAL_WAIT_CODE
+                      : error.reason,
+                },
               ],
             })
             .where(eq(integrationInboxDeliveries.id, live.id));
@@ -1103,6 +1111,7 @@ export async function processClaimedIntegrationDelivery(
       processClaimedIntegrationDeliveryInternal(db, delivery, routed, lane, options),
     );
   } catch (error) {
+    if (error instanceof RoutingRemovalDeferred) throw error;
     if (error instanceof RoutingDeferred) {
       const reason = [
         "runtime_offline",
@@ -1165,6 +1174,21 @@ async function runIntegrationDeliveryAttempt(
       preserveRetry: !isForgeRuntimeWaitCode(live?.retryLastError ?? null),
     };
   } catch (error) {
+    if (error instanceof RoutingRemovalDeferred)
+      return {
+        next: null,
+        preserveRetry: true,
+        fenceExternal: async (tx) => {
+          const [owner] = await tx
+            .select({ id: integrationInboxDeliveries.failureOwnerTaskId })
+            .from(integrationInboxDeliveries)
+            .where(eq(integrationInboxDeliveries.id, row.id));
+          return {
+            next: await lockedFollowupRemovalRetryAt(tx, error.taskId, owner?.id === error.taskId),
+            preserveRetry: true,
+          };
+        },
+      };
     if (
       error instanceof RoutingDeferred &&
       (error.reason === "scalar_predecessor" || error.reason === "mailbox_predecessor")

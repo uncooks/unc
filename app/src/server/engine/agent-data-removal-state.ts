@@ -9,6 +9,7 @@ type RemovalRow = typeof agentDataRemovals.$inferSelect;
 export const REMOVAL_FORK_HOLD_MS = 15 * 60_000;
 
 export const AGENT_DATA_REMOVAL_FAILURE_CODE = "agent_data_removal_failed";
+export const FOLLOWUP_REMOVAL_WAIT_CODE = "agent_data_removal_pending";
 export const REMOVAL_WAIT_MESSAGE = "Agent data removal is pending; try again";
 export const DOCUMENT_REPAIR_REMOVAL_WAIT =
   "Post-merge document repair waits for agent data removal";

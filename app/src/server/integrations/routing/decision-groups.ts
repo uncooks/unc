@@ -1,3 +1,5 @@
+import { RoutingRemovalDeferred } from "./settlement-errors";
+import { lockedFollowupRemovalRetryAt } from "@/server/engine/agent-data-removal";
 import { isStagedForgeDelivery, routingDeliveryLaneSql } from "./delivery-lane";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { jsonValueSchema } from "@/lib/json-value";
@@ -1131,12 +1133,15 @@ async function drainClaimedDecisionGroup(db: AppDb, claimed: InboxDelivery): Pro
     try {
       const opts = { ...options, source: "system" as const, userId: profile.task.createdBy };
       const blocked = hasConversationRetention(profile.task)
-        ? await reopenConversationalTaskForAgent(db, profile.task.id, agent, opts).then(
-            (value) => !value.reopened && !value.respawned,
-          )
-        : await reopenCompletedTaskForAgent(db, profile.task.id, agent, opts).then(
-            (value) => value.outcome === "blocked_pending_disposition",
-          );
+        ? await reopenConversationalTaskForAgent(db, profile.task.id, agent, opts).then((value) => {
+            if (value.removalWait) throw new RoutingRemovalDeferred(profile.task.id);
+            return !value.reopened && !value.respawned;
+          })
+        : await reopenCompletedTaskForAgent(db, profile.task.id, agent, opts).then((value) => {
+            if (value.outcome !== "blocked_pending_disposition") return false;
+            if (value.removalWait) throw new RoutingRemovalDeferred(profile.task.id);
+            return true;
+          });
       if (blocked) throw new RoutingDeferred("blocked_pending_disposition");
     } catch (error) {
       if (error instanceof Error && isRuntimeOfflineError(error))
@@ -1212,6 +1217,15 @@ export function createDecisionGroupJob(db: AppDb): DueWorkJob<InboxDelivery> {
           );
           return { retryable: "decision_deferred" };
         }
+        if (error instanceof RoutingRemovalDeferred)
+          return {
+            next: null,
+            preserveRetry: true,
+            fenceExternal: async (tx) => ({
+              next: await lockedFollowupRemovalRetryAt(tx, error.taskId, false),
+              preserveRetry: true,
+            }),
+          };
         if (
           error instanceof RoutingDeferred ||
           error instanceof RoutingRetry ||

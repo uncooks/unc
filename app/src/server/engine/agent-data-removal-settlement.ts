@@ -1,12 +1,14 @@
-import { agentDataResetValues } from "./agent-data-removal-state";
+import { agentDataResetValues, FOLLOWUP_REMOVAL_WAIT_CODE } from "./agent-data-removal-state";
 import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import {
   agentDataRemovals,
   agents,
   forkSpawnAttempts,
+  integrationInboxDeliveries,
   runtimes,
   taskEffects,
+  taskHandoffs,
   tasks,
   taskStates,
 } from "@/server/db/schema";
@@ -188,6 +190,38 @@ async function wakeAgentDataRemovalWaiters(
       )
       .returning({ id: taskEffects.id });
     if (repairs.length) wakeDueWorkJobs(["socket-free-effects"]);
+    const inboxWaiters = await tx
+      .update(integrationInboxDeliveries)
+      .set({ dueAt: sql`least(${integrationInboxDeliveries.dueAt}, ${dbNow()})` })
+      .where(
+        and(
+          eq(integrationInboxDeliveries.failureOwnerTaskId, owner.taskId),
+          inArray(integrationInboxDeliveries.status, ["pending", "held"]),
+          isNull(integrationInboxDeliveries.retryGaveUpAt),
+          or(
+            isNotNull(integrationInboxDeliveries.dueAt),
+            isNotNull(integrationInboxDeliveries.claimToken),
+          ),
+          sql`${integrationInboxDeliveries.routingTrace}->-1->>'reason' = ${FOLLOWUP_REMOVAL_WAIT_CODE}`,
+        ),
+      )
+      .returning({ id: integrationInboxDeliveries.id });
+    if (inboxWaiters.length)
+      wakeDueWorkJobs(["integration-inbox-delivery", "staged-forge-inbox-delivery"]);
+    const handoffWaiters = await tx
+      .update(taskHandoffs)
+      .set({
+        coordinatorNextAttemptAt: sql`least(${taskHandoffs.coordinatorNextAttemptAt}, ${dbNow()})`,
+      })
+      .where(
+        and(
+          eq(taskHandoffs.sourceTaskId, owner.taskId),
+          eq(taskHandoffs.returnState, "admitted"),
+          eq(taskHandoffs.coordinatorLastError, FOLLOWUP_REMOVAL_WAIT_CODE),
+        ),
+      )
+      .returning({ id: taskHandoffs.id });
+    if (handoffWaiters.length) wakeDueWorkJobs(["task-handoff-return"]);
   }
   await requestDispatch(tx, runtimeId);
   await armTaskDueWork(tx, owner.taskId);
