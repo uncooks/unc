@@ -1,3 +1,4 @@
+pub(crate) mod agent_sessions;
 pub mod agent_supervisor;
 mod artifact_upload;
 mod branch_prune;
@@ -2078,6 +2079,7 @@ pub struct RuntimeEngine {
     toolchains: Option<crate::toolchain::ToolchainState>,
     warm_repos: repo_preparation::WarmRegistry,
     signal_tx: SignalSender,
+    conversation_records: Option<agent_sessions::ConversationRecords>,
     /// Operator HTTP policy shared by provider and OAuth commands.
     upstream_transport:
         Arc<std::sync::RwLock<crate::mcp_proxy::public_transport::PublicTransportOptions>>,
@@ -3587,6 +3589,7 @@ impl RuntimeEngine {
             runtime_executable: std::env::current_exe().ok(),
             warm_repos: Default::default(),
             signal_tx,
+            conversation_records: None,
             upstream_transport: Arc::new(std::sync::RwLock::new(Default::default())),
             agents: Arc::new(RwLock::new(HashMap::new())),
             spawning: Arc::new(RwLock::new(HashMap::new())),
@@ -3698,9 +3701,40 @@ impl RuntimeEngine {
             self.repos_dir = Some(roots.repos.path().to_owned());
             self.opencode_auth =
                 crate::adapter::OpencodeAuthState::new(Some(roots.opencode_auth.clone()));
+            self.conversation_records = Some(agent_sessions::ConversationRecords::new(
+                roots.runtime_private.clone(),
+            ));
             self.cleanup_roots = Some(roots);
         }
         Ok(self)
+    }
+
+    pub(crate) fn conversation_records(&self) -> Option<agent_sessions::ConversationRecords> {
+        self.conversation_records.clone()
+    }
+
+    async fn record_conversation_use(
+        &self,
+        agent: &AgentId,
+        adapter: &str,
+        id: &str,
+    ) -> Result<()> {
+        if let (Some(records), Some(provider)) = (
+            self.conversation_records.as_ref(),
+            agent_sessions::Provider::from_adapter(adapter),
+        ) {
+            records
+                .before_use(agent, provider, id)
+                .await
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        RuntimeError::Other(agent_sessions::MISSING_SESSION.into())
+                    } else {
+                        RuntimeError::Io(error)
+                    }
+                })?;
+        }
+        Ok(())
     }
 
     pub(crate) fn repo_store(&self) -> Result<&repo::RepoStore> {
@@ -10956,6 +10990,10 @@ impl RuntimeEngine {
                     Ok((artifacts_root, claude_project_root))
                 })
                 .await?;
+                if let Some(id) = session_id.as_deref() {
+                    self.record_conversation_use(&agent_id, &adapter, id)
+                        .await?;
+                }
                 let job = session_export::ExportJob {
                     agent_id,
                     adapter,
@@ -15182,6 +15220,9 @@ async fn perform_spawn_inner(
         let new_session_id = session_id.as_deref().ok_or_else(|| {
             RuntimeError::Other("fork spawn must carry a sessionId (the fork's new UUID)".into())
         })?;
+        engine
+            .record_conversation_use(&agent_id, adapter.name(), new_session_id)
+            .await?;
         let snapshot = fork_snapshot.as_deref().ok_or_else(|| {
             RuntimeError::Other(
                 "fork spawn missing source JSONL snapshot (internal: not captured on the ack path)"
@@ -15383,6 +15424,21 @@ async fn perform_spawn_inner(
         env_vec.retain(|(key, _)| key != name);
         env_vec.push((name.into(), root.to_string_lossy().into_owned().into()));
     }
+
+    if let Some(id) = session_id.as_deref() {
+        engine
+            .record_conversation_use(&agent_id, adapter.name(), id)
+            .await?;
+    }
+    if let Some(source) = fork_from.as_ref() {
+        engine
+            .record_conversation_use(&source.agent_id, adapter.name(), &source.session_id)
+            .await?;
+    }
+    let signal_tx = signal_tx.with_conversation_records(
+        engine.conversation_records(),
+        agent_sessions::Provider::from_adapter(adapter.name()),
+    );
 
     // Persist what this launch was configured with, BEFORE launching: a spawn
     // that dies on its first line is exactly the one somebody will want the

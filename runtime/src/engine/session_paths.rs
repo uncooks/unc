@@ -1005,6 +1005,113 @@ fn unlink_target(root: &PinnedRoot, target: Option<&DurableRelativePath>) -> Res
 
 #[cfg(test)]
 mod tests {
+    use super::super::agent_sessions::{ConversationRecords, Provider, RemovalRecord};
+
+    fn conversation_fixture() -> (tempfile::TempDir, PinnedRoot, ConversationRecords) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = PinnedRoot::admit(dir.path(), false).unwrap();
+        let records = ConversationRecords::new(root.clone());
+        records.import_legacy(&[]).unwrap();
+        (dir, root, records)
+    }
+
+    #[tokio::test]
+    async fn conversation_late_facts_cannot_revoke_resumability() {
+        let (_dir, root, records) = conversation_fixture();
+        let agent = AgentId::new("41");
+        records
+            .started(&agent, Provider::Codex, "thread", false, Some("prior"))
+            .await
+            .unwrap();
+        records
+            .resumable(&agent, Provider::Codex, "thread")
+            .await
+            .unwrap();
+        records
+            .started(&agent, Provider::Codex, "thread", false, None)
+            .await
+            .unwrap();
+        records
+            .before_use(&agent, Provider::Codex, "failed-resume")
+            .await
+            .unwrap();
+        let reopened = ConversationRecords::new(root);
+        let current = reopened.current(&agent).unwrap().unwrap();
+        assert_eq!(current.id, "thread");
+        assert!(current.resumable);
+        assert_eq!(current.replaces.as_deref(), Some("prior"));
+    }
+
+    #[tokio::test]
+    async fn shared_conversation_is_given_up_by_the_last_owner_even_across_restart() {
+        let (_dir, root, records) = conversation_fixture();
+        let first = AgentId::new("41");
+        let second = AgentId::new("42");
+        records
+            .started(&first, Provider::Claude, "shared", true, None)
+            .await
+            .unwrap();
+        records
+            .before_use(&second, Provider::Claude, "shared")
+            .await
+            .unwrap();
+        assert!(records.current(&second).unwrap().is_none());
+        let mut release = RemovalRecord::new(&first);
+        records
+            .give_up_journal(uuid::Uuid::new_v4(), &mut release)
+            .unwrap();
+        assert!(release.conversations.is_empty());
+
+        let reopened = ConversationRecords::new(root);
+        reopened.import_legacy(&[]).unwrap();
+        let mut last = RemovalRecord::new(&second);
+        reopened
+            .give_up_journal(uuid::Uuid::new_v4(), &mut last)
+            .unwrap();
+        assert_eq!(
+            last.conversations.get("shared"),
+            Some(&Some(Provider::Claude))
+        );
+        let error = reopened
+            .before_use(&AgentId::new("43"), Provider::Codex, "shared")
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn concurrent_conversation_removals_claim_one_exact_id() {
+        let (_dir, _root, records) = conversation_fixture();
+        let agents = [AgentId::new("41"), AgentId::new("42")];
+        for agent in &agents {
+            records
+                .before_use(agent, Provider::Opencode, "ses_fixture")
+                .await
+                .unwrap();
+        }
+        let gate = std::sync::Barrier::new(2);
+        let claims = std::thread::scope(|scope| {
+            agents
+                .iter()
+                .map(|agent| {
+                    let gate = &gate;
+                    let records = &records;
+                    scope.spawn(move || {
+                        let mut record = RemovalRecord::new(agent);
+                        gate.wait();
+                        records
+                            .give_up_journal(uuid::Uuid::new_v4(), &mut record)
+                            .unwrap();
+                        record.conversations.len()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .sum::<usize>()
+        });
+        assert_eq!(claims, 1);
+    }
     use super::*;
     use crate::ws_client::DurableSignalStore;
     use uuid::Uuid;
