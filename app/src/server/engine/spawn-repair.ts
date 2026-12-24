@@ -1810,7 +1810,6 @@ async function checkInvalidatedStart(
     {
       isExpected: (error) =>
         error instanceof ExecutionRepoUnavailableError ||
-        error instanceof TaskRepositoryUnavailable ||
         error instanceof TaskRepositoryUnavailable,
     },
   );
