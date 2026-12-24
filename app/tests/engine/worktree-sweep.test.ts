@@ -35,7 +35,10 @@ import type { AgentConfig } from "@/server/db/json-types";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import type { TestDb } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import { runSendBoundary } from "../helpers/runtime-command-mocks";
+import { sendAgentDataRemovals } from "@/server/engine/agent-data-removal-dispatch";
+import { sessionAuthority } from "@/server/runtime/session-authority";
 import {
   PRUNE_BRANCHES_CAPABILITY,
   PRUNE_BRANCHES_MAX_KEEP_BRANCHES,
@@ -50,7 +53,7 @@ import {
   CommandAckTimeoutError,
   CommandNotDispatchedError,
 } from "@/server/runtime/command-errors";
-import { WakeupLeaseLostError } from "@/server/scheduler/wakeups";
+import { claimDueWakeups, WakeupLeaseLostError } from "@/server/scheduler/wakeups";
 import {
   CLOSURE_CAUSES,
   taskClosureSchema,
@@ -160,6 +163,80 @@ function tally(measuredBytes: number, measured: number, unmeasured: number): Byt
 }
 
 describe("agent data removal demand", () => {
+  it.each([
+    {
+      result: { done: false, retrySoon: true, error: "session export in flight" },
+      delay: 60_000,
+      error: null,
+    },
+    {
+      result: { done: false, error: "permission denied" },
+      delay: 3_600_000,
+      error: "permission denied",
+    },
+    { result: { done: false }, delay: 3_600_000, error: "Runtime could not remove agent data" },
+    { result: null, delay: 60_000, error: null },
+  ])(
+    "backoffs removal independently of worktree sweeps ($result)",
+    async ({ result, delay, error }) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { accountId } = await scaffoldTask(db, { withWorker: false });
+        const { runtimeId } = await createTestRuntime(db, { accountId });
+        const session = await connectTestRuntime(db, runtimeId);
+        const agentId = 2_147_483_647;
+        await db.transaction((tx) =>
+          requestAgentDataRemoval(tx, [{ agentId, runtimeId, scope: "agent" }]),
+        );
+        const now = new Date();
+        const [lease] = await claimDueWakeups(db, {
+          lane: "service",
+          now,
+          limit: 1,
+          localSessions: [session],
+        });
+        if (!lease) throw new Error("Missing removal service lease");
+        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+          await runSendBoundary(args);
+          if (result === null) throw new CommandNotDispatchedError("disconnected");
+          return ack(result);
+        });
+        const onDone = vi.fn();
+        await sendAgentDataRemovals(
+          {
+            db,
+            runtimeId,
+            leaseToken: lease.leaseToken,
+            leaseNow: () => now,
+            authority: sessionAuthority(
+              runtimeId,
+              session.connectionId,
+              session.activeConnectionSeq,
+            ),
+          },
+          onDone,
+        );
+        expect(onDone).not.toHaveBeenCalled();
+        expect(vi.mocked(sendRuntimeCommand)).toHaveBeenLastCalledWith(
+          runtimeId,
+          { type: "RemoveAgent", agentId },
+          90_000,
+          expect.anything(),
+          undefined,
+          undefined,
+          expect.any(Function),
+        );
+        expect(await removalPending(db, runtimeId, agentId)).toMatchObject({
+          attemptedAt: now,
+          retryAt: new Date(now.getTime() + delay),
+          lastError: error,
+        });
+      } finally {
+        vi.mocked(sendRuntimeCommand).mockReset();
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
   it("keeps the first request time and replaces the identity only when the scope grows", async () => {
     const { db, pglite } = await createTestDatabase();
     try {

@@ -49,6 +49,7 @@ import {
   runtimes,
   taskEffects,
   taskStates,
+  tasks,
   projects,
   events,
 } from "@/server/db/schema";

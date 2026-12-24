@@ -1,6 +1,10 @@
 import type { AppDb } from "@/server/db/client";
 import { withoutJit } from "@/server/db/jit";
 import { runtimes } from "@/server/db/schema";
+import {
+  nextAgentDataRemovalDueAt,
+  sendAgentDataRemovals,
+} from "@/server/engine/agent-data-removal-dispatch";
 import { sweepWorktrees, WORKTREE_SWEEP_INTERVAL_MS } from "@/server/engine/worktree-sweep";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
@@ -42,6 +46,9 @@ export async function runRuntimeServicePass(
   });
   const admission = runtimeAdmissionHooks(context);
   const writer = withSchedulerAdmission(context.db, admission);
+  const removalsProcessed = await sendAgentDataRemovals(context, async () => {
+    /* Keep the row until its owner is settled. */
+  });
   let after: string | null = null;
   for (;;) {
     await refreshRuntimePassNow(context);
@@ -115,11 +122,13 @@ export async function runRuntimeServicePass(
   const nextDueAt = earliestDeadline(
     effects.rows[0]?.due ? new Date(effects.rows[0].due) : null,
     runtime?.dueAt,
+    await nextAgentDataRemovalDueAt(context.db, context.runtimeId),
   );
   await refreshRuntimePassNow(context);
   return {
     more: false,
     nextDueAt: nextDueAt ? new Date(Math.max(nextDueAt.getTime(), context.now.getTime())) : null,
     selfRearm: context.selfRearmed === true || (nextDueAt !== null && nextDueAt <= context.now),
+    continuation: removalsProcessed && nextDueAt !== null && nextDueAt <= context.now,
   };
 }

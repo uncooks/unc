@@ -776,6 +776,9 @@ export function checkRuntimeServiceSafetySql(
 ): SQL {
   const clock = now !== undefined ? timestamptzArg(now) : sql`now()`;
   return sql`SELECT 1 FROM ${runtimes} WHERE ${runtimes.id} = ${runtimeId} AND CASE
+    WHEN EXISTS (SELECT 1 FROM agent_data_removals
+      WHERE agent_data_removals.runtime_id = ${runtimes.id}
+        AND agent_data_removals.retry_at <= ${clock}) THEN true
     WHEN ${worktreeSweepEnabled ? sql`(${runtimes.worktreeSweepDueAt} IS NULL OR ${runtimes.worktreeSweepDueAt} <= ${clock})` : sql`false`} THEN true
     ELSE ${runtimeEffectDueSql({ runtimeId, now }, SERVICE_EFFECT_KINDS, true)}
   END LIMIT 1`;
