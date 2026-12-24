@@ -1031,7 +1031,7 @@ describe("remote hook dispatch", () => {
             callbackUrl: installed.webhookCallbackUrl,
             installedGeneration: installed.webhookInstalledGeneration,
             credentialWitness: pa.credentialWitness,
-            dueAt: sql`clock_timestamp()`,
+            dueAt: sql`clock_timestamp() - interval '1 second'`,
           });
           const service = createRemoteHookCleanup({
             dispatch: remoteHookDispatch,
@@ -1072,7 +1072,7 @@ describe("remote hook dispatch", () => {
           });
           await db
             .update(projectHookCleanups)
-            .set({ dueAt: sql`clock_timestamp()` })
+            .set({ dueAt: sql`clock_timestamp() - interval '1 second'` })
             .where(eq(projectHookCleanups.id, cleanupId));
           const [next] = await jobs.claim(db, { limit: 1 });
           if (!next) throw new Error("Missing App cleanup retry");

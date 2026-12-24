@@ -926,7 +926,7 @@ async function handleInboxPrEvent(
     for (let pass = 0; pass < 2; pass++) {
       await db
         .update(integrationInboxDeliveries)
-        .set({ dueAt: sql`clock_timestamp()` })
+        .set({ dueAt: sql`clock_timestamp() - interval '1 second'` })
         .where(
           and(
             eq(integrationInboxDeliveries.machineKind, "request"),

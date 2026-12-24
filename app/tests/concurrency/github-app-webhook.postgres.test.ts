@@ -2452,7 +2452,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     await keeper.query(`
       update webhook_deliveries set lease_until=now()-interval '1 second' where delivery_id='expired';
       update webhook_deliveries set status='failed',claim_token=null,lease_until=null,
-        next_attempt_at=now(),retry_attempts=1,retry_first_failed_at=now() where delivery_id='failed';
+        next_attempt_at=now()-interval '1 second',retry_attempts=1,retry_first_failed_at=now() where delivery_id='failed';
     `);
     const receipts = () => keeper.query("select * from webhook_deliveries order by delivery_id");
     const before = await receipts();
@@ -2490,7 +2490,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       const guid = "original";
       await claimWebhookDelivery(keeper.db, incoming(guid, lifecycle("x").sha, "push"));
       await keeper.query(
-        "update webhook_deliveries set status='failed',claim_token=null,lease_until=null,next_attempt_at=now(),retry_attempts=1,retry_first_failed_at=now()",
+        "update webhook_deliveries set status='failed',claim_token=null,lease_until=null,next_attempt_at=now()-interval '1 second',retry_attempts=1,retry_first_failed_at=now()",
       );
       if (mode === "historical")
         await keeper.query("update webhook_deliveries set retry_payload=null");
