@@ -1,4 +1,5 @@
-import { confirmTestAgentDataRemoval } from "../helpers/runtime-fixtures";
+import { agentDataRemovals } from "@/server/db/schema";
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import {
   HOST_RUNTIME_CAPABILITIES,
@@ -858,9 +859,22 @@ describe("scoped advisory execution selection", () => {
         .where(eq(agents.id, s.coordinator.id));
       const projectCaller = projectRouter.createCaller(ctxFor(db, s));
       await projectCaller.removeLink({ projectId: s.projectId, targetProjectId: targetId });
-      expect(await removalPending(db, runtimeId, s.coordinator.id)).toMatchObject({
-        scope: "agent",
-      });
+      expect(
+        vi
+          .mocked(sendRuntimeCommand)
+          .mock.calls.filter(
+            ([, command]) =>
+              command.type === "StopAgent" ||
+              command.type === "RemoveWorktree" ||
+              command.type === "PurgeAgentSession",
+          ),
+      ).toEqual([]);
+      const [removal] = await db
+        .select()
+        .from(agentDataRemovals)
+        .where(eq(agentDataRemovals.agentId, s.coordinator.id));
+      if (!removal) throw new Error("Missing durable removal");
+      expect(removal).toMatchObject({ runtimeId, scope: "agent" });
       await expect(respawnAgent(db, s.coordinator.id)).rejects.toThrow(
         /scope|link|invalid|unavailable|development task/i,
       );
@@ -878,11 +892,12 @@ describe("scoped advisory execution selection", () => {
       });
       await seedProjectGitToken(db, { ...scope, plaintext: "synthetic-recovered-token" });
       await expect(respawnAgent(db, s.coordinator.id)).rejects.toThrow(/manual|invalid|start/i);
+      await expect(respawnAgent(db, s.coordinator.id, { manual: true })).rejects.toThrow(
+        "Agent data removal is pending",
+      );
+      await settleAgentDataRemoval(db, removal, { done: true });
       vi.mocked(sendRuntimeCommand).mockClear();
 
-      await expect(respawnAgent(db, s.coordinator.id, { manual: true })).rejects.toThrow(/removal/);
-      expect(lastSpawnCommand()).toBeUndefined();
-      await confirmTestAgentDataRemoval(db, runtimeId, s.coordinator.id, "agent");
       await respawnAgent(db, s.coordinator.id, { manual: true });
 
       expect(lastSpawnCommand()).toMatchObject({
@@ -945,14 +960,31 @@ describe("scoped advisory execution selection", () => {
       await projectRouter
         .createCaller(ctxFor(db, s))
         .removeLink({ projectId: s.projectId, targetProjectId: targetId });
-      expect(await removalPending(db, runtimeId, s.coordinator.id)).toMatchObject({
-        scope: "agent",
-      });
+      expect(
+        vi
+          .mocked(sendRuntimeCommand)
+          .mock.calls.filter(
+            ([, command]) =>
+              command.type === "StopAgent" ||
+              command.type === "RemoveWorktree" ||
+              command.type === "PurgeAgentSession",
+          ),
+      ).toEqual([]);
+      const [removal] = await db
+        .select()
+        .from(agentDataRemovals)
+        .where(eq(agentDataRemovals.agentId, s.coordinator.id));
+      if (!removal) throw new Error("Missing durable removal");
+      expect(removal).toMatchObject({ runtimeId, scope: "agent" });
       await roleRouter.createCaller(ctxFor(db, s)).update({
         projectId: s.projectId,
         id: s.coordinatorRoleId,
         scopeProjectId: null,
       });
+      await expect(respawnAgent(db, s.coordinator.id, { manual: true })).rejects.toThrow(
+        "Agent data removal is pending",
+      );
+      await settleAgentDataRemoval(db, removal, { done: true });
       await db.insert(pendingAgentInputs).values({
         id: ulid(),
         taskId: s.taskId,
@@ -962,9 +994,6 @@ describe("scoped advisory execution selection", () => {
       });
       vi.mocked(sendRuntimeCommand).mockClear();
 
-      await expect(respawnAgent(db, s.coordinator.id, { manual: true })).rejects.toThrow(/removal/);
-      expect(lastSpawnCommand()).toBeUndefined();
-      await confirmTestAgentDataRemoval(db, runtimeId, s.coordinator.id, "agent");
       await respawnAgent(db, s.coordinator.id, { manual: true });
 
       expect(lastSpawnCommand()).toMatchObject({

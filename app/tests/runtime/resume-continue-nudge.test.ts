@@ -1,3 +1,4 @@
+import { agentDataRemovals } from "@/server/db/schema";
 import { withDeferredSpawnDispatch } from "@/server/engine/spawn-repair";
 import { registerUiTaskSubscriber } from "@/server/ui/hub";
 import WebSocket from "../helpers/runtime-test-websocket";
@@ -1645,7 +1646,7 @@ describe("unobserved Idle — stranded incomplete-todos reminder and snapshot qu
 });
 
 describe("execution repository invalidation — socket-drop/reconnect fence", () => {
-  it("keeps the durable error through socket close and re-tears down a live process reported on reconnect", async () => {
+  it("keeps the invalidation removal through socket close and a live reconnect report", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { runtimeId, workerAgentId, taskId } = await setupConnectedRuntime(db);
@@ -1695,9 +1696,7 @@ describe("execution repository invalidation — socket-drop/reconnect fence", ()
 
       await reconnectRuntime(db, runtimeId);
 
-      // The protocol-v11 snapshot is current truth and precedes buffered state
-      // signals. Reconciliation must preserve the invalidation marker and
-      // re-fire teardown for the still-live process.
+      // A reconnect cannot adopt a process fenced by repository invalidation.
       await handleRuntimeSignal(
         activeAgentsFor(
           runtimeId,
@@ -1732,13 +1731,6 @@ describe("execution repository invalidation — socket-drop/reconnect fence", ()
           errorType: "execution_repo_invalidated",
         },
       );
-      expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command)).toContainEqual(
-        expect.objectContaining({
-          type: "StopAgent",
-          expectedExecutionGeneration: 0,
-        }),
-      );
-
       const row = (await db.select().from(agents).where(eq(agents.id, workerAgentId)))[0];
       expect(row).toMatchObject({
         state: "errored",
@@ -1746,17 +1738,24 @@ describe("execution repository invalidation — socket-drop/reconnect fence", ()
         errorType: "execution_repo_invalidated",
         stopReason: "execution_repo_invalidated",
       });
-      const commands = vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command);
+      expect(row?.worktreePath).toBe("/old/execution-worktree");
       expect(
-        commands.filter((command) => command.type === "StopAgent").length,
-      ).toBeGreaterThanOrEqual(1);
-      expect(commands).toContainEqual(
-        expect.objectContaining({
-          type: "RemoveWorktree",
-          worktreePath: "/runtime-still-live-worktree",
-        }),
-      );
-      expect(commands.some((command) => command.type === "SpawnAgent")).toBe(false);
+        await db
+          .select()
+          .from(agentDataRemovals)
+          .where(eq(agentDataRemovals.agentId, workerAgentId)),
+      ).toMatchObject([{ runtimeId, scope: "agent" }]);
+      expect(
+        vi
+          .mocked(sendRuntimeCommand)
+          .mock.calls.filter(
+            ([, command]) =>
+              command.type === "StopAgent" ||
+              command.type === "RemoveWorktree" ||
+              command.type === "PurgeAgentSession" ||
+              command.type === "SpawnAgent",
+          ),
+      ).toEqual([]);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -1777,10 +1776,6 @@ describe("execution repository invalidation — socket-drop/reconnect fence", ()
         .where(eq(agents.id, workerAgentId));
       vi.mocked(sendRuntimeCommand).mockClear();
 
-      // The marker is checked twice: by the off-generation carve-out and by
-      // refireExecutionInvalidationFence's own marker CAS before it can send a
-      // command. This pins the behaviour, rather than uniquely detecting a
-      // future removal of the caller's redundant first check.
       await handleRuntimeSignal(
         {
           type: "AgentStateChanged",
