@@ -4086,10 +4086,15 @@ it("reopens a memory-only postmerge conflict with one held materialized repair n
     expect(await readTaskStatus(db, f.taskId)).toBe("completed");
     await db.update(runtimes).set({ status: "connected" }).where(eq(runtimes.id, runtimeId));
     await connectTestRuntime(db, runtimeId);
+    const [recordedRepair] = await db
+      .select()
+      .from(taskEffects)
+      .where(eq(taskEffects.id, application?.id ?? ""));
+    if (!recordedRepair) throw new Error("Missing recorded document repair");
     await runEffectSweep(db, {
       kinds: ["result_document_apply"],
-      limit: 4,
-      now: await effectRetryClock(db, { kinds: ["result_document_apply"] }),
+      effectIds: [recordedRepair.id],
+      now: recordedRepair.availableAt,
     });
 
     expect(
