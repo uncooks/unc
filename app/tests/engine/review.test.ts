@@ -2507,7 +2507,7 @@ describe("reopenCompletedTaskForAgent", () => {
       .set({ turnIncarnationId: crypto.randomUUID() })
       .where(eq(agents.id, s.coordinator.id));
     await db.insert(agents).values(
-      Array.from({ length: options.owners - 1 }, (_, index) => ({
+      Array.from({ length: options.owners - 1 }, (_, index): typeof agents.$inferInsert => ({
         id: options.firstId + index,
         taskId: s.taskId,
         roleId: s.coordinatorRoleId,
@@ -3035,6 +3035,14 @@ describe("reopenCompletedTaskForAgent", () => {
       expect(
         (await db.select().from(taskEffects).where(eq(taskEffects.id, stop.id)))[0]?.state,
       ).toBe("succeeded");
+      expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command)).toMatchObject([
+        {
+          type: "StopAgent",
+          agentId: String(s.coordinator.id),
+          keepWorktree: true,
+          expectedSpawnIncarnationId: spawnIncarnationId,
+        },
+      ]);
       await expect(
         reopenCompletedTaskForAgent(db, s.taskId, pendingCoordinator, {
           userId: s.userId,
@@ -3062,6 +3070,7 @@ describe("reopenCompletedTaskForAgent", () => {
       );
       const [coordinator] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
       if (!coordinator) throw new Error("no coordinator");
+      expect(coordinator.worktreePath).toBe(retainedScratch);
 
       const result = await reopenCompletedTaskForAgent(db, s.taskId, coordinator, {
         userId: s.userId,
@@ -3072,7 +3081,6 @@ describe("reopenCompletedTaskForAgent", () => {
       const [after] = await db
         .select({
           executionGeneration: agents.executionGeneration,
-          worktreePath: agents.worktreePath,
           sessionId: agents.sessionId,
           turnIncarnationId: agents.turnIncarnationId,
         })
@@ -3080,7 +3088,6 @@ describe("reopenCompletedTaskForAgent", () => {
         .where(eq(agents.id, s.coordinator.id));
       expect(after).toMatchObject({
         executionGeneration: 1,
-        worktreePath: retainedScratch,
         sessionId: "retained-scratch-session",
       });
       const [wake] = await db
