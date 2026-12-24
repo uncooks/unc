@@ -206,7 +206,10 @@ impl ProbeOutcome {
 
 #[derive(Default)]
 struct SampleCapture {
+    /// The fullest frame, for a probe that ends before the screen settles.
     best: ParsedUsage,
+    /// The reading of the latest frame, when that frame is complete.
+    current: Option<ParsedUsage>,
     /// Diagnostic only: a known label was on some frame.
     saw_quota_label: bool,
     /// Diagnostic only: the most `% used` rows any frame had.
@@ -246,6 +249,17 @@ impl SampleCapture {
         self.panel == UsagePanel::Shown && self.best.is_empty()
     }
 
+    /// The screen has gone quiet. A complete frame on it is the answer, even
+    /// when an earlier frame showed more: that one was replaced. Returns
+    /// whether there was one.
+    fn settle(&mut self) -> bool {
+        let Some(reading) = self.current.take() else {
+            return false;
+        };
+        self.best = reading;
+        true
+    }
+
     /// A frame after `/usage`: record what the panel shows and take a reading
     /// from it. Returns whether the frame is a complete reading.
     ///
@@ -253,6 +267,7 @@ impl SampleCapture {
     /// renders. Rows beside a loading, failed or no-limits message are cached
     /// or meaningless, so such a frame drops the reading.
     fn observe(&mut self, screen: &str) -> bool {
+        self.current = None;
         let panel = UsagePanel::classify(screen);
         // Once opened, the panel is never demoted to not opened.
         self.panel = match (panel, self.panel) {
@@ -293,14 +308,16 @@ impl SampleCapture {
         };
         let (windows, resets) = rank(&parsed);
         if windows > 0 && (windows, resets) >= rank(&self.best) {
-            self.best = parsed;
+            self.best = parsed.clone();
         }
         // Which windows an account has varies, so a frame is complete when
         // every row it shows, known or not, has its percentage.
-        windows > 0
+        let complete = windows > 0
             && lines.iter().enumerate().all(|(at, line)| {
                 !line.trim().starts_with(ROW_PREFIX) || row_pct(&lines[at + 1..]).is_some()
-            })
+            });
+        self.current = complete.then_some(parsed);
+        complete
     }
 }
 
@@ -409,7 +426,6 @@ async fn collect_probe(
     let mut last_screen = String::new();
     let mut total_bytes: usize = 0;
     let mut capture = SampleCapture::default();
-    let mut current_complete = false;
     let exit_reason;
 
     loop {
@@ -436,7 +452,7 @@ async fn collect_probe(
                 if cur != last_screen {
                     capture.observe_auth(&cur);
                     if sent_usage {
-                        current_complete = capture.observe(&cur);
+                        capture.observe(&cur);
                     }
                     last_screen = cur;
                     last_change = Instant::now();
@@ -450,7 +466,7 @@ async fn collect_probe(
         }
 
         if sent_usage && last_change.elapsed() >= stable_threshold {
-            if current_complete {
+            if capture.settle() {
                 exit_reason = ExitReason::Stable;
                 break;
             }
@@ -699,6 +715,7 @@ mod tests {
                 capture.observe("Current session\n99% used");
             }
             assert!(!capture.observe(""));
+            assert!(!capture.settle());
             assert_eq!(capture.best, parse_usage_screen(first));
         }
     }
@@ -961,6 +978,22 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
         assert_eq!(capture.best.five_hour.unwrap().utilization_pct, 35);
     }
 
+    /// Claude can redraw the cached rows without `Refreshing usage…` before it
+    /// draws the fresh ones. A fresh frame that shows less is still the answer.
+    #[test]
+    fn the_settled_frame_replaces_a_fuller_earlier_one() {
+        let cached =
+            "Current session\n34% used\nResets 1:20pm (UTC)\nCurrent week (all models)\n5% used";
+        let fresh = "Current session\n0% used";
+        let mut capture = SampleCapture::default();
+        assert!(!capture.observe(&format!("{cached}\nRefreshing usage…")));
+        assert!(capture.observe(cached));
+        assert!(capture.observe(fresh));
+        assert!(capture.settle());
+        assert_eq!(capture.best, parse_usage_screen(fresh));
+        assert_eq!(capture.best.five_hour.unwrap().utilization_pct, 0);
+    }
+
     #[test]
     fn a_frame_is_complete_when_every_row_has_its_percentage() {
         for (screen, five_hour, seven_day, sonnet, complete) in [
@@ -1077,7 +1110,7 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
             ("trap 'exit 0' INT", "sleep 30", Teardown::Exited),
         ] {
             let script = format!(
-                "{trap}; printf '  \\342\\217\\265\\342\\217\\265 bypass permissions on \\302\\267 Not logged in \\302\\267 Run /login\\n'; \
+                "{trap}; printf '────────\\n❯ \\n────────\\n  ⏵⏵ bypass permissions on · Not logged in · Run /login\\n'; \
                  IFS= read -r cmd && [ \"$cmd\" = /usage ] || exit 1; \
                  printf '  Settings  Status   Config   Usage   Stats\\n  Session\\n  Estimated cost: SECRET\\n'; {ending}"
             );
@@ -1122,7 +1155,8 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
 
     #[test]
     fn panel_and_auth_evidence_decide_the_early_verdict() {
-        const FOOTER: &str = "  ⏵⏵ bypass permissions on · Not logged in · Run /login";
+        const FOOTER: &str =
+            "────────\n❯ \n────────\n  ⏵⏵ bypass permissions on · Not logged in · Run /login";
         const TABS: &str = "  Settings  Status   Config   Usage   Stats";
         let panel = |body: &str| format!("{TABS}\n  {body}");
         let loading = panel("Loading usage data…");
@@ -1298,7 +1332,7 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
                 None,
                 "completed",
                 "no end observed",
-                "SECRET\n  ⏵⏵ bypass permissions on · Not logged in · Run /login",
+                "SECRET\n────────\n❯ \n────────\n  ⏵⏵ bypass permissions on · Not logged in · Run /login",
                 false,
                 RuntimeFailureCause::AccessMissing,
             ),

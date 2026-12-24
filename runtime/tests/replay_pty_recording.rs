@@ -2429,6 +2429,54 @@ fn replay_claude_resume_not_logged_in_is_idle_until_its_footer() {
     assert!(detector.error_is_live() && detector.auth_failure_is_live());
 }
 
+/// A resumed prompt that quotes the sign-in footer on a row of its own, above
+/// the banner that answered it. Signed in, nothing proves the banner current;
+/// signed out, the footer the CLI draws above the composer does.
+#[test]
+fn replay_claude_resume_quoted_footer_is_not_proof() {
+    use unc_runtime::types::AgentErrorKind;
+
+    for (name, signed_out) in [("signed_in.cast", false), ("signed_out.cast", true)] {
+        let cast =
+            fs::read_to_string(fixture_path("claude_resume_quoted_footer").join(name)).unwrap();
+        let mut detector = StateDetector::with_size(
+            50,
+            250,
+            ClaudeAdapter.screen_parser(),
+            Duration::from_secs(2),
+        )
+        .with_banner_proof(true);
+        let t0 = Instant::now();
+        let mut states = Vec::new();
+        for line in cast.lines().skip(1) {
+            let (at, _, data): (f64, String, String) = serde_json::from_str(line).unwrap();
+            let now = t0 + Duration::from_secs_f64(at);
+            states.extend(detector.on_bytes_at(data.as_bytes(), now));
+        }
+        let screen = detector.screen_contents();
+        assert!(
+            screen
+                .lines()
+                .any(|line| line.trim_end() == "  Not logged in · Run /login"),
+            "{screen}"
+        );
+        states.extend(detector.on_tick(t0 + Duration::from_secs(60)));
+        let auth_failures = states
+            .iter()
+            .filter(|state| {
+                matches!(state, AgentState::Errored(error) if error.kind == AgentErrorKind::AuthFailure)
+            })
+            .count();
+        assert_eq!(auth_failures, usize::from(signed_out), "{name}: {states:?}");
+        assert_eq!(detector.auth_failure_is_live(), signed_out, "{name}");
+        assert_eq!(
+            matches!(detector.state(), AgentState::Idle),
+            !signed_out,
+            "{name}: {states:?}"
+        );
+    }
+}
+
 /// A login-expiry response holds AuthFailure through the production inactivity
 /// timeout and keeps the provider banner out of assistant response previews.
 #[test]

@@ -1050,6 +1050,30 @@ fn record_deliveries_dropped(status_tx: &watch::Sender<AgentRecord>, ids: &[Stri
     });
 }
 
+/// The session log shows the input written at `written_at` taken into a turn.
+/// An error the provider reported after that write is the input's answer and
+/// stays; an older one is over. Returns whether an error was cleared.
+///
+/// Untagged input clears an error too, but owes no receipt, so its late log
+/// entry does not reopen an agent that has gone idle since.
+fn confirm_logged_input(
+    detector: &mut StateDetector,
+    status_tx: &watch::Sender<AgentRecord>,
+    last_emitted: &PublishedState,
+    written_at: Instant,
+    tagged: bool,
+) -> bool {
+    let errored = matches!(detector.state(), AgentState::Errored(_));
+    if !tagged && !errored {
+        detector.note_write_accepted(written_at);
+        return false;
+    }
+    let state = detector.note_delivery_confirmed(written_at);
+    let recovered = errored && !matches!(state, AgentState::Errored(_));
+    publish_snapshot_state(status_tx, last_emitted, state);
+    recovered
+}
+
 /// Claim a provider turn using its full prompt when available. Unconfirmed
 /// and quarantined entries require that evidence: a bare turn boundary can
 /// belong to a human replacement or an unrelated provider turn. FIFO is only
@@ -1919,12 +1943,10 @@ async fn drain_and_emit(
                     // mark the live epoch as started so its own `End` —
                     // and only its own — can retire it.
                     let activated = turn_epochs.note_turn_started(status_tx);
-                    if let (Some(_), Some(written_at)) = (&started, claimed_written_at) {
-                        // An error the provider reported after this prompt was
-                        // written is the prompt's answer, and stays.
-                        let confirmed_state = detector.note_delivery_confirmed(written_at);
-                        publish_snapshot_state(status_tx, last_emitted, confirmed_state);
-                    }
+                    let recovered = claimed_written_at.is_some_and(|written_at| {
+                        let tagged = started.is_some();
+                        confirm_logged_input(detector, status_tx, last_emitted, written_at, tagged)
+                    });
                     if let Some((text, triggering_event_id)) = confirmed_input {
                         let _ = signal_tx
                             .send(Signal::InputSent {
@@ -1946,11 +1968,11 @@ async fn drain_and_emit(
                     // keeps an error the provider reported after its prompt
                     // was written, which is live and rides out on this frame
                     // with the id; an untagged Start has no id to carry and
-                    // stays quiet.
+                    // speaks only when it cleared an error.
                     let replayed_error = suppress
                         && matches!(detector.state(), AgentState::Errored(_))
                         && !detector.error_is_live();
-                    if (started.is_some() || activated) && !replayed_error {
+                    if (started.is_some() || activated || recovered) && !replayed_error {
                         // Force the escape hatch: without clearing
                         // `last_emitted`, a sub-4s Working(None) →
                         // Working(None) rollover would pop the id
@@ -1971,7 +1993,7 @@ async fn drain_and_emit(
                         // it afterwards either.
                         let state = state_for_delivery_frame(
                             detector.state(),
-                            started.is_some() || activated,
+                            started.is_some() || activated || recovered,
                         );
                         emit_state_with_delivery(
                             signal_tx,
@@ -2088,14 +2110,6 @@ async fn drain_and_emit(
                 // A quota cap or a credential failure, per the provider's own
                 // session log.
                 crate::adapter::TailerEntry::ErrorBanner { error, logged_at } => {
-                    // The log names the reset time; a modal does not. Whatever
-                    // the dialog handler is holding of the same kind, this says
-                    // it better.
-                    if pending_dialog_error.as_ref().is_some_and(|p| {
-                        std::mem::discriminant(&p.error.kind) == std::mem::discriminant(&error.kind)
-                    }) {
-                        *pending_dialog_error = None;
-                    }
                     tracing::warn!(
                         agent = %agent_id,
                         error = ?error,
@@ -2107,9 +2121,19 @@ async fn drain_and_emit(
                     let logged_at = logged_at.and_then(|at| {
                         Instant::now().checked_sub(SystemTime::now().duration_since(at).ok()?)
                     });
+                    let kind = std::mem::discriminant(&error.kind);
                     let Some(state) = detector.note_logged_error(error, logged_at) else {
                         continue;
                     };
+                    // The log names the reset time; a modal does not. Whatever
+                    // the dialog handler is holding of the same kind, this says
+                    // it better. A superseded entry says nothing about it.
+                    if pending_dialog_error
+                        .as_ref()
+                        .is_some_and(|p| std::mem::discriminant(&p.error.kind) == kind)
+                    {
+                        *pending_dialog_error = None;
+                    }
                     emit_state(
                         signal_tx,
                         agent_id,
@@ -2147,13 +2171,16 @@ async fn drain_and_emit(
                         .find(|entry| same_delivery_text(&entry.text, &text));
                     let matched_tagged = matched_entry.is_some_and(|entry| entry.id.is_some());
                     let matched_written_at = matched_entry.map(|entry| entry.queued_at);
-                    if matched_written_at.is_some() {
-                        detector.note_logged_turn_input(matched_written_at);
-                    }
-                    if let (true, Some(written_at)) = (matched_tagged, matched_written_at) {
-                        let confirmed_state = detector.note_delivery_confirmed(written_at);
-                        publish_snapshot_state(status_tx, last_emitted, confirmed_state);
-                    }
+                    let recovered = matched_written_at.is_some_and(|written_at| {
+                        detector.note_logged_turn_input(Some(written_at));
+                        confirm_logged_input(
+                            detector,
+                            status_tx,
+                            last_emitted,
+                            written_at,
+                            matched_tagged,
+                        )
+                    });
                     // An error the provider reported after this text was
                     // written is its answer. The control plane settles a
                     // tagged id on that errored frame, and the reap only
@@ -2207,7 +2234,8 @@ async fn drain_and_emit(
                                     .await;
                             }
                         }
-                        if let Some(Some(started)) = taken {
+                        let started = taken.flatten();
+                        if started.is_some() || recovered {
                             // Same force-emit escape hatch the `Start` arm
                             // uses: mid-turn the state is unchanged, and
                             // `emit_state_with_delivery`'s dedup would
@@ -2222,7 +2250,7 @@ async fn drain_and_emit(
                                 last_emitted,
                                 session_tailer,
                                 status_tx,
-                                Some(started),
+                                started,
                             )
                             .await;
                         }
@@ -7882,6 +7910,7 @@ mod tests {
         last_emitted: super::PublishedState,
         queue: std::collections::VecDeque<DeliveryEntry>,
         epochs: TurnEpochState,
+        dialog: Option<super::PendingDialogError>,
         replay: super::ClaudeReplay,
     }
 
@@ -7906,6 +7935,7 @@ mod tests {
                 last_emitted: super::PublishedState::default(),
                 queue: std::collections::VecDeque::new(),
                 epochs: TurnEpochState::default(),
+                dialog: None,
                 replay: super::ClaudeReplay::default(),
             }
         }
@@ -7949,7 +7979,7 @@ mod tests {
                 &mut self.queue,
                 &mut self.epochs,
                 &mut false,
-                &mut None,
+                &mut self.dialog,
                 &mut self.replay,
             )
             .await;
@@ -8278,11 +8308,25 @@ mod tests {
     }
 
     /// `second` was queued behind the running `first`, whose failure is
-    /// logged after that write. It is still the first turn's answer.
+    /// logged after that write. It is still the first turn's answer, whether
+    /// the retry was delivered by the control plane or typed in the terminal,
+    /// and whether it opens a turn or is taken into the running one.
     #[tokio::test]
     async fn a_queued_retry_does_not_inherit_the_previous_turns_logged_error() {
-        for split in [false, true] {
+        for (split, tagged, absorbed) in [
+            (false, true, false),
+            (true, true, false),
+            (false, false, false),
+            (true, false, false),
+            (true, true, true),
+            (true, false, true),
+        ] {
+            let case = format!("split={split} tagged={tagged} absorbed={absorbed}");
             let (mut h, _, b) = resumed_with_two_writes();
+            if !tagged {
+                h.queue[1].id = None;
+                h.queue[1].input_signal = None;
+            }
             let mut log: Vec<_> = logged_start("first").into();
             log.push(logged_auth_failure(b + Duration::from_secs(5)));
             if split {
@@ -8291,27 +8335,89 @@ mod tests {
                 assert!(is_auth_failure(&h.detector.state()));
                 log = Vec::new();
             }
-            log.extend(logged_start("second"));
+            if absorbed {
+                log.push(crate::adapter::TailerEntry::QueuedInputConsumed {
+                    text: "second".into(),
+                });
+            } else {
+                log.extend(logged_start("second"));
+            }
             h.script(log);
             h.drain(false).await;
             let (frames, _) = frames_and_sent(&mut h);
             assert_eq!(
                 frames.iter().filter(|(s, _)| is_auth_failure(s)).count(),
                 1,
-                "{frames:?}"
+                "{case} {frames:?}"
             );
             assert!(
                 matches!(h.detector.state(), AgentState::Working(_)),
-                "{split} {frames:?}"
+                "{case} {frames:?}"
             );
+            let (last, id) = frames.last().unwrap();
+            assert!(matches!(last, AgentState::Working(_)), "{case} {frames:?}");
+            assert_eq!(id.as_deref(), tagged.then_some("d2"), "{case} {frames:?}");
             assert!(
-                frames
-                    .iter()
-                    .any(|(s, id)| matches!(s, AgentState::Working(_))
-                        && id.as_deref() == Some("d2")),
-                "{split} {frames:?}"
+                matches!(h.watched_state(), AgentState::Working(_)),
+                "{case}"
             );
+            assert!(h.queue.is_empty(), "{case}");
+
+            // A late copy of the first turn's failure does not reopen it.
+            h.script(vec![logged_auth_failure(b - Duration::from_secs(5))]);
+            h.drain(false).await;
+            assert!(!is_auth_failure(&h.detector.state()), "{case}");
         }
+    }
+
+    /// A typed prompt's log entry read after the agent went idle owes no
+    /// receipt and does not reopen the turn.
+    #[tokio::test]
+    async fn a_late_untagged_start_leaves_an_idle_agent_idle() {
+        let (mut h, _, b) = resumed_with_two_writes();
+        h.queue.clear();
+        push_delivery_entry(&h.status_tx, &mut h.queue, None, "typed");
+        h.queue[0].queued_at = b;
+        h.detector
+            .on_bytes(signed_out_resume_screen(&["● done"], false).as_slice());
+        h.detector.on_tick(Instant::now() + Duration::from_secs(60));
+        assert!(matches!(h.detector.state(), AgentState::Idle));
+        h.script(logged_start("typed").into());
+        h.drain(false).await;
+        assert!(h.emitted_states().is_empty());
+        assert!(matches!(h.detector.state(), AgentState::Idle));
+        assert!(h.queue.is_empty());
+    }
+
+    /// A usage-limit dialog answering `second` waits for the log to name the
+    /// reset. The older limit of `first`, logged late, is not that entry.
+    #[tokio::test]
+    async fn a_superseded_log_entry_does_not_cancel_a_live_dialogs_error() {
+        let quota = |message: &str| AgentError {
+            kind: AgentErrorKind::QuotaExceeded(None),
+            provider_code: None,
+            message: Some(message.into()),
+        };
+        let logged = |at: Instant| crate::adapter::TailerEntry::ErrorBanner {
+            error: quota("logged"),
+            logged_at: Some(SystemTime::now() - at.elapsed()),
+        };
+        let (mut h, a, b) = resumed_with_two_writes();
+        h.detector.note_delivery_confirmed(b);
+        h.dialog = Some(super::PendingDialogError {
+            error: quota("dialog"),
+            deadline: Instant::now() + Duration::from_secs(60),
+            label: "usage limit",
+        });
+        h.script(vec![logged(a + Duration::from_secs(5))]);
+        h.drain(false).await;
+        assert!(h.dialog.is_some());
+        assert!(h.emitted_states().is_empty());
+
+        h.script(vec![logged(b + Duration::from_secs(5))]);
+        h.drain(false).await;
+        assert!(h.dialog.is_none());
+        assert!(matches!(h.detector.state(), AgentState::Errored(_)));
     }
 
     /// The screen confirmed `second` before the log delivered the older
