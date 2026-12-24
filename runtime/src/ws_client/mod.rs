@@ -233,6 +233,7 @@ pub struct WsClient {
     /// write guard to wait for all of them.
     command_gate: Arc<tokio::sync::RwLock<()>>,
     completed_commands: Arc<std::sync::Mutex<CommandResultCache>>,
+    removal_slots: Arc<tokio::sync::Semaphore>,
     #[cfg(feature = "test-support")]
     persist_gate: Option<Arc<OutboxPersistGate>>,
     #[cfg(feature = "test-support")]
@@ -377,6 +378,7 @@ enum SessionWork {
         opened: Option<Box<ControlPlaneMessage>>,
         ack_tx: mpsc::Sender<CommandAckMessage>,
         tunnels: Arc<std::sync::Mutex<TunnelMap>>,
+        removal_permit: Option<tokio::sync::OwnedSemaphorePermit>,
         /// When the socket reader admitted it. The time until it starts is
         /// its wait behind earlier work on the same lanes.
         admitted_at: std::time::Instant,
@@ -627,6 +629,9 @@ impl WsClient {
             draining_announced: watch::channel(false).0,
             command_gate: Arc::new(tokio::sync::RwLock::new(())),
             completed_commands: Arc::new(std::sync::Mutex::new(CommandResultCache::new())),
+            removal_slots: Arc::new(tokio::sync::Semaphore::new(
+                crate::engine::agent_removal::MAX_AGENT_REMOVALS,
+            )),
             #[cfg(feature = "test-support")]
             persist_gate: None,
             #[cfg(feature = "test-support")]
@@ -1907,22 +1912,58 @@ impl WsClient {
             }
         };
         let configure = is_configure(&msg);
-        let work = SessionWork::Command {
+        let removal = match &msg.command {
+            WireCommand::RemoveCheckout(request) | WireCommand::RemoveAgent(request) => {
+                Some(AgentId::new(request.agent_id()))
+            }
+            _ => None,
+        };
+        let busy = || {
+            self.completed_commands
+                .lock()
+                .expect("command cache poisoned")
+                .cancel(&msg.command_id);
+            send_ack(CommandAckMessage::accepted_with_result(
+                msg.command_id.clone(),
+                crate::engine::agent_removal::busy_answer(),
+            ))
+            .map(|()| false)
+        };
+        let removal_permit = if let Some(agent) = removal.as_ref() {
+            if self.engine.removal_would_interrupt_read(agent) {
+                return busy();
+            }
+            match self.removal_slots.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => return busy(),
+            }
+        } else {
+            None
+        };
+        let slot = match work_tx.try_reserve() {
+            Ok(slot) => slot,
+            Err(_) if removal.is_some() => return busy(),
+            Err(error) => {
+                if let Some((id, _)) = identity {
+                    self.completed_commands
+                        .lock()
+                        .expect("command cache poisoned")
+                        .cancel(&id);
+                }
+                return Err(std::io::Error::other(format!(
+                    "session work queue unavailable: {error}"
+                ))
+                .into());
+            }
+        };
+        slot.send(SessionWork::Command {
             text: text.to_string(),
             opened: Some(Box::new(msg)),
             ack_tx: ack_tx.clone(),
             tunnels: tunnels.clone(),
+            removal_permit,
             admitted_at: std::time::Instant::now(),
-        };
-        if let Err(error) = try_enqueue_session_work(work_tx, work) {
-            if let Some((id, _)) = identity {
-                self.completed_commands
-                    .lock()
-                    .expect("command cache poisoned")
-                    .cancel(&id);
-            }
-            return Err(error);
-        }
+        });
         Ok(configure)
     }
 
@@ -1977,6 +2018,7 @@ impl WsClient {
                 opened,
                 ack_tx,
                 tunnels,
+                removal_permit: _removal_permit,
                 admitted_at,
             } => {
                 let lane_wait = admitted_at.elapsed();
@@ -2233,6 +2275,13 @@ impl WsClient {
                         tracing::info!(command_id = %command_id, "command accepted with result");
                         CommandAckMessage::accepted_with_result(command_id, r)
                     }
+                    Ok(Err(ref e)) if agent_removal => {
+                        tracing::error!(%command_id, error = %e, "agent removal failed");
+                        CommandAckMessage::accepted_with_result(
+                            command_id,
+                            crate::engine::agent_removal::failed_answer(),
+                        )
+                    }
                     Ok(Err(ref e)) => {
                         tracing::warn!(command_id = %command_id, error = %e, "command rejected");
                         let mut ack = CommandAckMessage::rejected(command_id, e.to_string());
@@ -2245,6 +2294,13 @@ impl WsClient {
                             ack.error_class = Some(e.error_class());
                         }
                         ack
+                    }
+                    Err(_) if agent_removal => {
+                        tracing::error!(%command_id, "agent removal panicked");
+                        CommandAckMessage::accepted_with_result(
+                            command_id,
+                            crate::engine::agent_removal::failed_answer(),
+                        )
                     }
                     Err(_) => {
                         tracing::error!(command_id = %command_id, "command handler panicked");
@@ -2653,6 +2709,7 @@ fn parse_signal_release(
     }
 }
 
+#[cfg(test)]
 fn try_enqueue_session_work(
     tx: &mpsc::Sender<SessionWork>,
     work: SessionWork,
@@ -3769,6 +3826,7 @@ mod tests {
             ack_tx: ack_tx.clone(),
             tunnels: tunnels.clone(),
             admitted_at: std::time::Instant::now(),
+            removal_permit: None,
         };
         try_enqueue_session_work(&tx, command("first")).unwrap();
         try_enqueue_session_work(&tx, command("second")).unwrap();
@@ -3842,6 +3900,7 @@ mod tests {
             ack_tx: ack_tx.clone(),
             tunnels: tunnels.clone(),
             admitted_at: std::time::Instant::now(),
+            removal_permit: None,
         };
         let lease =
             engine.hold_workspace_removal_for_test(crate::types::AgentId::new("busy-agent"));
@@ -3999,6 +4058,7 @@ mod tests {
                 ack_tx,
                 tunnels: Arc::new(std::sync::Mutex::new(TunnelMap::new())),
                 admitted_at: std::time::Instant::now(),
+                removal_permit: None,
             },
         )
         .unwrap();
@@ -4039,7 +4099,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_data_placeholders_never_confirm_removal_or_listing() {
+    async fn agent_data_commands_return_the_expected_result() {
         let workdir = tempfile::tempdir().unwrap();
         let client = stop_test_client(workdir.path(), Arc::new(RuntimeEngine::new()));
         let tunnels = Arc::new(std::sync::Mutex::new(TunnelMap::new()));
@@ -4063,6 +4123,7 @@ mod tests {
                         ack_tx: ack_tx.clone(),
                         tunnels: tunnels.clone(),
                         admitted_at: std::time::Instant::now(),
+                        removal_permit: None,
                     })
                     .await;
                 let ack = ack_rx.try_recv().unwrap();
@@ -4071,17 +4132,54 @@ mod tests {
                     assert!(ack.result.is_none());
                 } else {
                     assert!(ack.accepted);
-                    assert_eq!(
-                        ack.result.unwrap(),
-                        serde_json::json!({
-                            "done": false, "error": "agent data removal is not available yet",
-                        })
-                    );
+                    assert_eq!(ack.result.unwrap(), serde_json::json!({ "done": true }));
                     let cache = client.completed_commands.lock().unwrap();
-                    assert!(!cache.entries.contains_key(kind));
+                    assert!(cache.entries.contains_key(kind));
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn removals_cannot_fill_command_admission() {
+        let workdir = tempfile::tempdir().unwrap();
+        let client = stop_test_client(workdir.path(), Arc::new(RuntimeEngine::new()));
+        let tunnels = Arc::new(std::sync::Mutex::new(TunnelMap::new()));
+        let (ack_tx, mut ack_rx) = mpsc::channel(SESSION_WORK_CAPACITY);
+        let (work_tx, mut work_rx) = mpsc::channel(SESSION_WORK_CAPACITY);
+        let limit = crate::engine::agent_removal::MAX_AGENT_REMOVALS;
+        let admit = |agent: usize| {
+            let text = serde_json::json!({
+                "v": wire::PROTOCOL_VERSION, "kind": "command",
+                "commandId": format!("remove-{agent}"),
+                "command": {"type": "RemoveAgent", "agentId": agent},
+            })
+            .to_string();
+            client
+                .admit_command(
+                    "account",
+                    &text,
+                    &AccountKeyStore::default(),
+                    &ack_tx,
+                    &tunnels,
+                    &work_tx,
+                )
+                .unwrap()
+        };
+        for agent in 1..=limit + 1 {
+            admit(agent);
+        }
+        let busy = ack_rx.try_recv().unwrap();
+        assert!(busy.accepted);
+        assert_eq!(
+            busy.result.unwrap(),
+            serde_json::json!({ "done": false, "retrySoon": true })
+        );
+        assert_eq!(work_tx.capacity(), SESSION_WORK_CAPACITY - limit);
+        drop(work_rx.try_recv().unwrap());
+        admit(limit + 1);
+        assert_eq!(work_tx.capacity(), SESSION_WORK_CAPACITY - limit);
+        assert!(ack_rx.try_recv().is_err());
     }
 
     /// A graceful stop that waits for a busy provider delays only its own
@@ -4122,6 +4220,7 @@ mod tests {
                     ack_tx: ack_tx.clone(),
                     tunnels: tunnels.clone(),
                     admitted_at: std::time::Instant::now(),
+                    removal_permit: None,
                 },
             )
             .unwrap();
@@ -4476,6 +4575,7 @@ mod tests {
                 ack_tx: old_ack_tx,
                 tunnels: tunnels.clone(),
                 admitted_at: std::time::Instant::now(),
+                removal_permit: None,
             })
             .await
             .unwrap();
@@ -4512,6 +4612,7 @@ mod tests {
                 ack_tx: retry_ack_tx,
                 tunnels: tunnels.clone(),
                 admitted_at: std::time::Instant::now(),
+                removal_permit: None,
             })
             .await
             .unwrap();
@@ -4533,6 +4634,7 @@ mod tests {
                 ack_tx: collision_ack_tx,
                 tunnels: tunnels.clone(),
                 admitted_at: std::time::Instant::now(),
+                removal_permit: None,
             })
             .await
             .unwrap();
@@ -4549,6 +4651,7 @@ mod tests {
                 ack_tx: new_ack_tx,
                 tunnels,
                 admitted_at: std::time::Instant::now(),
+                removal_permit: None,
             })
             .await
             .unwrap();

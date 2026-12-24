@@ -113,7 +113,12 @@ impl Collected {
 /// Run one export to completion. Never returns an error: the outcome is
 /// reported to the control plane over HTTP, because that is the only channel
 /// the browser tab waiting on the download is listening to.
-pub(super) async fn run_export(job: ExportJob, members: Collected) {
+pub(super) async fn run_export(
+    job: ExportJob,
+    members: Collected,
+    claim: std::sync::Arc<super::WorkspaceClaimLease>,
+    session_use: super::agent_removal::SessionUseGuard,
+) {
     retry_pending_cleanups(&job).await;
     let staging = job.staging_root.join(format!("export-{}", job.export_id));
     let owner_token = match job.durable_store.as_ref() {
@@ -163,7 +168,7 @@ pub(super) async fn run_export(job: ExportJob, members: Collected) {
     };
     let outcome = tokio::time::timeout(
         EXPORT_JOB_TIMEOUT,
-        build_and_upload(&job, &staging, owner_token, members),
+        build_and_upload(&job, &staging, owner_token, members, (claim, session_use)),
     )
     .await
     .map_err(|_| "session export job timed out".to_string())
@@ -338,6 +343,10 @@ async fn build_and_upload(
     staging: &Path,
     owner_token: Option<uuid::Uuid>,
     mut collected: Collected,
+    read: (
+        std::sync::Arc<super::WorkspaceClaimLease>,
+        super::agent_removal::SessionUseGuard,
+    ),
 ) -> Result<(), String> {
     let staging_name = staging.file_name().ok_or("staging dir has no name")?;
     let staging_name = staging_name.to_owned();
@@ -392,7 +401,11 @@ async fn build_and_upload(
 
     // 6. Zip, then upload.
     let zip_path = staging.join("session.zip");
-    build_zip(collected.members, zip_path.clone()).await?;
+    crate::blocking::with_operation_lifetime(
+        std::sync::Arc::new(read),
+        build_zip(collected.members, zip_path.clone()),
+    )
+    .await?;
     if let (Some(store), Some(token)) = (job.durable_store.as_ref(), owner_token) {
         if !store
             .advance_export_cleanup(&job.export_id, token, "uploading")

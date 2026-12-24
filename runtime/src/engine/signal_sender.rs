@@ -315,6 +315,7 @@ pub struct SignalSender {
     observers: broadcast::Sender<Signal>,
     durable: Arc<RwLock<Option<Arc<DurableSignalStore>>>>,
     telemetry: Arc<RwLock<Option<Arc<TelemetryBuffer>>>>,
+    codex_fork_read: Option<Arc<Mutex<Option<super::agent_removal::SessionUseGuard>>>>,
     terminal_capture: Option<mpsc::UnboundedSender<SignalEmission>>,
     ordered: Option<mpsc::Sender<Publication>>,
     publishers: Arc<Mutex<Vec<Publisher>>>,
@@ -324,6 +325,14 @@ pub struct SignalSender {
 }
 
 impl SignalSender {
+    pub(super) fn with_codex_fork_read(
+        mut self,
+        read: Option<super::agent_removal::SessionUseGuard>,
+    ) -> Self {
+        self.codex_fork_read = read.map(|read| Arc::new(Mutex::new(Some(read))));
+        self
+    }
+
     pub(super) fn with_conversation_records(
         mut self,
         records: Option<super::agent_sessions::ConversationRecords>,
@@ -643,6 +652,9 @@ impl SignalSender {
         rollout_relative: String,
     ) -> Result<crate::ws_client::CodexSessionCandidate, String> {
         self.record_session_signal(&signal).await?;
+        if let Some(read) = &self.codex_fork_read {
+            read.lock().unwrap().take();
+        }
         let signal: SignalEmission = signal.into();
         if self.ordered.is_some() {
             let (reply, result) = tokio::sync::oneshot::channel();
@@ -791,6 +803,7 @@ impl SignalSender {
             telemetry: Arc::new(RwLock::new(None)),
             review_start: None,
             terminal_capture: None,
+            codex_fork_read: None,
             ordered: None,
             publishers: Arc::new(Mutex::new(Vec::new())),
             resource_root: None,

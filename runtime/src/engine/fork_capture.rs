@@ -362,6 +362,7 @@ impl RuntimeEngine {
         destination: &AgentId,
         adapter: &str,
         git: Option<&GitConfig>,
+        source_read: super::agent_removal::SessionUseGuard,
     ) -> Result<ForkCapture> {
         if adapter != "claude" {
             return Err(RuntimeError::Other(
@@ -422,6 +423,7 @@ impl RuntimeEngine {
             .ok_or_else(busy)?;
         blocking_phase(move || {
             let _guard = guard;
+            let _source_read = source_read;
             let resolved = stores.lookup(&binding)?.ok_or_else(invalid)?;
             if resolved.layout() != &layout {
                 return Err(invalid());

@@ -1,3 +1,4 @@
+pub(crate) mod agent_removal;
 pub(crate) mod agent_sessions;
 pub mod agent_supervisor;
 mod artifact_upload;
@@ -1251,6 +1252,7 @@ struct SpawnParams {
     /// synchronously in `handle_command` (before the detached spawn task) so it
     /// cannot race with a concurrent `SendInput` re-tasking the source. Always
     /// `Some` when `fork_from` is `Some`.
+    fork_read: Option<agent_removal::SessionUseGuard>,
     fork_snapshot: Option<String>,
     fork_commit: Option<String>,
     /// The source's branch, read with `fork_snapshot`, for a fork without a
@@ -2121,6 +2123,7 @@ pub struct RuntimeEngine {
     cleanup_roots: Option<CleanupRoots>,
     repo_locks: Arc<RepoLockMap>,
     workspace_claims: Arc<WorkspaceClaims>,
+    session_uses: Arc<agent_removal::SessionUses>,
     spawn_setups: Arc<SpawnSetups>,
     /// Background pushes by `(bare clone, branch)`, valued by `pushId`. A
     /// second push of a branch while one runs is refused unless it repeats the
@@ -3613,6 +3616,7 @@ impl RuntimeEngine {
             cleanup_roots: None,
             repo_locks: Arc::new(RepoLockMap::new()),
             workspace_claims: Arc::new(WorkspaceClaims::default()),
+            session_uses: Arc::default(),
             spawn_setups: Arc::new(SpawnSetups::default()),
             pushes_in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             push_credential_renewals: PushCredentialRenewals::default(),
@@ -7071,9 +7075,10 @@ impl RuntimeEngine {
         let Some(fs) = fork_from else {
             return Ok(PreparedFork::default());
         };
+        let source_read = self.begin_fork_read(fs)?;
         if fs.capture_id.is_some() {
             let capture = self
-                .prepare_fork_capture(fs, agent_id, adapter, git)
+                .prepare_fork_capture(fs, agent_id, adapter, git, source_read)
                 .await?;
             return Ok(PreparedFork {
                 snapshot: Some(capture.snapshot),
@@ -7087,6 +7092,8 @@ impl RuntimeEngine {
                 "fork reuseCapture requires captureId".into(),
             ));
         }
+        self.record_conversation_use(&fs.agent_id, adapter, &fs.session_id)
+            .await?;
         let git =
             git.ok_or_else(|| RuntimeError::Other("fork requires a verified Git store".into()))?;
         let binding = repo_binding_for_command(&git.repo_url, &git.verified_owner)?;
@@ -7130,6 +7137,7 @@ impl RuntimeEngine {
         let source = fs.clone();
         let adapter = adapter.to_owned();
         blocking_phase(move || {
+            let _read = source_read;
             let _guard = guard;
             let resolved = stores
                 .lookup(&binding)?
@@ -7992,6 +8000,11 @@ impl RuntimeEngine {
                     }
                 };
 
+                let fork_read = fork_from
+                    .as_ref()
+                    .map(|source| engine.begin_fork_read(source))
+                    .transpose()?;
+
                 // A retired agent coming back finds its own workspace, which a
                 // cleanup command may be deleting build artifacts from right
                 // now. Kill it and wait for the reap BEFORE the reservation, and
@@ -8306,6 +8319,7 @@ impl RuntimeEngine {
                         session_resume_policy,
                         fork_from,
                         fork_snapshot,
+                        fork_read,
                         fork_commit,
                         fork_source_branch,
                         capture_store,
@@ -8647,14 +8661,13 @@ impl RuntimeEngine {
         command_id: Option<&str>,
     ) -> Result<Option<serde_json::Value>> {
         match cmd {
-            Command::RemoveCheckout { .. } | Command::RemoveAgent { .. } => Ok(Some(
-                serde_json::to_value(crate::wire::RemoveAgentDataAckResult {
-                    done: false,
-                    retry_soon: None,
-                    error: Some("agent data removal is not available yet".into()),
-                    session: None,
-                })
-                .expect("removal result serializes"),
+            Command::RemoveCheckout { agent_id } => Ok(Some(
+                self.remove_agent_data(agent_id, agent_removal::Scope::Checkout)
+                    .await,
+            )),
+            Command::RemoveAgent { agent_id } => Ok(Some(
+                self.remove_agent_data(agent_id, agent_removal::Scope::Agent)
+                    .await,
             )),
             Command::ListAgentIds { .. } => Err(RuntimeError::Other(
                 "agent id listing is not available yet".into(),
@@ -10820,6 +10833,9 @@ impl RuntimeEngine {
                     verified_owner.as_ref(),
                     saved_worktree_path,
                 )?;
+                let export_use = self.session_uses.read(&agent_id).ok_or_else(|| {
+                    RuntimeError::Other("The agent data is being removed.".into())
+                })?;
                 let export_claim = self
                     .workspace_claims
                     .try_claim(
@@ -11017,11 +11033,20 @@ impl RuntimeEngine {
                 // and completion is signalled by the upload POST anyway. The ack
                 // means "accepted", nothing more.
                 let local = job.clone();
-                let members =
-                    blocking_phase(move || Ok(session_export::capture_local_members(&local)))
-                        .await?;
-                drop(export_claim);
-                tokio::spawn(session_export::run_export(job, members));
+                let (members, export_claim, export_use) = blocking_phase(move || {
+                    Ok((
+                        session_export::capture_local_members(&local),
+                        export_claim,
+                        export_use,
+                    ))
+                })
+                .await?;
+                tokio::spawn(session_export::run_export(
+                    job,
+                    members,
+                    export_claim,
+                    export_use,
+                ));
                 Ok(None)
             }
             // These commands are intercepted and handled at the WsClient layer
@@ -14108,6 +14133,7 @@ async fn perform_spawn_inner(
         session_resume_policy,
         fork_from,
         fork_snapshot,
+        mut fork_read,
         fork_commit,
         fork_source_branch,
         capture_store,
@@ -15236,8 +15262,10 @@ async fn perform_spawn_inner(
         let new_sid = new_session_id.to_string();
         let snapshot = snapshot.to_owned();
         let destination = dst_path.clone();
+        let source_read = fork_read.take();
         let (lines_copied, bytes_written) =
             spawn_filesystem_phase(&filesystem_ops, &filesystem_notify, move || {
+                let _source_read = source_read;
                 let dst_path = destination;
                 // Ensure the destination project dir exists.
                 if let Some(parent) = dst_path.parent() {
@@ -15872,7 +15900,8 @@ async fn perform_spawn_inner(
             };
             let (status_tx, status_rx) = watch::channel(initial_record);
 
-            let (supervisor_signal, mut terminal_rx) = signal_tx.capture_terminal();
+            let (supervisor_signal, mut terminal_rx) =
+                signal_tx.with_codex_fork_read(fork_read).capture_terminal();
             let supervisor_signal = supervisor_signal.with_agent_resource_root(
                 agent_id.clone(),
                 execution_generation,
