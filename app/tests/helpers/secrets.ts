@@ -39,6 +39,7 @@ import {
   SECRET_NAMES,
   type SecretIdentity,
 } from "@/server/kbs/secrets-store";
+import type { AppDb } from "@/server/db/client";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 
 /** Provision explicitly; a missing account or master key remains an error. */
@@ -491,6 +492,96 @@ async function seedTestUserCredentialFenceImpl(
     .returning();
   if (!link) throw new Error("Missing fixture link");
   return userCredentialFence(link);
+}
+
+/** Store an unsent push command whose writer is the linked account `linkId`. */
+export const freezeLinkedPush = sqlProfileFixture("freezeLinkedPush", freezeLinkedPushImpl);
+
+async function freezeLinkedPushImpl(db: AppDb, pushId: string, linkId = "link") {
+  const { agents, credentialAccounts, gitPushRequests, tasks } = await import("@/server/db/schema");
+  const { pinnedFence } = await import("@/server/engine/git-push-requests");
+  const { gitPushCommand } = await import("@/server/runtime/commands");
+  const { resolvedCredentialIdentity } = await import("@/server/git/credential-identity");
+  const { userCredentialFence } = await import("@/server/git/user-credential-fence");
+  const { pinnedPushProbeCredential } = await import("@/server/git/remote-credentials");
+  const [found] = await db
+    .select({
+      row: gitPushRequests,
+      snapshot: agents.executionRepo,
+      remoteId: tasks.remoteId,
+    })
+    .from(gitPushRequests)
+    .innerJoin(tasks, eq(tasks.id, gitPushRequests.taskId))
+    .innerJoin(agents, eq(agents.id, gitPushRequests.coordinatorAgentId))
+    .where(eq(gitPushRequests.id, pushId));
+  const [link] = await db
+    .select()
+    .from(credentialAccounts)
+    .where(eq(credentialAccounts.id, linkId));
+  if (!found?.remoteId || found.snapshot?.kind !== "git" || !link || found.row.command)
+    throw new Error("Missing linked push fixture");
+  const { row, snapshot, remoteId } = found;
+  const pin = pinnedFence(row);
+  if (!pin?.actorId || !pin.generation) throw new Error("Missing linked push actor");
+  const ref = { accountId: pin.generation.accountId, projectId: row.projectId, remoteId };
+  const gitlab = row.gitProvider === "gitlab";
+  const probe = gitlab
+    ? await pinnedPushProbeCredential(
+        db,
+        (await requireRemoteSelection(db, ref, "automation")).anchor,
+      )
+    : null;
+  const probeAuthority = probe?.authority;
+  if (gitlab && probeAuthority?.kind !== "pat" && probeAuthority?.kind !== "bot")
+    throw new Error("Missing linked push probe");
+  const repoUrl = snapshot.effectiveRepoUrl ?? snapshot.repoUrl;
+  const userFence = userCredentialFence(link);
+  const credential = {
+    envelope: (
+      await sealTestSecret(db, ref.accountId, "synthetic-linked-token", gitTokenBinding(repoUrl))
+    ).envelope,
+    principal: `user:${linkId}` as const,
+    userFence,
+    authScheme: gitlab ? ("gitlab_oauth" as const) : ("github_token" as const),
+    expiresAt: new Date(Date.now() + 3600_000),
+    authority: null,
+    coverageFence: null,
+  };
+  const { verifiedOwner, ...checkout } = pin.checkout;
+  const command = gitPushCommand(String(row.coordinatorAgentId), repoUrl, credential, row.branch, {
+    pushId,
+    prePushHookTimeoutSecs: row.timeoutSeconds,
+    ...(row.expectedRemoteHeadSha ? { expectedRemoteHeadSha: row.expectedRemoteHeadSha } : {}),
+    ...(row.mergeCheckBase === null ? {} : { mergeCheckBase: row.mergeCheckBase }),
+    pinned: { ...checkout, taskId: row.taskId, sourceSha: pin.sourceSha },
+    verifiedOwner,
+    ...(probe
+      ? {
+          probeCredential: {
+            gitToken: probe.envelope,
+            authScheme: "gitlab_private_token" as const,
+          },
+        }
+      : {}),
+  });
+  const [frozen] = await db
+    .update(gitPushRequests)
+    .set({
+      command: {
+        ...command,
+        ...(probeAuthority?.kind === "pat" || probeAuthority?.kind === "bot"
+          ? { probeAuthority }
+          : {}),
+      },
+      credentialPrincipal: credential.principal,
+      credentialExpiresAt: credential.expiresAt,
+      credentialUserFence: userFence,
+      credentialIdentity: resolvedCredentialIdentity(credential),
+    })
+    .where(eq(gitPushRequests.id, pushId))
+    .returning();
+  if (!frozen) throw new Error("Missing frozen linked push");
+  return frozen;
 }
 
 export function unverifiedPat(accountId: string) {

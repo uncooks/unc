@@ -36,14 +36,12 @@ import {
   validateGitCredentialEnvelope,
   type GitCredentialIssueInput,
   type ResolvedGitCredential,
-  type GitActor,
 } from "./credentials";
 import { GitProviderError, ProjectRepositoryMismatchError } from "./errors";
 import {
   lockGithubAppCredentialGeneration,
   readGithubAppCredentialGeneration,
 } from "./github-app/config";
-import { resolveLinkedUserPushCredential } from "./linked-user";
 import { narrowsPatMembership } from "./pat-verification";
 import { lockHistoricalRead, type HistoricalRead } from "./historical-read";
 import { RuntimeGitProvider } from "./provider";
@@ -77,7 +75,6 @@ import {
   lockRemoteSetupDispatch,
   type SetupActor,
 } from "./setup-actor";
-import { assertUserCredentialFence } from "./user-credential-fence";
 export type { ExecutionFetchCredentialWitness } from "./remote-credential-contract";
 
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
@@ -156,7 +153,7 @@ export async function prepareRemoteHookAdmin(
 const branchIndependent = { branchIndependent: true } as const;
 
 export async function pinnedPushProbeCredential(db: AppDb, anchor: RemoteAnchor) {
-  return issue(db, anchor, { op: "provider_read", actor: null }, branchIndependent);
+  return issue(db, anchor, { op: "provider_read" }, branchIndependent);
 }
 
 async function issue(
@@ -315,14 +312,13 @@ function provider(
           ? issue(db, anchor, {
               op: "push",
               operation: "push",
-              actor: null,
               fresh: true,
               mintFence,
             })
           : issue(
               reader ?? db,
               anchor,
-              { op, operation, fresh, actor: null, targetKind, mintFence },
+              { op, operation, fresh, targetKind, mintFence },
               deletion
                 ? { branchIndependent: true, deletion: true }
                 : publication ||
@@ -514,40 +510,19 @@ export async function prepareRemoteCredential(
   db: AppDb,
   ref: RemoteRef,
   operation: GitUse,
-  actor: GitActor = null,
 ): Promise<PreparedCredential> {
   const { anchor } = await requireRemoteSelection(
     db,
     ref,
     operation === "webhook_admin" ? "webhook_admin" : "automation",
   );
-  if (operation === "push" && actor) {
-    const user = await resolveLinkedUserPushCredential(
-      db,
-      {
-        id: ref.projectId,
-        accountId: anchor.accountId,
-        repoUrl: anchor.repoUrl,
-        gitProvider: anchor.provider,
-      },
-      actor,
-      false,
-      undefined,
-      provider(db, anchor),
-    );
-    if (user) {
-      const prepared = { anchor, operation, credential: user } as const;
-      await db.transaction((tx) => assertRemoteCredential(tx, prepared));
-      return prepared;
-    }
-  }
   return {
     anchor,
     operation,
     credential: await issue(
       db,
       anchor,
-      { op: operation, actor },
+      { op: operation },
       operation === "push" ? branchIndependent : undefined,
     ),
   };
@@ -562,32 +537,9 @@ export async function renewRemoteCredential(
   if (credential.principal !== "github_app" || anchor.kind !== "github_app")
     throw new CoverageChangedError();
   const options = operation === "push" ? branchIndependent : undefined;
-  const renewed = await issue(db, anchor, { op: operation, fresh: true, actor: null }, options);
+  const renewed = await issue(db, anchor, { op: operation, fresh: true }, options);
   await currentRemoteSelection(db, anchor, options);
   return { anchor, operation, credential: renewed };
-}
-
-/** @public First lock in a caller-owned transaction. Retain the grant behind a linked permission check. */
-export async function assertRemoteCredential(
-  tx: Tx,
-  { anchor, credential, operation }: PreparedCredential,
-) {
-  await lockRemoteCoverage(tx, anchor.accountId);
-  await assertUserCredentialFence(tx, credential.principal, credential.userFence);
-  await validateGitCredentialEnvelope(tx, {
-    accountId: anchor.accountId,
-    repoUrl: anchor.repoUrl,
-    envelope: credential.envelope,
-  });
-  const now = await finishRemoteFence(
-    tx,
-    anchor,
-    undefined,
-    "read",
-    operation === "push" ? branchIndependent : undefined,
-  );
-  if (credential.expiresAt && credential.expiresAt.getTime() <= now)
-    throw new CoverageChangedError();
 }
 
 export interface ExecutionFetchCredential {
@@ -676,12 +628,11 @@ function retainExecutionFetchCredential(
 export async function prepareExecutionFetchCredential(
   db: AppDb,
   target: PinnedExecutionRepository,
-  actor: GitActor = null,
   transportUrl = target.repoUrl,
 ) {
   const { anchor } = await requireRemoteSelection(db, target.ref);
   assertExecutionAnchor(target, anchor, transportUrl);
-  const credential = await issue(db, anchor, { op: "fetch", actor }, branchIndependent);
+  const credential = await issue(db, anchor, { op: "fetch" }, branchIndependent);
   return retainExecutionFetchCredential(target, anchor, credential, transportUrl);
 }
 
@@ -694,12 +645,7 @@ export async function renewExecutionFetchCredential(
   const transportUrl = witness.transportUrl;
   assertExecutionAnchor(target, anchor, transportUrl);
   if (anchor.kind !== "github_app") throw new CoverageChangedError();
-  const credential = await issue(
-    db,
-    anchor,
-    { op: "fetch", actor: null, fresh: true },
-    branchIndependent,
-  );
+  const credential = await issue(db, anchor, { op: "fetch", fresh: true }, branchIndependent);
   return retainExecutionFetchCredential(target, anchor, credential, transportUrl);
 }
 

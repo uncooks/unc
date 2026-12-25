@@ -29,7 +29,6 @@ import {
 } from "./spawn-repository-credentials";
 import { derivedWireCommandIdSql } from "@/server/task-state/effects/current-push";
 import { credentialRepoIdentity } from "./credential-expiry";
-import type { GitActor } from "@/server/git/credentials";
 /**
  * Linked-repo workspaces: read-only checkouts of directly linked projects'
  * repositories, placed inside a REPO-LESS manager-authority coordinator's scratch workspace.
@@ -127,7 +126,6 @@ export async function resolveLinkedRepoWorkspaces(
   opts: {
     hostProject: LinkedRepoHostProject;
     runtimeId: string;
-    actor?: GitActor;
     fresh?: boolean;
     signal?: AbortSignal;
   },
@@ -159,7 +157,7 @@ export async function resolveLinkedRepoWorkspaces(
     if (selected.kind === "scratch") continue;
     if (!(await readPinnedRepositoryReadiness(db, selected))?.ready) continue;
     opts.signal?.throwIfAborted();
-    const credential = await prepareExecutionFetchCredential(db, selected, opts.actor);
+    const credential = await prepareExecutionFetchCredential(db, selected);
     opts.signal?.throwIfAborted();
     result.push({
       dirName: row.slug,
@@ -245,7 +243,6 @@ interface ScratchManagerLinkedRepoInput {
   >;
   hostProject: LinkedRepoHostProject;
   runtimeId: string;
-  actor?: GitActor;
   prepareCredentials: boolean;
   credentialUse?: SpawnCredentialUse | null;
 }
@@ -308,7 +305,7 @@ async function assertAcceptedLegacyLinkedManifest(
 /** Read the first-start manifest of this exact agent lineage, never a current project default. */
 export async function loadScratchManagerLinkedRepos(
   db: AppDb,
-  { agent, hostProject, actor, prepareCredentials, credentialUse }: ScratchManagerLinkedRepoInput,
+  { agent, hostProject, prepareCredentials, credentialUse }: ScratchManagerLinkedRepoInput,
 ): Promise<LinkedRepoWorkspace[] | null> {
   const agentId = String(agent.id);
   // A historical prompt identifies affected sessions only. Its text never
@@ -614,12 +611,7 @@ export async function loadScratchManagerLinkedRepos(
   if (!prepareCredentials) return resolved.map(({ captured }) => captured);
   return Promise.all(
     resolved.map(async ({ captured, selection }) => {
-      const credential = await prepareExecutionFetchCredential(
-        db,
-        selection,
-        actor,
-        captured.repoUrl,
-      );
+      const credential = await prepareExecutionFetchCredential(db, selection, captured.repoUrl);
       return {
         ...captured,
         gitToken: credential.envelope,

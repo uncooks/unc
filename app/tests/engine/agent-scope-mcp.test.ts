@@ -446,7 +446,6 @@ describe("the spawn command itself", () => {
             branch: agent.branchName,
           }),
           user: undefined,
-          actor: { userId: s.userId },
           wireName: agent.wireName,
         })
       : null;

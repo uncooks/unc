@@ -590,8 +590,8 @@ export async function handleTaskQuiescence(
     return;
   }
   // The goal branch is the authorized exception to push-on-Result-only: a
-  // goalie's merged waves reach origin as it works, while `autoCreatePullRequest`
-  // holds the PR shut until the goal is in `assess`. `tasks.dirty` gates it, and
+  // goalie's merged waves reach origin as it works, while `applyGitPushOutcome`
+  // opens no PR until the goal is in `assess`. `tasks.dirty` gates it, and
   // the catch is load-bearing: the helper throws for a dev task.
   //
   // Push only while the goalie itself is idle. This function runs on EVERY
@@ -3271,7 +3271,6 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
             agent: claimedAgent,
             hostProject: project,
             runtimeId: rt.id,
-            actor: { userId: task.createdBy },
             prepareCredentials: true,
           })) ?? [])
         : [];
@@ -3292,7 +3291,6 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
         ? await buildExecutionSpawnGitConfig(db, executionTarget, {
             worktree: (repo) => codeTargetWorktree(codeTargetLaunch, taskBaseBranch(task, repo)),
             user: taskUser,
-            actor: { userId: task.createdBy },
             wireName: agent.wireName,
           })
         : executionTarget.snapshot.kind === "git"
@@ -3308,7 +3306,6 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
                       preserveExistingBranch: false,
                     },
               user: taskUser,
-              actor: { userId: task.createdBy },
               wireName: agent.wireName,
             })
           : null,

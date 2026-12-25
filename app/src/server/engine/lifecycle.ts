@@ -2868,7 +2868,6 @@ export async function dispatchForkAgentSpawn(
           branch: claim.branchName,
         }),
         user: taskUser,
-        actor: { userId: task.createdBy },
         wireName: fork.wireName,
         fresh: claim.reuseCapture,
         renew,
@@ -5354,7 +5353,6 @@ export async function respawnAgent(
   const prepareLinkedCredentials = credentialUse === null || credentialUse.kind === "legacy";
   const requireCurrentLinkedSlug = opts?.firstStart === true && credentialUse === null;
   if (managerAuthority && executionTarget.snapshot.kind === "scratch") {
-    const actor = { userId: task.createdBy };
     if (opts?.firstStartLinkedRepos !== undefined) {
       linkedRepos = boundLinked?.length
         ? await restoreLinkedSpawnCredentials(
@@ -5370,7 +5368,6 @@ export async function respawnAgent(
         agent,
         hostProject: project,
         runtimeId: rt.id,
-        actor,
         prepareCredentials: prepareLinkedCredentials,
         credentialUse,
       });
@@ -5381,7 +5378,6 @@ export async function respawnAgent(
         linkedRepos = await resolveLinkedRepoWorkspaces(db, {
           hostProject: project,
           runtimeId: rt.id,
-          actor,
         });
     }
   }
@@ -5720,7 +5716,6 @@ export async function respawnAgent(
       preloadedOverride: snapshot.commitProjectId
         ? { projectId: snapshot.commitProjectId, gitEmail: snapshot.commitEmailOverride }
         : undefined,
-      actor: { userId: task.createdBy },
       wireName: agent.wireName,
       fresh: reissueRepo !== undefined && !mainReissue,
       renew: mainExpiry?.repoUrl === reissueRepo ? mainReissue : undefined,

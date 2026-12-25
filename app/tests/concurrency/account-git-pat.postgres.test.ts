@@ -405,11 +405,9 @@ describePostgres("SSH final permission against repository replacement and signed
   let atPermissionBoundary: ((args: SendArgs) => Promise<void>) | undefined;
   let atRenewalBoundary: ((args: SendArgs) => Promise<void>) | undefined;
   let atStartBoundary: ((args: SendArgs) => Promise<void>) | undefined;
-  let beforeLinkedProbe: (() => Promise<void>) | undefined;
   let atStartAck: (() => Promise<void>) | undefined;
   let atRuleAck: (() => Promise<void>) | undefined;
   let atReplacementAck: (() => Promise<void>) | undefined;
-  let allowLinked = false;
   let prBase: string;
   let patReplacement: boolean;
 
@@ -426,18 +424,14 @@ describePostgres("SSH final permission against repository replacement and signed
     atPermissionBoundary = undefined;
     atRenewalBoundary = undefined;
     atStartBoundary = undefined;
-    beforeLinkedProbe = undefined;
     atStartAck = undefined;
     atRuleAck = undefined;
     atReplacementAck = undefined;
-    allowLinked = false;
     prBase = "maintenance/v1";
     patReplacement = false;
     vi.mocked(sendRuntimeCommand).mockReset();
     vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
       const command = args[1];
-      if (command.type === "ProviderOp" && command.op.type === "checkUserPushAccess")
-        await beforeLinkedProbe?.();
       if (command.type === "RenewGitPushCredential" && atRenewalBoundary) {
         await atRenewalBoundary(args);
       } else if (command.type === "SetGitPushSshPermission") {
@@ -475,10 +469,6 @@ describePostgres("SSH final permission against repository replacement and signed
       if (command.type === "SetGitPushSshPermission" || command.type === "SpawnAgent") return ack;
       if (command.type !== "ProviderOp")
         throw new Error(`Unexpected SSH fixture command: ${command.type}`);
-      if (command.op.type === "checkUserPushAccess") {
-        expect(command.repoUrl).toBe(command.provider === "github" ? REPO : PINNED_GITLAB);
-        return { ...ack, result: { ok: true, value: { allowed: allowLinked } } };
-      }
       if (command.op.type === "checkBranch") {
         const converted = command.op.branch === "maintenance/v1";
         expect(command.repoUrl).toBe(
@@ -1158,155 +1148,29 @@ describePostgres("SSH final permission against repository replacement and signed
     ]);
   }
 
-  it.each([false, true])(
-    "pinned token does not fall back on linked denial or rejection (allowed %s)",
-    async (allowed) => {
-      const f = await pinnedFixture();
-      const { seedTestUserCredentialFence, TEST_USER_CREDENTIAL_CLIENT_ID } =
-        await import("../helpers/secrets");
-      await seedTestUserCredentialFence(writer.db, f.userId);
-      await writer.query("UPDATE credential_accounts SET forge_login='writer' WHERE id='link'");
-      allowLinked = allowed;
-      const client = vi
-        .spyOn(getForgeTokenMinter(), "resolveOAuthClient")
-        .mockResolvedValue({ provider: "github", clientId: TEST_USER_CREDENTIAL_CLIENT_ID });
-      try {
-        const start = await startCoordinatorPush(seed.db, { taskId: f.taskId, origin: "auto" });
-        if (!start.started) throw new Error(start.reason);
-        const row = await driveGitPush(seed.db, start.pushId, { credential: { kind: "token" } });
-        expect(
-          vi
-            .mocked(sendRuntimeCommand)
-            .mock.calls.some(
-              ([, cmd]) => cmd.type === "ProviderOp" && cmd.op.type === "checkUserPushAccess",
-            ),
-        ).toBe(true);
-        if (allowed) {
-          expect(row).toMatchObject({ state: "running", credentialPrincipal: "user:link" });
-          await signal(f, {
-            type: "GitPushFinished",
-            branch: "b1",
-            pushId: start.pushId,
-            error: "access denied",
-            errorClass: "auth_rejected",
-          });
-        }
-        expect(await loadGitPushRequest(seed.db, start.pushId)).toMatchObject({
-          id: start.pushId,
-          state: "failed",
-          errorClass: "credential_rejected",
-        });
-        await runOwnerEffects(seed.db, [start.effectId]);
-        expect(sent).toHaveLength(allowed ? 1 : 0);
-      } finally {
-        client.mockRestore();
-      }
-    },
-  );
-
-  it("manual linked push defers a busy permission probe unsent and lands one send", async () => {
-    const { contentionRetryTime } = await import("../helpers/postgres-task-state");
-    const { pushCoordinator } = await import("@/server/engine/push");
-    const { runEffectSweep } = await import("@/server/task-state/effects/dispatcher");
-    const { seedTestUserCredentialFence, TEST_USER_CREDENTIAL_CLIENT_ID } =
-      await import("../helpers/secrets");
+  it("a linked creator's push uses the project credential without an access check", async () => {
     const f = await pinnedFixture();
+    const { seedTestUserCredentialFence } = await import("../helpers/secrets");
     await seedTestUserCredentialFence(writer.db, f.userId);
     await writer.query("UPDATE credential_accounts SET forge_login='writer' WHERE id='link'");
-    allowLinked = true;
-    const client = vi
-      .spyOn(getForgeTokenMinter(), "resolveOAuthClient")
-      .mockResolvedValue({ provider: "github", clientId: TEST_USER_CREDENTIAL_CLIENT_ID });
-    const head = "b".repeat(40);
-    prBase = "main";
-    const holder = await env.session("runtime authority gate holder");
-    const base = vi.mocked(sendRuntimeCommand).getMockImplementation();
-    if (!base) throw new Error("Missing runtime command fixture");
-    let probes = 0;
-    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-      const command = args[1];
-      if (
-        command.type !== "ProviderOp" ||
-        command.op.type !== "checkUserPushAccess" ||
-        probes++ > 0
-      )
-        return base(...args);
-      // A concurrent pass holds the gate the probe's dispatch fence claims without waiting.
-      await holder.query("BEGIN");
-      try {
-        await holder.query(
-          "SELECT 1 FROM runtime_authority_gates WHERE runtime_id = $1 FOR UPDATE",
-          [f.runtimeId],
-        );
-        return await base(...args);
-      } finally {
-        await holder.query("ROLLBACK");
-      }
+    const start = await startCoordinatorPush(seed.db, { taskId: f.taskId, origin: "auto" });
+    if (!start.started) throw new Error(start.reason);
+    expect(
+      await driveGitPush(seed.db, start.pushId, { credential: { kind: "token" } }),
+    ).toMatchObject({
+      state: "running",
+      sendAttempts: 1,
+      credentialPrincipal: "pat",
+      credentialUserFence: null,
     });
-    const pushes = () => sent.filter((command) => command.type === "GitPush");
-    try {
-      await pushCoordinator(seed.db, f.taskId, f.userId);
-      expect(probes).toBe(1);
-      const [row] = await writer.db
-        .select()
-        .from(gitPushRequests)
-        .where(eq(gitPushRequests.taskId, f.taskId));
-      if (!row?.ownerEffectId) throw new Error("Missing manual push owner");
-      expect(row).toMatchObject({
-        origin: "manual",
-        state: "dispatching",
-        sendAttempts: 0,
-        command: null,
-      });
-      expect(pushes()).toEqual([]);
-      expect(
-        await writer.db
-          .select({ id: events.id })
-          .from(events)
-          .where(and(eq(events.taskId, f.taskId), eq(events.eventType, "SystemPushFailed"))),
-      ).toEqual([]);
-      const [owner] = await writer.db
-        .select()
-        .from(taskEffects)
-        .where(eq(taskEffects.id, row.ownerEffectId));
-      if (!owner) throw new Error("Missing owner effect");
-      expect(owner).toMatchObject({ state: "pending", attempts: 0, dispatchedAt: null });
-      const delay = owner.availableAt.getTime() - owner.updatedAt.getTime();
-      expect(delay).toBeGreaterThanOrEqual(1000);
-      expect(delay).toBeLessThanOrEqual(5000);
-
-      const sweep = async () =>
-        runEffectSweep(seed.db, {
-          kinds: ["git_push"],
-          effectIds: [row.ownerEffectId ?? ""],
-          limit: 1,
-          now: await contentionRetryTime(writer, row.ownerEffectId ?? ""),
-        });
-      await sweep();
-      expect(probes).toBe(2);
-      expect(pushes()).toMatchObject([{ type: "GitPush", pushId: row.id }]);
-      expect(await loadGitPushRequest(writer.db, row.id)).toMatchObject({
-        state: "running",
-        sendAttempts: 1,
-        credentialPrincipal: "user:link",
-      });
-
-      await signal(f, { type: "GitPushFinished", branch: "b1", pushId: row.id, headSha: head });
-      await sweep();
-      expect(await loadGitPushRequest(writer.db, row.id)).toMatchObject({
-        state: "succeeded",
-        sendAttempts: 1,
-      });
-      expect(
-        await writer.db
-          .select({ state: taskEffects.state })
-          .from(taskEffects)
-          .where(eq(taskEffects.id, row.ownerEffectId)),
-      ).toEqual([{ state: "succeeded" }]);
-      expect(pushes()).toHaveLength(1);
-    } finally {
-      client.mockRestore();
-    }
+    expect(sent).toMatchObject([{ type: "GitPush", pushId: start.pushId }]);
+    expect(
+      vi
+        .mocked(sendRuntimeCommand)
+        .mock.calls.filter(
+          ([, cmd]) => cmd.type === "ProviderOp" && cmd.op.type === "checkUserPushAccess",
+        ),
+    ).toEqual([]);
   });
 
   it("pinned token keeps the winning driver's refund through concurrent observation", async () => {
@@ -1524,53 +1388,52 @@ describePostgres("SSH final permission against repository replacement and signed
     },
   );
 
-  it("pinned token uses the same GitLab probe and linked user through renewal (unlink true)", async () => {
+  it("a frozen linked GitLab push keeps its probe and retries after an unlink refuses its renewal", async () => {
     const f = await pinnedFixture(true);
     const { credentialAccounts } = await import("@/server/db/schema");
-    const { encryptAppSecret } = await import("@/server/app-secrets");
-    const { credentialAccountTokenRef } = await import("@/server/app-secrets/credential-accounts");
-    const link = { providerId: "gitlab", accountId: "1234", userId: f.userId };
-
-    await writer.db.insert(credentialAccounts).values({
-      ...link,
-      id: "gl",
-      forgeLogin: "writer",
-      oauthClientId: "client",
-      accessToken: encryptAppSecret(
-        credentialAccountTokenRef("access_token_ciphertext", link),
-        "linked-gl",
-      ),
-      accessTokenExpiresAt: new Date(Date.now() + 3600000),
+    const { freezeLinkedPush, seedTestUserCredentialFence } = await import("../helpers/secrets");
+    await seedTestUserCredentialFence(writer.db, f.userId);
+    await writer.db
+      .update(credentialAccounts)
+      .set({ providerId: "gitlab", forgeLogin: "writer" })
+      .where(eq(credentialAccounts.id, "link"));
+    const start = await startCoordinatorPush(seed.db, { taskId: f.taskId, origin: "auto" });
+    if (!start.started) throw new Error(start.reason);
+    await freezeLinkedPush(seed.db, start.pushId);
+    const row = await driveGitPush(seed.db, start.pushId, { credential: { kind: "token" } });
+    expect(row).toMatchObject({
+      state: "running",
+      credentialPrincipal: "user:link",
+      command: {
+        repoUrl: PINNED_GITLAB,
+        authScheme: "gitlab_oauth",
+        probeCredential: { authScheme: "gitlab_private_token" },
+      },
     });
-    allowLinked = true;
-    const client = vi
-      .spyOn(getForgeTokenMinter(), "resolveOAuthClient")
-      .mockResolvedValue({ provider: "gitlab", clientId: "client" });
-    try {
-      const start = await startCoordinatorPush(seed.db, { taskId: f.taskId, origin: "auto" });
-      if (!start.started) throw new Error(start.reason);
-      const row = await driveGitPush(seed.db, start.pushId, { credential: { kind: "token" } });
-      expect(row).toMatchObject({
-        state: "running",
-        credentialPrincipal: "user:gl",
-        command: {
-          repoUrl: PINNED_GITLAB,
-          authScheme: "gitlab_oauth",
-          probeCredential: { authScheme: "gitlab_private_token" },
-        },
-      });
-      const input = { pushId: start.pushId, runtimeId: f.runtimeId, renewalId: randomUUID() };
-      expect(await seed.db.transaction((tx) => prepareGitPushCredentialRenewal(tx, input))).toBe(
-        true,
-      );
-      await writer.db.delete(credentialAccounts).where(eq(credentialAccounts.id, "gl"));
-      await sendGitPushCredentialRenewal(seed.db, input);
-      const reply = vi.mocked(sendRuntimeCommand).mock.calls.at(-1)?.[1];
-      expect(reply?.type).toBe("RefuseGitPushCredentialRenewal");
-      expect(sent).toHaveLength(1);
-    } finally {
-      client.mockRestore();
-    }
+    const input = { pushId: start.pushId, runtimeId: f.runtimeId, renewalId: randomUUID() };
+    expect(await seed.db.transaction((tx) => prepareGitPushCredentialRenewal(tx, input))).toBe(
+      true,
+    );
+    await writer.db.delete(credentialAccounts).where(eq(credentialAccounts.id, "link"));
+    await sendGitPushCredentialRenewal(seed.db, input);
+    const reply = vi.mocked(sendRuntimeCommand).mock.calls.at(-1)?.[1];
+    expect(reply?.type).toBe("RefuseGitPushCredentialRenewal");
+    await signal(f, {
+      type: "GitPushFinished",
+      branch: "b1",
+      pushId: start.pushId,
+      error: "git command failed: git credential renewal refused",
+      errorClass: "transient",
+    });
+    expect(await loadGitPushRequest(writer.db, start.pushId)).toMatchObject({
+      state: "failed",
+      errorClass: "transient",
+    });
+    await runOwnerEffects(seed.db, [start.effectId]);
+    expect(
+      await writer.db.select().from(taskEffects).where(eq(taskEffects.id, start.effectId)),
+    ).toMatchObject([{ state: "pending", payload: { autoRetry: 1, retryOf: start.pushId } }]);
+    expect(sent).toHaveLength(1);
   });
 
   async function pinnedFixture(gitlab = false) {

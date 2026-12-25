@@ -1335,7 +1335,6 @@ async function prepareFirstStart(
       ? await resolveLinkedRepoWorkspaces(db, {
           hostProject: project,
           runtimeId: input.runtimeId,
-          actor: { userId: input.task.createdBy },
           signal: input.signal,
         })
       : [];

@@ -5,7 +5,8 @@
 #              log Start and reply
 #   immediate  a fresh identical banner and an empty composer in one repaint
 #   delayed    empty composer, then (after `release`) a fresh identical banner
-# Only signed_in writes to the session log; nothing paints a signed-out footer.
+# Every answer is also written to the session log; nothing paints a signed-out
+# footer.
 set -euo pipefail
 export LC_ALL=C
 mode=$1
@@ -21,6 +22,13 @@ wait_release() {
 }
 printf '\033[2J\033[H❯ old task\r\n%s\r\n' "$banner"
 composer_at 3
+# What Claude appends for a turn it answers with the sign-in banner.
+log_signed_out() {
+  local now
+  now=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)
+  printf '{"type":"user","timestamp":"%s","message":{"role":"user","content":"%s"}}\n' "$now" "$1" >> "$jsonl"
+  printf '{"type":"assistant","timestamp":"%s","isApiErrorMessage":true,"error":"authentication_failed","message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"Not logged in · Please run /login"}],"stop_reason":"stop_sequence","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}\n' "$now" >> "$jsonl"
+}
 typed=''
 while IFS= read -r -N 1 c; do
   if [[ "$c" == $'\r' || "$c" == $'\n' ]]; then
@@ -40,6 +48,7 @@ while IFS= read -r -N 1 c; do
       immediate)
         printf '\033[3;1H\033[J❯ %s\r\n%s\r\n' "$typed" "$banner"
         composer_at 5
+        log_signed_out "$typed"
         ;;
       delayed)
         printf '\033[3;1H\033[J❯ %s\r\n' "$typed"
@@ -47,6 +56,7 @@ while IFS= read -r -N 1 c; do
         wait_release
         printf '\033[4;1H\033[J%s\r\n' "$banner"
         composer_at 5
+        log_signed_out "$typed"
         ;;
     esac
     typed=''
