@@ -678,7 +678,7 @@ describe("goal_reached_publish PR creation", () => {
       expect(owner?.state).toBe("dead");
       expect(await db.select().from(gitPushRequests)).toHaveLength(1);
       expect(await pushFailureEvents(db, s.taskId)).toMatchObject([
-        { payload: { reason: publicFailureReason("permission_denied") } },
+        { payload: { reason: publicFailureReason("access_missing") } },
       ]);
     } finally {
       await destroyTestDatabase(pglite);

@@ -24,7 +24,7 @@ pub struct UsageWindow {
     pub resets_at: Option<DateTime<Utc>>,
 }
 
-/// All four possible windows. Each is `None` if the section was absent
+/// All three possible windows. Each is `None` if the section was absent
 /// from the rendered TUI (e.g. Opus-only typically not shown for Pro plans).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedUsage {
@@ -65,6 +65,9 @@ pub enum ExitReason {
     /// The opened panel stayed stable saying it has no limits for this
     /// sign-in, or that it could not load them.
     NoQuota,
+    /// The opened panel stayed quiet for [`UNRECOGNIZED_SETTLE`] with no
+    /// window this parser can read and no message that explains why.
+    Unrecognized,
 }
 
 /// What the `/usage` panel shows. Classified from screen chrome only; the
@@ -155,6 +158,7 @@ pub struct ProbeOutcome {
     elapsed_ms: u64,
     usage_sent: bool,
     saw_quota_label: bool,
+    usage_rows: usize,
     signed_out: bool,
     panel: UsagePanel,
     reader_end: Option<ReaderEnd>,
@@ -172,15 +176,16 @@ impl ProbeOutcome {
             }
             ExitReason::NoQuota => RuntimeFailureCause::AccessMissing,
             ExitReason::Timeout => RuntimeFailureCause::Timeout,
-            ExitReason::Stable | ExitReason::WriteFailed(_) | ExitReason::PtyClosed => {
-                RuntimeFailureCause::Unknown
-            }
+            ExitReason::Stable
+            | ExitReason::WriteFailed(_)
+            | ExitReason::PtyClosed
+            | ExitReason::Unrecognized => RuntimeFailureCause::Unknown,
         }
     }
 
     pub fn empty_diagnostic(&self) -> String {
         format!(
-            "Claude usage probe returned no parseable windows ({:?}, {}ms; /usage write={}, PTY reader={}, child={}, bytes={}, quota label seen={}, signed out={}, usage panel={}, teardown={})",
+            "Claude usage probe returned no parseable windows ({:?}, {}ms; /usage write={}, PTY reader={}, child={}, bytes={}, quota label seen={}, rows={}, signed out={}, usage panel={}, teardown={})",
             self.exit_reason, self.elapsed_ms,
             match self.exit_reason {
                 ExitReason::WriteFailed(_) => "failed",
@@ -193,7 +198,7 @@ impl ProbeOutcome {
                 Some(ReaderEnd::ReadError { kind, errno: None }) => format!("read error {kind:?}"),
                 None => "no end observed".to_string(),
             },
-            self.child_status, self.total_bytes, self.saw_quota_label,
+            self.child_status, self.total_bytes, self.saw_quota_label, self.usage_rows,
             self.signed_out, self.panel.label(), self.teardown.label(),
         )
     }
@@ -201,8 +206,14 @@ impl ProbeOutcome {
 
 #[derive(Default)]
 struct SampleCapture {
+    /// The fullest frame, for a probe that ends before the screen settles.
     best: ParsedUsage,
+    /// The reading of the latest frame, when that frame is complete.
+    current: Option<ParsedUsage>,
+    /// Diagnostic only: a known label was on some frame.
     saw_quota_label: bool,
+    /// Diagnostic only: the most `% used` rows any frame had.
+    usage_rows: usize,
     /// Sticky: opening the panel erases the footer that proved it.
     signed_out: bool,
     panel: UsagePanel,
@@ -220,21 +231,10 @@ impl SampleCapture {
             });
     }
 
-    /// A frame after `/usage`: record what the panel shows. Once opened, the
-    /// panel is never demoted to not opened.
-    fn observe_panel(&mut self, screen: &str) {
-        let panel = UsagePanel::classify(screen);
-        self.panel = match (panel, self.panel) {
-            (UsagePanel::NotOpened, UsagePanel::NotOpened) => UsagePanel::NotOpened,
-            (UsagePanel::NotOpened, _) => UsagePanel::Shown,
-            (panel, _) => panel,
-        };
-    }
-
     /// For a stable frame after `/usage`: positive evidence that no quota
     /// will come. Signed-out evidence wins over the panel's own message.
     fn verdict(&self) -> Option<ExitReason> {
-        if self.saw_quota_label || self.panel == UsagePanel::Loading {
+        if !self.best.is_empty() || self.panel == UsagePanel::Loading {
             return None;
         }
         if self.signed_out {
@@ -244,8 +244,58 @@ impl SampleCapture {
             .then_some(ExitReason::NoQuota)
     }
 
-    /// Retain a single frame, not a combination of windows from different renders.
+    /// The panel is open but nothing on it was readable.
+    fn unrecognized(&self) -> bool {
+        self.panel == UsagePanel::Shown && self.best.is_empty()
+    }
+
+    /// The screen has gone quiet. A complete frame on it is the answer, even
+    /// when an earlier frame showed more: that one was replaced. Returns
+    /// whether there was one.
+    fn settle(&mut self) -> bool {
+        let Some(reading) = self.current.take() else {
+            return false;
+        };
+        self.best = reading;
+        true
+    }
+
+    /// A frame after `/usage`: record what the panel shows and take a reading
+    /// from it. Returns whether the frame is a complete reading.
+    ///
+    /// Retains a single frame, not a combination of windows from different
+    /// renders. Rows beside a loading, failed or no-limits message are cached
+    /// or meaningless, so such a frame drops the reading.
     fn observe(&mut self, screen: &str) -> bool {
+        self.current = None;
+        let panel = UsagePanel::classify(screen);
+        // Once opened, the panel is never demoted to not opened.
+        self.panel = match (panel, self.panel) {
+            (UsagePanel::NotOpened, UsagePanel::NotOpened) => UsagePanel::NotOpened,
+            (UsagePanel::NotOpened, _) => UsagePanel::Shown,
+            (panel, _) => panel,
+        };
+        let lines: Vec<&str> = screen.lines().collect();
+        self.saw_quota_label |= lines.iter().any(|line| {
+            matches!(
+                row_label(line),
+                LABEL_FIVE_HOUR | LABEL_SEVEN_DAY | LABEL_SEVEN_DAY_SONNET
+            )
+        });
+        self.usage_rows = self.usage_rows.max(
+            lines
+                .iter()
+                .filter(|line| parse_pct_line(line).is_some())
+                .count(),
+        );
+        if matches!(
+            panel,
+            UsagePanel::Loading | UsagePanel::NoLimits | UsagePanel::LoadFailed
+        ) {
+            self.best = ParsedUsage::default();
+            return false;
+        }
+
         let parsed = parse_usage_screen(screen);
         let rank = |p: &ParsedUsage| {
             let windows = [&p.five_hour, &p.seven_day, &p.seven_day_sonnet]
@@ -257,17 +307,17 @@ impl SampleCapture {
             )
         };
         let (windows, resets) = rank(&parsed);
-        self.saw_quota_label |= windows > 0
-            || screen.lines().any(|line| {
-                matches!(
-                    line.trim(),
-                    LABEL_FIVE_HOUR | LABEL_SEVEN_DAY | LABEL_SEVEN_DAY_SONNET
-                )
-            });
         if windows > 0 && (windows, resets) >= rank(&self.best) {
-            self.best = parsed;
+            self.best = parsed.clone();
         }
-        windows == 3
+        // Which windows an account has varies, so a frame is complete when
+        // every row it shows, known or not, has its percentage.
+        let complete = windows > 0
+            && lines.iter().enumerate().all(|(at, line)| {
+                !line.trim().starts_with(ROW_PREFIX) || row_pct(&lines[at + 1..]).is_some()
+            });
+        self.current = complete.then_some(parsed);
+        complete
     }
 }
 
@@ -291,6 +341,10 @@ fn probe_args() -> Vec<String> {
 
 /// How long the REPL gets to come up before `/usage` is typed.
 const STARTUP_WAIT: Duration = Duration::from_secs(3);
+/// How long an opened panel with nothing readable stays quiet before the probe
+/// gives up on it. Longer than the stable threshold: Claude may still be about
+/// to draw the rows.
+const UNRECOGNIZED_SETTLE: Duration = Duration::from_secs(2);
 /// How long a child gets to exit on its own after closing the PTY, and after
 /// the double Ctrl-C.
 const EXIT_GRACE: Duration = Duration::from_secs(1);
@@ -372,7 +426,6 @@ async fn collect_probe(
     let mut last_screen = String::new();
     let mut total_bytes: usize = 0;
     let mut capture = SampleCapture::default();
-    let mut current_complete = false;
     let exit_reason;
 
     loop {
@@ -399,8 +452,7 @@ async fn collect_probe(
                 if cur != last_screen {
                     capture.observe_auth(&cur);
                     if sent_usage {
-                        current_complete = capture.observe(&cur);
-                        capture.observe_panel(&cur);
+                        capture.observe(&cur);
                     }
                     last_screen = cur;
                     last_change = Instant::now();
@@ -414,12 +466,16 @@ async fn collect_probe(
         }
 
         if sent_usage && last_change.elapsed() >= stable_threshold {
-            if current_complete {
+            if capture.settle() {
                 exit_reason = ExitReason::Stable;
                 break;
             }
             if let Some(reason) = capture.verdict() {
                 exit_reason = reason;
+                break;
+            }
+            if last_change.elapsed() >= UNRECOGNIZED_SETTLE && capture.unrecognized() {
+                exit_reason = ExitReason::Unrecognized;
                 break;
             }
         }
@@ -464,6 +520,7 @@ async fn collect_probe(
         reader_end,
         child_status,
         saw_quota_label: capture.saw_quota_label,
+        usage_rows: capture.usage_rows,
         signed_out: capture.signed_out,
         panel: capture.panel,
         teardown,
@@ -511,6 +568,13 @@ async fn teardown(session: &mut PtySession) -> Teardown {
 const LABEL_FIVE_HOUR: &str = "Current session";
 const LABEL_SEVEN_DAY: &str = "Current week (all models)";
 const LABEL_SEVEN_DAY_SONNET: &str = "Current week (Sonnet only)";
+/// How every window's label starts, including windows this parser ignores.
+const ROW_PREFIX: &str = "Current ";
+
+/// A row's label without the badge Claude may append (`Current session · 2x`).
+fn row_label(line: &str) -> &str {
+    line.trim().split(" · ").next().unwrap_or_default()
+}
 
 /// Parse a screen capture (post vt100, no ANSI) into the three windows.
 pub fn parse_usage_screen(screen: &str) -> ParsedUsage {
@@ -528,38 +592,31 @@ pub fn parse_usage_screen_at(screen: &str, now: DateTime<Utc>) -> ParsedUsage {
 }
 
 fn find_window(lines: &[&str], label: &str, now: DateTime<Utc>) -> Option<UsageWindow> {
-    let label_idx = lines.iter().position(|l| l.trim() == label)?;
-
-    let mut pct: Option<u8> = None;
-    let mut reset: Option<DateTime<Utc>> = None;
-
-    for line in lines.iter().skip(label_idx + 1) {
-        let t = line.trim();
-        if pct.is_none() {
-            if let Some(p) = parse_pct_line(t) {
-                pct = Some(p);
-            } else if is_section_break(t) {
-                return None;
-            }
-            continue;
-        }
-        if t.is_empty() {
-            continue;
-        }
-        let lower = t.to_lowercase();
-        if let Some(rest) = lower.strip_prefix("resets ") {
-            let canonical = format!("resets {rest}");
-            reset = claude_reset_parse::parse_reset_line_at(&canonical, now);
-            break;
-        }
-        // Anything else means the section ended without a Resets line.
-        break;
-    }
-
-    pct.map(|p| UsageWindow {
-        utilization_pct: p,
-        resets_at: reset,
+    let label_idx = lines.iter().position(|l| row_label(l) == label)?;
+    let below = &lines[label_idx + 1..];
+    let (pct_idx, utilization_pct) = row_pct(below)?;
+    // The first non-blank line after the bar is the reset, or the row has none.
+    let resets_at = below[pct_idx + 1..]
+        .iter()
+        .map(|line| line.trim().to_lowercase())
+        .find(|line| !line.is_empty())
+        .filter(|line| line.starts_with("resets "))
+        .and_then(|line| claude_reset_parse::parse_reset_line_at(&line, now));
+    Some(UsageWindow {
+        utilization_pct,
+        resets_at,
     })
+}
+
+/// The first percentage in `below`, the lines under a row's label, and its
+/// index. `None` when the section ends first.
+fn row_pct(below: &[&str]) -> Option<(usize, u8)> {
+    below
+        .iter()
+        .map(|line| line.trim())
+        .take_while(|line| parse_pct_line(line).is_some() || !is_section_break(line))
+        .enumerate()
+        .find_map(|(at, line)| Some((at, parse_pct_line(line)?)))
 }
 
 fn parse_pct_line(s: &str) -> Option<u8> {
@@ -580,7 +637,7 @@ fn parse_pct_line(s: &str) -> Option<u8> {
 }
 
 fn is_section_break(t: &str) -> bool {
-    t.starts_with("Current ")
+    t.starts_with(ROW_PREFIX)
         || t.starts_with("What's contributing")
         || t.starts_with("Status ")
         || t == "Session"
@@ -655,9 +712,10 @@ mod tests {
             capture.observe(first);
             if first == full {
                 // A later partial is not merged into the complete sample.
-                assert!(!capture.observe("Current session\n99% used"));
+                capture.observe("Current session\n99% used");
             }
             assert!(!capture.observe(""));
+            assert!(!capture.settle());
             assert_eq!(capture.best, parse_usage_screen(first));
         }
     }
@@ -814,11 +872,9 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
         );
     }
 
-    /// A real Claude 2.1.346 signed out: the footer before `/usage`, then the
-    /// Usage tab with no quota. Replayed frame by frame as the probe sees it.
-    #[test]
-    fn signed_out_recording_ends_with_signed_out_verdict() {
-        let cast = include_str!("../../tests/fixtures/claude_usage_signed_out/session.cast");
+    /// Feed a recording to a capture frame by frame, as the probe loop does.
+    /// `seen` gets every frame after `/usage` and whether it was complete.
+    fn replay_cast(cast: &str, mut seen: impl FnMut(&str, bool)) -> SampleCapture {
         let mut lines = cast.lines();
         let header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
         assert_eq!(
@@ -843,19 +899,206 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
                     let screen = parser.screen().contents();
                     capture.observe_auth(&screen);
                     if sent_usage {
-                        assert!(!capture.observe(&screen));
-                        capture.observe_panel(&screen);
+                        let complete = capture.observe(&screen);
+                        seen(&screen, complete);
                     }
                 }
                 other => panic!("unexpected event kind {other}"),
             }
         }
         assert!(sent_usage);
+        capture
+    }
+
+    /// A real Claude 2.1.346 signed out: the footer before `/usage`, then the
+    /// Usage tab with no quota.
+    #[test]
+    fn signed_out_recording_ends_with_signed_out_verdict() {
+        let capture = replay_cast(
+            include_str!("../../tests/fixtures/claude_usage_signed_out/session.cast"),
+            |_, complete| assert!(!complete),
+        );
         assert!(capture.signed_out);
         assert_eq!(capture.panel, UsagePanel::Shown);
         assert!(!capture.saw_quota_label);
         assert!(capture.best.is_empty());
         assert!(matches!(capture.verdict(), Some(ExitReason::SignedOut)));
+    }
+
+    /// A real Claude 2.1.358 signed in: rows with a `· 2x` badge, first cached
+    /// under `Refreshing usage…`, then current with a Fable row.
+    #[test]
+    fn badged_recording_is_read_once_the_refresh_is_over() {
+        let mut refreshing_frames = 0;
+        let mut complete_frames = 0;
+        let capture = replay_cast(
+            include_str!("../../tests/fixtures/claude_usage_badged/session.cast"),
+            |screen, complete| {
+                let refreshing = screen.contains("Refreshing usage");
+                refreshing_frames += usize::from(refreshing && screen.contains("18% used"));
+                complete_frames += usize::from(complete);
+                assert!(!(refreshing && complete), "{screen}");
+            },
+        );
+        assert!(refreshing_frames > 0 && complete_frames > 0);
+        let window = |window: &Option<UsageWindow>| {
+            let window = window.as_ref().unwrap();
+            assert!(window.resets_at.is_some());
+            window.utilization_pct
+        };
+        assert_eq!(window(&capture.best.five_hour), 18);
+        assert_eq!(window(&capture.best.seven_day), 5);
+        assert_eq!(capture.best.seven_day_sonnet, None);
+        assert_eq!(capture.usage_rows, 3);
+        assert!(capture.verdict().is_none());
+    }
+
+    /// Rows shown while Claude refreshes are cached: a refresh that fails must
+    /// not publish them, and one that succeeds is read afresh.
+    #[test]
+    fn cached_rows_are_never_a_reading() {
+        const TABS: &str = "  Settings  Status   Config   Usage   Stats";
+        let rows = |pct: u8| format!("{TABS}\n  Current session · 2x\n  {pct}% used\n");
+        let refreshing = format!("{}  Refreshing usage…", rows(34));
+        let failed = format!("{}  Couldn't load usage data · r to retry", rows(34));
+
+        let mut capture = SampleCapture::default();
+        assert!(!capture.observe(&refreshing));
+        assert!(capture.verdict().is_none());
+        // Claude may drop the line a frame before it draws the failure.
+        assert!(capture.observe(&rows(34)));
+        assert!(!capture.observe(&failed));
+        assert!(capture.best.is_empty());
+        assert!(matches!(capture.verdict(), Some(ExitReason::NoQuota)));
+        assert_eq!(capture.panel, UsagePanel::LoadFailed);
+
+        let mut capture = SampleCapture::default();
+        assert!(!capture.observe(&refreshing));
+        assert!(capture.observe(&rows(35)));
+        assert_eq!(capture.best.five_hour.unwrap().utilization_pct, 35);
+    }
+
+    /// Claude can redraw the cached rows without `Refreshing usage…` before it
+    /// draws the fresh ones. A fresh frame that shows less is still the answer.
+    #[test]
+    fn the_settled_frame_replaces_a_fuller_earlier_one() {
+        let cached =
+            "Current session\n34% used\nResets 1:20pm (UTC)\nCurrent week (all models)\n5% used";
+        let fresh = "Current session\n0% used";
+        let mut capture = SampleCapture::default();
+        assert!(!capture.observe(&format!("{cached}\nRefreshing usage…")));
+        assert!(capture.observe(cached));
+        assert!(capture.observe(fresh));
+        assert!(capture.settle());
+        assert_eq!(capture.best, parse_usage_screen(fresh));
+        assert_eq!(capture.best.five_hour.unwrap().utilization_pct, 0);
+    }
+
+    #[test]
+    fn a_frame_is_complete_when_every_row_has_its_percentage() {
+        for (screen, five_hour, seven_day, sonnet, complete) in [
+            ("Current session\n10% used", Some(10), None, None, true),
+            ("Current session · 2x\n10% used", Some(10), None, None, true),
+            (
+                "Current session · 2x\n10% used\nCurrent week (all models) · 2x\n20% used\nCurrent week (Sonnet only) · 2x\n30% used",
+                Some(10),
+                Some(20),
+                Some(30),
+                true,
+            ),
+            // An unknown row is not read as a known one, but it has to be drawn.
+            (
+                "Current session\n10% used\nCurrent week (Fable)\n20% used",
+                Some(10),
+                None,
+                None,
+                true,
+            ),
+            (
+                "Current session\n10% used\nCurrent week (Fable)",
+                Some(10),
+                None,
+                None,
+                false,
+            ),
+            (
+                "Current session\nCurrent week (all models)\n20% used",
+                None,
+                Some(20),
+                None,
+                false,
+            ),
+            ("Current week (Fable)\n20% used", None, None, None, false),
+            ("Current sessions\n20% used", None, None, None, false),
+        ] {
+            let mut capture = SampleCapture::default();
+            assert_eq!(capture.observe(screen), complete, "{screen}");
+            let pct = |window: &Option<UsageWindow>| window.as_ref().map(|w| w.utilization_pct);
+            assert_eq!(
+                (
+                    pct(&capture.best.five_hour),
+                    pct(&capture.best.seven_day),
+                    pct(&capture.best.seven_day_sonnet)
+                ),
+                (five_hour, seven_day, sonnet),
+                "{screen}"
+            );
+        }
+    }
+
+    /// An open panel whose rows this parser cannot read ends on its own
+    /// verdict with the child reaped, and the next probe reads a valid panel.
+    #[tokio::test]
+    async fn unrecognized_live_panel_ends_promptly_and_the_next_probe_recovers() {
+        const TABS: &str = "  Settings  Status   Config   Usage   Stats\\n";
+        let probe = |body: &str| {
+            let script = format!(
+                "trap '' INT; IFS= read -r cmd && [ \"$cmd\" = /usage ] || exit 1; printf '{TABS}{body}\\n'; exec sleep 30"
+            );
+            async move {
+                let (session, rx) = PtySession::spawn("/bin/sh", &["-c".into(), script], None, &[])
+                    .await
+                    .unwrap();
+                let pid =
+                    nix::unistd::Pid::from_raw(i32::try_from(session.child.id().unwrap()).unwrap());
+                let outcome = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    collect_probe(session, rx, Duration::ZERO),
+                )
+                .await
+                .expect("probe ends and tears down within its deadlines");
+                assert_eq!(outcome.teardown, Teardown::Killed);
+                assert_eq!(
+                    nix::sys::signal::kill(pid, None),
+                    Err(nix::errno::Errno::ESRCH),
+                    "the child is reaped"
+                );
+                outcome
+            }
+        };
+
+        let outcome = probe("  Weekly allowance SECRET\\n  42%% used").await;
+        let diagnostic = outcome.empty_diagnostic();
+        assert!(
+            matches!(outcome.exit_reason, ExitReason::Unrecognized),
+            "{diagnostic}"
+        );
+        assert!(outcome.parsed.is_empty());
+        assert_eq!(outcome.failure_cause(), RuntimeFailureCause::Unknown);
+        assert!(
+            diagnostic.contains("quota label seen=false, rows=1")
+                && diagnostic.contains("usage panel=shown")
+                && !diagnostic.contains("SECRET"),
+            "{diagnostic}"
+        );
+
+        let outcome = probe("  Current session\\n  42%% used").await;
+        assert!(
+            matches!(outcome.exit_reason, ExitReason::Stable),
+            "{}",
+            outcome.empty_diagnostic()
+        );
+        assert_eq!(outcome.parsed.five_hour.unwrap().utilization_pct, 42);
     }
 
     /// A signed-out child that opens the panel ends on the verdict, not the
@@ -867,7 +1110,7 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
             ("trap 'exit 0' INT", "sleep 30", Teardown::Exited),
         ] {
             let script = format!(
-                "{trap}; printf '  \\342\\217\\265\\342\\217\\265 bypass permissions on \\302\\267 Not logged in \\302\\267 Run /login\\n'; \
+                "{trap}; printf '────────\\n❯ \\n────────\\n  ⏵⏵ bypass permissions on · Not logged in · Run /login\\n'; \
                  IFS= read -r cmd && [ \"$cmd\" = /usage ] || exit 1; \
                  printf '  Settings  Status   Config   Usage   Stats\\n  Session\\n  Estimated cost: SECRET\\n'; {ending}"
             );
@@ -912,7 +1155,8 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
 
     #[test]
     fn panel_and_auth_evidence_decide_the_early_verdict() {
-        const FOOTER: &str = "  ⏵⏵ bypass permissions on · Not logged in · Run /login";
+        const FOOTER: &str =
+            "────────\n❯ \n────────\n  ⏵⏵ bypass permissions on · Not logged in · Run /login";
         const TABS: &str = "  Settings  Status   Config   Usage   Stats";
         let panel = |body: &str| format!("{TABS}\n  {body}");
         let loading = panel("Loading usage data…");
@@ -1001,7 +1245,6 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
             for frame in &after {
                 capture.observe_auth(frame);
                 capture.observe(frame);
-                capture.observe_panel(frame);
             }
             assert_eq!(capture.panel, expected_panel, "{after:?}");
             let verdict = capture.verdict();
@@ -1017,6 +1260,7 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
                 elapsed_ms: 0,
                 usage_sent: true,
                 saw_quota_label: capture.saw_quota_label,
+                usage_rows: capture.usage_rows,
                 signed_out: capture.signed_out,
                 panel: capture.panel,
                 reader_end: None,
@@ -1088,7 +1332,7 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
                 None,
                 "completed",
                 "no end observed",
-                "SECRET\n  ⏵⏵ bypass permissions on · Not logged in · Run /login",
+                "SECRET\n────────\n❯ \n────────\n  ⏵⏵ bypass permissions on · Not logged in · Run /login",
                 false,
                 RuntimeFailureCause::AccessMissing,
             ),
@@ -1106,7 +1350,6 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
             let mut capture = SampleCapture::default();
             capture.observe_auth(frame);
             capture.observe(frame);
-            capture.observe_panel(frame);
             assert!(capture.best.is_empty());
             let outcome = ProbeOutcome {
                 parsed: capture.best,
@@ -1115,6 +1358,7 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
                 elapsed_ms: 3900,
                 usage_sent: sent,
                 saw_quota_label: capture.saw_quota_label,
+                usage_rows: capture.usage_rows,
                 signed_out: capture.signed_out,
                 panel: capture.panel,
                 reader_end: reader,
@@ -1127,7 +1371,7 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
                 format!("{reason:?}"),
                 format!("/usage write={write}"),
                 format!("PTY reader={end}"),
-                format!("quota label seen={label}"),
+                format!("quota label seen={label}, rows=0"),
                 "child=still running".into(),
                 format!("signed out={}", matches!(reason, ExitReason::SignedOut)),
                 "usage panel=not opened".into(),

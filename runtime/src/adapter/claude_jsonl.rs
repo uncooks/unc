@@ -30,6 +30,8 @@ const FALLBACK_READ_INTERVAL: Duration = Duration::from_secs(1);
 /// with a sibling `agent-{id}.meta.json`. Per-subagent usage is folded into the
 /// cumulative `TokenUsageUpdate` signal emitted periodically by the tailer.
 pub struct ClaudeJsonlTailer {
+    /// Created for a resumed session.
+    resumed: bool,
     project_dir: PathBuf,
     session_file: Option<PathBuf>,
     file_offset: u64,
@@ -253,6 +255,7 @@ impl ClaudeJsonlTailer {
         );
 
         Self {
+            resumed: resume_session_id.is_some(),
             project_dir,
             session_file,
             file_offset,
@@ -573,14 +576,29 @@ impl ClaudeJsonlTailer {
                     if is_synthetic && is_quota_limit_banner(&text) {
                         out.push(TailerEntry::ErrorBanner {
                             error: quota_banner_error(&text, parsed.written_at),
+                            logged_at: parsed.written_at.map(Into::into),
                         });
                     } else if let Some(error) = is_synthetic
                         .then(|| credential_banner_error(&text, parsed.api_error.as_deref()))
                         .flatten()
                     {
-                        out.push(TailerEntry::ErrorBanner { error });
+                        out.push(TailerEntry::ErrorBanner {
+                            error,
+                            logged_at: parsed.written_at.map(Into::into),
+                        });
                     } else {
+                        // On a resumed session's screen such a line may be
+                        // repainted history, so the log has to report it.
+                        let error = (self.resumed && is_synthetic && parsed.api_error.is_some())
+                            .then(|| super::claude::human_gated_api_error(&text))
+                            .flatten();
                         out.push(TailerEntry::AgentMessage { text });
+                        if let Some(error) = error {
+                            out.push(TailerEntry::ErrorBanner {
+                                error,
+                                logged_at: parsed.written_at.map(Into::into),
+                            });
+                        }
                     }
                 }
             } else if is_main_user_tool_result_line(line) {
@@ -2220,6 +2238,7 @@ mod tests {
     fn make_tailer(project_dir: PathBuf, session_file: Option<PathBuf>) -> ClaudeJsonlTailer {
         let (tx, rx) = std::sync::mpsc::channel();
         ClaudeJsonlTailer {
+            resumed: false,
             project_dir,
             session_file,
             file_offset: 0,
@@ -2544,7 +2563,7 @@ mod tests {
         let banners: Vec<&crate::types::AgentError> = entries
             .iter()
             .filter_map(|e| match e {
-                TailerEntry::ErrorBanner { error } => Some(error),
+                TailerEntry::ErrorBanner { error, .. } => Some(error),
                 _ => None,
             })
             .collect();
@@ -2592,7 +2611,7 @@ mod tests {
             .flush()
             .into_iter()
             .filter_map(|e| match e {
-                TailerEntry::ErrorBanner { error } => Some(error.kind),
+                TailerEntry::ErrorBanner { error, .. } => Some(error.kind),
                 _ => None,
             })
             .collect();
@@ -2695,7 +2714,7 @@ mod tests {
         let errors: Vec<_> = entries
             .iter()
             .filter_map(|e| match e {
-                TailerEntry::ErrorBanner { error } => Some(error.clone()),
+                TailerEntry::ErrorBanner { error, .. } => Some(error.clone()),
                 _ => None,
             })
             .collect();
@@ -2712,6 +2731,59 @@ mod tests {
             errors[1].message.as_deref(),
             Some("Sign-in rejected by a future renderer")
         );
+    }
+
+    /// An `API Error:` line that waits for a person is reported as an error
+    /// next to its message, in a resumed session only. The lines are Claude
+    /// 2.1.358's; the last one is a model quoting the error.
+    #[test]
+    fn a_human_gated_api_error_is_reported_in_a_resumed_session() {
+        use crate::types::AgentErrorKind;
+        let context =
+            "API Error: 400 input length and `max_tokens` exceed context length: 190000 + 32000 > 200000";
+        let retryable = "API Error: 500 Internal server error.";
+        let tag = |line: String, error: &str| {
+            line.replacen(
+                r#"{"type":"assistant","#,
+                &format!(
+                    r#"{{"type":"assistant","timestamp":"2026-03-02T10:00:00.000Z","isApiErrorMessage":true,"error":"{error}","#
+                ),
+                1,
+            )
+        };
+        let log = [
+            tag(synthetic_line(context), "unknown"),
+            tag(synthetic_line(retryable), "server_error"),
+            synthetic_line(context).replace("<synthetic>", "claude-opus-4-1"),
+        ]
+        .join("\n");
+        let logged_at: std::time::SystemTime =
+            chrono::DateTime::parse_from_rfc3339("2026-03-02T10:00:00Z")
+                .unwrap()
+                .into();
+        for resumed in [true, false] {
+            let dir = tempdir().unwrap();
+            let session_file = dir.path().join("session.jsonl");
+            fs::write(&session_file, format!("{log}\n")).unwrap();
+            let mut tailer = make_tailer(dir.path().to_path_buf(), Some(session_file));
+            tailer.resumed = resumed;
+            let seen: Vec<_> = tailer
+                .flush()
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    TailerEntry::AgentMessage { text } => Some(Ok(text)),
+                    TailerEntry::ErrorBanner { error, logged_at } => {
+                        Some(Err((error.kind, logged_at)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let mut expected = vec![Ok(context.into()), Ok(retryable.into()), Ok(context.into())];
+            if resumed {
+                expected.insert(1, Err((AgentErrorKind::ContextExhausted, Some(logged_at))));
+            }
+            assert_eq!(seen, expected, "resumed={resumed}");
+        }
     }
 
     fn synthetic_line(text: &str) -> String {
@@ -4840,6 +4912,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         // created_at is in the future relative to the file — should be ignored
         let mut tailer = ClaudeJsonlTailer {
+            resumed: false,
             project_dir: session_dir.clone(),
             session_file: None,
             file_offset: 0,

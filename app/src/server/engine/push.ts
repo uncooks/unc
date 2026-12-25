@@ -254,14 +254,11 @@ export async function pushCoordinatorWithSshKey(
 }
 
 /**
- * Side-effects that follow a successful push to origin: insert the
- * `branch-pushed` artifact, append the matching ArtifactCreated event, and
- * (idempotently) create the project's PR if none exists yet. A PR failure
- * throws after the push and its artifact are recorded, so the caller retries
- * the whole call.
+ * Record a push that landed on origin: insert the `branch-pushed` artifact and
+ * append the matching ArtifactCreated event.
  *
  * Every settled successful push reaches this function through
- * `applyGitPushOutcome`. The reached effect owns PR creation for a goal.
+ * `applyGitPushOutcome`, which opens the pull request afterwards.
  */
 export async function recordSuccessfulPush(
   db: AppDb,
@@ -275,10 +272,7 @@ export async function recordSuccessfulPush(
     ssh?: true;
     /** Repository identity frozen by the succeeded push, never a refreshed project. */
     publicationRepository: SourceRepositoryIdentity;
-    /**
-     * The push's owner check. It runs locked inside the artifact transaction,
-     * and again before the PR is created and recorded.
-     */
+    /** The push's owner check. It runs locked inside the artifact transaction. */
     stillOwned: (tx: AppDbOrTx) => Promise<boolean>;
   },
 ): Promise<"recorded" | "not-owned"> {

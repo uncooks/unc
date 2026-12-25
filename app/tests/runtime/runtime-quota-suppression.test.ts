@@ -10,13 +10,15 @@ import {
   identifiedRuntimeSignal,
   TEST_STREAM_EPOCH,
   testSignalContext,
+  testSignalId,
 } from "../helpers/runtime-signal";
 /** Quota markers keep retry ownership across Idle. Project policy controls recovery. */
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
   agents,
+  events,
   members,
   pendingAgentInputs,
   projects,
@@ -278,6 +280,45 @@ describe("retry-owned idle suppression", () => {
       const row = (await db.select().from(agents).where(eq(agents.id, workerAgentId)))[0];
       expect(row?.state).toBe("errored");
       expect(sendInputCommand).not.toHaveBeenCalled();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("keeps a signed-out agent errored when the runtime then reports idle", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { runtimeId } = await createCapacityRuntime(db, crypto.randomUUID());
+      const { workerAgentId } = await seedWorkflowWithTwoAgents(db, {
+        workerRuntimeId: runtimeId,
+        coordinatorRuntimeId: runtimeId,
+      });
+      const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+      await handleRuntimeSignal(
+        identifiedRuntimeSignal({
+          type: "AgentStateChanged",
+          agentId: String(workerAgentId),
+          state: { newState: "errored", errorType: "auth_failure" },
+        }),
+        fakeCtx(runtimeId),
+      );
+      await handleRuntimeSignal(idleSignal(workerAgentId), {
+        ...fakeCtx(runtimeId),
+        signalId: testSignalId(2),
+      });
+      await flushBackgroundWork();
+
+      const [row] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      expect(row).toMatchObject({ state: "errored", lastErrorKind: "auth_failure" });
+      const stored = await db
+        .select()
+        .from(events)
+        .where(and(eq(events.agentId, workerAgentId), eq(events.eventType, "AgentStateChanged")));
+      expect(
+        stored.map((event) =>
+          event.payload.type === "AgentStateChanged" ? event.payload.state.newState : null,
+        ),
+      ).toEqual(["errored"]);
     } finally {
       await destroyTestDatabase(pglite);
     }

@@ -766,7 +766,8 @@ async fn continue_behind_replayed_banner(
     let status_before = status.borrow().state.clone();
 
     let mut after = Vec::new();
-    if answer != ResumeAnswer::Immediate {
+    // The log line of an immediate answer may be read before the barrier.
+    if answer != ResumeAnswer::Immediate || auth_failures(&before) == 0 {
         std::fs::write(dir.path().join("release"), b"release").unwrap();
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
@@ -779,9 +780,10 @@ async fn continue_behind_replayed_banner(
                         },
                         ResumeAnswer::SignedIn,
                     ) => triggering_event_id.as_deref() == Some("continue-event"),
-                    (Signal::AgentStateChanged { new_state, .. }, ResumeAnswer::Delayed) => {
-                        is_auth_failure(new_state)
-                    }
+                    (
+                        Signal::AgentStateChanged { new_state, .. },
+                        ResumeAnswer::Immediate | ResumeAnswer::Delayed,
+                    ) => is_auth_failure(new_state),
                     _ => false,
                 };
                 after.push(signal);
@@ -863,19 +865,23 @@ async fn a_resumed_continue_behind_a_replayed_banner_publishes_no_error() {
 }
 
 /// Still signed out, answered in the very repaint that empties the composer,
-/// with no footer and no session log: the write is already on record, so the
-/// fresh banner is live and published.
+/// with no footer: the session log reports the failure, so it is published,
+/// exactly once.
 #[tokio::test]
 async fn a_resumed_continue_answered_at_once_by_a_sign_in_banner_publishes_it() {
-    let (before, status_before, _, _) =
+    let (before, _, after, status_after) =
         continue_behind_replayed_banner(ResumeAnswer::Immediate).await;
-    assert_eq!(auth_failures(&before), 1, "{before:?}");
-    assert!(is_auth_failure(&status_before), "{status_before:?}");
+    assert_eq!(
+        auth_failures(&before) + auth_failures(&after),
+        1,
+        "{before:?} {after:?}"
+    );
+    assert!(is_auth_failure(&status_after), "{status_after:?}");
 }
 
 /// Still signed out, answered after the empty composer confirmed Enter with an
-/// identical banner and no new transition, no footer, and no session log: it
-/// is published once it is live, exactly once.
+/// identical banner and no footer: the session log reports the failure, so it
+/// is published, exactly once.
 #[tokio::test]
 async fn a_resumed_continue_answered_later_by_a_sign_in_banner_publishes_it_once() {
     let (before, status_before, after, status_after) =

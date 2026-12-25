@@ -48,8 +48,10 @@ mod tests {
 
     #[test]
     fn abort_is_distinguishable_from_kill() {
+        // No core: it would replace a crashed test's own in this directory
+        // (scripts/with-crash-reports.sh).
         let status = Command::new("sh")
-            .args(["-c", "kill -ABRT $$"])
+            .args(["-c", "ulimit -c 0; kill -ABRT $$"])
             .status()
             .unwrap();
         let (_, signal) = exit_code_and_signal(&status);

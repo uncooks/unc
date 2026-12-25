@@ -37,7 +37,6 @@ import {
   GithubAppTokenRefusedError,
   ProjectRepositoryMismatchError,
 } from "@/server/git/errors";
-import type { GitActor } from "@/server/git/credentials";
 import { isRepoNotReadyError } from "@/server/git/repo-not-ready";
 import {
   executionGitRepository,
@@ -250,7 +249,7 @@ async function recordFetchNotice(
 async function fetchTarget(
   db: AppDb,
   target: Awaited<ReturnType<typeof prepare>>,
-  opts: { actor: GitActor; requestId: string; branch?: string; deferReconcile?: boolean },
+  opts: { requestId: string; branch?: string; deferReconcile?: boolean },
 ) {
   const { selected, repository, runtime, witness } = target;
   const lockOwners = gitSyncOwnerPolicy.bind(witness);
@@ -260,12 +259,7 @@ async function fetchTarget(
       repository,
       deferReconcile: opts.deferReconcile,
     };
-    const credential = await prepareExecutionFetchCredential(
-      db,
-      selected,
-      opts.actor,
-      repository.repoUrl,
-    );
+    const credential = await prepareExecutionFetchCredential(db, selected, repository.repoUrl);
     const ack = await sendPinnedTaskFetchRepo(
       db,
       runtime,
@@ -308,7 +302,6 @@ export async function requestGitFetch(
   const requestId = opts.requestId ?? crypto.randomUUID();
   const target = await prepare(db, opts.project, opts.task, opts.userId ?? null, requestId);
   const { warning } = await fetchTarget(db, target, {
-    actor: opts.userId ? { userId: opts.userId } : null,
     requestId,
   });
   if (warning) await recordFetchNotice(db, target, requestId, "git_setup", warning.cause);
@@ -418,7 +411,6 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
   const fetched = localGoal
     ? undefined
     : await fetchTarget(db, target, {
-        actor: { userId },
         requestId,
         branch: normalizedBranch,
         deferReconcile: true,

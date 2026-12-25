@@ -1355,6 +1355,10 @@ impl Adapter for ClaudeAdapter {
             resume_session_id,
         )))
     }
+
+    fn session_log_reports_human_gated_errors(&self) -> bool {
+        true
+    }
 }
 
 /// Claude Code TUI screen parser.
@@ -1382,6 +1386,11 @@ pub const RESPONSE_MARKER_CHARS: &[char] = &[
     '◉',  // U+25C9 FISHEYE
     '•',  // U+2022 BULLET
 ];
+
+/// Glyph Claude Code draws in front of its own notices and API errors
+/// (`∷ API Error: 529 …`, `∷ Switched to Opus …`), U+2237. Not a response
+/// marker: a notice is neither an answer nor a sign of work.
+const NOTICE_MARKER: char = '∷';
 
 pub fn is_response_marker_char(c: char) -> bool {
     RESPONSE_MARKER_CHARS.contains(&c)
@@ -1530,6 +1539,13 @@ fn api_error_frame(body_lower: &str) -> AgentError {
     }
 }
 
+/// An `API Error:` text from the session log that waits for a person.
+pub(super) fn human_gated_api_error(text: &str) -> Option<AgentError> {
+    is_api_error_banner_body(text)
+        .then(|| api_error_frame(&text.trim_start().to_lowercase()))
+        .filter(|error| error.kind.awaits_human())
+}
+
 /// Status beats prose, as everywhere else in the shared classifier.
 fn api_error_frame_kind(body_lower: &str) -> AgentErrorKind {
     let mut evidence = Vec::with_capacity(2);
@@ -1561,7 +1577,8 @@ fn api_error_frame_status(body_lower: &str) -> Option<u16> {
 /// its lowercased body (the text after the response marker). See
 /// [`is_api_error_banner_body`].
 fn bullet_api_error_body(line: &str) -> Option<String> {
-    let rest = strip_response_marker(line.trim())?;
+    let line = line.trim();
+    let rest = strip_response_marker(line).or_else(|| line.strip_prefix(NOTICE_MARKER))?;
     let body = rest.trim_start().to_lowercase();
     is_api_error_banner_body(&body).then_some(body)
 }
@@ -2012,10 +2029,31 @@ fn detect_right_panel_column(screen: &vt100::Screen) -> Option<u16> {
     Some(gutter)
 }
 
+/// Rows of the live composer: its two rules and the prompt row between them.
+struct ComposerBox {
+    upper: usize,
+    prompt: usize,
+    lower: usize,
+}
+
 impl ClaudeScreenParser {
     fn is_separator(line: &str) -> bool {
         let t = line.trim();
         t.len() >= 6 && t.chars().all(|c| c == '─' || c == '━')
+    }
+
+    /// The last two rules on screen, when a prompt row is between them.
+    fn composer_box(lines: &[&str]) -> Option<ComposerBox> {
+        let mut rules = (0..lines.len())
+            .rev()
+            .filter(|&at| Self::is_separator(lines[at]));
+        let (lower, upper) = (rules.next()?, rules.next()?);
+        let prompt = (upper + 1..lower).find(|&at| Self::starts_with_prompt(lines[at].trim()))?;
+        Some(ComposerBox {
+            upper,
+            prompt,
+            lower,
+        })
     }
 
     /// Whether a line is UI noise (spinner, thinking status) rather than
@@ -2035,7 +2073,11 @@ impl ClaudeScreenParser {
             Some(c) => c,
             None => return false,
         };
-        if first.is_alphanumeric() || is_response_marker_char(first) || first == '⎿' || first == '('
+        if first.is_alphanumeric()
+            || is_response_marker_char(first)
+            || first == NOTICE_MARKER
+            || first == '⎿'
+            || first == '('
         {
             return false;
         }
@@ -2706,6 +2748,7 @@ impl ClaudeScreenParser {
             let trimmed = lines[next].trim();
             if trimmed.is_empty()
                 || strip_response_marker(trimmed).is_some()
+                || trimmed.starts_with(NOTICE_MARKER)
                 || trimmed.starts_with('⎿')
                 || trimmed.starts_with('⏵')
                 || Self::starts_with_prompt(trimmed)
@@ -3564,6 +3607,7 @@ impl ScreenParser for ClaudeScreenParser {
                     continue;
                 }
                 if trimmed.starts_with('⎿')
+                    || trimmed.starts_with(NOTICE_MARKER)
                     || Self::is_separator(trimmed)
                     || Self::starts_with_prompt(trimmed)
                     || trimmed.starts_with('⏵')
@@ -3768,19 +3812,24 @@ impl ScreenParser for ClaudeScreenParser {
     }
 
     fn live_auth_footer(&self, screen: &str) -> bool {
-        // The footer sits on its own line above the composer on narrow
-        // terminals and shares the `⏵⏵ bypass permissions` line on wide ones,
-        // so match the line end. A copy behind a tool result, a response
-        // marker or a prompt echo is conversation, not chrome.
-        screen.lines().any(|line| {
-            let trimmed = line.trim();
-            !trimmed.starts_with('⎿')
-                && !trimmed.starts_with(PROMPT_CHAR)
-                && strip_response_marker(trimmed).is_none()
-                && trimmed
+        // Claude writes the footer in one of two places: at the end of the row
+        // directly above the composer box, which it keeps for notices, or of
+        // the status line below the box. Everything else is conversation or a
+        // draft, which may quote the footer on a row of its own.
+        let lines: Vec<&str> = screen.lines().collect();
+        let Some(composer) = Self::composer_box(&lines) else {
+            return false;
+        };
+        let notice_row = composer.upper.checked_sub(1);
+        notice_row
+            .into_iter()
+            .chain(composer.lower + 1..lines.len())
+            .any(|at| {
+                lines[at]
+                    .trim()
                     .to_lowercase()
                     .ends_with("not logged in · run /login")
-        })
+            })
     }
 
     fn has_live_error_banner(&self, content: &str) -> bool {
@@ -3812,29 +3861,16 @@ impl ScreenParser for ClaudeScreenParser {
     fn composer_state(&self, screen: &vt100::Screen) -> ComposerState {
         let sanitized = self.sanitize_screen(screen);
         let lines: Vec<&str> = sanitized.lines().collect();
-        let separators: Vec<usize> = lines
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| Self::is_separator(line.trim()))
-            .map(|(index, _)| index)
-            .collect();
-        let Some((&lower, preceding)) = separators.split_last() else {
-            return ComposerState::Absent;
-        };
-        let Some(&upper) = preceding.last() else {
-            return ComposerState::Absent;
-        };
-        if lower <= upper + 1 {
-            return ComposerState::Absent;
-        }
-
-        let composer = &lines[upper + 1..lower];
-        let Some(prompt_offset) = composer
-            .iter()
-            .position(|line| Self::starts_with_prompt(line.trim()))
+        let Some(ComposerBox {
+            upper,
+            prompt: first_row,
+            lower,
+        }) = Self::composer_box(&lines)
         else {
             return ComposerState::Absent;
         };
+        let composer = &lines[upper + 1..lower];
+        let prompt_offset = first_row - upper - 1;
         let prompt = composer[prompt_offset].trim();
         let Some(first) = prompt.strip_prefix(PROMPT_CHAR) else {
             return ComposerState::Absent;
@@ -3852,7 +3888,6 @@ impl ScreenParser for ClaudeScreenParser {
         }
         // Screen rows for the lines kept below, in the same order, so the
         // geometry can be measured on the cells the text came from.
-        let first_row = upper + 1 + prompt_offset;
         let mut parts = vec![first.trim()];
         let mut rows = vec![first_row as u16];
         for (offset, line) in composer[prompt_offset + 1..].iter().enumerate() {
@@ -5535,11 +5570,21 @@ mod tests {
     #[test]
     fn live_auth_footer_matches_chrome_not_conversation() {
         let parser = ClaudeScreenParser;
-        for chrome in [
-            "Not logged in · Run /login",
-            "  ⏵⏵ bypass permissions on (shift+tab to cycle)                    Not logged in · Run /login",
+        let rule = "─".repeat(60);
+        let screen = |history: &str, notice: &str, draft: &str, status: &str| {
+            format!("{history}\n{notice}\n{rule}\n❯ {draft}\n{rule}\n{status}\n")
+        };
+        const STATUS: &str = "  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+        for (notice, status) in [
+            ("          Not logged in · Run /login", STATUS),
+            ("          Not logged in · run /login", STATUS),
+            (
+                "",
+                "  ⏵⏵ bypass permissions on (shift+tab to cycle)                    Not logged in · Run /login",
+            ),
         ] {
-            assert!(parser.live_auth_footer(&format!("history\n{chrome}\n")), "{chrome}");
+            let screen = screen("history", notice, "", status);
+            assert!(parser.live_auth_footer(&screen), "{screen}");
         }
         for copy in [
             "  ⎿  Not logged in · Run /login",
@@ -5548,12 +5593,22 @@ mod tests {
             "❯ Not logged in · Run /login",
             "  ⎿  Not logged in · Please run /login",
             "Authentication error · Try again",
+            // The second row of a prompt that quotes the footer.
+            "❯ The terminal says\n  Not logged in · Run /login",
+            "  ⏵⏵ bypass permissions on · Not logged in · Run /login",
         ] {
-            assert!(
-                !parser.live_auth_footer(&format!("history\n{copy}\n")),
-                "{copy}"
-            );
+            let answered = format!("{copy}\n  ⎿  Not logged in · Please run /login");
+            for screen in [
+                screen(copy, "", "", STATUS),
+                screen(&answered, "", "", STATUS),
+                // Without a composer there is no chrome to read.
+                format!("history\n{copy}\n"),
+            ] {
+                assert!(!parser.live_auth_footer(&screen), "{screen}");
+            }
         }
+        let draft = "The terminal says\n  Not logged in · Run /login";
+        assert!(!parser.live_auth_footer(&screen("history", "", draft, STATUS)));
     }
 
     #[test]
@@ -5926,6 +5981,32 @@ mod tests {
         assert_eq!(
             parser.classify_error("● I hit an API error earlier but recovered"),
             None,
+        );
+    }
+
+    /// Claude's own notices share the `∷` marker with its API errors. They are
+    /// neither errors nor answers nor work, and they do not end an error above.
+    #[test]
+    fn a_notice_is_neither_error_nor_message_nor_spinner() {
+        let parser = ClaudeScreenParser;
+        let notice = "∷ Switched to Opus 5.6 for this session…";
+        assert_eq!(parser.classify_error(notice), None);
+        assert!(!ClaudeScreenParser::is_spinner_noise(notice));
+        assert!(parser.extract_responses(notice).is_empty());
+        let bar = "─".repeat(40);
+        assert!(parser.is_idle(&format!("{notice}\n\n{bar}\n❯ \n{bar}\n")));
+        assert_eq!(
+            parser.extract_responses(&format!("● The answer.\n{notice}\n")),
+            vec!["The answer.".to_string()],
+            "a notice is not appended to the answer above it"
+        );
+        let below_error = format!("∷ API Error: 402 Payment required\n\n{notice}\n\n❯ \n");
+        assert!(!parser.error_banner_is_stale(&below_error));
+        assert_eq!(
+            parser
+                .classify_error("∷ API Error: 402 Payment required")
+                .map(|e| e.kind),
+            Some(AgentErrorKind::InsufficientCredits)
         );
     }
 

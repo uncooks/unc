@@ -554,14 +554,6 @@ export async function prepareRecordedEffectExternalOperation(
     throw error;
   }
 }
-/** Gate a command sealed for a recorded credential by that credential's own cause key. */
-export function prepareFrozenEffectExternalOperation(
-  operation: string,
-  identity: CredentialIdentity | null | undefined,
-): Promise<ExternalAdmission | null> {
-  if (!identity) return Promise.resolve(null);
-  return prepareEffectExternalOperation(operation, identity.key, undefined, { recordedKey: true });
-}
 /** Preflight before credential preparation and runtime resolution, including repository-ID repair. */
 export async function assertEffectExternalOperation(operation: string): Promise<void> {
   const admission = await prepareEffectExternalOperation(operation);

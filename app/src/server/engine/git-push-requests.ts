@@ -49,10 +49,9 @@ import {
   isTaskExecutionPausedError,
   TaskExecutionPausedBeforeDispatchError,
 } from "@/server/runtime/command-errors";
-import { credentialKeyFor, unlinkBlockedWork } from "@/server/external-failure/cause";
+import { unlinkBlockedWork } from "@/server/external-failure/cause";
 import {
   prepareEffectExternalOperation,
-  prepareFrozenEffectExternalOperation,
   externalEffectTracksOperation,
 } from "@/server/task-state/effects/external";
 import { externalEffectRecordedBlockedSql } from "@/server/task-state/effects/external-selection";
@@ -377,17 +376,12 @@ function pushAnchor(row: GitPushRequestRow, task: TaskRow) {
   return { ...a, remoteId: task.remoteId };
 }
 
-async function lockWriterChoice(
-  tx: AppDbOrTx,
-  row: GitPushRequestRow,
-  anchor: RemoteAnchor,
-  linkId?: string,
-) {
+/** Only a command frozen with a linked account depends on its actor's current link. */
+async function lockWriterChoice(tx: AppDbOrTx, row: GitPushRequestRow, anchor: RemoteAnchor) {
+  const linkId = row.credentialUserFence?.linkId;
+  if (!linkId) return;
   const actorId = pinnedFence(row)?.actorId;
-  if (!actorId) {
-    if (linkId) throw new CoverageChangedError();
-    return;
-  }
+  if (!actorId) throw new CoverageChangedError();
   const [actor] = await tx
     .select({ id: users.id })
     .from(users)
@@ -910,8 +904,12 @@ function effectiveCredentialPrincipal(row: GitPushRequestRow) {
   return row.renewalCredentialPrincipal ?? row.credentialPrincipal;
 }
 
-function effectiveUserFence(row: GitPushRequestRow) {
-  return row.renewalCommand ? row.renewalCredentialUserFence : row.credentialUserFence;
+/**
+ * A retry keeps the writer of the failed push. Linked accounts never write new pushes, so
+ * the project's credential succeeds a linked writer.
+ */
+function continuesWriter(prior: CredentialIdentity | null, next: CredentialIdentity | null) {
+  return prior?.key.startsWith("user:") === true || isDeepStrictEqual(prior, next);
 }
 
 /**
@@ -949,8 +947,6 @@ async function automationOnlyPush(db: AppDbOrTx, row: GitPushRequestRow): Promis
     .limit(1);
   return consumed !== undefined;
 }
-
-const NO_LINK_FALLBACK = "linked account removed, no fallback credential";
 
 export type CodeTargetPushRefusal = "code_target_repository_mismatch" | "code_target_push_blocked";
 
@@ -1394,7 +1390,8 @@ const unsentCredentialCauses = [
 type UnsentCredentialCause = (typeof unsentCredentialCauses)[number];
 
 function unsentCredentialRefusal(error: Error): UnsentCredentialCause | null {
-  if (error instanceof RepoNotReadyError) return "access_missing";
+  if (error instanceof RepoNotReadyError || error instanceof CoverageChangedError)
+    return "access_missing";
   if (error instanceof GithubAppTokenRefusedError) return "permission_denied";
   if (error instanceof PushCredentialMismatchError) return "credential_mismatch";
   return null;
@@ -1659,22 +1656,6 @@ async function driveGitPushInner(
   if (options.credential.kind === "token" && row.command === null && row.sendAttempts > 0)
     return row;
   const anchor = pushAnchor(row, task);
-  const automationOnly = !pin && (await automationOnlyPush(db, row));
-  const [rejected] = row.credentialReissueOf
-    ? await db
-        .select()
-        .from(gitPushRequests)
-        .where(eq(gitPushRequests.id, row.credentialReissueOf))
-        .limit(1)
-    : [];
-  const fresh = !automationOnly && row.credentialReissueOf !== null;
-  const request = {
-    projectId: row.projectId,
-    op: "push" as const,
-    actor: automationOnly ? null : gitPushActor(row, task),
-    fresh,
-    rejectedUserCredential: rejected ? (effectiveUserFence(rejected) ?? undefined) : undefined,
-  };
   const prepared = await (async () => {
     if (options.credential.kind !== "token" || row.command !== null) return { credential: null };
     try {
@@ -1684,16 +1665,13 @@ async function driveGitPushInner(
         db,
         { accountId: project.accountId, projectId: row.projectId, remoteId: task.remoteId },
         "push",
-        request.actor,
       );
       if (!isDeepStrictEqual(anchor, { ...prepared.anchor, defaultBranch: row.defaultBranch }))
         throw new CoverageChangedError();
       return { credential: prepared.credential };
     } catch (error) {
       if (!(error instanceof Error) || isLockContention(error)) throw error;
-      const refusal =
-        unsentCredentialRefusal(error) ??
-        (pin && error instanceof CoverageChangedError ? "permission_denied" : null);
+      const refusal = unsentCredentialRefusal(error);
       if (refusal) {
         await settleUnsentCredentialRefusal(db, row, refusal);
         return { refused: true } as const;
@@ -1714,15 +1692,6 @@ async function driveGitPushInner(
   })();
   if (prepared.refused) return loadGitPushRequest(db, pushId);
   const candidateCredential = prepared.credential;
-  if (
-    options.credential.kind === "token" &&
-    row.command === null &&
-    automationOnly &&
-    !candidateCredential
-  ) {
-    await failRow(db, row.id, NO_LINK_FALLBACK, "credential_reissue_exhausted");
-    return loadGitPushRequest(db, pushId);
-  }
   const preparedBinding = await (async () => {
     try {
       if (candidateCredential)
@@ -1790,18 +1759,14 @@ async function driveGitPushInner(
     await setRowState(db, row, ["dispatching"], "awaiting_result");
     return loadGitPushRequest(db, pushId);
   }
-  const frozenIdentity = frozen && row.sendAttempts === 0 ? row.credentialIdentity : null;
-  const candidateKey =
-    candidateCredential?.authority || candidateCredential?.userFence
-      ? credentialKeyFor(candidateCredential)
-      : undefined;
   const pinnedIdentity = pin
     ? (resolvedCredentialIdentity(candidateCredential) ?? row.credentialIdentity)
     : null;
   if (pin && !pinnedIdentity) throw new CoverageChangedError();
   let repairedWriter = false;
   if (pin && row.ownerEffectId && !row.command) {
-    // A retry is still the same writer's operation, including the grant behind a linked probe.
+    // A retry keeps the failed push's actor, checkout, connection and credential identity.
+    // The project's credential may also follow a linked writer.
     const [prior] = await db
       .select()
       .from(gitPushRequests)
@@ -1828,7 +1793,7 @@ async function driveGitPushInner(
         throw new CoverageChangedError();
       if (
         !isDeepStrictEqual(witness.generation, pin.generation) ||
-        !isDeepStrictEqual(prior.credentialIdentity, pinnedIdentity)
+        !continuesWriter(prior.credentialIdentity, pinnedIdentity)
       ) {
         repairedWriter = !!anchor && (await repairedPublicationWriterAuthorized(db, row, pin));
         if (!repairedWriter) throw new CoverageChangedError();
@@ -1841,16 +1806,7 @@ async function driveGitPushInner(
         pinnedPushId: row.id,
         fingerprint: pinnedIdentity.fingerprint,
       })
-    : candidateKey
-      ? await prepareEffectExternalOperation(
-          "push",
-          candidateKey,
-          candidateCredential ?? undefined,
-          {
-            fresh,
-          },
-        )
-      : await prepareFrozenEffectExternalOperation("push", frozenIdentity);
+    : null;
   if (externalAdmission?.blocked) {
     const refused = await settleGitPush(db, {
       pushId: row.id,
@@ -1945,12 +1901,7 @@ async function driveGitPushInner(
       const expectedProbe = preparedProbe ?? row.command?.probeAuthority;
       if (anchor) {
         await lockRemoteCoverage(tx, anchor.accountId, { nonWaiting: true });
-        await lockWriterChoice(
-          tx,
-          row,
-          anchor,
-          (row.command ? row.credentialUserFence : candidateCredential?.userFence)?.linkId,
-        );
+        await lockWriterChoice(tx, row, anchor);
         await lockProjectRow(tx, row.projectId, "no key update", { nonWaiting: true });
         if (
           !(await gitPushOwnerMatches(tx, row, true, {
@@ -2028,7 +1979,7 @@ async function driveGitPushInner(
         if (
           prior &&
           (!grant ||
-            !isDeepStrictEqual(prior.identity, pinnedIdentity) ||
+            !continuesWriter(prior.identity, pinnedIdentity) ||
             !isDeepStrictEqual({ ...grant, defaultBranch: current.defaultBranch }, pin.generation))
         )
           throw new CoverageChangedError();
@@ -4457,7 +4408,7 @@ async function resolveGitPushRenewal(
   return db
     .transaction(async (tx) => {
       await lockRemoteCoverage(tx, anchor.accountId, { nonWaiting: true });
-      await lockWriterChoice(tx, row, anchor, row.credentialUserFence?.linkId);
+      await lockWriterChoice(tx, row, anchor);
       await lockProjectRow(tx, row.projectId, "no key update", { nonWaiting: true });
       await finishRemoteFence(tx, anchor, undefined, "read", { branchIndependent: true });
       await assertUserCredentialFence(tx, credential.principal, credential.userFence);
@@ -4813,7 +4764,7 @@ async function assertPinnedSendOwner(
   if (!anchor || row.linkChangePending || !row.command?.pinned) throw new CoverageChangedError();
   if (row.expectedRemoteHeadSha?.toLowerCase() !== task.codeTargetRemoteHeadSha?.toLowerCase())
     throw new GitPushFenceError(GIT_PUSH_OBSOLETE_REASON);
-  await lockWriterChoice(tx, row, anchor, row.credentialUserFence?.linkId);
+  await lockWriterChoice(tx, row, anchor);
   const { nowMs } = await currentRemoteSelection(tx, anchor, { branchIndependent: true });
   if (row.credentialExpiresAt && row.credentialExpiresAt.getTime() <= nowMs)
     throw new CoverageChangedError();
