@@ -771,7 +771,14 @@ export interface IntegrationProvider {
     db: AppDb,
     input: { cursor?: string; limit: number; projectId?: string; includeSettled?: boolean },
   ): Promise<{ targets: SeedTarget[]; nextCursor: string | null }>;
-  permissionWitness?(db: AppDb, occurrence: NormalizedOccurrence): Promise<JsonValue | null>;
+  permissionWitness?(
+    db: AppDb,
+    occurrence: NormalizedOccurrence,
+    options?: {
+      /** Starting the created task: a connection that cannot answer throws, so the start is retried. */
+      starting?: boolean;
+    },
+  ): Promise<JsonValue | null>;
   revalidatePermission?(
     tx: Tx,
     input: {

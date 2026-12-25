@@ -1,5 +1,4 @@
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
-import { RuntimeGitProvider } from "@/server/git/provider";
 import {
   agents,
   events,
@@ -89,10 +88,6 @@ const INSTANCE_B = "instance-b";
 let db: TestDb;
 let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
 beforeEach(async () => {
-  vi.spyOn(RuntimeGitProvider.prototype, "checkStartBranch").mockResolvedValue({
-    signing: { ok: true, value: { requiresSignedCommits: false } },
-    existence: { ok: true, value: { exists: true } },
-  });
   checkedSpyOn(commands, "sendRuntimeCommand");
   vi.mocked(connection.isRuntimeConnected).mockReturnValue(true);
   vi.mocked(connection.runtimeHasCapability).mockReturnValue(true);

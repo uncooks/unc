@@ -1,4 +1,5 @@
 import { and, desc, eq } from "drizzle-orm";
+import { SIGNED_COMMITS_SETTINGS_SUFFIX } from "@/lib/connection-label";
 import { taskEffects } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { Tx } from "@/server/task-state/tx";
@@ -12,7 +13,12 @@ export const GOAL_OWNER_WAIT_REASON = "waiting for the goal publication owner";
 /** The reached effect owns the provider mutation for this goal execution cycle. */
 export async function loadGoalPublicationOwner(db: AppDbOrTx, taskId: string, cycle: number) {
   const [owner] = await db
-    .select({ id: taskEffects.id, state: taskEffects.state })
+    .select({
+      id: taskEffects.id,
+      state: taskEffects.state,
+      failureNotice: taskEffects.failureNotice,
+      lastError: taskEffects.lastError,
+    })
     .from(taskEffects)
     .where(
       and(
@@ -24,6 +30,24 @@ export async function loadGoalPublicationOwner(db: AppDbOrTx, taskId: string, cy
     .orderBy(desc(taskEffects.createdAt), desc(taskEffects.id))
     .limit(1);
   return owner ?? null;
+}
+
+/**
+ * The owner stopped over a recorded signed-commits rule: refused by the rule's
+ * own read, or by push admission, whose error ends with the settings advice.
+ */
+export function goalOwnerRefusedForSigning(
+  owner: NonNullable<Awaited<ReturnType<typeof loadGoalPublicationOwner>>>,
+): boolean {
+  const notice = owner.failureNotice;
+  return (
+    owner.state === "dead" &&
+    notice !== null &&
+    "stage" in notice &&
+    notice.stage === "goal_push_start" &&
+    (notice.cause === "signed_commits_required" ||
+      owner.lastError?.endsWith(SIGNED_COMMITS_SETTINGS_SUFFIX) === true)
+  );
 }
 
 /** Rearm options that drop only a stored goal-owner wait and its backoff; other failures keep theirs. */

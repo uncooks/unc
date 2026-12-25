@@ -25,7 +25,7 @@ import {
 import {
   replaceColdRead,
   refreshEligibility,
-  refreshDefaultChecks,
+  refreshBranchChecks,
   refreshProjectDefault,
   refreshRetirements,
   refreshWorkflowList,
@@ -275,18 +275,18 @@ export function catchUpRepositoryReads(queryClient: QueryClient): Promise<void> 
 
 /**
  * Drop every repository read of a project (all projects when none is named):
- * the task repository setup, branch checks and file trees at any ref or scope.
+ * the task repository setup, branch checks and file trees at any ref.
  * A project change can retire a remote, move its default or revoke its
  * integration coverage, and a membership change can revoke access, so nothing
  * these reads cached may be shown again; mounted readers fetch anew.
  *
- * `keepDefaultChecks` leaves the unscoped branch checks to the caller that
- * already refreshed them, so each is read once per change.
+ * `keepBranchChecks` leaves the branch checks to the caller that already
+ * refreshed them, so each is read once per change.
  */
 export async function resetRepositoryReads(
   queryClient: QueryClient,
   projectId?: string,
-  { keepDefaultChecks = false } = {},
+  { keepBranchChecks = false } = {},
 ) {
   const filters: QueryFilters = {
     predicate: (query) => {
@@ -298,10 +298,8 @@ export async function resetRepositoryReads(
         const owner = (query.state.data as { projectId: string } | undefined)?.projectId;
         return projectId === undefined || owner === undefined || owner === projectId;
       }
-      const input = (
-        query.queryKey[1] as { input?: { projectId?: string; scope?: object } } | undefined
-      )?.input;
-      if (keepDefaultChecks && path === "project.checkBranchExists" && !input?.scope) return false;
+      const input = (query.queryKey[1] as { input?: { projectId?: string } } | undefined)?.input;
+      if (keepBranchChecks && path === "project.checkBranchExists") return false;
       return projectId === undefined || input?.projectId === projectId;
     },
   };
@@ -1084,7 +1082,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       for (const projectId of projectIds) {
         // The signal's receipt already refreshed the default branch checks.
         if (!resetAllRepositories)
-          add(resetRepositoryReads(queryClient, projectId, { keepDefaultChecks: true }));
+          add(resetRepositoryReads(queryClient, projectId, { keepBranchChecks: true }));
         add(utils.projectRemotes.get.invalidate({ projectId }, replaceColdRead));
         add(refreshEligibility(utils, projectId));
         add(utils.projectRemotes.hookStatus.invalidate({ projectId }, replaceColdRead));
@@ -1328,7 +1326,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
           void trackResourceRead(
             observeClientWork(
               Promise.allSettled([
-                refreshDefaultChecks(utils, signal.projectId),
+                refreshBranchChecks(utils, signal.projectId),
                 refreshProjectDefault(utils, signal.projectId),
                 refreshRetirements(queryClient, signal.projectId),
                 cancelArtifactReads(queryClient, signal.projectId),

@@ -185,7 +185,7 @@ export function MentionPopover({
   // A scoped tree lists only an answer for its pair that the access ledger
   // still counts: asked after the pair's latest refusal and under the latest
   // repository signal. A refused or failed refresh hides what it listed.
-  const treeFreshness = useRepositoryReadFreshness("listRepoFiles", treeInput);
+  const treeFreshness = useRepositoryReadFreshness(treeInput);
   const repoFileRows =
     !scopedFiles ||
     (repoFiles &&

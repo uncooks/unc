@@ -1,4 +1,3 @@
-import { trackInstallationEnvelope } from "./installation-token-cache";
 import { isLockContention } from "@/server/task-state/effects/lock-contention";
 import { appEpoch, lockCurrentBinding, type InstallationBinding } from "./installation-binding";
 import { githubAppCandidatesSql } from "../connection-candidates";
@@ -222,14 +221,11 @@ export const githubAppCoverageSource: CoverageSource = {
     });
     const key = await (await brokerFor(db, integration.accountId)).publicKey(integration.accountId);
     return {
-      envelope: trackInstallationEnvelope(
-        token,
-        await sealSecret(
-          key.publicKey,
-          key.kid,
-          token.token,
-          gitTokenBinding("https://github.com"),
-        ),
+      envelope: await sealSecret(
+        key.publicKey,
+        key.kid,
+        token.token,
+        gitTokenBinding("https://github.com"),
       ),
       authScheme: "github_token",
       principal: "github_app",

@@ -17928,6 +17928,77 @@ esac
     }
 
     #[tokio::test]
+    async fn spawn_on_a_missing_base_branch_names_it_and_starts_once_it_exists() {
+        let _executors = crate::blocking::isolate_test_executors(4, 4);
+        let (origin, initial) = init_expected_parent_repo();
+        let root = tempfile::tempdir().unwrap();
+        let engine = RuntimeEngine::new().with_repos_dir(Some(root.path().join("repos")));
+        let mut signals = engine.subscribe_signals();
+        let agent = AgentId::new("missing-base");
+        for (generation, exists) in [(1, false), (2, true)] {
+            if exists {
+                let repository = git2::Repository::open(origin.path()).unwrap();
+                let commit = repository
+                    .find_commit(git2::Oid::from_str(&initial).unwrap())
+                    .unwrap();
+                repository.branch("team/base", &commit, false).unwrap();
+            }
+            let mut config = git_for_expected_parent(false, None);
+            config.repo_url = origin.path().to_str().unwrap().into();
+            config.verified_owner = spawn_test_owner("local");
+            let WorktreeKind::Branch { parent_branch, .. } = &mut config.worktree else {
+                panic!()
+            };
+            *parent_branch = "team/base".into();
+            let incarnation = uuid::Uuid::new_v4();
+            let mut command = mock_spawn_command(&agent, generation, incarnation);
+            let Command::SpawnAgent { git, .. } = &mut command else {
+                unreachable!()
+            };
+            *git = Some(config);
+            engine.handle_command(command).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    match signals.recv().await.unwrap() {
+                        Signal::AgentSpawned { worktree_path, .. } => {
+                            assert!(exists, "a missing base must not launch the provider");
+                            assert_eq!(
+                                worktree::monitor::resolve_commit(&worktree_path.unwrap(), "HEAD"),
+                                Some(initial.clone())
+                            );
+                            break;
+                        }
+                        Signal::SpawnFailed {
+                            error, error_class, ..
+                        } => {
+                            assert!(!exists, "{error}");
+                            assert_eq!(error, "Branch \"team/base\" does not exist on the remote");
+                            assert_eq!(error_class, Some(crate::types::ErrorClass::Permanent));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            if !exists {
+                // The acknowledged failure is cleaned up before a retry may run.
+                assert!(engine
+                    .cleanup_exited_agent_services(
+                        &agent,
+                        Some(generation),
+                        Some(incarnation),
+                        Vec::new()
+                    )
+                    .await
+                    .unwrap());
+            }
+        }
+        engine.stop_all_agents().await;
+    }
+
+    #[tokio::test]
     async fn expected_parent_cross_field_errors_reject_spawn_synchronously() {
         let repos = tempfile::tempdir().unwrap();
         let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));

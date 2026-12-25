@@ -1,5 +1,4 @@
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
-import { RuntimeGitProvider } from "@/server/git/provider";
 import { attachFixtureRepository } from "../helpers/fixtures";
 import { storeTestBlob } from "../helpers/upload-storage";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -80,10 +79,6 @@ beforeEach(() => {
     runFenced: (db, fn) => fn(db),
   }));
   runtimeCommand.mockReset().mockImplementation(acceptRuntimeCommand);
-  vi.spyOn(RuntimeGitProvider.prototype, "checkStartBranch").mockResolvedValue({
-    signing: { ok: true, value: { requiresSignedCommits: false } },
-    existence: { ok: true, value: { exists: true } },
-  });
 });
 
 function buildTrpcCtx(

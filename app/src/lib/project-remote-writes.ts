@@ -177,18 +177,20 @@ export async function refreshRetirements(client: QueryClient, projectId?: string
   );
 }
 
-/** Partial query keys match every branch but exclude task/remote-pinned checks. */
-export async function refreshDefaultChecks(utils: TrpcUtils, projectId: string) {
-  const key = { projectId, scope: undefined };
+/** The partial query key matches the checks of every branch. */
+export async function refreshBranchChecks(utils: TrpcUtils, projectId: string) {
   await Promise.all([
-    utils.project.checkBranchExists.invalidate(key, {
-      predicate(query) {
-        // Other disables the Code check. Without an active observer even
-        // a warm request can outlive invalidation and clear the stale mark.
-        if (query.state.fetchStatus !== "idle") void query.cancel({ revert: true });
-        return true;
+    utils.project.checkBranchExists.invalidate(
+      { projectId },
+      {
+        predicate(query) {
+          // Other disables the Code check. Without an active observer even
+          // a warm request can outlive invalidation and clear the stale mark.
+          if (query.state.fetchStatus !== "idle") void query.cancel({ revert: true });
+          return true;
+        },
       },
-    }),
+    ),
     utils.projectRemotes.coverage.invalidate({ projectId }, replaceColdRead),
   ]);
 }
@@ -265,7 +267,7 @@ async function settle<T extends object>(
   }
   const owned = ownsRead?.(result) === true;
   await Promise.all([
-    refreshDefaultChecks(utils, owner.projectId),
+    refreshBranchChecks(utils, owner.projectId),
     owned
       ? Promise.all([
           utils.projectRemotes.list.invalidate({ accountId: owner.accountId }, replaceColdRead),

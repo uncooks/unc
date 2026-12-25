@@ -975,7 +975,6 @@ test("Selected PAT coverage, task pins, Forge and removal blockers", async ({ pa
   await page.getByTestId("task-setup-base-remote").click();
   await page.getByRole("option", { name: "origin", exact: true }).click();
   await expect(branch).toHaveValue("release");
-  const mark = commandLog.length;
   await branch.fill("feature/alpha");
   await branch.press("Enter");
   await expect
@@ -983,14 +982,6 @@ test("Selected PAT coverage, task pins, Forge and removal blockers", async ({ pa
     .toMatchObject({ remoteId: origin.id, baseBranch: "feature/alpha" });
   await page.reload();
   await expect(rest).toHaveText("origin/feature/alpha");
-  await expect
-    .poll(() => commandLog.slice(mark))
-    .toContainEqual({
-      op: "checkBranch",
-      repoUrl: R3,
-      branch: "feature/alpha",
-      expectedRepositoryId: "203",
-    });
   section = await openRemotes(page, projectA);
   await blockedRemoval(page, "origin", /resumable tasks/);
   for (const taskId of [prior, newTask])

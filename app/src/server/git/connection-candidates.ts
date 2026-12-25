@@ -57,16 +57,12 @@ export function gitlabBotMatchPathsSql(repoUrl: SQL): SQL {
 }
 
 /** Not disabled and token accepted at the last check; normal eligibility also checks expiry. */
-export function gitlabBotCoverageEligibleSql(alias = sql.raw("ai"), potential = false): SQL {
+export function gitlabBotCoverageEligibleSql(alias = sql.raw("ai")): SQL {
   return sql`${alias}.provider = 'gitlab_bot'
     AND ${alias}.disabled_at IS NULL
-    AND ${alias}.health_error IS NULL${
-      potential
-        ? sql``
-        : sql`
+    AND ${alias}.health_error IS NULL
     AND (${alias}.config->>'tokenExpiresAt' IS NULL
-      OR (${alias}.config->>'tokenExpiresAt')::date > current_date)`
-    }`;
+      OR (${alias}.config->>'tokenExpiresAt')::date > current_date)`;
 }
 
 /**
@@ -74,11 +70,7 @@ export function gitlabBotCoverageEligibleSql(alias = sql.raw("ai"), potential = 
  * `account_integrations_coverage_gin`; the stored coverage arrays are never
  * expanded. The deepest match per bot is its candidate.
  */
-export function gitlabBotCandidatesSql(
-  target: ConnectionTargetSql,
-  allMatches = false,
-  potential = false,
-): SQL {
+export function gitlabBotCandidatesSql(target: ConnectionTargetSql, allMatches = false): SQL {
   return sql`SELECT ${allMatches ? sql`` : sql`DISTINCT ON (bot.id)`} bot.id AS integration_id, m.rank AS specificity,
       NULL::text AS forge_repo_id,
       jsonb_build_object('kind', 'gitlab_bot', 'login', bot.config->>'botLogin',
@@ -89,24 +81,20 @@ export function gitlabBotCandidatesSql(
       ON bot.coverage @> jsonb_build_array(jsonb_build_object('kind', m.kind, 'path', m.path))
     WHERE ${target.provider} = 'gitlab'
       AND bot.config->>'host' = ${repoHostSql(target.repoUrl)}
-      AND ${gitlabBotCoverageEligibleSql(sql.raw("bot"), potential)}
-      AND ${
-        potential
-          ? sql`bot.account_id=${target.accountId}`
-          : coverageIntegrationEligibleSql(
-              {
-                id: sql`bot.id`,
-                accountId: sql`bot.account_id`,
-                disabledAt: sql`bot.disabled_at`,
-                accessMode: sql`bot.access_mode`,
-              },
-              target,
-            )
-      }
+      AND ${gitlabBotCoverageEligibleSql(sql.raw("bot"))}
+      AND ${coverageIntegrationEligibleSql(
+        {
+          id: sql`bot.id`,
+          accountId: sql`bot.account_id`,
+          disabledAt: sql`bot.disabled_at`,
+          accessMode: sql`bot.access_mode`,
+        },
+        target,
+      )}
     ORDER BY bot.id, m.rank DESC`;
 }
 
-export function githubAppCandidatesSql(target: ConnectionTargetSql, potential = false): SQL {
+export function githubAppCandidatesSql(target: ConnectionTargetSql): SQL {
   // Containment uses the GIN index before extracting the single matched entry.
   const repoKey = sql`lower(regexp_replace(regexp_replace(
       ${target.repoUrl}, '^https?://(www[.])?github[.]com(:443)?/', '', 'i'), '[.]git/?$|/$', '', 'i'))`;
@@ -127,10 +115,6 @@ export function githubAppCandidatesSql(target: ConnectionTargetSql, potential = 
       WHERE ${target.provider} = 'github'
         AND ${target.repoUrl} ~* '^https?://(www[.])?github[.]com(:443)?/[a-z0-9_.-]+/[a-z0-9_.-]+/?$'
         AND ${githubAppCoverageEligibleSql()}
-        AND ${
-          potential
-            ? sql`${accountIntegrations.accountId}=${target.accountId}`
-            : coverageIntegrationEligibleSql(accountIntegrations, target)
-        }
+        AND ${coverageIntegrationEligibleSql(accountIntegrations, target)}
         AND ${match}`;
 }

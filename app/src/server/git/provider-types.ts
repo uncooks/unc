@@ -175,7 +175,7 @@ export interface OpenMergeRequest {
 export type GitProvider = Readonly<{
   /** A null requirement means the automation credential could not establish the rules. */
   branchRules: (branch: string) => Promise<{ requiresSignedCommits: boolean | null }>;
-  /** Check an origin branch immediately before a task starts or provisions its base. */
+  /** Look an origin branch up: for Loop settings, Git sync, and provisioning a missing base. */
   checkBranch: (branch: string) => Promise<{ exists: boolean }>;
   /** Merge retries reconcile provider state; neither adapter offers remote request deduplication. */
   mergeMutationSemantics: "state_reconciled";

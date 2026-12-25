@@ -33,9 +33,7 @@ import { getAuth } from "@/server/auth/auth";
 import { createTRPCContext } from "@/server/trpc/context";
 import { createTRPCClient, httpLink } from "@trpc/client";
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
-import { QueryClient } from "@tanstack/react-query";
 import superjson from "superjson";
-import { repositoryAccessKey, repositoryAccessLedger } from "@/lib/repository-access-ledger";
 import { appRouter } from "@/server/trpc/router";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { attachFixtureRepository, signUpAndCreateOrganization } from "../helpers/fixtures";
@@ -1000,18 +998,7 @@ describe("project.checkBranchExists scoped branch policy", () => {
       branch: pair.baseBranch,
       scope: { taskId, expectedCardChangeSeq: cardChangeSeq, remoteId: f.b.id },
     };
-    const cache = new QueryClient();
-    const ledger = repositoryAccessLedger(cache);
-    const key = repositoryAccessKey(projectId, taskId, pair);
-    const read = (release = Promise.resolve()) =>
-      cache.query({
-        retry: false,
-        queryKey: [["project", "checkBranchExists"], { input, type: "query" }],
-        queryFn: async () => {
-          await release;
-          return client.project.checkBranchExists.query(input);
-        },
-      });
+    const read = () => client.project.checkBranchExists.query(input);
     f.runtime.check = () => ({ ok: true, value: { exists: true } });
     f.runtime.ordinary = () => ({
       ok: true,
@@ -1023,32 +1010,16 @@ describe("project.checkBranchExists scoped branch policy", () => {
       ok: true,
       value: { requiresSignedCommits: true, credentialRejected: true },
     });
-    const release = Promise.withResolvers<undefined>();
-    const mixed = read(release.promise);
-    const tree = { projectId, ref: pair.baseBranch, scope: input.scope };
-    await expect(
-      cache.query({
-        retry: false,
-        queryKey: [["project", "listRepoFiles"], { input: tree, type: "query" }],
-        queryFn: () =>
-          Promise.reject(Object.assign(new Error("Denied"), { data: { code: "FORBIDDEN" } })),
-      }),
-    ).rejects.toThrow("Denied");
-    expect(ledger.pair(key).state).toBe("denied");
-    release.resolve(undefined);
-    await expect(mixed).rejects.toMatchObject({
+    await expect(read()).rejects.toMatchObject({
       data: { code: "BAD_REQUEST", signingVeto: true },
     });
-    expect(ledger.pair(key).state).toBe("denied");
-    expect(ledger.verdict(key).signing).toBe("veto");
     f.runtime.ordinary = () => ({ ok: true, value: { requiresSignedCommits: null } });
     await expect(read()).resolves.toMatchObject({ exists: true });
-    expect(ledger.pair(key).state).toBe("granted");
-    expect(ledger.verdict(key).signing).toBe("veto");
     f.runtime.ordinary = () => ({ ok: true, value: { requiresSignedCommits: false } });
-    await read();
-    expect(ledger.verdict(key).signing).toBe("clear");
-    cache.clear();
+    await expect(read()).resolves.toMatchObject({
+      requiresSignedCommits: false,
+      signingRuleObserved: true,
+    });
   });
 
   it("keeps the unscoped check as it is: a rules refusal is no verdict and no error", async () => {

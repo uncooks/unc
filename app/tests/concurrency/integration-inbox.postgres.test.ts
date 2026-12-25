@@ -7041,7 +7041,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
           expect((await outboxRow(root.id)).status).toBe("unconfirmed");
           await seed.db
             .update(integrationOutbox)
-            .set({ reconcileDueAt: sql`clock_timestamp()`, reconcileRetryAfter: null })
+            .set({ reconcileDueAt: new Date(0), reconcileRetryAfter: null })
             .where(eq(integrationOutbox.id, root.id));
           fixtureOutboundControls.reconcile = async () => {
             await provider.wait();

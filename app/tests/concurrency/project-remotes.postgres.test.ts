@@ -4559,7 +4559,6 @@ describePostgres("project remote storage", () => {
         );
         const value = (() => {
           switch (op.type) {
-            case "checkStartBranch":
             case "checkBranch":
             case "branch_rules":
               if (
@@ -4569,11 +4568,6 @@ describePostgres("project remote storage", () => {
                   (baseMode === "frozen default" && repository === root ? frozenDefault : prBase)
               )
                 return undefined;
-              if (op.type === "checkStartBranch")
-                return {
-                  signing: { ok: true, value: { requiresSignedCommits: false } },
-                  existence: { ok: true, value: { exists: true } },
-                };
               return op.type === "checkBranch"
                 ? { exists: true }
                 : { requiresSignedCommits: false };
@@ -5815,12 +5809,7 @@ describePostgres("project remote storage", () => {
         vi.spyOn(remoteCredentials, "createSelectedBranchProvider").mockImplementationOnce(
           async (db, selection, recipe) => ({
             anchor: (await selectBranchProvider(db, selection, recipe)).anchor,
-            provider: {
-              ...rules.provider,
-              checkStartBranch: () => {
-                throw new Error("Expected the selected branch guard");
-              },
-            },
+            provider: rules.provider,
           }),
         );
         return checkSelectedBaseBranch(starter.db, selected);

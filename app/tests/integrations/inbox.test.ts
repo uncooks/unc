@@ -5,7 +5,7 @@ import {
   DEFAULT_DECISION_GROUP_POLICY,
   initialDecisionGroup,
 } from "@/server/integrations/routing/decision-group-state";
-import { mockFixtureGitStart } from "../helpers/verified-git-execution";
+import { mockFixtureGitProbe } from "../helpers/verified-git-execution";
 import * as dueWorkPoke from "@/server/scheduler/due-work-poke";
 import { fixtureCredentials, insertFixtureCredential } from "../helpers/fixture-authority";
 import { readTaskText } from "../helpers/mcp-text";
@@ -7809,7 +7809,7 @@ describe("acceptance criteria", () => {
     return row;
   }
   async function start(taskId: string) {
-    await mockFixtureGitStart();
+    await mockFixtureGitProbe();
     await connectTestRuntime(db, routingRuntimeId);
     await executeCanonicalFirstStart(db, {
       task: await task(taskId),
