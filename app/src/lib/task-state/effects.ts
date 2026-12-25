@@ -886,19 +886,7 @@ export interface TaskEffectResultByKind {
       }
     | { conversationStopConfirmed: true }
     /** The runtime rejected an exact retained-workspace stop because the agent is absent. */
-    | { processAbsent: true }
-    | {
-        invalidation: {
-          witness?: { eventId: string; executionGeneration: number; worktreePath: string };
-          /** StopAgent send fence: null names the baseline; absent means no version proof. */
-          dispatchedWitnessId?: string | null;
-          /** Listing observed at the StopAgent send fence; null means none. */
-          dispatchedListingId?: string | null;
-          stopAccepted?: true;
-          /** Listing ID bound to the stop proof. */
-          stopListingId?: string | null;
-        };
-      };
+    | { processAbsent: true };
   repository_mergeability_probe: {
     headSha: string;
     baseSha: string;

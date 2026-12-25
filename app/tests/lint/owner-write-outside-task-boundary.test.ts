@@ -94,7 +94,7 @@ const OWNER_WRITE_ALLOWLIST_CEILING = new Set([
   "src/server/trpc/routers/project.ts",
 ]);
 const POSTHOC_PUBLICATION_ALLOWLIST_CEILING = new Map([
-  ["src/server/engine/agent-execution-repo.ts", 2],
+  ["src/server/engine/agent-execution-repo.ts", 1],
   ["src/server/engine/agent-retire.ts", 1],
   ["src/server/engine/archive-failure.ts", 1],
   ["src/server/engine/artifacts.ts", 1],
@@ -127,7 +127,7 @@ const POSTHOC_PUBLICATION_ALLOWLIST_CEILING = new Map([
   ["src/server/engine/validator-session-lifecycle.ts", 1],
   ["src/server/integrations/slack/question-todos.ts", 1],
   ["src/server/integrations/slack/router.ts", 1],
-  ["src/server/runtime/signals.ts", 6],
+  ["src/server/runtime/signals.ts", 5],
   ["src/server/runtime/signals/lifecycle.ts", 1],
   ["src/server/task-state/effects/slack-question-answer.ts", 1],
   ["src/server/task-state/runtime-capacity.ts", 1],
@@ -266,7 +266,6 @@ export async function run() {
   await publishCommittedTaskMutationWithoutPreImage();
   await publishCommittedTaskMutationWithoutPreImage();
   await publishCommittedTaskMutationWithoutPreImage();
-  await publishCommittedTaskMutationWithoutPreImage();
   await publishCommittedTaskMutationWithoutPreImage(); ${MARKER}
 }
 `,
@@ -340,14 +339,15 @@ export async function forward(...args: unknown[]) {
   await publishMutation(...args); ${MARKER}
 }
 `,
-  // Reviewed ceiling 3: a direct call, an exported alias and a consumed alias assignment.
+  // Reviewed ceiling 1: the direct call uses it up, so the exported alias, the consumed
+  // alias assignment and the second exported alias each report.
   "src/server/engine/agent-execution-repo.ts": `
 import { publishCommittedTaskMutationWithoutPreImage } from "@/server/engine/user-signals";
 declare function register(fn: unknown): void;
 export async function run() {
   await publishCommittedTaskMutationWithoutPreImage();
 }
-export const publishMutation = publishCommittedTaskMutationWithoutPreImage;
+export const publishMutation = publishCommittedTaskMutationWithoutPreImage; ${MARKER}
 let assigned: unknown;
 register((assigned = publishCommittedTaskMutationWithoutPreImage)); ${MARKER}
 export const secondAlias = publishCommittedTaskMutationWithoutPreImage; ${MARKER}
@@ -753,7 +753,7 @@ function stringArrayFromPlugin(exportName: string): string[] {
 
 describe("unc/no-owner-write-outside-task-boundary", () => {
   it("lints every fixture and reports the complete diagnostic set", () => {
-    expect(markerLines(MARKER)).toHaveLength(116);
+    expect(markerLines(MARKER)).toHaveLength(117);
     expect(report.number_of_files).toBe(Object.keys(FIXTURES).length);
     expect(reported).toEqual(markerLines(MARKER));
     expect(reported.filter((hit) => hit.startsWith("negative-"))).toEqual([]);
