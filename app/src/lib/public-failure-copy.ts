@@ -49,6 +49,8 @@ export const publicFailureCopy = {
     "The push kept failing with temporary errors (network, forge or pre-push hook) through every automatic retry. Check the runtime logs, then push again",
   push_refused:
     "The push was refused by the forge or the pre-push hook. Check the runtime logs for the push output, then push again",
+  push_runtime_refused:
+    "The runtime refused to start the push, so nothing was sent to the forge. Check the runtime logs for the reason, then push again",
   dev_server_boot_failed:
     "The dev server did not start. Check its command and logs on the runtime, then restart it",
   dev_server_crashed:

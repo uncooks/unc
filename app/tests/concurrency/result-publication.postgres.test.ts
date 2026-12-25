@@ -9,7 +9,10 @@ import {
 } from "../helpers/postgres-task-state";
 import { waitFor } from "../helpers/assert";
 import { CommandAckLostError } from "@/server/runtime/command-errors";
-import { retryResultPublication } from "@/server/engine/results/publication";
+import {
+  PublicationStartPending,
+  retryResultPublication,
+} from "@/server/engine/results/publication";
 import { pinnedKey } from "@/server/engine/results/pinned-pr-key";
 import { collectResultItems } from "@/server/engine/results/items";
 import { resolveResultPolicy } from "@/server/engine/results/policy";
@@ -86,11 +89,16 @@ import {
   resultAttemptPublications,
   runtimes,
   taskEffects,
+  projects,
   taskResults,
   tasks,
 } from "@/server/db/schema";
 import { submitResult } from "@/server/engine/results/service";
-import { settleGitPush, startCoordinatorPush } from "@/server/engine/git-push-requests";
+import {
+  insertGitPushRequest,
+  settleGitPush,
+  startCoordinatorPush,
+} from "@/server/engine/git-push-requests";
 import { setLandingHoldForE2e } from "@/server/engine/results/publication-e2e-hold";
 import { retireProjectRemote } from "@/server/git/project-remotes";
 import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
@@ -526,6 +534,77 @@ describePostgres("exact Result publication under real concurrency", () => {
       await audit.drop();
       await Promise.all([worker.end(), holder.end()]);
     }
+  });
+
+  it("does not reserve a push for a coordinator whose start commits during the reservation", async () => {
+    const s = await scaffoldTask(seeder.db, { withWorker: false, coordinatorState: "working" });
+    await seedVerifiedGitCoordinator(seeder.db, s);
+    const { runtimeId } = await createTestRuntime(seeder.db, { accountId: s.accountId });
+    const branch = `publication-${s.taskId.toLowerCase()}`;
+    const coordinator = eq(agents.id, s.coordinator.id);
+    await seeder.db
+      .update(agents)
+      .set({ runtimeId, branchName: branch, turnIncarnationId: crypto.randomUUID() })
+      .where(coordinator);
+    const [project] = await seeder.db.select().from(projects).where(eq(projects.id, s.projectId));
+    if (!project) throw new Error("missing project");
+    const reserve = () =>
+      worker1.db.transaction((tx) =>
+        insertGitPushRequest(tx, {
+          pushId: ulid(),
+          origin: "publication",
+          sourceSha: "a".repeat(40),
+          taskId: s.taskId,
+          project,
+          coordinator: { id: s.coordinator.id, branchName: branch },
+          runtimeId,
+          ownerEffectId: null,
+          startAdmission: true,
+        }),
+      );
+    const spawnIncarnationId = crypto.randomUUID();
+    const gated = gateBeforeCommit(worker2);
+    const arming = gated.db.transaction(async (tx) => {
+      await tx
+        .update(agents)
+        .set({ turnIncarnationId: spawnIncarnationId, turnEpoch: 0 })
+        .where(coordinator);
+      await tx.insert(taskEffects).values({
+        id: ulid(),
+        taskId: s.taskId,
+        originCycle: 1,
+        effectKind: "runtime_spawn",
+        target: String(s.coordinator.id),
+        agentId: String(s.coordinator.id),
+        runtimeId,
+        executionGeneration: 0,
+        spawnIncarnationId,
+        payload: {},
+      });
+    });
+    void arming.catch(() => {
+      gated.release();
+    });
+    await Promise.race([gated.entered, arming]);
+    const reservation = reserve();
+    const settled = Promise.allSettled([reservation]);
+    try {
+      await env.waitUntilBlocked(worker1, { operation: reservation });
+    } finally {
+      gated.release();
+      await arming;
+      await settled;
+    }
+    await expect(reservation).rejects.toBeInstanceOf(PublicationStartPending);
+    const pushes = () =>
+      seeder.db.select().from(gitPushRequests).where(eq(gitPushRequests.taskId, s.taskId));
+    expect(await pushes()).toEqual([]);
+    // The same reservation is admitted once the process exists.
+    await seeder.db.update(agents).set({ pid: 123 }).where(coordinator);
+    expect(await reserve()).toBe("inserted");
+    expect(await pushes()).toMatchObject([
+      { credentialFence: { checkout: { expectedSpawnIncarnationId: spawnIncarnationId } } },
+    ]);
   });
 
   it.each(["unit", "exhausted"] as const)(

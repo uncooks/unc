@@ -191,9 +191,12 @@ import type { EffectHandlerResult } from "@/server/task-state/effects/routing";
 import { landingHoldForE2e } from "./results/publication-e2e-hold";
 import {
   hasCurrentResultPublicationOwner,
+  PublicationStartPending,
   PublicationValidationPending,
+  PublicationWait,
 } from "@/server/engine/results/publication";
 import { requestPendingInputDrain } from "@/server/engine/delivery";
+import { agentStartInProgressSql } from "@/server/engine/spawn-owner-query";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import {
   continuePinnedPublication,
@@ -508,6 +511,16 @@ function sshExecutionFor(
     : null;
 }
 
+/** A push cannot pin a coordinator process that is still starting; its publication waits. */
+async function requireStartedCoordinator(db: AppDbOrTx, coordinatorId: number) {
+  const [starting] = await db
+    .select({ id: agents.id })
+    .from(agents)
+    .where(and(eq(agents.id, coordinatorId), agentStartInProgressSql()))
+    .limit(1);
+  if (starting) throw new PublicationStartPending();
+}
+
 /** Result publication can use the retained checkout of a proved reversible exit.
  * The runtime still checks the exact exit's keep-worktree inode witness. */
 async function publicationCheckout(
@@ -703,6 +716,7 @@ async function checkoutOwnerMatches(
     admission?: SshAdmission;
     reportSignedPolicy?: true;
     requireAvailableCheckout?: true;
+    startAdmission?: true;
   } = {},
 ): Promise<boolean> {
   const frozen = options.tokenCheckout ?? (await frozenSshExecution(db, row));
@@ -727,6 +741,8 @@ async function checkoutOwnerMatches(
     return false;
   if (options.requireAvailableCheckout && (await removalPending(db, row.runtimeId, coordinator.id)))
     throw new GitPushFenceError("Agent data removal is pending for this checkout");
+  if (options.startAdmission && options.resultPublication)
+    await requireStartedCoordinator(db, coordinator.id);
   const current = options.resultPublication
     ? await publicationCheckout(db, task, coordinator)
     : sshExecutionFor(task, coordinator);
@@ -994,6 +1010,8 @@ export interface GitPushRequestInsert {
   actorUserId?: string | null;
   sshAdmission?: SshAdmission;
   sourceSha?: string;
+  /** Wait for a starting coordinator. An authorized Retry reserves during a start instead. */
+  startAdmission?: true;
 }
 
 // A conversation reset can reuse the checkout across generations. Neither a
@@ -1066,6 +1084,8 @@ export async function insertGitPushRequest(
     .limit(1);
   if (sshAgent?.taskId === task.id && (await removalPending(tx, input.runtimeId, sshAgent.id)))
     return PUSH_CHECKOUT_REMOVAL_PENDING;
+  if (input.startAdmission && sshAgent?.taskId === task.id)
+    await requireStartedCoordinator(tx, sshAgent.id);
   const ssh = !sshAgent
     ? null
     : input.origin === "publication"
@@ -1177,6 +1197,8 @@ export async function gitPushOwnerMatches(
     sentExecution?: SshPushExecution;
     nonWaiting?: true;
     requireAvailableCheckout?: true;
+    /** Before a send: a publication throws while the coordinator is starting. */
+    startAdmission?: true;
     transport?: string;
   },
 ): Promise<boolean> {
@@ -1638,7 +1660,7 @@ async function driveGitPushInner(
     (!pin && row.origin !== "ssh") ||
     (options.credential.kind === "ssh" &&
       !sshBindingMatches(options.credential.privateKey.bind, row.repoUrl)) ||
-    !(await gitPushOwnerMatches(db, row, false))
+    !(await gitPushOwnerMatches(db, row, false, { startAdmission: true }))
   )
     return fenceFailed(GIT_PUSH_OBSOLETE_REASON);
   const [task] = await db.select().from(tasks).where(eq(tasks.id, row.taskId)).limit(1);
@@ -1914,6 +1936,7 @@ async function driveGitPushInner(
         if (
           !(await gitPushOwnerMatches(tx, row, true, {
             nonWaiting: true,
+            startAdmission: true,
             transport: preparedBinding?.repoUrl,
           }))
         )
@@ -2162,8 +2185,7 @@ async function driveGitPushInner(
                   options.leaseToken,
                 );
                 await options.lockOwners?.(tx).catch((error: Error) => {
-                  if (error instanceof PublicationValidationPending || isLockContention(error))
-                    throw error;
+                  if (error instanceof PublicationWait || isLockContention(error)) throw error;
                   console.error("[git-push] owner check failed:", error);
                   throw new GitPushFenceError("Push owner check failed");
                 });
@@ -2265,7 +2287,7 @@ async function driveGitPushInner(
         (error.cause instanceof CommandNotDispatchedError && error.cause.sessionUnavailable));
     if (
       error instanceof UnsentDispatchContentionError ||
-      error instanceof PublicationValidationPending ||
+      error instanceof PublicationWait ||
       pausedBeforeDispatch ||
       sessionLostBeforeDispatch
     ) {
@@ -2290,7 +2312,10 @@ async function driveGitPushInner(
     } else if (error instanceof CommandAckRejectedError) {
       if (error.errorCode === "redaction_capacity_exceeded")
         await failNotStarted("runtime redaction registry is full", "redaction_capacity_exceeded");
-      else await notStarted(reportPublicFailure(error, "git-push"), "permanent");
+      else {
+        reportPublicFailure(error, "git-push");
+        await notStarted(publicFailureReason("push_runtime_refused"), "permanent");
+      }
     } else if (error instanceof GitPushFenceError || error instanceof CoverageChangedError) {
       await notStarted(error.message, "permanent");
     } else if (error instanceof CommandNotDispatchedError) {
@@ -3715,8 +3740,11 @@ export function pushFailureCatalogCopy(row: GitPushRequestRow): string {
     case "transient":
       return publicFailureReason("push_transient_exhausted");
     case "permanent":
-    case null:
-      return publicFailureReason("push_refused");
+    case null: {
+      // Only a start that the runtime rejected is stored as this text.
+      const runtimeRefused = publicFailureReason("push_runtime_refused");
+      return row.error === runtimeRefused ? runtimeRefused : publicFailureReason("push_refused");
+    }
   }
 }
 
@@ -4904,6 +4932,7 @@ async function lockGitPushStartOwner(
       sentExecution: sshExecution ?? undefined,
       nonWaiting,
       requireAvailableCheckout: true,
+      startAdmission: true,
     }))
   )
     throw new GitPushFenceError(GIT_PUSH_OBSOLETE_REASON);
@@ -4990,7 +5019,7 @@ const gitPushOwnerPolicy = defineDispatchOwnerPolicy(
     await lockGitPushStartOwner(tx, row, sendAttempts, sshExecution, leaseToken);
     if (caller)
       await executeDispatchOwnerPolicy(tx, caller).catch((error: Error) => {
-        if (error instanceof PublicationValidationPending || isLockContention(error)) throw error;
+        if (error instanceof PublicationWait || isLockContention(error)) throw error;
         console.error("[git-push] owner check failed:", error);
         throw new GitPushFenceError("Push owner check failed");
       });
