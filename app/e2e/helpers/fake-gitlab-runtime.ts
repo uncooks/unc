@@ -246,22 +246,6 @@ export function fakeGitLabRuntimeResults(provider: FakeGitLabProvider): FakeProv
       value: { login: "fixture-owner", email: "fixture-owner@unc.invalid", repoId: "1" },
     }),
     checkBranch: () => ({ ok: true, value: { exists: true } }),
-    checkStartBranch: ({ op }) =>
-      op.expectedRepositoryId === "1"
-        ? {
-            ok: true,
-            value: {
-              signing: { ok: true, value: { requiresSignedCommits: null } },
-              existence: { ok: true, value: { exists: true } },
-            },
-          }
-        : {
-            ok: false,
-            error: {
-              class: "repository_identity_mismatch",
-              message: "Repository identity mismatch",
-            },
-          },
     registerWebhook: async (command) => {
       const op = command.op;
       const body = hookBody(

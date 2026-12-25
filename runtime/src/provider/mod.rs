@@ -15,9 +15,8 @@ mod transport;
 
 use crate::{
     kbs::SecretString,
-    types::{GitProviderKind, ProviderOperation, ProviderResultFeature, StartBranchCredentialMode},
+    types::{GitProviderKind, ProviderOperation, ProviderResultFeature},
 };
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Instant;
 use transport::{ProviderError, Transport};
@@ -89,7 +88,6 @@ pub async fn execute(
     provider: GitProviderKind,
     repo_url: &str,
     token: SecretString,
-    existence_token: Option<SecretString>,
     auth_scheme: crate::types::GitAuthScheme,
     deadline_ms: u64,
     admitted_at: Instant,
@@ -138,11 +136,6 @@ pub async fn execute(
     );
     let mut mutation_started = false;
     let result = async {
-        if !op.valid_existence_token(provider, existence_token.is_some()) {
-            return Err(ProviderError::invalid(
-                "invalid Start branch credential mode",
-            ));
-        }
         let proof_target = match &op {
             ProviderOperation::VerifyGitPatRepository {
                 expected_repository_id,
@@ -172,23 +165,6 @@ pub async fn execute(
             op.is_host_op(),
         )?;
         transport.result_features = result_features;
-        if let ProviderOperation::CheckStartBranch {
-            branch,
-            expected_repository_id,
-            credential_mode,
-        } = op
-        {
-            // Each lane checks the original deadline at completion. A later
-            // timeout in its peer must not erase a timely observation.
-            return check_start_branch(
-                &transport,
-                &branch,
-                &expected_repository_id,
-                credential_mode,
-                existence_token,
-            )
-            .await;
-        }
         let result = match provider {
             GitProviderKind::Github => github::execute(&transport, op).await,
             GitProviderKind::Gitlab => gitlab::execute(&transport, op).await,
@@ -237,81 +213,6 @@ pub async fn execute(
     value
 }
 
-async fn start_signing(t: &Transport, branch: &str, expected: &str) -> transport::Result<Value> {
-    let value = match t.provider {
-        GitProviderKind::Github => {
-            github::branch_rules(t, branch, Some(expected), None, true).await
-        }
-        GitProviderKind::Gitlab => gitlab::branch_rules(t, branch).await,
-    };
-    t.remaining()?;
-    value
-}
-
-async fn start_existence(t: &Transport, branch: &str) -> transport::Result<Value> {
-    let value = match t.provider {
-        GitProviderKind::Github => github::check_branch(t, branch, true).await,
-        GitProviderKind::Gitlab => gitlab::check_branch(t, branch, true).await,
-    };
-    t.remaining()?;
-    value
-}
-
-async fn check_start_branch(
-    t: &Transport,
-    branch: &str,
-    expected: &str,
-    mode: Option<StartBranchCredentialMode>,
-    existence_token: Option<SecretString>,
-) -> transport::Result<Value> {
-    use StartBranchCredentialMode::*;
-    if branch.encode_utf16().count() > 256 {
-        return Err(ProviderError::invalid("invalid Start branch name"));
-    }
-    transport::segment(branch)?;
-    let (signing, existence) = match mode {
-        Some(Split) => {
-            let token = existence_token
-                .ok_or_else(|| ProviderError::invalid("missing Start branch existence token"))?;
-            let existence = t.with_token(token);
-            let (signing, existence) = tokio::join!(
-                async {
-                    let bound = t.bind_repository(expected).await?;
-                    start_signing(&bound, branch, expected).await
-                },
-                async {
-                    let bound = existence.bind_repository(expected).await?;
-                    start_existence(&bound, branch).await
-                },
-            );
-            (Some(signing), Some(existence))
-        }
-        mode => {
-            let bound = t.bind_repository(expected).await?;
-            match mode {
-                Some(SigningOnly) => (Some(start_signing(&bound, branch, expected).await), None),
-                Some(ExistenceOnly) => (None, Some(start_existence(&bound, branch).await)),
-                None => {
-                    let (signing, existence) = tokio::join!(
-                        start_signing(&bound, branch, expected),
-                        start_existence(&bound, branch),
-                    );
-                    (Some(signing), Some(existence))
-                }
-                Some(Split) => unreachable!("split lanes use independent repository binding"),
-            }
-        }
-    };
-    fn component(result: Option<transport::Result<Value>>) -> Value {
-        match result {
-            Some(Ok(value)) => json!({"ok":true,"value":value}),
-            Some(Err(error)) => error_result(error),
-            None => Value::Null,
-        }
-    }
-    Ok(json!({"signing":component(signing),"existence":component(existence)}))
-}
-
 /// A completed observation can fence the route, but an overdue operation cannot
 /// publish eligibility or renew coverage.
 fn observation_deadline(value: &Value, bot_inventory: bool) -> Value {
@@ -337,10 +238,6 @@ fn error_result(error: ProviderError) -> Value {
     let mut value = json!({"ok":false,"error":error});
     value["error"]["publicCode"] = json!(code);
     value
-}
-
-pub(crate) fn is_public_error_code(value: &Value) -> bool {
-    error_body::PublicCode::deserialize(value).is_ok()
 }
 
 fn ci_component_error(t: &Transport, component: &str, error: &ProviderError) -> Value {

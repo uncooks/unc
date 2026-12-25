@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { repositoryDeletionProcedures } from "../helpers/repository-procedures";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { must } from "../helpers/assert";
@@ -77,8 +76,6 @@ import {
   GITLAB_CI_PROOF,
   SCOPED_GITLAB_CI,
   PINNED_GITLAB_CI,
-  PINNED_START_BRANCH_CHECK_CAPABILITY,
-  runtimeCommandBodySchema,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
 } from "@/server/runtime/protocol";
 import {
@@ -111,7 +108,6 @@ import {
   confirmRemoteProbe,
   probeRemote,
 } from "@/server/git/remote-credentials";
-import { readTaskRepositoryIdentity } from "@/server/git/task-repository";
 import { currentHistoricalRepositorySource } from "@/server/git/source-authority";
 import { getForgeTokenMinter, InAppForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { executeDispatchPolicy, validateDispatchPolicy } from "@/server/runtime/dispatch-policy";
@@ -14443,7 +14439,7 @@ describePostgres("starting a pinned task", () => {
       await f.start();
       expect(clock.sleep).toHaveBeenCalledOnce();
       expect(await f.effects()).toEqual(["runtime_spawn"]);
-      expect(f.sent).not.toContain("checkStartBranch");
+      expect(f.sent).not.toContain("checkBranch");
     });
 
     it("asks the user to try again while the task row stays held", async () => {
@@ -14466,101 +14462,4 @@ describePostgres("starting a pinned task", () => {
       expect(await f.effects()).toEqual(["runtime_spawn"]);
     });
   });
-
-  // A replica of the previous release checks the branch before a start through the
-  // replica that holds the socket.
-  it.each(["matching", "edited branch", "other remote", "other runtime", "sleeping"] as const)(
-    "serves a previous release's relayed start check on the ordinary locks: %s",
-    async (mode) => {
-      const env = await createPostgresTestEnv({
-        label: "start_check_relay",
-        schema: { kind: "app" },
-      });
-      const writer = await env.session("start-check-writer");
-      const sender = await env.session("start-check-sender");
-      try {
-        const { accountId, projectId, taskId } = await scaffoldTask(writer.db);
-        const { runtimeId } = await createTestRuntime(writer.db, { accountId });
-        const { runtimeId: otherRuntimeId } = await createTestRuntime(writer.db, { accountId });
-        await writer.db
-          .update(runtimes)
-          .set({ status: "idle" })
-          .where(eq(runtimes.id, otherRuntimeId));
-        await connectTestRuntime(writer.db, runtimeId, {
-          session: registerStubRuntimeSocket(runtimeId, [
-            ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
-            PINNED_START_BRANCH_CHECK_CAPABILITY,
-          ]),
-        });
-        const [row] = await writer.db.select().from(tasks).where(eq(tasks.id, taskId));
-        const selected = await readTaskRepositoryIdentity(writer.db, must(row, "saved task pin"));
-        const changes: Partial<Record<typeof mode, Partial<typeof tasks.$inferInsert>>> = {
-          "edited branch": { baseBranch: "another" },
-          "other remote": {
-            remoteId: (
-              await writer.db.transaction((tx) =>
-                insertProjectRemote(tx, {
-                  accountId,
-                  projectId,
-                  name: "other",
-                  state: "attached",
-                  origin: "https://github.com",
-                  gitProvider: "github",
-                  defaultBranch: selected.baseBranch,
-                  repoUrl: "https://github.com/other/remote",
-                  forgeRepoId: "870",
-                }),
-              )
-            ).id,
-          },
-          "other runtime": { runtimeId: otherRuntimeId },
-        };
-        const change = changes[mode];
-        if (change) await writer.db.update(tasks).set(change).where(eq(tasks.id, taskId));
-
-        const relayed = vi.fn();
-        const provider = await createRemoteProvider(sender.db, selected.ref);
-        const relay = async (...args: Parameters<typeof sendRuntimeCommand>) => {
-          const [, sent, , authority, , , fence] = args;
-          if (sent.type !== "ProviderOp" || !authority || !fence?.policy)
-            throw new Error("Expected a fenced provider read");
-          const command = {
-            ...sent,
-            op: {
-              type: "checkStartBranch" as const,
-              branch: selected.baseBranch,
-              expectedRepositoryId: selected.verifiedOwner.repositoryId,
-            },
-          };
-          const descriptor = structuredClone({
-            ...fence.policy,
-            args: {
-              ...(fence.policy.args as object),
-              op: command.op,
-              startBranchTaskId: taskId,
-              executionRuntimeId: mode === "sleeping" ? otherRuntimeId : runtimeId,
-              tryStaticStartPat: true,
-              forgeCommandDigest: createHash("sha256")
-                .update(JSON.stringify(runtimeCommandBodySchema.parse(command)))
-                .digest("hex"),
-            },
-          });
-          validateDispatchPolicy(descriptor);
-          await executeDispatchPolicy({ db: sender.db, authority, command }, descriptor, relayed);
-          return {
-            ...(await acceptRuntimeCommand(runtimeId, sent, undefined, authority)),
-            result: { ok: true, value: { exists: true } },
-          };
-        };
-        await vi.mocked(sendRuntimeCommand).withImplementation(relay, async () => {
-          const checked = provider.checkBranch(selected.baseBranch);
-          if (change) await expect(checked).rejects.toThrow();
-          else await expect(checked).resolves.toEqual({ exists: true });
-        });
-        expect(relayed).toHaveBeenCalledTimes(change ? 0 : 1);
-      } finally {
-        await env.destroy();
-      }
-    },
-  );
 });

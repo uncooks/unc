@@ -245,13 +245,6 @@ export class SignedCommitsRequiredError extends GitProviderError {
   }
 }
 
-/** Both endpoints answered: one requires signatures, the other rejected credentials. */
-export class SigningCredentialRefusal extends GitProviderError {
-  constructor() {
-    super("GitHub rejected the signing policy credential.", 401, "unauthorized");
-  }
-}
-
 export class HookTeardownPending extends Error {
   /** The earliest backoff a pending target waits for; null when another caller holds it. */
   readonly notBefore: Date | null;

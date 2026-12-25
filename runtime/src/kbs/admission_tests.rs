@@ -34,12 +34,6 @@ fn every_secret_field_checks_all_binding_components_before_opening() {
     }
     cases.push((json!({"type":"GitPushSsh","agentId":"42","repoUrl":"https://forge.example/o/r","verifiedOwner":owner,"taskId":"1","expectedExecutionGeneration":0,"expectedSpawnIncarnationId":"550e8400-e29b-41d4-a716-446655440000","worktreePath":"/worktrees/owned/42","sshPrivateKey":"key","branch":"main","pushId":"push","prePushHookTimeoutSecs":10}), "/sshPrivateKey"));
     cases.push((json!({"type":"ProviderOp", "authScheme": "github_token","provider":"github","repoUrl":"https://forge.example/o/r","token":"token","deadlineMs":20000,"op":{"type":"probe"}}), "/token"));
-    let start = json!({"type":"ProviderOp", "authScheme":"github_token","provider":"github",
-        "repoUrl":"https://github.com/o/r","token":"signing","existenceToken":"existence",
-        "deadlineMs":20000,"op":{"type":"checkStartBranch","branch":"main",
-            "expectedRepositoryId":"17","credentialMode":"split"}});
-    cases.push((start.clone(), "/token"));
-    cases.push((start, "/existenceToken"));
     cases.push((json!({"type":"McpOAuthRefresh","integrationId":"integration","serverUrl":"https://mcp.example/api","clientId":"client","refreshToken":"refresh"}), "/refreshToken"));
     for name in ["key", "device_code"] {
         cases.push((
@@ -135,82 +129,6 @@ fn every_secret_field_checks_all_binding_components_before_opening() {
             .unwrap();
         }
     }
-}
-
-#[test]
-fn check_start_branch_admits_only_bound_credential_modes() {
-    let mut wrapped = json!({"command":{"type":"ProviderOp","authScheme":"github_token","provider":"github",
-        "repoUrl":"https://github.com/o/r","token":"start-signing-sentinel",
-        "existenceToken":"start-existence-sentinel","deadlineMs":20000,
-        "op":{"type":"checkStartBranch","branch":"main","expectedRepositoryId":"17","credentialMode":"split"}}});
-    assert!(serde_json::from_value::<WireCommand>(wrapped["command"].clone()).is_err());
-    fixtures::seal_command(&mut wrapped);
-    let command = wrapped["command"].clone();
-    let mut keys = AccountKeyStore::default();
-    keys.insert(fixtures::KID.into(), fixtures::account_private())
-        .unwrap();
-    let redactor = crate::redaction::Redactor::default();
-    keys.redactor = Some(redactor.clone());
-    let mut admitted: WireCommand = serde_json::from_value(command.clone()).unwrap();
-    admitted.open_secrets(&keys).unwrap();
-    let crate::types::Command::ProviderOp {
-        token,
-        existence_token,
-        ..
-    } = crate::wire::wire_command_to_command(admitted).unwrap()
-    else {
-        panic!("expected Start ProviderOp");
-    };
-    assert_eq!(token.as_str(), "start-signing-sentinel");
-    assert_eq!(
-        existence_token.unwrap().as_str(),
-        "start-existence-sentinel"
-    );
-    for plaintext in [
-        b"start-signing-sentinel".as_slice(),
-        b"start-existence-sentinel",
-    ] {
-        assert_eq!(redactor.redact_bytes(plaintext), crate::redaction::REDACTED);
-    }
-
-    let mut absent = command.clone();
-    absent.as_object_mut().unwrap().remove("existenceToken");
-    let mut unexpected = command.clone();
-    unexpected["op"]["credentialMode"] = json!("existenceOnly");
-    let mut wrong_provider = command.clone();
-    wrong_provider["provider"] = json!("gitlab");
-    wrong_provider["authScheme"] = json!("gitlab_private_token");
-    let mut legacy = command.clone();
-    legacy["op"] = json!({"type":"checkBranch","branch":"main","expectedRepositoryId":"17"});
-    for form in [absent, unexpected, wrong_provider, legacy] {
-        let mut wire: WireCommand = serde_json::from_value(form).unwrap();
-        assert_eq!(
-            wire.open_secrets(&AccountKeyStore::default()).unwrap_err(),
-            "invalid Start branch credential mode"
-        );
-    }
-    let mut missing_id = command.clone();
-    missing_id["op"]
-        .as_object_mut()
-        .unwrap()
-        .remove("expectedRepositoryId");
-    assert!(serde_json::from_value::<WireCommand>(missing_id).is_err());
-    for (field, invalid_values) in [
-        (
-            "expectedRepositoryId",
-            vec![Value::Null, json!(17), json!("017")],
-        ),
-        ("credentialMode", vec![Value::Null, json!("shared")]),
-    ] {
-        for invalid in invalid_values {
-            let mut wire = command.clone();
-            wire["op"][field] = invalid;
-            assert!(serde_json::from_value::<WireCommand>(wire).is_err());
-        }
-    }
-    let mut null_token = command;
-    null_token["existenceToken"] = Value::Null;
-    assert!(serde_json::from_value::<WireCommand>(null_token).is_err());
 }
 
 #[test]

@@ -1034,12 +1034,6 @@ pub struct WireRequestHead {
     sha: String,
 }
 
-fn present_wire_secret<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<WireSecret>, D::Error> {
-    WireSecret::deserialize(deserializer).map(Some)
-}
-
 // SpawnAgent carries substantially more data than other variants by design.
 #[allow(clippy::large_enum_variant)]
 #[derive(Deserialize)]
@@ -1060,12 +1054,6 @@ pub enum WireCommand {
         #[serde(rename = "repoUrl")]
         repo_url: String,
         token: WireSecret,
-        #[serde(
-            default,
-            rename = "existenceToken",
-            deserialize_with = "present_wire_secret"
-        )]
-        existence_token: Option<WireSecret>,
         #[serde(rename = "authScheme")]
         auth_scheme: crate::types::GitAuthScheme,
         #[serde(rename = "deadlineMs")]
@@ -4587,7 +4575,6 @@ impl WireCommand {
                 provider,
                 repo_url,
                 token,
-                existence_token,
                 auth_scheme,
                 op,
                 ..
@@ -4608,9 +4595,6 @@ impl WireCommand {
                 if !auth_scheme.matches_provider(*provider) {
                     return Err("authScheme does not match provider".into());
                 }
-                if !op.valid_existence_token(*provider, existence_token.is_some()) {
-                    return Err("invalid Start branch credential mode".into());
-                }
                 let origin = canonical_origin(repo_url)?;
                 if matches!(
                     op,
@@ -4621,12 +4605,6 @@ impl WireCommand {
                     return Err("PAT verification requires an HTTPS repository and PAT auth".into());
                 }
                 visit(token, SecretBinding::new("git-token", &origin, ""))?;
-                if let Some(existence_token) = existence_token {
-                    visit(
-                        existence_token,
-                        SecretBinding::new("git-token", &origin, ""),
-                    )?;
-                }
             }
             Self::GitPushSsh {
                 repo_url,
@@ -4832,16 +4810,7 @@ impl WireCommand {
             Ok(())
         }
         match self {
-            Self::ProviderOp {
-                token,
-                existence_token,
-                ..
-            } => {
-                token.open(keys)?;
-                if let Some(existence_token) = existence_token {
-                    existence_token.open(keys)?;
-                }
-            }
+            Self::ProviderOp { token, .. } => token.open(keys)?,
             Self::McpOAuthRefresh { refresh_token, .. } => refresh_token.open(keys)?,
             Self::UpdateMcpServers { servers, .. } => {
                 for entry in servers.values_mut() {
@@ -4974,7 +4943,6 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             provider,
             repo_url,
             token,
-            existence_token,
             auth_scheme,
             deadline_ms,
             op,
@@ -4985,7 +4953,6 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             provider,
             repo_url,
             token: token.into_opened()?,
-            existence_token: existence_token.map(WireSecret::into_opened).transpose()?,
             auth_scheme,
             deadline_ms: deadline_ms.min(120_000),
             op,

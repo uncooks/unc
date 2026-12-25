@@ -6,7 +6,6 @@ import {
   retireProjectRemote,
 } from "@/server/git/project-remotes";
 import { taskCodeTargetSchema } from "@/server/db/json-types";
-import { GitProviderError } from "@/server/git/errors";
 import { repositoryCoordinates } from "@/server/git/repo-url";
 import { getRepoBlobUrl } from "@/lib/repo-blob-url";
 import {
@@ -929,7 +928,6 @@ describe("task repository editor", () => {
       ).toMatchObject({ baseBranch: "release/next", remoteId: a.id, exists: true });
       expect(rules).toHaveBeenCalledWith("release/next");
       expect(check).toHaveBeenCalledWith("release/next");
-      check.mockClear();
       const b = await attach("another", "18");
       expect((await read()).remotes.find((r) => r.id === b.id)?.webUrl).toBe(
         "https://github.com/org/another",
@@ -964,28 +962,7 @@ describe("task repository editor", () => {
       await expect(
         caller.project.listRepoFiles({ projectId, scope: blank, ref: "   " }),
       ).rejects.toMatchObject({ code: "CONFLICT" });
-      const lookup = () =>
-        caller.project.checkBranchExists({ projectId, branch: pasted, scope: pending });
-      // A scoped check refuses on a refused rules read; only the loop editor's
-      // unscoped check treats it as advisory.
-      rules.mockRejectedValueOnce(new GitProviderError("no administration permission", 403));
-      await expect(lookup()).rejects.toThrow("no administration permission");
-      expect(check).not.toHaveBeenCalled();
-      rules.mockResolvedValueOnce({ requiresSignedCommits: null });
-      check.mockResolvedValueOnce({ exists: false });
-      expect(await lookup()).toMatchObject({
-        exists: false,
-        remoteId: b.id,
-        baseBranch: branch,
-        requiresSignedCommits: null,
-      });
       expect(provider).toHaveBeenLastCalledWith(db, { ...owner, remoteId: b.id });
-      expect(check).toHaveBeenLastCalledWith(branch);
-      rules.mockResolvedValueOnce({ requiresSignedCommits: true });
-      await expect(lookup()).rejects.toThrow(/signed commits/i);
-      expect(check).toHaveBeenCalledTimes(1);
-      check.mockRejectedValueOnce(new GitProviderError("denied", 403));
-      await expect(lookup()).rejects.toThrow("denied");
       const save = {
         ...input,
         expectedCardChangeSeq: scope.expectedCardChangeSeq,
@@ -1000,7 +977,9 @@ describe("task repository editor", () => {
       const saved = await read();
       expect(saved).toMatchObject({ remoteId: b.id, baseBranch: branch });
       await expect(caller.task.update(save)).rejects.toMatchObject({ code: "CONFLICT" });
-      await expect(lookup()).rejects.toMatchObject({ code: "CONFLICT" });
+      await expect(
+        caller.project.listRepoFiles({ projectId, scope: pending, ref: pasted }),
+      ).rejects.toMatchObject({ code: "CONFLICT" });
       await db.transaction((tx) => setDefaultProjectRemote(tx, b));
       expect((await read()).remotes.find((r) => r.isDefault)?.id).toBe(b.id);
       await db.transaction((tx) => setDefaultProjectRemote(tx, a));

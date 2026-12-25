@@ -273,24 +273,6 @@ describe("task.update — baseBranch normalization + setup gating", () => {
         expectedCardChangeSeq: await stamped(),
       });
       expect(updated.baseBranch).toBe("feature-base");
-      // A save that changed the pair reports the card revision it was
-      // stamped at; a re-save or another field's edit reports none.
-      expect(updated.repositoryPairRevision).toBe(await stamped());
-      expect(updated.repositoryPairRevision).not.toBeNull();
-      const resaved = await caller.task.update({
-        projectId: project.id,
-        taskId: task.id,
-        baseBranch: "feature-base",
-        expectedCardChangeSeq: await stamped(),
-      });
-      expect(resaved.repositoryPairRevision).toBeNull();
-      const retitled = await caller.task.update({
-        projectId: project.id,
-        taskId: task.id,
-        title: "Renamed",
-      });
-      expect(retitled.repositoryPairRevision).toBeNull();
-
       const cleared = await caller.task.update({
         projectId: project.id,
         taskId: task.id,

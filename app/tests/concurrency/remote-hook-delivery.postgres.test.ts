@@ -10711,7 +10711,7 @@ describePostgres("remote webhook transport", () => {
           await deferredPostCommitWork.run([], () => startRoutedTask(second.db, task.id)),
         ).toBe("started");
         expect(operations.map((o) => o.op.type)).toContain("getCollaboratorPermission");
-        for (const read of ["checkStartBranch", "checkBranch", "branch_rules"])
+        for (const read of ["checkBranch", "branch_rules"])
           expect(operations.map((o) => o.op.type)).not.toContain(read);
         const effect = must(
           (

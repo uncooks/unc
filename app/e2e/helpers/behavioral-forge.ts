@@ -917,11 +917,7 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
     (!input.separateProviderRuntime ? input.executionRuntime : undefined) ??
     (ownedRuntime = await connectFakeRuntime(client, origin, {
       ackCommands: true,
-      capabilities: [
-        "repository-bound-reads-v1",
-        "repository-bound-branches-v1",
-        "pinned-start-branch-check-v1",
-      ],
+      capabilities: ["repository-bound-reads-v1", "repository-bound-branches-v1"],
       results: {
         ProviderOp: forgeRuntimeResults(rest),
         InspectGitMergeability: (command) => ({

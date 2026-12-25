@@ -108,7 +108,6 @@ const BASE_CAPABILITIES: &[&str] = &[
     "gitlab-ci-proof-v6",
     "settings-branch-proof-v1",
     "repository-bound-branches-v1",
-    "pinned-start-branch-check-v1",
     "github-branch-policy-evidence-v1",
     "branch-rule-credentials-v1",
 ];

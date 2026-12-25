@@ -404,14 +404,6 @@ impl Transport {
         self.bind_repository_at_path(expected, None).await
     }
 
-    /// Derive another credential lane before binding either lane to a repository.
-    pub(super) fn with_token(&self, token: SecretString) -> Self {
-        Self {
-            token,
-            ..self.clone()
-        }
-    }
-
     async fn bind_repository_at_path(&self, expected: &str, path: Option<&str>) -> Result<Self> {
         if expected.is_empty()
             || expected.len() > 20

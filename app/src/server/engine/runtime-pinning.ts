@@ -23,7 +23,6 @@ import {
   isRuntimeAsleep,
   isRuntimeConnectedDb,
   isRuntimePlaceableDb,
-  runtimeAsleepSql,
   runtimeConnectedSql,
   runtimePlaceableSql,
 } from "@/server/runtime/presence";
@@ -791,27 +790,15 @@ export async function selectRuntimeForProviderOp(
   opts: {
     accountId: string;
     taskId?: string;
-    executionRuntimeId?: string;
     requiredCapability?: string;
     requiredCapabilities?: readonly string[];
   },
 ): Promise<typeof runtimes.$inferSelect> {
   const ready = readyRuntimeSessions();
-  const executionId = opts.executionRuntimeId;
-  const connected = await accountScopedRuntimes(
-    db,
-    opts.accountId,
-    executionId
-      ? sql`(${runtimeConnectedSql()} OR (${runtimes.id} = ${executionId} AND ${runtimeAsleepSql()}))`
-      : runtimeConnectedSql(),
-  );
-  const asleep =
-    executionId !== undefined &&
-    connected.some((row) => row.id === executionId && isRuntimeAsleep(row.status));
+  const connected = await accountScopedRuntimes(db, opts.accountId, runtimeConnectedSql());
   const candidates = connected.filter(
     (runtime) =>
       runtime.status === "connected" &&
-      (!executionId || asleep || runtime.id === executionId) &&
       (!opts.requiredCapability || runtimeHasCapability(runtime.id, opts.requiredCapability)) &&
       (opts.requiredCapabilities?.every((capability) =>
         runtimeHasCapability(runtime.id, capability),
@@ -824,15 +811,14 @@ export async function selectRuntimeForProviderOp(
           session.activeConnectionSeq === runtime.activeConnectionSeq,
       ),
   );
-  const [task] =
-    opts.taskId && !executionId
-      ? await db
-          .select({ runtimeId: tasks.runtimeId })
-          .from(tasks)
-          .innerJoin(projects, eq(projects.id, tasks.projectId))
-          .where(and(eq(tasks.id, opts.taskId), eq(projects.accountId, opts.accountId)))
-          .limit(1)
-      : [];
+  const [task] = opts.taskId
+    ? await db
+        .select({ runtimeId: tasks.runtimeId })
+        .from(tasks)
+        .innerJoin(projects, eq(projects.id, tasks.projectId))
+        .where(and(eq(tasks.id, opts.taskId), eq(projects.accountId, opts.accountId)))
+        .limit(1)
+    : [];
   const pin = candidates.find((runtime) => runtime.id === task?.runtimeId);
   const ordered = pin
     ? [pin, ...candidates.filter((runtime) => runtime.id !== pin.id)]

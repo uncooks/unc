@@ -97,7 +97,7 @@ import {
   BRANCH_RULE_CREDENTIALS_CAPABILITY,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
 } from "@/server/runtime/protocol";
-import { and, eq, inArray, or, isNull, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { bindingMatches, gitTransportTokenBinding, type SealedEnvelope } from "@/lib/sealed-secret";
 import { runtimes, tasks, taskStates, taskEffects } from "@/server/db/schema";
@@ -141,7 +141,7 @@ import {
 } from "@/server/runtime/connection";
 import { SessionSupersededError } from "@/server/runtime/session-authority";
 import { effectiveGitRepoUrl, parseGitHubRepoUrl, parseGitLabRepoUrl } from "@/server/git/repo-url";
-import { isRuntimeConnectedDb, runtimeAsleepSql } from "@/server/runtime/presence";
+import { isRuntimeConnectedDb } from "@/server/runtime/presence";
 import {
   providerOpResultSchemas,
   type GitlabProjectsCursor,
@@ -1560,21 +1560,6 @@ function checkRemoteOperation(
   reply = false,
   confidentialChannel?: ConfidentialForgeChannel,
 ) {
-  if (op.type === "checkStartBranch") {
-    if (
-      actor ||
-      ci ||
-      reply ||
-      confidentialChannel ||
-      anchor.purpose !== "automation" ||
-      !anchor.remoteId ||
-      !anchor.projectId ||
-      op.expectedRepositoryId !== anchor.forgeRepoId ||
-      (op.credentialMode === "split" && anchor.kind !== "github_app")
-    )
-      throw new CoverageChangedError();
-    return;
-  }
   if (confidentialChannel) {
     if (
       !actor &&
@@ -1727,11 +1712,6 @@ const remoteDispatchPolicy = defineDispatchPolicy(
       })
       .optional(),
     kid: z.string(),
-    existenceKid: z.string().optional(),
-    startBranchTaskId: z.string().optional(),
-    executionRuntimeId: z.string().optional(),
-    // Sent by replicas of the previous release; the ordinary locks below serve it.
-    tryStaticStartPat: z.literal(true).optional(),
     expiresAt: z.number().nullable(),
     op: providerOperationSchema,
     deadlineAt: z.number(),
@@ -1754,9 +1734,6 @@ const remoteDispatchPolicy = defineDispatchPolicy(
       permissionAttempt,
       replyAttempt,
       kid,
-      existenceKid,
-      startBranchTaskId,
-      executionRuntimeId,
       expiresAt,
       op,
       deadlineAt,
@@ -1771,23 +1748,15 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     if (deletion && op.type !== "findCommentByMarker" && op.type !== "getCommentTarget")
       throw new CoverageChangedError();
     checkRemoteOperation(anchor, op, setupActor, ciRead, !!replyAttempt, confidentialChannel);
-    const startBranch = op.type === "checkStartBranch";
     const repeatedPermissionRead =
       nonWaiting === true &&
       (op.type === "getCollaboratorPermission" || op.type === "getMemberAccessLevel");
     // A socket on another replica runs this policy with that replica's own, unlimited handle.
-    const limitWaits = (startBranch || repeatedPermissionRead) && !hasLimitedLockWaits(db);
-    if (
-      startBranch !== (startBranchTaskId !== undefined) ||
-      (startBranch && (historicalRead || permissionAttempt)) ||
-      (command?.type === "ProviderOp" && command.op.type === "checkStartBranch" && !startBranch) ||
-      (startBranch && (op.credentialMode === "split") !== (existenceKid !== undefined))
-    )
-      throw new CoverageChangedError();
+    const limitWaits = repeatedPermissionRead && !hasLimitedLockWaits(db);
     if (runtime.id !== authority.runtimeId || (anchor.slot && anchor.slot.kid !== kid))
       throw new CoverageChangedError();
     const forgeCommand =
-      startBranch || (!ciRead && remoteForgeReadCapability(op))
+      !ciRead && remoteForgeReadCapability(op)
         ? (() => {
             const endpoint = new URL(effectiveGitRepoUrl(anchor.repoUrl));
             if (
@@ -1795,7 +1764,6 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               command.provider !== anchor.provider ||
               command.repoUrl !== (endpoint.pathname === "/" ? endpoint.origin : endpoint.href) ||
               command.token.kid !== kid ||
-              (startBranch && command.existenceToken?.kid !== existenceKid) ||
               !isDeepStrictEqual(command.op, op) ||
               remoteCommandDigest(command) !== forgeCommandDigest
             )
@@ -1827,57 +1795,20 @@ const remoteDispatchPolicy = defineDispatchPolicy(
             if (scoped) await lockProjectCoverage(tx, anchor.accountId, [scoped], options);
             else await lockRemoteCoverage(tx, anchor.accountId, options);
             await assertProviderRuntime(tx, runtime, anchor.accountId);
-            if (startBranch) {
-              if (
-                !startBranchTaskId ||
-                !executionRuntimeId ||
-                !anchor.projectId ||
-                !anchor.remoteId
-              )
-                throw new CoverageChangedError();
-              const [task] = await tx
-                .select({ id: tasks.id })
-                .from(tasks)
-                .where(
-                  and(
-                    eq(tasks.id, startBranchTaskId),
-                    eq(tasks.projectId, anchor.projectId),
-                    eq(tasks.remoteId, anchor.remoteId),
-                    eq(tasks.baseBranch, op.branch),
-                    or(isNull(tasks.runtimeId), eq(tasks.runtimeId, executionRuntimeId)),
-                    executionRuntimeId === runtime.id
-                      ? undefined
-                      : sql`EXISTS (
-                      SELECT FROM ${runtimes} WHERE ${runtimes.id} = ${executionRuntimeId}
-                      AND ${runtimes.accountId} = ${anchor.accountId} AND ${runtimeAsleepSql()})`,
-                  ),
-                )
-                .for("share", { noWait: true });
-              if (!task) throw new CoverageChangedError();
-            }
             if (
               ciRead &&
               anchor.provider === "gitlab" &&
               !PINNED_GITLAB_CI.every((c) => runtimeHasCapability(runtime.id, c))
             )
               throw new RuntimeRequiredError();
-            const kids = existenceKid && existenceKid !== kid ? [kid, existenceKid] : [kid];
-            const keys = await tx
+            const [key] = await tx
               .select({
                 status: accountKeys.status,
                 retireRequestedAt: accountKeys.retireRequestedAt,
               })
               .from(accountKeys)
-              .where(
-                and(
-                  eq(accountKeys.accountId, anchor.accountId),
-                  kids.length === 1 ? eq(accountKeys.id, kid) : inArray(accountKeys.id, kids),
-                ),
-              );
-            if (
-              keys.length !== kids.length ||
-              keys.some((key) => key.status === "retired" || key.retireRequestedAt)
-            )
+              .where(and(eq(accountKeys.accountId, anchor.accountId), eq(accountKeys.id, kid)));
+            if (!key || key.status === "retired" || key.retireRequestedAt)
               throw new CoverageChangedError();
             if (replyAttempt) {
               const { lease, callBudgetMs } = replyAttempt;
@@ -1996,7 +1927,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
       dispatch,
       historicalRead && credentialOp(op) === "provider_read" && !restartRead
         ? "nowait_read"
-        : historicalRead || restartRead || startBranch
+        : historicalRead || restartRead
           ? true
           : nonWaiting,
     );

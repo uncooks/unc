@@ -112,7 +112,6 @@ const operations: ProviderOperation[] = [
   { type: "validateCredentials", defaultBranch: "main" },
   { type: "verifyGitPatRepository" },
   { type: "checkBranch", branch: "main" },
-  { type: "checkStartBranch", branch: "main", expectedRepositoryId: "7" },
   { type: "pushBranch", branchName: "topic", baseShaOrRef: "main" },
   { type: "registerWebhook", webhookUrl: "https://control.example/hook", secret: "app-secret" },
   {
@@ -242,13 +241,6 @@ const builders = {
   }),
   checkUserPushAccess: () => ({ ok: true, value: { allowed: true } }),
   branch_rules: () => ({ ok: true, value: { requiresSignedCommits: null } }),
-  checkStartBranch: () => ({
-    ok: true,
-    value: {
-      signing: { ok: true, value: { requiresSignedCommits: null } },
-      existence: { ok: true, value: { exists: true } },
-    },
-  }),
   request_reviewers: () => ({ ok: true, value: null }),
 } satisfies Required<FakeProviderOpResults>;
 function provider(op: ProviderOperation): Extract<RuntimeCommandBody, { type: "ProviderOp" }> {

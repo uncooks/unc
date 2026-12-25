@@ -11,7 +11,6 @@ import { documentPath, withActingTaskContext } from "@/lib/entity-urls";
 import { normalizeProviderDocumentTitle } from "@/lib/provider-document-title";
 import { formatDocumentRef } from "@/lib/unc-ref";
 import {
-  PINNED_START_BRANCH_CHECK_CAPABILITY,
   REPOSITORY_BOUND_HOOKS_CAPABILITY,
   type RuntimeCommandBody,
 } from "@/server/runtime/protocol";
@@ -913,8 +912,6 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
       // The source conversation and its linked development task run concurrently.
       capacity: { cpuCores: 2, totalRamBytes: 8 * 2 ** 30 },
       ackCommands: true,
-      // Pinned Start checks the target branch on the execution runtime.
-      capabilities: [PINNED_START_BRANCH_CHECK_CAPABILITY],
       results: { ProviderOp: fakeGitLabRuntimeResults(fakeGitLab) },
     });
     closeRuntime = runtime.close;

@@ -50,8 +50,6 @@ export const GITHUB_APP_OPERATION_PERMISSIONS = {
   validateCredentials: repoRead,
   verifyGitPatRepository: null,
   checkBranch: repoRead,
-  // Start uses the existing per-component operation grants, never a union.
-  checkStartBranch: null,
   branch_rules: { metadata: "read", administration: "read" },
   listRepoFiles: repoRead,
   pushBranch: { contents: "write", metadata: "read" },
