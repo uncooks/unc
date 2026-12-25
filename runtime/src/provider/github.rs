@@ -162,7 +162,7 @@ fn gate_settlement(run: &Value) -> Value {
         _ => json!({"kind":"cleared","cleared":[name]}),
     }
 }
-pub(super) async fn check_branch(t: &Transport, branch: &str, bound: bool) -> Result<Value> {
+async fn check_branch(t: &Transport, branch: &str, bound: bool) -> Result<Value> {
     let response = t
         .request(
             Method::GET,
@@ -340,9 +340,6 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                 &branch,
                 expected_repository_id.as_deref(),
                 branch_policy_evidence,
-                expected_repository_id.is_some()
-                    && t.result_features
-                        .contains(&crate::types::ProviderResultFeature::BranchRuleCredentials),
             )
             .await
         }
@@ -419,7 +416,6 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             )
         }
         CheckBranch { branch, .. } => check_branch(t, &branch, bound.is_some()).await,
-        CheckStartBranch { .. } => Err(ProviderError::invalid("use the Start branch dispatcher")),
         PushBranch {
             branch_name,
             base_sha_or_ref,
@@ -1075,12 +1071,11 @@ fn signing_verdict(rules: Option<bool>, classic: Option<bool>) -> Option<bool> {
     }
 }
 
-pub(super) async fn branch_rules(
+async fn branch_rules(
     t: &Transport,
     branch: &str,
     expected: Option<&str>,
     evidence: Option<crate::types::BranchPolicyAuthority>,
-    report_credential_rejection: bool,
 ) -> Result<Value> {
     let name = branch;
     let branch = segment(branch)?;
@@ -1122,7 +1117,11 @@ pub(super) async fn branch_rules(
             || classic.as_ref().is_err_and(|e| e.class == "unauthorized");
         let classic = classic.ok().and_then(|v| v["enabled"].as_bool());
         let mut reply = json!({"requiresSignedCommits":signing_verdict(rules.ok(), classic)});
-        if rejected && report_credential_rejection {
+        if rejected
+            && expected.is_some()
+            && t.result_features
+                .contains(&crate::types::ProviderResultFeature::BranchRuleCredentials)
+        {
             reply["credentialRejected"] = json!(true);
         }
         return Ok(reply);

@@ -4408,19 +4408,13 @@ describe("resume-owned first start launches", () => {
       const { REPOSITORY_BOUND_PROVISION_CAPABILITIES } = await import("@/server/runtime/protocol");
       const current = registerStubRuntimeSocket(f.runtime.runtimeId, [
         ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
-        "pinned-start-branch-check-v1",
       ]);
       f.authority = current;
       runtimeMocks.authority = current;
       await connectTestRuntime(db, f.runtime.runtimeId, { session: current });
       await db
         .update(runtimes)
-        .set({
-          capabilities: [
-            ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
-            "pinned-start-branch-check-v1",
-          ],
-        })
+        .set({ capabilities: [...REPOSITORY_BOUND_PROVISION_CAPABILITIES] })
         .where(eq(runtimes.id, f.runtime.runtimeId));
       await db
         .update(tasks)

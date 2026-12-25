@@ -781,7 +781,7 @@ async fn bot_projects(
     Ok(json!({"projects":out,"nextCursor":{"gitlabPage":page,"skip":0}}))
 }
 
-pub(super) async fn branch_rules(t: &Transport, branch: &str) -> Result<Value> {
+async fn branch_rules(t: &Transport, branch: &str) -> Result<Value> {
     segment(branch)?;
     let requirement = t.get("/push_rule", &[]).await.ok().and_then(|v| {
         if v.is_null() {
@@ -797,7 +797,7 @@ pub(super) async fn branch_rules(t: &Transport, branch: &str) -> Result<Value> {
     Ok(json!({"requiresSignedCommits":requirement}))
 }
 
-pub(super) async fn check_branch(t: &Transport, branch: &str, bound: bool) -> Result<Value> {
+async fn check_branch(t: &Transport, branch: &str, bound: bool) -> Result<Value> {
     let res = t
         .request(
             Method::GET,
@@ -1015,7 +1015,6 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             )
         }
         CheckBranch { branch, .. } => check_branch(t, &branch, bound.is_some()).await,
-        CheckStartBranch { .. } => Err(ProviderError::invalid("use the Start branch dispatcher")),
         PushBranch {
             branch_name,
             base_sha_or_ref,

@@ -4644,7 +4644,6 @@ describePostgres("project remote storage", () => {
               { id: "claude", name: "Claude", models: [{ id: "sonnet", efforts: [] }] },
             ],
             capabilities: [
-              "pinned-start-branch-check-v1",
               REPOSITORY_BOUND_HOOKS_CAPABILITY,
               "repository-bound-reads-v1",
               "repository-bound-branches-v1",

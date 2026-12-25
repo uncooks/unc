@@ -4,7 +4,6 @@ import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { PINNED_PUBLICATION_CAPABILITY } from "./protocol";
 import {
   pinnedSocketPolicy,
-  REMOTE_READ_POLICY,
   executeDispatchPolicy,
   validateDispatchPolicy,
 } from "./dispatch-policy";
@@ -2397,12 +2396,6 @@ export async function sendCommandWithAckLocal(
     }
   };
   requireSocketCapabilities();
-  if (
-    message.command.type === "ProviderOp" &&
-    message.command.op.type === "checkStartBranch" &&
-    (beforeDispatch || !authority || dispatchFence?.policy?.kind !== REMOTE_READ_POLICY)
-  )
-    throw new CommandNotDispatchedError("Pinned Start requires its repository dispatch policy");
 
   const dispatchedMessage = message;
   const { commandId } = dispatchedMessage;

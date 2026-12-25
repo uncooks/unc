@@ -11,10 +11,7 @@ import { clientCheckpointSchema } from "@/lib/client-cache/schema";
 import { readCheckpointRows } from "./helpers/client-db";
 import { captureTrpcProcedureCalls } from "./helpers/trpc-request-capture";
 import { createGitLabWebhooks, gitLabWebhookRegistrationRequests } from "./helpers/gitlab-webhooks";
-import {
-  PINNED_START_BRANCH_CHECK_CAPABILITY,
-  REPOSITORY_BOUND_HOOKS_CAPABILITY,
-} from "@/server/runtime/protocol";
+import { REPOSITORY_BOUND_HOOKS_CAPABILITY } from "@/server/runtime/protocol";
 import { fakeGitLabRuntimeResults } from "./helpers/fake-gitlab-runtime";
 import { test, expect, type Page } from "@playwright/test";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
@@ -296,7 +293,7 @@ test.describe("Dormancy park", () => {
     if (!fakeGitLab) throw new Error("Fake GitLab is not running");
     fakeRuntime = await connectFakeRuntime(client, origin, {
       ackCommands: true,
-      capabilities: [PINNED_START_BRANCH_CHECK_CAPABILITY, REPOSITORY_BOUND_HOOKS_CAPABILITY],
+      capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY],
       results: { ProviderOp: fakeGitLabRuntimeResults(fakeGitLab) },
     });
     const project = await client.e2e.seedRepositoryProject.mutate({
