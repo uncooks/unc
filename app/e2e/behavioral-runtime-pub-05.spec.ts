@@ -1,6 +1,7 @@
 // Covers PUB-05.
 import { stat } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
+import { expectRemovedPaths, settleAgentDataRemovals } from "./helpers/behavioral-dormancy";
 import {
   awaitsRelease,
   commits,
@@ -148,12 +149,11 @@ test("PUB-05", async ({ page }, testInfo) => {
           });
           expect((await state.results()).currentResult?.attempts[0]?.state).toBe("submitted");
           expect((await stat(worktree)).isDirectory()).toBe(true);
-          const effects = await fixture.seeded.client.e2e.dispatchTaskEffects.mutate({
+          const { remaining } = await fixture.seeded.client.e2e.settleTaskAgentDataRemovals.mutate({
             ...state.owner,
-            kinds: ["worktree_cleanup"],
             observe: true,
           });
-          expect(effects).toEqual([]);
+          expect(remaining).toEqual([]);
           expect(phasesAfter(0)).not.toContain("closed");
         });
 
@@ -206,6 +206,8 @@ test("PUB-05", async ({ page }, testInfo) => {
           completedVersion = completed?.version ?? 0;
           finishedAt = (await state.task())?.taskState.finishedAt ?? null;
           expect(finishedAt).not.toBeNull();
+          await settleAgentDataRemovals(fixture);
+          await expectRemovedPaths([worktree]);
         });
 
         await test.step("PUB-05-Late-Merge-Delivery", async () => {

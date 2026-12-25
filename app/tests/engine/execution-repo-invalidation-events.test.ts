@@ -13,11 +13,6 @@ import { activeAgentsSignal, testSignalContext } from "../helpers/runtime-signal
  * `AgentStateChanged` alongside its row write; this file pins the same contract
  * for `execution_repo_invalidated`.
  *
- * The second half is the part that is easy to get wrong in the other
- * direction. `refireExecutionInvalidationFence` re-asserts this same fence on
- * EVERY reconnect (see the ActiveAgents reconcile in `runtime/signals.ts`), so
- * emitting from there too would repeat the line in the user's transcript
- * forever. Only the two sites that ORIGINATE the marker emit.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
@@ -241,12 +236,10 @@ describe("execution-repo invalidation — the fence is announced, once", () => {
     }
   });
 
-  it("does not re-announce on reconnect, when the refire re-asserts the same fence", async () => {
+  it("preserves the announced invalidation during reconnect without issuing teardown commands", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { projectId, runtimeId, workerAgentId } = await seedProjectWithOneAgent(db);
-      // Capabilities must be registered or the reconcile skips a generation>0
-      // row entirely and this would pass without the refire ever running.
       vi.mocked(isRuntimeConnected).mockReturnValue(false);
       await invalidateAgentExecutionTargets(db, { executionProjectId: projectId });
       expect(await stateEventsFor(db, workerAgentId)).toHaveLength(1);
@@ -267,8 +260,6 @@ describe("execution-repo invalidation — the fence is announced, once", () => {
       const [fenced] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
       if (!fenced) throw new Error("agent missing");
 
-      // Absent from the snapshot, then present at the fenced generation: both
-      // reachable shapes that route through `refireExecutionInvalidationFence`.
       vi.mocked(sendRuntimeCommand).mockClear();
       await handleRuntimeSignal(
         activeAgentsSignal([], authority.connectionId),
@@ -291,15 +282,23 @@ describe("execution-repo invalidation — the fence is announced, once", () => {
         fakeCtx(runtimeId, authority),
       );
 
-      // Prove the refire actually ran before concluding it stayed silent —
-      // the reconcile skips a generation>0 row wholesale without the
-      // capability, and this assertion would otherwise pass for that reason.
-      const reconnectCommands = vi
-        .mocked(sendRuntimeCommand)
-        .mock.calls.map(([, command]) => command.type);
-      expect(reconnectCommands).toContain("StopAgent");
-      expect(reconnectCommands).toContain("RemoveWorktree");
-
+      expect(
+        vi
+          .mocked(sendRuntimeCommand)
+          .mock.calls.filter(
+            ([, command]) =>
+              command.type === "StopAgent" ||
+              command.type === "RemoveCheckout" ||
+              command.type === "RemoveAgent",
+          ),
+      ).toEqual([]);
+      const [current] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      expect(current).toMatchObject({
+        errorType: "execution_repo_invalidated",
+        executionGeneration: fenced.executionGeneration,
+        pid: null,
+        worktreePath: fenced.worktreePath,
+      });
       // Still one. A line that repeats on every reconnect is noise, not news.
       expect(await stateEventsFor(db, workerAgentId)).toHaveLength(1);
     } finally {

@@ -1,3 +1,4 @@
+import { PROVIDER_HOME_ENV_NAMES } from "@/server/runtime/provider-home-env";
 import { maxRecordKeys } from "@/lib/record-key-count";
 import {
   effectiveRuntimeMaxAgents,
@@ -92,6 +93,8 @@ const runtimeNameSchema = z
   .max(RUNTIME_NAME_MAX_LENGTH, `Name must be at most ${RUNTIME_NAME_MAX_LENGTH} characters`)
   .transform((s) => s.trim())
   .pipe(z.string().min(1, "Name is required"));
+
+const providerHomeEnvNames = new Set<string>(PROVIDER_HOME_ENV_NAMES);
 
 const runtimeEnvKeySchema = z
   .string()
@@ -593,6 +596,11 @@ export const runtimeRouter = router({
       }),
     )
     .mutation(async ({ ctx, input }) => {
+      if (providerHomeEnvNames.has(input.key))
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: `Set ${input.key} on the runtime container instead.`,
+        });
       const env = await ctx.db.transaction(async (tx) => {
         const runtime = await assertCanManageRuntime(
           tx,

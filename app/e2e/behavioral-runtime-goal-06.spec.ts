@@ -27,7 +27,12 @@ import {
   submitsResult,
   updatesMemories,
 } from "./helpers/agent-script";
-import { sendBehavioralChat, settleTaskEffects } from "./helpers/behavioral-dormancy";
+import {
+  expectRemovedPaths,
+  sendBehavioralChat,
+  settleAgentDataRemovals,
+  settleTaskEffects,
+} from "./helpers/behavioral-dormancy";
 import {
   configureGoal,
   expectMergeParents,
@@ -441,6 +446,7 @@ test("GOAL-06: Goal publication, main drift and a follow-up", async ({ page }, i
           projectId: fixture.seeded.projectId,
           id: memory.id,
         });
+        const closingGoalie = await goalie();
         await test.step("GOAL-06-Accept-Merge", async () => {
           await page.reload();
           await waitForSyncedResultTranscript(page);
@@ -458,7 +464,9 @@ test("GOAL-06: Goal publication, main drift and a follow-up", async ({ page }, i
             phase: "closed",
             outcome: "success",
           });
-          await settleTaskEffects(fixture, ["goal_cascade", "worktree_cleanup"]);
+          await settleTaskEffects(fixture, ["goal_cascade"]);
+          await settleAgentDataRemovals(fixture);
+          await expectRemovedPaths([closingGoalie.worktreePath]);
         });
         await test.step("GOAL-06-Goal-Memory-Global", async () => {
           expect(beforeMemoryAccept).toMatchObject({ content: SHARED_MEMORY });
@@ -479,6 +487,7 @@ test("GOAL-06: Goal publication, main drift and a follow-up", async ({ page }, i
           await fixture.waitForGate(reopen);
           const reopenedGoalie = await goalie();
           expect(reopenedGoalie.branchName).not.toBe(closedBranch);
+          expect(reopenedGoalie.sessionId).toBe(closingGoalie.sessionId);
           expect(await worktreeHead(reopenedGoalie.worktreePath)).toBe(remoteMain);
           await state.waitForPhase("execute");
           await configureGoal(fixture, { holdChildStarts: true });

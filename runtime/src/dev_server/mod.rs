@@ -59,6 +59,7 @@ pub struct DevServerHandle {
     pub(crate) _stop_token: oneshot::Sender<()>,
     /// Completes after the supervisor has reaped the shell child.
     pub(crate) reaped: Option<tokio::sync::watch::Receiver<bool>>,
+    pub(crate) removal_capacity: tokio_util::sync::CancellationToken,
 }
 
 // ── PlaywrightDashboardHandle ────────────────────────────────────────────────
@@ -75,6 +76,7 @@ pub struct PlaywrightDashboardHandle {
     /// Linux/macOS process-group id == pid because `setsid` makes the child
     /// the session/group leader.
     pub pgid: i32,
+    pub(crate) reaped: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 // ── Process-group helpers ────────────────────────────────────────────────────
@@ -348,6 +350,8 @@ pub async fn start_dev_server(
     let stopped = Arc::new(AtomicBool::new(false));
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
 
+    let removal_capacity = signal_tx.removal_capacity();
+    let signal_tx = signal_tx.with_removal_capacity(removal_capacity.clone());
     let (reaped_tx, reaped_rx) = tokio::sync::watch::channel(false);
     let task = dev_server_task(
         agent_id.clone(),
@@ -359,6 +363,7 @@ pub async fn start_dev_server(
         child,
         stop_rx,
         stopped.clone(),
+        removal_capacity.clone(),
         signal_tx,
         dev_servers,
     );
@@ -376,6 +381,7 @@ pub async fn start_dev_server(
         stopped,
         _stop_token: stop_tx,
         reaped: Some(reaped_rx),
+        removal_capacity,
     })
 }
 
@@ -392,6 +398,7 @@ async fn dev_server_task(
     mut child: Child,
     mut stop_rx: oneshot::Receiver<()>,
     stopped: Arc<AtomicBool>,
+    removal_capacity: tokio_util::sync::CancellationToken,
     signal_tx: SignalSender,
     dev_servers: Arc<RwLock<HashMap<AgentId, DevServerHandle>>>,
 ) {
@@ -419,6 +426,7 @@ async fn dev_server_task(
             return;
         }
         Phase1::ChildDied => {
+            send_pgroup_signal(pgid, nix::sys::signal::Signal::SIGKILL);
             if !stopped.load(Ordering::SeqCst) {
                 let _ = signal_tx
                     .send(Signal::DevServerFailed {
@@ -442,6 +450,12 @@ async fn dev_server_task(
             return;
         }
         Phase1::TimedOut => {
+            tokio::select! {
+                biased;
+                _ = removal_capacity.cancelled() => {},
+                _ = kill_pgroup_graceful(pgid) => {},
+            }
+            let _ = reap_stopped_child(&mut child, pgid).await;
             if !stopped.load(Ordering::SeqCst) {
                 let _ = signal_tx
                     .send(Signal::DevServerFailed {
@@ -465,8 +479,6 @@ async fn dev_server_task(
                 )
                 .await;
             }
-            tokio::spawn(kill_pgroup_graceful(pgid));
-            let _ = reap_stopped_child(&mut child, pgid).await;
             return;
         }
         Phase1::Ready => {}
@@ -496,6 +508,8 @@ async fn dev_server_task(
             let _ = reap_stopped_child(&mut child, pgid).await;
         }
         exit = child.wait() => {
+            // The shell can exit while members of its process group remain.
+            send_pgroup_signal(pgid, nix::sys::signal::Signal::SIGKILL);
             if !stopped.load(Ordering::SeqCst) {
                 let signal = match exit {
                     Ok(status) if status.success() => Signal::DevServerStopped {
@@ -519,8 +533,6 @@ async fn dev_server_task(
                 let _ = signal_tx.send(signal).await;
                 remove_exact_server(&dev_servers, &agent_id, execution_generation, spawn_incarnation_id, &dev_server_id).await;
             }
-            // Clean up any straggler processes in the group.
-            let _ = send_pgroup_signal(pgid, nix::sys::signal::Signal::SIGKILL);
         }
     }
 }
@@ -642,12 +654,21 @@ pub async fn start_playwright_dashboard_using(
 
     // Keep draining stdout so a chatty dashboard never blocks on a full pipe,
     // and reap the child when it exits. Teardown goes through the pgid.
+    let (reaped_tx, reaped) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
-        while let Ok(Some(_)) = lines.next_line().await {}
-        let _ = child.wait().await;
+        let drain = async { while let Ok(Some(_)) = lines.next_line().await {} };
+        tokio::select! {
+            _ = child.wait() => {}
+            _ = drain => { let _ = child.wait().await; }
+        }
+        let _ = reaped_tx.send(true);
     });
 
-    Ok(PlaywrightDashboardHandle { port, pgid })
+    Ok(PlaywrightDashboardHandle {
+        port,
+        pgid,
+        reaped: Some(reaped),
+    })
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -691,6 +712,7 @@ mod tests {
                 stopped: Arc::new(AtomicBool::new(false)),
                 _stop_token: stop_tx,
                 reaped: None,
+                removal_capacity: Default::default(),
             },
         )]));
         remove_exact_server(
@@ -752,6 +774,7 @@ mod tests {
                 child,
                 stop_rx,
                 Arc::new(AtomicBool::new(false)),
+                tokio_util::sync::CancellationToken::new(),
                 sender,
                 Arc::new(RwLock::new(HashMap::new())),
             ));

@@ -1,3 +1,4 @@
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { ulid } from "ulid";
 import { scaffoldTask } from "../helpers/fixtures";
 import {
@@ -41,6 +42,7 @@ import {
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
+import { removalPending } from "@/server/engine/agent-data-removal-state";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { createTestRuntime, seedWorkflowWithTwoAgents } from "../helpers/runtime-fixtures";
 import {
@@ -53,6 +55,7 @@ import {
   taskAgentResumeOwners,
   pendingAgentInputs,
   events,
+  forkSpawnAttempts,
   todos,
 } from "@/server/db/schema";
 import { FORK_SETUP_FAILED_STOP_REASON } from "@/server/db/lifecycle";
@@ -65,17 +68,7 @@ import type { RuntimeSignalContext } from "@/server/runtime/connection";
 import { sweepIdleAgentProcesses } from "@/server/engine/idle-agent-park";
 import { DORMANCY_PARK_STOP_REASON } from "@/server/engine/dormancy-wake";
 
-vi.mock("@/server/runtime/commands", async () => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
-    "@/server/runtime/commands",
-  );
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
 
 vi.mock("@/server/runtime/connection", async () => {
   const actual = await vi.importActual<typeof import("@/server/runtime/connection")>(
@@ -98,6 +91,9 @@ import {
   pauseMatrix,
 } from "../helpers/pause-fixtures";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+import * as runtimeCommands from "@/server/runtime/commands";
+
+checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);
 import { publishUiTaskEvent } from "@/server/ui/hub";
 
 function fakeCtx(
@@ -515,9 +511,14 @@ describe("ActiveAgents reconciliation — intentionally stopped agents", () => {
           expect((await db.select().from(agents).where(eq(agents.id, worker.id)))[0]).toMatchObject(
             { executionGeneration: worker.executionGeneration + 1, state: "working", pid: 99 },
           );
-          expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, cmd]) => cmd.type)).not.toContain(
-            "RemoveWorktree",
-          );
+          expect(await removalPending(db, f.runtimeId, worker.id)).toBeUndefined();
+          expect(
+            vi
+              .mocked(sendRuntimeCommand)
+              .mock.calls.filter(
+                ([, cmd]) => cmd.type === "RemoveCheckout" || cmd.type === "RemoveAgent",
+              ),
+          ).toEqual([]);
           expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, cmd]) => cmd.type)).not.toContain(
             "StopAgent",
           );
@@ -690,7 +691,7 @@ describe("ActiveAgents reconciliation — fork attempts that never settled", () 
   // fork; restarting it would run a plain worker without the copied context.
   async function seedUnfinishedFork(db: Awaited<ReturnType<typeof createTestDatabase>>["db"]) {
     const fixture = await setupConnectedRuntime(db);
-    await db
+    const [worker] = await db
       .update(agents)
       .set({
         state: "working",
@@ -699,7 +700,29 @@ describe("ActiveAgents reconciliation — fork attempts that never settled", () 
         intentionalStopAt: null,
         stopReason: null,
       })
-      .where(eq(agents.id, fixture.workerAgentId));
+      .where(eq(agents.id, fixture.workerAgentId))
+      .returning();
+    const [source] = await db
+      .select({ id: agents.id })
+      .from(agents)
+      .where(and(eq(agents.taskId, fixture.taskId), eq(agents.wireName, "coordinator")));
+    if (!worker?.turnIncarnationId || !source) throw new Error("fork owners missing");
+    await db.insert(forkSpawnAttempts).values({
+      attemptId: "fork-attempt-1",
+      rootAttemptId: "fork-attempt-1",
+      taskId: fixture.taskId,
+      agentId: worker.id,
+      runtimeId: fixture.runtimeId,
+      generation: worker.executionGeneration,
+      incarnation: worker.turnIncarnationId,
+      repoExpiries: [],
+      sourceSessionId: "source-session",
+      sourceAgentId: source.id,
+      runtimeCommandId: crypto.randomUUID(),
+      state: "dispatching",
+      claimToken: crypto.randomUUID(),
+      claimUntil: new Date(Date.now() + 60_000),
+    });
     return fixture;
   }
 
@@ -729,10 +752,14 @@ describe("ActiveAgents reconciliation — fork attempts that never settled", () 
       expect(row?.pid).toBeNull();
       expect(row?.intentionalStopAt).not.toBeNull();
       expect(row?.stopReason).toBe(FORK_SETUP_FAILED_STOP_REASON);
-      expect(row?.forkCleanupAttemptId).toBe("fork-attempt-1");
-      expect(stopCommandsFor(workerAgentId)).toEqual([
-        expect.objectContaining({ keepWorktree: false }),
-      ]);
+      expect(row?.forkCleanupAttemptId).toBeNull();
+      expect(stopCommandsFor(workerAgentId)).toEqual([]);
+      expect(await removalPending(db, runtimeId, workerAgentId)).toMatchObject({ scope: "agent" });
+      const [attempt] = await db
+        .select()
+        .from(forkSpawnAttempts)
+        .where(eq(forkSpawnAttempts.agentId, workerAgentId));
+      expect(attempt).toMatchObject({ state: "failed", claimToken: null, claimUntil: null });
       expect(spawnCommandsFor(workerAgentId)).toEqual([]);
     } finally {
       await destroyTestDatabase(pglite);
@@ -751,10 +778,16 @@ describe("ActiveAgents reconciliation — fork attempts that never settled", () 
       );
 
       const [row] = await db.select().from(agents).where(eq(agents.id, workerAgentId)).limit(1);
-      expect(row?.state).toBe("unknown");
+      expect(row?.state).toBe("errored");
       expect(row?.forkCleanupAttemptId).toBeNull();
       expect(row?.intentionalStopAt).not.toBeNull();
       expect(row?.stopReason).toBe(FORK_SETUP_FAILED_STOP_REASON);
+      expect(await removalPending(db, runtimeId, workerAgentId)).toMatchObject({ scope: "agent" });
+      const [attempt] = await db
+        .select()
+        .from(forkSpawnAttempts)
+        .where(eq(forkSpawnAttempts.agentId, workerAgentId));
+      expect(attempt).toMatchObject({ state: "failed", claimToken: null, claimUntil: null });
       expect(spawnCommandsFor(workerAgentId)).toEqual([]);
       const spawnOwners = await db
         .select({ id: taskEffects.id })

@@ -1,3 +1,4 @@
+import { agentDataRemovals } from "@/server/db/schema";
 import type { WebSocket } from "ws";
 import { registerUiTaskSubscriber } from "@/server/ui/hub";
 import { SHARED_POLICY_ATTEMPTS, useFakeContentionClock } from "../helpers/contention-clock";
@@ -708,10 +709,6 @@ describe("replacement goal-child first start", () => {
         if (snapshot?.kind !== "git" || !snapshot.effectiveRepoUrl || !snapshot.verifiedOwner) {
           throw new Error("replacement coordinator is missing verified repository evidence");
         }
-        const repository = {
-          repoUrl: snapshot.effectiveRepoUrl,
-          verifiedOwner: snapshot.verifiedOwner,
-        };
         await updateTaskPolicy(db, fixture.sourceTaskId, { userManaged });
         await updateTaskPolicy(db, fixture.replacementTaskId, { userManaged });
         expect(started.notificationId).not.toBeNull();
@@ -785,30 +782,17 @@ describe("replacement goal-child first start", () => {
         expect(
           await db
             .select({
-              taskId: taskEffects.taskId,
-              effectKind: taskEffects.effectKind,
-              target: taskEffects.target,
-              payload: taskEffects.payload,
+              agentId: agentDataRemovals.agentId,
+              runtimeId: agentDataRemovals.runtimeId,
+              scope: agentDataRemovals.scope,
             })
-            .from(taskEffects)
-            .where(
-              and(
-                eq(taskEffects.taskId, fixture.replacementTaskId),
-                eq(taskEffects.effectKind, "worktree_cleanup"),
-              ),
-            ),
+            .from(agentDataRemovals)
+            .where(eq(agentDataRemovals.agentId, started.coordinator.id)),
         ).toEqual([
           {
-            taskId: fixture.replacementTaskId,
-            effectKind: "worktree_cleanup",
-            target: String(started.coordinator.id),
-            payload: {
-              worktreePath: started.coordinator.worktreePath,
-              runtimeId: started.coordinator.runtimeId,
-              executionGeneration: started.coordinator.executionGeneration,
-              spawnIncarnationId: started.coordinator.turnIncarnationId,
-              repository,
-            },
+            agentId: started.coordinator.id,
+            runtimeId: started.coordinator.runtimeId,
+            scope: "checkout",
           },
         ]);
         // `TaskFailed` belongs to the closed replacement, not to the goal task

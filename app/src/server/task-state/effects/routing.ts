@@ -1,5 +1,9 @@
-import { invalidationStopShouldResume } from "./stop-journal";
-import { verifiedGitRepositorySchema } from "@/server/git/verified-repository-owner";
+import { deleteTaskUploads } from "@/server/engine/upload-detach";
+import {
+  AgentDataRemovalPendingError,
+  isAgentDataRemovalPendingError,
+  removalPending,
+} from "@/server/engine/agent-data-removal-state";
 import { handlePrCloseEffect } from "@/server/engine/results/pr-cleanup";
 import type { ChatFailureNotice, StoredFailureNotice } from "@/server/engine/chat-failure-events";
 import { deliverChildStatusNotice } from "@/server/engine/child-status-notice";
@@ -20,7 +24,6 @@ import { recoverForkBatch } from "@/server/engine/plan";
 import { activeConversationBranchRolloverSql } from "@/server/engine/results/conversation-branch-rollover-query";
 import { handleConversationBranchRollover } from "@/server/engine/results/conversation-branch-rollover";
 import type { ExternalFailureReport, ExternalSuccess } from "@/server/external-failure";
-import { holdTeardownForClosureReviewDream } from "@/server/engine/closure-review-dream";
 import { cascadeGoalTerminalForTask } from "@/server/engine/goal-terminal-cascade";
 import {
   parseAgentSpawnRepairTarget,
@@ -126,11 +129,7 @@ import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import type { SpawnFailureMarker } from "@/server/engine/agent-execution-repo";
 import { decryptPushAuth } from "@/server/app-secrets";
 import { wireCommandId } from "@/server/runtime/command-id";
-import {
-  archiveRetirementCleanupSchema,
-  dbRepairPayloadSchema,
-  EFFECT_INTENT_SPECS,
-} from "./intents";
+import { dbRepairPayloadSchema, EFFECT_INTENT_SPECS } from "./intents";
 import { effectRoutingSql } from "./lanes";
 import { rearmEffect } from "./rearm";
 import { isReversibleIdleRest } from "@/server/engine/idle-agent-rest";
@@ -164,12 +163,6 @@ import { getUrlPolicy } from "@/server/routing/url-policy";
 import { BlockedDestinationError } from "@/server/network/public-fetch";
 import { getWebPush, resolvePushUrl, sendPublicPush } from "@/server/notifications/web-push";
 import { z } from "zod";
-import {
-  CLEANUP_PERMISSION_DENIED_PREFIX,
-  cleanupTaskWorktreeEffect,
-  purgeTaskDataEffect,
-  purgeAgentSessionsEffect,
-} from "@/server/engine/worktree-cleanup";
 import {
   armMemoryGraphWork,
   recordProjectMemoryGraphDirty,
@@ -258,7 +251,6 @@ export type EffectHandlerResult =
   | { outcome: "not_implemented_in_wave_1" };
 
 export interface EffectHandlerContext {
-  workspaceDeletion?: import("@/server/engine/workspace-deletion").InvalidationOwner;
   sendWitness?: SendWitness;
   db: AppDb;
   now?: Date;
@@ -284,78 +276,44 @@ function effectHandlerErrorMessage(error: Error | string): string {
   return reportPublicFailure(error, "effect-handler");
 }
 
-async function handleWorktreeCleanup(
-  effect: TaskEffectRow,
-  context?: EffectHandlerContext,
-): Promise<EffectHandlerResult> {
-  if (context === undefined) return notImplemented(effect);
-  const payload = z
-    .object({
-      worktreePath: z.string(),
-      runtimeId: z.string().min(1).nullable(),
-      executionGeneration: z.number().int().nonnegative(),
-      spawnIncarnationId: z.string().min(1).nullable(),
-      repository: verifiedGitRepositorySchema.optional(),
-      purgeSessions: z.boolean().optional(),
-      deleteAllUploads: z.boolean().optional(),
-      archiveRetirement: archiveRetirementCleanupSchema.optional(),
-      // Decode-only. Rows armed by a failed close before that stopped happening
-      // carry it; nothing mints it any more.
-      keepWorktree: z.boolean().optional(),
-    })
-    .strict()
-    .parse(effect.payload);
-  // A failed task's directories, uploads and tmp dir are never touched. This
-  // row predates that rule — settle it without sending anything. Its agent, if
-  // it is somehow still live, is left to the ordinary exit path.
-  if (payload.keepWorktree === true) {
-    return {
-      outcome: "compensated",
-      error: "worktree cleanup armed by a failed closure is no longer executed",
-    };
-  }
-  const agentId = Number(effect.target);
-  if (!Number.isSafeInteger(agentId) || agentId <= 0 || String(agentId) !== effect.target) {
-    return {
-      outcome: "compensated",
-      error: "worktree cleanup is missing exact owner identity",
-    };
-  }
-
-  const held = await holdTeardownForClosureReviewDream(context.db, effect);
-  if (held !== null) return held;
-  try {
-    const cleanup = await cleanupTaskWorktreeEffect(context.db, {
-      effectId: effect.id,
-      taskId: effect.taskId,
-      agentId,
-      worktreePath: payload.worktreePath,
-      runtimeId: payload.runtimeId,
-      executionGeneration: payload.executionGeneration,
-      spawnIncarnationId: payload.spawnIncarnationId,
-      repository: payload.repository,
-      purgeSessions: payload.purgeSessions,
-      deleteAllUploads: payload.deleteAllUploads,
-      mustStop: payload.archiveRetirement?.mustStop,
-      originCycle: effect.originCycle,
-      lease: effectDispatchWitness(effect),
+/** Delete unprotected uploads under the terminal effect's lease. */
+async function purgeTaskDataEffect(
+  db: AppDb,
+  input: {
+    effectId: string;
+    taskId: string;
+    cycle: number;
+    leaseToken: string;
+    deleteAllUploads?: boolean;
+  },
+): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(eq(tasks.id, input.taskId))
+      .for(TASK_ROW_LOCK);
+    const [state] = await tx
+      .select({ cycle: taskStates.cycle })
+      .from(taskStates)
+      .where(eq(taskStates.taskId, input.taskId))
+      .limit(1);
+    const lease = await lockActiveEffectLeaseForCommit(tx, {
+      id: input.effectId,
+      leaseToken: input.leaseToken,
     });
-    if (cleanup.outcome === "unrecoverable") {
-      return {
-        outcome: "compensated",
-        error:
-          cleanup.code === "cleanup_permission_denied"
-            ? `${CLEANUP_PERMISSION_DENIED_PREFIX}${cleanup.detail}`
-            : cleanup.code,
-      };
+    if (
+      state?.cycle !== input.cycle ||
+      lease.outcome === "lost_lease" ||
+      lease.effect.effectKind !== "task_data_purge" ||
+      lease.effect.taskId !== input.taskId ||
+      lease.effect.target !== input.taskId ||
+      lease.effect.originCycle !== input.cycle
+    ) {
+      throw new Error("Task data purge owner or lease changed");
     }
-    return { outcome: "succeeded" };
-  } catch (error) {
-    return {
-      outcome: "retryable",
-      error: effectHandlerErrorMessage(error instanceof Error ? error : String(error)),
-    };
-  }
+    if (input.deleteAllUploads) await deleteTaskUploads(tx, [input.taskId]);
+  });
 }
 
 async function handleTaskDataPurge(
@@ -377,7 +335,6 @@ async function handleTaskDataPurge(
       cycle: effect.originCycle,
       leaseToken: effect.leaseToken ?? "",
       deleteAllUploads: payload.deleteAllUploads,
-      sessionOwners: payload.sessionOwners,
     });
     return { outcome: "succeeded" };
   } catch (error) {
@@ -492,6 +449,7 @@ async function handleAgentSpawnRequest(
     if (result.outcome === "already_settled") return { outcome: "already_settled" };
     if (result.outcome === "completed_in_handler") return { outcome: "completed_in_handler" };
     if (result.outcome === "fence_rejected") return result;
+    if (result.outcome === "wait_deferred" || result.outcome === "lost_lease") return result;
     if (result.outcome === "waiting") return result;
     if (result.outcome === "retryable") return { outcome: "retryable", error: result.reason };
     return { outcome: "compensated", error: result.reason };
@@ -730,10 +688,10 @@ async function handleDbRepair(
         return deferred ? { outcome: "retry_scheduled" } : { outcome: "lost_lease" };
       }
       switch (recovered) {
-        case "waiting_cleanup":
+        case "waiting_removal":
           return {
             outcome: "waiting",
-            reason: "Waiting for invalidated execution cleanup",
+            reason: "Waiting for agent data removal",
             diagnosticOwner: { agentId: targetAgentId },
           };
         case "retryable_no_runtime":
@@ -786,6 +744,9 @@ async function handleDbRepair(
         effect,
       });
       switch (recovered.outcome) {
+        case "wait_deferred":
+        case "lost_lease":
+          return recovered;
         case "already_settled":
           return { outcome: "already_settled" };
         case "retryable":
@@ -1023,6 +984,10 @@ async function runRuntimeInputPolicy(
           (await readTaskInputExecutionBlocked(tx, { taskId: effect.taskId, agentId: agent.id }))
         )
           throw new TaskExecutionPausedBeforeDispatchError();
+        const fence = await recheckEffectExecution(tx, effect);
+        if (fence.outcome === "rejected") throw new RuntimeInputOwnerStaleError(fence.field);
+        if (agent && (await removalPending(tx, runtimeId, agent.id)))
+          throw new AgentDataRemovalPendingError(null);
         if (agent && (await dreamWakeBlocksDelivery(tx, agent.taskId, agent.id)))
           throw new CommandNotDispatchedError(
             "runtime_input waiting for memory review or fork capture",
@@ -1034,8 +999,6 @@ async function runRuntimeInputPolicy(
           throw new CommandNotDispatchedError("Agent input waits for its manual replacement");
         if (agent && isReversibleIdleRest(agent))
           throw new CommandNotDispatchedError("Agent input waits for its idle-rest replacement");
-        const fence = await recheckEffectExecution(tx, effect);
-        if (fence.outcome === "rejected") throw new RuntimeInputOwnerStaleError(fence.field);
         // A launched-but-uncommitted process would act on input while its row
         // still names the previous incarnation. Terminal evidence for the
         // incarnation stamps it, ending the wait.
@@ -1247,6 +1210,18 @@ async function handleRuntimeInput(
           outcome: "contention_waiting",
           site: describeLockContention(error, "runtime input dispatch"),
         };
+      if (isAgentDataRemovalPendingError(error)) {
+        if (effect.dispatchedAt !== null)
+          return {
+            outcome: "ambiguous",
+            detail: {
+              kind: "dispatch_outcome_unresolved",
+              summary: "Agent data removal retains prior input dispatch evidence",
+              context: { effectKind: effect.effectKind },
+            },
+          };
+        return { outcome: "waiting", reason: error.message };
+      }
       if (error instanceof RuntimeInputAwaitingProcessError)
         return { outcome: "waiting", reason: error.message };
       if (typeof error === "object" && error !== null && isTaskExecutionPausedError(error)) {
@@ -1824,21 +1799,6 @@ export const reconcileRuntimeEffectOwner: RuntimeOwnerReconciliationProvider = a
     typeof effect.payload.goalAcceptanceFreezeToken === "string"
       ? effect.payload.goalAcceptanceFreezeToken
       : null;
-  const invalidationCleanup =
-    effect.effectKind === "runtime_stop" &&
-    typeof effect.payload === "object" &&
-    effect.payload !== null &&
-    "executionInvalidationCleanup" in effect.payload &&
-    typeof effect.payload.executionInvalidationCleanup === "object" &&
-    effect.payload.executionInvalidationCleanup !== null
-      ? effect.payload.executionInvalidationCleanup
-      : null;
-  const supersedingGeneration =
-    invalidationCleanup !== null &&
-    "supersedingExecutionGeneration" in invalidationCleanup &&
-    typeof invalidationCleanup.supersedingExecutionGeneration === "number"
-      ? invalidationCleanup.supersedingExecutionGeneration
-      : null;
   // A closed owner's teardown owns the frozen execution even if this recycle
   // lost its lease after send. Supersession needs no recycle continuation.
   if (
@@ -1922,18 +1882,6 @@ export const reconcileRuntimeEffectOwner: RuntimeOwnerReconciliationProvider = a
           ...(effect.turnEpoch === null ? {} : { turnEpoch: owner.turnEpoch }),
         };
   if (
-    supersedingGeneration !== null &&
-    invalidationCleanup !== null &&
-    owner.runtimeId === effect.runtimeId &&
-    owner.executionGeneration === supersedingGeneration &&
-    owner.turnIncarnationId === effect.spawnIncarnationId &&
-    owner.errorType === "execution_repo_invalidated"
-  ) {
-    return (await invalidationStopShouldResume(db, effect.id))
-      ? { status: "confirmed_continuation", expected, observed, checkedAgainstPersistedOwner: true }
-      : { status: "unavailable" };
-  }
-  if (
     owner.runtimeId !== effect.runtimeId ||
     owner.executionGeneration !== effect.executionGeneration ||
     ((effect.effectKind === "runtime_stop" || effect.spawnIncarnationId !== null) &&
@@ -1970,16 +1918,12 @@ export const EFFECT_HANDLERS = {
     context ? handleBrowserFollowup(context.db, effect) : notImplemented(effect),
   chat_mention_route: (effect: TaskEffectRow, context?: { db: AppDb }) =>
     context ? handleBrowserFollowup(context.db, effect) : notImplemented(effect),
-  agent_session_purge: (effect: TaskEffectRow, context?: { db: AppDb }) =>
-    context ? purgeAgentSessionsEffect(context.db, effect) : notImplemented(effect),
   repository_mergeability_probe: async (effect: TaskEffectRow, context?: { db: AppDb }) => {
     if (!context) return notImplemented(effect);
     return getRepositoryRoot(context.db).machine.probe(effect);
   },
   repository_lineage_probe: (effect: TaskEffectRow, context?: { db: AppDb }) =>
     context ? handleRepositoryLineageProbe(context.db, effect) : notImplemented(effect),
-  worktree_cleanup: (effect: TaskEffectRow, context?: EffectHandlerContext) =>
-    context ? handleWorktreeCleanup(effect, context) : notImplemented(effect),
   pr_close: (effect: TaskEffectRow, context?: { db: AppDb }) =>
     context ? handlePrCloseEffect(context.db, effect) : notImplemented(effect),
   task_data_purge: (effect: TaskEffectRow, context?: { db: AppDb }) =>

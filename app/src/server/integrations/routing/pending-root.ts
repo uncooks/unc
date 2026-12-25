@@ -1,3 +1,4 @@
+import { setInboxRetentionOwner, waitsForRemoval } from "./delivery-owner";
 import { claimProof } from "../forge/held-route";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { isStagedForgeDelivery, routingDeliveryLaneSql } from "./delivery-lane";
@@ -166,10 +167,13 @@ async function disposition(
   const next = new Date(
     Math.min(until.getTime(), now.getTime() + Math.min(60_000, 1_000 * 2 ** Math.min(attempts, 6))),
   );
+  if (waitsForRemoval(delivery))
+    await setInboxRetentionOwner(tx, delivery.inboxId, delivery.taskId);
   await tx
     .update(integrationInboxDeliveries)
     .set({
       status: "held",
+      ...(waitsForRemoval(delivery) ? { failureOwnerTaskId: null } : {}),
       holdUntil: until,
       dueAt: next,
       retryNotBefore: next,
@@ -271,9 +275,18 @@ export async function holdForgeInput(
     await settleRoutingDelivery(tx, delivery, "ignored", reason);
     return;
   }
+  if (waitsForRemoval(delivery))
+    await setInboxRetentionOwner(tx, delivery.inboxId, delivery.taskId);
   await tx
     .update(integrationInboxDeliveries)
-    .set({ status: "held", reason, holdUntil: until, dueAt: until, retryNotBefore: until })
+    .set({
+      status: "held",
+      ...(waitsForRemoval(delivery) ? { failureOwnerTaskId: null } : {}),
+      reason,
+      holdUntil: until,
+      dueAt: until,
+      retryNotBefore: until,
+    })
     .where(
       and(
         eq(integrationInboxDeliveries.id, delivery.id),

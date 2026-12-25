@@ -2,7 +2,8 @@ import { TRPCError } from "@trpc/server";
 import { and, asc, desc, eq, inArray, notInArray } from "drizzle-orm";
 import type { TaskEffectKind } from "@/lib/task-state/effects";
 import type { AppDb } from "@/server/db/client";
-import { taskEffects } from "@/server/db/schema";
+import { agentDataRemovals, agents, taskEffects } from "@/server/db/schema";
+import { requestDispatch } from "@/server/scheduler/wakeups";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 
 interface DispatchTaskEffectsInput {
@@ -17,6 +18,57 @@ interface DispatchTaskEffectsWait {
   timeoutMs?: number;
   now?: () => number;
   wait?: () => Promise<void>;
+}
+
+const AGENT_DATA_REMOVAL_WAIT_MS = 30_000;
+const AGENT_DATA_REMOVAL_POLL_MS = 100;
+
+export async function readTaskAgentDataRemovals(db: AppDb, taskId: string) {
+  const rows = await db
+    .select({ removal: agentDataRemovals })
+    .from(agents)
+    .innerJoin(agentDataRemovals, eq(agentDataRemovals.agentId, agents.id))
+    .where(eq(agents.taskId, taskId))
+    .orderBy(asc(agents.id), asc(agentDataRemovals.runtimeId));
+  return rows.map(({ removal }) => removal);
+}
+
+/** Wake the real service worker and observe its durable receipts. */
+export async function settleTaskAgentDataRemovalsAndWait(
+  db: AppDb,
+  input: { taskId: string; observe?: boolean; timeoutMs?: number },
+  options: { now?: () => number; wait?: (delayMs: number) => Promise<void> } = {},
+) {
+  const now = options.now ?? Date.now;
+  const wait = options.wait ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const deadline = now() + (input.timeoutMs ?? AGENT_DATA_REMOVAL_WAIT_MS);
+  let rows = await readTaskAgentDataRemovals(db, input.taskId);
+  if (!input.observe && rows.length && now() < deadline) {
+    await requestDispatch(
+      db,
+      rows.map((row) => row.runtimeId),
+      { lane: "service" },
+    );
+    for (;;) {
+      const timeLeft = deadline - now();
+      if (timeLeft > 0) await wait(Math.min(AGENT_DATA_REMOVAL_POLL_MS, timeLeft));
+      rows = await readTaskAgentDataRemovals(db, input.taskId);
+      if (!rows.length || now() >= deadline) break;
+    }
+  }
+  return {
+    remaining: rows.map(
+      ({ agentId, runtimeId, scope, createdAt, retryAt, attemptedAt, lastError }) => ({
+        agentId,
+        runtimeId,
+        scope,
+        createdAt,
+        retryAt,
+        attemptedAt,
+        lastError,
+      }),
+    ),
+  };
 }
 
 const effectObservation = {

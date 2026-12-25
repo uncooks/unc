@@ -183,7 +183,6 @@ test("TEAM-08 Pause terminally cancels never-started forks", async ({ page }, in
                     row.message.command.agentId === String(before.id),
                 )?.message.command,
             ).toMatchObject({
-              keepWorktree: true,
               expectedExecutionGeneration: before.executionGeneration,
               expectedSpawnIncarnationId: before.spawnIncarnationId,
             });

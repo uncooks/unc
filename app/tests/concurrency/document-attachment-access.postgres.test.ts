@@ -24,7 +24,9 @@ import {
 } from "@/server/engine/goal-document-staging";
 import { ulid } from "ulid";
 import { eq, sql } from "drizzle-orm";
-import { tasks, documents, documentProposals, taskRetentionClaims } from "@/server/db/schema";
+import { retryWhileBusy } from "@/server/db/retry";
+import { NormalWorkPreparationChangedError } from "@/server/db/normal-work-authority";
+import { tasks, documents, documentProposals } from "@/server/db/schema";
 import { goalPrivateDocumentProposalsSql } from "@/server/db/goal-document-provenance";
 import { goalDocumentPublicationAttribution } from "@/server/engine/results/goal-document-publication";
 import {
@@ -180,7 +182,7 @@ describePostgres("document attachment access update", () => {
     );
   });
 
-  it("rechecks the exact source's live retention claim after waiting for its task lock", async () => {
+  it("does not grant a task reference if the source disappears while taking its owner lock", async () => {
     const recipient = await scaffoldTask(first.db, { withWorker: false });
     const source = await scaffoldTask(first.db, {
       accountId: recipient.accountId,
@@ -188,32 +190,23 @@ describePostgres("document attachment access update", () => {
       withWorker: false,
     });
     const gate = gateBeforeCommit(first);
-    const enroll = gate.db.transaction(async (tx) => {
-      await tx
-        .update(tasks)
-        .set({
-          taskDataRetentionClaimToken: "test-citation-claim",
-          taskDataRetentionClaimUntil: sql`clock_timestamp() + interval '10 minutes'`,
-        })
-        .where(eq(tasks.id, source.taskId));
-      await tx
-        .insert(taskRetentionClaims)
-        .values({ taskId: source.taskId, token: "test-citation-claim" });
+    const deletion = gate.db.transaction(async (tx) => {
+      await tx.delete(tasks).where(eq(tasks.id, source.taskId));
     });
-    const enrolled = Promise.allSettled([enroll]);
     let attaching: Promise<void> | undefined;
     try {
-      await Promise.race([gate.bodyDone, enroll]);
-      attaching = grantTaskRef(second.db, recipient, source);
-      const check = expect(attaching).rejects.toThrow("endpoint is being retained");
+      await Promise.race([gate.bodyDone, deletion]);
+      attaching = retryWhileBusy(() => grantTaskRef(second.db, recipient, source), {
+        isBusy: (error) => error instanceof NormalWorkPreparationChangedError,
+        sleep: () => Promise.resolve(),
+      });
       expect(await env.waitUntilBlocked(second, { operation: attaching })).toContain(first.pid);
-      gate.commit();
-      await check;
     } finally {
       gate.commit();
-      await enrolled;
-      if (attaching) await Promise.allSettled([attaching]);
+      await Promise.allSettled([deletion, attaching]);
     }
+    await expect(deletion).resolves.toBeUndefined();
+    await expect(attaching).resolves.toBeUndefined();
     expect(
       await env.readCommitted("select id from task_attachments where task_id = $1", [
         recipient.taskId,

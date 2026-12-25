@@ -4337,7 +4337,6 @@ describePostgres("account Git PAT authority races", () => {
             ],
             authority.connectionId,
           ),
-          refireExecutionInvalidationFence: () => Promise.resolve(),
         });
         await Promise.race([
           snapshot.entered,

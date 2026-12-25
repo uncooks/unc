@@ -181,7 +181,7 @@ describe("GitLab mergeability recheck for an exact request", () => {
 
       await db
         .update(integrationInboxDeliveries)
-        .set({ dueAt: sql`clock_timestamp()` })
+        .set({ dueAt: sql`clock_timestamp() - interval '1 second'` })
         .where(
           and(
             eq(integrationInboxDeliveries.taskId, f.taskId),

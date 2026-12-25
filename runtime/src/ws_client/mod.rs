@@ -90,15 +90,16 @@ use delivery::{
 pub(crate) use outbox::MAX_SUPERSEDED_KEYS;
 pub(crate) use outbox::{
     DurableLiveSessionFacts, DurableRelativePath, DurableSignalStore, ExitedAgentDisposition,
-    ExitedAgentKey, ExitedAgentPhase, ExitedAgentRecord, ExitedAgentTerminalKind, RetainedItem,
-    ReviewProof, SessionExecution, SessionExecutionKey, SessionPurgeReceipt, SessionPurgeTargets,
-    SessionRepo, SpawnCleanupRecord, WorktreeCleanupPhase, WorktreeCleanupRecord,
+    ExitedAgentKey, ExitedAgentPhase, ExitedAgentRecord, ExitedAgentTerminalKind, ReviewProof,
+    SessionExecution, SessionExecutionKey, SessionRepo,
 };
 
 /// How long `begin_shutdown` waits for a live session to write its draining
 /// notice. The write is one frame on an open socket; a socket that cannot take
 /// it within this bound is about to fail and reconnect anyway.
 const DRAINING_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(1);
+
+const REVOKED_DRAIN_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 /// Host-dependent support for opencode credential operations.
 pub const OPENCODE_AUTH_CAPABILITY: &str = "opencode-auth-v1";
@@ -129,12 +130,7 @@ pub const PRUNE_BRANCHES_CAPABILITY: &str = "prune_branches_v1";
 fn repos_dir_capabilities(repos_dir: Option<&std::path::Path>) -> Vec<String> {
     repos_dir
         .into_iter()
-        .flat_map(|_| {
-            [
-                "retained_metadata_v1".to_owned(),
-                PRUNE_BRANCHES_CAPABILITY.to_owned(),
-            ]
-        })
+        .map(|_| PRUNE_BRANCHES_CAPABILITY.to_owned())
         .collect()
 }
 
@@ -224,6 +220,8 @@ pub struct WsClient {
     catalog_updates: Arc<CatalogUpdates>,
     resources: Arc<resources::Resources>,
     command_shutdown: watch::Sender<bool>,
+    revoked: watch::Sender<bool>,
+    revocation_interrupt: watch::Sender<bool>,
     /// True once a live session told the control plane that this process is
     /// draining, either through `Handshake.draining` or `RuntimeDraining`.
     /// `begin_shutdown` waits on it so the notice precedes every shutdown
@@ -233,6 +231,7 @@ pub struct WsClient {
     /// write guard to wait for all of them.
     command_gate: Arc<tokio::sync::RwLock<()>>,
     completed_commands: Arc<std::sync::Mutex<CommandResultCache>>,
+    removal_slots: Arc<tokio::sync::Semaphore>,
     #[cfg(feature = "test-support")]
     persist_gate: Option<Arc<OutboxPersistGate>>,
     #[cfg(feature = "test-support")]
@@ -377,6 +376,7 @@ enum SessionWork {
         opened: Option<Box<ControlPlaneMessage>>,
         ack_tx: mpsc::Sender<CommandAckMessage>,
         tunnels: Arc<std::sync::Mutex<TunnelMap>>,
+        removal_permit: Option<tokio::sync::OwnedSemaphorePermit>,
         /// When the socket reader admitted it. The time until it starts is
         /// its wait behind earlier work on the same lanes.
         admitted_at: std::time::Instant,
@@ -624,9 +624,14 @@ impl WsClient {
             catalog_updates: Arc::new(CatalogUpdates::default()),
             resources: Arc::new(resources::Resources::default()),
             command_shutdown: watch::channel(false).0,
+            revoked: watch::channel(false).0,
+            revocation_interrupt: watch::channel(false).0,
             draining_announced: watch::channel(false).0,
             command_gate: Arc::new(tokio::sync::RwLock::new(())),
             completed_commands: Arc::new(std::sync::Mutex::new(CommandResultCache::new())),
+            removal_slots: Arc::new(tokio::sync::Semaphore::new(
+                crate::engine::agent_removal::MAX_AGENT_REMOVALS,
+            )),
             #[cfg(feature = "test-support")]
             persist_gate: None,
             #[cfg(feature = "test-support")]
@@ -782,6 +787,55 @@ impl WsClient {
         let _command = self.command_gate.write().await;
     }
 
+    pub fn access_revoked(&self) -> bool {
+        *self.revoked.borrow()
+    }
+
+    /// A process stop signal takes priority over revoked-access draining.
+    pub fn interrupt_revocation(&self) {
+        self.revocation_interrupt.send_replace(true);
+    }
+
+    async fn finish_revoked(
+        &self,
+        worker: &mut SessionWorkerTask,
+        trash: Option<&mut crate::engine::agent_trash::TrashTask>,
+    ) {
+        self.engine.freeze_agent_launches();
+        self.engine.cancel_repo_preparations();
+        self.revoked.send_replace(true);
+        self.resources.stop();
+
+        let mut interrupt = self.revocation_interrupt.subscribe();
+        let mut shutdown = self.shutdown.clone();
+        let deadline = tokio::time::Instant::now() + REVOKED_DRAIN_LIMIT;
+        let drain = async {
+            if let Err(error) = (&mut worker.0).await {
+                tracing::warn!(%error, "revoked command worker ended abnormally");
+            }
+            if let Some(trash) = trash {
+                trash.finish().await;
+            }
+        };
+        let interrupted = tokio::select! {
+            biased;
+            _ = interrupt.wait_for(|requested| *requested) => true,
+            _ = shutdown.wait_for(|requested| *requested) => true,
+            _ = tokio::time::sleep_until(deadline) => true,
+            () = drain => false,
+        };
+        if interrupted {
+            // Admission reserves a slot before enqueuing, so this includes
+            // received removals in the receiver, lane queues, or running.
+            let removals = crate::engine::agent_removal::MAX_AGENT_REMOVALS
+                .saturating_sub(self.removal_slots.available_permits());
+            tracing::warn!(
+                removals,
+                "revoked access drain interrupted; leaving pending removals and trash"
+            );
+        }
+    }
+
     /// Producers must be quiesced before requesting a bounded publication/ACK drain.
     pub async fn drain(&self, timeout: Duration) -> DrainOutcome {
         self.engine.signal_sender().snapshots.pause_uploads();
@@ -806,6 +860,7 @@ impl WsClient {
     pub async fn run(&self) -> Result<(), WsClientError> {
         crate::kbs::client::validate_endpoint(&self.config.url, self.config.kbs_url.as_ref())
             .map_err(WsClientError::AttestationConfig)?;
+        self.engine.recover_startup_checkouts().await;
         let mut backoff = Backoff::new();
 
         #[cfg(test)]
@@ -816,29 +871,18 @@ impl WsClient {
         #[cfg(not(test))]
         let codex_home = self.config.codex_home.clone();
 
-        let recovered = async {
+        let executor = crate::blocking::short_executor().clone();
+        #[cfg(feature = "test-support")]
+        let executor = self.boot_executor.clone().unwrap_or(executor);
+        let recovered = DurableSignalStore::open_with_session_lists(
+            &self.config.workdir,
+            &self.config.runtime_id,
+            codex_home,
+            self.engine.session_list_recovery(),
+            executor,
             #[cfg(feature = "test-support")]
-            if self.boot_executor.is_some() || self.boot_guard.is_some() {
-                let executor = self
-                    .boot_executor
-                    .clone()
-                    .unwrap_or_else(|| crate::blocking::short_executor().clone());
-                return DurableSignalStore::open_with_codex_home_and_executor(
-                    &self.config.workdir,
-                    &self.config.runtime_id,
-                    codex_home,
-                    executor,
-                    self.boot_guard.clone(),
-                )
-                .await;
-            }
-            DurableSignalStore::open_with_codex_home(
-                &self.config.workdir,
-                &self.config.runtime_id,
-                codex_home,
-            )
-            .await
-        }
+            self.boot_guard.clone(),
+        )
         .await;
         let durable = match recovered {
             Ok(store) => {
@@ -867,7 +911,7 @@ impl WsClient {
         let mut sig_rx = self.engine.subscribe_signals();
         let (work_tx, work_rx) = mpsc::channel(SESSION_WORK_CAPACITY);
         let worker_client = self.clone();
-        let _worker = SessionWorkerTask(tokio::spawn(async move {
+        let mut worker = SessionWorkerTask(tokio::spawn(async move {
             worker_client.run_session_worker(work_rx).await;
         }));
 
@@ -879,6 +923,9 @@ impl WsClient {
                 }
             };
 
+        let mut trash = self
+            .engine
+            .start_agent_trash(crate::engine::agent_sessions::delete_conversations);
         loop {
             tracing::info!(url = %self.config.url, "connecting to control plane");
 
@@ -909,7 +956,10 @@ impl WsClient {
                 }
                 Err(e) if e.is::<FetchError>() => {
                     match *e.downcast::<FetchError>().expect("checked admission error") {
-                        FetchError::Unauthorized => return Err(WsClientError::Unauthorized),
+                        FetchError::Unauthorized => {
+                            self.finish_revoked(&mut worker, trash.as_mut()).await;
+                            return Err(WsClientError::Unauthorized);
+                        }
                         error @ (FetchError::Fatal | FetchError::UnexpectedStatus { .. }) => {
                             return Err(WsClientError::Admission(error));
                         }
@@ -1907,22 +1957,58 @@ impl WsClient {
             }
         };
         let configure = is_configure(&msg);
-        let work = SessionWork::Command {
+        let removal = match &msg.command {
+            WireCommand::RemoveCheckout(request) | WireCommand::RemoveAgent(request) => {
+                Some(AgentId::new(request.agent_id()))
+            }
+            _ => None,
+        };
+        let busy = || {
+            self.completed_commands
+                .lock()
+                .expect("command cache poisoned")
+                .cancel(&msg.command_id);
+            send_ack(CommandAckMessage::accepted_with_result(
+                msg.command_id.clone(),
+                crate::engine::agent_removal::busy_answer(),
+            ))
+            .map(|()| false)
+        };
+        let removal_permit = if let Some(agent) = removal.as_ref() {
+            if self.engine.removal_would_interrupt_read(agent) {
+                return busy();
+            }
+            match self.removal_slots.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => return busy(),
+            }
+        } else {
+            None
+        };
+        let slot = match work_tx.try_reserve() {
+            Ok(slot) => slot,
+            Err(_) if removal.is_some() => return busy(),
+            Err(error) => {
+                if let Some((id, _)) = identity {
+                    self.completed_commands
+                        .lock()
+                        .expect("command cache poisoned")
+                        .cancel(&id);
+                }
+                return Err(std::io::Error::other(format!(
+                    "session work queue unavailable: {error}"
+                ))
+                .into());
+            }
+        };
+        slot.send(SessionWork::Command {
             text: text.to_string(),
             opened: Some(Box::new(msg)),
             ack_tx: ack_tx.clone(),
             tunnels: tunnels.clone(),
+            removal_permit,
             admitted_at: std::time::Instant::now(),
-        };
-        if let Err(error) = try_enqueue_session_work(work_tx, work) {
-            if let Some((id, _)) = identity {
-                self.completed_commands
-                    .lock()
-                    .expect("command cache poisoned")
-                    .cancel(&id);
-            }
-            return Err(error);
-        }
+        });
         Ok(configure)
     }
 
@@ -1936,7 +2022,14 @@ impl WsClient {
         let mut running = tokio::task::JoinSet::new();
         let mut running_lanes = HashMap::new();
         let mut open = true;
+        let mut revoked = self.revoked.subscribe();
+        let mut draining = false;
         loop {
+            if !draining && *revoked.borrow() {
+                draining = true;
+                work_rx.close();
+                lanes.retain(session_work_is_removal);
+            }
             for (keys, work) in lanes.take_ready() {
                 let client = self.clone();
                 let job = running.spawn(async move { client.run_session_work(work).await });
@@ -1947,11 +2040,14 @@ impl WsClient {
                 break;
             }
             tokio::select! {
+                biased;
+                _ = revoked.wait_for(|revoked| *revoked), if !draining => {}
                 work = work_rx.recv(), if open && admitted < SESSION_WORK_CAPACITY => match work {
-                    Some(work) => {
+                    Some(work) if !draining || session_work_is_removal(&work) => {
                         let keys = session_work_lane_keys(&work);
                         lanes.push(keys, work);
                     }
+                    Some(_) => {}
                     None => open = false,
                 },
                 Some(done) = running.join_next_with_id(), if !running.is_empty() => {
@@ -1977,13 +2073,11 @@ impl WsClient {
                 opened,
                 ack_tx,
                 tunnels,
+                removal_permit: _removal_permit,
                 admitted_at,
             } => {
                 let lane_wait = admitted_at.elapsed();
                 let replay_identity = command_replay_identity(&text);
-                let purge = opened.as_ref().is_some_and(|msg| {
-                    matches!(&msg.command, WireCommand::PurgeAgentSession { .. })
-                });
                 if let Some((command_id, fingerprint)) = replay_identity.as_ref() {
                     let cached = {
                         self.completed_commands
@@ -1992,9 +2086,7 @@ impl WsClient {
                             .get(command_id, fingerprint)
                     };
                     if let Some(ack) = cached {
-                        if ack_tx.send(ack).await.is_err() {
-                            tracing::debug!(%command_id, "replayed command ACK receiver closed");
-                        }
+                        self.deliver_command_ack(&ack_tx, ack).await;
                         return;
                     }
                 }
@@ -2019,7 +2111,6 @@ impl WsClient {
                             if cache == AckCacheDisposition::Store
                                 && ack.error_code.as_deref()
                                     != Some("workspace_cleanup_in_progress")
-                                && !(purge && !ack.accepted)
                             {
                                 completed.insert(command_id, fingerprint, ack.clone());
                             }
@@ -2030,7 +2121,7 @@ impl WsClient {
                         }
                     }
                     for recipient in recipients {
-                        let _ = recipient.send(ack.clone()).await;
+                        self.deliver_command_ack(&recipient, ack.clone()).await;
                     }
                 }
             }
@@ -2040,14 +2131,28 @@ impl WsClient {
                 spawn_incarnation_id,
                 superseded,
             } => {
-                self.teardown_agent_services(
-                    &agent_id,
-                    execution_generation,
-                    spawn_incarnation_id,
-                    superseded,
-                )
-                .await;
+                let mut revoked = self.revoked.subscribe();
+                tokio::select! {
+                    biased;
+                    _ = revoked.wait_for(|revoked| *revoked) => {}
+                    () = self.teardown_agent_services(
+                        &agent_id, execution_generation, spawn_incarnation_id, superseded,
+                    ) => {}
+                }
             }
+        }
+    }
+
+    async fn deliver_command_ack(
+        &self,
+        tx: &mpsc::Sender<CommandAckMessage>,
+        ack: CommandAckMessage,
+    ) {
+        let mut revoked = self.revoked.subscribe();
+        tokio::select! {
+            biased;
+            _ = revoked.wait_for(|revoked| *revoked) => {}
+            _ = tx.send(ack) => {}
         }
     }
 
@@ -2063,13 +2168,16 @@ impl WsClient {
             None => serde_json::from_str(text).ok()?,
         };
         let policy = crate::redaction_policy::command_ack_policy(&msg.command);
+        let removal = is_removal_command(&msg.command);
         let _command = self.command_gate.read().await;
         let mut stopping = self.command_shutdown.subscribe();
+        let mut revoked = self.revoked.subscribe();
         tokio::select! {
             biased;
             // A cancelled handler may have dispatched work before its next
             // await. Leave its result ambiguous rather than sending a rejection.
             _ = stopping.wait_for(|stop| *stop) => None,
+            _ = revoked.wait_for(|revoked| *revoked), if !removal => None,
             result = self.handle_admitted_command_message(msg, tunnels, lane_wait) => {
                 let mut outcome = result;
                 outcome.ack.content_policy = policy;
@@ -2188,6 +2296,10 @@ impl WsClient {
                     &cmd,
                     Command::FetchRepo { .. } | Command::RefreshWorktree { .. }
                 );
+                let agent_removal = matches!(
+                    &cmd,
+                    Command::RemoveCheckout { .. } | Command::RemoveAgent { .. }
+                );
                 let cmd_span = command_span(&cmd, &command_id, lane_wait);
                 if lane_wait >= crate::timing::SLOW_OP {
                     tracing::warn!(
@@ -2213,7 +2325,9 @@ impl WsClient {
                     Ok(Err(
                         crate::types::RuntimeError::StopTerminalPublicationTimedOut(_)
                     ))
-                ) {
+                ) || (agent_removal
+                    && !matches!(&result, Ok(Ok(Some(body))) if body["done"].as_bool() == Some(true)))
+                {
                     AckCacheDisposition::DoNotStore
                 } else {
                     AckCacheDisposition::Store
@@ -2227,6 +2341,13 @@ impl WsClient {
                         tracing::info!(command_id = %command_id, "command accepted with result");
                         CommandAckMessage::accepted_with_result(command_id, r)
                     }
+                    Ok(Err(ref e)) if agent_removal => {
+                        tracing::error!(%command_id, error = %e, "agent removal failed");
+                        CommandAckMessage::accepted_with_result(
+                            command_id,
+                            crate::engine::agent_removal::failed_answer(),
+                        )
+                    }
                     Ok(Err(ref e)) => {
                         tracing::warn!(command_id = %command_id, error = %e, "command rejected");
                         let mut ack = CommandAckMessage::rejected(command_id, e.to_string());
@@ -2239,6 +2360,13 @@ impl WsClient {
                             ack.error_class = Some(e.error_class());
                         }
                         ack
+                    }
+                    Err(_) if agent_removal => {
+                        tracing::error!(%command_id, "agent removal panicked");
+                        CommandAckMessage::accepted_with_result(
+                            command_id,
+                            crate::engine::agent_removal::failed_answer(),
+                        )
                     }
                     Err(_) => {
                         tracing::error!(command_id = %command_id, "command handler panicked");
@@ -2383,42 +2511,36 @@ impl WsClient {
                     };
                     let engine = self.engine.clone();
                     let root_agent_id = AgentId::new(&agent_id);
-                    let (agent_root, created_agent_root, private_root) =
-                        crate::blocking::run_blocking(move || {
-                            let (root, created) =
-                                engine.pin_agent_root_for_spawn(&root_agent_id)?;
-                            let private = engine.pin_runtime_root_for_proxy(&root_agent_id)?;
-                            Ok::<_, crate::types::RuntimeError>((root, created, private))
-                        })
-                        .await
-                        .map_err(|error| error.to_string())?
-                        .map_err(|error| error.to_string())?;
+                    let (agent_root, private_root) = crate::blocking::run_blocking(move || {
+                        let root = engine.pin_agent_root_for_spawn(&root_agent_id)?;
+                        let private = engine.pin_runtime_root_for_proxy(&root_agent_id)?;
+                        Ok::<_, crate::types::RuntimeError>((root, private))
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?;
                     match McpProxy::start(McpProxyConfig {
                         direct,
                         upstream_origin,
                         session_token: token.to_string(),
                         agent_id: AgentId(agent_id.clone()),
-                        materialization: Some(
-                            crate::materialization::MaterializationContext::new(
-                                crate::materialization::Execution {
-                                    agent_id: agent_id.parse().map_err(|_| {
-                                        "materialization requires numeric agent id".to_string()
-                                    })?,
-                                    execution_generation,
-                                    spawn_incarnation_id: spawn_incarnation_id
-                                        .as_deref()
-                                        .map(uuid::Uuid::parse_str)
-                                        .transpose()
-                                        .map_err(|e| format!("invalid spawn incarnation: {e}"))?
-                                        .unwrap_or_else(uuid::Uuid::nil),
-                                },
-                                agent_root.clone(),
-                                private_root.0,
-                            )
-                            .with_created_private_root(private_root.1),
-                        ),
+                        materialization: Some(crate::materialization::MaterializationContext::new(
+                            crate::materialization::Execution {
+                                agent_id: agent_id.parse().map_err(|_| {
+                                    "materialization requires numeric agent id".to_string()
+                                })?,
+                                execution_generation,
+                                spawn_incarnation_id: spawn_incarnation_id
+                                    .as_deref()
+                                    .map(uuid::Uuid::parse_str)
+                                    .transpose()
+                                    .map_err(|e| format!("invalid spawn incarnation: {e}"))?
+                                    .unwrap_or_else(uuid::Uuid::nil),
+                            },
+                            agent_root.clone(),
+                            private_root,
+                        )),
                         agent_root: Some(agent_root),
-                        created_agent_root,
                         repository_flush: Some(repository_flush_hook(
                             Arc::downgrade(&self.engine),
                             AgentId::new(&agent_id),
@@ -2647,6 +2769,7 @@ fn parse_signal_release(
     }
 }
 
+#[cfg(test)]
 fn try_enqueue_session_work(
     tx: &mpsc::Sender<SessionWork>,
     work: SessionWork,
@@ -2655,6 +2778,25 @@ fn try_enqueue_session_work(
         std::io::Error::other(format!("session work queue unavailable: {error}"))
     })?;
     Ok(())
+}
+
+fn is_removal_command(command: &WireCommand) -> bool {
+    matches!(
+        command,
+        WireCommand::RemoveAgent(_) | WireCommand::RemoveCheckout(_)
+    )
+}
+
+fn session_work_is_removal(work: &SessionWork) -> bool {
+    match work {
+        SessionWork::Command {
+            opened: Some(message),
+            ..
+        } => is_removal_command(&message.command),
+        SessionWork::Command { text, .. } => serde_json::from_str::<ControlPlaneMessage>(text)
+            .is_ok_and(|message| is_removal_command(&message.command)),
+        SessionWork::TeardownAgentServices { .. } => false,
+    }
 }
 
 /// Lanes a work item occupies in the ordered worker.
@@ -3356,60 +3498,13 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn startup_with_previous_codex_candidate_reaches_current_handshake() {
+    async fn startup_replays_every_protocol_36_outbox_record() {
         const RUNTIME_ID: &str = "01TEST00000000000000000000";
         let workdir = tempfile::tempdir().unwrap();
         let codex_home = tempfile::tempdir().unwrap();
-        let seeded = DurableSignalStore::open_with_codex_home(
-            workdir.path(),
-            RUNTIME_ID,
-            codex_home.path().to_path_buf(),
-        )
-        .await
-        .unwrap();
-        seeded
-            .publish_codex_candidate(
-                Signal::SessionStarted {
-                    agent_id: AgentId::new("startup-previous"),
-                    execution_generation: Some(8),
-                    spawn_incarnation_id: Some(Uuid::new_v4()),
-                    session_id: "startup-previous-session".into(),
-                    resumable: false,
-                    replaces_session_id: None,
-                },
-                "sessions/startup-previous.jsonl".into(),
-            )
-            .await
-            .unwrap();
-        drop(seeded);
-
-        let readiness_dir = codex_home.path().join(".unc/session-readiness-v1");
-        let candidate_path = std::fs::read_dir(&readiness_dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| {
-                path.file_name()
-                    .and_then(std::ffi::OsStr::to_str)
-                    .is_some_and(|name| name.starts_with("candidate."))
-            })
-            .unwrap();
-        let mut candidate: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&candidate_path).unwrap()).unwrap();
-        let mut envelope: serde_json::Value =
-            serde_json::from_str(candidate["envelopeJson"].as_str().unwrap()).unwrap();
-        envelope["v"] = (wire::PROTOCOL_VERSION - 1).into();
-        // The candidate and its FIFO entry retain the same previous-version frame.
-        let entry_path = workdir
-            .path()
-            .join(".unc/runtime-signal-outbox-v6")
-            .join(RUNTIME_ID)
-            .join(format!(
-                "{:020}.json",
-                candidate["ordinal"].as_u64().unwrap()
-            ));
-        std::fs::write(entry_path, envelope.to_string()).unwrap();
-        candidate["envelopeJson"] = serde_json::Value::String(envelope.to_string());
-        std::fs::write(&candidate_path, serde_json::to_vec(&candidate).unwrap()).unwrap();
+        let expected = outbox::seed_v36_outbox(workdir.path(), RUNTIME_ID, codex_home.path());
+        assert_eq!(expected.len(), 5);
+        let readiness = codex_home.path().join(".unc/session-readiness-v1");
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let broker = test_kbs::FakeKbs::default();
@@ -3444,6 +3539,38 @@ mod tests {
                     GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY,
                     "branch-rule-credentials-v1"
                 ])
+            );
+            let tungstenite::Message::Text(text) = socket.next().await.unwrap().unwrap() else {
+                panic!("expected active agents text frame");
+            };
+            let active: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(active["signal"]["type"], "ActiveAgents");
+
+            let mut pending = expected
+                .into_iter()
+                .map(|mut frame| {
+                    frame["v"] = wire::PROTOCOL_VERSION.into();
+                    (frame["signalId"].as_str().unwrap().to_owned(), frame)
+                })
+                .collect::<HashMap<_, _>>();
+            while !pending.is_empty() {
+                let tungstenite::Message::Text(text) = socket.next().await.unwrap().unwrap() else {
+                    panic!("expected durable signal");
+                };
+                let received: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let id = received["signalId"].as_str().unwrap();
+                let original = pending.remove(id).expect("each fixture is replayed once");
+                assert_eq!(received, original);
+            }
+            socket
+                .send(tungstenite::Message::Ping(
+                    b"outbox-complete".as_slice().into(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                socket.next().await.unwrap().unwrap(),
+                tungstenite::Message::Pong(b"outbox-complete".as_slice().into())
             );
             shutdown_tx.send_replace(true);
             socket
@@ -3482,11 +3609,26 @@ mod tests {
             .expect("client startup failed");
         server.await.unwrap();
 
-        let candidate: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(candidate_path).unwrap()).unwrap();
-        let envelope: serde_json::Value =
-            serde_json::from_str(candidate["envelopeJson"].as_str().unwrap()).unwrap();
-        assert_eq!(envelope["v"], crate::wire::PROTOCOL_VERSION);
+        let mut candidate_count = 0;
+        for entry in std::fs::read_dir(readiness).unwrap() {
+            let path = entry.unwrap().path();
+            if !path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("candidate.")
+            {
+                continue;
+            }
+            let candidate: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let envelope: serde_json::Value =
+                serde_json::from_str(candidate["envelopeJson"].as_str().unwrap()).unwrap();
+            assert_eq!(envelope["v"], wire::PROTOCOL_VERSION);
+            assert_eq!(candidate["phase"], "published-pending-ack");
+            candidate_count += 1;
+        }
+        assert_eq!(candidate_count, 2);
     }
 
     /// A proxied entry carries the proxy's own bearer and never the control
@@ -3692,7 +3834,7 @@ mod tests {
         assert!(repos_dir_capabilities(None).is_empty());
         assert_eq!(
             repos_dir_capabilities(Some(std::path::Path::new("/repos"))),
-            ["retained_metadata_v1", PRUNE_BRANCHES_CAPABILITY]
+            [PRUNE_BRANCHES_CAPABILITY]
         );
     }
 
@@ -3763,6 +3905,7 @@ mod tests {
             ack_tx: ack_tx.clone(),
             tunnels: tunnels.clone(),
             admitted_at: std::time::Instant::now(),
+            removal_permit: None,
         };
         try_enqueue_session_work(&tx, command("first")).unwrap();
         try_enqueue_session_work(&tx, command("second")).unwrap();
@@ -3790,13 +3933,6 @@ mod tests {
             .install_durable_signal_store(store.clone())
             .await
             .unwrap();
-        let incarnation = Uuid::new_v4();
-        let execution_key = crate::ws_client::SessionExecutionKey {
-            agent_id: "busy-agent".into(),
-            task_id: "1".into(),
-            generation: 1,
-            incarnation,
-        };
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let client = WsClient::new(
             WsClientConfig {
@@ -3826,8 +3962,7 @@ mod tests {
         let tunnels = Arc::new(std::sync::Mutex::new(TunnelMap::new()));
         let text = serde_json::json!({
             "v": crate::wire::PROTOCOL_VERSION, "kind": "command", "commandId": "busy-retry",
-            "command": {"type": "PurgeAgentSession", "agentId": "busy-agent", "repoUrl": null,
-                "taskId": "1", "expectedExecutionGeneration": 1, "expectedSpawnIncarnationId": incarnation}
+            "command": {"type": "RemoveCheckout", "agentId": 17}
         })
         .to_string();
         let run = |text: String| SessionWork::Command {
@@ -3836,9 +3971,9 @@ mod tests {
             ack_tx: ack_tx.clone(),
             tunnels: tunnels.clone(),
             admitted_at: std::time::Instant::now(),
+            removal_permit: None,
         };
-        let lease =
-            engine.hold_workspace_removal_for_test(crate::types::AgentId::new("busy-agent"));
+        let lease = engine.hold_workspace_removal_for_test(crate::types::AgentId::new("17"));
         let (id, fingerprint) = command_replay_identity(&text).unwrap();
         let (duplicate_tx, mut duplicate_rx) = mpsc::channel(1);
         {
@@ -3854,15 +3989,10 @@ mod tests {
         }
         client.clone().run_session_work(run(text.clone())).await;
         let busy = ack_rx.recv().await.unwrap();
-        assert!(!busy.accepted);
-        assert_eq!(
-            busy.error_code.as_deref(),
-            Some("workspace_cleanup_in_progress")
-        );
-        assert_eq!(
-            duplicate_rx.recv().await.unwrap().error_code,
-            busy.error_code
-        );
+        assert!(busy.accepted);
+        assert_eq!(busy.result.as_ref().unwrap()["done"], false);
+        assert_eq!(busy.result.as_ref().unwrap()["retrySoon"], true);
+        assert_eq!(duplicate_rx.recv().await.unwrap().result, busy.result);
         assert!(client.completed_commands.lock().unwrap().entries.is_empty());
         assert!(client
             .completed_commands
@@ -3872,38 +4002,15 @@ mod tests {
             .is_empty());
         drop(lease);
         client.clone().run_session_work(run(text.clone())).await;
-        assert!(
-            !ack_rx.recv().await.unwrap().accepted,
-            "missing proof is retryable"
-        );
-        assert!(client.completed_commands.lock().unwrap().entries.is_empty());
-        store
-            .begin_session_execution(execution_key.clone())
-            .await
-            .unwrap();
-        let cwd = workdir
-            .path()
-            .canonicalize()
-            .unwrap()
-            .join("agents/busy-agent/scratch");
-        store
-            .record_session_execution(crate::ws_client::SessionExecution {
-                key: execution_key,
-                cwd: Some(cwd.to_str().unwrap().into()),
-                repo: None,
-            })
-            .await
-            .unwrap();
-        client.clone().run_session_work(run(text.clone())).await;
-        assert!(ack_rx.recv().await.unwrap().accepted);
-        let artifact = workdir.path().join("agents/busy-agent/retained");
+        assert_eq!(ack_rx.recv().await.unwrap().result.unwrap()["done"], true);
+        let artifact = workdir.path().join("agents/17/retained");
         std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
         std::fs::write(&artifact, "replacement").unwrap();
         client.clone().run_session_work(run(text)).await;
         assert!(ack_rx.recv().await.unwrap().accepted);
         assert!(
             artifact.exists(),
-            "accepted ACK replay must not purge replacement artifacts"
+            "a completed command replay must not touch replacement artifacts"
         );
         let permanent = serde_json::json!({
             "v": crate::wire::PROTOCOL_VERSION, "kind": "command", "commandId": "permanent",
@@ -3993,6 +4100,7 @@ mod tests {
                 ack_tx,
                 tunnels: Arc::new(std::sync::Mutex::new(TunnelMap::new())),
                 admitted_at: std::time::Instant::now(),
+                removal_permit: None,
             },
         )
         .unwrap();
@@ -4030,6 +4138,300 @@ mod tests {
             engine,
             shutdown_rx,
         )
+    }
+
+    #[tokio::test]
+    async fn agent_data_commands_return_the_expected_result() {
+        let workdir = tempfile::tempdir().unwrap();
+        let client = stop_test_client(workdir.path(), Arc::new(RuntimeEngine::new()));
+        let tunnels = Arc::new(std::sync::Mutex::new(TunnelMap::new()));
+        let (ack_tx, mut ack_rx) = mpsc::channel(1);
+        for kind in ["RemoveCheckout", "RemoveAgent", "ListAgentIds"] {
+            let listing = kind == "ListAgentIds";
+            let command = if listing {
+                serde_json::json!({"type": kind, "after": null})
+            } else {
+                serde_json::json!({"type": kind, "agentId": 1})
+            };
+            let text = serde_json::json!({
+                "v": wire::PROTOCOL_VERSION, "kind": "command", "commandId": kind, "command": command,
+            }).to_string();
+            for _ in 0..2 {
+                client
+                    .clone()
+                    .run_session_work(SessionWork::Command {
+                        opened: Some(Box::new(serde_json::from_str(&text).unwrap())),
+                        text: text.clone(),
+                        ack_tx: ack_tx.clone(),
+                        tunnels: tunnels.clone(),
+                        admitted_at: std::time::Instant::now(),
+                        removal_permit: None,
+                    })
+                    .await;
+                let ack = ack_rx.try_recv().unwrap();
+                if listing {
+                    assert!(ack.accepted, "{ack:?}");
+                    assert_eq!(
+                        ack.result.unwrap(),
+                        serde_json::json!({"ids": [], "next": null})
+                    );
+                } else {
+                    assert!(ack.accepted);
+                    assert_eq!(ack.result.unwrap(), serde_json::json!({ "done": true }));
+                    let cache = client.completed_commands.lock().unwrap();
+                    assert!(cache.entries.contains_key(kind));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn removal_finishes_after_its_ack_receiver_disconnects() {
+        let workdir = tempfile::tempdir().unwrap();
+        let client = stop_test_client(workdir.path(), Arc::new(RuntimeEngine::new()));
+        let tunnels = Arc::new(std::sync::Mutex::new(TunnelMap::new()));
+        let keys = AccountKeyStore::default();
+        let (old_tx, old_rx) = mpsc::channel(1);
+        let (work_tx, mut work_rx) = mpsc::channel(1);
+        let text = serde_json::json!({
+            "v": wire::PROTOCOL_VERSION, "kind": "command",
+            "commandId": "remove-after-disconnect",
+            "command": {"type": "RemoveCheckout", "agentId": 15},
+        })
+        .to_string();
+        client
+            .admit_command("account", &text, &keys, &old_tx, &tunnels, &work_tx)
+            .unwrap();
+        let work = work_rx.recv().await.unwrap();
+        drop(old_rx);
+        client.clone().run_session_work(work).await;
+        let (new_tx, mut new_rx) = mpsc::channel(1);
+        client
+            .admit_command("account", &text, &keys, &new_tx, &tunnels, &work_tx)
+            .unwrap();
+        let ack = new_rx.try_recv().unwrap();
+        assert!(ack.accepted);
+        assert_eq!(ack.result.unwrap(), serde_json::json!({"done": true}));
+        assert!(
+            work_rx.try_recv().is_err(),
+            "only this completed command's exact replay is cached"
+        );
+    }
+
+    #[tokio::test]
+    async fn revoked_access_finishes_running_and_queued_removals_with_full_outbox_without_starting_agent(
+    ) {
+        let workdir = tempfile::tempdir().unwrap();
+        let repos = workdir.path().join("repos");
+        let engine = Arc::new(RuntimeEngine::new().with_repos_dir(Some(repos.clone())));
+        let mut client = stop_test_client(workdir.path(), engine.clone());
+        let (_shutdown, shutdown) = watch::channel(false);
+        client.shutdown = shutdown;
+        let durable = Arc::new(
+            DurableSignalStore::open(workdir.path(), "01TEST00000000000000000000")
+                .await
+                .unwrap(),
+        );
+        engine
+            .install_durable_signal_store(durable.clone())
+            .await
+            .unwrap();
+        durable.persist(exited("retained")).await.unwrap();
+        durable.force_count_quota_full().unwrap();
+        let private = repos.join("agents/15");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(private.join("output"), "data").unwrap();
+        let mut trash = engine
+            .start_agent_trash(|_| async { Default::default() })
+            .unwrap();
+        let removing = AgentId::new("15");
+        let (stop, release_stop) = engine
+            .install_held_stop_agent_for_test(removing, 1, Uuid::new_v4())
+            .await;
+        let launch = Arc::new(crate::blocking::DelayGate::default());
+        let release_launch = crate::blocking::ReleaseGateOnDrop(launch.clone());
+        engine.hold_launch_for_test(launch.clone());
+        let (work_tx, work_rx) = mpsc::channel(SESSION_WORK_CAPACITY);
+        let mut worker =
+            SessionWorkerTask(tokio::spawn(client.clone().run_session_worker(work_rx)));
+        let (ack_tx, _ack_rx) = mpsc::channel(1);
+        let tunnels = Arc::new(std::sync::Mutex::new(TunnelMap::new()));
+        let enqueue = |id: &str, command: serde_json::Value| {
+            let text = serde_json::json!({
+                "v": wire::PROTOCOL_VERSION, "kind": "command",
+                "commandId": id, "command": command
+            })
+            .to_string();
+            client
+                .admit_command(
+                    "account",
+                    &text,
+                    &AccountKeyStore::default(),
+                    &ack_tx,
+                    &tunnels,
+                    &work_tx,
+                )
+                .unwrap();
+        };
+        let spawn_incarnation = Uuid::new_v4();
+        let earlier = AgentId::new("99");
+        enqueue(
+            "previous-launch",
+            serde_json::json!({
+                "type": "SpawnAgent", "taskId": "1", "agentId": "99",
+                "adapterType": "mock", "executionGeneration": 1, "spawnIncarnationId": spawn_incarnation,
+                "projectSlug": "test", "mcpConfig": {"servers": {}, "mcpConfigRevision": 1}, "files": [],
+                "config": {"model": "mock", "env": {}, "sealedEnv": {}, "extraArgs": [],
+                    "guardrailPolicy": {"commandPrefixes": []}, "inactivityIdleSecs": 3600,
+                    "autoCompactTokens": 300000}
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(5), launch.wait_for_entries(1))
+            .await
+            .unwrap();
+        let (_unchanged, mut completed) = engine
+            .guard_spawn_for_test(&earlier, 1, spawn_incarnation)
+            .await;
+        enqueue(
+            "running",
+            serde_json::json!({"type": "RemoveCheckout", "agentId": 15}),
+        );
+        tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .unwrap()
+            .unwrap();
+        enqueue(
+            "unrelated",
+            serde_json::json!({"type": "WorktreeStatus", "agentId": "15"}),
+        );
+        enqueue(
+            "waiting",
+            serde_json::json!({"type": "RemoveCheckout", "agentId": 15}),
+        );
+        let copy = client.clone();
+        let drain =
+            tokio::spawn(async move { copy.finish_revoked(&mut worker, Some(&mut trash)).await });
+        client
+            .revoked
+            .subscribe()
+            .wait_for(|revoked| *revoked)
+            .await
+            .unwrap();
+        assert!(!drain.is_finished());
+        drop(release_launch);
+        release_stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let cache = client.completed_commands.lock().unwrap();
+            assert!(!cache.entries.contains_key("unrelated"));
+            for id in ["running", "waiting"] {
+                let entry = cache
+                    .entries
+                    .get(id)
+                    .unwrap_or_else(|| panic!("accepted removal {id} must finish"));
+                assert_eq!(entry.ack.result, Some(serde_json::json!({"done": true})));
+            }
+        }
+        assert!(!private.exists());
+        assert_eq!(
+            std::fs::read_dir(repos.join("runtime/.trash"))
+                .unwrap()
+                .count(),
+            0
+        );
+        let retained = durable
+            .pending()
+            .await
+            .unwrap()
+            .expect("drain did not await signal ACK");
+        durable
+            .acknowledge(&retained, retained.signal_id)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), completed.wait_for(|done| *done))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(engine.status_note(&earlier).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn removals_cannot_fill_command_admission() {
+        let workdir = tempfile::tempdir().unwrap();
+        let engine =
+            Arc::new(RuntimeEngine::new().with_repos_dir(Some(workdir.path().join("repos"))));
+        let client = stop_test_client(workdir.path(), engine.clone());
+        let tunnels = Arc::new(std::sync::Mutex::new(TunnelMap::new()));
+        let (ack_tx, mut ack_rx) = mpsc::channel(SESSION_WORK_CAPACITY);
+        let (work_tx, mut work_rx) = mpsc::channel(SESSION_WORK_CAPACITY);
+        let limit = crate::engine::agent_removal::MAX_AGENT_REMOVALS;
+        let admit = |agent: usize| {
+            let text = serde_json::json!({
+                "v": wire::PROTOCOL_VERSION, "kind": "command",
+                "commandId": format!("remove-{agent}"),
+                "command": {"type": "RemoveAgent", "agentId": agent},
+            })
+            .to_string();
+            client
+                .admit_command(
+                    "account",
+                    &text,
+                    &AccountKeyStore::default(),
+                    &ack_tx,
+                    &tunnels,
+                    &work_tx,
+                )
+                .unwrap()
+        };
+        for agent in 1..=limit + 1 {
+            admit(agent);
+        }
+        let busy = ack_rx.try_recv().unwrap();
+        assert!(busy.accepted);
+        assert_eq!(
+            busy.result.unwrap(),
+            serde_json::json!({ "done": false, "retrySoon": true })
+        );
+        assert_eq!(work_tx.capacity(), SESSION_WORK_CAPACITY - limit);
+        let launch = serde_json::json!({
+            "v": wire::PROTOCOL_VERSION, "kind": "command", "commandId": "unrelated-launch",
+            "command": {
+                "type": "SpawnAgent", "taskId": "1", "agentId": "999",
+                "adapterType": "mock", "executionGeneration": 1,
+                "spawnIncarnationId": Uuid::new_v4(),
+                "projectSlug": "test", "mcpConfig": {"servers": {}, "mcpConfigRevision": 1}, "files": [],
+                "config": {"model": "mock", "env": {}, "sealedEnv": {}, "extraArgs": [],
+                    "guardrailPolicy": {"commandPrefixes": []}, "inactivityIdleSecs": 3600,
+                    "autoCompactTokens": 300000}
+            }
+        })
+        .to_string();
+        client
+            .admit_command(
+                "account",
+                &launch,
+                &AccountKeyStore::default(),
+                &ack_tx,
+                &tunnels,
+                &work_tx,
+            )
+            .unwrap();
+        let mut removals: Vec<_> = (0..limit).map(|_| work_rx.try_recv().unwrap()).collect();
+        client
+            .clone()
+            .run_session_work(work_rx.try_recv().unwrap())
+            .await;
+        assert!(ack_rx.try_recv().unwrap().accepted);
+        assert!(engine.active_agents().await.iter().any(|a| a.id.0 == "999"));
+        assert!(removals.pop().is_some());
+        admit(limit + 1);
+        assert_eq!(work_tx.capacity(), SESSION_WORK_CAPACITY - 1);
+        assert!(ack_rx.try_recv().is_err());
+        drop(removals);
+        engine.stop_all_agents().await;
     }
 
     /// A graceful stop that waits for a busy provider delays only its own
@@ -4070,6 +4472,7 @@ mod tests {
                     ack_tx: ack_tx.clone(),
                     tunnels: tunnels.clone(),
                     admitted_at: std::time::Instant::now(),
+                    removal_permit: None,
                 },
             )
             .unwrap();
@@ -4080,7 +4483,6 @@ mod tests {
             serde_json::json!({
                 "type": "StopAgent",
                 "agentId": "stopping-b",
-                "keepWorktree": true,
                 "expectedExecutionGeneration": 3,
                 "expectedSpawnIncarnationId": incarnation,
             }),
@@ -4155,7 +4557,6 @@ mod tests {
                 "command": {
                     "type": "StopAgent",
                     "agentId": Self::AGENT,
-                    "keepWorktree": true,
                     "expectedExecutionGeneration": 3,
                     "expectedSpawnIncarnationId": incarnation,
                 },
@@ -4424,6 +4825,7 @@ mod tests {
                 ack_tx: old_ack_tx,
                 tunnels: tunnels.clone(),
                 admitted_at: std::time::Instant::now(),
+                removal_permit: None,
             })
             .await
             .unwrap();
@@ -4460,6 +4862,7 @@ mod tests {
                 ack_tx: retry_ack_tx,
                 tunnels: tunnels.clone(),
                 admitted_at: std::time::Instant::now(),
+                removal_permit: None,
             })
             .await
             .unwrap();
@@ -4481,6 +4884,7 @@ mod tests {
                 ack_tx: collision_ack_tx,
                 tunnels: tunnels.clone(),
                 admitted_at: std::time::Instant::now(),
+                removal_permit: None,
             })
             .await
             .unwrap();
@@ -4497,6 +4901,7 @@ mod tests {
                 ack_tx: new_ack_tx,
                 tunnels,
                 admitted_at: std::time::Instant::now(),
+                removal_permit: None,
             })
             .await
             .unwrap();
@@ -4731,7 +5136,6 @@ mod tests {
             state_sequence: None,
             ordinal: None,
             envelope_json: None,
-            keep_worktree: true,
             service_disposition: ExitedAgentDisposition::Pending,
             worktree_disposition: ExitedAgentDisposition::Retained,
             worktree: None,
@@ -5399,6 +5803,18 @@ mod tests {
             })
         );
         std::fs::write(&transcript, &snapshot).unwrap();
+        engine
+            .session_lists()
+            .unwrap()
+            .started(
+                &AgentId::new("901"),
+                crate::engine::agent_sessions::Provider::Claude,
+                &source_session,
+                Some(&source_worktree),
+                true,
+                None,
+            )
+            .unwrap();
 
         let launch = Arc::new(crate::blocking::DelayGate::default());
         let release = crate::blocking::ReleaseGateOnDrop(launch.clone());

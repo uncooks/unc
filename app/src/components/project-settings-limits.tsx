@@ -57,7 +57,7 @@ export function ProjectSettingsLimits({ projectId }: { projectId: string }) {
           ) : null}
           <SettingsRow
             label="Clear stale tasks"
-            description="Permanently delete completed or cancelled tasks and their worktrees, uploads, and agent session transcripts this many days after archival. Off keeps them forever."
+            description="Permanently delete completed or cancelled tasks, their uploads, and their conversations this many days after archival. Off keeps tasks, uploads, and conversations."
             htmlFor="limits-retention-toggle"
           >
             <div className="flex items-center gap-3">

@@ -3484,6 +3484,29 @@ export const runtimes = pgTable(
   ],
 );
 
+export const agentDataRemovals = pgTable(
+  "agent_data_removals",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    runtimeId: text("runtime_id")
+      .notNull()
+      .references(() => runtimes.id, { onDelete: "cascade" }),
+    agentId: integer("agent_id").notNull(),
+    scope: text("scope", { enum: ["checkout", "agent"] }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    retryAt: timestamp("retry_at", { withTimezone: true }).notNull().defaultNow(),
+    attemptedAt: timestamp("attempted_at", { withTimezone: true }),
+    lastError: text("last_error"),
+    wanted: boolean("wanted").notNull().default(false),
+  },
+  (t) => [
+    uniqueIndex("agent_data_removals_runtime_agent_idx").on(t.runtimeId, t.agentId),
+    index("agent_data_removals_runtime_retry_idx").on(t.runtimeId, t.retryAt, t.id),
+    check("agent_data_removals_agent_id_check", sql`${t.agentId} > 0`),
+    check("agent_data_removals_scope_check", sql`${t.scope} IN ('checkout', 'agent')`),
+  ],
+);
+
 export const runtimeToolchains = pgTable(
   "runtime_toolchains",
   {
@@ -3778,10 +3801,7 @@ export const agents = pgTable(
      * A PATH, never a branch name. The runtime's `ActiveAgents` snapshot reports
      * it as such on every reconnect (`AgentRecord.worktree_path`, deliberately
      * NOT `worktree_name`), and `signals.ts` writes that value here unconditionally.
-     * The two readers rely on it being a real directory: teardown issues
-     * `RemoveWorktree` against it, and `resolveManagerWorktreeForTask` hands it
-     * to the `/usage` probe as a cwd — a branch name in this column made both
-     * silently do nothing.
+     * Usage probes, MCP readiness and push hooks require a directory path.
      */
     worktreePath: text("worktree_path").notNull(),
     /**
@@ -7604,11 +7624,6 @@ export const taskEffects = pgTable(
       .where(
         sql`${t.effectKind} IN ('runtime_spawn', 'runtime_wake') AND ${t.state} = 'ambiguous' AND ${t.attemptState} = 'dispatched' AND (${t.payload}->>'firstStart') IS DISTINCT FROM 'true'`,
       ),
-    index("task_effects_recycle_wedged_idx")
-      .on(t.lastError, t.id)
-      .where(
-        sql`${t.effectKind} = 'worktree_cleanup' AND ${t.state} = 'dead' AND ${t.retryGaveUpAt} IS NULL AND jsonb_typeof(${t.payload}->'executionGeneration') = 'number'`,
-      ),
     index("task_effects_runtime_owner_due_idx")
       .on(t.runtimeId, sql`greatest(${t.availableAt}, ${t.retryNotBefore})`)
       .where(
@@ -7625,16 +7640,6 @@ export const taskEffects = pgTable(
     index("task_effects_task_owner_lease_idx")
       .on(t.taskId, t.leaseExpiresAt)
       .where(sql`${t.state} = 'leased' AND ${t.retryGaveUpAt} IS NULL`),
-    index("task_effects_payload_runtime_due_idx")
-      .on(sql`(${t.payload}->>'runtimeId')`, sql`greatest(${t.availableAt}, ${t.retryNotBefore})`)
-      .where(
-        sql`${t.state} = 'pending' AND ${t.retryGaveUpAt} IS NULL AND ${t.effectKind} IN ('worktree_cleanup', 'agent_session_purge')`,
-      ),
-    index("task_effects_payload_runtime_lease_idx")
-      .on(sql`(${t.payload}->>'runtimeId')`, t.leaseExpiresAt)
-      .where(
-        sql`${t.state} = 'leased' AND ${t.retryGaveUpAt} IS NULL AND ${t.effectKind} IN ('worktree_cleanup', 'agent_session_purge')`,
-      ),
     index("task_effects_kind_lease_idx")
       .on(t.effectKind, t.leaseExpiresAt)
       .where(sql`${t.state} = 'leased' AND ${t.retryGaveUpAt} IS NULL`),
@@ -11376,64 +11381,6 @@ export const ownerNotificationIntents = pgTable(
   ],
 );
 
-/** Durable pre-cleanup exclusion owned by one retention pass. */
-export const taskRetentionClaims = pgTable(
-  "task_retention_claims",
-  {
-    taskId: text("task_id")
-      .primaryKey()
-      .references(() => tasks.id, { onDelete: "cascade" }),
-    /** Null resolves to taskId for single-task claims. */
-    leaseOwnerTaskId: text("lease_owner_task_id").references(() => tasks.id, {
-      onDelete: "cascade",
-    }),
-    token: text("token").notNull(),
-    createdAt: timestamp("created_at", { mode: "date", withTimezone: true }).notNull().defaultNow(),
-  },
-  (t) => [index("task_retention_claims_lease_owner_idx").on(t.leaseOwnerTaskId)],
-);
-
-/**
- * Scheduler-only enrollment fences. No owner FK: deletion must not erase the
- * lock identity while its dependent rows are still cascading.
- */
-export const taskRetentionGuards = pgTable(
-  "task_retention_guards",
-  {
-    kind: text("kind").$type<"project" | "task">().notNull(),
-    ownerId: text("owner_id").notNull(),
-  },
-  (t) => [
-    primaryKey({ columns: [t.kind, t.ownerId] }),
-    check("task_retention_guards_kind_check", sql`${t.kind} IN ('project', 'task')`),
-  ],
-);
-
-/** Reap only deleted owners without scanning live guards or upgrading a writer's guard lock. */
-export const taskRetentionRetiredGuards = pgTable(
-  "task_retention_retired_guards",
-  {
-    kind: text("kind").$type<"project" | "task">().notNull(),
-    ownerId: text("owner_id").notNull(),
-  },
-  (t) => [primaryKey({ columns: [t.kind, t.ownerId] })],
-);
-
-/** One non-renewable proof per initiating scheduler lease, not per group member. */
-export const taskRetentionCleanupWitnesses = pgTable(
-  "task_retention_cleanup_witnesses",
-  {
-    ownerId: text("owner_id").notNull(),
-    token: text("token").notNull(),
-    dirty: boolean("dirty").notNull().default(false),
-    expiresAt: timestamp("expires_at", { mode: "date", withTimezone: true }).notNull(),
-  },
-  (t) => [
-    primaryKey({ columns: [t.ownerId, t.token] }),
-    index("task_retention_cleanup_witnesses_expiry_idx").on(t.expiresAt, t.ownerId, t.token),
-  ],
-);
-
 /**
  * A short-lived bearer handle that lets one Slack user review one exact Result
  * attempt from a Work Object details panel. Only the SHA-256 of the 32-byte
@@ -13202,6 +13149,12 @@ export const slackCanvasPublicationDocuments = pgTable(
     ),
     index("slack_canvas_publication_documents_owner_idx").on(t.accountId, t.actorUserId),
     index("slack_canvas_publication_documents_host_idx").on(t.hostTaskId),
+    index("slack_canvas_publication_documents_owner_task_idx")
+      .on(t.documentOwnerTaskId)
+      .where(sql`${t.documentOwnerTaskId} IS NOT NULL`),
+    index("slack_canvas_publication_documents_destination_task_idx").on(
+      sql`(${t.destination}->>'taskId')`,
+    ),
   ],
 );
 
@@ -14243,6 +14196,7 @@ export const fullSchema = {
   validationRounds,
   validations,
   runtimes,
+  agentDataRemovals,
   runtimeAuthorityGates,
   runtimeLaunchKeys,
   runtimeToolchains,
@@ -14298,10 +14252,6 @@ export const fullSchema = {
   validationFindings,
   findingDecisions,
   ownerNotificationIntents,
-  taskRetentionClaims,
-  taskRetentionGuards,
-  taskRetentionRetiredGuards,
-  taskRetentionCleanupWitnesses,
   slackInstallationSecrets,
   slackProjectBindingSettings,
   projectMembers,

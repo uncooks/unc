@@ -273,7 +273,6 @@ test("TEAM-07 Pause and resume a team without losing its work", async ({ page },
                   row.message.command.agentId === String(before.id),
               );
             expect(stop?.message.command).toMatchObject({
-              keepWorktree: true,
               expectedExecutionGeneration: before.executionGeneration,
               expectedSpawnIncarnationId: incarnations.get(before.id),
             });
@@ -495,7 +494,6 @@ test("TEAM-07 Pause and resume a team without losing its work", async ({ page },
                         expectedExecutionGeneration:
                           row.message.command.expectedExecutionGeneration,
                         expectedSpawnIncarnationId: row.message.command.expectedSpawnIncarnationId,
-                        keepWorktree: row.message.command.keepWorktree,
                       }
                     : undefined,
                   signal: row.message.signal,

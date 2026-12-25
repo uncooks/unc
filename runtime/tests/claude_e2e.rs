@@ -160,7 +160,6 @@ async fn claude_spawn_reaches_idle() {
     eng.handle_command(Command::StopAgent {
         agent_id: id.clone(),
         reason: Some("test complete".into()),
-        keep_worktree: false,
         expected_execution_generation: None,
         expected_spawn_incarnation_id: Some(uuid::Uuid::nil()),
     })
@@ -336,7 +335,6 @@ async fn claude_full_lifecycle() {
     eng.handle_command(Command::StopAgent {
         agent_id: id.clone(),
         reason: Some("test complete".into()),
-        keep_worktree: false,
         expected_execution_generation: None,
         expected_spawn_incarnation_id: Some(uuid::Uuid::nil()),
     })
@@ -648,7 +646,6 @@ async fn claude_worktree_lifecycle() {
     eng.handle_command(Command::StopAgent {
         agent_id: id.clone(),
         reason: Some("test complete".into()),
-        keep_worktree: false,
         expected_execution_generation: None,
         expected_spawn_incarnation_id: Some(uuid::Uuid::nil()),
     })
@@ -846,7 +843,6 @@ async fn claude_ask_user_question() {
     eng.handle_command(Command::StopAgent {
         agent_id: id.clone(),
         reason: Some("test complete".into()),
-        keep_worktree: false,
         expected_execution_generation: None,
         expected_spawn_incarnation_id: Some(uuid::Uuid::nil()),
     })
@@ -1117,7 +1113,6 @@ async fn claude_ask_user_three_questions_with_free_text() {
     eng.handle_command(Command::StopAgent {
         agent_id: id.clone(),
         reason: Some("test complete".into()),
-        keep_worktree: false,
         expected_execution_generation: None,
         expected_spawn_incarnation_id: Some(uuid::Uuid::nil()),
     })
@@ -1376,7 +1371,6 @@ async fn claude_interrupt_queues_next_message() {
     eng.handle_command(Command::StopAgent {
         agent_id: id.clone(),
         reason: Some("test complete".into()),
-        keep_worktree: false,
         expected_execution_generation: None,
         expected_spawn_incarnation_id: Some(uuid::Uuid::nil()),
     })
@@ -1570,7 +1564,6 @@ async fn claude_input_queued_mid_tool_survives_interrupt() {
     eng.handle_command(Command::StopAgent {
         agent_id: id.clone(),
         reason: Some("test complete".into()),
-        keep_worktree: false,
         expected_execution_generation: None,
         expected_spawn_incarnation_id: Some(uuid::Uuid::nil()),
     })
@@ -1754,7 +1747,6 @@ async fn claude_interrupt_resubmits_when_idle() {
     eng.handle_command(Command::StopAgent {
         agent_id: id.clone(),
         reason: Some("test complete".into()),
-        keep_worktree: false,
         expected_execution_generation: None,
         expected_spawn_incarnation_id: Some(uuid::Uuid::nil()),
     })
@@ -2018,7 +2010,6 @@ async fn claude_unauthenticated_fresh_config_surfaces_auth_failure() {
     eng.handle_command(Command::StopAgent {
         agent_id: id.clone(),
         reason: Some("test complete".into()),
-        keep_worktree: false,
         expected_execution_generation: None,
         expected_spawn_incarnation_id: Some(uuid::Uuid::nil()),
     })

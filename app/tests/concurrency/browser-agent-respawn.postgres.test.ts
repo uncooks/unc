@@ -2,12 +2,35 @@ import { browserCommandContext } from "@/server/task-state/browser-command-conte
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { agents, taskEffects, taskStates, tasks } from "@/server/db/schema";
+import {
+  agentDataRemovals,
+  agents,
+  pendingAgentInputs,
+  taskEffects,
+  taskStates,
+  tasks,
+} from "@/server/db/schema";
 import { requestBrowserAgentRespawn } from "@/server/engine/browser-agent-actions";
 import { insertTaskEventRowIfAbsent } from "@/server/engine/events";
+import { reopenConversationalTaskForAgent } from "@/server/engine/review";
+import { dispatchManualAgentSpawnEffect } from "@/server/engine/spawn-repair";
+import {
+  registerStubRuntimeSocket,
+  resetRuntimeConnectionsForTests,
+} from "@/server/runtime/connection";
+import { collectCommitEffects } from "@/server/task-state/effects/deferred-dispatch";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
 import { resolveTaskState } from "@/server/task-state/resolve";
-import { scaffoldTask } from "../helpers/fixtures";
+import { runGuardedReopenCommand } from "@/server/task-state/terminal-writers";
+import { ulid } from "ulid";
+import { scaffoldTask, seedCoveringUserChat, updateTaskPolicy } from "../helpers/fixtures";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import {
+  FIXTURE_GIT_ROUTE,
+  scaffoldVerifiedGitTask,
+  verifiedGitExecution,
+} from "../helpers/verified-git-execution";
 import {
   barrier,
   createPostgresTestEnv,
@@ -24,6 +47,222 @@ describePostgres("browser agent respawn replay ordering", () => {
 
   afterAll(async () => {
     await env.destroy();
+  });
+
+  it("does not invalidate a manual Restart when a live process wins the owner lock", async () => {
+    const writer = await env.session("process owner");
+    const browser = await env.session("manual restart");
+    const f = await scaffoldTask(writer.db, { withWorker: false, coordinatorState: "errored" });
+    const { runtimeId } = await createTestRuntime(writer.db, { accountId: f.accountId });
+    const turnIncarnationId = crypto.randomUUID();
+    await writer.db.update(tasks).set({ runtimeId }).where(eq(tasks.id, f.taskId));
+    await writer.db
+      .update(agents)
+      .set({ runtimeId, turnIncarnationId, sessionId: "keep-this-session" })
+      .where(eq(agents.id, f.coordinator.id));
+    const held = barrier();
+    const release = barrier();
+    const process = writer.db.transaction(async (tx) => {
+      await tx
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(eq(tasks.id, f.taskId))
+        .for(TASK_ROW_LOCK);
+      await tx.update(agents).set({ pid: 421 }).where(eq(agents.id, f.coordinator.id));
+      held.release();
+      await release.wait;
+    });
+    await held.wait;
+    const start = requestBrowserAgentRespawn(browser.db, {
+      ...f,
+      agentId: f.coordinator.id,
+      commandId: ulid(),
+    });
+    const refused = expect(start).rejects.toThrow(
+      "Execution cleanup requires the exact stopped owner",
+    );
+    try {
+      expect(await env.waitUntilBlocked(browser, { operation: start })).toContain(writer.pid);
+    } finally {
+      release.release();
+      await process;
+      await refused;
+    }
+    const [agent] = await writer.db.select().from(agents).where(eq(agents.id, f.coordinator.id));
+    expect(agent).toMatchObject({
+      pid: 421,
+      turnIncarnationId,
+      errorType: null,
+      sessionId: "keep-this-session",
+    });
+    expect(
+      await writer.db.$count(agentDataRemovals, eq(agentDataRemovals.agentId, f.coordinator.id)),
+    ).toBe(0);
+  });
+
+  it("marks a repository mismatch that appeared after manual Restart admission but before dispatch", async () => {
+    const writer = await env.session("repository writer");
+    const worker = await env.session("manual start dispatcher");
+    const f = await scaffoldVerifiedGitTask(writer.db, {
+      withWorker: false,
+      coordinatorState: "errored",
+    });
+    const { runtimeId } = await createTestRuntime(writer.db, { accountId: f.accountId });
+    try {
+      const session = registerStubRuntimeSocket(runtimeId);
+      await connectTestRuntime(writer.db, runtimeId, { session });
+      await writer.db.update(tasks).set({ runtimeId }).where(eq(tasks.id, f.taskId));
+      await writer.db
+        .update(agents)
+        .set({ runtimeId, sessionId: "old-session" })
+        .where(eq(agents.id, f.coordinator.id));
+      const admitted = await collectCommitEffects("scope", () =>
+        requestBrowserAgentRespawn(writer.db, {
+          ...f,
+          agentId: f.coordinator.id,
+          commandId: ulid(),
+        }),
+      );
+      if (!admitted.ok) admitted.rethrow();
+      const [request] = await writer.db
+        .select()
+        .from(taskEffects)
+        .where(eq(taskEffects.taskId, f.taskId));
+      if (!request) throw new Error("manual spawn request missing");
+      expect(request).toMatchObject({ effectKind: "agent_spawn_request", state: "pending" });
+      await writer.db
+        .update(agents)
+        .set(
+          verifiedGitExecution(f.projectId, {
+            repoUrl: "https://github.com/o/replaced",
+            verifiedOwner: { ...FIXTURE_GIT_ROUTE.verifiedOwner, repositoryId: "456" },
+          }),
+        )
+        .where(eq(agents.id, f.coordinator.id));
+
+      await dispatchManualAgentSpawnEffect(
+        worker.db,
+        {
+          taskId: f.taskId,
+          agentId: f.coordinator.id,
+          executionGeneration: 0,
+        },
+        request.id,
+      );
+
+      const [agent] = await writer.db.select().from(agents).where(eq(agents.id, f.coordinator.id));
+      expect(agent).toMatchObject({
+        state: "errored",
+        errorType: "execution_repo_invalidated",
+        executionGeneration: 1,
+        sessionId: "old-session",
+      });
+      const rows = await writer.db
+        .select()
+        .from(agentDataRemovals)
+        .where(eq(agentDataRemovals.agentId, f.coordinator.id));
+      expect(rows).toMatchObject([{ runtimeId, scope: "agent", attemptedAt: null }]);
+      const [child] = (
+        await writer.db.select().from(taskEffects).where(eq(taskEffects.taskId, f.taskId))
+      ).filter((e) => e.effectKind === "runtime_spawn");
+      expect(child).toMatchObject({ executionGeneration: 0, dispatchedAt: null });
+    } finally {
+      resetRuntimeConnectionsForTests();
+    }
+  });
+
+  it("keeps conversation input queued when a newer failure wins before the reopen lock", async () => {
+    const writer = await env.session("conversation error writer");
+    const reader = await env.session("conversation follow-up reader");
+    const fixture = await scaffoldTask(writer.db, {
+      withWorker: false,
+      coordinatorState: "unknown",
+      taskStatus: "failed",
+      repository: false,
+    });
+    const { taskId, userId } = fixture;
+    const { runtimeId } = await createTestRuntime(writer.db, { accountId: fixture.accountId });
+    await connectTestRuntime(writer.db, runtimeId, { localReady: false });
+    await updateTaskPolicy(writer.db, taskId, { runtimeId, kind: "collab", origin: "channel" });
+    const [agent] = await writer.db
+      .update(agents)
+      .set({ runtimeId })
+      .where(eq(agents.id, fixture.coordinator.id))
+      .returning();
+    const [original] = await writer.db
+      .select()
+      .from(taskStates)
+      .where(eq(taskStates.taskId, taskId));
+    if (!agent || !original?.lastLifecycleEventId) throw new Error("closed owner missing");
+    const terminalEventId = original.lastLifecycleEventId;
+    const message = "Keep this conversation input queued.";
+    const chatId = await seedCoveringUserChat(writer.db, taskId, message);
+    const inputId = ulid();
+    await writer.db.insert(pendingAgentInputs).values({
+      id: inputId,
+      kind: "user_chat",
+      taskId,
+      targetAgentId: agent.id,
+      triggeringEventId: chatId,
+      payload: message,
+    });
+
+    const observed = barrier();
+    const mayReopen = barrier();
+    const followup = reopenConversationalTaskForAgent(reader.db, taskId, agent, {
+      source: "user",
+      userId,
+      beforeTaskLock: async () => {
+        observed.release();
+        await mayReopen.wait;
+      },
+    });
+    try {
+      await Promise.race([
+        observed.wait,
+        followup.then(() => {
+          throw new Error("conversation follow-up did not reach the lock");
+        }),
+      ]);
+      await writer.db.transaction(async (tx) => {
+        const competing = await runGuardedReopenCommand(tx, {
+          taskId,
+          terminalEventId,
+          commandId: ulid(),
+          ingress: "browser",
+          actionOwner: { ownerKind: "task", ownerId: null },
+          proposal: { type: "retry_error", toPhase: "execute" },
+        });
+        const next = await appendAndProjectTaskLifecycle(tx, {
+          taskId,
+          dedupeKey: `later-conversation-failure:${taskId}`,
+          previousLifecycleEventId: competing.eventId,
+          source: "runtime",
+          payload: { type: "TaskFailed", cycle: competing.state.cycle, cause: "agent_exit" },
+        });
+        expect(next.applied).toBe(true);
+      });
+    } finally {
+      mayReopen.release();
+    }
+    await expect(followup).resolves.toEqual({ reopened: false, respawned: false });
+    expect(await resolveTaskState(writer.db, taskId)).toMatchObject({
+      phase: "closed",
+      outcome: "error",
+      cycle: original.cycle + 1,
+    });
+    const [input] = await writer.db
+      .select()
+      .from(pendingAgentInputs)
+      .where(eq(pendingAgentInputs.id, inputId));
+    expect(input).toMatchObject({
+      payload: message,
+      dispatchClaimedAt: null,
+      deliveryAttemptId: null,
+    });
+    expect(
+      await writer.db.select().from(taskEffects).where(eq(taskEffects.taskId, taskId)),
+    ).toEqual([]);
   });
 
   it.each(["historical", "current"] as const)(

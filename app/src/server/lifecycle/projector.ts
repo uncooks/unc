@@ -1156,7 +1156,7 @@ export async function appendAndProjectAgentLifecycleObservations(
       turn: reduction.state.runtimeObservedTurnEpoch,
       terminal:
         subject.pid === null
-          ? subject.turnIncarnationId
+          ? (subject.turnIncarnationId ?? subject.runtimeSpawnTerminalIncarnationId)
           : subject.runtimeSpawnTerminalIncarnationId,
     };
   });

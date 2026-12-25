@@ -293,6 +293,7 @@ impl PublisherResources {
 pub(super) struct DirectPublication {
     observer_count: usize,
     persisted: bool,
+    dropped_for_removal: bool,
 }
 
 /// The engine's single signal creation path.
@@ -305,12 +306,19 @@ pub(super) struct DirectPublication {
 /// publication order.
 #[derive(Clone)]
 pub struct SignalSender {
+    conversations: Option<(
+        Arc<super::agent_sessions::list::SessionLists>,
+        super::agent_sessions::Provider,
+        Option<Arc<std::path::PathBuf>>,
+    )>,
     pub(super) review_start: Option<Arc<super::review::Start>>,
     pub(crate) snapshots: Arc<crate::snapshot::SnapshotRuntime>,
     pub(super) artifact_uploads: Arc<super::artifact_upload::UploadJobs>,
     observers: broadcast::Sender<Signal>,
     durable: Arc<RwLock<Option<Arc<DurableSignalStore>>>>,
     telemetry: Arc<RwLock<Option<Arc<TelemetryBuffer>>>>,
+    removal_capacity: Option<CancellationToken>,
+    codex_fork_read: Option<Arc<Mutex<Option<super::agent_removal::SessionUseGuard>>>>,
     terminal_capture: Option<mpsc::UnboundedSender<SignalEmission>>,
     ordered: Option<mpsc::Sender<Publication>>,
     publishers: Arc<Mutex<Vec<Publisher>>>,
@@ -320,6 +328,82 @@ pub struct SignalSender {
 }
 
 impl SignalSender {
+    pub(crate) fn with_removal_capacity(&self, removal: CancellationToken) -> Self {
+        let mut sender = self.clone();
+        sender.removal_capacity = Some(removal);
+        sender
+    }
+
+    pub(crate) fn removal_capacity(&self) -> CancellationToken {
+        self.removal_capacity.clone().unwrap_or_default()
+    }
+
+    pub(super) fn with_codex_fork_read(
+        mut self,
+        read: Option<super::agent_removal::SessionUseGuard>,
+    ) -> Self {
+        self.codex_fork_read = read.map(|read| Arc::new(Mutex::new(Some(read))));
+        self
+    }
+
+    pub(super) fn with_session_lists(
+        mut self,
+        lists: Option<Arc<super::agent_sessions::list::SessionLists>>,
+        provider: Option<super::agent_sessions::Provider>,
+        folder: Option<std::path::PathBuf>,
+    ) -> Self {
+        self.conversations = lists
+            .zip(provider)
+            .map(|(lists, provider)| (lists, provider, folder.map(Arc::new)));
+        self
+    }
+
+    pub(crate) async fn record_session_started(
+        &self,
+        agent: &AgentId,
+        id: &str,
+        resumable: bool,
+        replaces: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some((lists, provider, folder)) = self.conversations.clone() {
+            let (agent, id, replaces) = (agent.clone(), id.to_owned(), replaces.map(str::to_owned));
+            crate::blocking::run_short_blocking(move || {
+                lists.started(
+                    &agent,
+                    provider,
+                    &id,
+                    folder.as_deref().map(|p| p.as_path()),
+                    resumable,
+                    replaces.as_deref(),
+                )
+            })
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    async fn record_session_signal(&self, signal: &Signal) -> Result<(), String> {
+        if let Signal::SessionStarted {
+            agent_id,
+            session_id,
+            resumable,
+            replaces_session_id,
+            ..
+        } = signal
+        {
+            self.record_session_started(
+                agent_id,
+                session_id,
+                *resumable,
+                replaces_session_id.as_deref(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     pub(super) fn with_agent_resource_root(
         mut self,
         agent_id: AgentId,
@@ -369,6 +453,7 @@ impl SignalSender {
         let resource_refresh_stop = resources.as_ref().map(|state| state.stop.clone());
         tokio::spawn(
             async move {
+                let mut dropped_for_removal = 0usize;
                 loop {
                     let publication = match &mut resources {
                         Some(state) => state.next_publication(&mut rx, &destination).await,
@@ -416,8 +501,14 @@ impl SignalSender {
                                     state.note_persisted(reference, state_publication);
                                 }
                             }
-                            if let Err(error) = &result {
-                                tracing::error!(%error, "ordered signal publication failed");
+                            match &result {
+                                Ok(publication) if publication.dropped_for_removal => {
+                                    dropped_for_removal += 1
+                                }
+                                Err(error) => {
+                                    tracing::error!(%error, "ordered signal publication failed")
+                                }
+                                _ => {}
                             }
                             if let Some(done) = done {
                                 let _ =
@@ -453,6 +544,12 @@ impl SignalSender {
                             );
                         }
                     }
+                }
+                if dropped_for_removal > 0 {
+                    tracing::info!(
+                        dropped_for_removal,
+                        "agent removal drained signal queue without waiting for outbox space"
+                    );
                 }
                 done.send_replace(true);
             }
@@ -579,6 +676,10 @@ impl SignalSender {
         signal: Signal,
         rollout_relative: String,
     ) -> Result<crate::ws_client::CodexSessionCandidate, String> {
+        self.record_session_signal(&signal).await?;
+        if let Some(read) = &self.codex_fork_read {
+            read.lock().unwrap().take();
+        }
         let signal: SignalEmission = signal.into();
         if self.ordered.is_some() {
             let (reply, result) = tokio::sync::oneshot::channel();
@@ -719,6 +820,7 @@ impl SignalSender {
     pub(crate) fn new(observer_capacity: usize) -> Self {
         let (observers, _) = broadcast::channel(observer_capacity);
         Self {
+            conversations: None,
             snapshots: Arc::new(crate::snapshot::SnapshotRuntime::default()),
             artifact_uploads: Arc::new(super::artifact_upload::UploadJobs::default()),
             observers,
@@ -726,6 +828,8 @@ impl SignalSender {
             telemetry: Arc::new(RwLock::new(None)),
             review_start: None,
             terminal_capture: None,
+            codex_fork_read: None,
+            removal_capacity: None,
             ordered: None,
             publishers: Arc::new(Mutex::new(Vec::new())),
             resource_root: None,
@@ -817,6 +921,7 @@ impl SignalSender {
 
     pub(crate) async fn send_emission(&self, emission: SignalEmission) -> Result<usize, String> {
         let signal = &emission.signal;
+        self.record_session_signal(signal).await?;
         if self.ordered.is_some() && !matches!(signal, Signal::PtyOutput { .. }) {
             let ends_execution = matches!(
                 signal,
@@ -882,6 +987,7 @@ impl SignalSender {
                 return Ok(DirectPublication {
                     observer_count: 0,
                     persisted: false,
+                    dropped_for_removal: false,
                 });
             }
         }
@@ -909,11 +1015,26 @@ impl SignalSender {
                 signal
                     .validate_durable_execution_identity()
                     .map_err(str::to_owned)?;
-                durable.persist_emission(SignalEmission { signal: signal.clone(), emitted_at }).await.map_err(|error| {
+                let emission = SignalEmission {
+                    signal: signal.clone(),
+                    emitted_at,
+                };
+                let result = if let Some(removal) = &self.removal_capacity {
+                    durable.persist_until_removal(emission, removal).await
+                } else {
+                    durable.persist_emission(emission).await.map(|_| true)
+                };
+                persisted = result.map_err(|error| {
                     tracing::error!(%error, signal_type = %signal.to_log(), "durable signal persistence failed");
                     error.to_string()
                 })?;
-                persisted = true;
+                if !persisted {
+                    return Ok(DirectPublication {
+                        observer_count: 0,
+                        persisted: false,
+                        dropped_for_removal: true,
+                    });
+                }
             }
         }
 
@@ -922,6 +1043,7 @@ impl SignalSender {
         Ok(DirectPublication {
             observer_count: self.observers.send(signal).unwrap_or(0),
             persisted,
+            dropped_for_removal: false,
         })
     }
 }

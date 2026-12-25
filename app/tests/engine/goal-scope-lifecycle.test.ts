@@ -1,3 +1,6 @@
+import { checkedSpyOn } from "../helpers/runtime-command-mocks";
+import { removalPending } from "@/server/engine/agent-data-removal";
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import { fixtureCodePin } from "../helpers/fixtures";
 import { mcpSetCollabProgress } from "@/server/engine/collab-child-tools";
 import { buildMcpSession, childStatusEffects } from "../helpers/fixtures";
@@ -45,24 +48,20 @@ vi.mock("@/server/runtime/connection", async (orig) => ({
   isRuntimeConnected: vi.fn(() => true),
   runtimeHasCapability: vi.fn(() => true),
 }));
-vi.mock("@/server/runtime/commands", async (orig) => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  const actual = await orig<typeof import("@/server/runtime/commands")>();
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(
-      async (_runtimeId, _command, _timeoutMs, _authority, commandId, beforeDispatch) => {
-        await beforeDispatch?.();
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: commandId ?? "test",
-          accepted: true,
-        };
-      },
-    ),
-  };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
+import * as runtimeCommands from "@/server/runtime/commands";
+
+checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(
+  async (_runtimeId, _command, _timeoutMs, _authority, commandId, beforeDispatch) => {
+    await beforeDispatch?.();
+    return {
+      v: RUNTIME_PROTOCOL_VERSION,
+      kind: "commandAck",
+      commandId: commandId ?? "test",
+      accepted: true,
+    };
+  },
+);
 vi.mock("@/server/engine/close-transition", { spy: true });
 
 async function afterFirstChildClose(run: (taskId: string) => Promise<void>) {
@@ -257,16 +256,11 @@ describe("goal terminal cascade", () => {
         const goalEffects = () =>
           db.select().from(taskEffects).where(eq(taskEffects.taskId, goal.taskId));
         const clean = async () => {
-          const effects = (await goalEffects()).filter(
-            (effect) => effect.effectKind === "worktree_cleanup",
-          );
-          expect(effects.some((effect) => effect.target === String(frozen.id))).toBe(true);
-          await runEffectSweep(db, { effectIds: effects.map((effect) => effect.id), limit: 128 });
-          expect(
-            (await goalEffects())
-              .filter((effect) => effect.effectKind === "worktree_cleanup")
-              .every((effect) => effect.state === "succeeded"),
-          ).toBe(true);
+          const row = await removalPending(db, frozenRuntimeId, frozen.id);
+          if (!row) throw new Error("Missing removal for the goal validator");
+          expect(row.scope).toBe("checkout");
+          await settleAgentDataRemoval(db, row, { done: true });
+          expect(await removalPending(db, frozenRuntimeId, frozen.id)).toBeUndefined();
         };
         if (order === "active-owner" || order === "pre-armed") {
           await runGuardedTerminalCommand(db, {
@@ -329,7 +323,7 @@ describe("goal terminal cascade", () => {
           expect((await db.select().from(agents).where(eq(agents.id, frozen.id)))[0]).toMatchObject(
             {
               executionGeneration: frozen.executionGeneration,
-              turnIncarnationId: frozen.turnIncarnationId,
+              turnIncarnationId: order === "cleanup-first" ? null : frozen.turnIncarnationId,
               validatorRecycleToken: null,
             },
           );

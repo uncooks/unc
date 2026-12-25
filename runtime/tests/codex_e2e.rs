@@ -201,7 +201,6 @@ async fn codex_full_lifecycle() {
         .handle_command(Command::StopAgent {
             agent_id: agent_id.clone(),
             reason: Some("Codex E2E complete".into()),
-            keep_worktree: false,
             expected_execution_generation: Some(identity.generation),
             expected_spawn_incarnation_id: Some(identity.incarnation_id),
         })
@@ -398,7 +397,6 @@ async fn codex_subagent_reports_result() {
         .handle_command(Command::StopAgent {
             agent_id: agent_id.clone(),
             reason: Some("Codex subagent E2E complete".into()),
-            keep_worktree: false,
             expected_execution_generation: Some(identity.generation),
             expected_spawn_incarnation_id: Some(identity.incarnation_id),
         })
@@ -531,7 +529,6 @@ async fn codex_input_steered_mid_tool_survives_interrupt() {
         .handle_command(Command::StopAgent {
             agent_id: agent_id.clone(),
             reason: Some("Codex E2E complete".into()),
-            keep_worktree: false,
             expected_execution_generation: Some(identity.generation),
             expected_spawn_incarnation_id: Some(identity.incarnation_id),
         })

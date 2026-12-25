@@ -2,11 +2,6 @@ import { registerRuntimePlanCase } from "./runtime-plan-cases";
 import { withDbRetry as retryInstallationCompletion } from "@/server/db/retry";
 import { lockLiveInstallationClaim, liveDeadline } from "@/server/git/github-app/reconcile-pending";
 import {
-  expiredTaskRetentionCleanupWitnessesSql,
-  reapTaskRetentionProofRows,
-  retiredTaskRetentionGuardsSql,
-} from "@/server/db/task-retention-witness";
-import {
   expiredBlockedTaskRetentionWitnessesSql,
   sweepExpiredTaskRetentionWitnesses,
 } from "@/server/db/task-retention-components";
@@ -73,7 +68,6 @@ import * as graphRefreshModule from "@/server/engine/memory/embedding/graph-refr
 import { readChunkGraphClaim } from "@/server/engine/memory/embedding/graph-refresh";
 import { createPatHostRetirementJob } from "@/server/engine/pat-host-retirement";
 import * as pendingInputOutboxModule from "@/server/engine/pending-input-outbox";
-import * as recycleWedgedCleanupRepairModule from "@/server/engine/recycle-wedged-cleanup-repair";
 import * as resultPublicationRequestModule from "@/server/engine/results/publication-request";
 import * as pollGuardrailsModule from "@/server/engine/poll-guardrails";
 import {
@@ -137,7 +131,6 @@ import { runStorageMaintenance, seedStorageMaintenance } from "@/server/storage/
 import * as claimModule from "@/server/task-state/effects/claim";
 import * as dispatcherModule from "@/server/task-state/effects/dispatcher";
 import { ensureExternalEffectsRegistered } from "@/server/task-state/effects/external";
-import { SERVICE_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
 import * as recoveryModule from "@/server/task-state/effects/recovery";
 import type { SQL } from "drizzle-orm";
 import { eq, isNull, sql } from "drizzle-orm";
@@ -776,8 +769,11 @@ export function checkRuntimeServiceSafetySql(
 ): SQL {
   const clock = now !== undefined ? timestamptzArg(now) : sql`now()`;
   return sql`SELECT 1 FROM ${runtimes} WHERE ${runtimes.id} = ${runtimeId} AND CASE
+    WHEN (SELECT id FROM agent_data_removals
+      WHERE runtime_id = ${runtimeId} AND retry_at <= ${clock}
+      ORDER BY retry_at, id LIMIT 1) IS NOT NULL THEN true
     WHEN ${worktreeSweepEnabled ? sql`(${runtimes.worktreeSweepDueAt} IS NULL OR ${runtimes.worktreeSweepDueAt} <= ${clock})` : sql`false`} THEN true
-    ELSE ${runtimeEffectDueSql({ runtimeId, now }, SERVICE_EFFECT_KINDS, true)}
+    ELSE false
   END LIMIT 1`;
 }
 
@@ -805,15 +801,21 @@ registerRuntimePlanCase(
   () => checkRuntimeSafetySql(safetyPlanRuntimeId),
   safetyPlanColumns,
 );
+const serviceSafetyPlanColumns = [
+  "runtimes.id",
+  "runtimes.worktree_sweep_due_at",
+  "agent_data_removals.runtime_id",
+  "agent_data_removals.retry_at",
+];
 registerRuntimePlanCase(
   "runtime-pass:service-safety",
   () => checkRuntimeServiceSafetySql(safetyPlanRuntimeId, safetyPlanNow, true),
-  safetyPlanColumns,
+  serviceSafetyPlanColumns,
 );
 registerRuntimePlanCase(
   "runtime-pass:service-safety:no-sweep",
   () => checkRuntimeServiceSafetySql(safetyPlanRuntimeId, safetyPlanNow, false),
-  safetyPlanColumns,
+  serviceSafetyPlanColumns,
 );
 
 /** `"db"` reads PostgreSQL `now()`; `"bound"` binds the caller's clock. */
@@ -900,8 +902,6 @@ export function retentionDueWorkEnabled(
   );
 }
 
-const RETENTION_PROOF_REAP_BATCH = 500;
-
 /** Register independent jobs before starting the runner. The return value removes this installation. */
 export function registerSchedulerDueWorkJobs(
   db: AppDb,
@@ -928,7 +928,6 @@ export function registerSchedulerDueWorkJobs(
     lostRuntimeCommands: lostRuntimeCommandsModule,
     leaseExpiry: connectionLeaseExpiryModule,
     inputOutbox: pendingInputOutboxModule,
-    recycleWedgedCleanups: recycleWedgedCleanupRepairModule,
     releasedPublications: resultPublicationRequestModule,
   };
   let routedStartCursor: RoutedStartCursor = { afterTaskId: null };
@@ -964,16 +963,6 @@ export function registerSchedulerDueWorkJobs(
         registerDueWorkJob<never>({
           planCases: () => [
             {
-              key: "released-document-cleanup:retired-guards",
-              orderedWorklistIndex: "task_retention_retired_guards_pkey",
-              build: () => retiredTaskRetentionGuardsSql(RETENTION_PROOF_REAP_BATCH),
-            },
-            {
-              key: "released-document-cleanup:expired-cleanup-witnesses",
-              selectiveOn: ["expires_at"],
-              build: () => expiredTaskRetentionCleanupWitnessesSql(RETENTION_PROOF_REAP_BATCH),
-            },
-            {
               key: "released-document-cleanup:expired-blocked-witnesses",
               selectiveOn: ["expires_at"],
               build: () => expiredBlockedTaskRetentionWitnessesSql(),
@@ -993,10 +982,6 @@ export function registerSchedulerDueWorkJobs(
           pollMs: 60_000,
           concurrency: 1,
           claim: async (connection, _options, signal) => {
-            signal?.throwIfAborted();
-            await connection.transaction(async (tx) => {
-              await reapTaskRetentionProofRows(tx, { limit: RETENTION_PROOF_REAP_BATCH });
-            });
             signal?.throwIfAborted();
             await sweepExpiredTaskRetentionWitnesses(connection);
             signal?.throwIfAborted();
@@ -1068,8 +1053,9 @@ export function registerSchedulerDueWorkJobs(
         id: (r) => r.id,
         token: (r) => r.followupRepairClaimToken,
         predicate: isNull(events.followupInputEnqueuedAt),
-        run: async (r) => {
-          const result = await modules.followups.recoverSuccessfulFollowupInput(db, r.id);
+        run: async (r, now) => {
+          const result = await modules.followups.recoverSuccessfulFollowupInput(db, r.id, now);
+          if (typeof result === "object") return result;
           return result === "retryable_pending_disposition" ? { retryable: "no_progress" } : null;
         },
       }),
@@ -1215,27 +1201,6 @@ export function registerSchedulerDueWorkJobs(
       run: () => Promise.resolve({ next: null }),
       complete: async () => {
         /* Each task's orphans commit in their own bounded transaction. */
-      },
-    }),
-    registerDueWorkJob<never>({
-      planCases: () => [
-        {
-          key: "recycle-wedged-cleanup-repair:claim",
-          selectiveOn: ["last_error"],
-          build: (db) =>
-            modules.recycleWedgedCleanups.recycleWedgedCleanupCandidatesQuery(db, 4).getSQL(),
-        },
-      ],
-      name: "recycle-wedged-cleanup-repair",
-      pollMs: 60_000,
-      concurrency: 1,
-      claim: async (connection, _options, signal) => {
-        await modules.recycleWedgedCleanups.repairRecycleWedgedCleanups(connection, { signal });
-        return [];
-      },
-      run: () => Promise.resolve({ next: null }),
-      complete: async () => {
-        /* Each cleanup re-arms in its own revalidated transaction. */
       },
     }),
     registerDueWorkJob<never>({

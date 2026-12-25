@@ -1,3 +1,4 @@
+import { requestTerminalAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import { prepareExecutionFetchCredential } from "@/server/git/remote-credentials";
 import { goalChildLineageDispatchOwner } from "./goal-child-lineage-dispatch";
 import {
@@ -162,7 +163,6 @@ import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 
 import {
   armLifecycleEffects,
-  armOriginKeyEffects,
   preallocateEffectIntents,
   stableTaskEffectOriginKey,
 } from "@/server/task-state/effects/arm";
@@ -1550,7 +1550,6 @@ export async function mcpCancelGoalChild(
   if (childState === null) throw new McpToolError("child state is missing");
 
   if (childState.phase === "closed" && childState.outcome === "error") {
-    const cleanupEffectIds: string[] = [];
     await withNotificationPublicationTransaction(db, async (tx) => {
       const authority = await lockParentCommandAuthority(tx, session, goalTaskId, child.id);
       if (await goalChildCancelCommandRecorded(tx, goalTaskId, child.id, commandId, requestHash)) {
@@ -1591,10 +1590,11 @@ export async function mcpCancelGoalChild(
         .where(eq(agents.taskId, child.id))
         .orderBy(asc(agents.id))
         .for("update");
+      await requestTerminalAgentDataRemoval(tx, child.id, "checkout", childAgents);
       const retiredAt = new Date();
       for (const agent of childAgents) {
-        if (agent.state === "unknown" && agent.pid === null) continue;
-        if (agent.lastLifecycleEventId === null || agent.runtimeId === null) {
+        if (agent.runtimeId === null || (agent.state === "unknown" && agent.pid === null)) continue;
+        if (agent.lastLifecycleEventId === null) {
           throw new McpToolError("child agent lifecycle owner has no runtime identity");
         }
         await appendAndProjectAgentLifecycle<undefined>(tx, {
@@ -1650,55 +1650,9 @@ export async function mcpCancelGoalChild(
         cycle: authority.state.cycle,
         previousLifecycleEventId: authority.lastLifecycleEventId,
       });
-      for (const agent of childAgents) {
-        const mustStop = agent.state !== "unknown" || agent.pid !== null;
-        if (agent.worktreePath === "" && !mustStop) continue;
-        const repository = executionGitRepository(agent.executionRepo);
-        const armed = await armOriginKeyEffects(
-          tx,
-          {
-            taskId: child.id,
-            originKey: stableTaskEffectOriginKey(
-              "archive_retirement",
-              `${commandId}:${String(agent.id)}`,
-            ),
-            originCycle: state.cycle,
-          },
-          preallocateEffectIntents([
-            {
-              kind: "worktree_cleanup",
-              target: String(agent.id),
-              payload: {
-                worktreePath: agent.worktreePath,
-                runtimeId: agent.runtimeId,
-                executionGeneration: agent.executionGeneration,
-                spawnIncarnationId: agent.turnIncarnationId,
-                ...(repository === null ? {} : { repository }),
-                archiveRetirement: {
-                  goalTaskId,
-                  commandId,
-                  retiredAt: retiredAt.toISOString(),
-                  mustStop,
-                },
-              },
-            },
-          ]),
-        );
-        cleanupEffectIds.push(...armed.map((effect) => effect.id));
-      }
       await recordTaskCardUpsert(tx, goalCardTarget(child.projectId, goalTaskId));
       await recordTaskCardUpsert(tx, childCardTarget(child.projectId, child.id));
     });
-    if (cleanupEffectIds.length > 0) {
-      const effectIds = [...cleanupEffectIds];
-      runAfterCommit(db, "archive retirement cleanup", async (root) => {
-        await runEffectSweep(root, {
-          kinds: NORMAL_RUNTIME_EFFECT_KINDS,
-          effectIds,
-          limit: effectIds.length,
-        });
-      });
-    }
     await publishGoalAndChild(db, goalTaskId, child.id);
     return { ok: true, taskDbId: child.id };
   }

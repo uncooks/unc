@@ -173,9 +173,7 @@ const KEYCHAIN_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[cfg(target_os = "macos")]
 async fn read_keychain_credentials() -> Option<String> {
-    let config_dir = std::env::var("CLAUDE_CONFIG_DIR")
-        .ok()
-        .filter(|dir| !dir.is_empty());
+    let config_dir = super::claude_home::child_config_dir(&Default::default());
     let output = tokio::time::timeout(
         KEYCHAIN_READ_TIMEOUT,
         crate::sandbox::tokio_tool_command("/usr/bin/security")

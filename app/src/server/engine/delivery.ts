@@ -1,4 +1,11 @@
 import {
+  AgentDataRemovalPendingError,
+  isAgentDataRemovalPendingError,
+  removalHoldOpen,
+  removalPending,
+} from "./agent-data-removal-state";
+import { CLOSURE_REVIEW_DREAM_HOLD_MS } from "./closure-review-dream-config";
+import {
   applyPriorVerdict,
   blockedByEarlierInput,
   checkpointMatches,
@@ -3589,6 +3596,26 @@ async function pendingInputFinalDispatchFence(
     // assignment against the commit checked out for it.
     if (!(await reviewCheckoutIsCurrent(tx, current.row, review)))
       throw new PendingInputPreDispatchStaleError("Review checkout no longer current");
+    const removal = await removalPending(tx, witness.runtimeId, agent.id);
+    if (
+      removal &&
+      !(
+        removal.scope === "checkout" &&
+        agent.wireName === "coordinator" &&
+        current.row.kind === "memory_review" &&
+        states.some(
+          (state) =>
+            state.taskId === agent.taskId &&
+            state.phase === "closed" &&
+            state.outcome === "success",
+        ) &&
+        (await removalHoldOpen(
+          tx,
+          new Date(removal.createdAt.getTime() + CLOSURE_REVIEW_DREAM_HOLD_MS),
+        ))
+      )
+    )
+      throw new AgentDataRemovalPendingError(null);
     if (verify) {
       // A caller (e.g. browser authorization) can wait on further owners in
       // this transaction. Its permission must precede the final Forge check.
@@ -4425,6 +4452,7 @@ async function sendPendingInputPrefix(
     }
     if (step.kind === "assess") return "assess";
     const { cause } = step;
+    if (isAgentDataRemovalPendingError(cause)) return finishDrain(sent > 0 ? "sent" : "queue");
     retryableFailure = true;
     // The socket moved to another replica after the check above, before the claim.
     if (cause instanceof RuntimeSocketOnAnotherReplicaError && !deliveryState.claimCommitted) {

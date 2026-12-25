@@ -3,7 +3,7 @@ import { and, eq, exists, inArray, isNotNull, isNull, notExists, or, type SQL } 
 
 import { extractUploadIds } from "@/lib/upload-refs";
 import type { AppDb } from "@/server/db/client";
-import { integrationDeliveryAttachments, uploads } from "@/server/db/schema";
+import { integrationDeliveryAttachments, tasks, uploads } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
 
 /** Provider files retain their upload bytes until their owning delivery is removed. */
@@ -19,6 +19,23 @@ function durableUploadReferences(db: Tx | AppDb) {
 /** Conditions on `uploads` that hold while no durable reference exists. */
 export function noDurableUploadReference(db: Tx | AppDb): SQL[] {
   return durableUploadReferences(db).map((query) => notExists(query));
+}
+
+/** Remove task uploads that are not owned by a provider delivery. */
+export async function deleteTaskUploads(tx: Tx, taskIds: readonly string[]): Promise<void> {
+  await deleteUploads(tx, and(inArray(uploads.taskId, taskIds), ...noDurableUploadReference(tx)));
+}
+
+/** Remove unprotected task uploads before the project cascade reaches provider references. */
+export async function deleteProjectTaskUploads(
+  tx: Tx,
+  projectIds: readonly string[],
+): Promise<void> {
+  const taskIds = tx
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(inArray(tasks.projectId, projectIds));
+  await deleteUploads(tx, and(inArray(uploads.taskId, taskIds), ...noDurableUploadReference(tx)));
 }
 
 export interface ReconcileSetupTaskUploadsInput {

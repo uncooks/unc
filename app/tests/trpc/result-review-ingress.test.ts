@@ -1,3 +1,4 @@
+import { confirmTestAgentDataRemoval } from "../helpers/runtime-fixtures";
 import type { ForgeOperationOptions } from "@/server/git/provider-types";
 import * as memberPublicationFence from "@/server/engine/results/pinned-publication-fence";
 import { settleReservedMemberMerge } from "../helpers/member-merge";
@@ -4083,32 +4084,33 @@ it("reopens a memory-only postmerge conflict with one held materialized repair n
       (await db.select().from(taskResults).where(eq(taskResults.id, attempt.resultId)))[0]?.state,
     ).toBe("open");
     expect(await readTaskStatus(db, f.taskId)).toBe("completed");
-    // Finish terminal cleanup before the exact receipt-owned reopen.
-    await db
-      .update(taskEffects)
-      .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
-      .where(
-        and(
-          eq(taskEffects.taskId, f.taskId),
-          inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
-        ),
-      );
-    await db
-      .update(agents)
-      .set({ state: "unknown", runtimeId: null, pid: null, worktreePath: "" })
-      .where(eq(agents.id, f.coordinator.id));
-    await db.update(tasks).set({ runtimeId: null }).where(eq(tasks.id, f.taskId));
     await db.update(runtimes).set({ status: "connected" }).where(eq(runtimes.id, runtimeId));
     await connectTestRuntime(db, runtimeId);
-    await db
-      .update(taskEffects)
-      .set({ availableAt: new Date(0) })
+    const [recordedRepair] = await db
+      .select()
+      .from(taskEffects)
       .where(eq(taskEffects.id, application?.id ?? ""));
+    if (!recordedRepair) throw new Error("Missing recorded document repair");
     await runEffectSweep(db, {
       kinds: ["result_document_apply"],
-      limit: 4,
-      now: await effectRetryClock(db, { kinds: ["result_document_apply"] }),
+      effectIds: [recordedRepair.id],
+      now: recordedRepair.availableAt,
     });
+
+    expect(
+      (
+        await db
+          .select()
+          .from(taskEffects)
+          .where(eq(taskEffects.id, application?.id ?? ""))
+      )[0],
+    ).toMatchObject({
+      state: "pending",
+      retryAttempts: 0,
+      lastError: expect.stringContaining("waits for agent data removal") as string,
+    });
+    await confirmTestAgentDataRemoval(db, runtimeId, f.coordinator.id);
+    await runEffectSweep(db, { kinds: ["result_document_apply"], limit: 4 });
     expect(
       (await db.select().from(taskStates).where(eq(taskStates.taskId, f.taskId)))[0],
     ).toMatchObject({ phase: "execute", cycle: 2 });
@@ -4566,23 +4568,9 @@ async function reopenAfterAuthorizedMemoryRepair(
     (await db.select().from(taskResults).where(eq(taskResults.id, attempt.resultId)))[0]?.state,
   ).toBe("open");
   expect(await readTaskStatus(db, f.taskId)).toBe("completed");
-  // Finish terminal cleanup before the exact receipt-owned reopen.
-  await db
-    .update(taskEffects)
-    .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
-    .where(
-      and(
-        eq(taskEffects.taskId, f.taskId),
-        inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
-      ),
-    );
-  await db
-    .update(agents)
-    .set({ state: "unknown", runtimeId: null, pid: null, worktreePath: "" })
-    .where(eq(agents.id, f.coordinator.id));
-  await db.update(tasks).set({ runtimeId: null }).where(eq(tasks.id, f.taskId));
   await db.update(runtimes).set({ status: "connected" }).where(eq(runtimes.id, runtimeId));
   await connectTestRuntime(db, runtimeId);
+  await confirmTestAgentDataRemoval(db, runtimeId, f.coordinator.id);
   await db
     .update(taskEffects)
     .set({ availableAt: new Date(0) })

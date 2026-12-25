@@ -1,10 +1,7 @@
+import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
+import { DEFAULT_COMMAND_TIMEOUT_MS } from "@/server/runtime/command-timeouts";
 import { settleTransportReceipt, type TransportReceipt } from "@/server/engine/input-transport";
-import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
-import {
-  sameVerifiedGitRepository,
-  verifiedGitRepositorySchema,
-  type VerifiedGitRepository,
-} from "@/server/git/verified-repository-owner";
+import { requestAgentDataRemoval, type RemovalRequest } from "@/server/engine/agent-data-removal";
 import {
   TaskLocalRuntimeProcessingError,
   asTaskLocalRuntimeProcessingError,
@@ -52,6 +49,7 @@ import type { AppDb } from "@/server/db/client";
 import {
   agents,
   events,
+  forkSpawnAttempts,
   pendingAgentInputs,
   pollGuardrailEpisodes,
   taskEffects,
@@ -85,10 +83,7 @@ import {
 } from "@/server/engine/idle-agent-park";
 import { isReversibleIdleRest } from "@/server/engine/idle-agent-rest";
 import { endActivePollGuardrailEpisode } from "@/server/engine/poll-guardrails";
-import {
-  EXECUTION_REPO_INVALIDATED,
-  joinInvalidationWitness,
-} from "@/server/engine/agent-execution-repo";
+import { EXECUTION_REPO_INVALIDATED } from "@/server/engine/agent-execution-repo";
 import { armCoordinatorNoRecoveryFailure } from "@/server/engine/coordinator-exhaustion";
 import {
   armErrorOccurrenceFollowups,
@@ -102,11 +97,7 @@ import {
 import type { EventPayloadJson } from "@/server/db/json-types";
 import { isRetiredAgent } from "@/server/db/lifecycle";
 import type { Tx } from "@/server/task-state/tx";
-import {
-  removeWorktreeCommand,
-  sendRuntimeCommand,
-  stopAgentCommand,
-} from "@/server/runtime/commands";
+import { sendRuntimeCommand, stopAgentCommand } from "@/server/runtime/commands";
 import { type RuntimeSignal } from "@/server/runtime/protocol";
 import { mapWireStateToDbAgentState } from "@/server/runtime/signals/agent-state";
 import {
@@ -206,70 +197,6 @@ export class ActiveAgentsTaskGroupLimitError extends Error {
   }
 }
 
-function invalidationSupersedingGeneration(payload: typeof taskEffects.$inferSelect.payload) {
-  if (
-    typeof payload !== "object" ||
-    payload === null ||
-    !("executionInvalidationCleanup" in payload) ||
-    typeof payload.executionInvalidationCleanup !== "object" ||
-    payload.executionInvalidationCleanup === null ||
-    !("supersedingExecutionGeneration" in payload.executionInvalidationCleanup)
-  ) {
-    return null;
-  }
-  const generation = payload.executionInvalidationCleanup.supersedingExecutionGeneration;
-  return typeof generation === "number" && Number.isSafeInteger(generation) ? generation : null;
-}
-
-async function isExactInvalidationLiveWitness(
-  tx: AppDbOrTx,
-  agent: AgentRow,
-  witness: {
-    runtimeId: string;
-    executionGeneration: number;
-    spawnIncarnationId: string | null;
-    worktreePath?: string | null;
-  },
-): Promise<boolean> {
-  if (
-    !witness.worktreePath ||
-    witness.spawnIncarnationId === null ||
-    agent.runtimeId !== witness.runtimeId ||
-    agent.turnIncarnationId !== witness.spawnIncarnationId
-  ) {
-    return false;
-  }
-  if (
-    witness.executionGeneration === agent.executionGeneration ||
-    witness.executionGeneration === agent.executionGeneration - 1
-  ) {
-    return true;
-  }
-  const effects = await tx
-    .select({
-      runtimeId: taskEffects.runtimeId,
-      executionGeneration: taskEffects.executionGeneration,
-      spawnIncarnationId: taskEffects.spawnIncarnationId,
-      payload: taskEffects.payload,
-    })
-    .from(taskEffects)
-    .where(
-      and(
-        eq(taskEffects.taskId, agent.taskId),
-        eq(taskEffects.effectKind, "runtime_stop"),
-        eq(taskEffects.agentId, String(agent.id)),
-      ),
-    )
-    .limit(64);
-  return effects.some(
-    (effect) =>
-      effect.runtimeId === witness.runtimeId &&
-      effect.executionGeneration === witness.executionGeneration &&
-      effect.spawnIncarnationId === witness.spawnIncarnationId &&
-      invalidationSupersedingGeneration(effect.payload) === agent.executionGeneration,
-  );
-}
-
 /**
  * An exact-identity Idle snapshot ends a dream whose prompt the agent already
  * consumed, as the runtime Idle signal's dream-complete branch does. A worker
@@ -351,6 +278,13 @@ function projectedAgentTiming(agent: AgentRow, state: AgentRow["state"], now: Da
   };
 }
 
+function snapshotAgentId(value: string) {
+  const id = Number(value);
+  return Number.isInteger(id) && id > 0 && id <= 2_147_483_647 && String(id) === value
+    ? id
+    : undefined;
+}
+
 export interface ReconcileActiveAgentsInput {
   runtimeId: string;
   signal: ActiveAgentsSignal;
@@ -359,20 +293,6 @@ export interface ReconcileActiveAgentsInput {
   authority: SessionAuthority;
   /** Legacy promptness hint; durable SessionAuthority remains the correctness boundary. */
   isSessionAuthoritative?: () => boolean;
-  /** Caller-owned because its transaction/command ordering is local to signals.ts. */
-  refireExecutionInvalidationFence: (
-    agent: AgentRow,
-    worktreePath?: string,
-    teardownGeneration?: number,
-    liveWitness?: {
-      reconciliationId: string;
-      snapshotDedupeKey: string;
-      runtimeId: string;
-      executionGeneration: number;
-      spawnIncarnationId: string;
-      worktreePath: string;
-    },
-  ) => Promise<void>;
 }
 
 /** Indexed absent-owner scans used by ActiveAgents; stopped history is excluded. */
@@ -572,8 +492,8 @@ export async function reconcileActiveAgents(
       const snapshotIds = [
         ...new Set(
           signal.agents.flatMap((snap) => {
-            const id = Number.parseInt(snap.agentId, 10);
-            return Number.isNaN(id) ? [] : [id];
+            const id = snapshotAgentId(snap.agentId);
+            return id === undefined ? [] : [id];
           }),
         ),
       ];
@@ -626,9 +546,18 @@ export async function reconcileActiveAgents(
         dbAgentById.set(agent.id, agent);
         if (phase === "closed") closedTaskIds.add(agent.taskId);
       }
+      const unmatchedReportedIds = snapshotIds.filter((id) => !dbAgentById.has(id));
+      const otherReportedAgents =
+        unmatchedReportedIds.length === 0
+          ? []
+          : await tx.select().from(agents).where(inArray(agents.id, unmatchedReportedIds));
       let dbAgents = [...dbAgentById.values()];
       const candidateTaskIds = [
-        ...new Set([...dbAgents.map((agent) => agent.taskId), ...excludedTaskIds]),
+        ...new Set([
+          ...dbAgents.map((agent) => agent.taskId),
+          ...otherReportedAgents.map((agent) => agent.taskId),
+          ...excludedTaskIds,
+        ]),
       ];
       // A dropped first assignment can close a replacement and therefore needs
       // the goal prefix. The runtime lock stabilizes claim ownership while we
@@ -663,8 +592,8 @@ export async function reconcileActiveAgents(
         { agentId: number; spawnIncarnationId: string }
       >();
       for (const snap of signal.agents) {
-        const agentId = Number.parseInt(snap.agentId, 10);
-        if (Number.isNaN(agentId)) continue;
+        const agentId = snapshotAgentId(snap.agentId);
+        if (agentId === undefined) continue;
         const agent = dbAgentById.get(agentId);
         const executionGeneration = snap.executionGeneration ?? 0;
         const spawnIncarnationId = snap.spawnIncarnationId ?? null;
@@ -821,7 +750,11 @@ export async function reconcileActiveAgents(
         ),
       );
       const lockedAgentIds = [
-        ...new Set([...dbAgents.map((agent) => agent.id), ...excludedCandidateIds]),
+        ...new Set([
+          ...dbAgents.map((agent) => agent.id),
+          ...otherReportedAgents.map((agent) => agent.id),
+          ...excludedCandidateIds,
+        ]),
       ].sort((left, right) => left - right);
       if (lockedAgentIds.length > 0) {
         dbAgents = await tx
@@ -839,7 +772,9 @@ export async function reconcileActiveAgents(
         if (excludedTaskIds.has(agent.taskId)) skippedAgentIds.add(agent.id);
       }
       const lockedExcludedAgents = dbAgents.filter((agent) => skippedAgentIds.has(agent.id));
-      dbAgents = dbAgents.filter((agent) => !skippedAgentIds.has(agent.id));
+      dbAgents = dbAgents.filter(
+        (agent) => agent.runtimeId === runtimeId && !skippedAgentIds.has(agent.id),
+      );
       const lifecycleAgentIds = dbAgents.map(({ id }) => id);
       const evidenceByTask = new Map<string, CandidateEvidence[]>();
       for (const agent of dbAgents) {
@@ -868,9 +803,9 @@ export async function reconcileActiveAgents(
             ],
       );
       for (const snap of signal.agents) {
-        const agentId = Number.parseInt(snap.agentId, 10);
+        const agentId = snapshotAgentId(snap.agentId);
         if (
-          Number.isNaN(agentId) ||
+          agentId === undefined ||
           skippedAgentIds.has(agentId) ||
           snap.spawnIncarnationId == null
         )
@@ -932,10 +867,7 @@ export async function reconcileActiveAgents(
       const groups = new Map<string, TaskGroup>();
       let promptSuperseded = false;
       const postCommit: PostCommit[] = [];
-      const liveInvalidations = new Map<
-        number,
-        { executionGeneration: number; worktreePath: string }
-      >();
+      const removals: RemovalRequest[] = [];
       /**
        * Errored entries whose reported error the owner mutation writes; the
        * followups it owes (no_recovery, attention, retries exhaustion,
@@ -998,11 +930,101 @@ export async function reconcileActiveAgents(
           ...(obsoleteReason ? { obsoleteReason } : {}),
         });
       };
+      const reconcileCapturedFork = async (agent: AgentRow) => {
+        if (agent.forkCleanupAttemptId === null || agent.turnIncarnationId === null)
+          return { agent, failedAttemptId: null };
+        const [attempt] = await tx
+          .select({ id: forkSpawnAttempts.attemptId, state: forkSpawnAttempts.state })
+          .from(forkSpawnAttempts)
+          .where(
+            and(
+              eq(forkSpawnAttempts.attemptId, agent.forkCleanupAttemptId),
+              eq(forkSpawnAttempts.taskId, agent.taskId),
+              eq(forkSpawnAttempts.agentId, agent.id),
+              eq(forkSpawnAttempts.runtimeId, runtimeId),
+              eq(forkSpawnAttempts.generation, agent.executionGeneration),
+              eq(forkSpawnAttempts.incarnation, agent.turnIncarnationId),
+            ),
+          )
+          .for("update");
+        if (attempt?.state !== "captured") {
+          return {
+            agent,
+            failedAttemptId:
+              attempt?.state === "dispatching" || attempt?.state === "failed" ? attempt.id : null,
+          };
+        }
+        // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Snapshot holds the exact task, agent and captured attempt; the declaration joins this commit.
+        await tx.update(agents).set({ forkCleanupAttemptId: null }).where(eq(agents.id, agent.id));
+        const captured = { ...agent, forkCleanupAttemptId: null };
+        dbAgentById.set(agent.id, captured);
+        await declareTaskEntitySources(tx, agent.taskId, ["agents"]);
+        return { agent: captured, failedAttemptId: null };
+      };
+      const reconcileFailedFork = async (
+        agent: AgentRow,
+        attemptId: string,
+        observed: TaskGroup["reconciliations"][number]["observed"],
+      ) => {
+        // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Snapshot holds the exact task, agent and attempt, and declares the failure with the reconciliation.
+        await tx
+          .update(forkSpawnAttempts)
+          .set({
+            state: "failed",
+            captureError: sql`coalesce(${forkSpawnAttempts.captureError}, 'fork context setup did not settle')`,
+            dueAt: null,
+            claimToken: null,
+            claimUntil: null,
+          })
+          .where(eq(forkSpawnAttempts.attemptId, attemptId));
+        const now = canonicalOwnerMutationDate(observed.at);
+        reconcile(agent, observed, {
+          ownerKind: "agent",
+          ownerId: agent.id,
+          expected: {
+            runtimeId,
+            executionGeneration: agent.executionGeneration,
+            turnIncarnationId: agent.turnIncarnationId,
+            state: agent.state,
+            pid: agent.pid,
+            forkCleanupAttemptId: agent.forkCleanupAttemptId,
+            intentionalStopAt: agent.intentionalStopAt,
+            stopReason: agent.stopReason,
+            errorType: agent.errorType,
+            shutdownRequestedAt: canonicalOwnerMutationDate(agent.shutdownRequestedAt),
+            runtimeObservedState: agent.runtimeObservedState,
+            runtimeObservedAt: canonicalOwnerMutationDate(agent.runtimeObservedAt),
+            runtimeObservedSpawnIncarnationId: agent.runtimeObservedSpawnIncarnationId,
+            runtimeObservedTurnEpoch: agent.runtimeObservedTurnEpoch,
+            stoppedAt: agent.stoppedAt,
+            runningMs: agent.runningMs,
+            runningSince: agent.runningSince,
+          },
+          changes: {
+            runtimeId,
+            executionGeneration: agent.executionGeneration,
+            turnIncarnationId: agent.turnIncarnationId,
+            state: "errored",
+            pid: null,
+            forkCleanupAttemptId: null,
+            intentionalStopAt: now,
+            stopReason: FORK_SETUP_FAILED_STOP_REASON,
+            errorType: "spawn_failed",
+            shutdownRequestedAt: now,
+            runtimeObservedState: observed.state,
+            runtimeObservedAt: now,
+            runtimeObservedSpawnIncarnationId: observed.spawnIncarnationId,
+            runtimeObservedTurnEpoch: observed.turnEpoch,
+            ...projectedAgentTiming(agent, "errored", now),
+          },
+        });
+        removals.push({ runtimeId, agentId: agent.id, scope: "agent" });
+        await declareTaskEntitySources(tx, agent.taskId, ["fork_spawn_attempts"]);
+      };
       const stopAfterCommit = (
         agentId: number,
         generation: number,
         reason: string,
-        keepWorktree: boolean,
         spawnIncarnationId: string | null,
       ) => {
         if (spawnIncarnationId === null) return;
@@ -1011,14 +1033,8 @@ export async function reconcileActiveAgents(
           run: async () => {
             await sendRuntimeCommand(
               runtimeId,
-              stopAgentCommand(
-                String(agentId),
-                reason,
-                keepWorktree,
-                generation,
-                spawnIncarnationId,
-              ),
-              undefined,
+              stopAgentCommand(String(agentId), reason, generation, spawnIncarnationId),
+              DEFAULT_COMMAND_TIMEOUT_MS,
               authority,
             ).catch((error) => {
               console.warn(`[signals] stop agent ${String(agentId)} after reconciliation:`, error);
@@ -1039,10 +1055,16 @@ export async function reconcileActiveAgents(
           promptSuperseded = true;
           break;
         }
-        const id = Number.parseInt(snap.agentId, 10);
-        if (Number.isNaN(id)) continue;
+        const id = snapshotAgentId(snap.agentId);
+        if (id === undefined) continue;
         const snapshotGeneration = snap.executionGeneration ?? 0;
         const snapshotIncarnation = snap.spawnIncarnationId ?? null;
+        let cur = dbAgentById.get(id);
+        if (!cur || cur.runtimeId !== runtimeId) {
+          removals.push({ runtimeId, agentId: id, scope: cur ? "checkout" : "agent" });
+          stopAfterCommit(id, snapshotGeneration, "stale execution owner", snapshotIncarnation);
+          continue;
+        }
         const excludedTaskId = excludedTaskByAgentId.get(id);
         if (excludedTaskId !== undefined) {
           snapshotSet.add(id);
@@ -1061,7 +1083,6 @@ export async function reconcileActiveAgents(
               id,
               snapshotGeneration,
               "stale excluded execution identity",
-              true,
               snapshotIncarnation,
             );
             continue;
@@ -1070,7 +1091,7 @@ export async function reconcileActiveAgents(
           if (state.phase === "closed") {
             const reportedState = mapWireStateToDbAgentState(snap.state);
             if (LIVE_AGENT_STATES.includes(reportedState as never) || (snap.pid ?? null) !== null)
-              stopAfterCommit(id, snapshotGeneration, "task closed", true, snapshotIncarnation);
+              stopAfterCommit(id, snapshotGeneration, "task closed", snapshotIncarnation);
           } else if (snapshotIncarnation !== null) {
             const reports = reportedProcessesByTask.get(excludedTaskId) ?? [];
             if (!reports.some(({ agentId }) => agentId === id))
@@ -1084,7 +1105,6 @@ export async function reconcileActiveAgents(
           }
           continue;
         }
-        const cur = dbAgentById.get(id);
         const reported = {
           executionGeneration: snapshotGeneration,
           spawnIncarnationId: snapshotIncarnation,
@@ -1097,91 +1117,17 @@ export async function reconcileActiveAgents(
           at: new Date(),
         };
         snapshotSet.add(id);
-        if (cur) {
-          snapshotAgents.set(id, {
-            present: true,
-            identity: {
-              executionGeneration: snapshotGeneration,
-              spawnIncarnationId: snapshotIncarnation,
-            },
-          });
-        }
-
-        if (cur?.errorType === EXECUTION_REPO_INVALIDATED) {
-          const observedAt = reported.at;
-          const observedState = mapWireStateToDbAgentState(snap.state);
-          const liveWitness = await isExactInvalidationLiveWitness(tx, cur, {
-            runtimeId,
+        snapshotAgents.set(id, {
+          present: true,
+          identity: {
             executionGeneration: snapshotGeneration,
             spawnIncarnationId: snapshotIncarnation,
-            worktreePath: snap.worktreePath,
-          });
-          let mutation: TaskOwnerMutation | undefined;
-          if (liveWitness && snap.worktreePath) {
-            liveInvalidations.set(cur.id, {
-              executionGeneration: snapshotGeneration,
-              worktreePath: snap.worktreePath,
-            });
-            mutation = {
-              ownerKind: "agent",
-              ownerId: cur.id,
-              expected: {
-                runtimeId: cur.runtimeId,
-                executionGeneration: cur.executionGeneration,
-                turnIncarnationId: cur.turnIncarnationId,
-                errorType: cur.errorType,
-                worktreePath: cur.worktreePath,
-                runtimeObservedState: cur.runtimeObservedState,
-                runtimeObservedAt: canonicalOwnerMutationDate(cur.runtimeObservedAt),
-                runtimeObservedSpawnIncarnationId: cur.runtimeObservedSpawnIncarnationId,
-                runtimeObservedTurnEpoch: cur.runtimeObservedTurnEpoch,
-              },
-              changes: {
-                runtimeId: cur.runtimeId,
-                executionGeneration: cur.executionGeneration,
-                turnIncarnationId: cur.turnIncarnationId,
-                errorType: EXECUTION_REPO_INVALIDATED,
-                worktreePath: snap.worktreePath,
-                runtimeObservedState: observedState,
-                runtimeObservedAt: canonicalOwnerMutationDate(observedAt),
-                runtimeObservedSpawnIncarnationId: snapshotIncarnation,
-                runtimeObservedTurnEpoch: snap.turnEpoch ?? null,
-              },
-            };
-          }
-          reconcile(
-            cur,
-            reported,
-            mutation,
-            mutation ? undefined : "execution_repository_invalidated",
-          );
+          },
+        });
+
+        if (cur.errorType === EXECUTION_REPO_INVALIDATED) {
+          reconcile(cur, reported, undefined, "execution_repository_invalidated");
           mismatchedSnapshotIds.add(id);
-          postCommit.push({
-            taskId: cur.taskId,
-            run: () =>
-              input.refireExecutionInvalidationFence(
-                cur,
-                snap.worktreePath ?? cur.worktreePath,
-                snapshotGeneration,
-                liveWitness && snapshotIncarnation !== null && snap.worktreePath
-                  ? {
-                      reconciliationId: [
-                        "active-agents",
-                        signal.connectionId,
-                        signal.streamEpoch,
-                        String(signal.stateSequenceHighWater),
-                        signal.snapshotDigest,
-                        String(id),
-                      ].join(":"),
-                      snapshotDedupeKey: `runtime-signal:active-agents:${signal.connectionId}:${signal.streamEpoch}:${String(signal.stateSequenceHighWater)}:${signal.snapshotDigest}:${cur.taskId}:${String(id)}:agent`,
-                      runtimeId,
-                      executionGeneration: snapshotGeneration,
-                      spawnIncarnationId: snapshotIncarnation,
-                      worktreePath: snap.worktreePath,
-                    }
-                  : undefined,
-              ),
-          });
           continue;
         }
         const snapshotPauseStop =
@@ -1197,105 +1143,32 @@ export async function reconcileActiveAgents(
               );
         if (
           snapshotPauseStop &&
-          (cur?.executionGeneration !== snapshotGeneration ||
+          (cur.executionGeneration !== snapshotGeneration ||
             cur.turnIncarnationId !== snapshotIncarnation)
         ) {
           mismatchedSnapshotIds.add(id);
-          if (cur) reconcile(cur, reported, undefined, "task_pause_predecessor_observed");
+          reconcile(cur, reported, undefined, "task_pause_predecessor_observed");
           await rearmObservedTaskPauseStop(tx, snapshotPauseStop);
           continue;
         }
-        if (cur?.executionGeneration !== snapshotGeneration) {
+        if (cur.executionGeneration !== snapshotGeneration) {
           mismatchedSnapshotIds.add(id);
-          if (cur) {
-            reconcile(cur, reported, undefined, "snapshot_execution_generation_mismatch");
-          }
+          reconcile(cur, reported, undefined, "snapshot_execution_generation_mismatch");
           stopAfterCommit(
             id,
             snapshotGeneration,
             "stale execution generation",
-            true,
             snapshotIncarnation,
           );
-          if (snap.worktreePath && snapshotIncarnation !== null) {
-            const worktreePath = snap.worktreePath;
-            let repository: VerifiedGitRepository | undefined;
-            let conflicting = false;
-            if (cur) {
-              // This is a predecessor, not the current row's checkout. Recover
-              // only the repository frozen for the exact reported launch.
-              const launches = await tx
-                .select({ payload: taskEffects.payload })
-                .from(taskEffects)
-                .where(
-                  and(
-                    eq(taskEffects.taskId, cur.taskId),
-                    eq(taskEffects.agentId, String(id)),
-                    eq(taskEffects.runtimeId, runtimeId),
-                    eq(taskEffects.executionGeneration, snapshotGeneration),
-                    eq(taskEffects.spawnIncarnationId, snapshotIncarnation),
-                    eq(taskEffects.effectKind, "runtime_spawn"),
-                  ),
-                );
-              for (const { payload } of launches) {
-                if (typeof payload !== "object" || payload === null || !("launch" in payload))
-                  continue;
-                const launch = EFFECT_INTENT_SPECS.runtime_spawn.payloadSchema.safeParse(payload);
-                if (!launch.success) {
-                  conflicting = true;
-                  break;
-                }
-                const config = launch.data.launch?.gitConfig;
-                if (!config?.verifiedOwner) continue;
-                const proof = verifiedGitRepositorySchema.safeParse({
-                  repoUrl: config.repoUrl,
-                  verifiedOwner: config.verifiedOwner,
-                });
-                if (
-                  !proof.success ||
-                  (repository && !sameVerifiedGitRepository(repository, proof.data))
-                ) {
-                  conflicting = true;
-                  break;
-                }
-                repository = proof.data;
-              }
-            }
-            if (!conflicting) {
-              const command = removeWorktreeCommand(repository, worktreePath, {
-                agentId: String(id),
-                executionGeneration: snapshotGeneration,
-                spawnIncarnationId: snapshotIncarnation,
-              });
-              postCommit.push({
-                taskId: cur?.taskId ?? `orphan-agent:${String(id)}`,
-                run: async () => {
-                  // Historical predecessors without a frozen store witness
-                  // still require runtime-local ownership proof.
-                  await sendRuntimeCommand(runtimeId, command, undefined, authority).catch(
-                    (error) => {
-                      console.warn(
-                        `[signals] remove stale worktree for agent ${String(id)}:`,
-                        error,
-                      );
-                    },
-                  );
-                },
-              });
-            }
-          }
           continue;
         }
 
-        if (cur.turnIncarnationId !== snapshotIncarnation) {
+        if (
+          cur.turnIncarnationId !== snapshotIncarnation ||
+          (snapshotIncarnation === null && cur.runtimeSpawnTerminalIncarnationId !== null)
+        ) {
           mismatchedSnapshotIds.add(id);
-          stopAfterCommit(
-            id,
-            snapshotGeneration,
-            "stale spawn incarnation",
-            true,
-            snapshotIncarnation,
-          );
+          stopAfterCommit(id, snapshotGeneration, "stale spawn incarnation", snapshotIncarnation);
           reconcile(cur, reported, undefined, "snapshot_spawn_incarnation_mismatch");
           continue;
         }
@@ -1304,6 +1177,8 @@ export async function reconcileActiveAgents(
           reconcile(cur, reported, undefined, "snapshot_turn_epoch_obsolete");
           continue;
         }
+        const captured = await reconcileCapturedFork(cur);
+        cur = captured.agent;
         const pauseStop = snapshotPauseStop;
         if (pauseStop || pausedByAgentId.get(id) !== false) {
           const observedState = mapWireStateToDbAgentState(snap.state);
@@ -1332,67 +1207,13 @@ export async function reconcileActiveAgents(
           mismatchedSnapshotIds.add(id);
           if (pauseStop) await rearmObservedTaskPauseStop(tx, pauseStop);
           else if (snapshotIncarnation !== null)
-            stopAfterCommit(id, snapshotGeneration, "task paused", true, snapshotIncarnation);
+            stopAfterCommit(id, snapshotGeneration, "task paused", snapshotIncarnation);
           continue;
         }
         if (cur.forkCleanupAttemptId) {
-          if (cur.intentionalStopAt === null) {
-            // The fork attempt never settled (the app lost its waiter, e.g. it
-            // restarted between commit and capture). Record it as a failed
-            // fork in this transaction, so a settlement racing it cannot clear
-            // the marker of a process this snapshot is about to stop.
-            const now = reported.at;
-            const dbState = mapWireStateToDbAgentState(snap.state);
-            const mutation: TaskOwnerMutation = {
-              ownerKind: "agent",
-              ownerId: id,
-              expected: {
-                runtimeId: cur.runtimeId,
-                executionGeneration: cur.executionGeneration,
-                turnIncarnationId: cur.turnIncarnationId,
-                state: cur.state,
-                pid: cur.pid,
-                forkCleanupAttemptId: cur.forkCleanupAttemptId,
-                intentionalStopAt: cur.intentionalStopAt,
-                stopReason: cur.stopReason,
-                shutdownRequestedAt: canonicalOwnerMutationDate(cur.shutdownRequestedAt),
-                runtimeObservedState: cur.runtimeObservedState,
-                runtimeObservedAt: canonicalOwnerMutationDate(cur.runtimeObservedAt),
-                runtimeObservedSpawnIncarnationId: cur.runtimeObservedSpawnIncarnationId,
-                runtimeObservedTurnEpoch: cur.runtimeObservedTurnEpoch,
-                stoppedAt: cur.stoppedAt,
-                runningMs: cur.runningMs,
-                runningSince: cur.runningSince,
-              },
-              changes: {
-                runtimeId: cur.runtimeId,
-                executionGeneration: cur.executionGeneration,
-                turnIncarnationId: cur.turnIncarnationId,
-                state: "errored",
-                pid: null,
-                forkCleanupAttemptId: cur.forkCleanupAttemptId,
-                intentionalStopAt: canonicalOwnerMutationDate(now),
-                stopReason: FORK_SETUP_FAILED_STOP_REASON,
-                shutdownRequestedAt: canonicalOwnerMutationDate(now),
-                runtimeObservedState: dbState,
-                runtimeObservedAt: canonicalOwnerMutationDate(now),
-                runtimeObservedSpawnIncarnationId: snapshotIncarnation,
-                runtimeObservedTurnEpoch: snap.turnEpoch ?? null,
-                ...projectedAgentTiming(cur, "errored", now),
-              },
-            };
-            reconcile(cur, reported, mutation);
-          } else {
-            reconcile(cur, reported, undefined, "fork_cleanup_pending");
-          }
+          if (captured.failedAttemptId !== null)
+            await reconcileFailedFork(cur, captured.failedAttemptId, reported);
           mismatchedSnapshotIds.add(id);
-          stopAfterCommit(
-            id,
-            snapshotGeneration,
-            "failed fork cleanup",
-            false,
-            snapshotIncarnation,
-          );
           continue;
         }
         if (
@@ -1413,7 +1234,6 @@ export async function reconcileActiveAgents(
             spawnFailed
               ? "terminal spawn failure requires user recovery"
               : "system-input loop budget exceeded",
-            true,
             snapshotIncarnation,
           );
           continue;
@@ -1425,7 +1245,6 @@ export async function reconcileActiveAgents(
             id,
             cur.executionGeneration,
             cur.stopReason ?? "stopped",
-            true,
             snapshotIncarnation,
           );
           continue;
@@ -1445,7 +1264,7 @@ export async function reconcileActiveAgents(
         ) {
           reconcile(cur, reported, undefined, "task_closed");
           mismatchedSnapshotIds.add(id);
-          stopAfterCommit(id, snapshotGeneration, "task closed", true, snapshotIncarnation);
+          stopAfterCommit(id, snapshotGeneration, "task closed", snapshotIncarnation);
           continue;
         }
         const now = reported.at;
@@ -1725,8 +1544,10 @@ export async function reconcileActiveAgents(
           });
       }
 
-      for (const agent of promptSuperseded ? [] : dbAgents) {
-        if (mismatchedSnapshotIds.has(agent.id) || snapshotSet.has(agent.id)) continue;
+      for (const candidate of promptSuperseded ? [] : dbAgents) {
+        if (mismatchedSnapshotIds.has(candidate.id) || snapshotSet.has(candidate.id)) continue;
+        const captured = await reconcileCapturedFork(candidate);
+        const agent = captured.agent;
         const pauseStop =
           agent.turnIncarnationId === null
             ? undefined
@@ -1823,67 +1644,18 @@ export async function reconcileActiveAgents(
             mutation,
           );
           mismatchedSnapshotIds.add(agent.id);
-          postCommit.push({
-            taskId: agent.taskId,
-            run: () => input.refireExecutionInvalidationFence(agent),
-          });
           continue;
         }
         if (agent.forkCleanupAttemptId) {
-          const now = new Date();
-          const mutation: TaskOwnerMutation = {
-            ownerKind: "agent",
-            ownerId: agent.id,
-            expected: {
-              runtimeId: agent.runtimeId,
-              executionGeneration: agent.executionGeneration,
-              turnIncarnationId: agent.turnIncarnationId,
-              state: agent.state,
-              pid: agent.pid,
-              forkCleanupAttemptId: agent.forkCleanupAttemptId,
-              intentionalStopAt: agent.intentionalStopAt,
-              stopReason: agent.stopReason,
-              shutdownRequestedAt: agent.shutdownRequestedAt,
-              runtimeObservedState: agent.runtimeObservedState,
-              runtimeObservedAt: canonicalOwnerMutationDate(agent.runtimeObservedAt),
-              runtimeObservedSpawnIncarnationId: agent.runtimeObservedSpawnIncarnationId,
-              runtimeObservedTurnEpoch: agent.runtimeObservedTurnEpoch,
-              stoppedAt: agent.stoppedAt,
-              runningMs: agent.runningMs,
-              runningSince: agent.runningSince,
-            },
-            changes: {
-              runtimeId: agent.runtimeId,
-              executionGeneration: agent.executionGeneration,
-              turnIncarnationId: agent.turnIncarnationId,
-              state: "unknown",
-              pid: null,
-              forkCleanupAttemptId: null,
-              // An attempt that never settled (no failure cleanup ran) is a
-              // failed fork: it must not restart as a plain worker.
-              intentionalStopAt: agent.intentionalStopAt ?? now,
-              stopReason:
-                agent.intentionalStopAt === null ? FORK_SETUP_FAILED_STOP_REASON : agent.stopReason,
-              shutdownRequestedAt: null,
-              runtimeObservedState: "unknown",
-              runtimeObservedAt: canonicalOwnerMutationDate(now),
-              runtimeObservedSpawnIncarnationId: agent.turnIncarnationId,
-              runtimeObservedTurnEpoch: null,
-              ...projectedAgentTiming(agent, "unknown", now),
-            },
-          };
-          reconcile(
-            agent,
-            {
-              executionGeneration: agent.executionGeneration,
-              state: "unknown",
-              pid: null,
-              turnEpoch: null,
-              spawnIncarnationId: agent.turnIncarnationId,
-              at: now,
-            },
-            mutation,
-          );
+          if (captured.failedAttemptId === null) continue;
+          await reconcileFailedFork(agent, captured.failedAttemptId, {
+            executionGeneration: agent.executionGeneration,
+            spawnIncarnationId: agent.turnIncarnationId,
+            state: "unknown",
+            pid: null,
+            turnEpoch: null,
+            at: new Date(),
+          });
           continue;
         }
         if (agent.state === "unknown" || agent.state === "errored") {
@@ -2212,9 +1984,6 @@ export async function reconcileActiveAgents(
               }
               throw error;
             });
-            const live = liveInvalidations.get(current.id);
-            if (live && mutation)
-              await joinInvalidationWitness(tx, current, { ...live, eventId: lifecycle.event.id });
             taskViewsChanged ||= lifecycle.publicationIntent !== null;
             transitions.push(lifecycle);
             if (current.processUnconfirmedAt !== null && current.lastErrorAt !== null) {
@@ -2315,6 +2084,8 @@ export async function reconcileActiveAgents(
           }
         }
       }
+
+      await requestAgentDataRemoval(tx, removals);
 
       // Effect rows last: every owner lock above is already held.
       await stampRuntimeCommandProcessAbsence(tx, {

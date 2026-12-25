@@ -1,3 +1,4 @@
+import { agentDataRemovals } from "@/server/db/schema";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import {
   resolveNewAgentExecutionTarget,
@@ -169,7 +170,7 @@ import { isRuntimeConnected, registerStubRuntimeSocket } from "@/server/runtime/
 import { projectRouter, setupAccountProject } from "@/server/trpc/routers/project";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
-import { defaultProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
 import { attachFixtureRepository } from "../helpers/fixtures";
 
 import { UNC_SEED_MEMORIES } from "@/server/engine/prompts/unc";
@@ -900,207 +901,6 @@ describe("repo-requiring surfaces on a repo-less project", () => {
 });
 
 describe("worktree teardown on a repo-less project", () => {
-  it("stops every live agent and removes its workspace without a repoUrl", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const { accountId, taskId, coordRoleId } = await seedCreatedTask(db, { repo: false });
-      const { runtimeId } = await createTestRuntime(db, {
-        accountId,
-      });
-      await db
-        .update(runtimes)
-        .set({
-          status: "connected",
-          activeConnectionId: "00000000-0000-4000-8000-000000000002",
-          activeConnectionSeq: 1,
-        })
-        .where(eq(runtimes.id, runtimeId));
-      await connectTestRuntime(db, runtimeId);
-
-      // One live agent (gets StopAgent) and one already-down agent holding a
-      // scratch workspace (gets RemoveWorktree).
-      await db.insert(agents).values([
-        {
-          taskId,
-          runtimeId,
-          roleId: coordRoleId,
-          state: "working",
-          agentConfig: { type: "claude", model: "opus" },
-          worktreePath: "/repos/agents/1/scratch",
-          branchName: "",
-          wireName: "coordinator",
-          instanceIndex: 1,
-          turnIncarnationId: TEST_SPAWN_INCARNATION_ID,
-        },
-        {
-          taskId,
-          runtimeId,
-          roleId: coordRoleId,
-          state: "unknown",
-          agentConfig: { type: "claude", model: "opus" },
-          worktreePath: "/repos/agents/2/scratch",
-          branchName: "",
-          wireName: "dev-1",
-          instanceIndex: 1,
-          turnIncarnationId: TEST_SPAWN_INCARNATION_ID,
-        },
-      ]);
-
-      const { cleanupTaskWorktrees } = await import("@/server/engine/worktree-cleanup");
-      await cleanupTaskWorktrees(db, taskId, null);
-
-      const sent = vi.mocked(sendRuntimeCommand).mock.calls.map((c) => c[1]);
-      const stops = sent.filter((c) => c.type === "StopAgent");
-      expect(stops).toHaveLength(1);
-      expect(stops[0]).toMatchObject({ keepWorktree: false });
-
-      const removes = sent.filter((c) => c.type === "RemoveWorktree");
-      expect(removes).toHaveLength(1);
-      // No repoUrl field at all — `protocol.ts` types it `min(1).optional()`, so
-      // an explicit null/"" would fail validation before it left the process.
-      expect(removes[0]).toEqual({
-        type: "RemoveWorktree",
-        worktreePath: "/repos/agents/2/scratch",
-        expectedAgentId: "2",
-        expectedExecutionGeneration: 0,
-        expectedSpawnIncarnationId: TEST_SPAWN_INCARNATION_ID,
-      });
-
-      const rows = await db.select().from(agents).where(eq(agents.taskId, taskId));
-      expect(rows.every((r) => r.state === "unknown" && r.worktreePath === "")).toBe(true);
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-
-  it("removes the original repository checkout using its frozen owner", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const { accountId, taskId, projectId, coordRoleId } = await seedCreatedTask(db, {
-        repo: true,
-      });
-      const { runtimeId } = await createTestRuntime(db, {
-        accountId,
-      });
-      await db
-        .update(runtimes)
-        .set({
-          status: "connected",
-          activeConnectionId: "00000000-0000-4000-8000-000000000002",
-          activeConnectionSeq: 1,
-        })
-        .where(eq(runtimes.id, runtimeId));
-      await connectTestRuntime(db, runtimeId);
-      const [agent] = await db
-        .insert(agents)
-        .values({
-          taskId,
-          runtimeId,
-          roleId: coordRoleId,
-          state: "unknown",
-          agentConfig: { type: "claude", model: "opus" },
-          branchName: "b",
-          worktreePath: "",
-          wireName: "coordinator",
-          instanceIndex: 1,
-          turnIncarnationId: TEST_SPAWN_INCARNATION_ID,
-          executionProjectId: projectId,
-          executionRepo: {
-            kind: "git",
-            projectId,
-            repoUrl: testRepository.repoUrl,
-            effectiveRepoUrl: testRepository.repoUrl,
-            verifiedOwner: testRepository.verifiedOwner,
-            gitProvider: "github",
-            defaultBranch: "main",
-            readOnly: false,
-          },
-        })
-        .returning();
-      if (!agent) throw new Error("Missing Git cleanup fixture");
-      const worktreePath = `/repos/worktrees/github.com-o-r/${String(agent.id)}`;
-      await db.update(agents).set({ worktreePath }).where(eq(agents.id, agent.id));
-      // The project's current default does not own this checkout.
-      const replacement = await attachFixtureRepository(
-        db,
-        { accountId, projectId },
-        {
-          name: "replacement",
-          repoUrl: "https://github.com/other/default",
-          forgeRepoId: "456",
-        },
-      );
-      await db.transaction((tx) => setDefaultProjectRemote(tx, replacement));
-
-      const { cleanupTaskWorktrees } = await import("@/server/engine/worktree-cleanup");
-      await cleanupTaskWorktrees(db, taskId, "https://github.com/o/r");
-
-      const removes = vi
-        .mocked(sendRuntimeCommand)
-        .mock.calls.map((c) => c[1])
-        .filter((c) => c.type === "RemoveWorktree");
-      expect(removes).toEqual([
-        {
-          type: "RemoveWorktree",
-          ...testRepository,
-          worktreePath,
-          expectedAgentId: String(agent.id),
-          expectedExecutionGeneration: 0,
-          expectedSpawnIncarnationId: TEST_SPAWN_INCARNATION_ID,
-        },
-      ]);
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-
-  it("purges the session with no repoUrl, selecting the scratch transcript layout", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const { accountId, taskId, coordRoleId } = await seedCreatedTask(db, { repo: false });
-      const { runtimeId } = await createTestRuntime(db, {
-        accountId,
-      });
-      await db
-        .update(runtimes)
-        .set({
-          status: "connected",
-          activeConnectionId: "00000000-0000-4000-8000-000000000002",
-          activeConnectionSeq: 1,
-        })
-        .where(eq(runtimes.id, runtimeId));
-      await connectTestRuntime(db, runtimeId);
-      await db.insert(agents).values({
-        taskId,
-        runtimeId,
-        roleId: coordRoleId,
-        state: "unknown",
-        agentConfig: { type: "claude", model: "opus" },
-        worktreePath: "",
-        branchName: "",
-        wireName: "coordinator",
-        instanceIndex: 1,
-        turnIncarnationId: TEST_SPAWN_INCARNATION_ID,
-      });
-
-      const { cleanupTaskWorktrees } = await import("@/server/engine/worktree-cleanup");
-      await cleanupTaskWorktrees(db, taskId, null, { purgeSessions: true });
-
-      const purges = vi
-        .mocked(sendRuntimeCommand)
-        .mock.calls.map((c) => c[1])
-        .filter((c) => c.type === "PurgeAgentSession");
-      expect(purges).toHaveLength(1);
-      // Absent `repoUrl` is MEANINGFUL here: it tells the runtime to hash the
-      // scratch-workspace cwd rather than a worktree path that never existed.
-      expect(purges[0]).not.toHaveProperty("repoUrl");
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-});
-
-describe("cancel on a repo-less project", () => {
   it("cancelCreatedTask no longer reports 'project not found'", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -1162,7 +962,7 @@ describe("goal + delete paths on a repo-less project", () => {
     }
   });
 
-  it("deleting a repo-less project reclaims its tasks' agents", async () => {
+  it("deleting a repo-less project queues its agents for removal", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { accountId, userId, projectId, taskId, coordRoleId } = await seedCreatedTask(db, {
@@ -1199,11 +999,10 @@ describe("goal + delete paths on a repo-less project", () => {
       } as never);
       await caller.deleteForAccount({ accountId, id: projectId });
 
-      const stops = vi
-        .mocked(sendRuntimeCommand)
-        .mock.calls.map((c) => c[1])
-        .filter((c) => c.type === "StopAgent");
-      expect(stops).toHaveLength(1);
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
+      expect(await db.select().from(agentDataRemovals)).toMatchObject([
+        { runtimeId, scope: "agent" },
+      ]);
       expect(await db.select().from(projects).where(eq(projects.id, projectId))).toHaveLength(0);
     } finally {
       await destroyTestDatabase(pglite);

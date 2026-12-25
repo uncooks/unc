@@ -4,7 +4,7 @@ import { finishHeldWriter, isHeldRoute } from "../forge/held-route";
 import { retireParkedInput } from "./owed-input";
 import { commitForgeRoutingWinner } from "../forge/remote-routing";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
-import { setDeliveryTask } from "./delivery-owner";
+import { setDeliveryTask, setInboxRetentionOwner, waitsForRemoval } from "./delivery-owner";
 import { RoutingRefusal, RoutingRetry } from "./settlement-errors";
 import { notifyDecisionMutation } from "./decision-notifications";
 import { and, asc, eq, gt, isNull, lt, ne, or, sql, type SQL } from "drizzle-orm";
@@ -171,6 +171,8 @@ export async function settleRoutingDelivery(
   )
     await commitForgeRoutingWinner(tx, delivery, taskId, projectId);
   if (taskId !== undefined) await setDeliveryTask(tx, delivery.id, taskId);
+  else if (waitsForRemoval(delivery))
+    await setInboxRetentionOwner(tx, delivery.inboxId, delivery.taskId);
   await afterRoutingSettlement(tx, settled);
   if (delivery.receiptId)
     await tx

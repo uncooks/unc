@@ -1428,6 +1428,7 @@ export async function applyLockedValidationCancellation(
   tx: Tx,
   locked: LockedValidationCancellation,
   now = new Date(),
+  options?: { removalOwners: ReadonlySet<number> },
 ): Promise<ValidationCancellationResult> {
   const { request, round } = locked;
   const replayed =
@@ -1588,7 +1589,11 @@ export async function applyLockedValidationCancellation(
   for (const agent of locked.validatorAgents) {
     // Terminal teardown owns the frozen generation and workspace. A child's
     // cancellation must not replace that owner with a recycle continuation.
-    if (locked.validatorOwnerPhases.get(agent.taskId) === "closed") continue;
+    if (
+      options?.removalOwners.has(agent.id) ||
+      locked.validatorOwnerPhases.get(agent.taskId) === "closed"
+    )
+      continue;
     if (await readTaskExecutionPaused(tx, { taskId: round.taskId, agentId: agent.id })) continue;
     if (unrelatedCurrentPassValidatorAgentIds.has(agent.id)) continue;
     const ownsCancelledLivePass = locked.livePasses.some(

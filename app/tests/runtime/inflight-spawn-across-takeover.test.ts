@@ -479,7 +479,7 @@ describe("in-flight SpawnAgent across a takeover", () => {
       const bystanderPending = track(
         sendRuntimeCommand(
           bystander.runtimeId,
-          stopAgentCommand("1", "bystander probe", true, 0, "550e8400-e29b-41d4-a716-446655440000"),
+          stopAgentCommand("1", "bystander probe", 0, "550e8400-e29b-41d4-a716-446655440000"),
           LONG_COMMAND_TIMEOUT_MS,
           sessionAuthority(bystander.runtimeId, peerBystander.connectionId, 1),
         ),
@@ -525,13 +525,7 @@ describe("in-flight SpawnAgent across a takeover", () => {
       expect(isRuntimeConnected(runtimeId)).toBe(true);
       const bAck = await sendRuntimeCommand(
         runtimeId,
-        stopAgentCommand(
-          "1",
-          "post-takeover probe",
-          true,
-          0,
-          "550e8400-e29b-41d4-a716-446655440000",
-        ),
+        stopAgentCommand("1", "post-takeover probe", 0, "550e8400-e29b-41d4-a716-446655440000"),
         5_000,
         sessionAuthority(runtimeId, peerB.connectionId, 2),
       );

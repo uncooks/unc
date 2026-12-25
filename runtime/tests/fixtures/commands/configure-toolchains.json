@@ -1,10 +1,11 @@
 {
   "command": {
-    "v": 36,
+    "v": 37,
     "kind": "command",
     "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
     "command": {
       "type": "ConfigureToolchains",
+      "retentionComplete": true,
       "toolchains": [
         { "tool": "jq", "version": "1.7.1" },
         { "tool": "npm:@unc/example", "version": "2.1.0-rc.1" }

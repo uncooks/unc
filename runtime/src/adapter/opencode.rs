@@ -224,6 +224,7 @@ impl Adapter for OpenCodeAdapter {
         {
             env.push((DISABLE_EXTERNAL_SKILLS_ENV.to_string(), "1".to_string()));
         }
+        env.extend(crate::agent_env::provider_homes().opencode_env());
         env
     }
 

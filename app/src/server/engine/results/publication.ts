@@ -113,6 +113,7 @@ import {
   deferUntilGitPushSettles,
   driveGitPush,
   insertGitPushRequest,
+  PUSH_CHECKOUT_REMOVAL_PENDING,
   isActiveGitPushState,
   isTerminalCodeTargetPushFailure,
   codeTargetPushAdmissionRefusal,
@@ -1327,6 +1328,15 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
       if (inserted === "push-in-progress") {
         return {
           outcome: await deferPublication(db, effect, "waiting for another push of this task"),
+        } as const;
+      }
+      if (inserted === PUSH_CHECKOUT_REMOVAL_PENDING) {
+        return {
+          outcome: await deferPublication(
+            db,
+            effect,
+            "Agent data removal is pending for this checkout",
+          ),
         } as const;
       }
       if (isTerminalCodeTargetPushFailure(inserted)) {

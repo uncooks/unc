@@ -13,6 +13,7 @@ export interface RuntimeRelayRequest {
   runtimeId: string;
   message: ControlPlaneToRuntimeMessage;
   timeoutMs: number;
+  deadline?: number;
   requiredCapabilities: readonly string[];
   authority?: SessionAuthority;
   beforeDispatch?: BeforeRuntimeDispatch;

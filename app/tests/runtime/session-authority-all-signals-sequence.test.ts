@@ -113,7 +113,6 @@ function command(commandId: string, agentId: number): ControlPlaneToRuntimeMessa
     command: stopAgentCommand(
       String(agentId),
       "test",
-      true,
       TEST_EXECUTION_IDENTITY.executionGeneration,
       TEST_EXECUTION_IDENTITY.spawnIncarnationId,
     ),

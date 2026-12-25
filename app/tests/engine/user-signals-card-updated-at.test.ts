@@ -1,3 +1,4 @@
+import { removalPending } from "@/server/engine/agent-data-removal";
 import * as publicationBatch from "@/server/replica/publication-batch";
 import { browserPublications, installBrowserPublications } from "@/server/replica/browser";
 import * as membershipAuthority from "@/server/ui/membership-authority";
@@ -23,7 +24,7 @@ import { actionCredentials } from "../helpers/action-envelope";
 import { acceptConversationResult } from "../helpers/result-fixtures";
 import { closeConversationAsMember } from "@/server/engine/conversation-close";
 import { getTaskEntityStore } from "@/server/process-task-entity-store";
-import { agents, taskStates, tasks, todos } from "@/server/db/schema";
+import { agentDataRemovals, agents, taskStates, tasks, todos } from "@/server/db/schema";
 import {
   commitOptionalTaskCardMutation,
   commitTaskCardMutation,
@@ -83,17 +84,34 @@ describe("transactional task-card publication", () => {
   });
 
   it.each([
-    { resident: "warm", pendingQuestion: false },
-    { resident: "cold", pendingQuestion: false },
-    { resident: "warm", pendingQuestion: true },
-    { resident: "cold", pendingQuestion: true },
+    { resident: "warm", pendingQuestion: false, runtimeRecorded: true },
+    { resident: "cold", pendingQuestion: false, runtimeRecorded: true },
+    { resident: "warm", pendingQuestion: true, runtimeRecorded: true },
+    { resident: "cold", pendingQuestion: true, runtimeRecorded: true },
+    { resident: "warm", pendingQuestion: false, runtimeRecorded: false },
   ] as const)(
-    "publishes member close to task and user subscribers with a $resident resident and pendingQuestion=$pendingQuestion",
-    async ({ resident, pendingQuestion }) => {
+    "publishes member close to task and user subscribers with a $resident resident and pendingQuestion=$pendingQuestion, runtimeRecorded=$runtimeRecorded",
+    async ({ resident, pendingQuestion, runtimeRecorded }) => {
       const fixture = await scaffoldTask(db, {
         withWorker: false,
         coordinatorState: "idle",
       });
+      const runtime = runtimeRecorded
+        ? await createTestRuntime(db, { accountId: fixture.accountId })
+        : null;
+      await db
+        .update(agents)
+        .set(
+          runtime
+            ? { runtimeId: runtime.runtimeId }
+            : {
+                runtimeId: null,
+                pid: 4321,
+                worktreePath: "/checkout-without-runtime",
+                stoppedAt: null,
+              },
+        )
+        .where(eq(agents.id, fixture.coordinator.id));
       await updateTaskPolicy(db, fixture.taskId, {
         kind: "collab",
         origin: "channel",
@@ -153,9 +171,34 @@ describe("transactional task-card publication", () => {
           )),
         });
         const [committed] = await db.select().from(tasks).where(eq(tasks.id, fixture.taskId));
-        expect(await db.select().from(agents).where(eq(agents.taskId, fixture.taskId))).toEqual(
-          agentRows,
-        );
+        const committedAgents = await db
+          .select()
+          .from(agents)
+          .where(eq(agents.taskId, fixture.taskId));
+        if (runtime) {
+          expect(committedAgents).toEqual(agentRows);
+          expect(await removalPending(db, runtime.runtimeId, fixture.coordinator.id)).toMatchObject(
+            {
+              scope: "checkout",
+            },
+          );
+        } else {
+          expect(committedAgents).toMatchObject([
+            {
+              runtimeId: null,
+              state: "unknown",
+              pid: null,
+              worktreePath: "",
+            },
+          ]);
+          expect(committedAgents[0]?.stoppedAt).toBeInstanceOf(Date);
+          expect(
+            await db
+              .select()
+              .from(agentDataRemovals)
+              .where(eq(agentDataRemovals.agentId, fixture.coordinator.id)),
+          ).toEqual([]);
+        }
         expect(committed?.cardChangeSeq).toBeGreaterThan(before?.entity.version ?? 0);
         if (question) {
           const [closedQuestion] = await db
@@ -184,10 +227,16 @@ describe("transactional task-card publication", () => {
           const frame = frames[0];
           if (frame?.type !== "TaskEntityChanged") throw new Error("Missing task entity frame");
           expect(frame.lazySlices).toContain("results");
-          // The agent patch keeps identity rows while carrying fresh status.
-          expect(frame.lazySlices).not.toContain("agents");
-          expect(frame.lazySlices).not.toContain("usage");
-          if (resident === "warm") {
+          if (runtime) {
+            // Status patches do not invalidate agent identity or usage slices.
+            expect(frame.lazySlices).not.toContain("agents");
+            expect(frame.lazySlices).not.toContain("usage");
+          }
+          if (!runtime) {
+            // Resetting the checkout invalidates the agent slice in the close frame.
+            expect(frame.lazySlices).toContain("agents");
+            expect(frame.agentPatch).toBeUndefined();
+          } else if (resident === "warm") {
             // The resident holds agent parts and close leaves agent rows unchanged.
             expect(before?.agentPart).toBeDefined();
             expect(frame.agentPatch).toBeUndefined();
@@ -208,6 +257,7 @@ describe("transactional task-card publication", () => {
         expect(getTaskEntityStore().get(fixture.taskId)?.entity).toMatchObject({
           phase: "closed",
           outcome: "success",
+          agentWorking: false,
           version: committed?.cardChangeSeq,
         });
       } finally {

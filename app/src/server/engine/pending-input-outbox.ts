@@ -155,7 +155,7 @@ export function pendingInputTerminalRemovalIdentity(input: {
 
 export interface PendingInputReplacementFailure {
   executionGeneration: number;
-  spawnIncarnationId: string;
+  spawnIncarnationId: string | null;
   error: string;
   commandId: string;
   parentLocks?: ReplacementStartFailureParentLocks;
@@ -1176,14 +1176,14 @@ export async function terminallyRemovePendingInputsForTask(
     const isInitialAssignment = row.notificationId?.startsWith("first-start-assignment:") === true;
     const executionGeneration = row.agentExecutionGeneration;
     const spawnIncarnationId = row.sentSpawnIncarnationId ?? row.agentSpawnIncarnationId;
-    if (isInitialAssignment && (executionGeneration === null || spawnIncarnationId === null)) {
-      throw new Error("terminal task purge lacks replacement assignment process identity");
+    if (isInitialAssignment && executionGeneration === null) {
+      throw new Error("terminal task purge lacks replacement assignment agent generation");
     }
     const result = await terminallyRemovePendingInput(tx, {
       identity: pendingInputTerminalRemovalIdentity(row),
       reason: input.reason,
       ...(input.cause ? { cause: input.cause } : {}),
-      ...(executionGeneration !== null && spawnIncarnationId !== null
+      ...(executionGeneration !== null
         ? {
             replacementFailure: {
               executionGeneration,
@@ -1384,6 +1384,15 @@ export async function unclaimPendingInputsForIncarnation(
       .from(tasks)
       .where(eq(tasks.id, owner.taskId))
       .for(TASK_ROW_LOCK);
+  return unclaimPendingInputsUnderOwnerLock(tx, agentId, spawnIncarnationId);
+}
+
+/** Release claims for a proven-dead incarnation; the caller holds the task and agent locks. */
+export async function unclaimPendingInputsUnderOwnerLock(
+  tx: Tx,
+  agentId: number,
+  spawnIncarnationId: string,
+): Promise<number> {
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- delivery claim metadata of a proven-dead incarnation.
   const unclaimed = await tx
     .update(pendingAgentInputs)

@@ -1,3 +1,4 @@
+import { setInboxRetentionOwner, waitsForRemoval } from "./delivery-owner";
 import {
   exactTuple,
   remoteInbox,
@@ -664,6 +665,7 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
       .update(integrationInboxDeliveries)
       .set({
         status: "awaiting_identity",
+        ...(waitsForRemoval(live) ? { failureOwnerTaskId: null } : {}),
         identityHoldActive: true,
         decision: "awaiting_identity",
         ...binding?.fields,
@@ -674,6 +676,7 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
         dueAt: new Date(Math.min(expiresAt.getTime(), now.getTime() + IDENTITY_POLL_MS)),
       })
       .where(eq(integrationInboxDeliveries.id, live.id));
+    if (waitsForRemoval(live)) await setInboxRetentionOwner(tx, live.inboxId, live.taskId);
     if (live.receiptId)
       await tx
         .update(integrationReceipts)

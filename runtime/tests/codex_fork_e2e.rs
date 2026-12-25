@@ -226,7 +226,6 @@ async fn codex_fork_inherits_real_conversation() {
         .handle_command(Command::StopAgent {
             agent_id: fork.clone(),
             reason: Some("idle ttl".into()),
-            keep_worktree: true,
             expected_execution_generation: Some(0),
             expected_spawn_incarnation_id: Some(fork_incarnation),
         })
@@ -281,7 +280,6 @@ async fn codex_fork_inherits_real_conversation() {
         .handle_command(Command::StopAgent {
             agent_id: fork,
             reason: Some("test complete".into()),
-            keep_worktree: false,
             expected_execution_generation: Some(0),
             expected_spawn_incarnation_id: Some(respawn_incarnation),
         })
@@ -291,7 +289,6 @@ async fn codex_fork_inherits_real_conversation() {
         .handle_command(Command::StopAgent {
             agent_id: source,
             reason: Some("test complete".into()),
-            keep_worktree: false,
             expected_execution_generation: Some(0),
             expected_spawn_incarnation_id: Some(source_incarnation),
         })

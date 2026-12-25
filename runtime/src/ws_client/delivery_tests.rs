@@ -266,7 +266,6 @@ fn exit_record(agent: &str, incarnation: Uuid) -> ExitedAgentRecord {
         state_sequence: None,
         ordinal: None,
         envelope_json: None,
-        keep_worktree: true,
         service_disposition: ExitedAgentDisposition::Pending,
         worktree_disposition: ExitedAgentDisposition::Retained,
         worktree: None,

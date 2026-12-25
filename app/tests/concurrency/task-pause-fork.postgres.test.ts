@@ -1,10 +1,25 @@
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import {
+  removalPending,
+  requestAgentDataRemoval,
+  REMOVAL_FORK_HOLD_MS,
+} from "@/server/engine/agent-data-removal";
+import { removalHeld } from "@/server/engine/agent-data-removal-dispatch";
+import { claimTaskCloseTransition } from "@/server/engine/close-transition";
+import { resolveTaskState } from "@/server/task-state/resolve";
+import { CommandAckLostError } from "@/server/runtime/command-errors";
+import { must } from "../helpers/assert";
+import { executeDueWorkItem } from "@/server/scheduler/due-work";
+import { reconcileActiveAgents } from "@/server/task-state/seams/runtime-reconciliation";
+import { activeAgentsSignal } from "../helpers/runtime-signal";
 import { fixtureCodePin } from "../helpers/fixtures";
 import { jsonValueSchema } from "@/lib/json-value";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
-import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { setTestDb, type AppDb } from "@/server/db/client";
 import {
+  agentDataRemovals,
   agents,
   events,
   forkSpawnAttempts,
@@ -19,6 +34,7 @@ import {
   todos,
 } from "@/server/db/schema";
 import { mcpForkAgent, recoverForkBatch } from "@/server/engine/plan";
+import { claimForkAgentSpawn, settleForkAgentSpawn } from "@/server/engine/lifecycle";
 import {
   pauseTaskExecution,
   resumeTaskExecution,
@@ -45,6 +61,7 @@ import {
   resetRuntimeConnectionsForTests,
 } from "@/server/runtime/connection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+import * as commands from "@/server/runtime/commands";
 import { RUNTIME_PROTOCOL_VERSION, type RuntimeCommandBody } from "@/server/runtime/protocol";
 import { buildMcpSession, updateTaskPolicy } from "../helpers/fixtures";
 import {
@@ -53,8 +70,12 @@ import {
   restDreamAgents,
   reportDreamSpawned,
 } from "../helpers/idle-dream-wake";
-import { connectTestRuntime } from "../helpers/runtime-fixtures";
-import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import { connectTestRuntime, setRuntimeStateStream } from "../helpers/runtime-fixtures";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import {
   barrier,
   createPostgresTestEnv,
@@ -64,12 +85,7 @@ import {
   type PostgresTestEnv,
 } from "../helpers/postgres";
 
-vi.mock("@/server/runtime/commands", async (original) => {
-  const actual = await original<typeof import("@/server/runtime/commands")>();
-  const { checkedRuntimeCommandMock, acceptRuntimeCommand: accept } =
-    await import("../helpers/runtime-command-mocks");
-  return { ...actual, sendRuntimeCommand: checkedRuntimeCommandMock(accept) };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
 
 describePostgres("paused accepted fork ownership", () => {
   let env: PostgresTestEnv;
@@ -83,11 +99,18 @@ describePostgres("paused accepted fork ownership", () => {
     worker = await env.session("fork admission and dispatch");
     pauser = await env.session("fork pause command");
   }, 180_000);
+  beforeEach(() => {
+    checkedSpyOn(commands, "sendRuntimeCommand")
+      .mockReset()
+      .mockImplementation(acceptRuntimeCommand);
+  });
   afterEach(async () => {
     await flushBackgroundWork();
+    // The admission jobs claim across tasks in this suite's shared database.
+    await seed.db
+      .delete(forkSpawnAttempts)
+      .where(inArray(forkSpawnAttempts.state, ["waiting_slot", "reissue_pending"]));
     sent.length = 0;
-    vi.mocked(sendRuntimeCommand).mockReset();
-    vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
     resetRuntimeConnectionsForTests();
   });
   afterAll(async () => {
@@ -130,6 +153,7 @@ describePostgres("paused accepted fork ownership", () => {
         ...f,
         sourceId: f.worker.id,
         attempts: [] as (typeof forkSpawnAttempts.$inferSelect)[],
+        authority,
       };
     const result = await mcpForkAgent(
       seed.db,
@@ -151,7 +175,7 @@ describePostgres("paused accepted fork ownership", () => {
       .orderBy(forkSpawnAttempts.demandAt, forkSpawnAttempts.demandOrderId);
     expect(attempts).toHaveLength(count);
     expect(await dreamWakeBlocksDelivery(seed.db, f.taskId, f.worker.id)).toBe(true);
-    return { ...f, sourceId: f.worker.id, attempts };
+    return { ...f, sourceId: f.worker.id, attempts, authority };
   }
   function command(f: Fixture, action: string) {
     return { taskId: f.taskId, userId: f.userId, commandId: `${action}:${ulid()}` };
@@ -164,8 +188,452 @@ describePostgres("paused accepted fork ownership", () => {
     const job = createForkSlotAdmissionJob(worker.db);
     const [item] = await job.claim(worker.db, { limit: 1 });
     if (!item) throw new Error("missing leased fork admission");
+    expect(item.taskId, "fork admission claimed another test's task").toBe(f.taskId);
     return { job, item };
   }
+  it("settles a permanent fork failure only once when reconciliation races dispatch settlement", async () => {
+    const f = await fixture(1);
+    const { job, item } = await ready(f);
+    const errorRecorded = barrier();
+    const releaseAcknowledgement = barrier();
+    const streamEpoch = crypto.randomUUID();
+    await setRuntimeStateStream(seed.db, f.runtimeId, { epoch: streamEpoch, sequence: 0 });
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      const ack = await acceptRuntimeCommand(...args);
+      const body = args[1];
+      if (body.type === "SpawnAgent" && body.forkFrom) {
+        const input = {
+          attemptId: body.forkFrom.attemptId,
+          agentId: Number(body.agentId),
+          error: "session capture failed",
+        };
+        await completeForkContext(seed.db, f.runtimeId, input);
+        errorRecorded.release();
+        await releaseAcknowledgement.wait;
+      }
+      return ack;
+    });
+    const failure = executeDueWorkItem(job, item);
+    const captured = Promise.race([
+      errorRecorded.wait,
+      failure.then(() => {
+        throw new Error("fork admission completed before the dispatch barrier");
+      }),
+    ]);
+    try {
+      await captured;
+      const preFailure = await dreamAgent(seed.db, item.agentId);
+      const [attempt] = await seed.db
+        .select()
+        .from(forkSpawnAttempts)
+        .where(eq(forkSpawnAttempts.attemptId, item.attemptId));
+      expect(attempt).toMatchObject({
+        state: "dispatching",
+        captureError: "session capture failed",
+      });
+      expect(
+        await seed.db
+          .select()
+          .from(agentDataRemovals)
+          .where(eq(agentDataRemovals.agentId, item.agentId)),
+      ).toEqual([]);
+      expect(
+        await reconcileActiveAgents(pauser.db, {
+          runtimeId: f.runtimeId,
+          authority: f.authority,
+          signal: activeAgentsSignal(
+            [
+              {
+                agentId: String(item.agentId),
+                state: "working",
+                pid: 4242,
+                executionGeneration: preFailure.executionGeneration,
+                spawnIncarnationId: item.incarnation,
+              },
+            ],
+            f.authority.connectionId,
+            { streamEpoch, stateSequenceHighWater: 1 },
+          ),
+        }),
+      ).toMatchObject({ accepted: true });
+      expect(
+        await seed.db
+          .select()
+          .from(agentDataRemovals)
+          .where(eq(agentDataRemovals.agentId, item.agentId)),
+      ).toMatchObject([{ runtimeId: f.runtimeId, scope: "agent" }]);
+      expect(await dreamAgent(seed.db, item.agentId)).toMatchObject({
+        state: "errored",
+        pid: null,
+        forkCleanupAttemptId: null,
+      });
+      expect(
+        await seed.db
+          .select()
+          .from(forkSpawnAttempts)
+          .where(eq(forkSpawnAttempts.attemptId, item.attemptId)),
+      ).toMatchObject([{ state: "failed", dueAt: null, claimToken: null, claimUntil: null }]);
+    } finally {
+      releaseAcknowledgement.release();
+      await failure;
+    }
+    expect(
+      await seed.db
+        .select()
+        .from(agentDataRemovals)
+        .where(eq(agentDataRemovals.agentId, item.agentId)),
+    ).toHaveLength(1);
+    expect(
+      vi
+        .mocked(sendRuntimeCommand)
+        .mock.calls.map(([, body]) => body)
+        .filter((body) => body.type === "StopAgent" && body.agentId === String(item.agentId)),
+    ).toEqual([]);
+  });
+
+  it.each(["reported", "absent with retry scheduled", "absent and eligible to resume"])(
+    "preserves a captured fork while its settlement waits (%s)",
+    async (snapshot) => {
+      const reported = snapshot === "reported";
+      const resumes = snapshot === "absent and eligible to resume";
+      const f = await fixture(0);
+      await seed.db.update(runtimes).set({ maxAgents: null }).where(eq(runtimes.id, f.runtimeId));
+      await seed.db.update(tasks).set({ runtimeId: null }).where(eq(tasks.id, f.taskId));
+      const streamEpoch = crypto.randomUUID();
+      await setRuntimeStateStream(seed.db, f.runtimeId, { epoch: streamEpoch, sequence: 0 });
+      const recorded = barrier();
+      const acknowledge = barrier();
+      const observed: { fork: { agentId: number; attemptId: string } | null } = { fork: null };
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        const ack = await acceptRuntimeCommand(...args);
+        const body = args[1];
+        if (body.type === "SpawnAgent" && body.forkFrom) {
+          const owner = { agentId: Number(body.agentId), attemptId: body.forkFrom.attemptId };
+          await completeForkContext(seed.db, f.runtimeId, owner);
+          observed.fork = owner;
+          recorded.release();
+          await acknowledge.wait;
+        }
+        return ack;
+      });
+      const launching = mcpForkAgent(
+        worker.db,
+        buildMcpSession(f, "coordinator", { requirePlanApproval: false }),
+        {
+          source_agent_id: must(f.worker, "fork source").wireName,
+          n: 1,
+          assignments: ["start a captured fork"],
+        },
+      );
+      const arrived = Promise.race([
+        recorded.wait,
+        launching.then(() => {
+          throw new Error("fork admission completed before the capture barrier");
+        }),
+      ]);
+      try {
+        await arrived;
+        const owner = must(observed.fork, "captured fork");
+        const prior = await dreamAgent(seed.db, owner.agentId);
+        expect(prior).toMatchObject({ forkCleanupAttemptId: owner.attemptId, pid: null });
+        if (snapshot === "absent with retry scheduled") {
+          await seed.db
+            .update(agents)
+            .set({
+              retryNotBefore: new Date("2031-01-01T00:00:00.000Z"),
+              retryReason: "network",
+            })
+            .where(eq(agents.id, owner.agentId));
+        }
+        expect(
+          await reconcileActiveAgents(pauser.db, {
+            runtimeId: f.runtimeId,
+            authority: f.authority,
+            signal: activeAgentsSignal(
+              reported
+                ? [
+                    {
+                      agentId: String(owner.agentId),
+                      state: "working",
+                      pid: 4321,
+                      executionGeneration: prior.executionGeneration,
+                      spawnIncarnationId: must(prior.turnIncarnationId, "fork incarnation"),
+                    },
+                  ]
+                : [],
+              f.authority.connectionId,
+              { streamEpoch, stateSequenceHighWater: 1 },
+            ),
+          }),
+        ).toMatchObject({ accepted: true });
+        const current = await dreamAgent(seed.db, owner.agentId);
+        expect(current).toMatchObject({
+          forkCleanupAttemptId: null,
+          sessionId: prior.sessionId,
+          executionGeneration: prior.executionGeneration,
+          intentionalStopAt: null,
+          state: reported ? "working" : "unknown",
+          pid: reported ? 4321 : null,
+        });
+        if (resumes) {
+          expect(current.turnIncarnationId).not.toBe(prior.turnIncarnationId);
+          const sends = vi
+            .mocked(sendRuntimeCommand)
+            .mock.calls.map(([, body]) => body)
+            .filter((body) => body.type === "SpawnAgent" && body.agentId === String(owner.agentId));
+          expect(sends).toMatchObject([
+            { forkFrom: { attemptId: owner.attemptId } },
+            { spawnIncarnationId: current.turnIncarnationId, sessionId: prior.sessionId },
+          ]);
+        } else {
+          expect(current.turnIncarnationId).toBe(prior.turnIncarnationId);
+        }
+        expect(
+          await seed.db
+            .select()
+            .from(forkSpawnAttempts)
+            .where(eq(forkSpawnAttempts.attemptId, owner.attemptId)),
+        ).toMatchObject([{ state: "captured" }]);
+        expect(
+          await seed.db
+            .select()
+            .from(agentDataRemovals)
+            .where(eq(agentDataRemovals.agentId, owner.agentId)),
+        ).toEqual([]);
+      } finally {
+        acknowledge.release();
+        await launching;
+      }
+      expect((await launching).forks).toMatchObject([{ status: "spawned" }]);
+      expect(
+        await seed.db
+          .select({ runtimeId: tasks.runtimeId })
+          .from(tasks)
+          .where(eq(tasks.id, f.taskId)),
+      ).toEqual([{ runtimeId: f.runtimeId }]);
+    },
+  );
+
+  function requestSourceRemoval(db: AppDb, f: Fixture) {
+    return db.transaction(async (tx) => {
+      await tx
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(eq(tasks.id, f.taskId))
+        .for(TASK_ROW_LOCK);
+      await tx
+        .select({ id: agents.id })
+        .from(agents)
+        .where(eq(agents.id, f.sourceId))
+        .for("update");
+      await requestAgentDataRemoval(tx, [
+        { agentId: f.sourceId, runtimeId: f.runtimeId, scope: "checkout" },
+      ]);
+    });
+  }
+
+  it("refuses a new fork when removal commits first", async () => {
+    const f = await fixture(0);
+    const gate = gateBeforeCommit(pauser);
+    const marking = requestSourceRemoval(gate.db, f);
+    const markSettled = Promise.allSettled([marking]);
+    let fork: ReturnType<typeof mcpForkAgent> | undefined;
+    let forkSettled:
+      | Promise<PromiseSettledResult<Awaited<ReturnType<typeof mcpForkAgent>>>[]>
+      | undefined;
+    try {
+      await gate.entered;
+      fork = mcpForkAgent(
+        worker.db,
+        buildMcpSession(f, "coordinator", { requirePlanApproval: false }),
+        {
+          source_agent_id: f.worker?.wireName ?? "missing",
+          n: 1,
+          assignments: ["copy session"],
+        },
+      );
+      forkSettled = Promise.allSettled([fork]);
+      await env.waitUntilBlocked(worker, { operation: fork });
+    } finally {
+      gate.release();
+      await Promise.all([markSettled, forkSettled]);
+    }
+    await expect(fork).rejects.toThrow("checkout is being removed");
+    expect(
+      await seed.db.select().from(forkSpawnAttempts).where(eq(forkSpawnAttempts.taskId, f.taskId)),
+    ).toEqual([]);
+  });
+
+  it.each([false, true])(
+    "settles a fork queued before removal (source needs a start: %s)",
+    async (rested) => {
+      const f = await fixture(1, rested);
+      await requestSourceRemoval(pauser.db, f);
+      const row = await removalPending(seed.db, f.runtimeId, f.sourceId);
+      if (!row) throw new Error("source removal missing");
+      expect(await removalHeld(seed.db, row)).toBe(true);
+      const { job, item } = await ready(f);
+      const outcome = await job.run(item);
+      const [attempt] = await seed.db
+        .select()
+        .from(forkSpawnAttempts)
+        .where(eq(forkSpawnAttempts.attemptId, item.attemptId));
+      expect(outcome).toMatchObject({ next: null });
+      expect(attempt).toMatchObject(
+        rested
+          ? {
+              state: "failed",
+              captureError: "cannot fork while the source agent's checkout is being removed",
+            }
+          : { state: "captured" },
+      );
+      expect(sent.filter((command) => command.type === "SpawnAgent")).toHaveLength(rested ? 0 : 1);
+      expect(await removalHeld(seed.db, row)).toBe(false);
+    },
+  );
+
+  it.each(["waiting_slot", "dispatching"] as const)(
+    "holds only a possibly sent fork when closing: %s",
+    async (forkState) => {
+      const f = await fixture(1);
+      const current = await resolveTaskState(seed.db, f.taskId);
+      if (!current) throw new Error("fork task missing");
+      await seed.db
+        .update(forkSpawnAttempts)
+        .set({ state: forkState })
+        .where(eq(forkSpawnAttempts.taskId, f.taskId));
+      await claimTaskCloseTransition(seed.db, f.taskId, {
+        status: "completed",
+        cause: "user",
+        commandId: ulid(),
+        ingress: "browser",
+        expectedRevision: current.revision,
+        eagerDevNotification: false,
+      });
+      await requestSourceRemoval(pauser.db, f);
+      const row = await removalPending(seed.db, f.runtimeId, f.sourceId);
+      if (!row) throw new Error("source removal missing");
+      expect(await removalHeld(seed.db, row)).toBe(forkState === "dispatching");
+      expect(
+        await removalHeld(seed.db, row, new Date(row.createdAt.getTime() + REMOVAL_FORK_HOLD_MS)),
+      ).toBe(false);
+    },
+  );
+
+  it("keeps a capacity-requeued fork when an earlier settlement reports stale", async () => {
+    const f = await fixture(1);
+    const waiting = must(f.attempts[0], "waiting fork");
+    const source = await dreamAgent(seed.db, f.sourceId);
+    await seed.db.update(runtimes).set({ maxAgents: null }).where(eq(runtimes.id, f.runtimeId));
+    const claim = await claimForkAgentSpawn(worker.db, {
+      forkAgentId: waiting.agentId,
+      source,
+      attempt: waiting,
+    });
+    if (claim === "stale") throw new Error("fork admission was superseded");
+    expect(claim.waitingForSlot).toBe(false);
+    const [admitted] = await seed.db
+      .select()
+      .from(forkSpawnAttempts)
+      .where(eq(forkSpawnAttempts.attemptId, claim.attemptId));
+    expect(admitted?.state).toBe("dispatching");
+
+    await seed.db.update(runtimes).set({ maxAgents: 1 }).where(eq(runtimes.id, f.runtimeId));
+    const requeued = await claimForkAgentSpawn(pauser.db, {
+      forkAgentId: waiting.agentId,
+      source,
+      attempt: must(admitted, "admitted fork"),
+    });
+    expect(requeued).toMatchObject({
+      waitingForSlot: true,
+      slotWaitMessage: "waiting for a free agent slot",
+      attemptId: claim.attemptId,
+      spawnIncarnationId: claim.spawnIncarnationId,
+    });
+    const attemptsBefore = await seed.db
+      .select()
+      .from(forkSpawnAttempts)
+      .where(eq(forkSpawnAttempts.agentId, waiting.agentId));
+    const ownerBefore = await dreamAgent(seed.db, waiting.agentId);
+    expect(attemptsBefore).toMatchObject([{ state: "waiting_slot" }]);
+    expect(ownerBefore.forkCleanupAttemptId).toBe(claim.attemptId);
+
+    await expect(
+      settleForkAgentSpawn(worker.db, { claim, outcome: Promise.resolve({ kind: "stale" }) }),
+    ).resolves.toBe("queued");
+
+    expect(
+      await seed.db
+        .select()
+        .from(forkSpawnAttempts)
+        .where(eq(forkSpawnAttempts.agentId, waiting.agentId)),
+    ).toEqual(attemptsBefore);
+    expect(await dreamAgent(seed.db, waiting.agentId)).toEqual(ownerBefore);
+    expect(
+      await seed.db
+        .select()
+        .from(agentDataRemovals)
+        .where(eq(agentDataRemovals.agentId, waiting.agentId)),
+    ).toEqual([]);
+  });
+
+  it("keeps a captured fork when the SpawnAgent answer is lost", async () => {
+    const f = await fixture(0);
+    await seed.db.update(runtimes).set({ maxAgents: null }).where(eq(runtimes.id, f.runtimeId));
+    await seed.db.update(tasks).set({ runtimeId: null }).where(eq(tasks.id, f.taskId));
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      const ack = await acceptRuntimeCommand(...args);
+      const body = args[1];
+      if (body.type === "SpawnAgent" && body.forkFrom) {
+        await completeForkContext(seed.db, f.runtimeId, {
+          attemptId: body.forkFrom.attemptId,
+          agentId: Number(body.agentId),
+        });
+        throw new CommandAckLostError({
+          runtimeId: f.runtimeId,
+          commandId: ack.commandId,
+          commandType: "SpawnAgent",
+          dispatchedAt: new Date(),
+          message: "runtime answer lost after capture",
+        });
+      }
+      return ack;
+    });
+    const result = await mcpForkAgent(
+      worker.db,
+      buildMcpSession(f, "coordinator", { requirePlanApproval: false }),
+      {
+        source_agent_id: must(f.worker, "fork source").wireName,
+        n: 1,
+        assignments: ["keep the captured fork"],
+      },
+    );
+    expect(result.forks).toMatchObject([{ status: "spawned" }]);
+    const [attempt] = await seed.db
+      .select()
+      .from(forkSpawnAttempts)
+      .where(eq(forkSpawnAttempts.taskId, f.taskId));
+    const retained = must(attempt, "captured attempt");
+    expect(retained).toMatchObject({ state: "captured", captureError: null });
+    expect(await dreamAgent(seed.db, retained.agentId)).toMatchObject({
+      forkCleanupAttemptId: null,
+      intentionalStopAt: null,
+      runtimeId: f.runtimeId,
+    });
+    expect(
+      await seed.db
+        .select()
+        .from(agentDataRemovals)
+        .where(eq(agentDataRemovals.agentId, retained.agentId)),
+    ).toEqual([]);
+    expect(
+      await seed.db
+        .select({ runtimeId: tasks.runtimeId })
+        .from(tasks)
+        .where(eq(tasks.id, f.taskId)),
+    ).toEqual([{ runtimeId: f.runtimeId }]);
+  });
+
   async function usage(f: Fixture) {
     return (
       await seed.db.execute<{ used: number }>(

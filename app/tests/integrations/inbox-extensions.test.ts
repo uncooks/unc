@@ -155,7 +155,9 @@ import { publishBlob, releaseBlob, reserveBlob } from "@/server/storage/blobs";
 import { projects, integrationInbox, integrationSubjects } from "@/server/db/schema";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
 import { REQUEST_KEY } from "@/server/integrations/forge/machine-inbox";
+import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
 import {
+  executeDueWorkItem,
   registerDueWorkJob,
   runDueWorkJobBatch,
   type DueWorkJob,
@@ -211,7 +213,11 @@ import {
 import { ensureRoutingProviders } from "@/server/integrations/routing/providers";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { attachFixtureRepository, scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
-import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import {
+  confirmTestAgentDataRemoval,
+  connectTestRuntime,
+  createTestRuntime,
+} from "../helpers/runtime-fixtures";
 import {
   fixtureOccurrence,
   registerFixtureProviderExtensions,
@@ -976,7 +982,7 @@ function conversationKey(connectionKey = apiKeyId) {
     key: "real-root",
   };
 }
-async function closeRootOwner() {
+async function closeRootOwner({ confirmRemoval = true } = {}) {
   await connectTestRuntime(db, runtimeId);
   await db.update(tasks).set({ runtimeId: runtimeId }).where(eq(tasks.id, s.taskId));
   await db.update(agents).set({ runtimeId: runtimeId }).where(eq(agents.id, s.coordinator.id));
@@ -992,6 +998,7 @@ async function closeRootOwner() {
     },
   });
   await db.update(taskEffects).set({ state: "succeeded" }).where(eq(taskEffects.taskId, s.taskId));
+  if (confirmRemoval) await confirmTestAgentDataRemoval(db, runtimeId, s.coordinator.id);
 }
 async function seedForgeAuthority(provider: "github" | "gitlab") {
   const host = provider === "github" ? "github.com" : "gitlab.com";
@@ -1588,6 +1595,31 @@ describe("pending integration roots", () => {
     });
     expect(await db.select().from(tasks)).toHaveLength(1);
     expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
+  });
+
+  it("notifies the proven failure owner when an ordinary retry exhausts during a root hold", async () => {
+    const { deliveryId } = await admit(parentOccurrence());
+    if (!deliveryId) throw new Error("Missing parent reply");
+    const firstFailedAt = new Date(Date.now() - RETRY_GIVE_UP_MS + 60 * 60_000);
+    await db
+      .update(integrationInboxDeliveries)
+      .set({
+        failureOwnerTaskId: s.taskId,
+        retryAttempts: 1,
+        retryFirstFailedAt: firstFailedAt,
+        retryLastError: "lease_expired",
+      })
+      .where(eq(integrationInboxDeliveries.id, deliveryId));
+
+    await processIntegrationDelivery(db, deliveryId);
+    expect(await delivery(deliveryId)).toMatchObject({ status: "held", taskId: null });
+
+    const now = new Date(firstFailedAt.getTime() + RETRY_GIVE_UP_MS + 1);
+    expect(await createIntegrationDeliveryJob(db).claim(db, { limit: 1, now })).toEqual([]);
+    expect(await delivery(deliveryId)).toMatchObject({ status: "settled", reason: "dead_letter" });
+    expect(
+      await db.select().from(events).where(eq(events.eventType, "IntegrationDeliveryFailed")),
+    ).toMatchObject([{ taskId: s.taskId, payload: { deliveryId, reason: "dead_letter" } }]);
   });
 
   it("does not resurrect expired held replies when the root is confirmed late", async () => {
@@ -2918,6 +2950,84 @@ describe("ambient routing authority", () => {
       (await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId)))[0],
     ).toMatchObject({ phase: "execute", cycle: 2 });
   });
+  it.each(["during a claim", "after claim completion"])(
+    "keeps an offline reply beyond the retry budget with confirmation %s",
+    async (timing) => {
+      const claim = await rootOwner(false, true, { mode: "reopen", ttlDays: 7 });
+      await db.transaction((tx) => confirmPendingRoot(tx, claim.id, conversationKey()));
+      await seedVerifiedGitCoordinator(db, s);
+      await closeRootOwner({ confirmRemoval: false });
+      await db
+        .update(runtimes)
+        .set({
+          status: "idle",
+          activeConnectionId: null,
+          activeConnectionSeq: null,
+          connectionLeaseAt: null,
+        })
+        .where(eq(runtimes.id, runtimeId));
+      const value = parentOccurrence({ reopenAuthority: true, routingKeys: [conversationKey()] });
+      value.parentSubjectKey = undefined;
+      const { deliveryId } = await admit(value);
+      if (!deliveryId) throw new Error("Missing delivery");
+      const job = createIntegrationDeliveryJob(db);
+      const checks = timing === "during a claim" ? 2 : 12;
+      for (let i = 0; i < checks; i++) {
+        const current = await delivery(deliveryId);
+        expect(current?.dueAt).toBeInstanceOf(Date);
+        const now =
+          i === 11 ? new Date(Date.now() + RETRY_GIVE_UP_MS + 1) : (current?.dueAt ?? undefined);
+        const [item] = await job.claim(db, { limit: 1, now });
+        if (!item) throw new Error("Missing removal waiter");
+        expect(item.id).toBe(deliveryId);
+        const outcome = await job.run(item);
+        const held = await delivery(deliveryId);
+        expect(held).toMatchObject({
+          taskId: null,
+          failureOwnerTaskId: s.taskId,
+          claimToken: item.claimToken,
+        });
+        expect(held?.routingTrace.at(-1)).toEqual({
+          step: "deferred",
+          reason: "agent_data_removal_pending",
+        });
+        if (i === checks - 1 && timing === "during a claim") {
+          expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
+          await confirmTestAgentDataRemoval(db, runtimeId, s.coordinator.id);
+        }
+        await job.complete(item, outcome);
+        expect(await delivery(deliveryId)).toMatchObject({
+          status: "pending",
+          claimToken: null,
+          retryAttempts: 0,
+          retryFirstFailedAt: null,
+          retryGaveUpAt: null,
+        });
+      }
+      if (timing === "after claim completion") {
+        const scheduled = (await delivery(deliveryId))?.dueAt;
+        if (!scheduled) throw new Error("Missing fallback recheck");
+        expect(await job.claim(db, { limit: 1 })).toEqual([]);
+        expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
+        await confirmTestAgentDataRemoval(db, runtimeId, s.coordinator.id);
+        const woken = (await delivery(deliveryId))?.dueAt;
+        if (!woken) throw new Error("Removal did not wake the pending reply");
+        expect(woken.getTime()).toBeLessThan(scheduled.getTime());
+      }
+      const [ready] = await job.claim(db, { limit: 1 });
+      if (!ready) throw new Error("Confirmation did not wake the reply");
+      await executeDueWorkItem(job, ready);
+      expect(await delivery(deliveryId)).toMatchObject({ decision: "followup", taskId: s.taskId });
+      expect(await job.claim(db, { limit: 1 })).toEqual([]);
+      expect(
+        await db
+          .select()
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.integrationDeliveryId, deliveryId)),
+      ).toHaveLength(1);
+    },
+  );
+
   it("an edit of an ambient queued reply cannot acquire reopen authority at close", async () => {
     registerFixturePreparationProvider();
     fixturePreparation.reset();
@@ -8937,7 +9047,11 @@ describe("forge activated webhook to task", () => {
       }
     },
   );
-  async function closedCommentOwner(provider: "github" | "gitlab", kind: "issue" | "pr") {
+  async function closedCommentOwner(
+    provider: "github" | "gitlab",
+    kind: "issue" | "pr",
+    { confirmRemoval = true } = {},
+  ) {
     await setup(provider);
     const frozen = await currentForgeAuthority();
 
@@ -8968,8 +9082,8 @@ describe("forge activated webhook to task", () => {
     s.worker = { id: worker.id, wireName: worker.wireName };
     await seedReopenCoordinator(provider);
     await installLegacyTaskStatusPreset(db, s.taskId, "running");
-    await closeRootOwner();
-    return async (body: string) => {
+    await closeRootOwner({ confirmRemoval });
+    return async (body: string, beforeMailbox?: () => Promise<void>) => {
       const raw = provider === "github" ? issueComment(body, 199) : forgeGitlabNote(body);
       if (provider === "github")
         raw.issue = {
@@ -8988,6 +9102,7 @@ describe("forge activated webhook to task", () => {
         else raw.issue = { iid: 13, title: "Issue", description: "Context" };
       }
       await ingest(raw, provider === "github" ? "issue_comment" : "Note Hook");
+      await beforeMailbox?.();
       await runActivatedJob(createStagedForgeMailboxJob(db));
       const inputs = (await db.select().from(pendingAgentInputs)).filter(
         (row) => row.integrationDeliveryId !== null,
@@ -9008,6 +9123,33 @@ describe("forge activated webhook to task", () => {
       return inputs[0]!;
     };
   }
+
+  it("keeps the exact Forge removal wake when a delivery claim completes", async () => {
+    const followup = await closedCommentOwner("github", "issue", { confirmRemoval: false });
+    await followup("@unc follow up after removal", async () => {
+      const [waiting] = await db.select().from(integrationInboxDeliveries);
+      expect(waiting).toMatchObject({
+        failureOwnerTaskId: s.taskId,
+        retryAttempts: 0,
+        claimToken: null,
+      });
+      if (!waiting?.dueAt) throw new Error("Missing Forge removal waiter");
+      const job = createStagedForgeDeliveryJob(db);
+      const [item] = await job.claim(db, { limit: 1, now: waiting.dueAt });
+      if (!item) throw new Error("Missing claimed Forge delivery");
+      const outcome = await job.run(item);
+      await confirmTestAgentDataRemoval(db, runtimeId, s.coordinator.id);
+      const woken = (await delivery(item.id))?.dueAt;
+      if (!woken) throw new Error("Removal did not wake the claimed Forge delivery");
+      expect(woken.getTime()).toBeLessThan(waiting.dueAt.getTime());
+      await job.complete(item, outcome);
+      expect((await delivery(item.id))?.dueAt).toEqual(woken);
+      const [ready] = await job.claim(db, { limit: 1 });
+      if (!ready) throw new Error("Completion lost the removal wake");
+      await executeDueWorkItem(job, ready);
+      expect(await delivery(item.id)).toMatchObject({ decision: "followup", taskId: s.taskId });
+    });
+  });
   it.each([
     ["github", "issue", "@dev"],
     ["github", "pr", "@dev"],

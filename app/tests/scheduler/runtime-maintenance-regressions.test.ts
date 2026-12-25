@@ -38,13 +38,7 @@ vi.mock("@/server/runtime/commands", async (original) => {
         return args[1].type === "ListWorktrees"
           ? {
               ...ack,
-              result: {
-                entries: [],
-                unparsed: [],
-                nextCursor: null,
-                missingPaths: [],
-                artifactFreePaths: [],
-              },
+              result: { missingPaths: [] },
             }
           : ack;
       },

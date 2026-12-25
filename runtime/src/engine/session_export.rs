@@ -70,14 +70,19 @@ pub struct ExportJob {
     pub staging_root: PathBuf,
     /// Descriptor pinned when the runtime admitted `--repos-dir`.
     pub cleanup_root: crate::safe_remove::PinnedRoot,
-    /// Claude transcript directory opened relative to the projects descriptor.
-    /// `None` means the directory did not exist when the command was admitted.
-    pub claude_project_root: Option<crate::safe_remove::PinnedRoot>,
+    pub(super) claude: Option<ClaudeAddress>,
     /// Descriptor pinned when the runtime admitted `$CODEX_HOME`.
     pub codex_root: crate::safe_remove::PinnedRoot,
     pub(crate) durable_store: Option<std::sync::Arc<crate::ws_client::DurableSignalStore>>,
     /// Session-matched facts captured before the job started.
     pub live_facts: Option<SessionExportFacts>,
+}
+
+#[derive(Clone)]
+pub(super) struct ClaudeAddress {
+    pub projects: crate::safe_remove::PinnedRoot,
+    pub cwd: Option<PathBuf>,
+    pub historical: bool,
 }
 
 /// One file destined for the zip.
@@ -113,7 +118,12 @@ impl Collected {
 /// Run one export to completion. Never returns an error: the outcome is
 /// reported to the control plane over HTTP, because that is the only channel
 /// the browser tab waiting on the download is listening to.
-pub(super) async fn run_export(job: ExportJob, members: Collected) {
+pub(super) async fn run_export(
+    job: ExportJob,
+    members: Collected,
+    claim: std::sync::Arc<super::WorkspaceClaimLease>,
+    session_use: super::agent_removal::SessionUseGuard,
+) {
     retry_pending_cleanups(&job).await;
     let staging = job.staging_root.join(format!("export-{}", job.export_id));
     let owner_token = match job.durable_store.as_ref() {
@@ -163,7 +173,7 @@ pub(super) async fn run_export(job: ExportJob, members: Collected) {
     };
     let outcome = tokio::time::timeout(
         EXPORT_JOB_TIMEOUT,
-        build_and_upload(&job, &staging, owner_token, members),
+        build_and_upload(&job, &staging, owner_token, members, (claim, session_use)),
     )
     .await
     .map_err(|_| "session export job timed out".to_string())
@@ -338,6 +348,10 @@ async fn build_and_upload(
     staging: &Path,
     owner_token: Option<uuid::Uuid>,
     mut collected: Collected,
+    read: (
+        std::sync::Arc<super::WorkspaceClaimLease>,
+        super::agent_removal::SessionUseGuard,
+    ),
 ) -> Result<(), String> {
     let staging_name = staging.file_name().ok_or("staging dir has no name")?;
     let staging_name = staging_name.to_owned();
@@ -392,7 +406,11 @@ async fn build_and_upload(
 
     // 6. Zip, then upload.
     let zip_path = staging.join("session.zip");
-    build_zip(collected.members, zip_path.clone()).await?;
+    crate::blocking::with_operation_lifetime(
+        std::sync::Arc::new(read),
+        build_zip(collected.members, zip_path.clone()),
+    )
+    .await?;
     if let (Some(store), Some(token)) = (job.durable_store.as_ref(), owner_token) {
         if !store
             .advance_export_cleanup(&job.export_id, token, "uploading")
@@ -488,8 +506,65 @@ async fn download_events(
     Ok(())
 }
 
-/// Claude sessions share a cwd project directory across restarts. Include
-/// only the requested transcript and its own sidecars.
+fn claude_project_name(cwd: &Path) -> PathBuf {
+    crate::adapter::claude_jsonl::project_dir_for_exact_cwd(cwd)
+        .file_name()
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
+fn claude_source(
+    address: &ClaudeAddress,
+    id: &str,
+) -> std::io::Result<Option<(crate::safe_remove::PinnedRoot, std::fs::File)>> {
+    use std::io::{Error, ErrorKind, Seek};
+    let filename = format!("{id}.jsonl");
+    let open = |bucket: &Path| -> std::io::Result<_> {
+        let project = address.projects.child(bucket, false)?;
+        let mut file = project.open_regular(Path::new(&filename))?;
+        if address.historical {
+            let Some(cwd) =
+                super::agent_sessions::providers::claude_conversation_cwd(file.try_clone()?, id)?
+            else {
+                return Ok(None);
+            };
+            if address
+                .cwd
+                .as_ref()
+                .is_some_and(|expected| *expected != cwd)
+                || claude_project_name(&cwd) != bucket
+            {
+                return Ok(None);
+            }
+            file.rewind()?;
+        }
+        Ok(Some((project, file)))
+    };
+    let find = |bucket: &Path| match open(bucket) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        result => result,
+    };
+    if let Some(cwd) = &address.cwd {
+        return find(&claude_project_name(cwd));
+    }
+    let mut found = None;
+    for entry in std::fs::read_dir(address.projects.descriptor_path())? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        if let Some(hit) = find(Path::new(&entry.file_name()))? {
+            if found.replace(hit).is_some() {
+                return Err(Error::other(
+                    "Claude transcript omitted: multiple copies and no recorded folder",
+                ));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Include only the requested Claude transcript and its own sidecars.
 fn collect_claude(job: &ExportJob, out: &mut Collected) {
     let Some(id) = job
         .session_id
@@ -499,19 +574,18 @@ fn collect_claude(job: &ExportJob, out: &mut Collected) {
         out.warn("claude export has no safe session id");
         return;
     };
-    let Some(project_root) = job.claude_project_root.as_ref() else {
-        out.warn("claude transcript dir not found");
+    let Some(address) = &job.claude else {
+        out.warn("Claude transcript directory unavailable");
         return;
     };
-    let name = format!("{id}.jsonl");
-    match project_root.open_regular(Path::new(&name)) {
-        Ok(file) => out.add(format!("transcript/claude/{name}"), file),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            out.warn("requested Claude transcript not found")
+    match claude_source(address, id) {
+        Ok(Some((project, file))) => {
+            out.add(format!("transcript/claude/{id}.jsonl"), file);
+            walk_pinned(&project, Path::new(id), "transcript/claude", out);
         }
+        Ok(None) => out.warn("requested Claude transcript not found"),
         Err(error) => out.warn(error.to_string()),
     }
-    walk_pinned(project_root, Path::new(id), "transcript/claude", out);
 }
 
 /// Depth-first add of every regular file under `root`, mapped to
@@ -592,10 +666,8 @@ fn collect_codex(job: &ExportJob, out: &mut Collected) {
                 .map(Path::to_path_buf)
         })
         .and_then(|relative| {
-            job.codex_root
-                .open_regular(&relative)
-                .ok()
-                .map(|file| (relative, file))
+            let mut file = job.codex_root.open_regular(&relative).ok()?;
+            codex_rollout_names_session(&mut file, session_id).then_some((relative, file))
         });
     let found = live_file.or_else(|| find_codex_session_file(&job.codex_root, session_id));
 
@@ -1387,11 +1459,101 @@ mod tests {
             artifacts_root,
             staging_root: staging,
             cleanup_root,
-            claude_project_root: None,
+            claude: None,
             codex_root,
             durable_store: None,
             live_facts: None,
         }
+    }
+
+    #[tokio::test]
+    async fn removal_waits_for_opencode_export_reads_but_not_for_upload() {
+        use crate::types::Command;
+        use axum::{routing, Json, Router};
+        use std::{sync::Arc, time::Duration};
+        use tokio::sync::Notify;
+
+        const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+        let messages = Arc::new((Notify::new(), Notify::new()));
+        let upload = Arc::new((Notify::new(), Notify::new()));
+        let app = Router::new()
+            .route("/events", routing::get(|| async { "{}\n" }))
+            .route(
+                "/session/sess-1",
+                routing::get(|| async { Json(json!({"id": "sess-1"})) }),
+            )
+            .route(
+                "/session/sess-1/message",
+                routing::get({
+                    let messages = messages.clone();
+                    move || async move {
+                        messages.0.notify_one();
+                        messages.1.notified().await;
+                        Json(json!([]))
+                    }
+                }),
+            )
+            .route(
+                "/upload",
+                routing::post({
+                    let upload = upload.clone();
+                    move |body: axum::body::Bytes| async move {
+                        assert!(body.starts_with(b"PK"));
+                        upload.0.notify_one();
+                        upload.1.notified().await;
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tmp = tempfile::tempdir().unwrap();
+        let mut job = job_with(
+            tmp.path().into(),
+            tmp.path().join("artifacts"),
+            tmp.path().into(),
+        );
+        job.adapter = "opencode".into();
+        job.events_url = format!("{base}/events");
+        job.upload_url = format!("{base}/upload");
+        job.live_facts = Some(SessionExportFacts {
+            session_id: job.session_id.clone(),
+            http_base_url: Some(base),
+            ..Default::default()
+        });
+        let engine = super::super::RuntimeEngine::new();
+        let remove = Command::RemoveCheckout {
+            agent_id: job.agent_id.clone(),
+        };
+        let read = engine.session_uses.read(&job.agent_id).unwrap();
+        let claim = engine.claim_agent_operation(&job.agent_id).await;
+        let export = tokio::spawn(async move {
+            let staging = job.staging_root.join("export-held");
+            build_and_upload(&job, &staging, None, Collected::default(), (claim, read)).await
+        });
+
+        tokio::time::timeout(TEST_TIMEOUT, messages.0.notified())
+            .await
+            .unwrap();
+        let result = engine
+            .handle_command(remove.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, json!({"done": false, "retrySoon": true}));
+        messages.1.notify_one();
+        tokio::time::timeout(TEST_TIMEOUT, upload.0.notified())
+            .await
+            .unwrap();
+        let result = engine.handle_command(remove).await.unwrap().unwrap();
+        assert_eq!(result, json!({"done": true}));
+        upload.1.notify_one();
+        tokio::time::timeout(TEST_TIMEOUT, export)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        server.abort();
     }
 
     #[tokio::test]
@@ -1512,6 +1674,58 @@ mod tests {
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
+    #[test]
+    fn historical_claude_export_uses_exact_folder_or_a_unique_verified_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let projects = crate::safe_remove::PinnedRoot::admit(temp.path(), false).unwrap();
+        let write = |cwd: &Path, id: &str| {
+            let project = temp.path().join(claude_project_name(cwd));
+            std::fs::create_dir_all(&project).unwrap();
+            let file = project.join("sess-1.jsonl");
+            std::fs::write(&file, format!("{}\n", json!({"sessionId": id, "cwd": cwd}))).unwrap();
+            file
+        };
+        let old = PathBuf::from("/example/old");
+        let later = PathBuf::from("/example/later");
+        let file = write(&old, "sess-1");
+        write(&later, "sess-1");
+        let mut job = job_with(
+            old.clone(),
+            temp.path().join("artifacts"),
+            temp.path().join("staging"),
+        );
+        job.claude = Some(ClaudeAddress {
+            projects,
+            cwd: Some(old.clone()),
+            historical: true,
+        });
+        let mut selected = Collected::default();
+        collect_claude(&job, &mut selected);
+        assert!(selected.warnings.is_empty());
+        let mut contents = String::new();
+        selected.members[0]
+            .source
+            .read_to_string(&mut contents)
+            .unwrap();
+        assert!(contents.contains("/example/old"));
+
+        job.claude.as_mut().unwrap().cwd = None;
+        let mut ambiguous = Collected::default();
+        collect_claude(&job, &mut ambiguous);
+        assert!(ambiguous.members.is_empty());
+        assert!(ambiguous.warnings[0].contains("multiple copies"));
+
+        std::fs::remove_file(file).unwrap();
+        write(&old, "later-run");
+        let mut unique = Collected::default();
+        collect_claude(&job, &mut unique);
+        assert_eq!(unique.members.len(), 1);
+        job.claude.as_mut().unwrap().cwd = Some(old);
+        let mut replaced = Collected::default();
+        collect_claude(&job, &mut replaced);
+        assert!(replaced.members.is_empty());
+    }
+
     /// A missing project dir is a warning, not a failed export.
     #[test]
     fn claude_collector_warns_instead_of_failing() {
@@ -1525,7 +1739,7 @@ mod tests {
         collect_claude(&job, &mut out);
         assert!(out.members.is_empty());
         assert_eq!(out.warnings.len(), 1);
-        assert!(out.warnings[0].contains("claude transcript dir"));
+        assert!(out.warnings[0].contains("Claude transcript dir"));
     }
 
     /// The launch snapshot ships under its own prefix, whatever the adapter

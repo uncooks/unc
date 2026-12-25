@@ -49,7 +49,9 @@ fn allowed(name: &str) -> bool {
                 | "UNC_RUNTIME_HOME_DIRS"
                 | "UNC_DOCKER_OWNED"
                 | "CODEX_HOME"
+                | "CODEX_SQLITE_HOME"
                 | "CLAUDE_CONFIG_DIR"
+                | "OPENCODE_DB"
                 | "CLAUDE_CODE_CUSTOM_OAUTH_URL"
                 | "PLAYWRIGHT_BROWSERS_PATH"
                 | "CARGO_HOME"
@@ -113,6 +115,8 @@ mod tests {
         for prefix in crate::agent_env::PREFIXES {
             assert!(PREFIXES.iter().any(|allowed| prefix.starts_with(allowed)));
         }
+        assert!(allowed("CODEX_SQLITE_HOME"));
+        assert!(allowed("OPENCODE_DB"));
     }
 
     #[test]

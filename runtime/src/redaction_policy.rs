@@ -274,6 +274,7 @@ fn ack_content(redactor: &Redactor, result: &mut Value, policy: AckContentPolicy
             text_at(redactor, commit, "/message", SHORT_TEXT)
         }),
         AckContentPolicy::Opencode => opencode_content(redactor, result),
+        AckContentPolicy::AgentRemoval => text_at(redactor, result, "/error", SHORT_TEXT),
     }
 }
 
@@ -515,6 +516,7 @@ pub(crate) enum AckContentPolicy {
     Provider,
     Commits,
     Opencode,
+    AgentRemoval,
 }
 
 pub(crate) fn command_ack_policy(command: &crate::wire::WireCommand) -> AckContentPolicy {
@@ -535,10 +537,11 @@ pub(crate) fn command_ack_policy(command: &crate::wire::WireCommand) -> AckConte
         WireCommand::GitPush { .. } => AckContentPolicy::Structural,
         WireCommand::GitPushSsh { .. } => AckContentPolicy::Structural,
         WireCommand::StopAgent { .. } => AckContentPolicy::Structural,
-        WireCommand::RemoveWorktree { .. } => AckContentPolicy::Structural,
         WireCommand::CleanWorktree { .. } => AckContentPolicy::Structural,
-        WireCommand::ListRetainedMetadata { .. }
-        | WireCommand::ReconcileRetainedMetadata { .. }
+        WireCommand::RemoveCheckout(_) | WireCommand::RemoveAgent(_) => {
+            AckContentPolicy::AgentRemoval
+        }
+        WireCommand::ListAgentIds(_)
         | WireCommand::PruneBranches { .. }
         | WireCommand::ListWorktrees { .. } => AckContentPolicy::Structural,
         WireCommand::WorktreeStatus { .. } => AckContentPolicy::Structural,
@@ -577,7 +580,6 @@ pub(crate) fn command_ack_policy(command: &crate::wire::WireCommand) -> AckConte
         WireCommand::ExportAgentSession { .. } => AckContentPolicy::Structural,
         WireCommand::StartPreviewTunnel { .. } => AckContentPolicy::Structural,
         WireCommand::StopPreviewTunnel { .. } => AckContentPolicy::Structural,
-        WireCommand::PurgeAgentSession { .. } => AckContentPolicy::Structural,
     }
 }
 

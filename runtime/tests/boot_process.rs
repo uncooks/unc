@@ -254,7 +254,7 @@ async fn cached_boot_connects_before_discovery_and_publishes_fresh_catalog() {
     assert_eq!(init["method"], "initialize");
     discovery
         .send(Message::Text(
-            json!({"id":"init","result":{}}).to_string().into(),
+            json!({"id":init["id"],"result":{}}).to_string().into(),
         ))
         .await
         .unwrap();
@@ -271,7 +271,9 @@ async fn cached_boot_connects_before_discovery_and_publishes_fresh_catalog() {
         };
         discovery
             .send(Message::Text(
-                json!({"id":"models","result":result}).to_string().into(),
+                json!({"id":request["id"],"result":result})
+                    .to_string()
+                    .into(),
             ))
             .await
             .unwrap();

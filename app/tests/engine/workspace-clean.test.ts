@@ -1,14 +1,12 @@
 /**
  * The claim behind the project cleanup command.
  *
- * Four paths can reach the same workspace — the closure effect, the retire tail,
- * the coordinator's `stop_agent` tail, and the sweeper — and nothing orders them
- * against each other. So the interesting cases here are all about what happens
- * when two of them arrive at once, and about what a command still in flight is
- * allowed to write when its agent has already moved on.
+ * The stop effect, retire tail and periodic pass can all reach the same workspace.
+ * The claim prevents duplicate work and fences writes from an in-flight command
+ * after its agent moves on.
  */
 import { describe, expect, it, vi, afterEach, beforeEach } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { wireCommandId } from "@/server/runtime/command-id";
 import type { PGlite } from "@electric-sql/pglite";
@@ -21,12 +19,17 @@ import { requestDispatch, claimDueWakeups, WakeupLeaseLostError } from "@/server
 import { sessionAuthority, SessionSupersededError } from "@/server/runtime/session-authority";
 import { runSendBoundary } from "../helpers/runtime-command-mocks";
 import { agentWorkspaceIsRetired, WORKSPACE_CLEAN_CLAIM_TTL_MS } from "@/server/db/lifecycle";
+import { requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
 
 import { isRuntimeConnected, runtimeHasCapability } from "@/server/runtime/connection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import * as runtimeCommands from "@/server/runtime/commands";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
-import { cleanAgentWorkspace, cleanWorkspaceIfRetired } from "@/server/engine/workspace-clean";
+import {
+  cleanAgentWorkspace,
+  cleanRetiredRuntimeWorkspaces,
+  cleanWorkspaceIfRetired,
+} from "@/server/engine/workspace-clean";
 import { checkedSpyOn } from "../helpers/runtime-command-mocks";
 
 vi.mock("@/server/runtime/connection", { spy: true });
@@ -100,6 +103,113 @@ async function agentRow(db: Awaited<ReturnType<typeof fixture>>["db"], id: numbe
   if (row === undefined) throw new Error("agent row missing");
   return row;
 }
+
+it("discovers retired workspace owners from the database, without a disk listing", async () => {
+  const { db, s, runtimeId, owner } = await fixture();
+  const opts = {
+    authority: sessionAuthority(runtimeId, "workspace-sweep", 1),
+    admission: {},
+    now: new Date(),
+  };
+  await cleanRetiredRuntimeWorkspaces(db, runtimeId, opts);
+  expect(cleanSends()).toHaveLength(0);
+  await db
+    .update(agents)
+    .set({ shutdownRequestedAt: opts.now })
+    .where(eq(agents.id, s.coordinator.id));
+  await cleanRetiredRuntimeWorkspaces(db, runtimeId, opts);
+  expect(cleanSends()).toHaveLength(1);
+  expect(cleanSends()[0]?.[1]).toMatchObject({
+    type: "CleanWorktree",
+    worktreePath: owner.worktreePath,
+    expectedAgentId: String(owner.agentId),
+    expectedExecutionGeneration: owner.executionGeneration,
+  });
+  await cleanRetiredRuntimeWorkspaces(db, runtimeId, opts);
+  expect(cleanSends()).toHaveLength(1);
+});
+
+describe("periodic workspace cleanup", () => {
+  const now = new Date("2026-12-24T10:00:00Z");
+  const optsFor = (runtimeId: string) => ({
+    authority: sessionAuthority(runtimeId, "workspace-sweep", 1),
+    admission: {},
+    now,
+  });
+
+  it.each([
+    { latestSpawn: null, cleans: true },
+    { latestSpawn: new Date("2026-12-24T08:00:00Z"), cleans: true },
+    { latestSpawn: new Date("2026-12-24T09:30:00Z"), cleans: false },
+  ])(
+    "selects only recycled validators not revived since confirmation: $latestSpawn",
+    async ({ latestSpawn, cleans }) => {
+      const { db, runtimeId, owner } = await fixture();
+      await db
+        .update(agents)
+        .set({
+          validatorRecycleStopConfirmedAt: new Date("2026-12-24T09:00:00Z"),
+          lastSpawnAt: latestSpawn,
+        })
+        .where(eq(agents.id, owner.agentId));
+      await cleanRetiredRuntimeWorkspaces(db, runtimeId, optsFor(runtimeId));
+      expect(cleanSends()).toHaveLength(cleans ? 1 : 0);
+    },
+  );
+
+  it.each(["ready", "removing", "scratch", "live", "no_command"] as const)(
+    "checks a closed task's retained workspace: %s",
+    async (mode) => {
+      const { db, s, runtimeId, owner } = await fixture({
+        cleanupCommand: mode === "no_command" ? null : "cargo clean",
+      });
+      await db
+        .update(taskStates)
+        .set({
+          phase: "closed",
+          outcome: "error",
+          closureCause: "other",
+          planGate: "none",
+          assessMode: "none",
+          finishedAt: now,
+        })
+        .where(eq(taskStates.taskId, s.taskId));
+      if (mode === "removing") {
+        await db.transaction((tx) =>
+          requestAgentDataRemoval(tx, [{ agentId: owner.agentId, runtimeId, scope: "checkout" }]),
+        );
+      } else if (mode === "scratch") {
+        await db
+          .update(agents)
+          .set({ worktreePath: `/repos/agents/${String(owner.agentId)}/scratch` })
+          .where(eq(agents.id, owner.agentId));
+      } else if (mode === "live") {
+        await db.update(agents).set({ state: "working" }).where(eq(agents.id, owner.agentId));
+      }
+      await cleanRetiredRuntimeWorkspaces(db, runtimeId, optsFor(runtimeId));
+      expect(cleanSends()).toHaveLength(mode === "ready" ? 1 : 0);
+    },
+  );
+
+  it("limits the work per pass and catches up on the next pass", async () => {
+    const { db, runtimeId, owner } = await fixture();
+    await db.execute(sql`
+      INSERT INTO agents (task_id, runtime_id, role_id, state, agent_config, worktree_path,
+        branch_name, wire_name, instance_index, stop_reason, turn_incarnation_id)
+      SELECT a.task_id, a.runtime_id, a.role_id, 'unknown', a.agent_config, '/w' || n, '',
+        'retired_' || n, 1, 'retired', a.turn_incarnation_id
+      FROM agents a CROSS JOIN generate_series(1, 52) series(n) WHERE a.id = ${owner.agentId}
+    `);
+    const opts = optsFor(runtimeId);
+    await cleanRetiredRuntimeWorkspaces(db, runtimeId, opts);
+    expect(cleanSends()).toHaveLength(50);
+    await cleanRetiredRuntimeWorkspaces(db, runtimeId, opts);
+    expect(cleanSends()).toHaveLength(52);
+    expect(
+      new Set(cleanSends().map(([, c]) => c.type === "CleanWorktree" && c.expectedAgentId)).size,
+    ).toBe(52);
+  });
+});
 
 describe("cleanAgentWorkspace", () => {
   it("preserves a paused retained workspace without consuming cleanup ownership", async () => {

@@ -1,3 +1,4 @@
+import { setInboxRetentionOwner, waitsForRemoval } from "./delivery-owner";
 import { and, asc, eq, inArray, or } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
@@ -125,6 +126,8 @@ export async function failDecisionGroup(
       );
     for (const claim of claims)
       await releaseRoutingClaim(tx, claim.id, "decision_activation_failed");
+    if (live.id !== leader?.id && waitsForRemoval(live))
+      await setInboxRetentionOwner(tx, live.inboxId, live.taskId);
     await tx
       .update(integrationInboxDeliveries)
       .set({

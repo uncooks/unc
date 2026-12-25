@@ -8,6 +8,7 @@ import {
 } from "./runtime-occupancy-sql";
 export { runtimeForkSlotRequirementSql, runtimeCommittedAgentSql } from "./runtime-occupancy-sql";
 import { sql, type SQL } from "drizzle-orm";
+import { noAgentDataRemovalSql } from "@/server/engine/agent-data-removal-state";
 import {
   spawnRequestConversionEligibilitySql,
   spawnRequestRuntimeEligibleSql,
@@ -50,22 +51,11 @@ export function eligibleRuntimeStartDemandSql(input: {
   const effectReady = sql`(e.retry_not_before IS NULL OR e.retry_not_before <= ${timestamptzArg(input.now)})
     AND (e.capacity_waiting_since IS NOT NULL OR e.available_at <= ${timestamptzArg(input.now)})`;
   const ordinaryReady = ready ? sql`AND ${effectReady}` : sql``;
-  // Cleanup-blocked Start still needs a database claim to settle or defer.
-  // Only ready FIFO predecessors must prove teardown before reserving a slot.
-  const requestCleanup = sql`CASE WHEN e.payload ? 'invalidationBinding' THEN
-      a.error_type = 'execution_repo_invalidated' AND a.worktree_path = '' AND a.session_id IS NULL
-      AND (SELECT stop.state = 'succeeded' AND stop.runtime_id = a.runtime_id
-            AND stop.spawn_incarnation_id = a.turn_incarnation_id
-          FROM task_effects stop
-          WHERE stop.task_id = a.task_id AND stop.agent_id = a.id::text
-            AND stop.effect_kind = 'runtime_stop'
-            AND stop.payload->'executionInvalidationCleanup'->>'supersedingExecutionGeneration' = a.execution_generation::text
-          ORDER BY stop.created_at DESC, stop.id DESC LIMIT 1)
-      ELSE true END`;
-  const cleanupReady = ready ? sql`AND ${requestCleanup}` : sql``;
   const forkReady = sql`(f.retry_not_before IS NULL OR f.retry_not_before <= ${timestamptzArg(input.now)})
         AND (f.state = 'waiting_slot' OR f.due_at <= ${timestamptzArg(input.now)} OR f.claim_until > ${timestamptzArg(input.now)})`;
   const projected = (condition: SQL) => (project ? sql`, ${condition}` : sql``);
+  const canStart = (agentId: SQL) => noAgentDataRemovalSql(input.runtimeId, agentId);
+  const removalReady = (agentId: SQL) => (ready ? sql`AND ${canStart(agentId)}` : sql``);
   const unpaused = (agent: SQL) =>
     project ? sql`` : sql`AND ${agentOwnTaskUnpausedSql(agent, sql`s`)}`;
   const forkRequirement = runtimeForkSlotRequirementSql(sql`f`);
@@ -81,7 +71,7 @@ export function eligibleRuntimeStartDemandSql(input: {
   const arms = [
     sql`
     SELECT e.id,a.id,e.demand_at,
-      coalesce(e.demand_order_id,e.id),1,e.effect_kind,NULL::integer${includeReservation(sql`a`)}${projected(effectReady)}
+      coalesce(e.demand_order_id,e.id),1,e.effect_kind,NULL::integer${includeReservation(sql`a`)}${projected(sql`${effectReady} AND ${canStart(sql`a.id`)}`)}
     FROM agents a, LATERAL (SELECT task_id,phase,assess_mode,paused_at FROM task_states WHERE task_id=e.task_id OFFSET 0) s
     WHERE (SELECT true FROM ok_task WHERE id=e.task_id) AND a.id = ${effectAgentIdIntegerSql(sql`e.agent_id`)}
       AND ${runtimeUnsentStartOwnerSql({ effect: sql`e`, agent: sql`a`, state: sql`s` })}
@@ -94,21 +84,23 @@ AND NOT EXISTS (SELECT 1 FROM task_effects provision
           AND provision.state IN ('pending','leased','ambiguous'))
       ${input.includeCommittedReplacements ? sql`` : sql`AND a.process_unconfirmed_at IS NULL`}
       ${ordinaryReady}
+      ${removalReady(sql`a.id`)}
     `,
-    sql`SELECT e.id, a.id, e.demand_at, coalesce(e.demand_order_id, e.id), 1, e.effect_kind, NULL::integer${input.includeProcessReservation ? sql`, false` : sql``}${projected(sql`${effectReady} AND ${requestCleanup}`)}
+    sql`SELECT e.id, a.id, e.demand_at, coalesce(e.demand_order_id, e.id), 1, e.effect_kind, NULL::integer${input.includeProcessReservation ? sql`, false` : sql``}${projected(sql`${effectReady} AND ${canStart(sql`a.id`)}`)}
     FROM agents a
     , LATERAL (SELECT * FROM ok_task WHERE id=e.task_id OFFSET 0) t JOIN task_states s ON s.task_id=t.id
     WHERE a.id = ${effectAgentIdIntegerSql(sql`split_part(e.target, ':', 1)`)} AND a.task_id=e.task_id
       AND a.process_unconfirmed_at IS NULL
       AND ${spawnRequestConversionEligibilitySql({ effect: sql`e`, agent: sql`a`, task: sql`t`, state: sql`s`, now: input.now, ownTaskJoined: true, pauseCheckedByCaller: project })}
-      ${cleanupReady}${project ? sql` AND ((${effectReady}) OR e.target = a.id::text || ':' || a.execution_generation::text)` : sql``}
+      ${project ? sql` AND ((${effectReady}) OR e.target = a.id::text || ':' || a.execution_generation::text)` : sql``}
       AND ${spawnRequestRuntimeEligibleSql({ effect: sql`e`, agent: sql`a`, task: sql`t`, runtimeId: sql`${input.runtimeId}`, now: input.now })}
       AND (SELECT true FROM task_effects wire WHERE wire.agent_id = a.id::text
         AND wire.task_id = e.task_id AND wire.execution_generation = a.execution_generation
         AND wire.effect_kind IN ('runtime_spawn','runtime_wake') AND wire.state IN ('pending','leased','ambiguous') LIMIT 1) IS NOT TRUE
       ${ordinaryReady}
+      ${removalReady(sql`a.id`)}
     `,
-    sql`SELECT f.attempt_id, f.agent_id, f.demand_at, coalesce(f.demand_order_id,f.attempt_id), ${forkRequirement}, 'fork', f.source_agent_id${includeReservation(sql`ft`)}${projected(forkReady)}
+    sql`SELECT f.attempt_id, f.agent_id, f.demand_at, coalesce(f.demand_order_id,f.attempt_id), ${forkRequirement}, 'fork', f.source_agent_id${includeReservation(sql`ft`)}${projected(sql`${forkReady} AND ${canStart(sql`ft.id`)}`)}
     FROM task_states s
     JOIN agents ft ON ft.id=f.agent_id AND ft.task_id=f.task_id
       AND ft.execution_generation=f.generation AND ft.turn_incarnation_id=f.incarnation
@@ -117,6 +109,7 @@ AND NOT EXISTS (SELECT 1 FROM task_effects provision
       ${unpaused(sql`ft`)}
       AND s.phase <> 'closed' AND NOT (s.phase='assess' AND s.assess_mode='dormant')
       ${ready ? sql`AND ${forkReady}` : sql``}
+      ${removalReady(sql`ft.id`)}
       ${forkFeasible ? sql`OFFSET 0` : sql``}
   `,
   ];

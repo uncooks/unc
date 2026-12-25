@@ -18,6 +18,7 @@ import {
 } from "@/server/scheduler/due-work";
 import { registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
 import {
+  AGENT_DATA_REMOVAL_LABEL,
   admissibleDueFrontier,
   createCatalogDriver,
   orderClaimedEffects,
@@ -34,7 +35,7 @@ import {
  * Checkpoints (see `sql-budgets.ts`):
  * - acceptance (`accept-merge`, `accept`, `goalie-accept`): `admission` (the
  *   request's own path through its response, possibly `accepted_pending`), `accepted` (the commit that
- *   accepts the Result), `teardown` (task-closure stop/cleanup/notice work,
+ *   accepts the Result), `teardown` (task-closure stop/removal/notice work,
  *   classified by phase label), `due`, `total`;
  * - mutations (`approve-plan`, `answer-question`, `start-task`): `frame` (the
  *   run's own SendInput, or the coordinator's SpawnAgent), `settled`, `due`, `total`;
@@ -58,7 +59,7 @@ import { join } from "node:path";
 import { buffer } from "node:stream/consumers";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool } from "pg";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { setTestDb } from "@/server/db/client";
 import { withReadConnection } from "@/server/db/read-connection";
 import { handleMcpRequest } from "@/server/mcp/handler";
@@ -80,6 +81,7 @@ import { projectGitRemotes } from "@/server/db/schema";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { resetAuthForTests } from "@/server/auth/auth";
 import {
+  agentDataRemovals,
   agents,
   appRelations,
   artifacts,
@@ -312,9 +314,7 @@ const ACCEPT_OK = { content: [{ type: "text", text: "ok" }] };
  */
 const TEARDOWN_LABELS = new Set<string>([
   "effect:runtime_stop",
-  "effect:worktree_cleanup",
-  "effect:worktree_cleanup/publish",
-  "effect:agent_session_purge",
+  AGENT_DATA_REMOVAL_LABEL,
   "signal:AgentExited",
   // The AgentExited follow-up (validation fail-over, todo release, exit notices).
   "effect:db_repair:runtime_agent_exit",
@@ -364,6 +364,7 @@ const FLOW_LABELS: Record<ProductFlow, Set<string>> = {
   ]),
   "ask-agent": new Set([]),
   assign: new Set([]),
+  "cancel-task": new Set(["effect:memory_stage_discard"]),
 };
 
 /** The Result acceptance: an attempt moves `submitted` → `accepted`. */
@@ -491,6 +492,7 @@ describePostgres("product SQL budgets", () => {
     labelEffects: true,
     labelSignals: true,
     runtimeEffects: true,
+    runtimeRemovals: true,
     // This fake runtime does not implement ConfigureToolchains.
     capabilities: HOST_RUNTIME_CAPABILITIES.filter(
       (capability) => capability !== TOOLCHAINS_CAPABILITY,
@@ -570,7 +572,14 @@ describePostgres("product SQL budgets", () => {
         teardown: isTeardown,
         inputs: spec.inputs,
         record: spec.record,
-        extra: spec.extra,
+        extra: (): Record<string, SqlSlice> => {
+          const queries = h.trace.queries.filter((q) => q.label === AGENT_DATA_REMOVAL_LABEL);
+          const checkouts = h.trace.checkouts.filter((q) => q.label === AGENT_DATA_REMOVAL_LABEL);
+          return {
+            ...spec.extra?.(),
+            ...(queries.length ? { removalService: { queries, checkouts } } : {}),
+          };
+        },
       });
       return { m, response, run };
     });
@@ -637,15 +646,9 @@ describePostgres("product SQL budgets", () => {
       expect(lookups[0]?.transaction).toBe(write.transaction);
       expect(wakeups[0]?.transaction).toBe(write.transaction);
     }
-    expect(sqlCounts(teardown.queries)).toMatchObject({
-      // Exact Exited pause-owner prefix, fresh terminal-owner settlement and repair rechecks.
-      // The ordinary exit's loss decision reads are in the same receipt transaction.
-      // Lazy-only publication does not issue the task due-work lock/update pair.
-      // The exact-exit receipt scans once for stops it can settle.
-      statements: 123 + extra,
-      transactions: 10,
-      rollbacks: 0,
-    });
+    expect(
+      sqlCounts(teardown.queries.filter((q) => q.label !== AGENT_DATA_REMOVAL_LABEL)),
+    ).toMatchObject({ statements: 92 + extra, transactions: 7, rollbacks: 0 });
     return extra;
   }
 
@@ -748,21 +751,19 @@ describePostgres("product SQL budgets", () => {
     const caps = total.queries.filter((q) =>
       /SELECT set_config\('lock_timeout',\s*CASE/.test(q.sql),
     );
-    // Each validator's exit settles at the closed owner's frozen generation:
-    // four fenced statements per validator.
-    // The Git stop owner checks the live lease and physical send under one authority gate.
+    // The service pass and each send or re-arm have their own authority gate.
     const capPins: Record<ProductFlow, number> = {
-      "accept-merge": 19,
-      "accept-merge-memories": 19,
-      "accept-merge-memories-200": 19,
-      "accept-merge-updates-16": 19,
-      "accept-merge-updates-200": 19,
-      accept: 19,
-      "accept-sets-1": 19,
-      "accept-sets-3": 35,
-      "accept-no-round": 3,
-      // The child's closed notice: its admission and the goalie's wake.
-      "goalie-accept": 8,
+      "accept-merge": 20,
+      "accept-merge-memories": 20,
+      "accept-merge-memories-200": 20,
+      "accept-merge-updates-16": 20,
+      "accept-merge-updates-200": 20,
+      accept: 20,
+      "accept-sets-1": 20,
+      "accept-sets-3": 32,
+      "accept-no-round": 2,
+      "goalie-accept": 10,
+      "cancel-task": 2,
       "approve-plan": 2,
       "answer-question": 2,
       // The spawned agent's MCP delivery adds one reachability-fenced transaction.
@@ -806,10 +807,13 @@ describePostgres("product SQL budgets", () => {
         for (const query of service) serviceWakeups.add(query);
       }
     }
-    // Acceptance arms normal work and service cleanup in one owner transaction;
+    // Closure arms normal work and service removal in one owner transaction;
     // replay and other product mutations have no mixed-lane surcharge.
     expect(serviceWakeups.size, `${m.flow}/${m.run}: mixed-lane upserts`).toBe(
-      !replay && (m.flow.startsWith("accept") || m.flow === "goalie-accept") ? 1 : 0,
+      !replay &&
+        (m.flow.startsWith("accept") || m.flow === "goalie-accept" || m.flow === "cancel-task")
+        ? 1
+        : 0,
     );
     console.info(
       "PRODUCT_SERVICE_WAKEUPS",
@@ -864,8 +868,9 @@ describePostgres("product SQL budgets", () => {
     if (m.flow === "goalie-accept") assertGoalieFence(m);
     if (m.flow === "start-task" && m.run !== "replay")
       assertFirstStartOwners(m, firstStartActorLocks, firstStart);
-    // Every product publication joins its commit's group: none opens one outside a transaction.
-    expect(m.publication.lazyInserts, `${m.flow}/${m.run}: lazy publication groups`).toBe(0);
+    // Cancel publishes its list and card notices after the terminal writer returns.
+    const lazy = m.flow === "cancel-task" && !replay ? 2 : 0;
+    expect(m.publication.lazyInserts, `${m.flow}/${m.run}: lazy publication groups`).toBe(lazy);
   }
 
   function assertFirstStartOwners(
@@ -1035,8 +1040,9 @@ describePostgres("product SQL budgets", () => {
     // +1 slack: the idle signal's unclaimed-input check races the spawn drain's
     // claim; checking first costs it one no-op drain preflight (`select agents`).
     // +2 statements: transaction-local JIT disable at runtime-lock admission.
+    const warmBudget = must(SQL_BUDGETS.product["start-task"].warm?.toSettled, "warm Start budget");
     expect(integratedWarm.statements, "integrated warm first-start").toBeLessThanOrEqual(
-      282 + extra + actorLockExtra + redRearmExtra,
+      warmBudget.statements + extra + actorLockExtra + redRearmExtra,
     );
     expect(integratedWarm.checkouts, "integrated warm first-start").toBeLessThanOrEqual(66);
     console.info(
@@ -1195,7 +1201,7 @@ describePostgres("product SQL budgets", () => {
     const labels = new Set(must(m.buckets.total, "total").queries.map((q) => q.label ?? "-"));
     expect(
       [...labels].filter(
-        (l) => /^(effect|signal):/.test(l) && !allowed.has(l) && !TEARDOWN_LABELS.has(l),
+        (l) => /^(effect|signal|service):/.test(l) && !allowed.has(l) && !TEARDOWN_LABELS.has(l),
       ),
       `${m.flow}/${m.run}: unclassified background work`,
     ).toEqual([]);
@@ -1215,6 +1221,13 @@ describePostgres("product SQL budgets", () => {
           .select({ n })
           .from(events)
           .where(and(inArray(events.taskId, taskIds), sql`${events.eventType} <> 'McpToolCall'`)),
+      ),
+      removals: await count(
+        h.observer
+          .select({ n })
+          .from(agentDataRemovals)
+          .innerJoin(agents, eq(agents.id, agentDataRemovals.agentId))
+          .where(inArray(agents.taskId, taskIds)),
       ),
       mcpToolCalls: await count(
         h.observer
@@ -1736,8 +1749,8 @@ describePostgres("product SQL budgets", () => {
         (SELECT status FROM validation_rounds WHERE id = ${f.roundId ?? null}) AS round,
         (SELECT notice_sent_at IS NOT NULL FROM validation_rounds WHERE id = ${f.roundId ?? null})
           AS notice_sent,
-        (SELECT count(*)::integer FROM task_effects e
-           WHERE e.task_id = r.task_id AND e.last_error = ${DREAM_WAIT}) AS dream_held,
+        (SELECT count(*)::integer FROM agent_data_removals d JOIN agents g ON g.id = d.agent_id
+           WHERE g.task_id = r.task_id) AS removals_pending,
         (SELECT json_build_object('status', status, 'decision', decision_status)
            FROM validation_findings WHERE id = ${f.findingId ?? null}) AS finding,
         (SELECT json_agg(state) FROM document_proposals WHERE task_id = r.task_id) AS proposals,
@@ -1847,7 +1860,6 @@ describePostgres("product SQL budgets", () => {
   /* ── acceptance runs ── */
 
   /** Effects a coordinator review dream hold parks (`holdTeardownForClosureReviewDream`). */
-  const DREAM_WAIT = "waiting for the coordinator review dream";
   /** Staged memories of the report-only `accept-merge-memories` variant. */
   const ACCEPT_MERGE_MEMORIES = 10;
   /** Shared memories each of those links to. */
@@ -1910,14 +1922,113 @@ describePostgres("product SQL budgets", () => {
     return { afterDrainStep, consumedDeliveries: () => consumed };
   }
 
+  async function assertTerminalRemovals(
+    m: Measurement,
+    run: OpenRun,
+    taskId: string,
+    command: "RemoveCheckout" | "RemoveAgent",
+  ): Promise<void> {
+    const owners = await h.observer
+      .select({
+        id: agents.id,
+        worktreePath: agents.worktreePath,
+        turnIncarnationId: agents.turnIncarnationId,
+      })
+      .from(agents)
+      .where(and(eq(agents.taskId, taskId), isNotNull(agents.runtimeId)))
+      .orderBy(agents.id);
+    expect(owners.length).toBeGreaterThan(0);
+    expect(owners).toMatchObject(
+      owners.map(({ id }) => ({ id, worktreePath: "", turnIncarnationId: null })),
+    );
+    const ownerIds = owners.map(({ id }) => id);
+    const frames = h.runFrames(run);
+    const removals = frames.filter(
+      (frame) => frame.type === "RemoveCheckout" || frame.type === "RemoveAgent",
+    );
+    expect(removals.map((frame) => Number(frame.agentId)).sort((a, b) => a - b)).toEqual(ownerIds);
+    expect(removals.map((frame) => frame.type)).toEqual(ownerIds.map(() => command));
+    expect(removals.map((frame) => frame.sqlPhase)).toEqual(
+      ownerIds.map(() => AGENT_DATA_REMOVAL_LABEL),
+    );
+    expect(
+      frames.filter(
+        (frame) => frame.type === "StopAgent" && frame.command.reason === "task terminal",
+      ),
+    ).toEqual([]);
+    const isRemovalRequest = (q: SqlQuery) =>
+      /^INSERT INTO "agent_data_removals" /i.test(q.sql.trim());
+    const enqueue = h.commitMarkOf(
+      isRemovalRequest,
+      "the terminal writer commits one batched removal request",
+    );
+    expect(
+      must(m.buckets.total, "terminal total")
+        .queries.filter(isRemovalRequest)
+        .map((q) => q.rowCount),
+    ).toEqual([ownerIds.length]);
+    const service = must(m.buckets.teardown, "terminal teardown").queries.filter(
+      (q) => q.label === AGENT_DATA_REMOVAL_LABEL,
+    );
+    const sends = service.filter(
+      (q) =>
+        q.sql.startsWith('update "agent_data_removals" set "retry_at"') &&
+        q.sql.includes('"attempted_at" ='),
+    );
+    expect(sends).toHaveLength(ownerIds.length);
+    const deletes = service.filter((q) => q.sql.startsWith('delete from "agent_data_removals"'));
+    expect(deletes.map((q) => q.rowCount)).toEqual(ownerIds.map(() => 1));
+    expect(deletes.every((q) => q.transaction !== null)).toBe(true);
+    const waiterWakes = service.filter((q) =>
+      /^update "(integration_inbox_deliveries|task_handoffs)" set/.test(q.sql),
+    );
+    expect(waiterWakes.map((q) => q.sql.split(" ")[1])).toEqual([
+      '"integration_inbox_deliveries"',
+      '"task_handoffs"',
+    ]);
+    expect(waiterWakes[0]?.transaction).toBe(waiterWakes[1]?.transaction);
+    expect(deletes.some((q) => q.transaction === waiterWakes[0]?.transaction)).toBe(true);
+
+    for (const frame of removals) {
+      expect(enqueue.queries).toBeLessThan(frame.mark.queries);
+      const fence = must(
+        service.find(
+          (q) =>
+            q.sql.startsWith('select "id" from "agent_data_removals" where') &&
+            Number(q.parameters?.[2]) === Number(frame.agentId),
+        ),
+        "each wire command locks its exact removal row",
+      );
+      expect(fence.transaction).not.toBeNull();
+      const tx = service.filter((q) => q.transaction === fence.transaction);
+      const beforeSend = tx.filter((q) => (q.completedAt ?? Infinity) <= frame.sentAt);
+      expect(beforeSend.map((q) => q.sql)).toEqual(
+        expect.arrayContaining([
+          expect.stringMatching(/from "runtime_authority_gates".*for share/),
+          expect.stringMatching(/from "agent_data_removals".*for update/),
+          expect.stringMatching(
+            /from "scheduler_service_wakeups".*"lease_token".*for (?:share|update)/,
+          ),
+        ]),
+      );
+      expect(beforeSend.some((q) => sends.includes(q))).toBe(true);
+      expect(must(tx.at(-1), "socket fence commit")).toMatchObject({ kind: "commit" });
+      expect(must(tx.at(-1), "socket fence commit").issuedAt).toBeGreaterThanOrEqual(frame.sentAt);
+    }
+    expect(
+      await h.observer
+        .select({ id: agentDataRemovals.id })
+        .from(agentDataRemovals)
+        .where(inArray(agentDataRemovals.agentId, ownerIds)),
+    ).toEqual([]);
+  }
+
   async function acceptRun(
     flow: AcceptanceFlow,
     run: ProductRun,
     f: AcceptFixture,
     invoke: () => Promise<unknown>,
-    terminalStopOrder: "ack-first" | "exit-first" = "ack-first",
   ) {
-    f.fixture.peer.terminalStopOrder = terminalStopOrder;
     let from: SqlMark | null = null;
     // Result memory application, wherever its effect run lands (a subset of `accepted`).
     const memoryApply = (): SqlSlice => {
@@ -2055,52 +2166,7 @@ describePostgres("product SQL budgets", () => {
         roundNoticeSentAt: expect.any(Date) as unknown,
       });
     }
-    // The frame must land inside the exact owner's socket authority transaction.
-    const stops = h
-      .runFrames(measured)
-      .filter((frame) => frame.type === "StopAgent" && frame.command.reason === "task terminal");
-    if (run !== "replay") expect(stops.length).toBeGreaterThan(0);
-    const terminalActions = Map.groupBy(f.fixture.peer.terminalStopActions, (a) => a.commandId);
-    expect(terminalActions.size, "ordered every terminal cleanup stop").toBe(stops.length);
-    for (const actions of terminalActions.values())
-      expect(actions.map((a) => a.stage)).toEqual(
-        terminalStopOrder === "ack-first"
-          ? ["ack", "effect-completed", "exit", "exit-completed"]
-          : ["exit", "exit-completed", "ack"],
-      );
-    const tail = must(m.buckets.teardown, "terminal teardown").queries;
-    for (const frame of stops) {
-      const leases = tail.filter(
-        (q) =>
-          isSendLeaseExtension(q) &&
-          q.label === "effect:worktree_cleanup" &&
-          (q.completedAt ?? Infinity) <= frame.sentAt &&
-          tail.some(
-            (commit) =>
-              commit.transaction === q.transaction &&
-              commit.kind === "commit" &&
-              commit.issuedAt >= frame.sentAt,
-          ),
-      );
-      expect(leases).toHaveLength(1);
-      const tx = must(leases[0], "fenced socket send").transaction;
-      const reads = tail
-        .filter((q) => q.transaction === tx && (q.completedAt ?? Infinity) <= frame.sentAt)
-        .map((q) => q.sql);
-      expect(reads).toEqual(
-        expect.arrayContaining([
-          expect.stringMatching(/from "runtime_authority_gates".*for share/),
-          expect.stringMatching(/from "tasks".*for no key update/),
-          expect.stringMatching(
-            /from "task_states" (?!.* join ).*for update$|for update of "task_states"/i,
-          ),
-          expect.stringMatching(
-            /from "agents".*"execution_generation".*"turn_incarnation_id".*"worktree_path".*for share/,
-          ),
-          expect.stringMatching(/from "task_effects".*"lease_token".*for update/),
-        ]),
-      );
-    }
+    await assertTerminalRemovals(m, measured, f.fixture.scaffold.taskId, "RemoveCheckout");
     assertClassified(m);
     if (f.merge) {
       // A local provider_merge_unresolved continuation is not an external failure.
@@ -2166,7 +2232,7 @@ describePostgres("product SQL budgets", () => {
     round: "cancelled",
     notice_sent: true,
     settlement_notices: null,
-    dream_held: 0,
+    removals_pending: 0,
   };
 
   const ACCEPT_CASES: [AcceptanceFlow, AcceptCase][] = [
@@ -2315,7 +2381,7 @@ describePostgres("product SQL budgets", () => {
           round: null,
           notice_sent: null,
           settlement_notices: null,
-          dream_held: 0,
+          removals_pending: 0,
         },
       },
     ],
@@ -2706,32 +2772,54 @@ describePostgres("product SQL budgets", () => {
       goalie ? 2 : 0,
     );
     const due = must(m.buckets.due, "acceptance due owner").queries;
-    const small = goalie || noRound;
-    // The goalie's wake for its child's closed notice decides pause applicability in-transaction.
+    // A round's review dream checks pause authority at quiescence and on both
+    // state signals. The goalie's child notice uses its own wake transaction.
     const closedNoticeWake = goalie ? 4 : 0;
-    expect(due.filter(policy)).toHaveLength((small ? 3 : 8) + closedNoticeWake);
-    expect(due.filter((q) => policy(q) && q.transaction === null)).toHaveLength(small ? 2 : 4);
+    expect(due.filter(policy)).toHaveLength(noRound ? 0 : (goalie ? 3 : 5) + closedNoticeWake);
+    expect(due.filter((q) => policy(q) && q.transaction === null)).toHaveLength(noRound ? 0 : 2);
     expect(due.filter((q) => q.sql.startsWith("WITH RECURSIVE applicable"))).toHaveLength(
-      small ? 2 : 4,
+      noRound ? 0 : 2,
     );
     const duePolicy = due.filter(policy);
-    expect(duePolicy.filter((q) => q.label === "due:task-quiescence")).toHaveLength(small ? 3 : 6);
+    expect(duePolicy.filter((q) => q.label === "due:task-quiescence")).toHaveLength(
+      noRound ? 0 : 3,
+    );
     expect(duePolicy.filter((q) => q.label === "delivery:child-status-wake")).toHaveLength(
       closedNoticeWake,
     );
     expect(duePolicy.filter((q) => q.label === "signal:AgentStateChanged")).toHaveLength(
-      small ? 0 : 2,
+      goalie || noRound ? 0 : 2,
     );
     const tail = must(m.buckets.teardown, "acceptance terminal owner").queries;
     const probes = (label: string) => tail.filter((q) => q.label === label && policy(q));
-    // A closed owner's teardown owns its validator stops at their frozen
-    // generation: the stop skips the pause read and each validator's exit makes
-    // its two policy decisions in the exit transaction.
     expect(probes("effect:runtime_stop")).toHaveLength(0);
-    expect(probes("effect:worktree_cleanup")).toHaveLength(small ? 0 : 3);
-    expect(probes("effect:db_repair:runtime_agent_exit")).toHaveLength(2);
-    expect(probes("signal:AgentExited")).toHaveLength(1 + 2 * (small ? 0 : validators));
-    expect(tail.filter((q) => policy(q) && q.transaction === null)).toHaveLength(1);
+    expect(probes(AGENT_DATA_REMOVAL_LABEL)).toHaveLength(goalie || noRound ? 0 : 3);
+    expect(probes("effect:db_repair:runtime_agent_exit")).toHaveLength(goalie ? 2 : 0);
+    expect(probes("signal:AgentExited")).toHaveLength(goalie ? 1 : validators);
+    expect(tail.filter((q) => policy(q) && q.transaction === null)).toHaveLength(goalie ? 1 : 0);
+  }
+
+  /**
+   * Two removal acknowledgements can close under one publication group or
+   * split it. A split costs exactly one additional marker, eight statements
+   * and one checkout, but no transaction. It is independent of recycle order.
+   */
+  function assertRemovalServiceCost(m: Measurement): number {
+    const service = must(m.buckets.removalService, "agent data removal service");
+    const merge = m.flow.startsWith("accept-merge");
+    const threeValidators = m.flow === "accept-sets-3";
+    const baseMarkers = threeValidators ? 5 : 3;
+    const markers = service.queries.filter((q) =>
+      q.sql.startsWith('insert into "replica_publication_recoveries"'),
+    ).length;
+    const split = markers - baseMarkers;
+    expect([0, 1]).toContain(split);
+    expect(sqlCounts(service.queries, service.checkouts)).toMatchObject({
+      statements: (threeValidators ? 397 : merge ? 293 : 288) + 8 * split,
+      transactions: threeValidators ? 33 : 25,
+      checkouts: (threeValidators ? 124 : merge ? 106 : 101) + split,
+    });
+    return split;
   }
 
   /** Bounded pause authority is owned work, never an idle-poll exemption. */
@@ -2757,7 +2845,7 @@ describePostgres("product SQL budgets", () => {
       ).length,
       states: quiescence.filter((q) => q.sql.startsWith('select "task_id" from "task_states"'))
         .length,
-    }).toEqual({ discovery: 4, applicability: 6, tasks: 2, states: 2 });
+    }).toEqual({ discovery: 2, applicability: 3, tasks: 1, states: 1 });
     const signals = due.filter((q) => q.label === "signal:AgentStateChanged");
     // The two receipts reuse their locked task/state/agent rows in the pause
     // savepoint. Pause-stop and applicability reads still run for each signal.
@@ -2775,12 +2863,11 @@ describePostgres("product SQL budgets", () => {
     const probes = (label: string) => teardown.filter((q) => q.label === label && paused(q)).length;
     expect({
       recycle: probes("effect:runtime_stop"),
-      cleanupAndInput: probes("effect:worktree_cleanup"),
+      removal: probes(AGENT_DATA_REMOVAL_LABEL),
       exitRepair: probes("effect:db_repair:runtime_agent_exit"),
       exit: probes("signal:AgentExited"),
-      // Each of the three validators' exits makes its two policy decisions at the
-      // closed owner's frozen generation; their superseded stops read none.
-    }).toEqual({ recycle: 0, cleanupAndInput: 3, exitRepair: 2, exit: 7 });
+      // Each recycled validator retains its exit receipt and its pause check.
+    }).toEqual({ recycle: 0, removal: 3, exitRepair: 0, exit: 3 });
   }
 
   function assertTerminalValidatorRecycles(f: AcceptFixture, exitFirst: number) {
@@ -2788,11 +2875,7 @@ describePostgres("product SQL budgets", () => {
     const ids = [...new Set(peer.validatorRecycleActions.map((a) => a.commandId))];
     expect(ids).toHaveLength(3);
     expect(new Set(ids)).toEqual(
-      new Set(
-        peer.commands
-          .filter((c) => c.type === "StopAgent" && c.command.keepWorktree === true)
-          .map((c) => c.commandId),
-      ),
+      new Set(peer.commands.filter((c) => c.type === "StopAgent").map((c) => c.commandId)),
     );
     for (const [index, id] of ids.entries())
       expect(
@@ -2836,7 +2919,7 @@ describePostgres("product SQL budgets", () => {
       const f = await plainAcceptFixture({ round: true, sets: 3 });
       f.fixture.peer.validatorRecycleOrder = recycleOrder;
       const invoke = reviewResult(f, "accept", ulid());
-      const { m } = await acceptRun("accept-sets-3", "warm", f, invoke, "ack-first");
+      const { m } = await acceptRun("accept-sets-3", "warm", f, invoke);
       assertBudgets(m, { teardown: true });
       assertTerminalPauseAuthority(m);
       assertTerminalValidatorRecycles(f, recycleOrder === "ack-first" ? 0 : 1);
@@ -2844,114 +2927,26 @@ describePostgres("product SQL budgets", () => {
       expect(signalRecycleConfirmations(m)).toBe(0);
       const due = must(m.buckets.due, "terminal due");
       expect(sqlCounts(due.queries, due.checkouts)).toMatchObject({
-        // Required slot-release publication and its postcommit wake add 4 statements / 1 transaction.
-        // Two quiescence scope fences; signals reuse their locked pause-owner rows.
-        // Unchanged notification conditions use an unlocked snapshot with no mutation transaction.
-        // The wake reads occupancy against the default ceiling: +1 statement.
-        // The status-refresh owner lock also witnesses the pending leaf.
-        statements: 330,
-        transactions: 39,
+        statements: 265,
+        transactions: 30,
         savepoints: 4,
         releases: 4,
-        checkouts: 103,
+        checkouts: 76,
       });
       const total = must(m.buckets.total, "terminal total");
+      const split = assertRemovalServiceCost(m);
       expect(sqlCounts(total.queries, total.checkouts)).toMatchObject({
-        // Review privacy shares the pre-replay access read.
-        // Required durable release/wake work adds 9 statements / 2 transactions.
-        // Mixed normal/service demand contributes one additional lane upsert.
-        // The pending-worker-dream check is part of the gate-facts read.
-        // Default-ceiling occupancy reads (null maxAgents is 128): +2 statements.
-        // Each validator's exit settles at the closed owner's frozen generation:
-        // +24 statements (four gate-capped) / +5 transactions / +4 savepoints.
-        // Status-refresh discovery shares the task-lock checkout.
-        // Exact prior-exit, retirement-witness and pass-capture reads: +3 in teardown.
-        // The close retires the task's ambiguous runtime inputs: +1 statement.
-        // Direct Accept binds under the exact task lock and projects the round per discovery.
-        // Pinned request retirement reuses the close lock and stamps settlement in the UPDATE.
-        // Four lazy-only publications skip their due-work lock/update pairs.
-        // The coordinator exit scans once for exact stop candidates.
-        statements: 1154,
-        transactions: 97,
-        savepoints: 19,
-        releases: 19,
-        checkouts: 318,
+        statements: 1041 + 8 * split,
+        transactions: 86,
+        savepoints: 11,
+        releases: 11,
+        checkouts: 267 + split,
       });
       finals.push(unscopedPublicationFinals(m).length);
     }
     // No recycle confirmation publishes a frame, so no finalization moves into due.
     expect(finals[1]).toBe(must(finals[0], "ACK-first finalizations"));
   }, 120_000);
-
-  it.each(["ack-first", "exit-first"] as const)(
-    "measures the explicit terminal coordinator %s order against its baseline",
-    async (order) => {
-      const f = await plainAcceptFixture({ round: true, sets: 3 });
-      // Isolate coordinator teardown ordering from the independently covered
-      // validator recycle confirmation race and its publication finalization.
-      f.fixture.peer.validatorRecycleOrder = "ack-first";
-      const invoke = reviewResult(f, "accept", ulid());
-      const { m } = await acceptRun("accept-sets-3", "warm", f, invoke, order);
-      const audit = process.env.UNC_SQL_BUDGET_AUDIT;
-      if (audit)
-        writeFileSync(
-          `${audit}.terminal-${order}.json`,
-          readFileSync(`${audit}.accept-sets-3.warm.json`),
-        );
-      assertBudgets(m, { teardown: true });
-      const total = must(m.buckets.total, "terminal total");
-      const due = must(m.buckets.due, "terminal due");
-      const signalConfirmations = signalRecycleConfirmations(m);
-      // The signal confirmation reuses its locked owner prefix. Keep all SQL
-      // counted while matching the complete combination of legal stop orders.
-      expect(sqlCounts(total.queries, total.checkouts)).toMatchObject({
-        // Empty cutover and runtime inventory polls remain in the idle bucket.
-        // 35 gate controls, less two card/due-work statements coalesced by
-        // root finalization. Each presentation-mutation card cursor publishes
-        // its entity frame: a capture in the writer plus a recovery-marker
-        // transaction.
-        // Durable runtime-slot release/wake costs: 9 statements (11 exit-first) / 2 transactions.
-        // The closed total includes the exact bounded pause-authority families below.
-        // Mixed normal/service demand contributes one additional lane upsert.
-        // The pending-worker-dream check is part of the gate-facts read.
-        // Default-ceiling occupancy reads (null maxAgents is 128): +2 statements.
-        // Each validator's exit settles at the closed owner's frozen generation:
-        // +24 statements (four gate-capped) / +5 transactions / +4 savepoints.
-        // Status-refresh discovery shares the task-lock checkout in either order.
-        // Exact prior-exit, retirement-witness and pass-capture reads: +3 in teardown.
-        // The close retires the task's ambiguous runtime inputs: +1 statement.
-        // Direct Accept binds under its exact task lock in either stop order.
-        // Lazy-only publications omit four due-work pairs for ACK-first and three for exit-first.
-        // Both exit orders scan once for exact stop candidates.
-        statements: order === "ack-first" ? 1154 : 1160,
-        transactions: 97,
-        savepoints: 19,
-        releases: 19,
-        checkouts: 318,
-      });
-      expect(sqlCounts(due.queries, due.checkouts)).toMatchObject({
-        // One required postcommit slot wake adds 4 statements / 1 transaction,
-        // plus its occupancy read against the default ceiling.
-        // The status-refresh owner lock also witnesses the pending leaf.
-        statements: 330,
-        transactions: 39,
-        savepoints: 4,
-        releases: 4,
-        checkouts: 103,
-      });
-      expect(signalConfirmations).toBe(0);
-      assertTerminalPauseAuthority(m);
-      assertTerminalValidatorRecycles(f, 0);
-      // Closure cleanup stops the coordinator and each validator at its frozen
-      // generation, every stop in the requested order.
-      const stops = Map.groupBy(f.fixture.peer.terminalStopActions, (a) => a.commandId);
-      expect(stops.size).toBe(4);
-      console.log(
-        `TERMINAL_ORDER_PROOF ${JSON.stringify({ order, signalConfirmations, total: sqlCounts(total.queries, total.checkouts), actions: f.fixture.peer.terminalStopActions })}`,
-      );
-    },
-    120_000,
-  );
 
   it.each([
     ["accept", "ack-first", "cold/warm", ["cold", "warm"]],
@@ -3023,11 +3018,9 @@ describePostgres("product SQL budgets", () => {
         // reuse their locked owner facts. Refresh discovery shares its lock query.
         const cold = run === "cold";
         expect(sqlCounts(due.queries, due.checkouts)).toMatchObject({
-          // Direct cancellation retires the round's unleased obsolete-repair demand.
-          // Merge settlement publishes a lazy slice without arming due work.
-          statements: merging ? 537 : 328,
-          transactions: merging ? 56 : 39,
-          checkouts: merging ? 130 : 101,
+          statements: merging ? 472 : 263,
+          transactions: merging ? 47 : 30,
+          checkouts: merging ? 103 : 74,
           savepoints: merging ? 5 : 4,
           releases: merging ? 5 : 4,
           rollbacks: 0,
@@ -3056,7 +3049,7 @@ describePostgres("product SQL budgets", () => {
         // Superseded by the closed owner's teardown: the generation stays frozen.
         expect(owner).toMatchObject({
           executionGeneration: exactStop.executionGeneration,
-          turnIncarnationId: exactStop.spawnIncarnationId,
+          turnIncarnationId: null,
           state: "unknown",
           pid: null,
           validatorRecycleStopConfirmedAt: null,
@@ -3117,15 +3110,6 @@ describePostgres("product SQL budgets", () => {
               JSON.stringify(e.payload).includes("runtime_agent_exit"),
           ),
         ).toHaveLength(0);
-        // Closure cleanup removes both worktrees, the validator's at its frozen generation.
-        expect(
-          effects
-            .filter((e) => e.effectKind === "worktree_cleanup")
-            .map((e) => ({ state: e.state, lastError: e.lastError })),
-        ).toEqual([
-          { state: "succeeded", lastError: null },
-          { state: "succeeded", lastError: null },
-        ]);
         expect(response).toMatchObject({
           commandOutcome: {
             replayed: false,
@@ -3148,18 +3132,13 @@ describePostgres("product SQL budgets", () => {
           `VALIDATOR_ORDER_PROOF ${JSON.stringify({ flow, run, order, total: sqlCounts(total.queries, total.checkouts), due: sqlCounts(due.queries, due.checkouts), actions })}`,
         );
         if (merging) assertBudgets(m, { teardown: true });
+        const split = assertRemovalServiceCost(m);
         expect(sqlCounts(total.queries, total.checkouts)).toMatchObject({
-          // Three owner-locked loss-decision reads on the ordinary coordinator exit.
-          // The close retires the task's ambiguous runtime inputs: +1 statement.
-          // The merge's memory graph refresh scans the project for short chunks
-          // in its own statement: +1 statement and checkout.
-          // Lazy-only publications omit four due-work pairs for merge and two for plain accept.
-          // One exit stop scan in either flow; merge also fences both provider sends.
-          statements: merging ? (cold ? 1337 : 1330) : cold ? 871 : 864,
-          transactions: merging ? (cold ? 110 : 109) : cold ? 74 : 73,
-          checkouts: merging ? (cold ? 336 : 334) : cold ? 244 : 242,
-          savepoints: merging ? 12 : 11,
-          releases: merging ? 12 : 11,
+          statements: (merging ? (cold ? 1251 : 1244) : cold ? 783 : 776) + 8 * split,
+          transactions: merging ? (cold ? 103 : 102) : cold ? 67 : 66,
+          checkouts: (merging ? (cold ? 298 : 296) : cold ? 206 : 204) + split,
+          savepoints: merging ? 8 : 7,
+          releases: merging ? 8 : 7,
           rollbacks: 0,
         });
       }
@@ -3425,6 +3404,83 @@ describePostgres("product SQL budgets", () => {
     return must(row, "goalie accept state");
   }
 
+  it("cancel-task commits removal before the ACK and replays without another command", async () => {
+    const f = await h.createLiveTask(await freshAccount());
+    const { taskId, projectId, coordinator } = f.scaffold;
+    const worktreePath = "/tmp/cancel-task-checkout";
+    await h.observer.update(agents).set({ worktreePath }).where(eq(agents.id, coordinator.id));
+    const input = {
+      projectId,
+      id: taskId,
+      commandId: ulid(),
+      action: { kind: "abandon", ownerKind: "task", ownerId: null } as const,
+    };
+    const invoke = () =>
+      trpc(f, (caller) => {
+        h.markProcedureEntry();
+        return caller.task.updateStatus(input);
+      });
+    const requested = Promise.withResolvers<undefined>();
+    f.peer.hold = (command) => {
+      if (command.type !== "RemoveCheckout") return false;
+      requested.resolve(undefined);
+      return true;
+    };
+    const scope = h.scopeOf(f);
+    const fresh = measure({
+      flow: "cancel-task",
+      run: "warm",
+      fixture: f,
+      scope,
+      invoke,
+      cut: responseCut,
+    });
+    try {
+      await Promise.race([
+        requested.promise,
+        fresh.then(() => {
+          throw new Error("cancel did not send its checkout removal");
+        }),
+      ]);
+      await h.waitForSqlPoolIdle();
+      const pending = await h.observer
+        .select({
+          worktreePath: agents.worktreePath,
+          attemptedAt: agentDataRemovals.attemptedAt,
+          scope: agentDataRemovals.scope,
+        })
+        .from(agentDataRemovals)
+        .innerJoin(agents, eq(agents.id, agentDataRemovals.agentId))
+        .where(eq(agents.id, coordinator.id));
+      expect(pending).toEqual([
+        { worktreePath, scope: "checkout", attemptedAt: expect.any(Date) as unknown },
+      ]);
+    } finally {
+      f.peer.hold = null;
+      for (const id of f.peer.held) f.peer.ack(id);
+      await fresh.catch(() => undefined);
+    }
+    const { m, response, run } = await fresh;
+    expect(response.outcome).toBe("abandoned");
+    await assertTerminalRemovals(m, run, taskId, "RemoveCheckout");
+    assertClassified(m);
+    assertBudgets(m, { teardown: true });
+
+    const counts = await rowCounts([taskId]);
+    const replay = await measure({
+      flow: "cancel-task",
+      run: "replay",
+      fixture: f,
+      scope,
+      invoke,
+      cut: responseCut,
+    });
+    expect(replay.response.outcome).toBe("abandoned");
+    expect(runCommandTypes(replay.run)).toEqual([]);
+    expect(await rowCounts([taskId])).toEqual(counts);
+    assertBudgets(replay.m);
+  }, 120_000);
+
   it("goalie-accept: cold, warm and replay", async () => {
     for (const run of ["cold", "warm"] as const) {
       const g = await goalieAcceptFixture();
@@ -3432,7 +3488,11 @@ describePostgres("product SQL budgets", () => {
       const requestId = `goalie-accept-${ulid()}`;
       const invoke = () => h.callMcpTool(g.token, "accept", { ref: g.attemptRef }, requestId);
       const taskIds = [g.fixture.scaffold.taskId, g.childId];
-      const { m, response } = await measure({
+      const {
+        m,
+        response,
+        run: measured,
+      } = await measure({
         flow: "goalie-accept",
         run,
         fixture: g.fixture,
@@ -3453,6 +3513,7 @@ describePostgres("product SQL budgets", () => {
           }),
       });
       assertClassified(m);
+      await assertTerminalRemovals(m, measured, g.childId, "RemoveCheckout");
       expect(response.result, JSON.stringify(response)).toMatchObject(ACCEPT_OK);
       // The child's Result is accepted, the child closed and its coordinator
       // stopped; the goal coordinator took the child's closed notice.
@@ -4361,6 +4422,76 @@ describePostgres("product SQL budgets", () => {
     ["answer-question", answerQuestionFixture],
   ];
 
+  async function withOrderedStart<T>(
+    f: MutationFixture,
+    spawnFirst: boolean,
+    start: () => Promise<T>,
+  ) {
+    const peer = f.fixture.peer;
+    const responder = must(peer.responders.get("SpawnAgent"), "default SpawnAgent responder");
+    const emitReceipts = must(responder.after, "default Spawned receipts");
+    const emitted = Promise.withResolvers<() => undefined>();
+    const processed = Promise.withResolvers<undefined>();
+    let agentId: string | undefined;
+    let settlement: string | undefined;
+    const priorSignal = afterRuntimeSignal;
+    afterRuntimeSignal = async (signal) => {
+      await priorSignal?.(signal);
+      if (signal.type === "AgentSpawned" && signal.agentId === agentId)
+        processed.resolve(undefined);
+    };
+    peer.responders.set("SpawnAgent", {
+      ...responder,
+      after(command, runtime) {
+        agentId = String(command.agentId);
+        if (spawnFirst) {
+          const identity = {
+            agentId,
+            executionGeneration: command.executionGeneration,
+            spawnIncarnationId: command.spawnIncarnationId,
+            turnEpoch: 0,
+          };
+          runtime.ordered({ type: "AgentSpawned", ...identity, pid: 4242 });
+          emitted.resolve(() => undefined);
+        } else {
+          emitted.resolve(() => {
+            emitReceipts(command, runtime);
+          });
+        }
+      },
+    });
+    const settle = effectSettlement.settleEffectOwnerMutation;
+    const spy = vi
+      .spyOn(effectSettlement, "settleEffectOwnerMutation")
+      .mockImplementation(async (db, effect, mutate) => {
+        if (effect.taskId !== f.taskId || effect.effectKind !== "runtime_spawn")
+          return settle(db, effect, mutate);
+        const emit = await emitted.promise;
+        // The settlement takes the task lock. Wait before it opens its
+        // transaction, not inside its markAmbiguous callback.
+        if (spawnFirst) await processed.promise;
+        const result = await settle(db, effect, mutate);
+        settlement = result.outcome;
+        emit();
+        return result;
+      });
+    try {
+      const result = await start();
+      expect(settlement).toBe(spawnFirst ? "lost_lease" : "applied");
+      expect(await mutationState(f)).toMatchObject(f.expected);
+      const spawn = await h.observer
+        .select({ state: taskEffects.state })
+        .from(taskEffects)
+        .where(and(eq(taskEffects.taskId, f.taskId), eq(taskEffects.effectKind, "runtime_spawn")));
+      expect(spawn).toEqual([{ state: "succeeded" }]);
+      return result;
+    } finally {
+      spy.mockRestore();
+      peer.responders.set("SpawnAgent", responder);
+      afterRuntimeSignal = priorSignal;
+    }
+  }
+
   it.each([false, true])(
     "start-task: unrelated owner scaling stays flat (signal first: %s)",
     async (signalFirst) => {
@@ -4506,6 +4637,23 @@ describePostgres("product SQL budgets", () => {
         const invoke = await f.request(commandId);
         const { m } = await mutationRun(flow, run, f, invoke);
         expect(await mutationState(f), `${flow}/${run}: settled state`).toMatchObject(f.expected);
+        if (flow === "approve-plan") {
+          const frame = must(m.buckets.frame, "approved plan input");
+          const reads = frame.queries.filter((q) =>
+            /^select .* from "agent_data_removals" where/.test(q.sql),
+          );
+          expect(reads).toHaveLength(1);
+          const read = must(reads[0], "removal check");
+          expect(read.transaction).not.toBeNull();
+          expect(
+            frame.queries.some(
+              (q) =>
+                q.transaction === read.transaction &&
+                q.issuedAt < read.issuedAt &&
+                /from "agents".*for update/.test(q.sql),
+            ),
+          ).toBe(true);
+        }
         assertBudgets(m);
         if (run === "warm") {
           const taskIds = f.scope.taskIds;
@@ -4532,8 +4680,9 @@ describePostgres("product SQL budgets", () => {
     async (run) => {
       const f = await startTaskFixture();
       const invoke = await f.request(ulid());
-      const { m } = await mutationRun("start-task", run, f, invoke);
-      expect(await mutationState(f), `start-task/${run}: settled state`).toMatchObject(f.expected);
+      const { m } = await withOrderedStart(f, false, () =>
+        mutationRun("start-task", run, f, invoke),
+      );
       if (run === "warm") {
         const taskIds = f.scope.taskIds;
         const counts = await rowCounts(taskIds);
@@ -4554,6 +4703,38 @@ describePostgres("product SQL budgets", () => {
     },
     300_000,
   );
+
+  it("start-task: Spawned can settle before the accepted ACK's fallback", async () => {
+    const f = await startTaskFixture();
+    const invoke = await f.request(ulid());
+    await withOrderedStart(f, true, async () => {
+      await measure({
+        flow: "start-task",
+        run: "cold",
+        fixture: f.fixture,
+        scope: f.scope,
+        invoke,
+        cut: responseCut,
+        record: false,
+      });
+      const peer = f.fixture.peer;
+      const { command } = must(
+        peer.commands.findLast((entry) => entry.type === "SpawnAgent"),
+        "Start sent SpawnAgent",
+      );
+      // The first assignment opens turn 1; the spawn's turn 0 Idle is stale.
+      peer.ordered({
+        type: "AgentStateChanged",
+        agentId: command.agentId,
+        executionGeneration: command.executionGeneration,
+        spawnIncarnationId: command.spawnIncarnationId,
+        state: { newState: "idle" },
+        turnEpoch: 1,
+      });
+      await h.waitForRuntimeSignals();
+      await h.settle(f.scope.sockets);
+    });
+  }, 300_000);
 
   it("start-task: no repository identity stops Start before dispatch", async () => {
     const f = await startTaskFixture(0, false);

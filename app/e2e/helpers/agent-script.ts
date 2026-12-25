@@ -558,11 +558,15 @@ export async function waitForAgentAudit(
   );
 }
 
-export async function installScriptedOpencode(binDir: string): Promise<string> {
+export async function installScriptedOpencode(
+  binDir: string,
+  fakeAgentDir: string,
+): Promise<string> {
   const source = resolve(process.cwd(), "e2e/fake-agent/opencode.mjs");
   const target = join(binDir, "opencode");
   await mkdir(binDir, { recursive: true });
   await copyFile(source, target);
+  await writeFile(join(binDir, "opencode-fixture-root"), fakeAgentDir);
   await copyFile(
     resolve(process.cwd(), "e2e/fake-agent/scripted-agent.mjs"),
     join(binDir, "scripted-agent.mjs"),

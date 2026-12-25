@@ -2161,6 +2161,9 @@ pub(crate) fn account_home(env: &dyn Fn(&str) -> Option<String>) -> Option<PathB
 /// Return Claude's config directory. Respects `CLAUDE_CONFIG_DIR` env var,
 /// falls back to `<home>/.claude`.
 pub(crate) fn claude_config_dir() -> PathBuf {
+    if let Some(homes) = crate::agent_env::configured_provider_homes() {
+        return homes.claude_config.clone();
+    }
     if let Some(dir) = std::env::var("CLAUDE_CONFIG_DIR")
         .ok()
         .filter(|dir| !dir.is_empty())

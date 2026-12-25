@@ -1,4 +1,4 @@
-import { gitLabWebhookRegistrationRequests } from "./helpers/gitlab-webhooks";
+import { createGitLabWebhooks, gitLabWebhookRegistrationRequests } from "./helpers/gitlab-webhooks";
 import { isSlackOriginChannelKey } from "@/lib/task-client-projection";
 import { fakeGitLabRuntimeResults } from "./helpers/fake-gitlab-runtime";
 import { createHmac } from "node:crypto";
@@ -10,7 +10,11 @@ import { CANVAS_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
 import { documentPath, withActingTaskContext } from "@/lib/entity-urls";
 import { normalizeProviderDocumentTitle } from "@/lib/provider-document-title";
 import { formatDocumentRef } from "@/lib/unc-ref";
-import type { RuntimeCommandBody } from "@/server/runtime/protocol";
+import {
+  PINNED_START_BRANCH_CHECK_CAPABILITY,
+  REPOSITORY_BOUND_HOOKS_CAPABILITY,
+  type RuntimeCommandBody,
+} from "@/server/runtime/protocol";
 import { connectFakeRuntime, type FakeRuntime } from "./helpers/fake-runtime";
 import { createE2eMcpClient, type E2eMcpClient } from "./helpers/mcp";
 import { loginViaApi } from "./helpers/login";
@@ -224,6 +228,7 @@ let documentSeq = 0;
 let documentVersion = 0;
 
 let targetProjectId = "";
+let targetRemoteId = "";
 let targetProjectSlug = "";
 let targetWorkflowId = "";
 let devTaskId = "";
@@ -837,7 +842,7 @@ test.afterAll(async () => {
   try {
     expect(fakeGitLab.requests).toEqual(
       gitLabWebhookRegistrationRequests(
-        `${new URL(origin()).origin}/api/webhooks/${targetProjectId}`,
+        `${new URL(origin()).origin}/api/webhooks/${targetProjectId}/${targetRemoteId}`,
       ),
     );
     fakeGitLab.assertNoErrors();
@@ -908,7 +913,8 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
       // The source conversation and its linked development task run concurrently.
       capacity: { cpuCores: 2, totalRamBytes: 8 * 2 ** 30 },
       ackCommands: true,
-      capabilities: [],
+      // Pinned Start checks the target branch on the execution runtime.
+      capabilities: [PINNED_START_BRANCH_CHECK_CAPABILITY],
       results: { ProviderOp: fakeGitLabRuntimeResults(fakeGitLab) },
     });
     closeRuntime = runtime.close;
@@ -954,8 +960,8 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
       messages: precedingMessages,
     });
     preIngestCommandBaseline = commands().length;
-    // Worktree inventory is independent of Slack ingest.
-    expect(commands().filter((command) => command.type !== "ListWorktrees")).toHaveLength(0);
+    // Agent data discovery is independent of Slack ingest.
+    expect(commands().filter((command) => command.type !== "ListAgentIds")).toHaveLength(0);
   });
 
   test("wrong HMAC is rejected before it can create a task", async ({ request }) => {
@@ -972,7 +978,7 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
     });
     expect(rows).toHaveLength(0);
     expect(
-      commandsAfter(preIngestCommandBaseline).filter((command) => command.type !== "ListWorktrees"),
+      commandsAfter(preIngestCommandBaseline).filter((command) => command.type !== "ListAgentIds"),
     ).toHaveLength(0);
   });
 
@@ -2214,8 +2220,7 @@ test.describe("dormancy dream, queued input, park, and wake", () => {
         { timeout: 30_000 },
       )
       .toBe("assess");
-    const stop = await waitForCommand(parkBaseline, isStopFor(coordinatorAgentId));
-    expect(stop.keepWorktree).toBe(true);
+    await waitForCommand(parkBaseline, isStopFor(coordinatorAgentId));
     expect(commandCount("StopAgent", parkBaseline)).toBe(1);
     expect(
       (await taskAgents(sourceProjectId, sourceTaskId)).find(
@@ -2333,7 +2338,7 @@ test.describe("linked development task terminal join-back", () => {
     if (!fakeGitLab) throw new Error("Fake GitLab is not running");
     targetRuntime = await connectFakeRuntime(client, origin(), {
       name: "capstone-target-runtime",
-      capabilities: [],
+      capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY],
       results: { ProviderOp: fakeGitLabRuntimeResults(fakeGitLab) },
       ackCommands: true,
     });
@@ -2350,6 +2355,12 @@ test.describe("linked development task terminal join-back", () => {
     });
     targetProjectId = target.id;
     targetProjectSlug = target.slug;
+    targetRemoteId = (
+      await createGitLabWebhooks({ provider: fakeGitLab, baseURL: origin() }).ensureRegistered(
+        client,
+        targetProjectId,
+      )
+    ).remoteId;
     const role = await client.role.create.mutate({
       projectId: targetProjectId,
       name: "Coordinator",

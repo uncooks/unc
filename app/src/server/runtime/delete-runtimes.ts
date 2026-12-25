@@ -99,11 +99,10 @@ export async function deleteLockedRuntimes(
 }
 
 /** Publish only after the transaction that deleted the runtime commits. */
-export async function publishRuntimeDeletion(
-  db: AppDb,
-  result: RuntimeDeletionResult,
-): Promise<void> {
-  for (const runtime of result.runtimes) {
+export function closeDeletedRuntimeSockets(
+  runtimes: readonly Omit<RuntimeDeletionRow, "accountId">[],
+): void {
+  for (const runtime of runtimes) {
     if (runtime.activeConnectionId !== null && runtime.activeConnectionSeq !== null)
       invalidateRuntimeSocketAuthority(
         runtime.id,
@@ -112,6 +111,13 @@ export async function publishRuntimeDeletion(
         "runtime removed",
       );
   }
+}
+
+export async function publishRuntimeDeletion(
+  db: AppDb,
+  result: RuntimeDeletionResult,
+): Promise<void> {
+  closeDeletedRuntimeSockets(result.runtimes);
   await publishTaskEntitySources(
     db,
     result.pinnedTaskIds.map((taskId) => ({ taskId, sources: ["tasks"] })),

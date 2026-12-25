@@ -526,7 +526,6 @@ async fn stop_policy_agent(
         .handle_command(Command::StopAgent {
             agent_id: agent_id.clone(),
             reason: Some(reason.into()),
-            keep_worktree: true,
             expected_execution_generation: Some(identity.generation),
             expected_spawn_incarnation_id: Some(identity.incarnation_id),
         })

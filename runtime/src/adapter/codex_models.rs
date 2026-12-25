@@ -1,7 +1,6 @@
 //! Codex model/list parsing and family catalogs.
 
 use std::collections::{BTreeMap, HashSet};
-use std::future::Future;
 
 use super::catalog::MAX_MODELS_PER_ADAPTER;
 use crate::types::{ModelEntry, ModelTier};
@@ -136,17 +135,21 @@ pub fn parse_page(result: &serde_json::Value) -> Option<(Vec<ModelEntry>, Option
 }
 
 /// Bounded pagination. The caller owns the overall probe deadline.
-pub async fn discover_pages<F, Fut>(mut fetch: F) -> Option<Vec<ModelEntry>>
-where
-    F: FnMut(Option<String>) -> Fut,
-    Fut: Future<Output = Option<serde_json::Value>>,
-{
+pub async fn discover_pages<C: Send>(
+    state: &mut C,
+    mut fetch: impl for<'a> FnMut(
+            &'a mut C,
+            Option<String>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<serde_json::Value>> + Send + 'a>,
+        > + Send,
+) -> Option<Vec<ModelEntry>> {
     let mut cursor = None;
     let mut cursors = HashSet::new();
     let mut ids = HashSet::new();
     let mut models = Vec::new();
     for _ in 0..20 {
-        let (page, next) = parse_page(&fetch(cursor).await?)?;
+        let (page, next) = parse_page(&fetch(state, cursor).await?)?;
         for model in page {
             if ids.insert(model.id.clone()) {
                 models.push(model);
@@ -249,14 +252,16 @@ mod tests {
     #[tokio::test]
     async fn pagination_deduplicates_pages_and_stops_repeated_cursor() {
         let mut calls = 0;
-        let models = discover_pages(|cursor| {
-            calls += 1;
-            let result = if cursor.is_none() {
-                json!({"data":[{"id":"gpt-5.6-sol"}],"nextCursor":"page2"})
-            } else {
-                json!({"data":[{"id":"gpt-5.6-sol"},{"id":"gpt-6-sol"}],"nextCursor":"page2"})
-            };
-            std::future::ready(Some(result))
+        let models = discover_pages(&mut calls, |calls, cursor| {
+            Box::pin(async move {
+                *calls += 1;
+                let result = if cursor.is_none() {
+                    json!({"data":[{"id":"gpt-5.6-sol"}],"nextCursor":"page2"})
+                } else {
+                    json!({"data":[{"id":"gpt-5.6-sol"},{"id":"gpt-6-sol"}],"nextCursor":"page2"})
+                };
+                Some(result)
+            })
         })
         .await
         .unwrap();
@@ -268,24 +273,24 @@ mod tests {
     #[tokio::test]
     async fn pagination_limits_pages_and_rejects_partial_failure() {
         let mut calls = 0;
-        discover_pages(|_| {
-            calls += 1;
-            std::future::ready(Some(
-                json!({"data":[{"id":"gpt-6-sol"}],"nextCursor":calls.to_string()}),
-            ))
+        discover_pages(&mut calls, |calls, _| {
+            Box::pin(async move {
+                *calls += 1;
+                Some(json!({"data":[{"id":"gpt-6-sol"}],"nextCursor":calls.to_string()}))
+            })
         })
         .await
         .unwrap();
         assert_eq!(calls, 20);
         let mut calls = 0;
-        assert!(discover_pages(|_| {
-            calls += 1;
-            std::future::ready(if calls == 1 {
+        assert!(discover_pages(&mut calls, |calls, _| Box::pin(async move {
+            *calls += 1;
+            if *calls == 1 {
                 Some(json!({"data":[{"id":"gpt-6-sol"}],"nextCursor":"next"}))
             } else {
                 None
-            })
-        })
+            }
+        }))
         .await
         .is_none());
     }

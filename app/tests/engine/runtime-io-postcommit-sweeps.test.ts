@@ -7,14 +7,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
-import { agents, pendingAgentInputs, taskEffects, tasks } from "@/server/db/schema";
+import {
+  agentDataRemovals,
+  agents,
+  pendingAgentInputs,
+  taskEffects,
+  tasks,
+} from "@/server/db/schema";
 import { assertRuntimeIoOutsideTransaction } from "@/server/db/transaction-scope";
+import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { cancelCreatedTask } from "@/server/engine/task-cancel";
 import { ensurePendingInputsDrainableForTask } from "@/server/engine/delivery";
 import { ensureAgentRunningForPendingInput } from "@/server/engine/dormancy-wake";
 import { mcpAskUser } from "@/server/engine/todo-create";
 import { mcpSetTaskProgress } from "@/server/engine/goal-tools";
-import { terminalTeardownBackfillKey } from "@/server/engine/terminal-teardown-backfill";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { MAX_EFFECT_INTENTS } from "@/server/task-state/inert-input";
 import {
@@ -48,7 +54,8 @@ beforeEach(async () => {
   vi.stubEnv("WORKTREE_SWEEP_DISABLED", "true");
   runtimeCommand.mockReset().mockImplementation(async (...args) => {
     assertRuntimeIoOutsideTransaction(args[1].type);
-    return acceptRuntimeCommand(...args);
+    const ack = await acceptRuntimeCommand(...args);
+    return args[1].type === "RemoveCheckout" ? { ...ack, result: { done: true } } : ack;
   });
 });
 afterEach(async () => {
@@ -58,7 +65,7 @@ afterEach(async () => {
 
 describe("fenced runtime sweeps", () => {
   it.each([1, MAX_EFFECT_INTENTS + 1])(
-    "cancel_task defers cleanup and the teardown continuation for %s owners",
+    "cancel_task records every removal in the closing transaction for %s goal owners",
     async (count) => {
       const { db } = database;
       const s = await scaffoldTask(db, {
@@ -66,6 +73,7 @@ describe("fenced runtime sweeps", () => {
         taskStatus: "created",
         coordinatorState: "unknown",
       });
+      await updateTaskPolicy(db, s.taskId, { kind: "goal" });
       const { runtimeId } = await createTestRuntime(db, {
         accountId: s.accountId,
       });
@@ -74,19 +82,21 @@ describe("fenced runtime sweeps", () => {
         .update(agents)
         .set({ runtimeId, turnIncarnationId: crypto.randomUUID() })
         .where(eq(agents.id, s.coordinator.id));
-      for (let index = 1; index < count; index++) {
-        await db.insert(agents).values({
-          taskId: s.taskId,
-          roleId: s.coordinatorRoleId,
-          runtimeId,
-          state: "unknown",
-          turnIncarnationId: crypto.randomUUID(),
-          worktreePath: `/tree/${index}`,
-          branchName: "child",
-          wireName: `owner_${index}`,
-          instanceIndex: index + 1,
-          agentConfig: { type: "claude", model: "sonnet" },
-        });
+      if (count > 1) {
+        await db.insert(agents).values(
+          Array.from({ length: count - 1 }, (_, index) => ({
+            taskId: s.taskId,
+            roleId: s.coordinatorRoleId,
+            runtimeId,
+            state: "unknown" as const,
+            turnIncarnationId: crypto.randomUUID(),
+            worktreePath: "",
+            branchName: "child",
+            wireName: `owner_${String(index + 1)}`,
+            instanceIndex: index + 2,
+            agentConfig: { type: "claude", model: "sonnet" } as const,
+          })),
+        );
       }
       const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
       if (!task) throw new Error("task missing");
@@ -98,22 +108,20 @@ describe("fenced runtime sweeps", () => {
             projectId: s.projectId,
             agentId: s.coordinator.id,
           });
+          const requests = await tx
+            .select()
+            .from(agentDataRemovals)
+            .where(eq(agentDataRemovals.runtimeId, runtimeId));
+          expect(requests).toHaveLength(count);
+          expect(requests.every((row) => row.scope === "checkout")).toBe(true);
           expect(runEffectSweep).not.toHaveBeenCalled();
           expect(sendRuntimeCommand).not.toHaveBeenCalled();
         }),
       );
-      expect(queued).toHaveLength(1);
+      expect(queued).toHaveLength(0);
       const before = await db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId));
-      const continuation = before.find(
-        (effect) =>
-          effect.effectKind === "db_repair" &&
-          JSON.stringify(effect.payload).includes(terminalTeardownBackfillKey(s.taskId)),
-      );
-      if (count > MAX_EFFECT_INTENTS) expect(continuation).toBeDefined();
-      await queued[0]?.run(db);
-      const options = vi.mocked(runEffectSweep).mock.calls[0]?.[1];
-      if (continuation) expect(options?.effectIds).toContain(continuation.id);
-      expect(sendRuntimeCommand).not.toHaveBeenCalled();
+      expect(before.filter((effect) => effect.effectKind === "db_repair")).toEqual([]);
+      if (count > 1) return;
       const now = new Date();
       const [wake] = await claimDueWakeups(db, {
         lane: "service",
@@ -135,14 +143,50 @@ describe("fenced runtime sweeps", () => {
       expect(
         vi
           .mocked(sendRuntimeCommand)
-          .mock.calls.some(([, command]) => command.type === "RemoveWorktree"),
-      ).toBe(true);
-      const after = await db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId));
-      expect(after.filter((effect) => effect.effectKind === "worktree_cleanup")).toHaveLength(
-        count,
-      );
+          .mock.calls.filter(([, command]) => command.type === "RemoveCheckout")
+          .map(([, command]) => command),
+      ).toEqual([{ type: "RemoveCheckout", agentId: s.coordinator.id }]);
+      expect(await db.select().from(agentDataRemovals)).toEqual([]);
     },
   );
+
+  it("keeps a queued worker shutdown when task closure cannot reach a runtime", async () => {
+    const { db } = database;
+    const s = await scaffoldTask(db, { taskStatus: "running", withWorker: true });
+    if (!s.worker) throw new Error("worker missing");
+    const agentId = s.worker.id;
+    const queuedAt = new Date();
+    await db
+      .update(agents)
+      .set({
+        runtimeId: null,
+        dreamingQueuedAt: queuedAt,
+        shutdownRequestedAt: null,
+        turnIncarnationId: crypto.randomUUID(),
+        worktreePath: "/tmp/worker-without-runtime",
+      })
+      .where(eq(agents.id, agentId));
+
+    expect(
+      await claimTaskCloseTransition(db, s.taskId, {
+        status: "cancelled",
+        cause: "user",
+        commandId: "cancel-with-queued-worker-shutdown",
+        ingress: "browser",
+      }),
+    ).not.toBeNull();
+
+    const [worker] = await db.select().from(agents).where(eq(agents.id, agentId));
+    expect(worker).toMatchObject({
+      shutdownRequestedAt: queuedAt,
+      dreamingQueuedAt: null,
+      turnIncarnationId: null,
+      worktreePath: "",
+    });
+    expect(
+      await db.select().from(agentDataRemovals).where(eq(agentDataRemovals.agentId, agentId)),
+    ).toEqual([]);
+  });
 
   it("set_task_progress runs its persisted goal_reached_publish effect after commit", async () => {
     const { db } = database;

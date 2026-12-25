@@ -56,9 +56,7 @@ vi.mock("@/server/runtime/commands", async (importOriginal) => {
           command: args[1],
         });
         const ack = await acceptRuntimeCommand(...args);
-        return args[1].type === "ListWorktrees"
-          ? { ...ack, result: { entries: [], unparsed: [], nextCursor: null } }
-          : ack;
+        return args[1].type === "ListWorktrees" ? { ...ack, result: { missingPaths: [] } } : ack;
       },
     ),
     stopAgentCommand: vi.fn(),
@@ -792,7 +790,6 @@ describe("maybeProbeClaudeUsage scheduler", () => {
 
       const { triggerClaudeUsageProbe } = await import("@/server/runtime/signals");
       let missingPaths: string[] = [];
-      let checkSupported = false;
       const { acceptRuntimeCommand } = await import("../helpers/runtime-command-mocks");
       const send = vi.mocked(sendRuntimeCommand);
       const originalSend = send.getMockImplementation();
@@ -802,16 +799,7 @@ describe("maybeProbeClaudeUsage scheduler", () => {
           return {
             ...ack,
             result: {
-              entries: [],
-              unparsed: [],
-              nextCursor: null,
-              ...(checkSupported
-                ? {
-                    missingPaths:
-                      args[1].checkPaths?.filter((path) => missingPaths.includes(path)) ?? [],
-                    artifactFreePaths: [],
-                  }
-                : {}),
+              missingPaths: args[1].checkPaths.filter((path) => missingPaths.includes(path)),
             },
           };
         }
@@ -837,10 +825,9 @@ describe("maybeProbeClaudeUsage scheduler", () => {
           .set({ state: "idle", worktreePath: "/live-manager" })
           .where(eq(agents.id, coordinatorAgentId));
         await probe("/live-manager", 0);
-        // A legacy runtime retains the deterministic nonlive fallback.
+        // The nonlive manager is the preferred fallback if its path exists.
         await db.update(agents).set({ state: "unknown" }).where(eq(agents.taskId, taskId));
         await probe("/live-manager", 1);
-        checkSupported = true;
         missingPaths = ["/live-manager"];
         // Keep the missing manager path for cleanup, but never probe in it.
         await probe("/newest-worker", 1);

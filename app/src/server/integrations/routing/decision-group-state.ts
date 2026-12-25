@@ -238,11 +238,12 @@ export async function expireDecisionCohort(
   tx: Tx,
   root: InboxDelivery,
   members: InboxDelivery[],
+  owners: ReadonlyMap<string, string | null>,
   now: SQL,
 ): Promise<string[]> {
-  const expired = members.filter((member) => !member.taskId);
+  const expired = members.filter((member) => !owners.get(member.id));
   const survivors = members
-    .filter((member) => member.taskId)
+    .filter((member) => owners.get(member.id))
     .sort((a, b) => a.admittedAt.getTime() - b.admittedAt.getTime() || a.id.localeCompare(b.id));
   for (const member of expired) {
     if (!(await expireRoutingDelivery(tx, member, now)))
@@ -307,11 +308,11 @@ export async function expireDecisionCohort(
         .set({ identityGroupId: leader.id })
         .where(inArray(integrationInboxDeliveries.id, rest));
   }
-  const owners = [
+  const routedTasks = [
     ...new Set(survivors.flatMap((member) => (member.taskId ? [member.taskId] : []))),
   ].sort();
-  for (const taskId of owners) await armTaskInputMailbox(tx, taskId);
-  return owners;
+  for (const taskId of routedTasks) await armTaskInputMailbox(tx, taskId);
+  return routedTasks;
 }
 
 export async function reserveDecisionSelection(

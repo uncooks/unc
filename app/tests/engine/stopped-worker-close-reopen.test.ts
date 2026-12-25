@@ -1,3 +1,4 @@
+import { confirmTestAgentDataRemoval } from "../helpers/runtime-fixtures";
 import {
   dispatchPendingInputsForAgent,
   drainPendingInputsForRuntime,
@@ -37,7 +38,6 @@ import { resumeInterruptedAgents } from "@/server/engine/lifecycle";
 import { reopenCompletedTaskForAgent, handleTaskQuiescence } from "@/server/engine/review";
 import * as reviewEngine from "@/server/engine/review";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
-import { cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
 import { listIdleTaskWorkers } from "@/server/engine/delegated-work";
 import { maybeFireLongIdleWorkersNudge } from "@/server/engine/long-idle-workers";
 import { maybeFireWorkersIdleUnstoppedNudge } from "@/server/engine/quiescence-nudges";
@@ -55,11 +55,7 @@ import {
   seedIdleDreamTask,
   restDreamAgents,
 } from "../helpers/idle-dream-wake";
-import {
-  acceptRuntimeCommand,
-  checkedSpyOn,
-  runSendBoundary,
-} from "../helpers/runtime-command-mocks";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { identifiedRuntimeSignal, testSignalContext } from "../helpers/runtime-signal";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { ulid } from "ulid";
@@ -90,10 +86,8 @@ function verifyFixtureCheckout() {
 describe("stopped-worker-close-reopen", () => {
   /**
    * A worker the coordinator stopped must stay stopped across a
-   * successful close, its terminal worktree cleanup, a follow-up reopen and the
-   * next runtime reconnect. The stop record is `shutdownRequestedAt`; terminal
-   * cleanup keeps it, and promotes a queued (not yet dreamed) stop into it before
-   * the runtime StopAgent can produce an exit that clears the queue marker.
+   * successful close, checkout removal, a follow-up reopen and the next runtime
+   * reconnect. A queued stop must survive an exit during checkout removal.
    */
 
   let db: TestDb;
@@ -239,14 +233,8 @@ describe("stopped-worker-close-reopen", () => {
     await flushBackgroundWork();
   }
 
-  /**
-   * Run the closure's terminal effects, then report the exits the runtime sends
-   * for every process those StopAgents ended.
-   */
-  async function runCleanups(s: Fixture, liveIds: readonly number[]) {
-    await runEffectSweep(db, { lane: "runtime", kinds: ["runtime_stop", "worktree_cleanup"] });
-    await runEffectSweep(db, { kinds: ["runtime_stop", "worktree_cleanup", "db_repair"] });
-    for (const id of liveIds) await runtimeExit(s.runtimeId, id);
+  async function confirmCloseRemovals(s: Fixture, agentIds: readonly number[]) {
+    for (const id of agentIds) await confirmTestAgentDataRemoval(db, s.runtimeId, id);
     await flushBackgroundWork();
   }
 
@@ -297,14 +285,8 @@ describe("stopped-worker-close-reopen", () => {
       const shutdownAt = (await dreamAgent(db, stopped.id)).shutdownRequestedAt;
       expect(await dreamAgent(db, stopped.id)).toMatchObject({ state: "unknown", pid: null });
 
-      // Merge-close and its terminal worktree cleanup.
       await closeSuccessfully(s);
-      await runCleanups(s, [s.coordinator.id, control.id]);
-      const cleanups = (await db.select().from(taskEffects)).filter(
-        (e) => e.effectKind === "worktree_cleanup",
-      );
-      expect(cleanups.length).toBeGreaterThan(0);
-      expect(cleanups.every((e) => e.state === "succeeded")).toBe(true);
+      await confirmCloseRemovals(s, [s.coordinator.id, stopped.id, control.id]);
       expect(await dreamAgent(db, stopped.id)).toMatchObject({
         state: "unknown",
         worktreePath: "",
@@ -394,7 +376,7 @@ describe("stopped-worker-close-reopen", () => {
       await flushBackgroundWork();
       await runtimeExit(s.runtimeId, stopped.id);
       await closeSuccessfully(s);
-      await runCleanups(s, [s.coordinator.id]);
+      await confirmCloseRemovals(s, [s.coordinator.id, stopped.id]);
       const coordinator = await dreamAgent(db, s.coordinator.id);
       await expect(
         reopenCompletedTaskForAgent(db, s.taskId, coordinator, {
@@ -419,8 +401,9 @@ describe("stopped-worker-close-reopen", () => {
     });
   });
 
-  describe("a queued stop survives an exit that commits before cleanup's final write", () => {
-    async function queuedStopFixture() {
+  it.each(["exit first", "confirmation first"] as const)(
+    "preserves queued shutdown intent during removal (%s)",
+    async (order) => {
       const s = await seedIdleDreamTask(db);
       if (!s.worker) throw new Error("missing worker");
       const dreamer = await seedLiveWorker(s, "worker_2", 2);
@@ -433,46 +416,33 @@ describe("stopped-worker-close-reopen", () => {
       expect(queued.dreamingQueuedAt).not.toBeNull();
       expect(queued.pid).not.toBeNull();
 
-      // The runtime reports the exit before StopAgent's acknowledgement returns.
-      let exited = false;
-      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-        const command = args[1];
-        if (command.type === "StopAgent" && command.agentId === String(queued.id) && !exited) {
-          exited = true;
-          await runSendBoundary(args);
-          args[5] = undefined;
-          args[6] = undefined;
-          await runtimeExit(s.runtimeId, queued.id);
-          expect((await dreamAgent(db, queued.id)).pid).toBeNull();
-        }
-        return acceptRuntimeCommand(...args);
-      });
-      return { s, queued, wasExited: () => exited };
-    }
-
-    it.each(["worktree_cleanup effect", "eager cleanupTaskWorktrees"] as const)(
-      "%s keeps the queued stop as the shutdown marker",
-      async (path) => {
-        const { s, queued, wasExited } = await queuedStopFixture();
-        if (path === "worktree_cleanup effect") {
-          await closeSuccessfully(s);
-          await runCleanups(s, [s.coordinator.id]);
-        } else {
-          await cleanupTaskWorktrees(db, s.taskId, null);
-        }
-
-        expect(wasExited()).toBe(true);
-        expect(await dreamAgent(db, queued.id)).toMatchObject({
-          state: "unknown",
-          pid: null,
-          worktreePath: "",
-          shutdownRequestedAt: queued.dreamingQueuedAt,
-          dreamingQueuedAt: null,
-          dreamingRequestedAt: null,
+      await closeSuccessfully(s);
+      if (order === "exit first") {
+        await runtimeExit(s.runtimeId, queued.id);
+        expect((await dreamAgent(db, queued.id)).pid).toBeNull();
+        await confirmTestAgentDataRemoval(db, s.runtimeId, queued.id);
+      } else {
+        await confirmTestAgentDataRemoval(db, s.runtimeId, queued.id);
+        await signal(s.runtimeId, {
+          type: "AgentExited",
+          agentId: String(queued.id),
+          executionGeneration: queued.executionGeneration,
+          spawnIncarnationId: queued.turnIncarnationId,
+          exitCode: 0,
+          signal: null,
+          exitReason: "stopped",
         });
-      },
-    );
-  });
+      }
+      expect(await dreamAgent(db, queued.id)).toMatchObject({
+        state: "unknown",
+        pid: null,
+        worktreePath: "",
+        shutdownRequestedAt: queued.dreamingQueuedAt,
+        dreamingQueuedAt: null,
+        dreamingRequestedAt: null,
+      });
+    },
+  );
 
   describe("a worker stopped mid-turn reviews its memories before it stops", () => {
     const stopCommands = (id: number) =>

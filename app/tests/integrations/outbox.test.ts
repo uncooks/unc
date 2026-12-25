@@ -158,7 +158,11 @@ import {
 import { fixtureOccurrence, registerFixtureProvider } from "../helpers/fixture-provider";
 import { closeTaskChannel } from "@/server/integrations/outbound/channels";
 import { pruneIntegrationOutbox } from "@/server/integrations/outbound/retention";
-import { createTestRuntime, connectTestRuntime } from "../helpers/runtime-fixtures";
+import {
+  confirmTestAgentDataRemoval,
+  createTestRuntime,
+  connectTestRuntime,
+} from "../helpers/runtime-fixtures";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { withNotificationPublicationTransaction } from "@/server/notifications/notifications";
@@ -498,6 +502,7 @@ async function closeReplyOwner() {
     },
   });
   await db.update(taskEffects).set({ state: "succeeded" }).where(eq(taskEffects.taskId, s.taskId));
+  await confirmTestAgentDataRemoval(db, runtime.runtimeId, s.coordinator.id);
 }
 function humanReply(parentSubjectKey?: string) {
   const reply = fixtureOccurrence(s.accountId, key, {

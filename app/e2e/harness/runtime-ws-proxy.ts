@@ -37,7 +37,6 @@ export interface ProxyMessage {
     sessionId?: string;
     expectedExecutionGeneration?: number;
     expectedSpawnIncarnationId?: string;
-    keepWorktree?: boolean;
   };
   signal?: {
     type?: string;

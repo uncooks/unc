@@ -1,0 +1,109 @@
+{
+  "meta": {
+    "streamEpoch": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "stateSequenceHighWater": 3,
+    "head": 0,
+    "next": 4
+  },
+  "entries": [
+    {
+      "v": 36,
+      "kind": "signal",
+      "signalId": "123e4567-e89b-12d3-a456-426614174002",
+      "emittedAt": 1798905600000,
+      "ordinal": 0,
+      "signal": {
+        "type": "AgentSpawned",
+        "streamEpoch": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "stateSequence": 1,
+        "agentId": "1",
+        "executionGeneration": 7,
+        "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+        "turnEpoch": 3,
+        "pid": 4242,
+        "checkedOutHeadSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "worktreePath": "/tmp/unc/worktrees/example/1"
+      }
+    },
+    {
+      "v": 36,
+      "kind": "signal",
+      "signalId": "123e4567-e89b-12d3-a456-426614174008",
+      "emittedAt": 1798905600001,
+      "ordinal": 1,
+      "signal": {
+        "type": "AgentExited",
+        "streamEpoch": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "stateSequence": 2,
+        "agentId": "1",
+        "executionGeneration": 7,
+        "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+        "exitCode": 0,
+        "signal": null,
+        "exitReason": "clean"
+      }
+    },
+    {
+      "v": 36,
+      "kind": "signal",
+      "signalId": "123e4567-e89b-12d3-a456-426614174003",
+      "emittedAt": 1798905600002,
+      "ordinal": 2,
+      "signal": {
+        "type": "SpawnFailed",
+        "streamEpoch": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "stateSequence": 3,
+        "agentId": "2",
+        "executionGeneration": 8,
+        "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c9",
+        "error": "git command failed: git fetch origin failed: unexpected http status code: 401",
+        "errorClass": "auth_rejected"
+      }
+    },
+    {
+      "v": 36,
+      "kind": "signal",
+      "signalId": "123e4567-e89b-12d3-a456-426614174014",
+      "emittedAt": 1798905600003,
+      "ordinal": 3,
+      "signal": {
+        "type": "SessionStarted",
+        "agentId": "3",
+        "executionGeneration": 9,
+        "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430ca",
+        "sessionId": "published-session",
+        "resumable": false
+      }
+    }
+  ],
+  "codexCandidates": [
+    {
+      "version": 1,
+      "agentId": "3",
+      "executionGeneration": 9,
+      "sessionId": "published-session",
+      "originSpawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430ca",
+      "rolloutRelative": "sessions/published.jsonl",
+      "replacesSessionId": null,
+      "phase": "published-pending-ack",
+      "signalId": "123e4567-e89b-12d3-a456-426614174014",
+      "ordinal": 3,
+      "envelopeJson": "{\"emittedAt\":1798905600003,\"kind\":\"signal\",\"ordinal\":3,\"signal\":{\"agentId\":\"3\",\"executionGeneration\":9,\"resumable\":false,\"sessionId\":\"published-session\",\"spawnIncarnationId\":\"6ba7b810-9dad-41d1-80b4-00c04fd430ca\",\"type\":\"SessionStarted\"},\"signalId\":\"123e4567-e89b-12d3-a456-426614174014\",\"v\":36}",
+      "materialized": false
+    },
+    {
+      "version": 1,
+      "agentId": "4",
+      "executionGeneration": 10,
+      "sessionId": "prepared-session",
+      "originSpawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430cb",
+      "rolloutRelative": "sessions/prepared.jsonl",
+      "replacesSessionId": "earlier-session",
+      "phase": "prepared",
+      "signalId": "123e4567-e89b-12d3-a456-426614174015",
+      "ordinal": 4,
+      "envelopeJson": "{\"emittedAt\":1798905600004,\"kind\":\"signal\",\"ordinal\":4,\"signal\":{\"agentId\":\"4\",\"executionGeneration\":10,\"replacesSessionId\":\"earlier-session\",\"resumable\":false,\"sessionId\":\"prepared-session\",\"spawnIncarnationId\":\"6ba7b810-9dad-41d1-80b4-00c04fd430cb\",\"type\":\"SessionStarted\"},\"signalId\":\"123e4567-e89b-12d3-a456-426614174015\",\"v\":36}",
+      "materialized": false
+    }
+  ]
+}

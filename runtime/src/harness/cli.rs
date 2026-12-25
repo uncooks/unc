@@ -156,15 +156,13 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     continue;
                 }
                 let id = AgentId::new(parts[1].to_string());
-                let cmd = Command::StopAgent {
-                    agent_id: id,
-                    reason: None,
-                    keep_worktree: false,
-                    expected_execution_generation: None,
-                    expected_spawn_incarnation_id: None,
-                };
-                if let Err(e) = eng_signal.handle_command(cmd).await {
-                    crate::telemetry::stderr(format_args!("stop failed: {e}\n"));
+                let cmd = Command::RemoveAgent { agent_id: id };
+                match eng_signal.handle_command(cmd).await {
+                    Ok(Some(answer)) if answer["done"] == true => {}
+                    Ok(answer) => {
+                        crate::telemetry::stderr(format_args!("stop did not finish: {answer:?}\n"))
+                    }
+                    Err(error) => crate::telemetry::stderr(format_args!("stop failed: {error}\n")),
                 }
             }
             other => crate::telemetry::stderr(format_args!("unknown command: {other}\n")),

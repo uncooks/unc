@@ -1,4 +1,3 @@
-import type { SchedulerWakeupLane } from "@/server/scheduler/wakeups";
 import { externalEffectKinds, externalEffectSuppressedSql } from "./external-selection";
 import { taskRuntimeCandidateIdsSql } from "@/server/engine/runtime-candidates";
 import { sql, type SQL } from "drizzle-orm";
@@ -171,10 +170,8 @@ const EFFECT_ROUTING = {
   runtime_input: frozenOwner,
   input_interrupt: frozenOwner,
   replanning_interrupt: frozenOwner,
-  worktree_cleanup: sql`task_effects.payload->>'runtimeId'`,
   task_data_purge: socketFree,
   pr_close: socketFree,
-  agent_session_purge: sql`task_effects.payload->>'runtimeId'`,
   repository_mergeability_probe: taskOrAgentHost,
   repository_lineage_probe: sql`(SELECT coalesce(
       (SELECT t.runtime_id FROM tasks t WHERE t.id = ra.task_id),
@@ -283,10 +280,6 @@ const frozenOwnerArm: CandidateArm = {
   match: (runtimeId) => sql`task_effects.runtime_id = ${runtimeId}`,
 };
 
-const payloadRuntimeArm: CandidateArm = {
-  match: (runtimeId) => sql`task_effects.payload->>'runtimeId' = ${runtimeId}`,
-};
-
 /**
  * Push continuations retain their owner (and task). The task key also admits
  * an unowned push on that task; the exact recheck follows the credential chain.
@@ -355,10 +348,8 @@ const EFFECT_CANDIDATE_ARMS = {
   runtime_input: [frozenOwnerArm],
   input_interrupt: [frozenOwnerArm],
   replanning_interrupt: [frozenOwnerArm],
-  worktree_cleanup: [payloadRuntimeArm],
   task_data_purge: [],
   pr_close: [],
-  agent_session_purge: [payloadRuntimeArm],
   repository_mergeability_probe: [taskPinArm, taskAgentArm],
   repository_lineage_probe: [taskPinArm, attemptAgentArm],
   commit_artifact_reconcile: [taskPinArm, taskAgentArm],
@@ -701,16 +692,8 @@ export function runtimeEffectProbeArmsSql(
     ) candidates`;
 }
 
-export const SERVICE_EFFECT_KINDS = ["worktree_cleanup", "agent_session_purge"] as const;
-
-export function effectSchedulerLane(kind: TaskEffectKind): SchedulerWakeupLane {
-  return SERVICE_EFFECT_KINDS.some((serviceKind) => serviceKind === kind) ? "service" : "normal";
-}
-
-/** All non-service kinds, including socket-free kinds used by eager handoffs. */
-export const NORMAL_RUNTIME_EFFECT_KINDS = (Object.keys(EFFECT_ROUTING) as TaskEffectKind[]).filter(
-  (kind) => effectSchedulerLane(kind) === "normal",
-);
+/** All effect kinds, including socket-free kinds used by eager handoffs. */
+export const NORMAL_RUNTIME_EFFECT_KINDS = Object.keys(EFFECT_ROUTING) as TaskEffectKind[];
 
 export interface EffectRouteOptions {
   now?: Date | SQL;

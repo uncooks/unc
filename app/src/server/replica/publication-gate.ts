@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { RuntimeCommandBody } from "@/server/runtime/protocol";
 
 /**
  * Row-correlated release of a commit's browser publications.
@@ -131,13 +132,8 @@ export function releasePublicationGateKeys(keys: readonly string[]): void {
 }
 
 /** Release the gate of a runtime command's row, if the command is a correlated `SendInput`. */
-export function noteRuntimeCommandFrame(command: {
-  type: string;
-  agentId?: string;
-  triggeringEventId?: string;
-}): void {
-  if (command.type !== "SendInput") return;
-  if (command.agentId === undefined || command.triggeringEventId === undefined) return;
+export function noteRuntimeCommandFrame(command: RuntimeCommandBody): void {
+  if (command.type !== "SendInput" || command.triggeringEventId === undefined) return;
   const key = publicationGateKey({
     agentId: command.agentId,
     triggeringEventId: command.triggeringEventId,

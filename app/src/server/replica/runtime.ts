@@ -304,7 +304,7 @@ export class RuntimeReplicaRouter implements RuntimeReplicaPort {
       .map(([id]) => id);
   }
   async send(request: RuntimeRelayRequest): Promise<CommandAckMessage> {
-    const deadline = Date.now() + request.timeoutMs;
+    const deadline = request.deadline ?? Date.now() + request.timeoutMs;
     const route = this.leases.get(request.runtimeId);
     if (!route || route.owner === this.transport.id || !this.transport.isReady)
       throw new CommandNotDispatchedError("Runtime replica unavailable", {

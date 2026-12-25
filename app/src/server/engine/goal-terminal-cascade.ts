@@ -6,8 +6,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import type { Tx } from "@/server/task-state/tx";
 import type { AppDb } from "@/server/db/client";
-import { projects, tasks, type TaskKind } from "@/server/db/schema";
-import { cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
+import { projects, tasks } from "@/server/db/schema";
 import { publishCommittedTaskMutationWithoutPreImage } from "@/server/engine/user-signals";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import type { TerminalCommandEvidence } from "@/lib/task-state/commands";
@@ -43,7 +42,6 @@ async function lockAdmissionParent(tx: Tx, parentTaskId: string, childTaskId: st
 export async function cascadeGoalTerminal(
   db: AppDb,
   goal: { id: string },
-  /** Null for a repo-less project — teardown still runs, see `cleanupTaskWorktrees`. */
   _repoUrl: string | null,
   reason: "cancelled" | "completed" | "failed",
   cascadeIdentity = `goal-cascade:${goal.id}:${reason}`,
@@ -114,9 +112,6 @@ export async function cascadeGoalTerminal(
       });
       if (!won) continue;
       cancelled += 1;
-      // Browser cancellation awaits this cascade. Each child close already
-      // committed its own cleanup effects, independent of the cascade lease.
-      if (reason !== "cancelled") await cleanupTaskWorktrees(db, child.id, null);
     } catch (err) {
       if (err instanceof GoalCascadeOwnershipChangedError || err instanceof HandoffRefusal)
         continue;
@@ -170,22 +165,4 @@ export async function cascadeGoalTerminalForTask(
   terminalEvidence?: Extract<TerminalCommandEvidence, { kind: "effect_callback" }>,
 ): Promise<void> {
   await cascadeGoalTerminal(db, goal, null, reason, cascadeIdentity, terminalEvidence);
-}
-
-/**
- * The side-effects a task cancel must apply after its status is `cancelled`:
- * tear down task worktrees.
- *
- * For a `kind='goal'` task the row-local teardown is only half the job — the
- * terminal winner atomically arms {@link cascadeGoalTerminal} as a leased effect,
- * and its durable dispatcher owns the descendant closure.
- */
-export async function finalizeCancel(
-  db: AppDb,
-  task: { id: string; kind: TaskKind },
-  /** Null for a repo-less project — teardown still runs, see `cleanupTaskWorktrees`. */
-  repoUrl: string | null,
-): Promise<void> {
-  await cleanupTaskWorktrees(db, task.id, repoUrl);
-  // A goal winner already armed and eagerly attempted its leased cascade.
 }

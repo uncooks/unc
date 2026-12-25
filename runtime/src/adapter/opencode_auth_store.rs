@@ -55,13 +55,8 @@ pub const WRITERS_DIR_NAME: &str = "auth.json.unc-writers.d";
 /// file nobody reads.
 pub const AUTH_CONTENT_VAR: &str = "OPENCODE_AUTH_CONTENT";
 
-/// The process environment with a runtime env map laid over it.
-///
-/// This is the environment opencode actually runs under, and the only one
-/// worth asking questions of. Reading the stored overlay alone reports the
-/// wrong store, and the wrong provider sources, on any host whose
-/// `XDG_DATA_HOME` or `OPENROUTER_API_KEY` comes from systemd or a container
-/// spec rather than from `runtimes.env`.
+/// The auth environment includes the container's provider credentials and the
+/// runtime-owned data home, plus non-store settings from the runtime editor.
 pub fn effective_env(overlay: &SecretMap) -> SecretMap {
     let mut env: SecretMap = crate::agent_env::agent_base_env(&[])
         .into_iter()
@@ -69,6 +64,11 @@ pub fn effective_env(overlay: &SecretMap) -> SecretMap {
         .collect();
     for (key, value) in overlay {
         env.insert(key.clone(), value.clone());
+    }
+    if let Some(homes) = crate::agent_env::configured_provider_homes() {
+        env.retain(|key, _| !crate::agent_env::is_provider_store_var(key));
+        env.insert("HOME".into(), homes.home.display().to_string().into());
+        env.extend(homes.opencode_env().map(|(key, value)| (key, value.into())));
     }
     env
 }

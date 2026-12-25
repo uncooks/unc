@@ -461,7 +461,6 @@ describe("B row-family leases", () => {
       "null-runtime-stranded-repair",
       "socket-free-effects",
       "closed-task-pending-input-orphans",
-      "recycle-wedged-cleanup-repair",
       "released-result-publication-repair",
       "effect-lease-recovery",
       "runtime-connection-lease-expiry",

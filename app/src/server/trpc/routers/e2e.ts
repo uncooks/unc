@@ -54,6 +54,7 @@ import { slackDmTimeE2eProcedures } from "@/server/e2e/slack-dm-time-fixture";
 import { slackFileE2eProcedures } from "@/server/e2e/slack-file-fixture";
 import { webhookReceiverE2eProcedures } from "@/server/e2e/webhook-receiver-fixture";
 import { flushBackgroundWork } from "@/server/engine/background";
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import { allocateMemorySeq } from "@/server/engine/memory/seq";
 import { collectMemoryChangesPublication } from "@/server/engine/memory/stage-publication";
 import {
@@ -359,7 +360,11 @@ import {
   getProjectForUser,
   isRuntimeActorEligible,
 } from "@/server/trpc/access";
-import { dispatchTaskEffectsAndWait } from "@/server/trpc/e2e-task-effects";
+import {
+  dispatchTaskEffectsAndWait,
+  readTaskAgentDataRemovals,
+  settleTaskAgentDataRemovalsAndWait,
+} from "@/server/trpc/e2e-task-effects";
 import { protectedProcedure, requireActiveOrganizationId, router } from "@/server/trpc/init";
 import { directoryRouter } from "@/server/trpc/routers/directory";
 import { documentRouter } from "@/server/trpc/routers/document";
@@ -2587,7 +2592,6 @@ export const e2eRouter = router({
                 "runtime_stop",
                 "runtime_wake",
                 "db_repair",
-                "worktree_cleanup",
                 "task_data_purge",
                 "result_member_merge",
                 "provider_merge_reconcile",
@@ -2628,6 +2632,22 @@ export const e2eRouter = router({
         observe: input.observe,
         timeoutMs: input.timeoutMs,
       });
+    }),
+
+  settleTaskAgentDataRemovals: protectedProcedure
+    .input(
+      z.strictObject({
+        projectId: z.string().min(1),
+        taskId: z.string().min(1),
+        observe: z.boolean().optional(),
+        timeoutMs: z.number().int().positive().max(300_000).optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      assertBehavioralE2eGate();
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      await assertTaskInProject(ctx.db, input.projectId, input.taskId);
+      return settleTaskAgentDataRemovalsAndWait(ctx.db, input);
     }),
 
   /** Run a task-scoped pass at genuine runtime idle and report its recorded reminder evidence. */
@@ -3878,6 +3898,15 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       if (!coordinator) {
         throw new TRPCError({ code: "NOT_FOUND", message: "Coordinator not found" });
       }
+      const state = await resolveTaskState(ctx.db, input.taskId);
+      if (state?.phase !== "closed" || state.outcome !== "success") {
+        throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Task is not completed" });
+      }
+      // The direct Result fixture has no agent process to acknowledge terminal
+      // cleanup. Apply removal receipts before clearing the runtime owners.
+      for (const row of await readTaskAgentDataRemovals(ctx.db, input.taskId)) {
+        await settleAgentDataRemoval(ctx.db, row, { done: true });
+      }
       const updated = await ctx.db
         .update(agents)
         .set({
@@ -3893,13 +3922,6 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         .update(tasks)
         .set({ runtimeId: input.replacementRuntimeId })
         .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)));
-      const state = await resolveTaskState(ctx.db, input.taskId);
-      if (state?.phase !== "closed" || state.outcome !== "success") {
-        throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Task is not completed" });
-      }
-      // The direct Result fixture has no agent process to acknowledge terminal
-      // cleanup. Clearing every process owner plus these effects models the
-      // post-cleanup state required by the production follow-up guard.
       const settledEffects = await ctx.db
         .update(taskEffects)
         .set({
@@ -3912,7 +3934,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         .where(
           and(
             eq(taskEffects.originKey, `lifecycle:${state.transitionId}`),
-            inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
+            eq(taskEffects.effectKind, "runtime_stop"),
           ),
         )
         .returning({ id: taskEffects.id });
@@ -6837,10 +6859,10 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
           (session) =>
             session.runtimeId === input.runtimeId && session.connectionId === connectionId,
         );
-      // Startup safety and worktree jobs both claim the runtime row needed by hook dispatch.
+      // Startup safety and the agent data sweep both claim the runtime row needed by hook dispatch.
       const [runtime] = await ctx.db
         .select({
-          swept: sql<boolean>`${runtimes.worktreeSweepDueAt} > now()`,
+          agentDataSweepFinished: sql<boolean>`${runtimes.worktreeSweepDueAt} > now()`,
           safetyReady: sql<boolean>`${runtimes.claimToken} is null and (${runtimes.safetyCheckAt} is null or ${runtimes.safetyCheckAt} > now())`,
         })
         .from(runtimes)
@@ -6850,7 +6872,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         ready,
         hookDispatchReady:
           runtime?.safetyReady === true &&
-          (process.env.WORKTREE_SWEEP_DISABLED === "true" || runtime.swept),
+          (process.env.WORKTREE_SWEEP_DISABLED === "true" || runtime.agentDataSweepFinished),
       };
     }),
 

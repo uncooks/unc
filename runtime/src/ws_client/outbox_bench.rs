@@ -57,7 +57,6 @@ fn owned_record(agent_id: &str, incarnation: Uuid) -> ExitedAgentRecord {
         state_sequence: None,
         ordinal: None,
         envelope_json: None,
-        keep_worktree: true,
         service_disposition: ExitedAgentDisposition::Pending,
         worktree_disposition: ExitedAgentDisposition::Retained,
         worktree: Some(relative(format!("repo/{agent_id}"), 3, 4)),

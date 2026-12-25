@@ -4,6 +4,75 @@ use std::path::PathBuf;
 use serde_json::{json, Value};
 use unc_runtime::wire::{validate_signal_envelope, SignalEnvelope, WireSignal};
 
+#[test]
+fn agent_data_commands_match_the_shared_fixture() {
+    use unc_runtime::types::Command;
+    use unc_runtime::wire::{
+        validate_protocol_compatibility, wire_command_to_command, ControlPlaneMessage, WireCommand,
+    };
+
+    let path = fixture_path().with_file_name("protocol_agent_data_commands.json");
+    let cases: Vec<Value> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(cases.len(), 4);
+    for (index, case) in cases.into_iter().enumerate() {
+        let frame: ControlPlaneMessage = serde_json::from_value(case["command"].clone()).unwrap();
+        validate_protocol_compatibility(&frame).unwrap();
+        let converted = wire_command_to_command(frame.command).unwrap();
+        match (index, converted) {
+            (0, Command::RemoveCheckout { agent_id }) => {
+                assert_eq!(agent_id.0, "1");
+                assert_eq!(
+                    case["ackResults"][1]["session"],
+                    json!({
+                        "id": "kept-session", "resumable": true, "replaces": "previous-session",
+                    })
+                );
+            }
+            (1, Command::RemoveAgent { agent_id }) => {
+                assert_eq!(agent_id.0, i32::MAX.to_string());
+                assert_eq!(case["ackResults"][0], json!({"done": true}));
+                assert_eq!(case["ackResults"][1]["retrySoon"], true);
+                assert_eq!(case["ackResults"][2]["done"], false);
+            }
+            (2, Command::ListAgentIds { after: None }) => {
+                assert_eq!(case["ackResults"][0], json!({"ids": [1, 21], "next": 21}));
+            }
+            (3, Command::ListAgentIds { after: Some(21) }) => {
+                assert_eq!(
+                    case["ackResults"][0],
+                    json!({"ids": [42, i32::MAX], "next": null})
+                );
+            }
+            _ => panic!("unexpected agent data fixture: {case}"),
+        }
+
+        let field = if index < 2 { "agentId" } else { "after" };
+        let body = &case["command"]["command"];
+        for invalid in [
+            json!("1"),
+            json!(-1),
+            json!(0),
+            json!(1.5),
+            json!(2_147_483_648u64),
+        ] {
+            let mut bad = body.clone();
+            bad[field] = invalid;
+            assert!(serde_json::from_value::<WireCommand>(bad).is_err());
+        }
+        let mut missing = body.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(serde_json::from_value::<WireCommand>(missing).is_err());
+        let mut extra = body.clone();
+        extra["extra"] = true.into();
+        assert!(serde_json::from_value::<WireCommand>(extra).is_err());
+        if index < 2 {
+            let mut null = body.clone();
+            null[field] = Value::Null;
+            assert!(serde_json::from_value::<WireCommand>(null).is_err());
+        }
+    }
+}
+
 const EXPECTED_VARIANTS: &[&str] = &[
     "ToolchainsInstallStarted",
     "ToolchainsInstallFinished",

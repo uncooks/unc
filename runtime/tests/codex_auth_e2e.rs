@@ -145,7 +145,6 @@ async fn stop_codex(engine: &RuntimeEngine, agent_id: &AgentId, identity: Execut
         .handle_command(Command::StopAgent {
             agent_id: agent_id.clone(),
             reason: Some("Codex auth E2E cleanup".into()),
-            keep_worktree: false,
             expected_execution_generation: Some(identity.generation),
             expected_spawn_incarnation_id: Some(identity.incarnation_id),
         })

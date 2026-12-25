@@ -1,13 +1,10 @@
-//! Exact session identity and non-evicting purge obligations.
+//! Execution identity, export paths, and review proofs.
 use super::*;
 
 const PREFIX: &str = "metadata.session.v1.";
-const MAX_RECEIPTS: usize = 32_768;
-const MAX_COMMAND_IDS: usize = 32;
 
 /// Scoped to this runtime by the private runtime-specific signal directory.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct SessionExecutionKey {
     pub agent_id: String,
     pub task_id: String,
@@ -16,7 +13,6 @@ pub(crate) struct SessionExecutionKey {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct SessionRepo {
     pub endpoint_key: String,
     pub owner: crate::repo::RepoOwner,
@@ -25,35 +21,15 @@ pub(crate) struct SessionRepo {
 /// A missing cwd is positive evidence only for a terminal, never-launched
 /// first execution. An incomplete attempt has no SessionExecution at all.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct SessionExecution {
     pub key: SessionExecutionKey,
     pub repo: Option<SessionRepo>,
     pub cwd: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SessionPurgeTargets {
-    pub transcript: Option<DurableRelativePath>,
-    pub agent: Option<DurableRelativePath>,
-    pub runtime: Option<DurableRelativePath>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SessionPurgeReceipt {
-    pub execution: SessionExecution,
-    pub targets: SessionPurgeTargets,
-    pub locator_revision: Option<Uuid>,
-    pub commands: BTreeMap<String, [u8; 32]>,
-    pub complete: bool,
-}
-
 /// Independent of the latest candidate cwd and of terminal envelope compaction.
 /// Only verified checkout creation and an installed handle can supply this.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct ReviewProof {
     pub execution: SessionExecution,
     pub workspace: DurableRelativePath,
@@ -87,34 +63,22 @@ impl ReviewProof {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AgentSessions {
     attempt: SessionExecutionKey,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     review: Option<ReviewProof>,
-    first: bool,
     execution: Option<SessionExecution>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Entry {
     Agent(AgentSessions),
-    Purge(SessionPurgeReceipt),
 }
 
 impl Entry {
     fn name(&self) -> String {
         match self {
             Self::Agent(a) => format!("{PREFIX}agent.{}.json", hex_encode(&a.attempt.agent_id)),
-            Self::Purge(r) => {
-                let key = &r.execution.key;
-                format!(
-                    "{PREFIX}purge.{}.{}.{}.json",
-                    hex_encode(&key.agent_id),
-                    key.generation,
-                    key.incarnation
-                )
-            }
         }
     }
 }
@@ -152,12 +116,6 @@ fn valid_execution(e: &SessionExecution) -> bool {
 #[derive(Default, Debug)]
 pub(super) struct SessionJournal {
     agents: HashMap<String, AgentSessions>,
-    receipts: HashMap<(String, u64, Uuid), SessionPurgeReceipt>,
-    command_ids: HashMap<String, [u8; 32]>,
-}
-
-fn receipt_key(key: &SessionExecutionKey) -> (String, u64, Uuid) {
-    (key.agent_id.clone(), key.generation, key.incarnation)
 }
 
 impl SessionJournal {
@@ -235,36 +193,6 @@ impl SessionJournal {
                 }
                 self.agents.insert(a.attempt.agent_id.clone(), a);
             }
-            Entry::Purge(r) => {
-                let key = receipt_key(&r.execution.key);
-                let old = self.receipts.get(&key);
-                if !valid_execution(&r.execution)
-                    || (old.is_none() && self.receipts.len() >= MAX_RECEIPTS)
-                    || r.commands.is_empty()
-                    || r.commands.len() > MAX_COMMAND_IDS
-                    || [&r.targets.transcript, &r.targets.agent, &r.targets.runtime]
-                        .into_iter()
-                        .flatten()
-                        .any(|p| {
-                            !valid_relative_path(p, 1)
-                                || p.target_device == 0
-                                || p.target_inode == 0
-                        })
-                    || r.commands.iter().any(|(id, f)| {
-                        id.is_empty()
-                            || id.len() > 256
-                            || self.command_ids.get(id).is_some_and(|found| {
-                                found != f || old.is_none_or(|o| !o.commands.contains_key(id))
-                            })
-                    })
-                {
-                    return Err(redacted_error(
-                        "invalid session purge receipt or capacity exhausted",
-                    ));
-                }
-                self.command_ids.extend(r.commands.clone());
-                self.receipts.insert(key, r);
-            }
         }
         Ok(())
     }
@@ -290,8 +218,7 @@ impl ExitedIndex {
             .flatten()
             .filter_map(|key| self.records.get(key))
             .filter(|r| {
-                r.keep_worktree
-                    && !r.physical_cleanup_complete
+                !r.physical_cleanup_complete
                     && !r.review_reservation
                     && r.bare_repo.as_ref().is_some_and(|b| b.target_inode == 0)
                     && r.worktree.as_ref().is_some_and(|p| p.target_inode != 0)
@@ -302,19 +229,62 @@ impl ExitedIndex {
 }
 
 impl DurableSignalStore {
+    /// Retire the local owner after all moves and exact unregisters succeed;
+    /// unacknowledged terminals remain in the FIFO with their original identity.
+    pub(crate) async fn retire_removed_agent_workspace(
+        &self,
+        id: String,
+        full: bool,
+    ) -> io::Result<Vec<ExitedAgentRecord>> {
+        let persisted = self.persisted_tx.clone();
+        self.writer
+            .run(move |o| {
+                let keys = o.exited.by_agent.get(&id).cloned().unwrap_or_default();
+                for key in &keys {
+                    let Some(mut exit) = o.exited.records.get(key).cloned() else {
+                        continue;
+                    };
+                    exit.physical_cleanup_complete = true;
+                    exit.service_disposition = ExitedAgentDisposition::Cleaned;
+                    exit.worktree_disposition = ExitedAgentDisposition::Cleaned;
+                    o.update_exited_agent(exit)?;
+                    if full {
+                        if let Some(mut exit) = o.exited.records.get(key).cloned() {
+                            if exit.live_session_facts != DurableLiveSessionFacts::default() {
+                                exit.live_session_facts = DurableLiveSessionFacts::default();
+                                o.write_exited_agent(&exit)?;
+                            }
+                        }
+                    }
+                }
+                if let Some(mut agent) = o.exited.sidecars.session_journal.agents.get(&id).cloned()
+                {
+                    if agent.review.is_some() || (full && agent.execution.is_some()) {
+                        agent.review = None;
+                        if full {
+                            agent.execution = None;
+                        }
+                        o.write_session_entry(Entry::Agent(agent))?;
+                    }
+                }
+                if full {
+                    o.retire_removed_agent_codex_records(&id)?;
+                    persisted.send_replace(o.meta.next);
+                }
+                Ok(keys
+                    .iter()
+                    .filter_map(|key| o.exited.records.get(key).cloned())
+                    .collect())
+            })
+            .await
+            .map_err(|_| redacted_error("agent workspace retirement failed"))?
+    }
+
     pub(crate) async fn begin_session_execution(&self, key: SessionExecutionKey) -> io::Result<()> {
         self.writer
             .run(move |o| {
                 if !valid_key(&key) {
                     return Err(redacted_error("invalid session execution key"));
-                }
-                if o.exited
-                    .sidecars
-                    .session_journal
-                    .receipts
-                    .contains_key(&receipt_key(&key))
-                {
-                    return Err(redacted_error("session purge fences this execution"));
                 }
                 let prior = o.exited.sidecars.session_journal.agents.get(&key.agent_id);
                 if let Some(prior) = prior {
@@ -327,16 +297,11 @@ impl DurableSignalStore {
                         return Err(redacted_error("session execution is fenced"));
                     }
                 }
-                let first = key.generation == 0
-                    && prior.is_none()
-                    && !o.exited.by_agent.contains_key(&key.agent_id)
-                    && !o.exited.sidecars.sessions.contains_key(&key.agent_id);
                 let review = prior.and_then(|p| p.review.clone());
                 let execution = prior.and_then(|p| p.execution.clone());
                 o.write_session_entry(Entry::Agent(AgentSessions {
                     attempt: key,
                     review,
-                    first,
                     execution,
                 }))
             })
@@ -444,13 +409,11 @@ impl DurableSignalStore {
                 {
                     return Err(redacted_error("invalid parked review owner"));
                 }
-                if park.live_session_facts.session_id.is_some() {
-                    if !installed
-                        && read_agent_tasks(&o.agent_tasks).get(id) != Some(&agent.attempt.task_id)
-                    {
-                        return Err(redacted_error("legacy review task mismatch"));
-                    }
-                    o.write_exact_locator(Some(park), proof.execution.clone())?;
+                if park.live_session_facts.session_id.is_some()
+                    && !installed
+                    && read_agent_tasks(&o.agent_tasks).get(id) != Some(&agent.attempt.task_id)
+                {
+                    return Err(redacted_error("legacy review task mismatch"));
                 }
                 agent.review = Some(proof);
                 o.write_session_entry(Entry::Agent(agent))
@@ -521,7 +484,6 @@ impl DurableSignalStore {
                         .cloned()
                         .collect();
                     for mut park in parks {
-                        park.keep_worktree = false;
                         park.worktree_disposition = ExitedAgentDisposition::Cleaned;
                         o.update_exited_agent(park)?;
                     }
@@ -552,16 +514,13 @@ impl DurableSignalStore {
                 };
                 if !valid_execution(&execution)
                     || agent.attempt != execution.key
-                    || (execution.cwd.is_none() && (!agent.first || agent.execution.is_some()))
+                    || execution.cwd.is_none()
                     || agent
                         .execution
                         .as_ref()
                         .is_some_and(|e| e.key == execution.key && *e != execution)
                 {
                     return Err(redacted_error("conflicting session execution evidence"));
-                }
-                if agent.execution.as_ref() != Some(&execution) {
-                    o.preserve_review_facts(&execution.key.agent_id)?;
                 }
                 agent.execution = Some(execution);
                 o.write_session_entry(Entry::Agent(agent))
@@ -587,6 +546,7 @@ impl DurableSignalStore {
             .map_err(|_| redacted_error("session execution lookup failed"))
     }
 
+    #[cfg(test)]
     pub(crate) async fn session_attempt(
         &self,
         id: String,
@@ -602,106 +562,5 @@ impl DurableSignalStore {
             })
             .await
             .map_err(|_| redacted_error("session attempt lookup failed"))
-    }
-
-    pub(crate) async fn check_session_purge(
-        &self,
-        key: SessionExecutionKey,
-        command: String,
-        fingerprint: [u8; 32],
-    ) -> io::Result<Option<SessionPurgeReceipt>> {
-        self.writer
-            .run(move |o| {
-                let journal = &o.exited.sidecars.session_journal;
-                let receipt = journal.receipts.get(&receipt_key(&key));
-                if let Some(found) = journal.command_ids.get(&command) {
-                    if *found != fingerprint
-                        || receipt.is_none_or(|r| r.commands.get(&command) != Some(found))
-                    {
-                        return Err(redacted_error("session purge command id conflict"));
-                    }
-                }
-                if receipt.is_some_and(|r| r.execution.key != key) {
-                    return Err(redacted_error("session purge execution conflict"));
-                }
-                Ok(receipt.cloned())
-            })
-            .await
-            .map_err(|_| redacted_error("session purge receipt lookup failed"))?
-    }
-
-    pub(crate) async fn retire_completed_session(
-        &self,
-        key: SessionExecutionKey,
-        locator_revision: Option<Uuid>,
-    ) -> io::Result<()> {
-        self.writer
-            .run(move |o| {
-                let journal = &o.exited.sidecars.session_journal;
-                if !journal.receipts.get(&receipt_key(&key)).is_some_and(|r| {
-                    r.complete && r.execution.key == key && r.locator_revision == locator_revision
-                }) {
-                    return Err(redacted_error(
-                        "session purge must complete before retirement",
-                    ));
-                }
-                if let Some(agent) = journal
-                    .agents
-                    .get(&key.agent_id)
-                    .filter(|a| a.execution.as_ref().is_some_and(|e| e.key == key))
-                {
-                    let mut agent = agent.clone();
-                    agent.execution = None;
-                    o.write_session_entry(Entry::Agent(agent))?;
-                }
-                if let Some(revision) = locator_revision {
-                    o.retire_session_locator(&key.agent_id, revision)?;
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|_| redacted_error("completed session retirement failed"))?
-    }
-
-    pub(crate) async fn write_session_purge(
-        &self,
-        mut receipt: SessionPurgeReceipt,
-        command: String,
-        fingerprint: [u8; 32],
-    ) -> io::Result<()> {
-        self.writer
-            .run(move |o| {
-                let journal = &o.exited.sidecars.session_journal;
-                let key = receipt_key(&receipt.execution.key);
-                let prior = journal.receipts.get(&key);
-                if let Some(r) = prior {
-                    if r.execution != receipt.execution
-                        || r.targets != receipt.targets
-                        || r.locator_revision != receipt.locator_revision
-                        || (r.complete && !receipt.complete)
-                    {
-                        return Err(redacted_error("session purge receipt changed"));
-                    }
-                    receipt.commands = r.commands.clone();
-                } else if receipt.complete || journal.receipts.len() >= MAX_RECEIPTS {
-                    return Err(redacted_error("session purge receipt capacity unavailable"));
-                }
-                if command.is_empty()
-                    || command.len() > 256
-                    || journal.command_ids.get(&command).is_some_and(|f| {
-                        *f != fingerprint || !receipt.commands.contains_key(&command)
-                    })
-                    || (!receipt.commands.contains_key(&command)
-                        && receipt.commands.len() >= MAX_COMMAND_IDS)
-                {
-                    return Err(redacted_error(
-                        "session purge command id conflict or capacity exhausted",
-                    ));
-                }
-                receipt.commands.insert(command, fingerprint);
-                o.write_session_entry(Entry::Purge(receipt))
-            })
-            .await
-            .map_err(|_| redacted_error("session purge receipt persistence failed"))?
     }
 }

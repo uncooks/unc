@@ -1,3 +1,11 @@
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { agentDataRemovals, tasks } from "@/server/db/schema";
+import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
+import {
+  createSessionExportWaiter,
+  setSessionExportWaiterForTests,
+} from "@/server/runtime/session-export-waiter";
 import { setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { attachFixtureRepository } from "../helpers/fixtures";
 import assert from "node:assert/strict";
@@ -39,12 +47,15 @@ import { appRouter } from "@/server/trpc/router";
 import { POST as UPLOAD_POST } from "@/app/api/session-export/[exportId]/route";
 import { GET as EVENTS_GET } from "@/app/api/session-export/[exportId]/events/route";
 import { getExport, exportBlob } from "@/server/engine/session-export-store";
-import { cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
 import { getFileStorage, setFileStorageForTests } from "@/server/storage";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask, signUpAndCreateOrganization } from "../helpers/fixtures";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
-import { runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import { TEST_SPAWN_INCARNATION_ID } from "../helpers/runtime-signal";
 import type { PGlite } from "@electric-sql/pglite";
 
@@ -55,17 +66,7 @@ vi.mock("@/server/runtime/connection", async () => {
   return { ...actual, isRuntimeConnected: vi.fn(() => true) };
 });
 
-vi.mock("@/server/runtime/commands", async () => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
-    "@/server/runtime/commands",
-  );
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
 
 import {
   isRuntimeConnected,
@@ -73,6 +74,9 @@ import {
   sendCommandWithAck,
 } from "@/server/runtime/connection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+import * as runtimeCommands from "@/server/runtime/commands";
+
+checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);
 import { RUNTIME_PROTOCOL_VERSION, type RuntimeCommandBody } from "@/server/runtime/protocol";
 
 async function selectReplacementDefault(
@@ -183,6 +187,23 @@ async function setup(
   return { caller: appRouter.createCaller(ctx), headers, s, organizationId, runtimeId };
 }
 
+async function markRemoval(
+  fixture: Awaited<ReturnType<typeof setup>>,
+  scope: "checkout" | "agent" = "checkout",
+) {
+  const { runtimeId, s } = fixture;
+  assert(runtimeId);
+  const agentId = s.coordinator.id;
+  await db.transaction(async (tx) => {
+    await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, s.taskId)).for(TASK_ROW_LOCK);
+    await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("update");
+    await requestAgentDataRemoval(tx, [{ agentId, runtimeId, scope }]);
+  });
+  const row = await removalPending(db, runtimeId, agentId);
+  assert(row);
+  return row;
+}
+
 async function terminallyCleanedGitSession(label: string) {
   const fixture = await setup(label, { taskStatus: "completed" });
   const { s, runtimeId } = fixture;
@@ -196,30 +217,9 @@ async function terminallyCleanedGitSession(label: string) {
       turnIncarnationId: TEST_SPAWN_INCARNATION_ID,
     })
     .where(eq(agents.id, agentId));
-  const replacementUrl = await selectReplacementDefault(db, s);
-
-  const remove = vi.fn<(runtime: string, command: RuntimeCommandBody) => void>();
-  sendMock.mockImplementationOnce(async (...args) => {
-    await runSendBoundary(args, () => {
-      remove(args[0], args[1]);
-    });
-    return {
-      v: RUNTIME_PROTOCOL_VERSION,
-      kind: "commandAck",
-      commandId: "cleaned",
-      accepted: true,
-    };
-  });
-  await cleanupTaskWorktrees(db, s.taskId, replacementUrl);
-  expect(remove).toHaveBeenCalledOnce();
-  expect(remove.mock.calls[0]?.[0]).toBe(runtimeId);
-  expect(remove.mock.calls[0]?.[1]).toMatchObject({
-    type: "RemoveWorktree",
-    repoUrl: pinnedRepoUrl,
-    verifiedOwner,
-    worktreePath: `/repos/worktrees/frozen-store/${String(agentId)}`,
-    expectedSpawnIncarnationId: TEST_SPAWN_INCARNATION_ID,
-  });
+  await selectReplacementDefault(db, s);
+  const row = await markRemoval(fixture);
+  await settleAgentDataRemoval(db, row, { done: true });
   const [cleaned] = await db.select().from(agents).where(eq(agents.id, agentId));
   expect(cleaned).toMatchObject({
     worktreePath: "",
@@ -482,6 +482,92 @@ describe("task.exportAgentSession — runtime-fed happy path", () => {
 });
 
 describe("task.exportAgentSession — degraded paths", () => {
+  it.each([
+    { scope: "checkout", error: null, connected: true, warning: null },
+    {
+      scope: "checkout",
+      error: "filesystem refused removal",
+      connected: true,
+      warning: "filesystem refused removal",
+    },
+    { scope: "agent", error: null, connected: true, warning: "conversation is being removed" },
+    { scope: "checkout", error: null, connected: false, warning: "runtime is not connected" },
+  ] as const)(
+    "handles an export with $scope removal (error=$error, connected=$connected)",
+    async ({ scope, error, connected, warning }) => {
+      const f = await setup("removing");
+      connectedMock.mockReturnValue(connected);
+      const row = await markRemoval(f, scope);
+      if (error)
+        await db
+          .update(agentDataRemovals)
+          .set({ lastError: error })
+          .where(eq(agentDataRemovals.id, row.id));
+      const input = { projectId: f.s.projectId, taskId: f.s.taskId, agentId: f.s.coordinator.id };
+      if (warning) {
+        const result = await f.caller.task.exportAgentSession(input);
+        const zip = await readZip(result.url.split("/")[3] ?? "");
+        expect(await zip.file("manifest.json")?.async("string")).toContain(warning);
+        expect(zip.file("transcript.jsonl")).toBeNull();
+      } else {
+        await expect(f.caller.task.exportAgentSession(input)).rejects.toMatchObject({
+          code: "PRECONDITION_FAILED",
+          message:
+            "Download the session again after this agent's files are removed. This usually takes a few seconds.",
+        });
+        expect(await db.select().from(sessionExports)).toEqual([]);
+      }
+      expect(sendMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("discards a refused unsent export and retries without a path", async () => {
+    const f = await setup("raced");
+    const sessionId = crypto.randomUUID();
+    await db.update(agents).set({ sessionId }).where(eq(agents.id, f.s.coordinator.id));
+    const waiter = createSessionExportWaiter();
+    setSessionExportWaiterForTests(waiter);
+    const framed = vi.fn();
+    sendMock.mockImplementationOnce(async (...args) => {
+      await markRemoval(f);
+      await runSendBoundary(args, framed);
+      throw new Error("export should be refused at the final fence");
+    });
+    const input = { projectId: f.s.projectId, taskId: f.s.taskId, agentId: f.s.coordinator.id };
+    await expect(f.caller.task.exportAgentSession(input)).rejects.toMatchObject({
+      code: "PRECONDITION_FAILED",
+    });
+    expect(framed).not.toHaveBeenCalled();
+    expect(waiter.count()).toBe(0);
+    expect(await db.select().from(sessionExports)).toEqual([]);
+    assert(f.runtimeId);
+    const removal = await removalPending(db, f.runtimeId, f.s.coordinator.id);
+    assert(removal);
+    await settleAgentDataRemoval(db, removal, { done: true });
+    sendMock.mockImplementationOnce(async (...args) => {
+      const command = asExportCommand(args[1]);
+      await runSendBoundary(args, () => {
+        expect(command.sessionId).toBe(sessionId);
+        expect(command).not.toHaveProperty("worktreePath");
+      });
+      await actAsRuntime(command);
+      return {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: "exported",
+        accepted: true,
+      };
+    });
+    const result = await f.caller.task.exportAgentSession(input);
+    expect(
+      await (
+        await readZip(result.url.split("/")[3] ?? "")
+      )
+        .file("transcript.jsonl")
+        ?.async("string"),
+    ).toContain("adapter transcript");
+  });
+
   it("builds an events-only ZIP when the runtime is disconnected, and says so in the manifest", async () => {
     const { caller, s } = await setup("disc");
     connectedMock.mockReturnValue(false);
@@ -782,147 +868,159 @@ describe("task.exportAgentSession — tenancy and scoping", () => {
 });
 
 describe("task.exportAgentSession — relayed through a peer replica", () => {
-  it("keeps the full export through the caller's Redis outage and empty rediscovery", async () => {
-    const { caller, s, runtimeId } = await setup("relay", { relay: true });
-    assert(runtimeId);
-    await seedEvents(s.taskId, s.coordinator.id, 2);
-    const presence = {
-      runtimeId,
-      connectionId: ulid(),
-      activeConnectionSeq: 1,
-      capabilities: [],
-      ready: true,
-    };
-    // B holds the runtime socket and its fresh durable session throughout.
-    await db
-      .update(runtimes)
-      .set({
-        status: "connected",
-        activeConnectionId: presence.connectionId,
+  it.each(["Redis outage", "removal before the relayed frame"] as const)(
+    "handles a peer's export fence: %s",
+    async (mode) => {
+      const fixture = await setup("relay", { relay: true });
+      const { caller, s, runtimeId } = fixture;
+      assert(runtimeId);
+      await seedEvents(s.taskId, s.coordinator.id, 2);
+      const presence = {
+        runtimeId,
+        connectionId: ulid(),
         activeConnectionSeq: 1,
-        connectionLeaseAt: new Date(),
-      })
-      .where(eq(runtimes.id, runtimeId));
-    const network = replicaTestNetwork();
-    const endpointA = network.endpoint(),
-      endpointB = network.endpoint();
-    let scans = 0;
-    const keys = endpointA.io.keys.bind(endpointA.io);
-    endpointA.io.keys = (prefix) => {
-      scans++;
-      return keys(prefix);
-    };
-    const a = new ReplicaTransport(endpointA.io),
-      b = new ReplicaTransport(endpointB.io);
-    const refuse = () => Promise.reject(new Error("the runtime relay is mocked here"));
-    let renewal: Promise<void> = Promise.resolve();
-    let validating: () => void = () => undefined;
-    const callerRouter = new RuntimeReplicaRouter(db, a, {
-      sessions: () => [],
-      validate: () => Promise.resolve(false),
-      send: refuse,
-    });
-    let command: ExportCommand | undefined;
-    const owner = new RuntimeReplicaRouter(db, b, {
-      sessions: () => [presence],
-      validate: async () => {
-        validating();
-        await renewal;
-        return true;
-      },
-      send: async (request) => {
-        assert(request.dispatchFence);
-        await request.dispatchFence(() => {
-          command = asExportCommand(request.message.command);
-        });
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: request.message.commandId,
-          accepted: true,
-        };
-      },
-    });
-    let releaseRenewal: () => void = () => undefined;
-    try {
-      await a.start();
-      await b.start();
-      await owner.start();
-      await callerRouter.start();
-      installRuntimeReplicaPort(callerRouter);
-      expect(callerRouter.remote(runtimeId)).toBeDefined();
-      // Each call is one export poll that found the runtime missing from A's view.
-      const firstPoll = Promise.withResolvers<null>();
-      const presenceComplete = callerRouter.presenceComplete.bind(callerRouter);
-      const polls = vi.spyOn(callerRouter, "presenceComplete").mockImplementation(() => {
-        firstPoll.resolve(null);
-        return presenceComplete();
+        capabilities: [],
+        ready: true,
+      };
+      // B holds the runtime socket and its fresh durable session throughout.
+      await db
+        .update(runtimes)
+        .set({
+          status: "connected",
+          activeConnectionId: presence.connectionId,
+          activeConnectionSeq: 1,
+          connectionLeaseAt: new Date(),
+        })
+        .where(eq(runtimes.id, runtimeId));
+      const network = replicaTestNetwork();
+      const endpointA = network.endpoint(),
+        endpointB = network.endpoint();
+      let scans = 0;
+      const keys = endpointA.io.keys.bind(endpointA.io);
+      endpointA.io.keys = (prefix) => {
+        scans++;
+        return keys(prefix);
+      };
+      const a = new ReplicaTransport(endpointA.io),
+        b = new ReplicaTransport(endpointB.io);
+      const refuse = () => Promise.reject(new Error("the runtime relay is mocked here"));
+      let renewal: Promise<void> = Promise.resolve();
+      let validating: () => void = () => undefined;
+      const callerRouter = new RuntimeReplicaRouter(db, a, {
+        sessions: () => [],
+        validate: () => Promise.resolve(false),
+        send: refuse,
       });
-      sendMock.mockImplementation(async (rt, body, timeout, authority, _id, before, fence) => {
-        assert(fence?.policy?.kind === "session-export");
-        const ack = await sendCommandWithAck(
-          rt,
-          { v: RUNTIME_PROTOCOL_VERSION, kind: "command", commandId: ulid(), command: body },
-          timeout ?? 30_000,
-          undefined,
-          authority,
-          before,
-          fence,
-        );
-        // The runtime ACKs; then the shared Redis restarts without its keys.
-        await endpointA.disconnect();
-        network.flush();
-        return ack;
-      });
-      const exporting = caller.task.exportAgentSession({
-        projectId: s.projectId,
-        taskId: s.taskId,
-        agentId: s.coordinator.id,
-      });
-
-      // 1. A pending poll while A's link is down.
-      await Promise.race([
-        firstPoll.promise,
-        exporting.then(() => {
-          throw new Error("Export settled before polling through the outage");
-        }),
-      ]);
-      expect(a.isReady).toBe(false);
-
-      // 2. B's re-advertisement is held; A reconnects and scans nothing.
-      renewal = new Promise<void>((resolve) => (releaseRenewal = resolve));
-      const entered = new Promise<void>((resolve) => (validating = resolve));
-      owner.changed();
-      await entered;
-      const scansBefore = scans;
-      endpointA.reconnect();
-      await vi.waitFor(() => {
-        expect(scans).toBeGreaterThan(scansBefore);
-      });
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      expect(callerRouter.remoteIds()).toEqual([]);
-      const pollsBefore = polls.mock.calls.length;
-      await vi.waitFor(
-        () => {
-          expect(polls.mock.calls.length).toBeGreaterThan(pollsBefore);
+      let command: ExportCommand | undefined;
+      const owner = new RuntimeReplicaRouter(db, b, {
+        sessions: () => [presence],
+        validate: async () => {
+          validating();
+          await renewal;
+          return true;
         },
-        { timeout: 5000 },
-      );
-      expect((await getExport(db, command?.exportId ?? ""))?.state).toBe("pending");
+        send: async (request) => {
+          assert(request.dispatchFence);
+          if (mode === "removal before the relayed frame") await markRemoval(fixture);
+          await request.dispatchFence(() => {
+            command = asExportCommand(request.message.command);
+          });
+          return {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: request.message.commandId,
+            accepted: true,
+          };
+        },
+      });
+      let releaseRenewal: () => void = () => undefined;
+      try {
+        await a.start();
+        await b.start();
+        await owner.start();
+        await callerRouter.start();
+        installRuntimeReplicaPort(callerRouter);
+        expect(callerRouter.remote(runtimeId)).toBeDefined();
+        // Each call is one export poll that found the runtime missing from A's view.
+        const firstPoll = Promise.withResolvers<null>();
+        const presenceComplete = callerRouter.presenceComplete.bind(callerRouter);
+        const polls = vi.spyOn(callerRouter, "presenceComplete").mockImplementation(() => {
+          firstPoll.resolve(null);
+          return presenceComplete();
+        });
+        sendMock.mockImplementation(async (rt, body, timeout, authority, _id, before, fence) => {
+          assert(fence?.policy?.kind === "session-export");
+          const ack = await sendCommandWithAck(
+            rt,
+            { v: RUNTIME_PROTOCOL_VERSION, kind: "command", commandId: ulid(), command: body },
+            timeout ?? 30_000,
+            undefined,
+            authority,
+            before,
+            fence,
+          );
+          // The runtime ACKs; then the shared Redis restarts without its keys.
+          await endpointA.disconnect();
+          network.flush();
+          return ack;
+        });
+        const exporting = caller.task.exportAgentSession({
+          projectId: s.projectId,
+          taskId: s.taskId,
+          agentId: s.coordinator.id,
+        });
 
-      // 3. Only now does the runtime's upload land; the original export wins.
-      assert(command);
-      await actAsRuntime(command);
-      const result = await exporting;
-      expect(result.url).toBe(`/api/session-export/${command.exportId}/download`);
-      expect(Object.keys((await readZip(command.exportId)).files)).toContain("transcript.jsonl");
-    } finally {
-      releaseRenewal();
-      installRuntimeReplicaPort(undefined);
-      await callerRouter.close();
-      await owner.close();
-      await a.close();
-      await b.close();
-    }
-  });
+        if (mode === "removal before the relayed frame") {
+          await expect(exporting).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+          expect(command).toBeUndefined();
+          expect(await db.select().from(sessionExports)).toEqual([]);
+          return;
+        }
+
+        // 1. A pending poll while A's link is down.
+        await Promise.race([
+          firstPoll.promise,
+          exporting.then(() => {
+            throw new Error("Export settled before polling through the outage");
+          }),
+        ]);
+        expect(a.isReady).toBe(false);
+
+        // 2. B's re-advertisement is held; A reconnects and scans nothing.
+        renewal = new Promise<void>((resolve) => (releaseRenewal = resolve));
+        const entered = new Promise<void>((resolve) => (validating = resolve));
+        owner.changed();
+        await entered;
+        const scansBefore = scans;
+        endpointA.reconnect();
+        await vi.waitFor(() => {
+          expect(scans).toBeGreaterThan(scansBefore);
+        });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(callerRouter.remoteIds()).toEqual([]);
+        const pollsBefore = polls.mock.calls.length;
+        await vi.waitFor(
+          () => {
+            expect(polls.mock.calls.length).toBeGreaterThan(pollsBefore);
+          },
+          { timeout: 5000 },
+        );
+        expect((await getExport(db, command?.exportId ?? ""))?.state).toBe("pending");
+
+        // 3. Only now does the runtime's upload land; the original export wins.
+        assert(command);
+        await actAsRuntime(command);
+        const result = await exporting;
+        expect(result.url).toBe(`/api/session-export/${command.exportId}/download`);
+        expect(Object.keys((await readZip(command.exportId)).files)).toContain("transcript.jsonl");
+      } finally {
+        releaseRenewal();
+        installRuntimeReplicaPort(undefined);
+        await callerRouter.close();
+        await owner.close();
+        await a.close();
+        await b.close();
+      }
+    },
+  );
 });

@@ -121,8 +121,7 @@ import { maybeFireLongIdleWorkersNudge } from "@/server/engine/long-idle-workers
 /**
  * Parse a positive-integer env var, falling back on missing/garbage/≤0 values.
  * Present-but-rejected logs, so `DORMANCY_IDLE_TTL_MS=0` meaning "park instantly"
- * does not silently become the default with no trace. (Same idiom as
- * `worktree-sweep.ts`.)
+ * does not silently become the default with no trace.
  */
 function envInt(name: string, fallback: number): number {
   const raw = process.env[name];
