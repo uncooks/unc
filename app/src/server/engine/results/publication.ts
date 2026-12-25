@@ -437,11 +437,17 @@ async function requireDispatchOwner(
   throw new PublicationOwnerStaleError("Result publication owner is stale");
 }
 
-export class PublicationValidationPending extends Error {
+/** The publication waits and rechecks. Nothing was sent and nothing failed. */
+export abstract class PublicationWait extends Error {}
+
+export class PublicationValidationPending extends PublicationWait {
   constructor(readonly roundId?: string) {
     super();
   }
 }
+
+/** The coordinator row names a process that has not started, so no pin can match the runtime. */
+export class PublicationStartPending extends PublicationWait {}
 
 /** Provider create evidence survives stage checkpoints and effect re-arming. */
 function hasCreateEvidence(effect: TaskEffectRow): boolean {
@@ -505,19 +511,22 @@ async function checkpoint(
   });
 }
 
-/** Release only the stopped effect's provably unsent reservation under its owner transaction. */
+/** Release only the effect's provably unsent reservation under its owner transaction. */
 async function releaseUnsentPublicationPush(
   tx: Tx,
   effect: Pick<TaskEffectRow, "id" | "taskId">,
   projectId: string,
-): Promise<void> {
+  restart?: { startingIncarnation: string | null },
+): Promise<boolean> {
   // The frozen command can survive an unsent re-arm. A counted send must
   // still reconcile even if the Result or the repository has changed.
-  await tx
+  const released = await tx
     .update(gitPushRequests)
     .set({
       state: "failed",
-      error: "Result publication stopped before push",
+      error: restart
+        ? "The coordinator restarted before the push was sent"
+        : "Result publication stopped before push",
       errorClass: "permanent",
       completedAt: dbNow(),
       deadlineClaimToken: null,
@@ -531,8 +540,13 @@ async function releaseUnsentPublicationPush(
         eq(gitPushRequests.origin, "publication"),
         eq(gitPushRequests.state, "dispatching"),
         eq(gitPushRequests.sendAttempts, 0),
+        // A reservation pinned to the starting process becomes valid once it runs.
+        restart &&
+          sql`${gitPushRequests.credentialFence}->'checkout'->>'expectedSpawnIncarnationId' IS DISTINCT FROM ${restart.startingIncarnation}`,
       ),
-    );
+    )
+    .returning({ id: gitPushRequests.id });
+  return released.length > 0;
 }
 
 async function deferPublication(db: AppDb, effect: TaskEffectRow, reason: string) {
@@ -564,9 +578,15 @@ async function deferPublication(db: AppDb, effect: TaskEffectRow, reason: string
   });
 }
 
-/** Validation owns no retry budget. Keep the same landing and recheck
- * eligibility without recording an error or requiring a second request. */
-async function waitForPublicationValidation(db: AppDb, effect: TaskEffectRow) {
+/** Validation and coordinator starts own no retry budget. Recheck eligibility
+ * without recording an error or requiring a second request. Validation keeps
+ * the same landing; a start releases a reservation that pins another process. */
+async function waitForPublication(
+  db: AppDb,
+  effect: TaskEffectRow,
+  payload: ResultPublishPayload,
+  wait: PublicationWait,
+) {
   const boundary = productionTaskEntityMutationBoundary(db);
   return boundary.settle(
     db.transaction((tx) =>
@@ -578,6 +598,17 @@ async function waitForPublicationValidation(db: AppDb, effect: TaskEffectRow) {
         const clearWait =
           lastError === "waiting for Result validation" ||
           lastError?.startsWith("waiting for push ");
+        let released = false;
+        if (wait instanceof PublicationStartPending) {
+          const [coordinator] = await ownerTx
+            .select({ startingIncarnation: agents.turnIncarnationId })
+            .from(agents)
+            .where(and(eq(agents.taskId, effect.taskId), eq(agents.wireName, "coordinator")))
+            .limit(1);
+          released = await releaseUnsentPublicationPush(ownerTx, effect, payload.projectId, {
+            startingIncarnation: coordinator?.startingIncarnation ?? null,
+          });
+        }
         const rearmed = await rearmEffect(ownerTx, effect.id, {
           availableAt: dbNowPlus(sql`interval '5 seconds'`),
           predicate: and(eq(taskEffects.state, "leased"), eq(taskEffects.leaseToken, leaseToken)),
@@ -585,6 +616,10 @@ async function waitForPublicationValidation(db: AppDb, effect: TaskEffectRow) {
             attemptState: "claimed",
             dispatchedAt: null,
             ...(clearWait ? { lastError: null } : {}),
+            // A released id is settled; the next push needs its own.
+            ...(released
+              ? { resultPublishPushSequence: lease.effect.resultPublishPushSequence + 1 }
+              : {}),
           },
         });
         if (!rearmed.length) return { value: "lost_lease" as const, sources: [] };
@@ -1319,6 +1354,7 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
             coordinator: { id: coordinatorId, branchName: payload.headBranch },
             runtimeId,
             ownerEffectId: effect.id,
+            startAdmission: true,
             // A head that can't merge into its base would only start a CI run
             // that fails; the runtime refuses it before it reaches the remote.
             mergeCheckBase: project.nudgeOnMergeConflict ? payload.baseBranch : null,
@@ -1576,9 +1612,9 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
         ? ({ outcome: "contention_deferred", site } as const)
         : ({ outcome: "lost_lease" } as const);
     }
-    if (error instanceof PublicationValidationPending)
+    if (error instanceof PublicationWait)
       return {
-        outcome: await waitForPublicationValidation(db, effect),
+        outcome: await waitForPublication(db, effect, payload, error),
       } as const;
     if (error instanceof PublicationOwnerStaleError) {
       console.warn("[publication] stale owner", {
@@ -2297,6 +2333,7 @@ export async function retryResultPublication(
 registerRuntimePolicyError("PublicationLeaseLostError", PublicationLeaseLostError.prototype);
 registerRuntimePolicyError("PublicationOwnerStaleError", PublicationOwnerStaleError.prototype);
 registerRuntimePolicyError("PublicationValidationPending", PublicationValidationPending.prototype);
+registerRuntimePolicyError("PublicationStartPending", PublicationStartPending.prototype);
 const publicationOwnerPolicy = defineDispatchOwnerPolicy(
   "publication-owner",
   z.object({

@@ -2573,52 +2573,92 @@ describe("exact Result publication outbox", () => {
     return { sentIds, executions: () => executions };
   }
 
-  it.each(["idle_ttl", "dormancy_park", "respawned", "no exit", "mismatched exit"] as const)(
-    "requires exact parked checkout evidence for Result publication after %s",
-    async (reason) => {
-      const { db, pglite, seeded, headSha } = await fixture(2201);
-      try {
-        await attachRuntime(db, seeded);
-        const [agent] = await db.select().from(agents).where(eq(agents.id, seeded.coordinator.id));
-        const coordinator = must(agent, "coordinator");
-        const identity = {
+  /** Records the coordinator's process facts the way starts, stops and runtime reports do. */
+  async function coordinatorProcess(
+    db: AppDb,
+    seeded: { taskId: string; coordinator: { id: number } },
+  ) {
+    const [agent] = await db.select().from(agents).where(eq(agents.id, seeded.coordinator.id));
+    const coordinator = must(agent, "coordinator");
+    const identity = {
+      agentId: coordinator.id,
+      runtimeId: must(coordinator.runtimeId, "coordinator runtime"),
+      executionGeneration: coordinator.executionGeneration,
+      spawnIncarnationId: must(coordinator.turnIncarnationId, "coordinator incarnation"),
+    };
+    const update = (values: Partial<typeof agents.$inferInsert>) =>
+      db.update(agents).set(values).where(eq(agents.id, coordinator.id));
+    async function append(payload: AgentLifecycleEventPayload) {
+      const [current] = await db.select().from(agents).where(eq(agents.id, coordinator.id));
+      const applied = await db.transaction((tx) =>
+        appendAndProjectAgentLifecycle(tx, {
+          taskId: seeded.taskId,
           agentId: coordinator.id,
-          runtimeId: must(coordinator.runtimeId, "coordinator runtime"),
-          executionGeneration: coordinator.executionGeneration,
-          spawnIncarnationId: crypto.randomUUID(),
-        };
-        async function append(payload: AgentLifecycleEventPayload) {
-          const [current] = await db.select().from(agents).where(eq(agents.id, identity.agentId));
-          const applied = await db.transaction((tx) =>
-            appendAndProjectAgentLifecycle(tx, {
-              taskId: seeded.taskId,
-              agentId: identity.agentId,
-              previousLifecycleEventId: current?.lastLifecycleEventId ?? null,
-              dedupeKey: ulid(),
-              source: "system",
-              payload,
-            }),
-          );
-          expect(applied.applied).toBe(true);
-        }
-        await db
-          .update(agents)
-          .set({ state: "unknown", turnIncarnationId: null, pid: null })
-          .where(eq(agents.id, identity.agentId));
-        await append({ type: "AgentLifecycleSpawnRequested", ...identity });
-        await append({ type: "AgentLifecycleSpawned", ...identity, pid: 123, turnEpoch: 1 });
-        await db
-          .update(tasks)
-          .set({ runtimeId: identity.runtimeId })
-          .where(eq(tasks.id, seeded.taskId));
-        const result = await submit(db, seeded, "parked-publication");
-        const stopReason = reason === "dormancy_park" ? reason : "idle_ttl";
+          previousLifecycleEventId: current?.lastLifecycleEventId ?? null,
+          dedupeKey: ulid(),
+          source: "system",
+          payload,
+        }),
+      );
+      expect(applied.applied).toBe(true);
+    }
+    const starts = and(
+      eq(taskEffects.taskId, seeded.taskId),
+      eq(taskEffects.effectKind, "runtime_spawn"),
+    );
+    await db
+      .update(tasks)
+      .set({ runtimeId: identity.runtimeId })
+      .where(eq(tasks.id, seeded.taskId));
+    return {
+      coordinator,
+      identity,
+      /** Name the next process before it exists, as arming a start does. */
+      async armStart() {
+        identity.spawnIncarnationId = crypto.randomUUID();
+        await update({
+          runtimeId: identity.runtimeId,
+          turnIncarnationId: identity.spawnIncarnationId,
+          turnEpoch: 0,
+          intentionalStopAt: null,
+          stopReason: null,
+          retryNotBefore: null,
+          retryReason: null,
+        });
+        await db.insert(taskEffects).values({
+          id: ulid(),
+          taskId: seeded.taskId,
+          originCycle: 1,
+          effectKind: "runtime_spawn",
+          target: String(coordinator.id),
+          agentId: String(coordinator.id),
+          runtimeId: identity.runtimeId,
+          executionGeneration: identity.executionGeneration,
+          spawnIncarnationId: identity.spawnIncarnationId,
+          commandId: ulid(),
+          payload: {},
+          state: "pending",
+        });
+        return identity.spawnIncarnationId;
+      },
+      /** The runtime accepted the start but has not reported a process. */
+      async acceptStart() {
+        await db.update(taskEffects).set({ state: "succeeded" }).where(starts);
+        await update({ runtimeSpawnAcceptedIncarnationId: identity.spawnIncarnationId });
+      },
+      async confirmStart(pid: number) {
+        await append({ type: "AgentLifecycleSpawned", ...identity, pid, turnEpoch: 1 });
+        await db.update(taskEffects).set({ state: "succeeded" }).where(starts);
+      },
+      async failStart(retryNotBefore: Date | null) {
+        await append({ type: "AgentLifecycleSpawnFailed", ...identity, error: "no capacity" });
+        await db.update(taskEffects).set({ state: "dead" }).where(starts);
+        await update({ retryNotBefore, retryReason: retryNotBefore && "network" });
+      },
+      async sleep(stopReason: "idle_ttl" | "dormancy_park" = "idle_ttl", exit = true) {
         await append({ type: "AgentLifecycleStopRequested", ...identity, reason: stopReason });
-        await db
-          .update(agents)
-          .set({ intentionalStopAt: new Date(), stopReason })
-          .where(eq(agents.id, identity.agentId));
-        if (reason !== "no exit")
+        await update({ intentionalStopAt: new Date(), stopReason });
+        if (exit)
           await append({
             type: "AgentLifecycleExited",
             ...identity,
@@ -2626,25 +2666,178 @@ describe("exact Result publication outbox", () => {
             signal: null,
             reason: "stopped",
           });
-        await db
-          .update(agents)
-          .set({
-            runtimeId: null,
-            turnIncarnationId: null,
-            state: "unknown",
-            pid: null,
-          })
-          .where(eq(agents.id, identity.agentId));
-        let incarnation = identity.spawnIncarnationId;
+        await update({ runtimeId: null, turnIncarnationId: null, state: "unknown" });
+      },
+      async crash(retryNotBefore: Date) {
+        await append({
+          type: "AgentLifecycleExited",
+          ...identity,
+          exitCode: 1,
+          signal: null,
+          reason: "error",
+        });
+        await update({ retryNotBefore, retryReason: "network" });
+      },
+    };
+  }
+
+  const gitPushSends = () =>
+    vi.mocked(sendRuntimeCommand).mock.calls.filter(([, command]) => command.type === "GitPush");
+
+  it.each([
+    "wake armed",
+    "wake accepted",
+    "start retry scheduled",
+    "armed before send",
+    "armed during send",
+  ] as const)("waits for a coordinator start, then publishes (%s)", async (mode) => {
+    const { db, pglite, seeded, headSha } = await fixture(3165);
+    try {
+      await attachRuntime(db, seeded);
+      const process = await coordinatorProcess(db, seeded);
+      await process.confirmStart(123);
+      const result = await submit(db, seeded, "publication-during-start");
+      await process.sleep();
+      const provider = providerForHead(headSha);
+      const view = () =>
+        loadResultPublicationView(db, { taskId: seeded.taskId, attemptId: result.attemptId });
+      const reserved = mode === "armed before send" || mode === "armed during send";
+      if (mode === "armed before send") {
+        mockRuntime(() =>
+          Promise.reject(
+            new CommandNotDispatchedError("runtime socket closed", { sessionUnavailable: true }),
+          ),
+        );
+        await runPublication(db, seeded.taskId);
+        expect(await db.select().from(gitPushRequests)).toMatchObject([
+          { state: "dispatching", sendAttempts: 0 },
+        ]);
+        vi.mocked(sendRuntimeCommand).mockClear();
+      }
+      const push = cachedPush(headSha);
+      if (mode === "armed during send") {
+        const send = must(vi.mocked(sendRuntimeCommand).getMockImplementation(), "push runtime");
+        vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+          await process.armStart();
+          return send(...args);
+        });
+      } else await process.armStart();
+      if (mode === "wake accepted") await process.acceptStart();
+      if (mode === "start retry scheduled") await process.failStart(new Date(Date.now() + 60_000));
+
+      const before = await effect(db, seeded.taskId);
+      for (let recheck = 0; recheck < 2; recheck++)
+        expect(await runPublication(db, seeded.taskId)).toEqual({ outcome: "wait_deferred" });
+      expect(push.executions()).toBe(0);
+      expect(provider.createPullRequest).not.toHaveBeenCalled();
+      expect(await effect(db, seeded.taskId)).toMatchObject({
+        state: "pending",
+        lastError: null,
+        failureNotice: null,
+        retryAttempts: before.retryAttempts,
+        retryNotBefore: before.retryNotBefore,
+        // Only a released reservation needs a new push id.
+        resultPublishPushSequence: reserved ? 1 : 0,
+      });
+      expect(await view()).toMatchObject({ state: "pending", failure: null });
+      const waiting = await db.select().from(gitPushRequests);
+      expect(waiting.map(({ state, sendAttempts }) => ({ state, sendAttempts }))).toEqual(
+        reserved ? [{ state: "failed", sendAttempts: 0 }] : [],
+      );
+      expect(await chatFailures(db, seeded.taskId)).toEqual([]);
+
+      const incarnation =
+        mode === "start retry scheduled"
+          ? await process.armStart()
+          : must(
+              (await db.select().from(agents).where(eq(agents.id, seeded.coordinator.id)))[0]
+                ?.turnIncarnationId,
+              "armed incarnation",
+            );
+      if (mode === "start retry scheduled")
+        expect(await runPublication(db, seeded.taskId)).toEqual({ outcome: "wait_deferred" });
+      vi.mocked(sendRuntimeCommand).mockClear();
+      await process.confirmStart(456);
+      await runPublication(db, seeded.taskId);
+      expect(push.executions()).toBe(1);
+      expect(gitPushSends().map(([, command]) => command)).toMatchObject([
+        { pinned: { expectedSpawnIncarnationId: incarnation } },
+      ]);
+      expect(await view()).toMatchObject({
+        state: "designated",
+        designation: { submittedHeadSha: headSha },
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("settles a push that finishes after a wake is armed", async () => {
+    const { db, pglite, seeded, headSha } = await fixture(3166);
+    try {
+      await attachRuntime(db, seeded);
+      const process = await coordinatorProcess(db, seeded);
+      await process.confirmStart(123);
+      await submit(db, seeded, "wake-during-push");
+      await process.sleep();
+      providerForHead(headSha);
+      mockRuntime(async (...args) => {
+        await args[6]?.(() => undefined);
+        const id = args[4] ?? "";
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: id,
+          accepted: true,
+          result: { pushId: id, started: true },
+        };
+      });
+      await runPublication(db, seeded.taskId);
+      const [running] = await db.select().from(gitPushRequests);
+      expect(running).toMatchObject({ state: "running", sendAttempts: 1 });
+      await process.armStart();
+      expect(
+        await settleGitPush(db, {
+          pushId: must(running, "running push").id,
+          runtimeId: must(running, "running push").runtimeId,
+          authenticatedReport: { branch: "b1" },
+          outcome: { state: "succeeded", headSha },
+        }),
+      ).toMatchObject({ settled: true });
+      expect(await db.select().from(gitPushRequests)).toMatchObject([
+        { state: "succeeded", headSha, sendAttempts: 1 },
+      ]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each([
+    "idle_ttl",
+    "dormancy_park",
+    "crashed with a retry",
+    "respawned",
+    "no exit",
+    "mismatched exit",
+  ] as const)(
+    "requires exact parked checkout evidence for Result publication after %s",
+    async (reason) => {
+      const { db, pglite, seeded, headSha } = await fixture(2201);
+      try {
+        await attachRuntime(db, seeded);
+        const process = await coordinatorProcess(db, seeded);
+        const { coordinator, identity } = process;
+        await process.confirmStart(123);
+        const result = await submit(db, seeded, "parked-publication");
+        if (reason === "crashed with a retry") await process.crash(new Date(Date.now() + 60_000));
+        else
+          await process.sleep(
+            reason === "dormancy_park" ? reason : "idle_ttl",
+            reason !== "no exit",
+          );
         if (reason === "respawned") {
-          incarnation = crypto.randomUUID();
-          const resumed = { ...identity, spawnIncarnationId: incarnation };
-          await append({ type: "AgentLifecycleSpawnRequested", ...resumed });
-          await append({ type: "AgentLifecycleSpawned", ...resumed, pid: 456, turnEpoch: 1 });
-          await db
-            .update(agents)
-            .set({ intentionalStopAt: null, stopReason: null })
-            .where(eq(agents.id, identity.agentId));
+          await process.armStart();
+          await process.confirmStart(456);
         } else if (reason === "mismatched exit") {
           const different = await createTestRuntime(db, { accountId: seeded.accountId });
           const authority = registerStubRuntimeSocket(different.runtimeId);
@@ -2658,9 +2851,7 @@ describe("exact Result publication outbox", () => {
         const push = cachedPush(headSha);
         const provider = providerForHead(headSha);
         await runPublication(db, seeded.taskId);
-        const sends = vi
-          .mocked(sendRuntimeCommand)
-          .mock.calls.filter(([, command]) => command.type === "GitPush");
+        const sends = gitPushSends();
         const view = await loadResultPublicationView(db, {
           taskId: seeded.taskId,
           attemptId: result.attemptId,
@@ -2679,7 +2870,7 @@ describe("exact Result publication outbox", () => {
             branch: "b1",
             pinned: {
               expectedExecutionGeneration: identity.executionGeneration,
-              expectedSpawnIncarnationId: incarnation,
+              expectedSpawnIncarnationId: identity.spawnIncarnationId,
               worktreePath: coordinator.worktreePath,
             },
           });
@@ -7388,6 +7579,8 @@ describe("exact Result publication outbox", () => {
     { refusal: "credential_rejected", repair: "browser retry" },
     { refusal: "credential_rejected", repair: "rotate after authorization" },
     { refusal: "credential_rejected", repair: "machine retry" },
+    { refusal: "credential_rejected", repair: "browser retry during a start" },
+    { refusal: "credential_rejected", repair: "browser retry before a start" },
   ] as const)(
     "reports $refusal on the exact publication and fences credential repair ($repair)",
     async ({ refusal, repair }) => {
@@ -7501,6 +7694,15 @@ describe("exact Result publication outbox", () => {
         refusing = false;
         await runPublication(db, seeded.taskId);
         expect(await db.select().from(gitPushRequests)).toEqual(refused);
+        const process =
+          repair === "browser retry during a start" || repair === "browser retry before a start"
+            ? await coordinatorProcess(db, seeded)
+            : null;
+        if (process) {
+          await process.confirmStart(123);
+          await process.sleep();
+          if (repair === "browser retry during a start") await process.armStart();
+        }
         const retry = {
           projectId: seeded.projectId,
           taskId: seeded.taskId,
@@ -7536,12 +7738,56 @@ describe("exact Result publication outbox", () => {
             projectId: seeded.projectId,
             plaintext: "another-rotation-after-authorization",
           });
+        if (process) {
+          if (repair === "browser retry before a start") await process.armStart();
+          expect(await runPublication(db, seeded.taskId)).toEqual({ outcome: "wait_deferred" });
+          const [reserved] = await db
+            .select()
+            .from(gitPushRequests)
+            .where(eq(gitPushRequests.id, reservations[0]?.id ?? ""));
+          if (repair === "browser retry during a start") {
+            // The authorized reservation already names the starting process.
+            expect(reserved).toEqual(reservations[0]);
+            expect(await effect(db, seeded.taskId)).toMatchObject({ resultPublishPushSequence: 1 });
+            await process.confirmStart(456);
+          } else {
+            expect(reserved).toMatchObject({ state: "failed", sendAttempts: 0, command: null });
+            expect(await effect(db, seeded.taskId)).toMatchObject({ resultPublishPushSequence: 2 });
+            await process.confirmStart(456);
+            // The authorization ended with its reservation, so the member confirms again.
+            await runPublication(db, seeded.taskId);
+            expect(provider.createPullRequest).not.toHaveBeenCalled();
+            expect(await loadResultPublicationView(db, retry)).toMatchObject({
+              state: "failed",
+              retryable: true,
+            });
+            expect(await effect(db, seeded.taskId)).toMatchObject({
+              state: "dead",
+              lastError: PUBLICATION_CREDENTIAL_REJECTED,
+            });
+            expect(await retryResultPublication(db, retry)).toMatchObject({
+              status: "queued",
+              replayed: false,
+            });
+            await runPublication(db, seeded.taskId);
+            const pushes = await db.select().from(gitPushRequests);
+            expect(pushes.filter(({ sendAttempts }) => sendAttempts > 0)).toMatchObject([
+              { id: refused[0]?.id, state: "failed" },
+              { state: "succeeded", headSha, command: { gitToken: reconnected.envelope } },
+            ]);
+            expect(provider.createPullRequest).toHaveBeenCalledOnce();
+            expect(await loadResultPublicationView(db, retry)).toMatchObject({
+              state: "designated",
+            });
+            return;
+          }
+        }
         await runPublication(db, seeded.taskId);
         const rows = await db
           .select()
           .from(gitPushRequests)
           .where(eq(gitPushRequests.taskId, seeded.taskId));
-        if (repair !== "browser retry") {
+        if (repair !== "browser retry" && repair !== "browser retry during a start") {
           expect(rows.filter(({ sendAttempts }) => sendAttempts > 0).map(({ id }) => id)).toEqual(
             refused.map(({ id }) => id),
           );

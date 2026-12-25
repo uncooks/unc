@@ -74,6 +74,27 @@ export function agentStartOwnerEffectRelevantSql(
     ))`;
 }
 
+/**
+ * Whether the outer agent row names a process that does not exist yet. The
+ * terminal marker excludes a process that has ended, so a crashed agent never
+ * reads as starting. Start requests that have not named a process do not count.
+ */
+export function agentStartInProgressSql(): SQL<boolean> {
+  return sql<boolean>`(agents.pid IS NULL AND agents.runtime_id IS NOT NULL
+    AND agents.turn_incarnation_id IS NOT NULL AND (
+      (agents.runtime_spawn_accepted_incarnation_id = agents.turn_incarnation_id
+        AND agents.runtime_spawn_terminal_incarnation_id IS DISTINCT FROM agents.turn_incarnation_id)
+      OR EXISTS (SELECT 1 FROM task_effects armed_start
+        WHERE armed_start.task_id = agents.task_id AND armed_start.agent_id = agents.id::text
+          AND armed_start.state IN ('pending', 'leased', 'ambiguous')
+          AND armed_start.effect_kind IN ('runtime_spawn', 'runtime_wake')
+          AND ${agentStartOwnerEffectRelevantSql("armed_start")})
+      OR (agents.retry_not_before IS NOT NULL AND EXISTS (SELECT 1 FROM events ev
+        WHERE ev.id = agents.last_lifecycle_event_id
+          AND ev.event_type = 'AgentLifecycleSpawnFailed'
+          AND ev.payload->>'spawnIncarnationId' = agents.turn_incarnation_id))))`;
+}
+
 /** Input mutations affect start status only for an exact process-less successful wake. */
 export function taskHasSucceededWakeCandidateSql(taskId: string | SQL): SQL<boolean> {
   return sql<boolean>`EXISTS (SELECT 1 FROM task_effects e JOIN agents a
