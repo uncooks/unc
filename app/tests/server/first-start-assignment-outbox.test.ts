@@ -32,7 +32,6 @@ import { publishInsertedTaskEvent } from "@/server/engine/events";
 import * as lifecycle from "@/server/engine/lifecycle";
 import { preCreateWorkflowAgents } from "@/server/engine/plan";
 import { publishCommittedTaskMutationWithoutPreImage } from "@/server/engine/user-signals";
-import { RuntimeGitProvider } from "@/server/git/provider";
 import { defaultProjectRemote } from "@/server/git/project-remotes";
 import { seedProjectGitToken } from "../helpers/secrets";
 import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
@@ -55,10 +54,9 @@ import { processStagedForgeDelivery } from "@/server/integrations/routing/proces
 import { ensureRoutingProviders } from "@/server/integrations/routing/providers";
 import { getIntegrationProvider } from "@/server/integrations/routing/registry";
 import { setSlackRoutingClientFactory } from "@/server/integrations/slack/routing-provider";
-import { registerStubRuntimeSocket, runtimeHasCapability } from "@/server/runtime/connection";
+import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import {
   HOST_RUNTIME_CAPABILITIES,
-  PINNED_START_BRANCH_CHECK_CAPABILITY,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
 } from "@/server/runtime/protocol";
 import { runtimeSpawnAttemptFromEffect } from "@/server/task-state/effects/runtime-spawn";
@@ -128,7 +126,6 @@ async function reconnectFirstStartRuntime(db: AppDb, runtimeId: string) {
   const session = registerStubRuntimeSocket(runtimeId, [
     ...HOST_RUNTIME_CAPABILITIES,
     ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
-    PINNED_START_BRANCH_CHECK_CAPABILITY,
   ]);
   return connectTestRuntime(db, runtimeId, { session });
 }
@@ -159,13 +156,6 @@ afterEach(() => {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  vi.spyOn(RuntimeGitProvider.prototype, "checkStartBranch").mockImplementation(({ runtimeId }) => {
-    expect(runtimeHasCapability(runtimeId, PINNED_START_BRANCH_CHECK_CAPABILITY)).toBe(true);
-    return Promise.resolve({
-      signing: { ok: true, value: { requiresSignedCommits: false } },
-      existence: { ok: true, value: { exists: true } },
-    });
-  });
   vi.mocked(publishInsertedTaskEvent).mockImplementation(hooks.publishEvent);
   vi.mocked(preCreateWorkflowAgents).mockImplementation(hooks.preCreate);
   vi.mocked(runEffectSweep).mockImplementation(hooks.sweep);

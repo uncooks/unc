@@ -70,8 +70,8 @@ interface ScopeState {
  * The task's repository setup and whether it is confirmed: loaded without
  * error, not behind the task card the page shows, and answered by a read
  * asked after the last repository signal for the project. An unconfirmed
- * setup still renders, but nothing scoped to it (branch checks, file trees,
- * file links) is trusted.
+ * setup still renders, but nothing scoped to it (file trees, file links) is
+ * trusted.
  *
  * Its local state is scoped to the task, so a caller that is not keyed by
  * task (the sidebar) never carries one task's answer or failure to another.

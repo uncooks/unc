@@ -1,4 +1,4 @@
-import { mockFixtureGitStart } from "../helpers/verified-git-execution";
+import { mockFixtureGitProbe } from "../helpers/verified-git-execution";
 import { resolveCoordinatorStartConfig } from "@/server/engine/coordinator-start-config";
 import {
   readScheduledDispatchConfigurations,
@@ -66,7 +66,7 @@ describePostgres("Result input invalidation drain off the dispatch path", () => 
   });
 
   it("starts a task canonically while registered invalidation work remains held", async () => {
-    await mockFixtureGitStart();
+    await mockFixtureGitProbe();
     const fixture = await scaffoldTask(seed.db, {
       freezeGitExecution: true,
       withWorker: false,

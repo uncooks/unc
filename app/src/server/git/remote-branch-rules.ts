@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   GITHUB_APP_ADMINISTRATION_READ_REQUIRED,
   signedCommitsBaseMessage,
@@ -8,7 +8,6 @@ import type { AppDb } from "@/server/db/client";
 import { projectBranchRules } from "@/server/db/schema";
 import { assertRuntimeIoOutsideTransaction } from "@/server/db/transaction-scope";
 import { CoverageChangedError } from "./coverage-changed-error";
-import { executeWithGitCompetitorBarrier, tryGitCoverageReadSql } from "./coverage-gates";
 import {
   GithubAppAdministrationReadRequiredError,
   GitProviderError,
@@ -19,19 +18,15 @@ import {
   assertAccessRevisions,
   finishRemoteFence,
   lockProjectCoverage,
-  lockStartPatCoverage,
   lockRemoteFenceTarget,
   remoteBranchRuleSelection,
-  startPatDefinitionLockStages,
-  withStartPatFence,
   type RemoteAnchor,
   type RemoteRef,
-  type StartPatVersions,
 } from "./remote-connection";
 import type { RuntimeGitProvider } from "./provider";
 import { createRemoteProvider, type SelectedBranchProvider } from "./remote-credentials";
 import type { RemoteHookTarget } from "./remote-hook-contracts";
-import { RuntimeRequiredError } from "./runtime-required";
+import { isRuntimeAbsentError, RuntimeRequiredError } from "./runtime-required";
 import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import { GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY } from "@/server/runtime/protocol";
 import { limitLockWaits } from "@/server/runtime/authority-gate";
@@ -203,10 +198,11 @@ async function readObservedSigningRule(
 
 interface SettlementOptions {
   branchIndependent?: true;
-  /** A first start: cap lock waits and report contention as unsent, so its owner retries. */
+  /**
+   * Creating a first start's missing base: cap lock waits and report contention
+   * as unsent, so its owner retries.
+   */
   firstStart?: true;
-  singleRead?: true;
-  tryStaticStartPat?: true;
 }
 
 /** The rule transactions contain no provider call, so contention in one never follows its send. */
@@ -228,16 +224,10 @@ async function reserveSigningObservation(
   options?: SettlementOptions,
 ) {
   const { accountId, projectId, remoteId } = settlementTarget(anchor);
-  const reserve = async (tx: Tx, staticPat: boolean) => {
+  const reserve = async (tx: Tx) => {
     if (options?.firstStart) await limitLockWaits(tx);
-    let startPatVersions: StartPatVersions | undefined;
-    if (staticPat) {
-      const finish = await lockStartPatCoverage(tx, anchor);
-      ({ startPatVersions } = await finish());
-    } else {
-      await lockProjectCoverage(tx, accountId, [projectId]);
-      await finishRemoteFence(tx, anchor, undefined, "read", options);
-    }
+    await lockProjectCoverage(tx, accountId, [projectId]);
+    await finishRemoteFence(tx, anchor, undefined, "read", options);
     const {
       rows: [row],
     } = await tx.execute<{
@@ -252,91 +242,11 @@ async function reserveSigningObservation(
         returning to_char("checked_at" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') "checkedAt",
           "requires_signed_commits" "requiresSignedCommits"`);
     await assertAccessRevisions(tx, [anchor]);
-    return row && { ...row, startPatVersions };
+    return row;
   };
-  const reservation = await reportRuleContention(options, () =>
-    withStartPatFence(db, anchor, options?.tryStaticStartPat === true, reserve),
-  );
+  const reservation = await reportRuleContention(options, () => db.transaction(reserve));
   if (!reservation) throw new CoverageChangedError();
   return reservation;
-}
-
-function exactTuple(alias: string, [ctid, xmin]: readonly [string, string]) {
-  const row = sql.identifier(alias);
-  return sql`${row}.ctid=${ctid}::tid AND ${row}.xmin=${xmin}::xid`;
-}
-
-/** Reprove the exact static winner on locked current tuples, not snapshot join siblings. */
-async function settleStaticStartPat(
-  db: AppDb,
-  anchor: RemoteAnchor,
-  versions: StartPatVersions,
-  branch: string,
-  checkedAt: string,
-  required: boolean,
-  readError: RuleReadError,
-) {
-  const { accountId, projectId, remoteId } = settlementTarget(anchor);
-  if (!anchor.slot) return null;
-  const { slot, integrationId, accessRevision } = anchor;
-  const grant =
-    versions.mode === "selected_projects"
-      ? sql`SELECT g.project_id FROM account_integration_projects g
-          WHERE g.project_id=(SELECT ${projectId}::text FROM project_gate WHERE locked)
-            AND g.account_integration_id=${integrationId} AND g.account_id=${accountId}
-            AND ${exactTuple("g", versions.grant)} FOR SHARE NOWAIT`
-      : sql`SELECT ${projectId}::text AS project_id FROM project_gate WHERE locked`;
-  // The account session key excludes inserts (including disabled definitions).
-  // Every owner lock depends on the preceding materialized result and is
-  // NOWAIT. EPQ must recheck the tuple version when a row changed after the
-  // snapshot. Identical definition versions preserve structural disjointness;
-  // no competitor is excluded by a time-dependent input or absent grant.
-  const result = await executeWithGitCompetitorBarrier<{ required: boolean }>(
-    db,
-    accountId,
-    sql`WITH start_pat_account AS MATERIALIZED (
-      SELECT a.id FROM accounts a
-      WHERE a.id=${accountId} AND ${exactTuple("a", versions.account)} FOR SHARE NOWAIT
-    ), ${startPatDefinitionLockStages(sql`(SELECT id FROM start_pat_account)`)},
-    start_pat_integration AS MATERIALIZED (
-      SELECT i.id FROM start_pat_definitions i
-      WHERE i.id=${integrationId}
-        AND i.provider='git_pat' AND i.access_mode=${versions.mode}
-        AND i.access_revision=${accessRevision} AND i.version=${JSON.stringify(versions.integration)}::jsonb
-        AND (SELECT definitions FROM start_pat_inventory)=${JSON.stringify(versions.definitions)}::jsonb
-    ), start_pat_slot AS MATERIALIZED (
-      SELECT s.kid FROM secrets s
-      WHERE s.scope_id=(SELECT id FROM start_pat_integration)
-        AND s.account_id=${accountId} AND s.id=${slot.secretId}
-        AND ${exactTuple("s", versions.secret)} FOR SHARE NOWAIT
-    ), start_pat_key AS MATERIALIZED (
-      SELECT k.id FROM account_keys k
-      WHERE k.id=(SELECT kid FROM start_pat_slot)
-        AND k.account_id=${accountId} AND ${exactTuple("k", versions.key)} FOR SHARE NOWAIT
-    ), project_gate AS MATERIALIZED (
-      SELECT ${tryGitCoverageReadSql(accountId, projectId)} AS locked FROM start_pat_key
-    ), start_pat_grant AS MATERIALIZED (
-      ${grant}
-    ), start_pat_project AS MATERIALIZED (
-      SELECT p.id FROM projects p
-      WHERE p.id=(SELECT project_id FROM start_pat_grant)
-        AND p.account_id=${accountId} AND ${exactTuple("p", versions.project)} FOR SHARE NOWAIT
-    ), start_pat_remote AS MATERIALIZED (
-      SELECT r.id FROM project_git_remotes r
-      WHERE r.project_id=(SELECT id FROM start_pat_project)
-        AND r.account_id=${accountId} AND r.id=${remoteId} AND ${exactTuple("r", versions.remote)}
-    ), start_pat_rule AS MATERIALIZED (
-      SELECT b.remote_id FROM project_branch_rules b
-      WHERE b.remote_id=(SELECT id FROM start_pat_remote) AND b.project_id=${projectId}
-        AND b.branch=${branch} AND b.checked_at=${checkedAt}::timestamptz FOR NO KEY UPDATE NOWAIT
-    )
-    UPDATE project_branch_rules b SET requires_signed_commits=${required},read_error=${readError}
-    WHERE b.remote_id=(SELECT remote_id FROM start_pat_rule) AND b.project_id=${projectId}
-      AND b.branch=${branch} AND b.checked_at=${checkedAt}::timestamptz
-    RETURNING b.requires_signed_commits AS required`,
-  );
-  const applied = result?.rows[0];
-  return applied ? { applied: true, stored: applied.required } : null;
 }
 
 async function settleSigningObservation(
@@ -388,9 +298,10 @@ async function settleSigningObservation(
 }
 
 /**
- * The guarded settlement for online callers (the Recheck and the pinned
- * start). `observed` is this caller's own observation (`null` when it read
- * nothing definitive); `stored` is the durable rule after it. A definitive
+ * The guarded settlement for online callers: the Recheck, creating a missing
+ * base branch, Git sync and goal base amendment, and a publication's reread of
+ * a recorded rule. `observed` is this caller's own observation (`null` when it
+ * read nothing definitive); `stored` is the durable rule after it. A definitive
  * observation is stored only while this caller's reservation is current;
  * `null` stores nothing. A reservation superseded with the fence intact
  * re-reserves and reads again, at most `SIGNING_SETTLEMENT_ATTEMPTS` times:
@@ -417,55 +328,41 @@ async function settleOnlineSigningObservation(
     const reservation = await reserveSigningObservation(db, anchor, branch, options);
     // Provider I/O is outside the reservation and settlement transactions.
     const { required, readError, refusal } = await read();
-    const fast =
-      required !== null && reservation.startPatVersions
-        ? await settleStaticStartPat(
-            db,
-            anchor,
-            reservation.startPatVersions,
-            branch,
-            reservation.checkedAt,
-            required,
-            readError,
-          )
-        : null;
-    const settled =
-      fast ??
-      (await reportRuleContention(options, () =>
-        db.transaction(async (tx) => {
-          if (options?.firstStart) await limitLockWaits(tx);
-          await lockProjectCoverage(tx, accountId, [projectId]);
-          await finishRemoteFence(tx, anchor, undefined, "read", options);
-          const [applied] =
-            required === null
-              ? []
-              : await tx
-                  .update(projectBranchRules)
-                  .set({ requiresSignedCommits: required, readError })
-                  .where(
-                    and(
-                      current,
-                      sql`${projectBranchRules.checkedAt} = ${reservation.checkedAt}::timestamptz`,
-                    ),
-                  )
-                  .returning({ required: projectBranchRules.requiresSignedCommits });
-          await assertAccessRevisions(tx, [anchor]);
-          if (applied) return { applied: true, stored: applied.required };
-          const [row] = await tx
-            .select({
-              required: projectBranchRules.requiresSignedCommits,
-              owned: sql<boolean>`${projectBranchRules.checkedAt} = ${reservation.checkedAt}::timestamptz`,
-            })
-            .from(projectBranchRules)
-            .where(current);
-          return { applied: required === null && row?.owned, stored: row?.required ?? null };
-        }),
-      ));
+    const settled = await reportRuleContention(options, () =>
+      db.transaction(async (tx) => {
+        if (options?.firstStart) await limitLockWaits(tx);
+        await lockProjectCoverage(tx, accountId, [projectId]);
+        await finishRemoteFence(tx, anchor, undefined, "read", options);
+        const [applied] =
+          required === null
+            ? []
+            : await tx
+                .update(projectBranchRules)
+                .set({ requiresSignedCommits: required, readError })
+                .where(
+                  and(
+                    current,
+                    sql`${projectBranchRules.checkedAt} = ${reservation.checkedAt}::timestamptz`,
+                  ),
+                )
+                .returning({ required: projectBranchRules.requiresSignedCommits });
+        await assertAccessRevisions(tx, [anchor]);
+        if (applied) return { applied: true, stored: applied.required };
+        const [row] = await tx
+          .select({
+            required: projectBranchRules.requiresSignedCommits,
+            owned: sql<boolean>`${projectBranchRules.checkedAt} = ${reservation.checkedAt}::timestamptz`,
+          })
+          .from(projectBranchRules)
+          .where(current);
+        return { applied: required === null && row?.owned, stored: row?.required ?? null };
+      }),
+    );
     // Preserve a mixed reply's veto before refusing access, outside the transaction.
     if (refusal) throw refusal;
     if (settled.applied || required)
       return { observed: required, stored: settled.stored, contended: false };
-    if (options?.singleRead || attempt >= SIGNING_SETTLEMENT_ATTEMPTS)
+    if (attempt >= SIGNING_SETTLEMENT_ATTEMPTS)
       return { observed: null, stored: settled.stored, contended: true };
   }
 }
@@ -543,24 +440,23 @@ export async function settleSelectedMissingBranchPolicy(
 }
 
 /**
- * The pinned start's check of an existing selected branch: a fresh rule read
- * settled by this caller alone, deciding from its own observation, else the
- * stored rule. Still contended → a transient error, never lost access.
- * Signing evidence can block, but cannot authorize a checkout or stand in for
- * branch lookup.
+ * The rule check of Git sync and goal base amendment, before they look the
+ * branch up: a fresh read settled by this caller alone, deciding from its own
+ * observation, else the stored rule. Still contended → a transient error,
+ * never lost access. A rule that allows the branch says nothing about whether
+ * it exists.
  */
 export async function assertSelectedRemoteBranchRules(
   db: AppDb,
   { anchor, provider }: SelectedBranchProvider,
   branch: string,
-  options?: Pick<SettlementOptions, "firstStart">,
 ): Promise<void> {
   const { observed, stored, contended } = await settleOnlineSigningObservation(
     db,
     anchor,
     branch,
     () => observeSigningRule(provider, branch),
-    { branchIndependent: true, ...options },
+    { branchIndependent: true },
   );
   if (contended)
     throw new GitProviderError(
@@ -571,55 +467,91 @@ export async function assertSelectedRemoteBranchRules(
   if (observed ?? stored) throw new SignedCommitsRequiredError(branch);
 }
 
-/** Use one matched-runtime response without allowing existence to bypass signing settlement. */
-export async function settleFirstStartBranch(
+/** What a publication may do about the signing rules recorded for its branches. */
+export type RecordedSigningRules =
+  | { outcome: "clear" }
+  | { outcome: "required"; branch: string }
+  | { outcome: "no_runtime" };
+
+/**
+ * Before a publication: read each recorded signing rule of `branches` again;
+ * without one, nothing is sent. `clear` once every rule reads as lifted, which
+ * also updates the record. `required` names a branch whose rule is in force or
+ * could not be read, and `no_runtime` waits for one; both keep the record.
+ * Stale repository identity and contention throw.
+ */
+export async function recheckRecordedSigningRules(
   db: AppDb,
-  { anchor, provider, tryStaticStartPat }: SelectedBranchProvider,
-  input: { branch: string; runtimeId: string; taskId: string },
-): Promise<{ exists: boolean }> {
-  let existence: () => { exists: boolean } = () => {
-    throw new CoverageChangedError();
+  ref: RemoteRef,
+  branches: readonly string[],
+): Promise<RecordedSigningRules> {
+  assertRuntimeIoOutsideTransaction("ProviderOp");
+  const recorded = await db
+    .select({ branch: projectBranchRules.branch })
+    .from(projectBranchRules)
+    .where(
+      and(
+        eq(projectBranchRules.projectId, ref.projectId),
+        eq(projectBranchRules.remoteId, ref.remoteId),
+        inArray(projectBranchRules.branch, [...branches]),
+        eq(projectBranchRules.requiresSignedCommits, true),
+      ),
+    )
+    .orderBy(projectBranchRules.branch);
+  const [first] = recorded;
+  if (!first) return { outcome: "clear" };
+  const { anchor } = await remoteBranchRuleSelection(db, ref);
+  if (!anchor) return { outcome: "required", branch: first.branch };
+  const provider = await createRemoteProvider(db, ref, anchor, { branchIndependent: true });
+  for (const { branch } of recorded) {
+    const lifted = await rereadSigningRule(db, anchor, provider, branch);
+    if (lifted !== true)
+      return lifted === null ? { outcome: "no_runtime" } : { outcome: "required", branch };
+  }
+  return { outcome: "clear" };
+}
+
+/** Whether the rule now reads as lifted; `null` when no runtime could read it. */
+async function rereadSigningRule(
+  db: AppDb,
+  anchor: RemoteAnchor,
+  provider: Pick<RuntimeGitProvider, "branchRules">,
+  branch: string,
+): Promise<boolean | null> {
+  const read = { runtimeAbsent: false };
+  const watched: typeof provider = {
+    branchRules: async (name) => {
+      try {
+        return await provider.branchRules(name);
+      } catch (error) {
+        read.runtimeAbsent = isRuntimeAbsentError(error as Error);
+        throw error;
+      }
+    },
   };
-  const { observed, stored, contended } = await settleOnlineSigningObservation(
+  const settled = await settleOnlineSigningObservation(
     db,
     anchor,
-    input.branch,
-    () =>
-      observeSigningRule(
-        {
-          async branchRules() {
-            let result;
-            try {
-              result = await provider.checkStartBranch(
-                tryStaticStartPat ? { ...input, tryStaticStartPat } : input,
-                classifyRuleReadFailure,
-              );
-            } catch (error) {
-              existence = () => {
-                throw error;
-              };
-              throw error;
-            }
-            existence = () => {
-              if (!result.existence.ok) throw result.existence.error;
-              return result.existence.value;
-            };
-            if (!result.signing.ok) throw result.signing.error;
-            return result.signing.value;
-          },
-        },
-        input.branch,
-      ),
-    { branchIndependent: true, firstStart: true, singleRead: true, tryStaticStartPat },
-  );
-  if (contended)
+    branch,
+    () => {
+      read.runtimeAbsent = false;
+      return observeSigningRule(watched, branch);
+    },
+    { branchIndependent: true },
+  ).catch((error: Error) => {
+    // The forge refused the read, so the recorded rule stands.
+    if (error instanceof GitProviderError && !(error instanceof CoverageChangedError)) return null;
+    throw error;
+  });
+  if (!settled) return false;
+  if (settled.contended)
     throw new GitProviderError(
       "The branch's signing policy could not be confirmed yet.",
       503,
       "transient",
     );
-  if (observed ?? stored) throw new SignedCommitsRequiredError(input.branch);
-  return existence();
+  if (!(settled.observed ?? settled.stored)) return true;
+  return read.runtimeAbsent ? null : false;
 }
 
 function refresh(db: AppDb, ref: RemoteRef, { anchor }: RemoteBranchTarget, branch: string) {

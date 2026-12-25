@@ -129,10 +129,6 @@ async function fixture(target = false, proof: "verified" | "missing" | "conflict
       .set({ forgeRepoId: "456" })
       .where(eq(projectGitRemotes.projectId, s.projectId));
   vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(fixtureGitProbe);
-  vi.spyOn(RuntimeGitProvider.prototype, "checkStartBranch").mockResolvedValue({
-    signing: { ok: true, value: { requiresSignedCommits: false } },
-    existence: { ok: true, value: { exists: true } },
-  });
   vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockResolvedValue({
     requiresSignedCommits: false,
   });

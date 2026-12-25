@@ -11,8 +11,8 @@ import { subscribeWhileAlive } from "@/lib/owned-subscription";
 import { readRepositorySignal } from "@/lib/repository-signal-generation";
 
 /**
- * What the query cache proves about each repository read (the task setup,
- * branch checks and file trees), shared by every consumer of one cache:
+ * What the query cache proves about each repository read (the task setup and
+ * file trees), shared by every consumer of one cache:
  * - the repository signal generation each fetch was asked under, recorded
  *   when the cache starts it;
  * - the newest generation a real answer confirms: a non-manual `success` of
@@ -24,11 +24,7 @@ import { readRepositorySignal } from "@/lib/repository-signal-generation";
  * started and answered does. Repository reads are never restored from
  * persistence, so every cached answer is one the witness saw.
  */
-const WITNESSED_PATHS = new Set([
-  "task.repositorySetup",
-  "project.checkBranchExists",
-  "project.listRepoFiles",
-]);
+const WITNESSED_PATHS = new Set(["task.repositorySetup", "project.listRepoFiles"]);
 
 interface WitnessedRead {
   projectId: string;
@@ -146,7 +142,7 @@ export function repositoryReadWitness(client: QueryClient): RepositoryReadWitnes
 
 /** The query key tRPC gives the repository read at `path` with `input`. */
 export function repositoryReadQueryKey(
-  path: "task.repositorySetup" | "project.checkBranchExists" | "project.listRepoFiles",
+  path: "task.repositorySetup" | "project.listRepoFiles",
   input: object,
 ): QueryKey {
   return [path.split("."), { input, type: "query" }];

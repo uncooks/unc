@@ -1,10 +1,6 @@
+import { createHash } from "node:crypto";
 import { repositoryDeletionProcedures } from "../helpers/repository-procedures";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { Pool, type PoolClient, type QueryConfig, type QueryResult } from "pg";
-import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
-import { lockGitCoverageChange } from "@/server/git/coverage-gates";
-import { seedGithubAppInstallationFixture } from "@/server/integrations/github-app-e2e-fixtures";
 import { must } from "../helpers/assert";
 import {
   deliveryBacklog,
@@ -82,6 +78,7 @@ import {
   SCOPED_GITLAB_CI,
   PINNED_GITLAB_CI,
   PINNED_START_BRANCH_CHECK_CAPABILITY,
+  runtimeCommandBodySchema,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
 } from "@/server/runtime/protocol";
 import {
@@ -103,7 +100,6 @@ import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
 import { onboardingDraftSchema } from "@/lib/onboarding";
 import {
   remoteConnections,
-  readRemoteCredentialConnectionAndAnchor,
   requireRemoteSelection,
   lockRemoteCoverage,
   finishRemoteFence,
@@ -112,8 +108,6 @@ import {
   prepareRemoteCredential,
   renewRemoteCredential,
   createRemoteProvider,
-  type SelectedBranchProvider,
-  readSelectedStartBranch,
   confirmRemoteProbe,
   probeRemote,
 } from "@/server/git/remote-credentials";
@@ -129,7 +123,6 @@ import { gitTokenBinding, sshKeyBinding } from "@/lib/sealed-secret";
 import { setTestDb, type AppDb } from "@/server/db/client";
 import { gitPatConfigSchema, gitPatCoverageSchema } from "@/server/db/json-types";
 import {
-  appRelations,
   onboardingProgress,
   accountIntegrationProjects,
   accountIntegrations,
@@ -162,7 +155,7 @@ import {
   sendGitPushSshPermission,
   startCoordinatorPush,
 } from "@/server/engine/git-push-requests";
-import { refreshRemoteBranchRules, settleFirstStartBranch } from "@/server/git/remote-branch-rules";
+import { refreshRemoteBranchRules } from "@/server/git/remote-branch-rules";
 import { effectiveGitRepoUrl, repositoryCoordinates } from "@/server/git/repo-url";
 import { readEligibleAccountPats } from "@/server/git/pat-eligibility";
 import {
@@ -177,7 +170,6 @@ import { legacyOriginId, legacyPatId, originalWebhookRemote } from "@/server/git
 import { convertPins, validateRoot } from "../../scripts/convert-pins";
 import { verifiedPatCoverage } from "@/server/git/pat-storage";
 import {
-  defaultProjectRemote,
   insertProjectRemote,
   readProjectRemote,
   setDefaultProjectRemote,
@@ -14362,9 +14354,9 @@ describePostgres("account Git PAT authority races", () => {
   });
 });
 
-describePostgres("pinned Start signing settlement", () => {
+describePostgres("starting a pinned task", () => {
   /** One task that `task.startTask` can start on the `starter` session. */
-  async function startFixture(source: "pat" | "app") {
+  async function startFixture() {
     const env = await createPostgresTestEnv({ label: "start_lock_waits", schema: { kind: "app" } });
     const holder = await env.session("start-holder");
     const starter = await env.session("starter");
@@ -14379,50 +14371,16 @@ describePostgres("pinned Start signing settlement", () => {
       .where(eq(agents.id, s.coordinator.id));
     await holder.db.delete(events).where(eq(events.lifecycleAgentId, s.coordinator.id));
     await holder.db.delete(agents).where(eq(agents.id, s.coordinator.id));
-    const remote = must(await defaultProjectRemote(holder.db, s), "fixture remote");
-    if (source === "app") {
-      await holder.db
-        .delete(accountIntegrations)
-        .where(eq(accountIntegrations.accountId, s.accountId));
-      await seedGithubAppInstallationFixture(holder.db, s.userId, {
-        accountId: s.accountId,
-        installationId: 870,
-        targetLogin: "fixture",
-        targetType: "User",
-        repositorySelection: "selected",
-        repositories: [
-          {
-            fullName: new URL(remote.repoUrl).pathname.slice(1),
-            repoId: must(remote.forgeRepoId, "fixture repository identity"),
-          },
-        ],
-        state: "active",
-        pushReady: true,
-      });
-    }
     const { runtimeId } = await createTestRuntime(holder.db, {
       accountId: s.accountId,
       availableAdapters: [{ id: "claude", name: "Claude", models: [{ efforts: [], id: "opus" }] }],
     });
-    const capabilities = [
-      ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
-      PINNED_START_BRANCH_CHECK_CAPABILITY,
-    ];
+    const capabilities = [...REPOSITORY_BOUND_PROVISION_CAPABILITIES];
     await holder.db.update(runtimes).set({ capabilities }).where(eq(runtimes.id, runtimeId));
     await connectTestRuntime(holder.db, runtimeId, {
       session: registerStubRuntimeSocket(runtimeId, capabilities),
     });
     const [task] = await holder.db.select().from(tasks).where(eq(tasks.id, s.taskId));
-    const branch = must(task?.baseBranch ?? remote.defaultBranch, "base branch");
-    // An earlier check left this branch's row, so the start updates it.
-    await holder.db.insert(projectBranchRules).values({
-      remoteId: remote.id,
-      projectId: s.projectId,
-      repoUrl: remote.repoUrl,
-      gitProvider: remote.gitProvider,
-      branch,
-      checkedAt: new Date(0),
-    });
     const command = {
       projectId: s.projectId,
       taskId: s.taskId,
@@ -14434,22 +14392,10 @@ describePostgres("pinned Start signing settlement", () => {
     };
     const caller = taskRouter.createCaller(taskActionsContext(starter.db, s.userId, s.accountId));
     const sent: string[] = [];
-    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-      const ack = await acceptRuntimeCommand(...args);
+    vi.mocked(sendRuntimeCommand).mockImplementation((...args) => {
       const [, body] = args;
       sent.push(body.type === "ProviderOp" ? body.op.type : body.type);
-      return body.type === "ProviderOp" && body.op.type === "checkStartBranch"
-        ? {
-            ...ack,
-            result: {
-              ok: true,
-              value: {
-                signing: { ok: true, value: { requiresSignedCommits: false } },
-                existence: { ok: true, value: { exists: true } },
-              },
-            },
-          }
-        : ack;
+      return acceptRuntimeCommand(...args);
     });
     return {
       env,
@@ -14465,15 +14411,9 @@ describePostgres("pinned Start signing settlement", () => {
           .where(eq(taskEffects.taskId, s.taskId));
         return rows.map((e) => e.effectKind);
       },
-      hold: async (row: "branch rule" | "account") => {
+      holdTask: async () => {
         await holder.query("begin");
-        if (row === "account")
-          await holder.query("select id from accounts where id=$1 for update", [s.accountId]);
-        else
-          await holder.query(
-            "select remote_id from project_branch_rules where remote_id=$1 for update",
-            [remote.id],
-          );
+        await holder.query("select id from tasks where id=$1 for update", [s.taskId]);
       },
     };
   }
@@ -14493,416 +14433,134 @@ describePostgres("pinned Start signing settlement", () => {
       await f.env.destroy();
     });
 
-    it.each(["branch rule", "account"] as const)(
-      "gives up a wait for the %s row and starts once it is released",
-      async (row) => {
-        f = await startFixture("pat");
-        await f.hold(row);
-        clock.sleep.mockImplementationOnce(async () => {
-          await f.holder.query("rollback");
-        });
-        // Only the start's own lock timeout can end the first wait.
-        await f.start();
-        expect(clock.sleep).toHaveBeenCalledOnce();
-        expect(await f.effects()).toEqual(["runtime_spawn"]);
-      },
-    );
-
-    it.each(["branch rule", "account"] as const)(
-      "asks the user to try again while the %s row stays held",
-      async (row) => {
-        f = await startFixture("pat");
-        await f.starter.query("set lock_timeout='50ms'");
-        await f.hold(row);
-        try {
-          await expect(f.start()).rejects.toMatchObject({
-            code: "CONFLICT",
-            message: "busy, try again",
-          });
-        } finally {
-          await f.holder.query("rollback");
-        }
-        expect(await f.effects()).toEqual([]);
-        expect(await f.agents()).toBe(0);
-        expect(f.sent).not.toContain("SpawnAgent");
-        // The same browser command is still open.
-        await f.start();
-        expect(await f.effects()).toEqual(["runtime_spawn"]);
-      },
-    );
-
-    it("checks the branch again when only the App's second token meets a busy lock", async () => {
-      f = await startFixture("app");
-      let lookups = 0;
-      const mint = vi
-        .spyOn(getForgeTokenMinter(), "mintInstallationToken")
-        .mockImplementation(async (_, options) => {
-          // The signing token comes from the cache. The lookup token must be issued.
-          if (options?.permissions?.contents && ++lookups === 1) {
-            await f.holder.query("begin");
-            await f.holder.query("select id from account_integrations for update");
-            try {
-              await must(
-                options.mintOnMiss,
-                "issue fence",
-              )(() => {
-                throw new Error("The fence passed a busy lock");
-              });
-            } finally {
-              await f.holder.query("rollback");
-            }
-          }
-          return {
-            token: "installation-test",
-            expiresAt: new Date(Date.now() + 3_600_000),
-            permissions: options?.permissions ?? {},
-            repositorySelection: "selected",
-            repositoryIds: options?.repositoryIds ? [...options.repositoryIds] : null,
-          };
-        });
+    it("gives up a wait for the task row and starts once it is released", async () => {
+      f = await startFixture();
+      await f.holdTask();
+      clock.sleep.mockImplementationOnce(async () => {
+        await f.holder.query("rollback");
+      });
+      // Only the start's own lock timeout can end the first wait.
       await f.start();
       expect(clock.sleep).toHaveBeenCalledOnce();
-      expect(lookups).toBeGreaterThan(1);
-      expect(mint.mock.calls.length).toBeGreaterThan(lookups);
-      expect(f.sent.filter((type) => type === "checkStartBranch")).toHaveLength(1);
+      expect(await f.effects()).toEqual(["runtime_spawn"]);
+      expect(f.sent).not.toContain("checkStartBranch");
+    });
+
+    it("asks the user to try again while the task row stays held", async () => {
+      f = await startFixture();
+      await f.starter.query("set lock_timeout='50ms'");
+      await f.holdTask();
+      try {
+        await expect(f.start()).rejects.toMatchObject({
+          code: "CONFLICT",
+          message: "busy, try again",
+        });
+      } finally {
+        await f.holder.query("rollback");
+      }
+      expect(await f.effects()).toEqual([]);
+      expect(await f.agents()).toBe(0);
+      expect(f.sent).not.toContain("SpawnAgent");
+      // The same browser command is still open.
+      await f.start();
       expect(await f.effects()).toEqual(["runtime_spawn"]);
     });
   });
 
-  it.each([
-    ["direct", "unrelated"],
-    ["relay", "unrelated"],
-    ["direct", "reactivated"],
-    ["relay", "reactivated"],
-  ] as const)("reproves Start at %s send with %s App competition", async (channel, mode) => {
-    const env = await createPostgresTestEnv({
-      label: "start_signing_send",
-      schema: { kind: "app" },
-    });
-    const writer = await env.session("start-signing-writer");
-    const sender = await env.session("start-signing-sender");
-    const sent = vi.fn();
-    const { instrumentPostgresPool } = await import("../helpers/postgres");
-    const { sqlCounts } = await import("../helpers/sql-budget");
-    const trace = instrumentPostgresPool(sender.db.$client);
-    vi.stubEnv("E2E_DB", "postgres");
-    try {
-      const fixture = await scaffoldTask(writer.db);
-      const { accountId, taskId, userId } = fixture;
-      const { runtimeId } = await createTestRuntime(writer.db, { accountId });
-      await connectTestRuntime(writer.db, runtimeId, {
-        session: registerStubRuntimeSocket(runtimeId, [PINNED_START_BRANCH_CHECK_CAPABILITY]),
+  // A replica of the previous release checks the branch before a start through the
+  // replica that holds the socket.
+  it.each(["matching", "edited branch", "other remote", "other runtime", "sleeping"] as const)(
+    "serves a previous release's relayed start check on the ordinary locks: %s",
+    async (mode) => {
+      const env = await createPostgresTestEnv({
+        label: "start_check_relay",
+        schema: { kind: "app" },
       });
-      const [row] = await writer.db.select().from(tasks).where(eq(tasks.id, taskId));
-      const selected = await readTaskRepositoryIdentity(writer.db, must(row, "saved task pin"));
-      const install = await seedGithubAppInstallationFixture(writer.db, userId, {
-        accountId,
-        installationId: 870,
-        targetLogin: "fixture",
-        targetType: "User",
-        repositorySelection: "selected",
-        repositories: [{ fullName: "unrelated/remote", repoId: "870" }],
-        state: mode === "reactivated" ? "uninstalled" : "active",
-        pushReady: true,
-      });
-      const selectedBranch = (await readSelectedStartBranch(sender.db, selected)).provider(
-        sender.db,
-      );
-      expect(selectedBranch.tryStaticStartPat).toBe(true);
-      const inputs = { branch: selected.baseBranch, taskId, runtimeId };
-      const send = async (...args: Parameters<typeof sendRuntimeCommand>) => {
-        const [, command, , authority, , , fence] = args;
-        if (command.type !== "ProviderOp" || command.op.type !== "checkStartBranch")
-          throw new Error("Expected one combined Start probe");
-        if (!authority || !fence?.policy) throw new Error("Missing dispatch policy");
-        expect(fence.policy.args).toMatchObject({ tryStaticStartPat: true });
-        expect(command.op).toEqual({
-          type: "checkStartBranch",
-          branch: selected.baseBranch,
-          expectedRepositoryId: selected.verifiedOwner.repositoryId,
-        });
-        expect(command).not.toHaveProperty("tryStaticStartPat");
-        if (mode === "reactivated")
-          await writer.db.transaction(async (tx) => {
-            await lockAccountDeletionAuthority(tx, accountId);
-            await lockGitCoverageChange(tx, accountId);
-            const fullName = new URL(selected.savedUrl).pathname.slice(1);
-            await tx
-              .update(accountIntegrations)
-              .set({
-                disabledAt: null,
-                disabledReason: null,
-                coverage: [
-                  {
-                    fullName,
-                    key: fullName.toLowerCase(),
-                    repoId: selected.verifiedOwner.repositoryId,
-                  },
-                ],
-              })
-              .where(eq(accountIntegrations.id, install.integrationId));
-          });
-        if (channel === "direct") await runSendBoundary(args, sent);
-        else {
-          const descriptor = structuredClone(fence.policy);
-          validateDispatchPolicy(descriptor);
-          try {
-            await executeDispatchPolicy({ db: sender.db, authority, command }, descriptor, sent);
-          } catch (error) {
-            if (!(error instanceof Error)) throw error;
-            throw restoreRuntimeRelayError(error);
-          }
-        }
-        // The authorized synchronous send is over before either result arrives.
-        return {
-          ...(await acceptRuntimeCommand(runtimeId, command, undefined, authority)),
-          result: {
-            ok: true,
-            value: {
-              signing: { ok: true, value: { requiresSignedCommits: false } },
-              existence: { ok: true, value: { exists: true } },
-            },
-          },
-        };
-      };
-      const sendCommand = vi.mocked(sendRuntimeCommand);
-      sendCommand.mockClear();
-      trace.start();
-      await sendCommand.withImplementation(send, async () => {
-        const operation = settleFirstStartBranch(sender.db, selectedBranch, inputs);
-        if (mode === "reactivated") await expect(operation).rejects.toThrow();
-        else await expect(operation).resolves.toEqual({ exists: true });
-      });
-      expect(sendCommand).toHaveBeenCalledOnce();
-      expect(sent).toHaveBeenCalledTimes(mode === "reactivated" ? 0 : 1);
-      const acquisitions = trace.queries.filter((q) =>
-        q.sql.startsWith("WITH start_pat_competitors AS"),
-      );
-      expect(acquisitions).toHaveLength(2);
-      expect(acquisitions.every((q) => q.sql.includes("ORDER BY i.id FOR SHARE NOWAIT"))).toBe(
-        true,
-      );
-      if (mode === "unrelated")
-        expect(sqlCounts(trace.queries, trace.checkouts)).toMatchObject({
-          statements: 31,
-          transactions: 2,
-          commits: 2,
-          rollbacks: 0,
-          checkouts: 5,
-        });
-    } finally {
-      trace.restore();
-      vi.unstubAllEnvs();
-      await env.destroy();
-    }
-  });
-
-  it.each([
-    "selected",
-    "competitor after gate",
-    "retained competitor contended",
-    "expired PAT",
-    "unknown unlock",
-    "unknown write",
-  ] as const)("reproves independent signing settlement: %s", async (mode) => {
-    const env = await createPostgresTestEnv({
-      label: "start_signing_cas",
-      schema: { kind: "app" },
-    });
-    const seed = await env.session("signing-seed");
-    const writer = await env.session("signing-writer", { eager: true });
-    const pool = new Pool({ connectionString: env.url, max: 1 });
-    const db = drizzle({ client: pool, relations: appRelations });
-    const providerReply = makeGate();
-    const settlementGate = makeGate();
-    let settlementPid = 0;
-    let roots = 0;
-    let rollbacks = 0;
-    let staticCoverageLocks = 0;
-    let dmlCompleted = false;
-
-    pool.on("connect", (client: PoolClient) => {
-      // Driver fault and hold injection only at the two new autocommit cuts.
-      const query = client.query.bind(client);
-      const intercept = (statement: string | QueryConfig, ...args: never[]) => {
-        const name = typeof statement === "string" ? statement : statement.text;
-        const forward = () =>
-          Reflect.apply(query, client, [statement, ...args]) as Promise<QueryResult>;
-        if (name === "begin") roots++;
-        if (name === "rollback") rollbacks++;
-        if (name.startsWith("WITH start_pat_competitors AS")) staticCoverageLocks++;
-        if (name.startsWith("WITH start_pat_account AS")) {
-          settlementPid =
-            "processID" in client && typeof client.processID === "number" ? client.processID : 0;
-          settlementGate.arrive();
-          if (mode === "competitor after gate" || mode === "retained competitor contended")
-            return settlementGate.released.then(forward);
-          if (mode === "unknown write")
-            return forward().then(() => {
-              dmlCompleted = true;
-              throw new Error("Injected loss of signing write result");
-            });
-        }
-        if (mode === "unknown unlock" && name.startsWith("SELECT pg_advisory_unlock_shared"))
-          throw new Error("Injected loss of signing unlock result");
-        return forward();
-      };
-      Object.defineProperty(client, "query", { value: intercept, configurable: true });
-    });
-
-    try {
-      const fixture = await scaffoldTask(seed.db);
-      const remote = must(await defaultProjectRemote(seed.db, fixture), "fixture remote");
-      const { accountId, projectId, taskId, userId } = fixture;
-      const ref = { accountId, projectId, remoteId: remote.id };
-
-      vi.stubEnv("E2E_DB", "postgres");
-      const exactRepository = {
-        fullName: new URL(remote.repoUrl).pathname.slice(1),
-        repoId: must(remote.forgeRepoId, "fixture repository identity"),
-      };
-      const insert = (state: "active" | "uninstalled" = "active", sameTarget = false) =>
-        seedGithubAppInstallationFixture(writer.db, userId, {
-          accountId,
-          installationId: 870,
-          targetLogin: "fixture",
-          targetType: "User",
-          repositorySelection: "selected",
-          repositories: [
-            sameTarget ? exactRepository : { fullName: "unrelated/remote", repoId: "870" },
-          ],
-          state,
-          pushReady: true,
-        });
-      const competitorId =
-        mode === "retained competitor contended"
-          ? (await insert("uninstalled", true)).integrationId
-          : null;
-
-      const { anchor } = await requireRemoteSelection(seed.db, ref);
-      const advisory = await readRemoteCredentialConnectionAndAnchor(seed.db, ref, true);
-      expect(advisory?.tryStaticStartPat).toBe(true);
-      const unused = () => {
-        throw new Error("Start must use the single checkStartBranch operation");
-      };
-      const checkStartBranch = vi.fn<SelectedBranchProvider["provider"]["checkStartBranch"]>(
-        async () => {
-          providerReply.arrive();
-          await providerReply.released;
-          return {
-            signing: { ok: true, value: { requiresSignedCommits: false } },
-            existence: { ok: true, value: { exists: true } },
-          };
-        },
-      );
-      const operation = settleFirstStartBranch(
-        db,
-        {
-          anchor,
-          ...(advisory?.tryStaticStartPat ? { tryStaticStartPat: true as const } : {}),
-          provider: {
-            checkStartBranch,
-            branchPolicyEvidence: unused,
-            branchRules: unused,
-            checkBranch: unused,
-            pushBranch: unused,
-          },
-        },
-        { branch: "main", taskId, runtimeId: "provider-response" },
-      );
-      const outcome = operation.then(
-        () => "started",
-        () => "refused",
-      );
-      const accountCoverageKey = JSON.stringify(["git-coverage-v1", accountId, null]);
-      const expectKeyFree = async () => {
-        expect(
-          await writer.query("select pg_try_advisory_xact_lock(hashtextextended($1,0)) AS free", [
-            accountCoverageKey,
+      const writer = await env.session("start-check-writer");
+      const sender = await env.session("start-check-sender");
+      try {
+        const { accountId, projectId, taskId } = await scaffoldTask(writer.db);
+        const { runtimeId } = await createTestRuntime(writer.db, { accountId });
+        const { runtimeId: otherRuntimeId } = await createTestRuntime(writer.db, { accountId });
+        await writer.db
+          .update(runtimes)
+          .set({ status: "idle" })
+          .where(eq(runtimes.id, otherRuntimeId));
+        await connectTestRuntime(writer.db, runtimeId, {
+          session: registerStubRuntimeSocket(runtimeId, [
+            ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+            PINNED_START_BRANCH_CHECK_CAPABILITY,
           ]),
-        ).toEqual([{ free: true }]);
-      };
-      try {
-        await awaitGateBeforeSettle(providerReply, operation, "provider response");
-        expect(pool.idleCount).toBe(1);
-        expect(roots).toBe(1);
-        expect(rollbacks).toBe(0);
-        expect(staticCoverageLocks).toBe(1);
-        await expectKeyFree();
-
-        if (mode === "expired PAT")
-          await writer.query(
-            "update account_integrations set config=jsonb_set(config,'{expiresAt}',to_jsonb('2020-01-01T00:00:00.000Z'::text)) where id=$1",
-            [anchor.integrationId],
-          );
-
-        const beforeSettlement = roots;
-        providerReply.release();
-        if (mode === "competitor after gate") {
-          await awaitGateBeforeSettle(settlementGate, operation, "CAS owns the competitor barrier");
-          const mutation = insert();
-          try {
-            expect(await env.waitUntilBlocked(writer, { operation: mutation })).toContain(
-              settlementPid,
-            );
-          } finally {
-            settlementGate.release();
-            await mutation;
-          }
-        }
-        if (mode === "retained competitor contended") {
-          await awaitGateBeforeSettle(settlementGate, operation, "CAS before ordered locks");
-          await writer.query("begin");
-          try {
-            await writer.query("select id from account_integrations where id=$1 for update", [
-              competitorId,
-            ]);
-            settlementGate.release();
-            expect(await outcome).toBe("refused");
-          } finally {
-            await writer.query("rollback");
-          }
-        }
-        const committedNoReply = mode === "unknown unlock" || mode === "unknown write";
-        const refused = [
-          "retained competitor contended",
-          "expired PAT",
-          "unknown unlock",
-          "unknown write",
-        ].includes(mode);
-        expect(await outcome).toBe(refused ? "refused" : "started");
-        expect(settlementGate.wasReached()).toBe(true);
-        expect(checkStartBranch).toHaveBeenCalledTimes(1);
-        const fast = mode === "selected" || mode === "competitor after gate";
-        expect(roots - beforeSettlement).toBe(fast || committedNoReply ? 0 : 1);
-        if (committedNoReply) {
-          const next = await pool.query<{ pid: number }>("select pg_backend_pid() AS pid");
-          expect(next.rows[0]?.pid).not.toBe(settlementPid);
-          if (mode === "unknown write") expect(dmlCompleted).toBe(true);
-        }
-        await expectKeyFree();
-        expect(
-          await env.readCommitted(
-            "select requires_signed_commits from project_branch_rules where remote_id=$1",
-            [remote.id],
-          ),
-        ).toEqual([
-          {
-            requires_signed_commits: refused && !committedNoReply ? null : false,
+        });
+        const [row] = await writer.db.select().from(tasks).where(eq(tasks.id, taskId));
+        const selected = await readTaskRepositoryIdentity(writer.db, must(row, "saved task pin"));
+        const changes: Partial<Record<typeof mode, Partial<typeof tasks.$inferInsert>>> = {
+          "edited branch": { baseBranch: "another" },
+          "other remote": {
+            remoteId: (
+              await writer.db.transaction((tx) =>
+                insertProjectRemote(tx, {
+                  accountId,
+                  projectId,
+                  name: "other",
+                  state: "attached",
+                  origin: "https://github.com",
+                  gitProvider: "github",
+                  defaultBranch: selected.baseBranch,
+                  repoUrl: "https://github.com/other/remote",
+                  forgeRepoId: "870",
+                }),
+              )
+            ).id,
           },
-        ]);
-      } finally {
-        providerReply.release();
-        settlementGate.release();
-        await outcome;
-      }
-    } finally {
-      vi.unstubAllEnvs();
-      try {
-        await pool.end();
+          "other runtime": { runtimeId: otherRuntimeId },
+        };
+        const change = changes[mode];
+        if (change) await writer.db.update(tasks).set(change).where(eq(tasks.id, taskId));
+
+        const relayed = vi.fn();
+        const provider = await createRemoteProvider(sender.db, selected.ref);
+        const relay = async (...args: Parameters<typeof sendRuntimeCommand>) => {
+          const [, sent, , authority, , , fence] = args;
+          if (sent.type !== "ProviderOp" || !authority || !fence?.policy)
+            throw new Error("Expected a fenced provider read");
+          const command = {
+            ...sent,
+            op: {
+              type: "checkStartBranch" as const,
+              branch: selected.baseBranch,
+              expectedRepositoryId: selected.verifiedOwner.repositoryId,
+            },
+          };
+          const descriptor = structuredClone({
+            ...fence.policy,
+            args: {
+              ...(fence.policy.args as object),
+              op: command.op,
+              startBranchTaskId: taskId,
+              executionRuntimeId: mode === "sleeping" ? otherRuntimeId : runtimeId,
+              tryStaticStartPat: true,
+              forgeCommandDigest: createHash("sha256")
+                .update(JSON.stringify(runtimeCommandBodySchema.parse(command)))
+                .digest("hex"),
+            },
+          });
+          validateDispatchPolicy(descriptor);
+          await executeDispatchPolicy({ db: sender.db, authority, command }, descriptor, relayed);
+          return {
+            ...(await acceptRuntimeCommand(runtimeId, sent, undefined, authority)),
+            result: { ok: true, value: { exists: true } },
+          };
+        };
+        await vi.mocked(sendRuntimeCommand).withImplementation(relay, async () => {
+          const checked = provider.checkBranch(selected.baseBranch);
+          if (change) await expect(checked).rejects.toThrow();
+          else await expect(checked).resolves.toEqual({ exists: true });
+        });
+        expect(relayed).toHaveBeenCalledTimes(change ? 0 : 1);
       } finally {
         await env.destroy();
       }
-    }
-  });
+    },
+  );
 });

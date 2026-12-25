@@ -1,4 +1,4 @@
-import { mockFixtureGitStart } from "../helpers/verified-git-execution";
+import { mockFixtureGitProbe } from "../helpers/verified-git-execution";
 import { fixtureCodePin } from "../helpers/fixtures";
 import { formatSettledOperation } from "../helpers/assert";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -754,7 +754,7 @@ describePostgres("transactional task pause and resume", () => {
       .where(eq(tasks.id, c.id));
     const [row] = await seed.db.select().from(tasks).where(eq(tasks.id, c.id));
     const config = (await readScheduledDispatchConfigurations(seed.db, [c.id])).get(c.id);
-    await mockFixtureGitStart();
+    await mockFixtureGitProbe();
     if (!row || !config) throw new Error("routed collab child fixture missing");
     const spawnConfig = await resolveCoordinatorStartConfig(
       seed.db,

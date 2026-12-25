@@ -134,7 +134,6 @@ import { runTasklessExpiry } from "@/server/scheduler/taskless-expiry";
 import { authorityForRuntime, markRuntimeReady } from "@/server/runtime/connection";
 import {
   PINNED_GITLAB_CI,
-  PINNED_START_BRANCH_CHECK_CAPABILITY,
   REPOSITORY_BOUND_HOOKS_CAPABILITY,
   type ControlPlaneToRuntimeMessage,
   controlPlaneToRuntimeMessageSchema,
@@ -765,23 +764,9 @@ describePostgres("remote webhook transport", () => {
                                         mergeCommitSha: null,
                                         mergedAt: null,
                                       }
-                                    : op.type === "checkStartBranch"
-                                      ? {
-                                          signing:
-                                            op.credentialMode === "existenceOnly"
-                                              ? null
-                                              : {
-                                                  ok: true,
-                                                  value: { requiresSignedCommits: false },
-                                                },
-                                          existence:
-                                            op.credentialMode === "signingOnly"
-                                              ? null
-                                              : { ok: true, value: { exists: true } },
-                                        }
-                                      : op.type === "pushBranch"
-                                        ? { branchName: op.branchName, tipSha: headSha }
-                                        : null;
+                                    : op.type === "pushBranch"
+                                      ? { branchName: op.branchName, tipSha: headSha }
+                                      : null;
           const permissionRead =
             op.type === "getCollaboratorPermission" || op.type === "getMemberAccessLevel";
           const ack = () => {
@@ -840,7 +825,6 @@ describePostgres("remote webhook transport", () => {
                 "repository-bound-branches-v1",
                 "settings-branch-proof-v1",
                 ...PINNED_GITLAB_CI,
-                PINNED_START_BRANCH_CHECK_CAPABILITY,
                 ...capabilities,
               ],
             }),
@@ -10237,7 +10221,7 @@ describePostgres("remote webhook transport", () => {
       checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(async (...args) => {
         const [, command, , authority, , , fence] = args;
         const operation = command.type === "ProviderOp" ? command.op.type : null;
-        if (operation === "checkStartBranch" || operation === "getCollaboratorPermission") {
+        if (operation === "getCollaboratorPermission") {
           await second.query("begin");
           await second.query("select id from accounts where id=$1 for update", [accountId]);
           try {
@@ -10257,7 +10241,7 @@ describePostgres("remote webhook transport", () => {
         return send(...args);
       });
       await starts.scheduled();
-      expect(checked).toEqual(["checkStartBranch", "getCollaboratorPermission"]);
+      expect(checked).toEqual(["getCollaboratorPermission"]);
       expect(sent).not.toHaveBeenCalled();
       await flushBackgroundWork();
     });
@@ -10726,7 +10710,9 @@ describePostgres("remote webhook transport", () => {
         expect(
           await deferredPostCommitWork.run([], () => startRoutedTask(second.db, task.id)),
         ).toBe("started");
-        expect(operations.map((o) => o.op.type)).toContain("checkStartBranch");
+        expect(operations.map((o) => o.op.type)).toContain("getCollaboratorPermission");
+        for (const read of ["checkStartBranch", "checkBranch", "branch_rules"])
+          expect(operations.map((o) => o.op.type)).not.toContain(read);
         const effect = must(
           (
             await first.db

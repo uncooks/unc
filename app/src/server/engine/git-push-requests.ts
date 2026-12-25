@@ -97,7 +97,15 @@ import {
 import { RepoNotReadyError } from "@/server/engine/repo";
 import { lockProjectRow } from "@/server/engine/project-row-lock";
 import { projectBranchRules } from "@/server/db/schema";
-import { SIGNED_COMMITS_REQUIRED, SIGNED_COMMITS_SETTINGS_SUFFIX } from "@/lib/connection-label";
+import {
+  SIGNED_COMMITS_REQUIRED,
+  SIGNED_COMMITS_SETTINGS_SUFFIX,
+  signedCommitsBaseMessage,
+} from "@/lib/connection-label";
+import {
+  recheckRecordedSigningRules,
+  type RecordedSigningRules,
+} from "@/server/git/remote-branch-rules";
 import { matchesRepositoryRoute, readTaskPinnedRepository } from "@/server/git/repository-conflict";
 import { wireCommandId } from "@/server/runtime/command-id";
 import { rearmEffect } from "@/server/task-state/effects/rearm";
@@ -2341,7 +2349,10 @@ export async function settleGitPush(
     deadlineClaimToken?: string;
     unfrozen?: "initial" | "renewal";
     /** Proven local credential refusal; a frozen command alone does not prove a send. */
-    unsent?: { ownerEffectId: string | null; cause: UnsentCredentialCause | "push_not_started" };
+    unsent?: {
+      ownerEffectId: string | null;
+      cause: UnsentCredentialCause | "push_not_started" | "signed_commits_required";
+    };
     /** Only a refused first send can prove that no runtime job started. Rechecked under lock. */
     provenFirstSendRefusal?: boolean;
     /**
@@ -2794,12 +2805,17 @@ export async function settleGitPush(
           terminal.origin !== "auto" &&
           terminal.origin !== "publication"
         ) {
+          // The signing refusal's own error names the branch.
+          const { cause } = input.unsent;
+          const copy =
+            (cause === "signed_commits_required" ? terminal.error : null) ??
+            publicFailureReason(cause);
           const failed = await insertChatFailureEvent(ownerTx, {
             taskId: terminal.taskId,
             agentId: terminal.coordinatorAgentId,
             payload: {
               type: "SystemPushFailed",
-              reason: pushFailureReason(publicFailureReason(input.unsent.cause), terminal.error),
+              reason: pushFailureReason(copy, terminal.error),
             },
             dedupeKey: `git-push:${terminal.id}`,
             publication: "caller",
@@ -4084,6 +4100,71 @@ async function deferOwnerEffect(
   });
 }
 
+/** Read again the recorded signing rules of a goal's base and head branches. */
+async function readGoalSigningRules(
+  db: AppDb,
+  goalTaskId: string,
+  row: GitPushRequestRow | null,
+): Promise<RecordedSigningRules> {
+  const [task] = await db
+    .select({
+      accountId: projects.accountId,
+      projectId: tasks.projectId,
+      remoteId: tasks.remoteId,
+      baseBranch: tasks.baseBranch,
+      deliveryCode: tasks.deliveryCode,
+      codeTarget: tasks.codeTarget,
+    })
+    .from(tasks)
+    .innerJoin(projects, eq(projects.id, tasks.projectId))
+    .where(eq(tasks.id, goalTaskId))
+    .limit(1);
+  // Once the push landed, only opening a pull request is left to refuse.
+  if (
+    !task?.remoteId ||
+    (row?.state === "succeeded" && (task.deliveryCode !== "required" || task.codeTarget))
+  )
+    return { outcome: "clear" };
+  const head = row?.branch ?? (await getCoordinatorAgentForTask(db, goalTaskId))?.branchName;
+  const base = row?.defaultBranch ?? task.baseBranch;
+  return recheckRecordedSigningRules(
+    db,
+    { accountId: task.accountId, projectId: task.projectId, remoteId: task.remoteId },
+    [base, head].flatMap((branch) => branch ?? []),
+  );
+}
+
+/** End the goal's publication over the rule, or wait for a runtime to read it. */
+async function refuseGoalSigning(
+  db: AppDb,
+  effect: TaskEffectRow,
+  rules: Exclude<RecordedSigningRules, { outcome: "clear" }>,
+  unsent: GitPushRequestRow | null,
+): Promise<EffectHandlerResult> {
+  if (rules.outcome === "no_runtime")
+    return { outcome: await deferOwnerEffect(db, effect, RUNTIME_DISCONNECTED_REASON) };
+  const error = signedCommitsBaseMessage(rules.branch);
+  if (unsent) {
+    // Transient, so a restarted owner sends the next push.
+    const { settled } = await settleGitPush(db, {
+      pushId: unsent.id,
+      unsent: { ownerEffectId: unsent.ownerEffectId, cause: "signed_commits_required" },
+      outcome: { state: "failed", error, errorClass: "transient" },
+    });
+    if (!settled) return { outcome: await deferOwnerEffect(db, effect, "push-in-progress") };
+  }
+  return {
+    outcome: "compensated",
+    error,
+    chatFailure: {
+      stage: "goal_push_start",
+      pushId: unsent?.id ?? null,
+      cause: "signed_commits_required",
+      baseBranch: rules.branch,
+    },
+  };
+}
+
 /**
  * The push step of `goal_reached_publish`. Push `n` of the effect has id
  * `goal-push:<effectId>:<n>`, where `n` counts failed chains, so a failure
@@ -4154,6 +4235,11 @@ export async function runGoalPush(
   }
   const pushId = await loadCurrentPushId(db, effect.id, "goal_reached_publish");
   let row = await loadGitPushRequest(db, pushId);
+  const unsent = !row || (row.state === "dispatching" && row.sendAttempts === 0);
+  if (unsent) {
+    const rules = await readGoalSigningRules(db, goalTaskId, row);
+    if (rules.outcome !== "clear") return refuseGoalSigning(db, effect, rules, row);
+  }
   if (!row) {
     let started: StartCoordinatorPushResult;
     try {
@@ -4225,7 +4311,17 @@ export async function runGoalPush(
     return missing.outcome === "recovered"
       ? { outcome: "compensated", error: "Superseded by manual landing" }
       : missing;
-  const applied = await applyGitPushOutcome(db, row, effect).catch((error: Error) => {
+  // An attempt that sent nothing reads the rules before the pull request; a
+  // refusal still records the landed push.
+  const rules =
+    !unsent && row.state === "succeeded"
+      ? await readGoalSigningRules(db, goalTaskId, row)
+      : ({ outcome: "clear" } as const);
+  const applied = await applyGitPushOutcome(
+    db,
+    row,
+    rules.outcome === "clear" ? effect : undefined,
+  ).catch((error: Error) => {
     return pullRequestStageRetry(error, row);
   });
   if (typeof applied !== "string") return applied;
@@ -4233,6 +4329,7 @@ export async function runGoalPush(
     await recordPushFailedEvent(db, row, GIT_PUSH_IGNORED_REASON, false);
     return { outcome: "compensated", error: GIT_PUSH_IGNORED_REASON };
   }
+  if (rules.outcome !== "clear") return refuseGoalSigning(db, effect, rules, null);
   if (row.state === "succeeded") return { outcome: "succeeded" };
   if (pinnedFence(row) && row.errorClass !== "transient")
     return { outcome: "compensated", error: row.error ?? "push refused" };

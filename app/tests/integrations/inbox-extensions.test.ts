@@ -388,7 +388,11 @@ import {
   linkDeliveryAttachments,
   ATTACHMENT_MAX_ATTEMPTS,
 } from "@/server/integrations/routing/attachments";
-import { RoutingRefusal, RoutingRetry } from "@/server/integrations/routing/settlement";
+import {
+  RoutingDeferred,
+  RoutingRefusal,
+  RoutingRetry,
+} from "@/server/integrations/routing/settlement-errors";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 
 const descriptor = { ref: "fixture:file", name: "evidence.txt", size: 3, mime: "text/plain" };
@@ -5952,6 +5956,30 @@ describe("forge frozen ownership and enrichment seams", () => {
       "transient",
     );
   });
+  it.each([
+    [401, "unauthorized", "deferred"],
+    [403, "forbidden", "deferred"],
+    [403, "invalid", "deferred"],
+    [404, "not_found", "nonwriter"],
+  ] as const)(
+    "reads a provider %s (%s) on a task start as %s",
+    async (status, errorClass, outcome) => {
+      client.getCollaboratorPermission.mockRejectedValue(
+        new GitProviderError("refused", status, errorClass),
+      );
+      const witness = prepareForgeWriteWitness(
+        db,
+        frozen,
+        "1",
+        "alice",
+        () => Promise.resolve(client),
+        { starting: true },
+      );
+      if (outcome === "nonwriter")
+        await expect(witness).resolves.toMatchObject({ canWrite: false });
+      else await expect(witness).rejects.toBeInstanceOf(RoutingDeferred);
+    },
+  );
   it("binds writer witnesses to a linked user, connection, link revision and freshness", async () => {
     await db.insert(credentialAccounts).values({
       id: randomUUID(),
@@ -10922,6 +10950,50 @@ describe("forge activated webhook to task", () => {
       expect(inputs.filter((row) => row.payload.includes("## Channel attached"))).toHaveLength(1);
     },
   );
+  it.each(["github", "gitlab"] as const)(
+    "starts a %s task on its sender's permission, without reading the base branch",
+    async (provider) => {
+      await setup(provider);
+      await ingest(
+        provider === "github"
+          ? issueComment("@unc implement original")
+          : gitlabNote("Issue", "@unc implement original"),
+        provider === "github" ? "issue_comment" : "Note Hook",
+      );
+      const [owner] = await created();
+      if (!owner) throw new Error("Missing issue task");
+      expect(owner.integrationProvenance?.forgeStart).toBeDefined();
+      const { executeCanonicalFirstStart } = await import("@/server/task-state/seams/first-start");
+      await connectTestRuntime(db, runtimeId, {
+        session: registerStubRuntimeSocket(runtimeId, HOST_RUNTIME_CAPABILITIES),
+      });
+      const branchReads = (["branchRules", "checkBranch"] as const).map((read) =>
+        vi
+          .spyOn(RuntimeGitProvider.prototype, read)
+          .mockRejectedValue(new Error("A start reads no branch")),
+      );
+      const permission =
+        provider === "github" ? client.getCollaboratorPermission : client.getMemberAccessLevel;
+      permission.mockClear();
+      try {
+        const start = () =>
+          executeCanonicalFirstStart(db, {
+            task: owner,
+            coordinatorRoleId: s.coordinatorRoleId,
+            runtimeId,
+            spawnConfig: { type: "claude", model: "sonnet" },
+            autoResumeOnQuota: false,
+            action: { commandId: randomUUID() },
+            ingress: "browser",
+          });
+        await expect(start()).resolves.toMatchObject({ spawned: true, replayed: false });
+        expect(permission).toHaveBeenCalledOnce();
+        for (const read of branchReads) expect(read).not.toHaveBeenCalled();
+      } finally {
+        for (const read of branchReads) read.mockRestore();
+      }
+    },
+  );
   it("attributes a mapped GitHub issue reply identically in pending input and SystemInput", async () => {
     await setup();
     await ingest(issueComment("@unc implement original"));
@@ -10930,32 +11002,15 @@ describe("forge activated webhook to task", () => {
     const { executeCanonicalFirstStart } = await import("@/server/task-state/seams/first-start");
     const session = registerStubRuntimeSocket(runtimeId, HOST_RUNTIME_CAPABILITIES);
     await connectTestRuntime(db, runtimeId, { session });
-    const rules = vi
-      .spyOn(RuntimeGitProvider.prototype, "branchRules")
-      .mockResolvedValue({ requiresSignedCommits: false });
-    const branch = vi.spyOn(RuntimeGitProvider.prototype, "checkStartBranch").mockResolvedValue({
-      signing: { ok: true, value: { requiresSignedCommits: false } },
-      existence: { ok: true, value: { exists: true } },
+    await executeCanonicalFirstStart(db, {
+      task: owner,
+      coordinatorRoleId: s.coordinatorRoleId,
+      runtimeId,
+      spawnConfig: { type: "claude", model: "sonnet" },
+      autoResumeOnQuota: false,
+      action: { commandId: randomUUID() },
+      ingress: "browser",
     });
-    try {
-      await executeCanonicalFirstStart(db, {
-        task: owner,
-        coordinatorRoleId: s.coordinatorRoleId,
-        runtimeId,
-        spawnConfig: { type: "claude", model: "sonnet" },
-        autoResumeOnQuota: false,
-        action: { commandId: randomUUID() },
-        ingress: "browser",
-      });
-      expect(branch).toHaveBeenCalledWith(
-        expect.objectContaining({ branch: "main", runtimeId, taskId: owner.id }),
-        expect.any(Function),
-      );
-      expect(branch.mock.contexts[0]).toMatchObject({ repository: { forgeRepoId: "7" } });
-    } finally {
-      rules.mockRestore();
-      branch.mockRestore();
-    }
     const [channel] = await db.select().from(taskChannels).where(eq(taskChannels.taskId, owner.id));
     expect(channel).toMatchObject({ provider: "github", kind: "issue_comment", privacy: "public" });
     await ingest(issueComment("**Follow-up from the issue**", 101));

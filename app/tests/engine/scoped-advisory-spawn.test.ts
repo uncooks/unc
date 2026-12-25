@@ -4,7 +4,6 @@ import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settl
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import {
   HOST_RUNTIME_CAPABILITIES,
-  PINNED_START_BRANCH_CHECK_CAPABILITY,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
 } from "@/server/runtime/protocol";
 import { type SealedEnvelope } from "@/lib/sealed-secret";
@@ -37,12 +36,7 @@ import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
-import {
-  attachFixtureRepository,
-  DEFAULT_FIXTURE_REPOSITORY,
-  scaffoldTask,
-  updateTaskPolicy,
-} from "../helpers/fixtures";
+import { attachFixtureRepository, scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import {
   connectTestRuntime as connectRuntimeFixture,
   createTestRuntime,
@@ -81,38 +75,24 @@ import { sendRuntimeCommand } from "@/server/runtime/commands";
 import * as runtimeCommands from "@/server/runtime/commands";
 
 checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(
-  async (_runtimeId, command, _timeoutMs, _authority, commandId, beforeDispatch, dispatchFence) => {
+  async (
+    _runtimeId,
+    _command,
+    _timeoutMs,
+    _authority,
+    commandId,
+    beforeDispatch,
+    dispatchFence,
+  ) => {
     await beforeDispatch?.();
     await dispatchFence?.(() => {
       /* stands in for the synchronous socket send */
     });
-    const startBranch = command.type === "ProviderOp" && command.op.type === "checkStartBranch";
-    if (startBranch) {
-      expect(command).toMatchObject({
-        provider: "github",
-        repoUrl: DEFAULT_FIXTURE_REPOSITORY.repoUrl,
-        op: {
-          branch: DEFAULT_FIXTURE_REPOSITORY.defaultBranch ?? "main",
-          expectedRepositoryId: DEFAULT_FIXTURE_REPOSITORY.forgeRepoId,
-        },
-      });
-    }
     return {
       v: RUNTIME_PROTOCOL_VERSION,
       kind: "commandAck",
       commandId: commandId ?? "test",
       accepted: true,
-      ...(startBranch
-        ? {
-            result: {
-              ok: true,
-              value: {
-                signing: { ok: true, value: { requiresSignedCommits: false } },
-                existence: { ok: true, value: { exists: true } },
-              },
-            },
-          }
-        : {}),
     };
   },
 );
@@ -126,7 +106,6 @@ function connectTestRuntime(db: TestDb, runtimeId: string) {
   const session = registerStubRuntimeSocket(runtimeId, [
     ...HOST_RUNTIME_CAPABILITIES,
     ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
-    PINNED_START_BRANCH_CHECK_CAPABILITY,
   ]);
   return connectRuntimeFixture(db, runtimeId, { session });
 }

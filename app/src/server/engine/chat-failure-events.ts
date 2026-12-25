@@ -189,7 +189,10 @@ export interface ChatFailureNotice {
   cause: PublicFailureCause;
   pushId: string | null;
   forgeDetail?: ReturnType<typeof forgeFailureDetail>;
-  /** Commit refresh attempted against this resolved base, including a null base. */
+  /**
+   * Commit refresh attempted against this resolved base, including a null base;
+   * for a goal push refused over signed commits, the branch with the rule.
+   */
   baseBranch?: string | null;
 }
 
@@ -285,7 +288,9 @@ export async function emitEffectFailureNotice(
     notice.stage === "base_branch" && notice.cause === "signed_commits_required"
       ? signedCommitsBaseMessage(current.target)
       : notice.stage === "goal_push_start"
-        ? publicFailureReason(notice.cause)
+        ? notice.cause === "signed_commits_required" && notice.baseBranch
+          ? signedCommitsBaseMessage(notice.baseBranch)
+          : publicFailureReason(notice.cause)
         : forgeFailureReason({
             ...notice.forgeDetail,
             cause: notice.cause,
@@ -296,6 +301,9 @@ export async function emitEffectFailureNotice(
     payload: spec.event(reason),
     dedupeKey: blocked
       ? `effect-blocked:${current.id}:${blocked.causeId}:${String(blocked.episode)}`
-      : `effect-failure:${current.id}:${notice.stage}`,
+      : notice.stage === "goal_push_start" && notice.pushId
+        ? // The push's own refusal may already be in the chat.
+          `git-push:${notice.pushId}`
+        : `effect-failure:${current.id}:${notice.stage}`,
   });
 }

@@ -1,8 +1,6 @@
 import { normalWorkProjectAccount } from "@/server/db/normal-work-authority";
-import type { AppDb } from "@/server/db/client";
-import { describeDbError } from "@/server/db/error";
 import { selectedGrantSql } from "./connection-target";
-import { lockGitCoverageRead, tryGitCoverageReadSql } from "./coverage-gates";
+import { lockGitCoverageRead } from "./coverage-gates";
 import { originalPat, matchesOriginalPatAttachment } from "./legacy-authority";
 import { accounts, projectGitRemotes } from "@/server/db/schema";
 import { restarting } from "@/server/git/forge-recovery";
@@ -11,8 +9,7 @@ export type { RemoteAnchor } from "./remote-credential-contract";
 import { recoveryVersion } from "./repository-conflict";
 import { readProjectRemote } from "./project-remotes";
 import { isDeepStrictEqual } from "node:util";
-import { Pool } from "pg";
-import { sql, eq, and, isNull, type SQL } from "drizzle-orm";
+import { sql, eq, and, isNull } from "drizzle-orm";
 import {
   AMBIGUOUS_COVERAGE_MESSAGE,
   AMBIGUOUS_COVERAGE_PROBLEM,
@@ -44,11 +41,7 @@ import {
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { Tx } from "@/server/task-state/tx";
 import { decideConnection, type CoverageCandidate } from "./connection";
-import {
-  remoteCandidateJoins,
-  matchesAutomationWinnerSql,
-  startPatDisjointSql,
-} from "./remote-automation-winner";
+import { remoteCandidateJoins, matchesAutomationWinnerSql } from "./remote-automation-winner";
 import { CoverageChangedError } from "./coverage-changed-error";
 import { freshInstallationPermissions } from "./github-app/capabilities";
 import { missingPushPermissions } from "./github-app/operation-permissions";
@@ -75,55 +68,6 @@ type Target = Pick<
   RemoteAnchor,
   "accountId" | "projectId" | "remoteId" | "repoUrl" | "provider" | "forgeRepoId" | "defaultBranch"
 >;
-type TupleVersion = readonly [ctid: string, xmin: string];
-type GitDefinitionInventory = readonly (readonly [
-  id: string,
-  provider: string,
-  version: TupleVersion,
-])[];
-interface TargetVersions {
-  account: TupleVersion;
-  project: TupleVersion;
-  remote: TupleVersion;
-}
-interface CredentialVersions {
-  integration: TupleVersion;
-  secret: TupleVersion;
-  key: TupleVersion;
-}
-
-/** Snapshot of one positively resolved nonexpiring PAT, not send authority. */
-export type StartPatVersions = TargetVersions &
-  CredentialVersions & { definitions: GitDefinitionInventory } & (
-    | { mode: "all_projects" }
-    | { mode: "selected_projects"; grant: TupleVersion }
-  );
-
-function tupleVersion(alias: string) {
-  const row = sql.identifier(alias);
-  return sql`jsonb_build_array(${row}.ctid::text,${row}.xmin::text)`;
-}
-
-const gitDefinitionKinds = sql`('github_app','gitlab_bot','git_pat')`;
-
-function gitDefinitionInventorySql(rows: SQL) {
-  return sql`(SELECT coalesce(jsonb_agg(jsonb_build_array(d.id,d.provider,d.version) ORDER BY d.id), '[]'::jsonb)
-    FROM ${rows} d)`;
-}
-
-/** Match the root and post-reply CAS lock stages. Consume the entire materialized
- * inventory via the aggregate before any dependent credential locks. */
-export function startPatDefinitionLockStages(account: SQL) {
-  return sql`start_pat_definitions AS MATERIALIZED (
-      SELECT i.id,i.provider,i.access_mode,i.access_revision,${tupleVersion("i")} AS version
-      FROM account_integrations i WHERE i.account_id=${account}
-        AND i.provider IN ${gitDefinitionKinds}
-      ORDER BY i.id FOR SHARE NOWAIT
-    ), start_pat_inventory AS MATERIALIZED (
-      SELECT ${gitDefinitionInventorySql(sql`start_pat_definitions`)} AS definitions
-    )`;
-}
-
 type Row = PatSnapshotRow &
   Target & {
     idx: number;
@@ -144,18 +88,11 @@ type Row = PatSnapshotRow &
     branchRulesObserved: boolean;
     requiresSignedCommits: boolean | null;
     branchRulesReadError: typeof GITHUB_APP_ADMINISTRATION_READ_REQUIRED | null;
-    targetVersions?: TargetVersions;
-    credentialVersions?: CredentialVersions;
-    accessMode?: string;
-    grantVersion?: TupleVersion | null;
-    gitDefinitions?: GitDefinitionInventory;
-    disjointGitDefinitions?: boolean;
   };
 export interface RemoteSelection {
   anchor: RemoteAnchor;
   candidate: CoverageCandidate | null;
   envelope: SealedEnvelope | null;
-  startPatVersions?: StartPatVersions;
 }
 interface Result {
   deniedApp?: { integrationId: string; permissions: string[] };
@@ -179,7 +116,6 @@ async function readRows(
   frozen?: { integrationId: string; deletionOwned: boolean },
   expected?: RemoteAnchor,
   requireIdentity = false,
-  captureStartPat = false,
 ) {
   // Large discovery batches have one bind, independent of participant
   // count. Use the same candidate joins and ranking as individual reads.
@@ -203,7 +139,6 @@ async function readRows(
  coalesce(r.git_provider,v.provider) provider,coalesce(r.origin,v.origin) origin,
  coalesce(r.repo_url_key,v.url_key) url_key,coalesce(r.forge_repo_id,v.pin) forge_repo_id,
  r.default_branch,r.webhook_bot_denied
- ${captureStartPat ? sql`,jsonb_build_object('account',${tupleVersion("a")},'project',${tupleVersion("owner")},'remote',${tupleVersion("r")}) target_versions` : sql.empty()}
  FROM (${values}) v(idx,account_id,project_id,remote_id,url,provider,origin,url_key,pin)
  JOIN accounts a ON a.id=v.account_id AND (${frozen?.deletionOwned === true} OR a.deletion_started_at IS NULL)
  LEFT JOIN projects owner ON owner.id=v.project_id AND owner.account_id=v.account_id AND (${frozen?.deletionOwned === true} OR owner.canvas_deletion_started_at IS NULL)
@@ -219,19 +154,6 @@ async function readRows(
  to_char(s.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') "updatedAt",
  k.status "keyStatus",k.retire_requested_at "retireRequestedAt",
  (extract(epoch from statement_timestamp())*1000)::float8 "nowMs",
- ${
-   captureStartPat
-     ? sql`t.target_versions "targetVersions",i.access_mode "accessMode",
-       jsonb_build_object('integration',${tupleVersion("i")},'secret',${tupleVersion("s")},'key',${tupleVersion("k")}) "credentialVersions",
-       ${gitDefinitionInventorySql(sql`(SELECT d.id,d.provider,${tupleVersion("d")} AS version
-          FROM account_integrations d WHERE d.account_id=t.account_id
-            AND d.provider IN ${gitDefinitionKinds})`)} "gitDefinitions",
-       ${startPatDisjointSql(sql`i.id`)} "disjointGitDefinitions",
-       (SELECT ${tupleVersion("g")} FROM account_integration_projects g
-         WHERE g.account_integration_id=i.id AND g.project_id=t.project_id
-           AND g.account_id=t.account_id AND i.access_mode='selected_projects') "grantVersion",`
-     : sql.empty()
- }
  ${
    withDefaultRules
      ? sql`b.remote_id IS NOT NULL "branchRulesObserved",b.requires_signed_commits "requiresSignedCommits",b.read_error "branchRulesReadError"`
@@ -282,7 +204,6 @@ function eligible(
     expiresAt: null,
   };
   let envelope: SealedEnvelope | null = null;
-  let startPatVersions: StartPatVersions | undefined;
   if (kind === "github_app") {
     const config = githubAppInstallationConfigSchema.safeParse(row.config);
     if (!config.success) return null;
@@ -354,27 +275,6 @@ function eligible(
       anchor.forgeRepoId = entry.forgeRepoId;
       anchor.patMembershipExpiresAt = entry.membershipExpiresAt ?? null;
       anchor.expiresAt = earliest(config.expiresAt, anchor.patMembershipExpiresAt);
-      if (
-        anchor.purpose === "automation" &&
-        anchor.projectId &&
-        anchor.remoteId &&
-        entry.verifiedAt !== null &&
-        anchor.expiresAt === null &&
-        row.disjointGitDefinitions &&
-        row.gitDefinitions?.length &&
-        row.targetVersions &&
-        row.credentialVersions
-      ) {
-        const versions = {
-          ...row.targetVersions,
-          ...row.credentialVersions,
-          definitions: row.gitDefinitions,
-        };
-        if (row.accessMode === "all_projects")
-          startPatVersions = { ...versions, mode: row.accessMode };
-        else if (row.accessMode === "selected_projects" && row.grantVersion)
-          startPatVersions = { ...versions, mode: row.accessMode, grant: row.grantVersion };
-      }
     } else {
       const config = gitlabBotConfigSchema.safeParse(row.config);
       if (!config.success || labelParts.kind !== "gitlab_bot") return null;
@@ -419,7 +319,6 @@ function eligible(
   return {
     anchor,
     envelope,
-    ...(startPatVersions ? { startPatVersions } : {}),
     candidate:
       kind === "pat"
         ? null
@@ -558,7 +457,6 @@ async function resolve(
   withDefaultRules = false,
   expected?: RemoteAnchor,
   requireIdentity = false,
-  captureStartPat = false,
 ) {
   if (!requests.length) return [];
   const groups = requests.map((): Row[] => []);
@@ -569,7 +467,6 @@ async function resolve(
     undefined,
     expected,
     requireIdentity,
-    captureStartPat,
   ))
     groups[row.idx]?.push(row);
   return groups.map((rows) => decide(rows, purpose));
@@ -580,23 +477,8 @@ export async function readRemoteCredentialConnection(
   db: AppDbOrTx,
   ref: RemoteRef,
 ): Promise<ProjectConnectionView | null> {
-  return (await readRemoteCredentialConnectionAndAnchor(db, ref))?.connection ?? null;
-}
-
-/** Advisory view and matching anchor, from one complete resolver snapshot. */
-export async function readRemoteCredentialConnectionAndAnchor(
-  db: AppDbOrTx,
-  ref: RemoteRef,
-  captureStartPat = false,
-) {
-  const [result] = await resolve(db, [ref], "automation", false, undefined, false, captureStartPat);
-  return result
-    ? {
-        connection: result.view,
-        anchor: result.selection?.anchor ?? null,
-        tryStaticStartPat: result.selection?.startPatVersions !== undefined,
-      }
-    : null;
+  const [result] = await resolve(db, [ref], "automation");
+  return result?.view ?? null;
 }
 
 /** Known owner emails of selected PATs, in request order. No token is issued. */
@@ -607,7 +489,7 @@ export async function remotePatOwnerEmails(db: AppDbOrTx, refs: readonly RemoteR
 /**
  * Credential readiness of exact attached remotes, in request order: whether
  * automation can authenticate to each, and what stops it. No branch rule is
- * read; the exact branch check owns branch policy.
+ * read; whatever pushes to a branch checks its rule.
  */
 export async function remoteCredentialReadiness(db: AppDbOrTx, refs: readonly Request[]) {
   return (await resolve(db, refs, "automation")).map((r) =>
@@ -843,7 +725,7 @@ export async function originalReplySelection(db: AppDbOrTx, anchor: RemoteAnchor
 export async function currentRemoteSelection(
   db: AppDbOrTx,
   anchor: RemoteAnchor,
-  options?: { branchIndependent?: true; captureStartPat?: true },
+  options?: { branchIndependent?: true },
 ) {
   const request = requestFor(anchor);
   // A branch-independent automation read must pass the same winner fence as
@@ -852,15 +734,7 @@ export async function currentRemoteSelection(
     options?.branchIndependent && anchor.purpose === "automation" && anchor.remoteId
       ? anchor
       : undefined;
-  const [current] = await resolve(
-    db,
-    [request],
-    anchor.purpose,
-    false,
-    fence,
-    false,
-    options?.captureStartPat === true,
-  );
+  const [current] = await resolve(db, [request], anchor.purpose, false, fence);
   if (!current?.selection) throw new CoverageChangedError();
   const expected = options?.branchIndependent
     ? { ...anchor, defaultBranch: current.selection.anchor.defaultBranch }
@@ -895,145 +769,6 @@ interface ProjectCoverage {
   revisions: Map<string, number>;
 }
 const projectCoverage = new WeakMap<Tx, Map<string, ProjectCoverage>>();
-
-class StartPatBatchUnproved extends Error {}
-
-export function staticStartPatCandidate(anchor: RemoteAnchor) {
-  return (
-    anchor.kind === "pat" &&
-    anchor.purpose === "automation" &&
-    anchor.expiresAt === null &&
-    anchor.patMembershipExpiresAt === null &&
-    !!anchor.slot &&
-    !!anchor.projectId &&
-    !!anchor.remoteId
-  );
-}
-
-/** Re-enter the original transaction only when lock discovery could not prove
- * the shortcut, before the callback can make a write or send. */
-export async function withStartPatFence<T>(
-  db: AppDb,
-  anchor: RemoteAnchor,
-  enable: boolean,
-  run: (tx: Tx, staticPat: boolean) => Promise<T>,
-): Promise<T> {
-  if (enable && db.$client instanceof Pool && staticStartPatCandidate(anchor)) {
-    try {
-      return await db.transaction((tx) => run(tx, true));
-    } catch (error) {
-      if (!(error instanceof StartPatBatchUnproved)) throw error;
-    }
-  }
-  return db.transaction((tx) => run(tx, false));
-}
-
-async function proveStartPatLock<T>(read: () => Promise<T>): Promise<T> {
-  try {
-    return await read();
-  } catch (error) {
-    if (describeDbError(error)?.code === "55P03") throw new StartPatBatchUnproved();
-    throw error;
-  }
-}
-
-/**
- * Ordered lock-only acquisition for the positively proved static Start lane.
- * The statement snapshot predates the account key, so its outputs are only
- * locked identities; neither inventory nor eligibility is accepted from it.
- * The returned closure confirms both in a fresh read on this exact transaction.
- */
-export async function lockStartPatCoverage(
-  tx: Tx,
-  anchor: RemoteAnchor,
-  options: Pick<CoverageOptions, "sessionGate" | "nonWaiting"> = {},
-) {
-  const { accountId, projectId, remoteId, integrationId, slot } = anchor;
-  if (!projectId || !remoteId || !slot) throw new StartPatBatchUnproved();
-  const account = await lockAccountDeletionAuthority(tx, accountId, "share", {
-    noWait: options.nonWaiting ?? (restarting() ? true : undefined),
-  });
-  assertAccountNotDeleting(account);
-  await options.sessionGate?.();
-  const { rows } = await proveStartPatLock(async () =>
-    tx.execute<{
-      integration: TupleVersion | null;
-      secret: TupleVersion | null;
-      key: TupleVersion | null;
-      grant: TupleVersion | null;
-      mode: string | null;
-      definitions: GitDefinitionInventory;
-    }>(sql`WITH start_pat_competitors AS MATERIALIZED (
-      SELECT ${tryGitCoverageReadSql(accountId)} AS locked
-    ), ${startPatDefinitionLockStages(sql`(SELECT ${accountId}::text FROM start_pat_competitors WHERE locked)`)},
-    start_pat_definition AS MATERIALIZED (
-      SELECT d.id,d.access_mode,d.version FROM start_pat_definitions d
-      WHERE d.id=${integrationId} AND d.provider='git_pat'
-        AND (SELECT jsonb_array_length(definitions) FROM start_pat_inventory)>0
-    ), start_pat_secret AS MATERIALIZED (
-      SELECT s.kid,${tupleVersion("s")} AS version FROM secrets s
-      WHERE s.scope_id=(SELECT id FROM start_pat_definition)
-        AND s.account_id=${accountId} AND s.scope='account' AND s.name=${SECRET_NAMES.gitPatToken}
-        AND s.id=${slot.secretId}
-      FOR SHARE NOWAIT
-    ), start_pat_key AS MATERIALIZED (
-      SELECT ${tupleVersion("k")} AS version FROM account_keys k
-      WHERE k.id=(SELECT kid FROM start_pat_secret) AND k.id=${slot.kid} AND k.account_id=${accountId}
-      FOR SHARE NOWAIT
-    ), start_pat_project_gate AS MATERIALIZED (
-      SELECT ${tryGitCoverageReadSql(accountId, projectId)} AS locked FROM start_pat_key
-    ), start_pat_access AS MATERIALIZED (
-      SELECT ${tupleVersion("g")} AS version FROM account_integration_projects g
-      WHERE g.project_id=(SELECT ${projectId}::text FROM start_pat_project_gate WHERE locked)
-        AND g.account_integration_id=(SELECT id FROM start_pat_definition WHERE access_mode='selected_projects')
-        AND g.account_id=${accountId}
-      FOR SHARE NOWAIT
-    )
-    SELECT (SELECT version FROM start_pat_definition) integration,
-      (SELECT version FROM start_pat_secret) secret,(SELECT version FROM start_pat_key) key,
-      (SELECT version FROM start_pat_access) AS "grant",
-      (SELECT access_mode FROM start_pat_definition WHERE (SELECT locked FROM start_pat_project_gate)) mode,
-      (SELECT definitions FROM start_pat_inventory) definitions`),
-  );
-  const held = rows[0];
-  if (
-    !held?.integration ||
-    !held.secret ||
-    !held.key ||
-    (held.mode !== "all_projects" && (held.mode !== "selected_projects" || !held.grant))
-  )
-    throw new StartPatBatchUnproved();
-
-  return async () => {
-    const { rows: owners } = await proveStartPatLock(async () =>
-      tx.execute<{ project: TupleVersion }>(sql`
-        SELECT ${tupleVersion("p")} AS project FROM projects p
-        WHERE p.account_id=${accountId} AND p.id=${projectId} FOR SHARE NOWAIT`),
-    );
-    const owner = owners[0];
-    if (!owner) throw new StartPatBatchUnproved();
-    const current = await currentRemoteSelection(tx, anchor, {
-      branchIndependent: true,
-      captureStartPat: true,
-    }).catch((error) => {
-      if (error instanceof CoverageChangedError) throw new StartPatBatchUnproved();
-      throw error;
-    });
-    const versions = current.startPatVersions;
-    if (
-      !versions ||
-      versions.mode !== held.mode ||
-      !isDeepStrictEqual(versions.definitions, held.definitions) ||
-      !isDeepStrictEqual(versions.integration, held.integration) ||
-      !isDeepStrictEqual(versions.secret, held.secret) ||
-      !isDeepStrictEqual(versions.key, held.key) ||
-      !isDeepStrictEqual(versions.project, owner.project) ||
-      (versions.mode === "selected_projects" && !isDeepStrictEqual(versions.grant, held.grant))
-    )
-      throw new StartPatBatchUnproved();
-    return current;
-  };
-}
 
 export function assertCoveragePrefix(tx: Tx, accountId: string) {
   if (!hasRemoteCoverageHeld(tx, accountId) && !projectCoverage.get(tx)?.has(accountId))

@@ -38,7 +38,6 @@ import type { TaskEntityMutationCommit } from "@/server/task-state/entity-mutati
 import type { Tx } from "@/server/task-state/tx";
 import {
   assertSelectedRemoteBranchRules,
-  settleFirstStartBranch,
   settleSelectedMissingBranchPolicy,
 } from "@/server/git/remote-branch-rules";
 
@@ -81,7 +80,7 @@ export function taskBaseBranch(
   return task.baseBranch ?? execution.defaultBranch;
 }
 
-/** Check the exact writable branch before branch existence or creation. */
+/** Check the exact branch's signing rule, then whether the branch exists. */
 async function checkSelectedBranch(db: AppDb, target: SelectedBranchProvider, branch: string) {
   const normalized = normalizeBranchName(branch);
   if (!normalized.ok || normalized.value !== branch)
@@ -102,26 +101,6 @@ export async function checkSelectedBaseBranch(
   );
 }
 
-export async function checkPinnedFirstStartBranch(
-  db: AppDb,
-  selected: PinnedExecutionRepository & { prepareProvider?: () => SelectedBranchProvider },
-  runtimeId: string,
-) {
-  const { baseBranch: branch, taskWitness } = selected;
-  const normalized = normalizeBranchName(branch);
-  if (!normalized.ok || normalized.value !== branch || !taskWitness)
-    throw new GitProviderError("Invalid base branch.");
-  return settleFirstStartBranch(
-    db,
-    selected.prepareProvider?.() ?? (await createSelectedBranchProvider(db, selected)),
-    {
-      branch,
-      runtimeId,
-      taskId: taskWitness.id,
-    },
-  );
-}
-
 /** Retry by lookup, never by blindly replaying the potentially accepted creation. */
 export async function ensureSelectedBaseBranchAvailable(
   db: AppDb,
@@ -134,12 +113,9 @@ export async function ensureSelectedBaseBranchAvailable(
   if (!normalized.ok || normalized.value !== recipe.branch)
     throw new GitProviderError("Invalid base branch.");
   const target = await createSelectedBranchProvider(db, selected, recipe);
-  // One existence read. An existing branch only needs its signing check; a
-  // missing one needs this caller's own fresh, committed clear before creation.
-  if ((await target.provider.checkBranch(recipe.branch)).exists) {
-    await assertSelectedRemoteBranchRules(db, target, recipe.branch, { firstStart: true });
-    return;
-  }
+  // Creation pushes, so a missing branch needs this caller's own fresh,
+  // committed clear. An existing one is only read.
+  if ((await target.provider.checkBranch(recipe.branch)).exists) return;
   await settleSelectedMissingBranchPolicy(db, target, recipe.branch);
   await target.provider.pushBranch({
     branchName: recipe.branch,

@@ -1,5 +1,6 @@
 import {
   assertRemoteBranchRules,
+  recheckRecordedSigningRules,
   refreshRemoteBranchRules,
   refreshRemoteSettingsBranchRules,
 } from "@/server/git/remote-branch-rules";
@@ -12,6 +13,7 @@ import { patSecretTimestamp } from "@/server/git/pat-storage";
 import { setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { GithubAppAdministrationReadRequiredError, GitProviderError } from "@/server/git/errors";
+import { RuntimeRequiredError } from "@/server/git/runtime-required";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -1022,6 +1024,123 @@ describe("remote signed-commit readiness", () => {
     expect(await remoteConnections(db, [first])).toMatchObject([
       { ready: true, branchRules: false },
     ]);
+  });
+
+  describe("a publication's reread of recorded signing rules", () => {
+    const branches = ["main", "goals/head"];
+    const recordedRules = async () =>
+      Object.fromEntries(
+        (await db.select().from(projectBranchRules)).map((rule) => [
+          rule.branch,
+          rule.requiresSignedCommits,
+        ]),
+      );
+    /** Record `rules` for the first remote, then count only the publication's reads. */
+    async function record(rules: Record<string, boolean>) {
+      const read = vi.spyOn(RuntimeGitProvider.prototype, "branchRules");
+      for (const [branch, requiresSignedCommits] of Object.entries(rules)) {
+        read.mockResolvedValueOnce({ requiresSignedCommits });
+        await refreshRemoteBranchRules(db, first, branch);
+      }
+      read.mockReset();
+      return read;
+    }
+
+    it("sends nothing without a recorded rule on one of its branches", async () => {
+      const read = await record({ main: false, "release/other": true });
+      expect(await recheckRecordedSigningRules(db, first, branches)).toEqual({ outcome: "clear" });
+      expect(read).not.toHaveBeenCalled();
+    });
+
+    it("clears the record of every rule that now reads as lifted", async () => {
+      const read = await record({ main: true, "goals/head": true, "release/other": true });
+      read.mockResolvedValue({ requiresSignedCommits: false });
+      expect(await recheckRecordedSigningRules(db, first, branches)).toEqual({ outcome: "clear" });
+      expect(read.mock.calls).toEqual([["goals/head"], ["main"]]);
+      expect(await recordedRules()).toEqual({
+        main: false,
+        "goals/head": false,
+        "release/other": true,
+      });
+    });
+
+    it("names the branch whose rule still stands after another one lifted", async () => {
+      const read = await record({ main: true, "goals/head": true });
+      read.mockImplementation((branch) =>
+        Promise.resolve({ requiresSignedCommits: branch === "main" }),
+      );
+      expect(await recheckRecordedSigningRules(db, first, branches)).toEqual({
+        outcome: "required",
+        branch: "main",
+      });
+      expect(await recordedRules()).toEqual({ main: true, "goals/head": false });
+    });
+
+    it.each([
+      ["a 401", () => new GitProviderError("Bad credentials", 401, "unauthorized")],
+      ["a 403", () => new GitProviderError("Resource not accessible", 403, "forbidden")],
+      ["a missing Administration read", () => new GithubAppAdministrationReadRequiredError()],
+      ["a timeout", () => new GitProviderError("Deadline reached", null, "deadline")],
+      ["a forge outage", () => new GitProviderError("Unavailable", 503, "transient")],
+    ])("keeps the recorded rule after %s", async (_name, error) => {
+      const read = await record({ main: true });
+      read.mockRejectedValue(error());
+      expect(await recheckRecordedSigningRules(db, first, branches)).toEqual({
+        outcome: "required",
+        branch: "main",
+      });
+      expect(await recordedRules()).toEqual({ main: true });
+    });
+
+    it.each([true, false])(
+      "keeps the recorded rule when the forge rejects the credential (rule in reply=%s)",
+      async (requiresSignedCommits) => {
+        const read = await record({ main: true });
+        read.mockResolvedValue({ requiresSignedCommits, credentialRejected: true });
+        expect(await recheckRecordedSigningRules(db, first, branches)).toEqual({
+          outcome: "required",
+          branch: "main",
+        });
+        expect(await recordedRules()).toEqual({ main: true });
+      },
+    );
+
+    it("keeps the recorded rule when the remote has no API credential left", async () => {
+      const read = await record({ main: true });
+      await db
+        .update(accountIntegrations)
+        .set({ disabledAt: new Date(), disabledReason: "uninstalled" })
+        .where(eq(accountIntegrations.id, installation));
+      expect(await recheckRecordedSigningRules(db, first, branches)).toEqual({
+        outcome: "required",
+        branch: "main",
+      });
+      expect(read).not.toHaveBeenCalled();
+    });
+
+    it("waits for a runtime when none could read the rule", async () => {
+      const read = await record({ main: true });
+      read.mockRejectedValue(new RuntimeRequiredError());
+      expect(await recheckRecordedSigningRules(db, first, branches)).toEqual({
+        outcome: "no_runtime",
+      });
+      expect(await recordedRules()).toEqual({ main: true });
+    });
+
+    it("refuses a repository that changed during the read", async () => {
+      const read = await record({ main: true });
+      read.mockImplementation(async () => {
+        await db
+          .update(projectGitRemotes)
+          .set({ forgeRepoId: "99" })
+          .where(eq(projectGitRemotes.id, first.remoteId));
+        return { requiresSignedCommits: false };
+      });
+      await expect(recheckRecordedSigningRules(db, first, branches)).rejects.toThrow(
+        CoverageChangedError,
+      );
+      expect(await recordedRules()).toEqual({ main: true });
+    });
   });
 
   it.each(["default branch", "repository identity", "credential revision"] as const)(

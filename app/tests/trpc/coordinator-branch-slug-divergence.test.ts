@@ -1,4 +1,4 @@
-import { mockFixtureGitStart } from "../helpers/verified-git-execution";
+import { mockFixtureGitProbe } from "../helpers/verified-git-execution";
 import { allocateAgentBranchNames, agentBranchName } from "@/server/engine/branch-names";
 import { projects, gitPushRequests, taskLabels } from "@/server/db/schema";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
@@ -50,7 +50,7 @@ import { executeSpawnWorker } from "@/server/engine/lifecycle";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 
 beforeEach(async () => {
-  await mockFixtureGitStart();
+  await mockFixtureGitProbe();
   vi.mocked(connection.isRuntimeConnected).mockReturnValue(true);
   vi.mocked(connection.runtimeHasCapability).mockReturnValue(true);
   vi.mocked(connection.authorityForRuntime).mockImplementation((runtimeId) =>

@@ -46,7 +46,8 @@ import {
   prepareRecordedEffectExternalOperation,
   prepareExpiredExternalEffectAdmission,
 } from "@/server/task-state/effects/external";
-import type { CredentialIdentity } from "@/lib/connection-label";
+import { signedCommitsBaseMessage, type CredentialIdentity } from "@/lib/connection-label";
+import { recheckRecordedSigningRules } from "@/server/git/remote-branch-rules";
 import { recordHumanTaskAction } from "@/server/engine/task-participants";
 import { lockPrTask, taskRepositoryPullRequest } from "./pr-operation-ledger";
 import { publicationConnectionChangedReason } from "@/server/engine/results/publication-fence";
@@ -56,12 +57,13 @@ import { defineDispatchOwnerPolicy } from "@/server/runtime/dispatch-policy";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
 import { reportPublicFailure } from "@/server/public-error";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
-import { isRuntimeRequiredError } from "@/server/git/runtime-required";
+import { isRuntimeRequiredError, RuntimeRequiredError } from "@/server/git/runtime-required";
 import { lockProjectRow } from "@/server/engine/project-row-lock";
 import { readTaskPinnedRepository } from "@/server/git/repository-conflict";
 
 import { rearmEffect } from "@/server/task-state/effects/rearm";
 import {
+  goalOwnerRefusedForSigning,
   goalOwnerWaitCleanup,
   loadGoalPublicationOwner,
 } from "@/server/task-state/effects/goal-publication-owner";
@@ -600,12 +602,15 @@ const GOAL_OWNER_WAIT_RECHECK_MS = 60_000;
  * Waits for the goal's reached-publication owner without recording a failure.
  * The task row lock orders this wait against the owner's settlement, which
  * wakes pending Result publications: a wait committed first is woken, and a
- * settlement committed first is seen here as "proceed".
+ * settlement committed first is seen here as "proceed". With
+ * `restartSigningRefusal`, the rule that stopped the owner now reads as
+ * lifted: that same owner runs again, and its settled push or request is reused.
  */
 async function waitForGoalPublicationOwner(
   db: AppDb,
   effect: TaskEffectRow,
   cycle: number,
+  options?: { restartSigningRefusal: true },
 ): Promise<"proceed" | "wait_deferred" | "lost_lease"> {
   const boundary = productionTaskEntityMutationBoundary(db);
   return boundary.settle(
@@ -618,8 +623,23 @@ async function waitForGoalPublicationOwner(
         });
         if (lease.outcome === "lost_lease") return { value: "lost_lease" as const, sources: [] };
         const owner = await loadGoalPublicationOwner(ownerTx, effect.taskId, cycle);
-        if (!owner || (owner.state !== "pending" && owner.state !== "leased"))
+        const restart =
+          !!options?.restartSigningRefusal && !!owner && goalOwnerRefusedForSigning(owner);
+        if (!owner || (owner.state !== "pending" && owner.state !== "leased" && !restart))
           return { value: "proceed" as const, sources: [] };
+        if (restart) {
+          await ownerTx
+            .update(taskEffects)
+            .set(effectRetryReset)
+            .where(eq(taskEffects.id, owner.id));
+          const restarted = await rearmEffect(ownerTx, owner.id, {
+            reset: true,
+            changes: { lastError: null, failureNotice: null },
+            predicate: eq(taskEffects.state, "dead"),
+          });
+          if (restarted.length !== 1)
+            throw new Error("Goal publication owner changed under its task");
+        }
         const cleanup = goalOwnerWaitCleanup(lease.effect.lastError);
         const rearmed = await rearmEffect(ownerTx, effect.id, {
           availableAt: dbNowPlus(sql`${GOAL_OWNER_WAIT_RECHECK_MS} * interval '1 millisecond'`),
@@ -631,7 +651,7 @@ async function waitForGoalPublicationOwner(
         // Clearing the compatibility diagnostic changes the Result view from failed to pending.
         return {
           value: "wait_deferred" as const,
-          sources: cleanup.changes ? (["task_effects"] as const) : [],
+          sources: cleanup.changes || restart ? (["task_effects"] as const) : [],
         };
       }),
     ),
@@ -1138,6 +1158,36 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
   let pushDriveFailed = false as boolean;
   const prepare = <T>(run: () => Promise<T>) =>
     withUnsentDispatchContention("publication preparation", run);
+  let signingRulesRead = false;
+  /** Reads the recorded signing rules once per attempt; a result ends this attempt. */
+  const signingRefusal = async (
+    { task, project }: Awaited<ReturnType<typeof checkPublishFence>>,
+    unsentPushSequence: number | null,
+  ) => {
+    if (signingRulesRead || !task.remoteId) return null;
+    signingRulesRead = true;
+    const rules = await recheckRecordedSigningRules(
+      db,
+      { accountId: project.accountId, projectId: project.id, remoteId: task.remoteId },
+      [payload.baseBranch, payload.headBranch],
+    );
+    if (rules.outcome === "clear") return null;
+    if (rules.outcome === "no_runtime")
+      return {
+        outcome: await deferPublication(db, effect, new RuntimeRequiredError().message),
+      } as const;
+    return {
+      outcome: await settlePublicationFailure(
+        db,
+        effect,
+        payload,
+        signedCommitsBaseMessage(rules.branch),
+        ambiguousRetry || hasCreateEvidence(effect),
+        true,
+        unsentPushSequence,
+      ),
+    } as const;
+  };
   try {
     let fence = await prepare(() => checkPublishFence(db, effect, payload));
     effect = await prepare(() => recoverUnsentCreate(db, fence.effect));
@@ -1151,6 +1201,15 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
       if (waited !== "proceed") return { outcome: waited } as const;
     }
     if (fence.task.remoteId && goalOwner) {
+      const refused = await signingRefusal(fence, null);
+      if (refused) return refused;
+      const settledOwner = await loadGoalPublicationOwner(db, payload.taskId, fence.state.cycle);
+      if (settledOwner && goalOwnerRefusedForSigning(settledOwner)) {
+        const waited = await waitForGoalPublicationOwner(db, effect, fence.state.cycle, {
+          restartSigningRefusal: true,
+        });
+        if (waited !== "proceed") return { outcome: waited } as const;
+      }
       const [landing] = await db
         .select()
         .from(gitPushRequests)
@@ -1206,6 +1265,10 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
         return { outcome: await deferPublication(db, effect, runtime.reason) } as const;
       }
       runtimeId = runtime.target.runtimeId;
+      if (row === null || row.sendAttempts === 0) {
+        const refused = await signingRefusal(fence, row && pushSequence);
+        if (refused) return refused;
+      }
     }
     const renewed = await prepare(() =>
       renewLease(
@@ -1497,6 +1560,8 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
         admission.credentialEpoch === pin.episode.credentialEpoch
       )
         await clearExternalFailureCause(db, admission);
+      const refused = await signingRefusal(fence, null);
+      if (refused) return refused;
       return await finishPinnedPublication(db, effect, payload, fence.task, landed.id, false);
     }
     throw new PublicationOwnerStaleError("Missing pinned landing");

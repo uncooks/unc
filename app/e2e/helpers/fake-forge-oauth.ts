@@ -40,16 +40,9 @@ const mintRequestSchema = z.object({
   repository_ids: z.array(z.number().int()).optional(),
   permissions: z.record(z.string(), permissionLevelSchema).optional(),
 });
-/** One token request for a registered installation, as the fake answered it. */
-export interface FakeGithubMint {
-  installationId: number;
-  permissions: Record<string, "read" | "write"> | null;
-  repositoryIds: number[] | null;
-  status: 201 | 422;
-}
 /**
  * Tokens for a registered installation expire inside the minter's reuse
- * window, so every read mints its own and the log shows each one.
+ * window, so every read mints its own.
  */
 const REGISTERED_TOKEN_LIFETIME_MS = 10 * 60_000;
 type Identity = z.output<typeof identitySchema>;
@@ -74,7 +67,6 @@ export async function startFakeForgeOAuth(caDirectory: string, port = 0, callbac
   const tokens = new Map<string, Grant>();
   const installations = new Map<number, Installation>();
   const installationTokens = new Map<string, Installation>();
-  const mints: FakeGithubMint[] = [];
   const server = createServer(tls, (request, response) => {
     void (async () => {
       const url = new URL(request.url ?? "/", "https://127.0.0.1");
@@ -109,16 +101,6 @@ export async function startFakeForgeOAuth(caDirectory: string, port = 0, callbac
         }
         installations.set(installation.data.installationId, installation.data);
         json(201, { installationId: installation.data.installationId });
-        return;
-      }
-      const mintLog = /^\/__e2e\/github-installations\/(\d+)\/mints$/.exec(url.pathname);
-      if (request.method === "GET" && mintLog) {
-        json(
-          200,
-          mints
-            .filter((mint) => mint.installationId === Number(mintLog[1]))
-            .map((mint) => ({ ...mint })),
-        );
         return;
       }
       if (url.pathname === "/app" || url.pathname.startsWith("/app/installations/")) {
@@ -175,12 +157,6 @@ export async function startFakeForgeOAuth(caDirectory: string, port = 0, callbac
             const held = registered.permissions[name];
             return held === "write" || (held === "read" && level === "read");
           });
-        mints.push({
-          installationId: registered.installationId,
-          permissions,
-          repositoryIds,
-          status: allowed ? 201 : 422,
-        });
         if (!allowed) {
           json(422, {
             message: "The permissions requested are not granted to this installation.",
@@ -462,16 +438,6 @@ export async function registerGithubInstallation(
     signal: AbortSignal.timeout(FAKE_FORGE_FIXTURE_TIMEOUT_MS),
   });
   if (!response.ok) throw new Error(`Fake GitHub installation failed: ${String(response.status)}`);
-}
-
-/** Every token request the fake answered for a registered installation, in order. */
-export async function readGithubMints(installationId: number): Promise<FakeGithubMint[]> {
-  const response = await fetch(
-    `${forgeOrigin()}/__e2e/github-installations/${String(installationId)}/mints`,
-    { signal: AbortSignal.timeout(FAKE_FORGE_FIXTURE_TIMEOUT_MS) },
-  );
-  if (!response.ok) throw new Error(`Fake GitHub mints failed: ${String(response.status)}`);
-  return (await response.json()) as FakeGithubMint[];
 }
 
 /** Browser cookies choose a script; OAuth codes bind that identity to one PKCE exchange. */

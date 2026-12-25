@@ -1,7 +1,3 @@
-import { seedTestGitPat } from "../helpers/secrets";
-import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
-import { lockGitCoverageChange } from "@/server/git/coverage-gates";
-import { seedGithubAppInstallationFixture } from "@/server/integrations/github-app-e2e-fixtures";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { runtimeReservationCountSql } from "@/server/task-state/runtime-capacity";
 import { MAX_RUNTIME_AGENTS } from "@/lib/runtime-limits";
@@ -94,7 +90,6 @@ import {
   memories,
   memoryKinds,
   pendingAgentInputs,
-  projectBranchRules,
   runtimes,
   runtimeSignalReceipts,
   resultItems,
@@ -135,7 +130,6 @@ import type { CommandAckMessage } from "@/server/runtime/protocol";
 import {
   HOST_RUNTIME_CAPABILITIES,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
-  PINNED_START_BRANCH_CHECK_CAPABILITY,
   runtimeCommandBodySchema,
   TOOLCHAINS_CAPABILITY,
 } from "@/server/runtime/protocol";
@@ -4124,56 +4118,15 @@ describePostgres("product SQL budgets", () => {
     };
   }
 
-  let nextStartInstallation = 870;
-
   /** A second, never-started task in a live fixture's project: its first start spawns the coordinator. */
   async function startTaskFixture(
     unrelatedOwners = 0,
     withRepositoryId = true,
-    competitors: ("retained-app" | "unrelated-pat")[] = [],
   ): Promise<MutationFixture> {
     const fixture = await h.createLiveTask(await freshAccount(), {
-      extraCapabilities: [
-        ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
-        PINNED_START_BRANCH_CHECK_CAPABILITY,
-      ],
+      extraCapabilities: [...REPOSITORY_BOUND_PROVISION_CAPABILITIES],
     });
     const s = fixture.scaffold;
-    if (competitors.includes("retained-app")) {
-      const previousE2E = process.env.E2E_DB;
-      vi.stubEnv("E2E_DB", "postgres");
-      try {
-        await seedGithubAppInstallationFixture(h.db, s.userId, {
-          accountId: s.accountId,
-          installationId: nextStartInstallation++,
-          targetLogin: "unrelated",
-          targetType: "User",
-          repositorySelection: "selected",
-          repositories: [{ fullName: "unrelated/remote", repoId: "870" }],
-          state: "uninstalled",
-          pushReady: true,
-        });
-      } finally {
-        vi.stubEnv("E2E_DB", previousE2E);
-      }
-    }
-    if (competitors.includes("unrelated-pat"))
-      await h.db.transaction(async (tx) => {
-        await lockAccountDeletionAuthority(tx, s.accountId);
-        await lockGitCoverageChange(tx, s.accountId);
-        await seedTestGitPat(tx, {
-          accountId: s.accountId,
-          gitProvider: "github",
-          origin: "https://github.com",
-          repositories: [
-            {
-              repoUrl: "https://github.com/unrelated/remote",
-              repoUrlKey: "github.com/unrelated/remote",
-              forgeRepoId: "870",
-            },
-          ],
-        });
-      });
     const [existingOwner] = await h.db
       .select({ remoteId: tasks.remoteId, baseBranch: tasks.baseBranch })
       .from(tasks)
@@ -4183,41 +4136,6 @@ describePostgres("product SQL budgets", () => {
       remoteId: must(owner.remoteId, "saved start remote"),
       baseBranch: must(owner.baseBranch, "saved start base"),
     };
-    fixture.peer.responders.set("ProviderOp", {
-      ackResult: (wire) => {
-        const command = runtimeCommandBodySchema.parse(wire);
-        if (command.type !== "ProviderOp") throw new Error("expected a provider command");
-        expect(command).toMatchObject({
-          repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
-          provider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
-        });
-        switch (command.op.type) {
-          case "checkStartBranch":
-            expect(command.op).toMatchObject({
-              branch: pin.baseBranch,
-              expectedRepositoryId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
-            });
-            return {
-              ok: true,
-              value: {
-                signing: { ok: true, value: { requiresSignedCommits: false } },
-                existence: { ok: true, value: { exists: true } },
-              },
-            };
-          case "probe":
-            return {
-              ok: true,
-              value: {
-                gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
-                repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
-                defaultBranch: pin.baseBranch,
-              },
-            };
-          default:
-            throw new Error(`Unexpected Start provider operation: ${command.op.type}`);
-        }
-      },
-    });
     const unrelatedTaskIds: string[] = [];
     for (let index = 0; index < unrelatedOwners; index++) {
       const id = ulid();
@@ -4348,27 +4266,9 @@ describePostgres("product SQL budgets", () => {
     return must(row, "task state");
   }
 
-  async function assertGitOwnershipProbe(
-    m: Measurement,
-    f: MutationFixture,
-    probe: RuntimeFrame,
-    spawn: RuntimeFrame,
-  ): Promise<Measurement> {
+  /** The start arms its spawn from stored state, and only the spawn reaches a runtime. */
+  async function assertStartSpawn(m: Measurement, f: MutationFixture, spawn: RuntimeFrame) {
     const settled = must(m.buckets.toSettled, "first-start settlement");
-    const audit = process.env.UNC_FIRST_START_AUDIT;
-    if (audit) writeFileSync(`${audit}.${m.run}.raw.json`, JSON.stringify(m));
-    const pin = must(f.startPin, "saved Start repository and branch");
-    expect(probe.sqlPhase).toBe("pre-tx");
-    expect(probe.command).toMatchObject({
-      repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
-      provider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
-      op: {
-        type: "checkStartBranch",
-        branch: pin.baseBranch,
-        expectedRepositoryId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
-      },
-    });
-
     const one = (queries: readonly SqlQuery[], pattern: RegExp, name: string, rows = 1) => {
       const matches = queries.filter((q) => pattern.test(q.sql));
       expect(matches, name).toHaveLength(1);
@@ -4414,121 +4314,13 @@ describePostgres("product SQL budgets", () => {
     };
 
     const pre = settled.queries.filter((q) => q.label === "pre-tx");
-    const coverage = (queries: readonly SqlQuery[]) =>
-      queries.filter((q) => q.sql.includes("WITH targets AS") && q.rowCount === 1);
-    const revision = (queries: readonly SqlQuery[]) =>
-      one(queries, /access_revision IS DISTINCT FROM/, "unchanged access revision", 0);
-    const write = one(
-      pre,
-      /^insert into "project_branch_rules"[\s\S]*on conflict \("remote_id","branch"\) do update/,
-      "reserve exact branch rules",
-    );
-    const reserve = inTx(write);
-    expect(write.sql).toMatch(/greatest\(.*"project_branch_rules"\."checked_at" \+/);
-    expect(write.sql).toMatch(/returning to_char\("checked_at"[\s\S]*"requires_signed_commits"/);
-    expect(coverage(reserve.queries)).toHaveLength(1);
-    expect(revision(reserve.queries).issuedAt).toBeGreaterThan(completed(write));
-
-    const send = socketTx(pre, probe);
-    expect(completed(reserve.commit)).toBeLessThan(send.begin.issuedAt);
-    expect(send.gates).toHaveLength(1);
-    expect(guardrailQueries(send.queries).size).toBe(2);
-    one(
-      send.queries,
-      /from "tasks" where .*"tasks"\."id".*"project_id".*"remote_id".*"base_branch".*"runtime_id".*for share nowait/,
-      "exact task/project/remote/branch eligibility",
-    );
-    one(
-      send.queries,
-      /'connected'.*"connection_lease_at".*from "runtimes" where .*for share skip locked/,
-      "live predicate on the locked runtime",
-    );
-    for (const { queries } of [reserve, send]) {
-      const locks = one(queries, /^WITH start_pat_competitors AS MATERIALIZED/, "credential locks");
-      const target = one(
-        queries,
-        /^\s*SELECT .* AS project FROM projects p\s[\s\S]*FOR SHARE NOWAIT$/,
-        "target lock",
-      );
-      expect(
-        queries.filter(
-          (q) =>
-            q.sql.includes("project_git_remotes") && /\bfor (?:share|update|no key)/i.test(q.sql),
-        ),
-        "no lock on the Git remote",
-      ).toEqual([]);
-      const fresh = must(coverage(queries)[0], "fresh locked authority");
-      expect(fresh.sql).toContain('"disjointGitDefinitions"');
-      expect(fresh.sql).toContain('"gitDefinitions"');
-      expect(locks.sql).toMatch(/ORDER BY i\.id FOR SHARE NOWAIT/);
-      expect(locks.sql).toContain("jsonb_array_length(definitions) FROM start_pat_inventory");
-      expect(completed(locks)).toBeLessThan(target.issuedAt);
-      expect(completed(target)).toBeLessThan(fresh.issuedAt);
-    }
-    one(
-      send.queries,
-      /from "account_keys" where .*"account_keys"\."account_id"/,
-      "send credential authority",
-    );
-    expect(coverage(send.queries)).toHaveLength(2);
-    revision(send.queries);
-
-    const lockCompetitors = one(
-      pre,
-      /^SELECT pg_try_advisory_lock_shared\(hashtextextended/,
-      "exclude competing definitions before the CAS snapshot",
-    );
-    const update = one(
-      pre,
-      /^WITH start_pat_account AS MATERIALIZED [\s\S]*UPDATE project_branch_rules b SET requires_signed_commits=[\s\S]*b\.remote_id=\(SELECT remote_id FROM start_pat_rule\) AND b\.project_id=[\s\S]*b\.branch=[\s\S]*b\.checked_at=\$\d+::timestamptz\s+RETURNING /,
-      "apply signing result only for the reserved stamp",
-    );
-    const unlockCompetitors = one(
-      pre,
-      /^SELECT pg_advisory_unlock_shared\(hashtextextended/,
-      "release the competitor barrier",
-    );
-    expect(update.sql).toMatch(/i\.access_revision=\$\d+ AND i\.version=\$\d+::jsonb/);
-    expect(update.sql).toMatch(/i\.provider IN \('github_app','gitlab_bot','git_pat'\)/);
-    expect(update.sql).toMatch(/ORDER BY i\.id FOR SHARE NOWAIT/);
-    expect(update.sql).toMatch(/definitions FROM start_pat_inventory\)=\$\d+::jsonb/);
-    expect(update.sql).toMatch(/FROM account_integration_projects g\s+[\s\S]*FOR SHARE NOWAIT/);
-    expect(update.sql).toMatch(
-      /FROM project_branch_rules b\s+[\s\S]*b\.checked_at=[\s\S]*FOR NO KEY UPDATE NOWAIT/,
-    );
-    const cas = [lockCompetitors, update, unlockCompetitors];
-    expect(cas.every((q) => q.transaction === null)).toBe(true);
-    expect(new Set(cas.map((q) => q.client)).size).toBe(1);
-    expect(completed(send.commit)).toBeLessThan(lockCompetitors.issuedAt);
-    expect(completed(lockCompetitors)).toBeLessThan(update.issuedAt);
-    expect(completed(update)).toBeLessThan(unlockCompetitors.issuedAt);
     const [actor, member] = firstStartActorLockQueries(m, pre);
     const admission = inTx(must(actor, "Start runtime actor lock"));
     expect(actor?.rowCount).toBe(1);
     expect(member?.rowCount).toBe(1);
     one(admission.queries, /with "armed_start" as \(insert into "task_effects"/, "arm spawn");
-    expect(completed(unlockCompetitors)).toBeLessThan(admission.begin.issuedAt);
     expect(completed(admission.commit)).toBeLessThan(spawn.sentAt);
-    expect(
-      await h.observer
-        .select()
-        .from(projectBranchRules)
-        .where(
-          and(
-            eq(projectBranchRules.projectId, f.fixture.scaffold.projectId),
-            eq(projectBranchRules.remoteId, pin.remoteId),
-            eq(projectBranchRules.branch, pin.baseBranch),
-          ),
-        ),
-    ).toMatchObject([
-      {
-        remoteId: pin.remoteId,
-        branch: pin.baseBranch,
-        repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
-        requiresSignedCommits: false,
-        readError: null,
-      },
-    ]);
+    expect(pre.filter((q) => q.sql.includes("project_branch_rules"))).toEqual([]);
 
     expect(spawn.sqlPhase).toBe("effect:runtime_spawn");
     const owner = settled.queries.filter((q) => q.label === spawn.sqlPhase);
@@ -4585,91 +4377,6 @@ describePostgres("product SQL budgets", () => {
         effect: { effectKind: "runtime_spawn", state: "succeeded" },
       },
     ]);
-
-    const reads = pre.filter(
-      (q) => q.issuedAt > completed(reserve.commit) && q.issuedAt < send.begin.issuedAt,
-    );
-    expect(reads.map((q) => q.sql)).toEqual([
-      expect.stringContaining('from "runtimes"'),
-      expect.stringContaining("WITH targets AS"),
-      expect.stringContaining('from "account_keys"'),
-      expect.stringContaining('from "account_keys"'),
-    ]);
-    expect(reads.every((q) => q.transaction === null)).toBe(true);
-    const checkouts = settled.checkouts.filter((c) => c.label === "pre-tx");
-    const cuts = Object.fromEntries(
-      Object.entries({
-        reserve: reserve.queries,
-        credentialReads: reads,
-        send: send.queries,
-        cas,
-      }).map(([name, queries]) => {
-        const first = pre.indexOf(must(queries[0], name));
-        const previous = must(pre[first - 1], "preceding pre-admission query");
-        const last = must(queries.at(-1), "last pre-admission query");
-        return [
-          name,
-          {
-            queries,
-            checkouts: checkouts.filter(
-              (c) => c.issuedAt > completed(previous) && c.issuedAt <= last.issuedAt,
-            ),
-          },
-        ];
-      }),
-    );
-    const proofQueries = new Set(Object.values(cuts).flatMap((cut) => cut.queries));
-    const proofCheckouts = new Set(Object.values(cuts).flatMap((cut) => cut.checkouts));
-    expect(pre.slice(pre.indexOf(reserve.begin), pre.indexOf(unlockCompetitors) + 1)).toEqual([
-      ...proofQueries,
-    ]);
-    const probeCost = sqlCounts([...proofQueries], [...proofCheckouts]);
-
-    // The operation and the rest of Start each keep their own strict gate.
-    // Charge every observation once; a gate in the branch check earns no
-    // ordinary Start guardrail credit.
-    const buckets = Object.fromEntries(
-      Object.entries(m.buckets).map(([name, bucket]) => [
-        name,
-        {
-          queries: bucket.queries.filter((q) => !proofQueries.has(q)),
-          checkouts: bucket.checkouts.filter((c) => !proofCheckouts.has(c)),
-        },
-      ]),
-    );
-    const total = must(buckets.total, "total outside branch check");
-    console.info(
-      "PRODUCT_START_GIT_PROBE",
-      m.run,
-      JSON.stringify({
-        cuts: Object.fromEntries(
-          Object.entries(cuts).map(([name, cut]) => [name, sqlCounts(cut.queries, cut.checkouts)]),
-        ),
-        probe: probeCost,
-        raw: Object.fromEntries(
-          Object.entries(m.buckets).map(([name, bucket]) => [
-            name,
-            sqlCounts(bucket.queries, bucket.checkouts),
-          ]),
-        ),
-        remaining: Object.fromEntries(
-          Object.entries(buckets).map(([name, bucket]) => [
-            name,
-            sqlCounts(bucket.queries, bucket.checkouts),
-          ]),
-        ),
-      }),
-    );
-    expect(probeCost.rollbacks).toBe(0);
-    // Keep reporting settlement/replay and the ordinary Start ceiling even if
-    // the separately charged pre-admission work fails its original gate.
-    expect.soft(probeCost, `${m.run}: pre-admission branch-check SQL budget`).toMatchObject({
-      statements: 31,
-      transactions: 2,
-      commits: 2,
-      checkouts: 5,
-    });
-    return { ...m, buckets, checkouts: total.checkouts.length };
   }
 
   async function mutationRun(
@@ -4703,19 +4410,11 @@ describePostgres("product SQL budgets", () => {
     assertClassified(measured.m);
     if (flow !== "start-task" || run === "replay") return measured;
     const frames = h.runFrames(measured.run);
-    const probes = frames.filter((frame) => frame.type === "ProviderOp");
     const spawns = frames.filter((frame) => frame.type === "SpawnAgent");
-    expect(probes, "one Start branch check").toHaveLength(1);
+    expect(frames.filter((frame) => frame.type === "ProviderOp")).toEqual([]);
     expect(spawns, "one independent SpawnAgent").toHaveLength(1);
-    return {
-      ...measured,
-      m: await assertGitOwnershipProbe(
-        measured.m,
-        f,
-        must(probes[0], "Start branch check"),
-        must(spawns[0], "SpawnAgent"),
-      ),
-    };
+    await assertStartSpawn(measured.m, f, must(spawns[0], "SpawnAgent"));
+    return measured;
   }
 
   const MUTATIONS: [MutationFlow, () => Promise<MutationFixture>][] = [
@@ -4977,7 +4676,7 @@ describePostgres("product SQL budgets", () => {
     300_000,
   );
   it.each(["cold", "warm"] as const)(
-    "start-task: %s checks the pinned branch once before admission and spawn",
+    "start-task: %s admits and spawns without a provider request",
     async (run) => {
       const f = await startTaskFixture();
       const invoke = await f.request(ulid());
@@ -5036,26 +4735,6 @@ describePostgres("product SQL budgets", () => {
       await h.settle(f.scope.sockets);
     });
   }, 300_000);
-
-  it.each([
-    ["cold", "retained App", ["retained-app"]],
-    ["warm", "retained App", ["retained-app"]],
-    ["cold", "enabled unrelated PAT", ["unrelated-pat"]],
-    ["warm", "enabled unrelated PAT", ["unrelated-pat"]],
-    ["cold", "retained App and enabled unrelated PAT", ["retained-app", "unrelated-pat"]],
-    ["warm", "retained App and enabled unrelated PAT", ["retained-app", "unrelated-pat"]],
-  ] as const)(
-    "start-task: %s checks the pinned branch once with %s",
-    async (run, _competition, competitors) => {
-      const fixture = await startTaskFixture(0, true, [...competitors]);
-      const invoke = await fixture.request(ulid());
-      const { m } = await withOrderedStart(fixture, false, () =>
-        mutationRun("start-task", run, fixture, invoke),
-      );
-      assertBudgets(m);
-    },
-    300_000,
-  );
 
   it("start-task: no repository identity stops Start before dispatch", async () => {
     const f = await startTaskFixture(0, false);

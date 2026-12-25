@@ -21,7 +21,6 @@ import {
   type SetStateAction,
 } from "react";
 import { toast } from "sonner";
-import { signedCommitsBaseMessage } from "@/lib/connection-label";
 import {
   AlignLeft,
   Archive,
@@ -91,24 +90,19 @@ import {
   codeUnavailableReason,
   defaultRepositoryPair,
   goalBaseProvisionCandidate,
+  type GoalBaseProvisionCandidate,
   grantLineMessage,
-  grantMatches,
-  missingBranchMessage,
   REPOSITORY_CHANGED,
   REPOSITORY_UNAVAILABLE,
   REPOSITORY_UNVERIFIED,
   repositoryAccessMessage,
   repositoryAccessProblem,
-  repositoryCheckInput,
   repositoryErrorCode,
-  repositoryErrorOutcome,
   repositoryFileLinkTarget,
   repositoryReadScope,
   repositoryRemote,
-  repositoryResponseMatches,
   repositoryRowLayout,
   resolveRepositoryPair,
-  retryRepositoryRead,
   samePair,
   savedRepositoryPair,
   type RepositoryFileLinks,
@@ -117,8 +111,6 @@ import {
   type RepositoryPairDraft,
   type RepositoryRemote,
   type RepositorySetup,
-  type TypedBaseIntent,
-  writtenTypedIntent,
 } from "@/lib/task-repository-pair";
 import { isChildConfigKey } from "@/lib/child-workflow-keys";
 import type { AgentConfig } from "@/server/db/json-types";
@@ -126,16 +118,8 @@ import { defaultAgentPrefs, resolveSetupAgentPrefs, type AgentPrefs } from "@/li
 import { useFileDrop } from "@/hooks/use-file-drop";
 import { useTaskCommand } from "@/hooks/use-task-command";
 import { useTaskDetailReadiness } from "@/hooks/use-task-detail-readiness";
-import { freshRead, useTaskRepositorySetup } from "@/hooks/use-task-repository-setup";
-import { repositoryReadQueryKey } from "@/lib/repository-read-witness";
-import { useQueryClient } from "@tanstack/react-query";
-import {
-  repositoryAccessKey,
-  repositoryAccessLedger,
-  useRepositoryAccess,
-  useRepositoryPairVerdict,
-  useRepositoryReadFreshness,
-} from "@/lib/repository-access-ledger";
+import { useTaskRepositorySetup } from "@/hooks/use-task-repository-setup";
+import { repositoryAccessKey, useRepositoryAccess } from "@/lib/repository-access-ledger";
 import { useTaskHeavySlices } from "@/hooks/use-task-heavy-slices";
 import { FileDropOverlay } from "@/components/file-drop-overlay";
 import {
@@ -179,8 +163,6 @@ class SetupGeneration {
 interface BranchDraft {
   value: string;
   typeIntent: number;
-  /** The typed intent live when this draft was made, if any. */
-  intentId?: number;
   /**
    * The remote the draft selects, the saved pair the
    * edit started from, and how many own repository writes had been
@@ -218,7 +200,6 @@ interface StartAttempt {
   /** Undefined if no repository setup was displayed at press time; null is a known empty selection. */
   readonly pair: RepositoryPair | null | undefined;
   acks: number;
-  rereads: number;
 }
 
 const TASK_SETUP_SLICES = ["taskMeta", "validation", "projectSetup"] as const;
@@ -481,7 +462,6 @@ function SetupRow({
 // 16px below `md`: iOS Safari zooms into any smaller field on focus.
 const BRANCH_INPUT =
   "h-7 w-45 max-w-full min-w-0 rounded-[var(--radius-8)] async-border border border-[var(--line-strong)] bg-content px-2 font-mono text-16 text-t1 outline-none md:text-13 placeholder:text-t3 focus-visible:[outline:var(--focus-ring)] focus-visible:[outline-offset:-1px] disabled:cursor-not-allowed disabled:opacity-50";
-const BRANCH_INPUT_INVALID = "border-[var(--tone-error)] text-[var(--tone-error)]";
 /**
  * Held: an unverified setup keeps the value and an open editor on screen, with
  * focus where it was, but takes no edits until it is read again.
@@ -534,9 +514,7 @@ function NamedText({ text, name }: { text: string; name: string | null }) {
  * The base branch: a typed value, so at rest it is the picker look with a
  * pencil, showing the branch the task will actually be cut from. A click opens
  * an input holding the override (empty means the project default). Blur or
- * Enter returns to rest; Escape restores the value it opened with. An invalid
- * branch keeps the input on screen in the error colour, since the value at
- * rest would hide what needs fixing.
+ * Enter returns to rest; Escape restores the value it opened with.
  *
  * With `pair` (one remote of a project with remotes), focus moving into the
  * row's notices keeps the input open, Enter commits a draft held back during
@@ -546,7 +524,6 @@ function BaseBranchField({
   value,
   defaultBranch,
   disabled,
-  invalid,
   onChange,
   asyncState,
   wrap = false,
@@ -559,7 +536,6 @@ function BaseBranchField({
   value: string;
   defaultBranch: string | null;
   disabled: boolean;
-  invalid: boolean;
   onChange: (next: string) => void;
   /** Wrap a long value at rest on a phone instead of truncating it. */
   wrap?: boolean;
@@ -603,7 +579,7 @@ function BaseBranchField({
   const trimmed = value.trim();
   const effective = trimmed.length > 0 ? trimmed : (defaultBranch ?? "default");
 
-  if (!editing && !invalid) {
+  if (!editing) {
     return (
       <PickerButton
         disabled={disabled}
@@ -634,12 +610,11 @@ function BaseBranchField({
       ref={inputRef}
       // A click on the value means "edit it"; the field takes focus as it opens.
       // eslint-disable-next-line jsx-a11y/no-autofocus
-      autoFocus={editing}
+      autoFocus
       type="text"
       spellCheck={false}
       autoComplete="off"
       aria-label="Base branch"
-      aria-invalid={invalid}
       data-testid="task-setup-base-branch"
       disabled={disabled}
       readOnly={held}
@@ -649,9 +624,6 @@ function BaseBranchField({
       placeholder={defaultBranch ?? "default"}
       onChange={(event) => {
         onChange(event.target.value);
-      }}
-      onFocus={() => {
-        if (!editing && !held) begin();
       }}
       onBlur={(event) => {
         if (pair && inside(event.relatedTarget)) return;
@@ -672,7 +644,7 @@ function BaseBranchField({
           event.currentTarget.blur();
         }
       }}
-      className={cn(BRANCH_INPUT, invalid && BRANCH_INPUT_INVALID, held && HELD_CONTROL)}
+      className={cn(BRANCH_INPUT, held && HELD_CONTROL)}
     />
   );
 }
@@ -694,7 +666,6 @@ function RepositoryPairField({
   value,
   disabled,
   held,
-  invalid,
   share,
   asyncState,
   boundary,
@@ -709,15 +680,13 @@ function RepositoryPairField({
   disabled: boolean;
   /** Shown, open or closed, and focusable, but takes no edits (see `HELD_CONTROL`). */
   held: boolean;
-  invalid: boolean;
   /** A line sits beside the pair at rest (see `SHARED_VALUE`). */
   share: boolean;
   asyncState: AsyncState;
   /** The row's notices: focus there stays inside the open group. */
   boundary: RefObject<HTMLElement | null>;
   onOpen: () => void;
-  /** `typed` is a branch edit; a remote pick is not. */
-  onChange: (next: RepositoryPairDraft, typed: boolean) => void;
+  onChange: (next: RepositoryPairDraft) => void;
   onCommit: (explicit: boolean) => void;
   onCancel: () => void;
 }) {
@@ -812,14 +781,12 @@ function RepositoryPairField({
     };
   });
 
-  // Open or closed follows editing alone; a missing branch only marks the value.
   if (!editing) {
     return (
       <PickerButton
         ref={restRef}
         disabled={disabled}
         aria-disabled={held || undefined}
-        aria-invalid={invalid || undefined}
         aria-label={`Base branch: ${remoteName}/${branch}`}
         title={`${remoteName}/${branch}`}
         data-testid="task-setup-base-branch"
@@ -878,7 +845,7 @@ function RepositoryPairField({
           onValueChange={(next) => {
             if (typeof next !== "string" || next === value.remoteId) return;
             const picked = remotes.find((candidate) => candidate.id === next);
-            if (picked) onChange({ remoteId: picked.id, branch: picked.defaultBranch }, false);
+            if (picked) onChange({ remoteId: picked.id, branch: picked.defaultBranch });
           }}
         >
           <SelectTrigger
@@ -916,7 +883,6 @@ function RepositoryPairField({
           spellCheck={false}
           autoComplete="off"
           aria-label="Base branch"
-          aria-invalid={invalid}
           data-testid="task-setup-base-branch"
           disabled={disabled}
           readOnly={held}
@@ -925,9 +891,9 @@ function RepositoryPairField({
           value={value.branch}
           placeholder={remote?.defaultBranch ?? "default"}
           onChange={(event) => {
-            onChange({ remoteId: value.remoteId, branch: event.target.value }, true);
+            onChange({ remoteId: value.remoteId, branch: event.target.value });
           }}
-          className={cn(BRANCH_INPUT, invalid && BRANCH_INPUT_INVALID, held && HELD_CONTROL)}
+          className={cn(BRANCH_INPUT, held && HELD_CONTROL)}
         />
       </div>
       <span
@@ -941,22 +907,20 @@ function RepositoryPairField({
 }
 
 /**
- * Retry on a Base branch line: it reads again and never commits. Pressed, it
- * stays pending, with focus, until its read settles. A pointer press does not
- * take focus, so an open editor keeps it. Unmounted while it has focus (its
- * line went), it hands focus to the Base branch control.
+ * Retry on the Base branch row: it reads the setup again and never commits.
+ * Pressed, it stays pending, with focus, until its read settles. A pointer
+ * press does not take focus, so an open editor keeps it. Unmounted while it
+ * has focus (its line went), it hands focus to the Base branch control.
  */
 function BaseBranchRetry({
   pending,
   onRetry,
   handoff,
-  testId,
 }: {
   pending: boolean;
   onRetry: (button: HTMLElement) => Promise<void>;
   /** Where focus goes when the focused Retry unmounts. */
   handoff: () => HTMLElement | null;
-  testId?: string;
 }) {
   const button = useRef<HTMLButtonElement>(null);
   const target = useRef(handoff);
@@ -975,7 +939,6 @@ function BaseBranchRetry({
       ref={button}
       size="xs"
       variant="outline"
-      data-testid={testId}
       aria-disabled={pending || undefined}
       onMouseDown={(event) => {
         event.preventDefault();
@@ -988,14 +951,6 @@ function BaseBranchRetry({
       Retry
     </Button>
   );
-}
-
-/** The row's line for a branch check whose answer is no verdict. */
-const BRANCH_NOT_CHECKED = "Branch not checked";
-
-/** A pair as one comparable key. */
-function pairKey(pair: RepositoryPair): string {
-  return `${pair.remoteId}\n${pair.baseBranch}`;
 }
 
 /**
@@ -1192,22 +1147,9 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   const converted = repositorySetup ?? null;
   const repositoryLayout = converted ? repositoryRowLayout(converted) : null;
   const codeGitAvailable = repositoryLayout !== "none";
-  // A branch the user typed for this pair, kept for the goal provisioning
-  // consent; see `goalBaseProvisionCandidate`.
-  const [typedIntent, setTypedIntent] = useState<TypedBaseIntent | null>(null);
-  // The live typed intent for async writes, which outlive their render.
-  const typedIntentRef = useRef<TypedBaseIntent | null>(null);
-  const intentIds = useRef(0);
-  const setIntent = (next: TypedBaseIntent | null) => {
-    typedIntentRef.current = next;
-    setTypedIntent(next);
-  };
   const [repositoryNotice, setRepositoryNotice] = useState<string | null>(null);
-  // A pressed Retry: the setup's, or the branch check's for one pair with the
-  // message its line had. Its line and button stay until the read settles.
-  const [retrying, setRetrying] = useState<
-    { kind: "setup" } | { kind: "check"; key: string; message: string } | null
-  >(null);
+  // A pressed Retry keeps its line and button until the setup read settles.
+  const [retrying, setRetrying] = useState(false);
   const retryingNow = useRef(false);
   const baseRowRef = useRef<HTMLDivElement>(null);
   const noticesRef = useRef<HTMLDivElement>(null);
@@ -1497,7 +1439,6 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     // A choice landing on Other clears the branch once it lands; branch drafts
     // typed before that must not be retired as unchanged meanwhile.
     if (next.deliveryCode === "not_required") pendingAnswers.current.add(intent);
-    setIntent(null);
     // A follow-up workflow choice carries the same Code intent, including
     // the absence of a preview when the initial selection needed a refresh.
     let preview: RepositoryPair | undefined;
@@ -1622,6 +1563,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       ? unreadWrite.expected
       : savedRepositoryPair(converted)
     : null;
+  const pairHeld = repository.held || retrying;
   // A draft carries the pin it began on. A hidden Type choice keeps its
   // predecessor through refinements. A visible confirmed pin can be chosen anew.
   const pendingChoice = identityCtl.value.predecessor;
@@ -1632,6 +1574,9 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     !branchDraft &&
     repository.confirmed &&
     savedPair !== null;
+  // react-hooks/refs disabled: a choice compares with the writes its own render
+  // showed, so one acknowledged between that render and the press still counts.
+  /* eslint-disable react-hooks/refs */
   const predecessor: IdentityPredecessor =
     pendingChoice && !pinVisible
       ? pendingChoice
@@ -1641,6 +1586,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
           pair: branchDraft ? branchDraft.basis : converted ? savedPair : undefined,
           pairAcks: branchDraft?.acks ?? repositoryWrites.current.acks,
         };
+  /* eslint-enable react-hooks/refs */
   const restingPair = enteringCode
     ? identityCtl.value.preview
     : converted
@@ -1673,9 +1619,9 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       clearTimeout(t);
     };
   }, [shownPairKey]);
-  // The pair the branch check and the `#` tree read: settled, confirmed
-  // against the card and the project's last repository signal, ready, and on
-  // the forge (a goal child's base lives on the goal's runtime).
+  // The pair the `#` tree reads: settled, confirmed against the card and the
+  // project's last repository signal, ready, and on the forge (a goal child's
+  // base lives on the goal's runtime).
   const readablePair =
     converted &&
     shownPair &&
@@ -1687,91 +1633,6 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     (!editBaseBranch || debouncedPairKey === shownPairKey)
       ? shownPair
       : null;
-  // A typed intent written at exactly this setup revision reads, with the
-  // branch, the policy a missing branch would get; every other read is
-  // ordinary, a goal's grant included.
-  const standaloneTask = !goalChild && task?.parentTaskId == null;
-  const writtenIntent =
-    converted && readablePair
-      ? writtenTypedIntent({
-          setup: converted,
-          kind: identityCtl.value.kind,
-          goalChild: !standaloneTask,
-          intent: typedIntent,
-          pair: readablePair,
-        })
-      : null;
-  const rowPolicyRead = writtenIntent ? ("missing" as const) : undefined;
-  const pairCheckQuery = trpc.project.checkBranchExists.useQuery(
-    converted && readablePair
-      ? repositoryCheckInput(projectId, taskId, converted, readablePair, rowPolicyRead)
-      : { projectId, branch: "" },
-    { enabled: readablePair !== null, retry: retryRepositoryRead },
-  );
-  const { data: baseBranchCheck, error: baseBranchCheckError } = pairCheckQuery;
-  // A stale card revision answers CONFLICT: the setup is read again, and the
-  // check follows the new revision.
-  const checkConflict =
-    readablePair !== null && repositoryErrorCode(baseBranchCheckError) === "CONFLICT";
-  const repositorySetupUtils = utils.task.repositorySetup;
-  useEffect(() => {
-    if (checkConflict) void repositorySetupUtils.invalidate({ projectId, taskId });
-  }, [checkConflict, repositorySetupUtils, projectId, taskId]);
-  // Access to the pair, adjudicated by the ledger from every branch check and
-  // file tree the cache runs for it (see `repository-access-ledger`). While
-  // it is denied, Go is held back and the row shows the refusal.
-  const queryClient = useQueryClient();
-  const readPairKey = readablePair ? pairKey(readablePair) : null;
-  const checkInput =
-    converted && readablePair
-      ? repositoryCheckInput(projectId, taskId, converted, readablePair, rowPolicyRead)
-      : null;
-  const readAccessKey = readablePair ? repositoryAccessKey(projectId, taskId, readablePair) : null;
-  const readAccess = useRepositoryAccess(readAccessKey);
-  // What every scoped check of the pair says (row, Retry and Go alike).
-  const pairVerdict = useRepositoryPairVerdict(readAccessKey);
-  const accessDenied = readAccess.state === "denied";
-  const accessDeniedMessage = accessDenied ? readAccess.message : null;
-  // A check answer asked before the pair's latest refusal, or before the
-  // latest repository signal, is no verdict: the row treats the branch as
-  // not checked until it is read again.
-  const checkFreshness = useRepositoryReadFreshness("checkBranchExists", checkInput);
-  const checkFetching = pairCheckQuery.fetchStatus === "fetching";
-  // The signed-commit policy is an answer for the pair, like the branch's data.
-  const checkPolicy =
-    readablePair !== null &&
-    baseBranchCheckError != null &&
-    repositoryErrorOutcome(baseBranchCheckError, readablePair.baseBranch) === "grant";
-  const checkStale =
-    readablePair !== null &&
-    checkFreshness === "stale" &&
-    (checkPolicy || (!baseBranchCheckError && baseBranchCheck !== undefined));
-  // Access granted while the check's own answer is stale or an older refusal
-  // shows the check is behind: it runs once more so the row and Go follow.
-  // Once per pair until a check grants access, so a check and a tree that
-  // disagree cannot keep asking each other again; Retry asks after that.
-  const recheck =
-    readAccess.state === "granted" &&
-    !checkFetching &&
-    (checkFreshness === "stale" || checkFreshness === "refused");
-  const autoRechecked = useRef<string | null>(null);
-  const checkUtils = utils.project.checkBranchExists;
-  useEffect(() => {
-    if (checkFreshness === "usable") autoRechecked.current = null;
-  }, [checkFreshness, readPairKey]);
-  useEffect(() => {
-    if (!recheck || readPairKey === null || !checkInput) return;
-    if (autoRechecked.current === readPairKey) return;
-    autoRechecked.current = readPairKey;
-    void freshRead(
-      queryClient,
-      repositoryReadQueryKey("project.checkBranchExists", checkInput),
-      () => checkUtils.cancel(checkInput),
-      () => checkUtils.fetch(checkInput, { staleTime: 0 }),
-    ).catch(() => undefined);
-    // The input is the pair's: `readPairKey` and the card revision name it.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [recheck, readPairKey, checkUtils]);
   const startCommand = useTaskCommand(projectId, taskId, "agent", `start:${taskId}`);
   const [preparingStart, setPreparingStart] = useState(false);
   const startTaskMutation = { isPending: preparingStart || startCommand.pending };
@@ -1919,7 +1780,6 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   const dropRepositoryDraft = (draft: BranchDraft) => {
     retiredDrafts.current.add(draft);
     setEditBaseBranch((current) => (current === draft ? null : current));
-    setIntent(null);
     setRepositoryNotice(REPOSITORY_CHANGED);
     publishBranchChange();
   };
@@ -1953,13 +1813,12 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       if (branchActive.current) retireBranchDraft(submission.draft);
       return;
     }
-    let revision: number | null;
     try {
-      ({ repositoryPairRevision: revision } = await updateBaseBranchMut.mutateAsync({
+      await updateBaseBranchMut.mutateAsync({
         ...scope,
         ...pair,
         expectedCardChangeSeq: setup.cardChangeSeq,
-      }));
+      });
     } catch (error) {
       // The draft stays for the next commit or Go, against a fresh revision.
       if (error instanceof Error && repositoryErrorCode(error) === "CONFLICT")
@@ -1968,16 +1827,6 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     }
     recordRepositoryWrite(pair, setup.cardChangeSeq, submission.draft);
     await observeRepositoryWrite();
-    // The revision certifies the intent this save was made under, only while
-    // it is still live and names the pair written.
-    const intent = typedIntentRef.current;
-    if (
-      revision !== null &&
-      intent !== null &&
-      intent.id === submission.draft.intentId &&
-      samePair({ remoteId: intent.remoteId, baseBranch: intent.branch }, pair)
-    )
-      setIntent({ ...intent, writtenSeq: revision });
     if (!branchActive.current) return;
     retiredDrafts.current.add(submission.draft);
     setEditBaseBranch((current) => (current === submission.draft ? null : current));
@@ -2043,7 +1892,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   });
 
   /** A pair edit: a typed branch, or a remote pick that takes its default. */
-  const changeRepositoryDraft = (next: RepositoryPairDraft, typed: boolean) => {
+  const changeRepositoryDraft = (next: RepositoryPairDraft) => {
     if (!converted) return;
     setRepositoryNotice(null);
     const current = editBaseBranch?.repository;
@@ -2051,33 +1900,14 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       delete branchBaseline.current.attempted;
     bumpGeneration();
     const remote = repositoryRemote(converted, next.remoteId);
-    const branch = next.branch.trim();
-    // A typed branch other than the default and the saved pair is a new
-    // intent; anything else, the saved value retyped included, ends it.
     const saved = acknowledgedPair(converted);
-    const intent: TypedBaseIntent | null =
-      typed &&
-      remote &&
-      branch &&
-      branch !== remote.defaultBranch &&
-      !samePair(saved, { remoteId: remote.id, baseBranch: branch })
-        ? {
-            id: ++intentIds.current,
-            remoteId: remote.id,
-            branch,
-            sourceDefault: remote.defaultBranch,
-            writtenSeq: null,
-          }
-        : null;
-    setIntent(intent);
     const draft: BranchDraft = {
       value: next.branch,
       typeIntent: latestTypeIntent,
-      ...(intent ? { intentId: intent.id } : {}),
       repository: {
         remoteId: next.remoteId,
         fallback: remote?.defaultBranch ?? "",
-        basis: current ? current.basis : acknowledgedPair(converted),
+        basis: current ? current.basis : saved,
         acks: current ? current.acks : repositoryWrites.current.acks,
       },
     };
@@ -2113,15 +1943,13 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     const opened = pairEditOpened.current;
     pairEditOpened.current = null;
     if (opened && heldDrafts.current.has(opened)) {
-      setIntent(null);
       bumpGeneration();
       setEditBaseBranch(savedBranchDraft());
       publishBranchChange();
       return;
     }
-    // Restoring is not typing: it records no intent and ends a live one.
     if (shownPairDraft)
-      changeRepositoryDraft({ remoteId: shownPairDraft.remoteId, branch: openedWith }, false);
+      changeRepositoryDraft({ remoteId: shownPairDraft.remoteId, branch: openedWith });
   };
   /**
    * Several remotes, Enter (`explicit`) or leaving the group: the draft saves,
@@ -2144,7 +1972,6 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   const cancelRepositoryEdit = () => {
     const opened = pairEditOpened.current;
     pairEditOpened.current = null;
-    setIntent(null);
     bumpGeneration();
     const reopened =
       opened && !retiredDrafts.current.has(opened) && !heldDrafts.current.has(opened);
@@ -2296,6 +2123,26 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   const selectedRuntimeQueued = !selectedRuntimeLive && selectedRuntime?.status === "queued";
   const selectedRuntimePlaceable =
     selectedRuntimeLive || selectedRuntimeIdle || selectedRuntimeQueued;
+  // Why Go waits for the runtime or cannot run, beside the picker and on Go.
+  // Nothing is known until the list loads.
+  const runtimeNotice: { text: string; error: boolean } | null =
+    runtimeList === undefined || selectedRuntimeLive
+      ? null
+      : pinnedRuntimeUnavailable
+        ? { text: PINNED_RUNTIME_UNAVAILABLE, error: true }
+        : selectedRuntimeQueued
+          ? {
+              text: "Runtime is queued. The task starts when capacity frees up.",
+              error: false,
+            }
+          : selectedRuntimeIdle
+            ? { text: "Runtime is idle. The task starts when it wakes.", error: false }
+            : {
+                text: hasRuntimes
+                  ? "Runtime offline. Connect the selected runtime to run this task."
+                  : "No runtime available. Connect a runtime to run this task.",
+                error: true,
+              };
   // Scope the map to the current workflow's worker roles so stale entries from
   // a previously-selected workflow don't inflate the count or get persisted.
   const scopedOverrides = useMemo(() => {
@@ -2305,93 +2152,40 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
 
   const effectiveKind = identityCtl.value.kind;
   const isGoal = effectiveKind === "goal";
-  // A signing veto or a missing branch without consent blocks Go, as does
-  // a remote whose connection is not ready.
-  const pairGranted = converted !== null && grantMatches(converted, readablePair);
-  const signingVeto = readablePair !== null && pairVerdict.signing === "veto";
-  const verdictMessage =
-    converted && readablePair
-      ? signingVeto
-        ? signedCommitsBaseMessage(readablePair.baseBranch)
-        : pairVerdict.exists === false
-          ? pairGranted
-            ? grantLineMessage(converted)
-            : missingBranchMessage(converted, readablePair)
-          : null
+  // The creation this goal can consent to. Any pending pair or Type change
+  // comes first: consent names the pair the setup has saved.
+  const provisionCandidate =
+    converted &&
+    showCodeSetup &&
+    readiness.canEditSettings &&
+    !goalChild &&
+    task?.parentTaskId == null &&
+    repository.confirmed &&
+    !pairHeld &&
+    !identityPending &&
+    editBaseBranch === null &&
+    samePair(savedPair, savedRepositoryPair(converted))
+      ? goalBaseProvisionCandidate(converted)
       : null;
-  const verdictBlocks =
-    signingVeto ||
-    (pairVerdict.exists === false && !pairGranted) ||
-    (readablePair !== null && pairVerdict.failureBlocks);
-  // The latest check's recoverable failure follows the verdict's message.
-  const attemptFailure = readablePair !== null ? pairVerdict.failure : null;
-  const showRepositoryRow = showCodeSetup;
-  // A stale check says nothing; once nothing is reading it, the row says so
-  // and offers Retry.
-  const checkNotChecked =
-    checkStale &&
-    !checkFetching &&
-    !accessDenied &&
-    pairVerdict.exists === null &&
-    !signingVeto &&
-    attemptFailure === null;
-  const verdictLine =
-    verdictMessage !== null && attemptFailure !== null
-      ? `${verdictMessage} ${attemptFailure}`
-      : (verdictMessage ?? attemptFailure);
+  const grantLine =
+    converted &&
+    editBaseBranch === null &&
+    !repositoryProblem &&
+    !repositoryNotice &&
+    samePair(savedPair, savedRepositoryPair(converted))
+      ? grantLineMessage(converted)
+      : null;
   const repositoryMessage =
-    converted && showRepositoryRow
+    converted && showCodeSetup
       ? repositoryProblem
         ? repositoryAccessMessage(repositoryProblem)
-        : // A denial is newer than any check answer that still shows.
-          (accessDeniedMessage ??
-          verdictLine ??
-          repositoryNotice ??
-          (checkNotChecked ? BRANCH_NOT_CHECKED : null))
+        : (repositoryNotice ?? grantLine)
       : null;
-  // Retry reads the branch check again: after a failed check, a refusal, a
-  // signing veto (as a Recheck), or a check that is no verdict (an outdated
-  // answer included). A stale card revision reads the setup again on its own.
-  const offerCheckRetry =
-    converted !== null &&
-    showRepositoryRow &&
-    repositoryProblem === null &&
-    checkInput !== null &&
-    (attemptFailure !== null || signingVeto || accessDenied || checkNotChecked);
-  // A pressed Retry keeps its line, with the message it had, until its read
-  // settles.
-  // A pressed check Retry belongs to the pair on screen: it keeps its line
-  // through a signal, while the setup is read again and no pair is readable.
-  const retryPairKey = shownPair ? pairKey(shownPair) : null;
-  const heldCheckRetry =
-    retrying?.kind === "check" && retrying.key === retryPairKey ? retrying : null;
-  const checkLine = heldCheckRetry?.message ?? repositoryMessage;
-  // The missing-branch and grant lines name a branch. Beside the field (from
-  // `sm`) they keep one line, a long name truncated on screen and whole in
-  // the text and its title; under it on a phone they wrap, breaking a long
-  // name within the column.
-  const branchLine =
-    checkLine !== null &&
-    checkLine === verdictMessage &&
-    !signingVeto &&
-    pairVerdict.exists === false;
-  const checkLineRetry = heldCheckRetry !== null || offerCheckRetry;
-  const setupLine = repository.failed || retrying?.kind === "setup";
-  // A pressed check Retry keeps its line under the setup's until its read
-  // settles.
-  const checkLineShown =
-    converted !== null && (!setupLine || heldCheckRetry !== null) && checkLine !== null;
+  const setupLine = repository.failed || retrying;
+  const baseLineShown = !setupLine && (repositoryMessage !== null || provisionCandidate !== null);
   // From `sm` a line beside the field shares the row with it (see
-  // `SHARED_VALUE`); a check line under the setup's wraps under the field.
-  const lineBeside = converted !== null && (setupLine || checkLineShown);
-  const soleCheckLine = checkLineShown && !setupLine;
-  // The name a branch line truncates beside the field: the missing target,
-  // or the source the grant creates it from.
-  const branchLineName = !branchLine
-    ? null
-    : pairGranted
-      ? (converted.baseProvision?.sourceRef ?? null)
-      : (readablePair?.baseBranch ?? null);
+  // `SHARED_VALUE`).
+  const lineBeside = converted !== null && (setupLine || baseLineShown);
   /** The Base branch control a focused Retry hands focus to as its line goes. */
   const baseBranchControl = useCallback(
     () =>
@@ -2402,47 +2196,19 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   const retrySetup = async () => {
     if (retryingNow.current) return;
     retryingNow.current = true;
-    setRetrying({ kind: "setup" });
+    setRetrying(true);
     try {
       await repository.retry();
     } finally {
       retryingNow.current = false;
-      setRetrying(null);
+      setRetrying(false);
     }
   };
-  const retryCheck = async () => {
-    if (retryingNow.current || !checkInput || retryPairKey === null || readPairKey === null) return;
-    if (checkLine === null || !converted || !readablePair) return;
-    // Only a newer clear lifts a signing veto: Retry rechecks the exact branch.
-    const input = signingVeto
-      ? repositoryCheckInput(projectId, taskId, converted, readablePair, "recheck")
-      : checkInput;
-    retryingNow.current = true;
-    setRetrying({ kind: "check", key: retryPairKey, message: checkLine });
-    try {
-      // The line shows what the read answered once it settles: an answer
-      // drops it, a failure or a refusal keeps it with its Retry.
-      await freshRead(
-        queryClient,
-        repositoryReadQueryKey("project.checkBranchExists", input),
-        () => checkUtils.cancel(input),
-        () => checkUtils.fetch(input, { staleTime: 0 }),
-      ).catch(() => undefined);
-    } finally {
-      retryingNow.current = false;
-      setRetrying(null);
-    }
-  };
-  const repositoryBlocksStart =
-    converted !== null &&
-    showRepositoryRow &&
-    !converted.local &&
-    (repositoryProblem !== null || verdictBlocks || accessDenied);
+  const repositoryBlocksStart = showCodeSetup && repositoryProblem !== null;
   // Locked targets, a goal child's inherited base, a pin with no remote left,
   // and a Type change being written keep the pair as it is. A setup that is
   // unverified, read again by Retry, or read before the latest repository
   // signal holds it: shown, open or closed, with its draft and focus kept.
-  const pairHeld = repository.held || retrying?.kind === "setup";
   const pairDisabled =
     !readiness.canEditSettings ||
     !converted ||
@@ -2450,113 +2216,30 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     converted.local ||
     identityPending ||
     repositoryLayout === "unavailable";
-  // A confirmed setup at another card revision than the one the intent's
-  // save was acknowledged at ends the intent: the card changed since.
-  const confirmedSeq = repository.current ? repository.data?.cardChangeSeq : undefined;
-  useEffect(() => {
-    const intent = typedIntentRef.current;
-    if (confirmedSeq === undefined || intent?.writtenSeq == null) return;
-    if (confirmedSeq !== intent.writtenSeq) setIntent(null);
-  });
-  const activeIntent =
-    typedIntent &&
-    shownPair &&
-    typedIntent.remoteId === shownPair.remoteId &&
-    typedIntent.branch === shownPair.baseBranch
-      ? typedIntent
-      : null;
-  // A goal's typed branch the pair's checks report missing.
-  const typedMissing =
-    effectiveKind === "goal" &&
-    standaloneTask &&
-    activeIntent !== null &&
-    readablePair !== null &&
-    pairVerdict.exists === false;
-  // Create consents for the written typed intent once its own Typed check
-  // observed a missing branch with no signing policy; see
-  // `goalBaseProvisionCandidate`. Consent is a settings write.
-  const ledgerNow = repositoryAccessLedger(queryClient);
-  const createCandidate =
-    converted && checkInput && writtenIntent && !signingVeto && readiness.canEditSettings
-      ? goalBaseProvisionCandidate({
-          setup: converted,
-          written: writtenIntent,
-          confirmed: repository.confirmed,
-          held: pairHeld,
-          accessGranted: readAccess.state === "granted",
-          typedRead: {
-            usable: checkFreshness === "usable",
-            superseded: ledgerNow.superseded("checkBranchExists", checkInput),
-            evidence: ledgerNow.evidence("checkBranchExists", checkInput) ?? {},
-          },
-        })
-      : null;
   const provisionGoalBase = trpc.task.update.useMutation();
-  const [creatingBase, setCreatingBase] = useState(false);
-  /**
-   * Consent to create the typed missing branch, rechecked from current
-   * evidence before sending: the setup unheld and still at the intent's
-   * revision and pair, the remote ready with the same default, the Typed
-   * check usable, not superseded and still missing.
-   */
-  const createBaseBranch = async () => {
-    const intent = typedIntentRef.current;
-    const setup = repository.readCached();
-    if (
-      !readiness.canEditSettings ||
-      creatingBase ||
-      intent === null ||
-      setup === undefined ||
-      repository.isHeld()
-    )
-      return;
-    const pair = savedRepositoryPair(setup);
-    const written = writtenTypedIntent({
-      setup,
-      kind: identityCtl.value.kind,
-      goalChild: !standaloneTask,
-      intent,
-      pair,
-    });
-    if (written === null || pair === null || written.writtenSeq === null) return;
-    const input = repositoryCheckInput(projectId, taskId, setup, pair, "missing");
-    const ledger = repositoryAccessLedger(queryClient);
-    const accessKey = repositoryAccessKey(projectId, taskId, pair);
-    const candidate = goalBaseProvisionCandidate({
-      setup,
-      written,
-      confirmed: !repository.cardAhead(setup.cardChangeSeq),
-      held: false,
-      accessGranted: ledger.pair(accessKey).state === "granted",
-      typedRead: {
-        usable: ledger.read("checkBranchExists", input) === "usable",
-        superseded: ledger.superseded("checkBranchExists", input),
-        evidence: ledger.evidence("checkBranchExists", input) ?? {},
-      },
-    });
-    if (candidate === null || ledger.verdict(accessKey).signing === "veto") return;
-    setCreatingBase(true);
-    try {
+  const provisionWrite = useAsyncWrite({
+    key: "goal-base-provision",
+    queue: configQueue,
+    write: async (accepted: GoalBaseProvisionCandidate) => {
+      const setup = await readRepositoryForWrite();
+      const offered = goalBaseProvisionCandidate(setup);
+      if (
+        !offered ||
+        offered.remoteId !== accepted.remoteId ||
+        offered.branch !== accepted.branch ||
+        offered.sourceRef !== accepted.sourceRef
+      )
+        throw new Error(REPOSITORY_CHANGED);
       await provisionGoalBase.mutateAsync({
-        projectId,
-        taskId,
-        expectedCardChangeSeq: written.writtenSeq,
-        goalBaseProvision: {
-          remoteId: written.remoteId,
-          branch: written.branch,
-          sourceRef: written.sourceDefault,
-        },
+        ...scope,
+        expectedCardChangeSeq: setup.cardChangeSeq,
+        goalBaseProvision: accepted,
       });
-    } catch (error) {
-      // A changed selection ends the intent: Create returns only after a new
-      // typed write.
-      if (error instanceof Error && repositoryErrorCode(error) === "CONFLICT") setIntent(null);
-      toast.error(error instanceof Error ? error.message : REPOSITORY_UNVERIFIED);
-    } finally {
-      setCreatingBase(false);
-      void utils.task.repositorySetup.invalidate({ projectId, taskId });
-    }
-  };
+      // The setup shows the grant; Go reads it again on its own.
+      await repository.fetchFresh().catch(() => undefined);
+    },
+  });
+  const provisionPending = provisionWrite.state === "saving";
   // The setup editors search the readable pair's tree and open path-only file
   // references on the saved pair's remote, only while nothing about the pair
   // is pending.
@@ -2582,7 +2265,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
             !identityPending &&
             samePair(savedPair, savedRepositoryPair(converted)) &&
             savedPair !== null &&
-            savedAccess.state === "granted",
+            savedAccess !== "denied",
         })
       : null;
   const { repoFiles, fileLinks } = useEditorFileSources(
@@ -2801,10 +2484,9 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   const chain = useRelatedTaskChain(projectId, task ?? { id: taskId, relatedTaskId: null });
 
   /**
-   * Go reads the setup and, for Code, checks the exact saved pair. A result is used only
-   * while nothing it depends on moved: the configuration, the branch draft,
-   * the project's repository signal, the task card the page shows, and the
-   * setup's revision, pair and readiness.
+   * Go reads the setup. A result is used only while nothing it depends on
+   * moved: the configuration, the branch draft, the project's repository
+   * signal, the task card the page shows, and the setup's revision.
    */
   const repositoryGate = async (attempt: StartAttempt): Promise<RepositoryGate> => {
     const witness = {
@@ -2861,114 +2543,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       toast.error(repositoryAccessMessage(problem));
       return "stop";
     }
-    // With a grant for the pair, Go's read also asks the policy the missing
-    // branch would get: the Consented read.
-    const granted = grantMatches(setup, pair);
-    const input = repositoryCheckInput(
-      projectId,
-      taskId,
-      setup,
-      pair,
-      granted ? "missing" : undefined,
-    );
-    let outcome: Awaited<ReturnType<typeof utils.project.checkBranchExists.fetch>> | Error;
-    try {
-      outcome = await freshRead(
-        queryClient,
-        repositoryReadQueryKey("project.checkBranchExists", input),
-        () => utils.project.checkBranchExists.cancel(input),
-        () => utils.project.checkBranchExists.fetch(input, { staleTime: 0 }),
-      );
-    } catch (error) {
-      outcome = error instanceof Error ? error : new Error(REPOSITORY_UNVERIFIED);
-    }
-    const accessKey = repositoryAccessKey(projectId, taskId, pair);
-    const unchanged = () => {
-      const cached = repository.readCached();
-      return (
-        holds() &&
-        // A card update delivered meanwhile can retarget the task before its
-        // setup is read again.
-        !repository.cardAhead(setup.cardChangeSeq) &&
-        cached !== undefined &&
-        cached.cardChangeSeq === setup.cardChangeSeq &&
-        samePair(savedRepositoryPair(cached), savedRepositoryPair(setup)) &&
-        repositoryRemote(cached, pair.remoteId)?.ready === true
-      );
-    };
-    // Also checked right before the start is queued: a refusal arriving
-    // after this verdict holds the start back.
-    const ledger = repositoryAccessLedger(queryClient);
-    const allowed = () => unchanged() && ledger.pair(accessKey).state !== "denied";
-    // A branch answer counts only while the ledger does: asked after the
-    // pair's latest refusal, whatever granted access since, and not answered
-    // otherwise by a newer check of the pair.
-    const answered = () =>
-      ledger.read("checkBranchExists", input) === "usable" &&
-      !ledger.superseded("checkBranchExists", input);
-    /**
-     * What the pair's verdict holds Go back with, if anything: a signing
-     * veto, or a missing branch unless the setup grants its creation and Go's
-     * own consented read answered.
-     */
-    const verdictStop = (ownAnswer: boolean): string | null => {
-      const verdict = ledger.verdict(accessKey);
-      if (verdict.signing === "veto") return signedCommitsBaseMessage(pair.baseBranch);
-      if (verdict.exists === false && !(granted && ownAnswer))
-        return missingBranchMessage(setup, pair);
-      return null;
-    };
-    const stopWith = (message: string): RepositoryGate => {
-      toast.error(message);
-      return "stop";
-    };
-    const admitAnswer = {
-      expectedCardChangeSeq,
-      admit: () => allowed() && answered() && verdictStop(true) === null,
-    };
-    /**
-     * An answer a newer refusal outdated says nothing: the check is read
-     * again, once per Go press; an answer outdated again stops it.
-     */
-    const readAgain = (): RepositoryGate => {
-      if (attempt.rereads > 0) {
-        toast.error(REPOSITORY_UNVERIFIED);
-        return "stop";
-      }
-      attempt.rereads += 1;
-      return "restart";
-    };
-    if (!unchanged()) return "restart";
-    const access = ledger.pair(accessKey);
-    if (outcome instanceof Error) {
-      const code = repositoryErrorCode(outcome);
-      if (code === "CONFLICT") return "restart";
-      if (code === "TIMEOUT") {
-        // A timeout cannot lift a refusal or the pair's verdict; otherwise it
-        // is advice, and the start checks again.
-        if (access.state === "denied") return stopWith(access.message ?? REPOSITORY_UNVERIFIED);
-        const stop = verdictStop(false);
-        if (stop !== null) return stopWith(stop);
-        return { expectedCardChangeSeq, admit: () => allowed() && verdictStop(false) === null };
-      }
-      // The signed-commit policy is the pair's answer: it blocks only while
-      // it counts.
-      if (repositoryErrorOutcome(outcome, pair.baseBranch) === "grant" && !answered())
-        return readAgain();
-      toast.error(
-        code === "BAD_REQUEST" || code === "PRECONDITION_FAILED"
-          ? outcome.message
-          : REPOSITORY_UNVERIFIED,
-      );
-      return "stop";
-    }
-    if (!repositoryResponseMatches(outcome, pair)) return "restart";
-    // A refusal arrived after Go asked, even one access has recovered from
-    // since, or a newer check answered otherwise: the check is asked again.
-    if (access.state === "denied" || !answered()) return readAgain();
-    const stop = verdictStop(true);
-    if (stop !== null) return stopWith(stop);
-    return admitAnswer;
+    return verified;
   };
 
   // Publish every committed render to the barrier. This also wakes waiters
@@ -3055,7 +2630,6 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       identity: identityCtl.value,
       pair: predecessor.pair,
       acks: predecessor.pairAcks,
-      rereads: 0,
     };
     try {
       for (;;) {
@@ -3501,12 +3075,15 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                 />
               </SetupRow>
             )}
-            {pinnedRuntimeUnavailable && (
+            {runtimeNotice && (
               <p
-                className="text-right text-12 text-[var(--tone-error)]"
-                data-testid="task-setup-pinned-runtime-unavailable"
+                className={cn(
+                  "text-right text-12",
+                  runtimeNotice.error ? "text-[var(--tone-error)]" : "text-t3",
+                )}
+                data-testid="task-setup-runtime-notice"
               >
-                {PINNED_RUNTIME_UNAVAILABLE}
+                {runtimeNotice.text}
               </p>
             )}
             {pickerWorkflowList.length > 0 && (
@@ -3608,8 +3185,8 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
               ))}
             {/* Base branch is last: Runtime and Workflow are the choices you
                 actually make, and the branch is the one you usually leave at
-                its default. It also grows a second line when the branch is
-                missing, so a row that can change height sits at the end. */}
+                its default. It can also grow a second line, so a row that can
+                change height sits at the end. */}
             {showBaseBranchRow && (
               <SetupRow label="Base branch" stack="never" compact>
                 {/* From `sm`, the row's lines sit left of the field and keep
@@ -3618,11 +3195,10 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                 <div
                   ref={baseRowRef}
                   className="flex min-w-0 max-w-full flex-col items-end gap-1 sm:flex-row-reverse sm:flex-wrap sm:items-center sm:justify-start sm:gap-x-3"
-                  data-goal-base-intent={typedMissing ? "typed" : undefined}
                 >
                   {/* Controlled: every keystroke lands in `editBaseBranch`, so
-                      the existence check runs live and `flushEdits` sees a
-                      branch typed just before Go blurs the field. */}
+                      `flushEdits` sees a branch typed just before Go blurs the
+                      field. */}
                   {converted &&
                   repositoryLayout === "multi" &&
                   !converted.local &&
@@ -3640,7 +3216,6 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                       value={shownPairDraft}
                       disabled={pairDisabled}
                       held={!pairDisabled && pairHeld}
-                      invalid={verdictBlocks}
                       share={lineBeside}
                       asyncState={baseWrite.state}
                       boundary={noticesRef}
@@ -3667,7 +3242,6 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                           : null
                       }
                       disabled={pairDisabled}
-                      invalid={verdictBlocks}
                       wrap={converted !== null}
                       share={lineBeside}
                       held={converted !== null && !pairDisabled && pairHeld}
@@ -3684,10 +3258,10 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                         : {})}
                       onChange={(value) => {
                         if (shownPairDraft)
-                          changeRepositoryDraft(
-                            { remoteId: shownPairDraft.remoteId, branch: value },
-                            true,
-                          );
+                          changeRepositoryDraft({
+                            remoteId: shownPairDraft.remoteId,
+                            branch: value,
+                          });
                       }}
                     />
                   )}
@@ -3702,9 +3276,9 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                     </span>
                   )}
                   {/* The pair stays on screen, read-only, until the setup is read
-                      again. Both lines count as inside an open editor: focus
-                      moving to their Retry neither closes nor commits it, and
-                      a pointer Retry leaves focus where it is. */}
+                      again. The line counts as inside an open editor: focus
+                      moving to its Retry neither closes nor commits it, and a
+                      pointer Retry leaves focus where it is. */}
                   <div ref={noticesRef} className="contents">
                     {setupLine && (
                       <span
@@ -3713,82 +3287,77 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                       >
                         {REPOSITORY_UNVERIFIED}.
                         <BaseBranchRetry
-                          pending={retrying?.kind === "setup"}
+                          pending={retrying}
                           onRetry={retrySetup}
                           handoff={baseBranchControl}
                         />
                       </span>
                     )}
-                    {checkLineShown && (
+                    {baseLineShown && (
+                      // Beside the field from `sm`: 2 to the value's 1 of the
+                      // row, its text and action on one line.
                       <span
                         className={cn(
-                          "flex max-w-full min-w-0 flex-wrap items-center justify-end gap-x-2 text-right text-12 wrap-anywhere",
-                          // Beside the field from `sm`: 2 to the value's 1 of
-                          // the row, its text and action on one line. A
-                          // branch line keeps one text line, its name
-                          // truncated; any other wraps within its share.
-                          soleCheckLine && "sm:max-w-max sm:flex-[2_1_0%] sm:flex-nowrap",
-                          repositoryBlocksStart || repositoryNotice === checkLine
+                          "flex max-w-full min-w-0 flex-wrap items-center justify-end gap-x-2 text-right text-12 wrap-anywhere sm:max-w-max sm:flex-[2_1_0%] sm:flex-nowrap",
+                          repositoryProblem !== null || repositoryNotice !== null
                             ? "text-[var(--tone-error)]"
                             : "text-t3",
                         )}
                       >
-                        <span
-                          data-testid="task-setup-base-branch-error"
-                          className={cn(
-                            soleCheckLine && "sm:max-w-max sm:min-w-0 sm:flex-[1_1_0%]",
-                            branchLine && TRUNCATING_LINE,
-                          )}
-                          title={branchLine ? checkLine : undefined}
-                        >
-                          {branchLine ? (
-                            <NamedText text={checkLine} name={branchLineName} />
-                          ) : (
-                            checkLine
-                          )}
-                        </span>
-                        {createCandidate !== null && heldCheckRetry === null && (
+                        {repositoryMessage !== null && (
+                          // A grant line keeps one text line, its source branch
+                          // truncated; any other wraps within its share.
+                          <span
+                            data-testid="task-setup-base-branch-error"
+                            className={cn(
+                              "sm:max-w-max sm:min-w-0 sm:flex-[1_1_0%]",
+                              grantLine && TRUNCATING_LINE,
+                            )}
+                            title={grantLine ? repositoryMessage : undefined}
+                          >
+                            <NamedText
+                              text={repositoryMessage}
+                              name={
+                                grantLine ? (converted?.baseProvision?.sourceRef ?? null) : null
+                              }
+                            />
+                          </span>
+                        )}
+                        {provisionCandidate !== null && (
                           // The source is a branch name of any length: the
                           // button keeps to the row, its label wrapping on a
-                          // phone. Beside the field from `sm` it shares the
-                          // line evenly with the text, never narrower than
-                          // "Create from …", its source truncated.
+                          // phone and its source truncated beside the field.
                           <Button
                             size="xs"
                             variant="outline"
                             className="h-auto min-h-6 max-w-full min-w-0 shrink py-0.5 text-left whitespace-normal sm:h-6 sm:max-w-max sm:min-w-30 sm:flex-[1_1_0%] sm:py-0"
                             data-testid="task-setup-base-branch-create"
-                            aria-disabled={creatingBase || undefined}
+                            aria-disabled={
+                              provisionPending || startTaskMutation.isPending || undefined
+                            }
                             onMouseDown={(event) => {
                               event.preventDefault();
                             }}
                             onClick={() => {
-                              if (!creatingBase) void createBaseBranch();
+                              if (!provisionPending && !startTaskMutation.isPending)
+                                void provisionWrite.submit(provisionCandidate);
                             }}
                           >
                             <PendingIcon
-                              pending={creatingBase}
+                              pending={provisionPending}
                               icon={GitBranchPlus}
                               className="size-3"
                             />
                             <span
                               className={cn("min-w-0 wrap-anywhere", TRUNCATING_LINE)}
-                              title={`Create from ${createCandidate.sourceDefault}`}
+                              title={`Create from ${provisionCandidate.sourceRef} if missing`}
                             >
                               <NamedText
-                                text={`Create from ${createCandidate.sourceDefault}`}
-                                name={createCandidate.sourceDefault}
+                                text={`Create from ${provisionCandidate.sourceRef} if missing`}
+                                name={provisionCandidate.sourceRef}
                               />
                             </span>
                           </Button>
-                        )}
-                        {checkLineRetry && (
-                          <BaseBranchRetry
-                            testId="task-setup-base-branch-retry"
-                            pending={heldCheckRetry !== null}
-                            onRetry={retryCheck}
-                            handoff={baseBranchControl}
-                          />
                         )}
                       </span>
                     )}
@@ -3845,7 +3414,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
               </p>
             ) : null}
             {/* Execution requires the selected runtime to be live or idle. */}
-            <Tooltip disabled={selectedRuntimeLive}>
+            <Tooltip disabled={runtimeNotice === null}>
               <TooltipTrigger render={<div className="ml-auto flex items-center gap-3" />}>
                 {/* Rightmost and iconed: it is the one action that commits the
                     page. `Play` is the start glyph — no concept in the icon map
@@ -3871,15 +3440,9 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                   Go
                 </Button>
               </TooltipTrigger>
-              {!selectedRuntimeLive && (
+              {runtimeNotice && (
                 <TooltipContent side="top" className="max-w-56">
-                  {pinnedRuntimeUnavailable
-                    ? PINNED_RUNTIME_UNAVAILABLE
-                    : selectedRuntimeQueued
-                      ? "Runtime is queued. The task starts when capacity frees up."
-                      : selectedRuntimeIdle
-                        ? "Runtime is idle. The task starts when it wakes."
-                        : "Runtime offline. Connect the selected runtime to run this task."}
+                  {runtimeNotice.text}
                 </TooltipContent>
               )}
             </Tooltip>

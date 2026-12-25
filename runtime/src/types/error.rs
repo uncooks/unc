@@ -170,6 +170,9 @@ impl AdapterError {
 /// Result of git worktree CLI operations.
 #[derive(Debug, thiserror::Error)]
 pub enum WorktreeCliError {
+    /// The branch a checkout starts from is not among the fetched remote branches.
+    #[error("Branch \"{0}\" does not exist on the remote")]
+    BaseBranchMissing(String),
     /// The target remote refused or could not supply the frozen creation commit.
     #[error("StartPointShaFetchFailed: target remote could not supply commit {0}")]
     StartPointShaFetchFailed(String),

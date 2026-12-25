@@ -1,4 +1,4 @@
-import { mockFixtureGitStart } from "../helpers/verified-git-execution";
+import { mockFixtureGitProbe } from "../helpers/verified-git-execution";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { eq } from "drizzle-orm";
@@ -292,7 +292,7 @@ describe("first-start handoff progress producers", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const f = await scaffoldSlackHandoffCard(db, "first-start-" + surface);
-        await mockFixtureGitStart();
+        await mockFixtureGitProbe();
         await materializeHandoffNotices(db, f.handoff.id);
         await f.drain();
         const [before] = await db
