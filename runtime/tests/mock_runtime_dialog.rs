@@ -345,8 +345,9 @@ impl Adapter for QuotaDialogAdapter {
 /// that nothing needs twice). The one shape these tests replay is small.
 fn clone_entry(entry: &TailerEntry) -> TailerEntry {
     match entry {
-        TailerEntry::ErrorBanner { error } => TailerEntry::ErrorBanner {
+        TailerEntry::ErrorBanner { error, .. } => TailerEntry::ErrorBanner {
             error: error.clone(),
+            logged_at: None,
         },
         other => unreachable!("scripted tailer only replays quota banners, got {other:?}"),
     }
@@ -609,6 +610,7 @@ async fn session_log_completes_the_dialog_error_with_the_reset_time() {
                     "You've hit your weekly limit · resets Sep 23, 3pm (UTC)".to_string(),
                 ),
             },
+            logged_at: None,
         }],
     });
     let (agent_id, mut sig, _dir) = spawn_dialog_supervisor(adapter, "dialog-quota-log").await;
@@ -816,6 +818,7 @@ impl Adapter for ScreenQuotaAdapter {
                         working_dir.join(gate),
                         TailerEntry::ErrorBanner {
                             error: error.clone(),
+                            logged_at: None,
                         },
                     )
                 })

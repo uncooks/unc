@@ -6,7 +6,8 @@ use async_trait::async_trait;
 use tokio::sync::{broadcast, watch};
 
 use unc_runtime::adapter::{
-    Adapter, AdapterCapabilities, InterruptMethod, PromptPattern, ScreenParser, StopMethod,
+    Adapter, AdapterCapabilities, InterruptMethod, PromptPattern, ScreenParser, SessionTailer,
+    StopMethod, TailerEntry,
 };
 use unc_runtime::engine::agent_supervisor::{run_supervisor, StallPolicy, SupervisorMsg};
 use unc_runtime::engine::RuntimeEngine;
@@ -265,7 +266,25 @@ impl ScreenParser for HeldBannerScreenParser {
     }
 }
 
-struct HeldBannerTestAdapter;
+struct HeldBannerTestAdapter {
+    /// The CLI has a session log that reports human-gated errors, as Claude's
+    /// does. This one reports nothing.
+    logs_errors: bool,
+}
+
+struct SilentTailer;
+
+impl SessionTailer for SilentTailer {
+    fn poll(&mut self) -> Vec<TailerEntry> {
+        Vec::new()
+    }
+    fn flush(&mut self) -> Vec<TailerEntry> {
+        Vec::new()
+    }
+    fn session_id(&mut self) -> Option<String> {
+        None
+    }
+}
 
 #[async_trait]
 impl Adapter for HeldBannerTestAdapter {
@@ -317,6 +336,18 @@ impl Adapter for HeldBannerTestAdapter {
 
     fn screen_parser(&self) -> Box<dyn ScreenParser> {
         Box::new(HeldBannerScreenParser)
+    }
+
+    fn create_session_tailer(
+        &self,
+        _working_dir: &std::path::Path,
+        _resume_session_id: Option<&str>,
+    ) -> Option<Box<dyn SessionTailer>> {
+        self.logs_errors.then(|| Box::new(SilentTailer) as _)
+    }
+
+    fn session_log_reports_human_gated_errors(&self) -> bool {
+        self.logs_errors
     }
 }
 
@@ -655,6 +686,37 @@ async fn resume_warmup_suppresses_replayed_quota_then_emits_genuine() {
     stop_quota_supervisor(cmd, &mut sig).await;
 }
 
+/// A resumed session that only repaints a human-gated banner reaches Idle with
+/// no input, and the banner is never published.
+#[tokio::test]
+async fn a_replayed_banner_reaches_idle_without_input() {
+    let adapter = Arc::new(HeldBannerTestAdapter { logs_errors: true });
+    let (agent_id, mut sig, cmd, _dir) =
+        spawn_resume_supervisor(adapter, StallPolicy::default()).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let Signal::AgentStateChanged {
+                agent_id: a,
+                new_state,
+                ..
+            } = sig.recv().await.unwrap()
+            else {
+                continue;
+            };
+            assert!(
+                a != agent_id || !matches!(new_state, AgentState::Errored(_)),
+                "{new_state:?}"
+            );
+            if a == agent_id && new_state == AgentState::Idle {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the replayed banner holds the session out of Idle");
+    stop_quota_supervisor(cmd, &mut sig).await;
+}
+
 /// A resumed CLI whose prompt sits below a replayed human-gated banner has
 /// started: the startup watchdog stays quiet even though the banner holds the
 /// screen out of idle and nothing is ever sent to it. The 3 s window is three
@@ -666,8 +728,11 @@ async fn a_resumed_prompt_behind_a_replayed_banner_is_not_a_startup_stall() {
         quiet: Duration::from_millis(500),
         ..StallPolicy::default()
     };
-    let (agent_id, mut sig, cmd, _dir) =
-        spawn_resume_supervisor(Arc::new(HeldBannerTestAdapter), policy).await;
+    let (agent_id, mut sig, cmd, _dir) = spawn_resume_supervisor(
+        Arc::new(HeldBannerTestAdapter { logs_errors: false }),
+        policy,
+    )
+    .await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while let Ok(Ok(signal)) = tokio::time::timeout_at(deadline, sig.recv()).await {
         if let Signal::AgentStateChanged {

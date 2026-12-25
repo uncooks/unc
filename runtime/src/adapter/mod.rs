@@ -153,7 +153,11 @@ pub enum TailerEntry {
     /// A quota banner carries the reset time, which is what the control plane
     /// turns into `retry_not_before`. Errors reconstructed from anywhere else
     /// have to guess at that or go without.
-    ErrorBanner { error: AgentError },
+    ErrorBanner {
+        error: AgentError,
+        /// The log line's own time. `None` when the line carries none.
+        logged_at: Option<std::time::SystemTime>,
+    },
 }
 
 /// Edge of a main-session turn, derived from a before/after snapshot of the
@@ -813,6 +817,13 @@ pub trait Adapter: Send + Sync {
         _resume_session_id: Option<&str>,
     ) -> Option<Box<dyn SessionTailer>> {
         None
+    }
+
+    /// Whether this adapter's session tailer reports every human-gated error
+    /// its screen parser recognises, so a resumed session can wait for the log
+    /// instead of trusting a repainted banner.
+    fn session_log_reports_human_gated_errors(&self) -> bool {
+        false
     }
 
     /// Optional post-readiness driver for HTTP-mode adapters. Called by
