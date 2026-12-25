@@ -951,11 +951,10 @@ export const projectRouter = router({
     }),
 
   /**
-   * Check whether an arbitrary branch exists on origin — used to validate a
-   * user-typed custom base branch before a task starts. Auth/network
-   * failures surface as a tRPC error (mirrors `listRepoFiles`); a
-   * valid-but-missing branch is a normal `{exists:false}` result, not an
-   * error.
+   * Check whether an arbitrary branch exists on origin. Loop settings use it
+   * to validate a typed base branch before saving. Auth/network failures
+   * surface as a tRPC error (mirrors `listRepoFiles`); a valid-but-missing
+   * branch is a normal `{exists:false}` result, not an error.
    */
   checkBranchExists: protectedProcedure
     .input(
