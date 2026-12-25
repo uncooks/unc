@@ -8,7 +8,7 @@ import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { getColumns, and, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
-import { agents, taskEffects, tasks, taskStates, validations, events } from "@/server/db/schema";
+import { agents, taskEffects, tasks, taskStates, validations } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import {
@@ -18,6 +18,7 @@ import {
   stableTaskEffectOriginKey,
 } from "@/server/task-state/effects/arm";
 import type { TaskEffectRow } from "@/server/task-state/effects/claim";
+import { exactStoppedProcessEvidence } from "@/server/task-state/effects/stop-journal";
 import type { EffectHandlerResult } from "@/server/task-state/effects/routing";
 import {
   dbRepairPayloadSchema,
@@ -34,6 +35,11 @@ import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 export const MANUAL_REPLACEMENT_PREFIX = "manual_replacement:";
 export const manualReplacementReason = (effectId: string): string =>
   `${MANUAL_REPLACEMENT_PREFIX}${effectId}`;
+/** The replacement stop an agent's `stopReason` names, or null for any other reason. */
+export const manualReplacementStopId = (stopReason: string | null): string | null =>
+  stopReason?.startsWith(MANUAL_REPLACEMENT_PREFIX)
+    ? stopReason.slice(MANUAL_REPLACEMENT_PREFIX.length)
+    : null;
 
 const VALIDATOR_RESTART_LOSS_PREFIX = "validator_restart_loss:";
 export const validatorLossOriginKey = (ownerId: string) =>
@@ -252,114 +258,99 @@ export async function armManualAgentReplacement(
   return intent.id;
 }
 
-/** ACK or exact exit proof commits a database-only continuation before any replacement work. */
+/** The lease of a stop the runtime acknowledged, or exit and absence facts in the journal. */
+type ManualReplacementStopProof = { leaseToken: string } | "journal";
+
+/** Proof of the stopped process commits a database-only continuation before any replacement work. */
 export async function confirmManualAgentReplacementStop(
   db: AppDb,
   stop: TaskEffectRow,
-  proof: { leaseToken: string } | { exitEventId: string },
+  proof: ManualReplacementStopProof,
 ): Promise<string | null> {
   const boundary = productionTaskEntityMutationBoundary(db);
   return boundary.settle(
     db.transaction((tx) =>
       boundary.mutateInTransaction(tx, stop.taskId, async (ownerTx) => {
-        const value = await confirm(ownerTx);
+        const value = await confirmManualAgentReplacementStopInTransaction(ownerTx, stop, proof);
         return { value, sources: value === null ? [] : ["task_effects"] };
       }),
     ),
     [stop.taskId],
   );
+}
 
-  async function confirm(tx: Tx): Promise<string | null> {
-    await tx
-      .select({ id: tasks.id })
-      .from(tasks)
-      .where(eq(tasks.id, stop.taskId))
-      .for(TASK_ROW_LOCK);
-    const [state] = await tx
-      .select()
-      .from(taskStates)
-      .where(eq(taskStates.taskId, stop.taskId))
-      .for("update");
-    const [agent] = await tx
-      .select()
-      .from(agents)
-      .where(and(eq(agents.id, Number(stop.agentId)), eq(agents.taskId, stop.taskId)))
-      .for("update");
-    const [owned] = await tx
-      .select()
-      .from(taskEffects)
-      .where(eq(taskEffects.id, stop.id))
-      .for("update");
-    if (
-      !state ||
-      !agent ||
-      !owned ||
-      owned.state === "dead" ||
-      agent.runtimeId !== stop.runtimeId ||
-      agent.executionGeneration !== stop.executionGeneration ||
-      agent.turnIncarnationId !== stop.spawnIncarnationId ||
-      agent.stopReason !== manualReplacementReason(stop.id)
-    )
-      return null;
-    if (
-      "leaseToken" in proof &&
-      (owned.state !== "leased" || owned.leaseToken !== proof.leaseToken)
-    )
-      return null;
-    if ("exitEventId" in proof) {
-      const [exit] = await tx
-        .select()
-        .from(events)
-        .where(
-          and(
-            eq(events.id, proof.exitEventId),
-            eq(events.taskId, stop.taskId),
-            eq(events.eventType, "AgentLifecycleExited"),
-            eq(events.lifecycleAgentId, agent.id),
-          ),
-        )
-        .limit(1);
-      if (
-        exit?.payload.type !== "AgentLifecycleExited" ||
-        exit.payload.streamObsoleteReason !== undefined ||
-        exit.payload.runtimeId !== stop.runtimeId ||
-        exit.payload.executionGeneration !== stop.executionGeneration ||
-        exit.payload.spawnIncarnationId !== stop.spawnIncarnationId
-      )
-        return null;
-    }
-    const repairKey = manualReplacementReason(stop.id);
-    const rows = await armOriginKeyEffects(
-      tx,
+/**
+ * Confirm one replacement stop inside the caller's entity boundary, which
+ * declares `task_effects` when this returns the continuation id.
+ */
+export async function confirmManualAgentReplacementStopInTransaction(
+  tx: Tx,
+  stop: Pick<TaskEffectRow, "id" | "taskId" | "agentId">,
+  proof: ManualReplacementStopProof,
+): Promise<string | null> {
+  await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, stop.taskId)).for(TASK_ROW_LOCK);
+  const [state] = await tx
+    .select()
+    .from(taskStates)
+    .where(eq(taskStates.taskId, stop.taskId))
+    .for("update");
+  const [agent] = await tx
+    .select()
+    .from(agents)
+    .where(and(eq(agents.id, Number(stop.agentId)), eq(agents.taskId, stop.taskId)))
+    .for("update");
+  const [owned] = await tx
+    .select()
+    .from(taskEffects)
+    .where(eq(taskEffects.id, stop.id))
+    .for("update");
+  if (
+    !state ||
+    !agent ||
+    !owned ||
+    owned.state === "dead" ||
+    agent.runtimeId !== owned.runtimeId ||
+    agent.executionGeneration !== owned.executionGeneration ||
+    agent.turnIncarnationId !== owned.spawnIncarnationId ||
+    agent.stopReason !== manualReplacementReason(stop.id)
+  )
+    return null;
+  const proved =
+    proof === "journal"
+      ? await exactStoppedProcessEvidence(tx, agent, owned)
+      : owned.state === "leased" && owned.leaseToken === proof.leaseToken;
+  if (!proved) return null;
+  const repairKey = manualReplacementReason(stop.id);
+  const rows = await armOriginKeyEffects(
+    tx,
+    {
+      taskId: stop.taskId,
+      originCycle: state.cycle,
+      originKey: stableTaskEffectOriginKey("manual_replacement", stop.id),
+    },
+    preallocateEffectIntents([
       {
-        taskId: stop.taskId,
-        originCycle: state.cycle,
-        originKey: stableTaskEffectOriginKey("manual_replacement", stop.id),
+        kind: "db_repair",
+        target: String(agent.id),
+        payload: { repairKey },
       },
-      preallocateEffectIntents([
-        {
-          kind: "db_repair",
-          target: String(agent.id),
-          payload: { repairKey },
-        },
-      ]),
-    );
-    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Confirmation runs inside the inline entity boundary above with task_effects declared.
-    await tx
-      .update(taskEffects)
-      .set({
-        state: "succeeded",
-        attemptState: "acked",
-        leaseToken: null,
-        leaseExpiresAt: null,
-        ambiguousAt: null,
-        ambiguityDetail: null,
-        lastError: null,
-        updatedAt: dbNow(),
-      })
-      .where(eq(taskEffects.id, stop.id));
-    return rows[0]?.id ?? null;
-  }
+    ]),
+  );
+  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Every caller runs this inside an entity boundary that declares task_effects.
+  await tx
+    .update(taskEffects)
+    .set({
+      state: "succeeded",
+      attemptState: "acked",
+      leaseToken: null,
+      leaseExpiresAt: null,
+      ambiguousAt: null,
+      ambiguityDetail: null,
+      lastError: null,
+      updatedAt: dbNow(),
+    })
+    .where(eq(taskEffects.id, stop.id));
+  return rows[0]?.id ?? null;
 }
 
 class ConversationRolloverPendingError extends Error {}

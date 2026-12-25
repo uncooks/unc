@@ -34,8 +34,10 @@ import { completePresentedArtifact } from "@/server/engine/presented-artifact";
 import {
   armValidatorRestartLoss,
   confirmManualAgentReplacementStop,
+  confirmManualAgentReplacementStopInTransaction,
   dispatchValidatorRestartLoss,
   findRetirementLossWitness,
+  manualReplacementStopId,
   validatorLossOriginKey,
 } from "@/server/engine/manual-agent-replacement";
 import { describeAgentErrorState } from "@/lib/agent-error-copy";
@@ -56,6 +58,7 @@ import { markTaskOwnerAcquisition } from "@/server/task-state/entry-lock-order";
 import { acquireGoalChildEntry } from "@/server/engine/goal-child-entry";
 import { confirmValidatorRecycleStop } from "@/server/task-state/effects/validator-recycle-confirmation";
 import type { LockedLifecycleTaskPrefix } from "@/server/lifecycle/owner-locks";
+import type { TaskEntityMutationCommit } from "@/server/task-state/entity-mutation";
 import { seedTaskOwnerForPublication } from "@/server/task-state/entity-publication";
 import {
   lockLifecycleTaskPrefix,
@@ -1076,7 +1079,7 @@ export async function runRuntimeAgentExitFollowup(
       await failRunningValidationsForAgent(db, payload.agentId, payload.executionGeneration);
     for (const stop of manualReplacementStops) {
       const [effect] = await db.select().from(taskEffects).where(eq(taskEffects.id, stop.id));
-      if (effect) await confirmManualAgentReplacementStop(db, effect, { exitEventId: event.id });
+      if (effect) await confirmManualAgentReplacementStop(db, effect, "journal");
     }
     const breakerStop = isBreakerStop(facts);
     if (coordinatorLossApplies(facts, breakerStop)) {
@@ -4328,7 +4331,8 @@ async function handleRuntimeSignalCore(
           .where(eq(agents.id, payload.agentId))
           .limit(1);
         if (!subject) return;
-        const { lifecycle, resumeEvent } = await runAdmittedSignalTransaction(async (tx) => {
+        const boundary = productionTaskEntityMutationBoundary(getDb());
+        const committed = await runAdmittedSignalTransaction(async (tx) => {
           await authority.assertHeld(tx);
           const lifecycle = await appendRuntimeAgentLifecycle(tx, {
             taskId: subject.taskId,
@@ -4343,8 +4347,8 @@ async function handleRuntimeSignalCore(
           });
           if (payload.type === "AgentLifecycleExited")
             await settleRuntimeStopsFromExit(tx, lifecycle.event);
-          let idleRestSettled = false;
           let resumeEvent: typeof events.$inferSelect | undefined;
+          let replacement: TaskEntityMutationCommit<string | null> | undefined;
           if (payload.type === "AgentLifecycleExited" && reason === "sequence_superseded") {
             const [owner] = await tx
               .select()
@@ -4354,21 +4358,39 @@ async function handleRuntimeSignalCore(
             if (
               owner?.state === "unknown" &&
               owner.pid === null &&
-              isReversibleIdleRest(owner) &&
               owner.runtimeId === payload.runtimeId &&
               owner.executionGeneration === payload.executionGeneration &&
               owner.turnIncarnationId === payload.spawnIncarnationId
             ) {
-              idleRestSettled = await settleIdleRestStopFromExit(tx, owner);
-              if (idleRestSettled)
+              if (isReversibleIdleRest(owner) && (await settleIdleRestStopFromExit(tx, owner)))
                 resumeEvent = (await recoverIdleRestInterruptedTurn(tx, owner))?.event;
+              const replacementStopId = manualReplacementStopId(owner.stopReason);
+              if (replacementStopId !== null)
+                replacement = await boundary.mutateInTransaction(
+                  tx,
+                  owner.taskId,
+                  async (ownerTx) => {
+                    const value = await confirmManualAgentReplacementStopInTransaction(
+                      ownerTx,
+                      { id: replacementStopId, taskId: owner.taskId, agentId: String(owner.id) },
+                      "journal",
+                    );
+                    return { value, sources: value === null ? [] : ["task_effects"] };
+                  },
+                );
+              // The exit can release input that this process still held.
+              await requestDispatch(tx, runtimeId);
             }
           }
-          if (idleRestSettled) await requestDispatch(tx, runtimeId);
-          return { lifecycle, idleRestSettled, resumeEvent };
+          return { lifecycle, resumeEvent, replacement };
         });
-        await publishLifecycleAfterCommit([lifecycle.publicationIntent], authority);
-        if (resumeEvent) await publishEventAfterCommit(resumeEvent);
+        await publishLifecycleAfterCommit([committed.lifecycle.publicationIntent], authority);
+        if (committed.resumeEvent) await publishEventAfterCommit(committed.resumeEvent);
+        const { replacement } = committed;
+        if (replacement)
+          await runRuntimeEffect(async () => {
+            await boundary.settle(Promise.resolve(replacement), [subject.taskId]);
+          });
       };
       const confirmSupersededTargetCheckout = async (reason: string) => {
         if (
