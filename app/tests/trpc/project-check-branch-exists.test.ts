@@ -1,19 +1,17 @@
 import * as providerModule from "@/server/git/provider";
-import { sql } from "drizzle-orm";
 import * as credentials from "@/server/git/remote-credentials";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import { useFakeContentionClock, LOCK_TIMEOUT_POLICY_ATTEMPTS } from "../helpers/contention-clock";
 import { sealTestSecret } from "../helpers/secrets";
 /**
- * Tests for `project.checkBranchExists` — the tRPC endpoint backing custom
- * base-branch validation in the task-setup UI (and startTask's server-side
- * guard). The git-layer `checkBranchExists()` itself is unit-tested in
- * tests/git/check-branch-exists.test.ts; here we cover the router's own
- * wiring: ownership enforcement and GitProviderError → BAD_REQUEST mapping
- * (via the shared `rethrowListFilesError`, mirroring `listRepoFiles`).
- * The scoped branch-policy cases run through the real provider wrapper and
- * credential resolution, answering from the GitHub branch-policy corpus the
- * runtime adapter is proven against.
+ * Tests for `project.checkBranchExists`, which loop settings use to validate a
+ * typed base branch before saving, and for the branch policy that guards
+ * creating a missing base. The first group covers the router's own wiring:
+ * ownership enforcement and GitProviderError → BAD_REQUEST mapping (via the
+ * shared `rethrowListFilesError`, mirroring `listRepoFiles`). The branch-policy
+ * cases run through the real provider wrapper and credential resolution,
+ * answering from the GitHub branch-policy corpus the runtime adapter is proven
+ * against.
  */
 import {
   afterAll,
@@ -27,17 +25,17 @@ import {
   type MockInstance,
 } from "vitest";
 import { readFileSync } from "node:fs";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { getAuth } from "@/server/auth/auth";
 import { createTRPCContext } from "@/server/trpc/context";
-import { createTRPCClient, httpLink } from "@trpc/client";
-import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
-import superjson from "superjson";
 import { appRouter } from "@/server/trpc/router";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { attachFixtureRepository, signUpAndCreateOrganization } from "../helpers/fixtures";
-import { GitProviderError } from "@/server/git/errors";
+import { GitProviderError, SignedCommitsRequiredError } from "@/server/git/errors";
+import { settleSelectedMissingBranchPolicy } from "@/server/git/remote-branch-rules";
+import { RuntimeRequiredError } from "@/server/git/runtime-required";
+import { readTaskRepositoryIdentity } from "@/server/git/task-repository";
 import {
   accountIntegrationProjects,
   accountIntegrations,
@@ -52,7 +50,6 @@ import {
   type InstallationToken,
   type InstallationTokenOptions,
 } from "@/server/git/github-app/client";
-import { signedCommitsBaseMessage } from "@/lib/connection-label";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import { must } from "../helpers/assert";
 import { getForgeTokenMinter, type ForgeTokenMinter } from "@/server/git/forge-token-minter";
@@ -385,8 +382,8 @@ const OLD = [...REPOSITORY_BOUND_PROVISION_CAPABILITIES];
  * project's default A, with B readable through one GitHub App installation
  * or one account PAT, and one connected runtime answering corpus outputs.
  */
-async function scopedFixture(db: TestDb, authority: Authority, opts: { gitlab?: true } = {}) {
-  const handle = `scoped-${ulid().slice(-10).toLowerCase()}`;
+async function policyFixture(db: TestDb, authority: Authority, opts: { gitlab?: true } = {}) {
+  const handle = `policy-${ulid().slice(-10).toLowerCase()}`;
   const auth = await getAuth();
   const {
     headers,
@@ -407,7 +404,7 @@ async function scopedFixture(db: TestDb, authority: Authority, opts: { gitlab?: 
   });
   const host = opts.gitlab ? "https://gitlab.com" : "https://github.com";
   const forgeRepoId = authority === "installation" ? "18" : "29";
-  const [a, b] = await db.transaction(async (tx) => [
+  const [, b] = await db.transaction(async (tx) => [
     await insertProjectRemote(tx, {
       accountId,
       projectId,
@@ -522,7 +519,7 @@ async function scopedFixture(db: TestDb, authority: Authority, opts: { gitlab?: 
       deliveryCode: "required",
       resultRequirement: "required",
     }),
-    commandId: `test:scoped:${taskId}`,
+    commandId: `test:policy:${taskId}`,
     ingress: "browser",
     receipt: { scope: "project", scopeId: projectId },
   });
@@ -578,40 +575,22 @@ async function scopedFixture(db: TestDb, authority: Authority, opts: { gitlab?: 
     runtime.flagged = () => corpusAnswer(name, authority, token);
   };
 
-  const read = async (
-    policyEvidence?: "missing" | "recheck",
-    branch = "feat/x-y",
-    draft?: { deliverable: "code"; remoteId: string; baseBranch: string },
-  ) => {
-    const { cardChangeSeq } = await caller.task.repositorySetup({ projectId, taskId });
-    return caller.project.checkBranchExists({
-      projectId,
-      branch,
-      scope: {
-        taskId,
-        expectedCardChangeSeq: cardChangeSeq,
-        remoteId: b.id,
-        ...(draft ? { draft } : {}),
-      },
-      ...(policyEvidence ? { policyEvidence } : {}),
-    });
+  /** The guard before creating the goal's missing base, with its real provider. */
+  const settle = async () => {
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId));
+    const selected = await readTaskRepositoryIdentity(db, must(task, "goal"));
+    const target = await credentials.createSelectedBranchProvider(db, selected);
+    return settleSelectedMissingBranchPolicy(db, target, selected.baseBranch);
   };
-  return {
-    accountId,
-    projectId,
-    userId,
-    taskId,
-    a,
-    b,
-    forgeRepoId,
-    ctx,
-    caller,
-    runtime,
-    serve,
-    read,
-    connect,
-    runtimeId,
+  /** The signing rule recorded for that base. */
+  const stored = async () => {
+    const [row] = await db
+      .select({ required: projectBranchRules.requiresSignedCommits })
+      .from(projectBranchRules)
+      .where(and(eq(projectBranchRules.remoteId, b.id), eq(projectBranchRules.branch, "feat/x-y")));
+    return row?.required ?? null;
   };
+  return { accountId, projectId, b, forgeRepoId, caller, runtime, serve, settle, stored, connect };
 }
 
 /** A token granting exactly what the mint asked for. */
@@ -643,7 +622,7 @@ function sentShape(runtime: FakeRuntime) {
   );
 }
 
-describe("project.checkBranchExists scoped branch policy", () => {
+describe("branch policy through the real provider", () => {
   let db: TestDb;
   let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
   let mint: MockInstance<ForgeTokenMinter["mintInstallationToken"]>;
@@ -663,73 +642,53 @@ describe("project.checkBranchExists scoped branch policy", () => {
     mint.mockRestore();
   });
 
-  const MISSING = {
-    exists: false,
-    requiresSignedCommits: null,
-    signingRuleObserved: false,
-  } as const;
   const rulesMint = { metadata: "read", administration: "read" };
-  const checkMint = { contents: "read", metadata: "read" };
   const mintedPermissions = () => mint.mock.calls.map(([, options]) => options?.permissions);
+  const TRANSIENT = {
+    errorClass: "transient",
+    message: "The branch's signing policy could not be confirmed yet.",
+  };
 
   it.each(["installation", "account"] as const)(
-    "reads a missing branch's policy for a %s remote only when asked, after the ordinary reads",
+    "lets a missing base be created once no signing rule covers it, with %s access",
     async (authority) => {
-      const f = await scopedFixture(db, authority);
-      const id = f.forgeRepoId;
-      const ordinary = { type: "branch_rules", branch: "feat/x-y", expectedRepositoryId: id };
-      const check = { type: "checkBranch", branch: "feat/x-y", expectedRepositoryId: id };
-      // A reopened saved missing base, no consent: the ordinary reads only.
-      await expect(f.read()).resolves.toEqual({
-        ...MISSING,
-        remoteId: f.b.id,
-        baseBranch: "feat/x-y",
-      });
-      expect(sentShape(f.runtime)).toEqual([{ ...ordinary, flagged: null }, check]);
-      expect(mintedPermissions()).toEqual(
-        authority === "installation" ? [rulesMint, checkMint] : [],
-      );
-
+      const f = await policyFixture(db, authority);
+      const read = {
+        type: "branch_rules",
+        branch: "feat/x-y",
+        expectedRepositoryId: f.forgeRepoId,
+      };
       for (const name of ["no_rules", "unrelated_literal_signing"]) {
+        await db.delete(projectBranchRules).where(eq(projectBranchRules.remoteId, f.b.id));
         f.serve(name);
         f.runtime.sent = [];
         mint.mockClear();
-        await expect(f.read("missing"), name).resolves.toEqual({
-          exists: false,
-          remoteId: f.b.id,
-          baseBranch: "feat/x-y",
-          requiresSignedCommits: false,
-          signingRuleObserved: true,
-        });
+        await expect(f.settle(), name).resolves.toBeUndefined();
         expect(sentShape(f.runtime), name).toEqual([
-          { ...ordinary, flagged: null },
-          check,
-          { ...ordinary, flagged: authority },
+          { ...read, flagged: null },
+          { ...read, flagged: authority },
         ]);
         expect(mintedPermissions(), name).toEqual(
-          authority === "installation" ? [rulesMint, checkMint, rulesMint] : [],
+          authority === "installation" ? [rulesMint, rulesMint] : [],
         );
+        expect(await f.stored(), name).toBe(false);
       }
     },
   );
 
   it.each(["installation", "account"] as const)(
-    "refuses a missing branch a signing rule would cover, for a %s remote",
+    "refuses to create a missing base a signing rule would cover, with %s access",
     async (authority) => {
-      const f = await scopedFixture(db, authority);
-      const signing = { code: "BAD_REQUEST", message: signedCommitsBaseMessage("feat/x-y") };
+      const f = await policyFixture(db, authority);
       f.serve("applicable_literal_signing");
-      await expect(f.read("missing")).rejects.toMatchObject(signing);
-      expect(sentShape(f.runtime).map((op) => op.type)).toEqual([
-        "branch_rules",
-        "checkBranch",
-        "branch_rules",
-      ]);
+      await expect(f.settle()).rejects.toBeInstanceOf(SignedCommitsRequiredError);
+      expect(f.runtime.sent.map((op) => op.type)).toEqual(["branch_rules", "branch_rules"]);
+      expect(await f.stored()).toBe(true);
 
       // A ruleset answers in the ordinary read: nothing more is sent.
       f.serve("ruleset_signing");
       f.runtime.sent = [];
-      await expect(f.read("missing")).rejects.toMatchObject(signing);
+      await expect(f.settle()).rejects.toBeInstanceOf(SignedCommitsRequiredError);
       expect(sentShape(f.runtime)).toEqual([
         {
           type: "branch_rules",
@@ -738,31 +697,14 @@ describe("project.checkBranchExists scoped branch policy", () => {
           flagged: null,
         },
       ]);
-
-      // A signing rule retained for the exact branch wins over an undecided read.
-      f.serve("no_rules");
-      f.runtime.sent = [];
-      await db.insert(projectBranchRules).values({
-        projectId: f.projectId,
-        remoteId: f.b.id,
-        repoUrl: sql`(select repo_url from project_git_remotes where id=${f.b.id})`,
-        gitProvider: sql`(select git_provider from project_git_remotes where id=${f.b.id})`,
-        branch: "feat/x-y",
-        requiresSignedCommits: true,
-        checkedAt: new Date(),
-      });
-      await expect(f.read("missing")).rejects.toMatchObject(signing);
-      await expect(f.read()).rejects.toMatchObject(signing);
-      expect(sentShape(f.runtime).map((op) => op.type)).toEqual(["branch_rules", "branch_rules"]);
     },
   );
 
   it.each(["installation", "account"] as const)(
-    "answers an undecided policy for a %s remote as not observed, with no error",
+    "creates nothing while the policy is undecided, with %s access",
     async (authority) => {
-      const f = await scopedFixture(db, authority);
+      const f = await policyFixture(db, authority);
       const token = AUTHORITY_TOKEN[authority];
-      const undecided = { ...MISSING, remoteId: f.b.id, baseBranch: "feat/x-y" };
       const flaggedSent = () =>
         f.runtime.sent.filter((op) => op.type === "branch_rules" && op.branchPolicyEvidence).length;
       for (const name of [
@@ -779,7 +721,7 @@ describe("project.checkBranchExists scoped branch policy", () => {
       ]) {
         f.serve(name);
         f.runtime.sent = [];
-        await expect(f.read("missing"), name).resolves.toEqual(undecided);
+        await expect(f.settle(), name).rejects.toMatchObject(TRANSIENT);
         expect(flaggedSent(), name).toBe(1);
       }
 
@@ -791,7 +733,7 @@ describe("project.checkBranchExists scoped branch policy", () => {
       f.serve("no_rules");
       for (const refused of refusals) {
         f.runtime.flagged = () => corpusAnswer("no_rules", authority, refused);
-        await expect(f.read("missing"), refused).resolves.toEqual(undecided);
+        await expect(f.settle(), refused).rejects.toMatchObject(TRANSIENT);
       }
 
       // A held flagged reply that ends in a deadline error.
@@ -802,27 +744,27 @@ describe("project.checkBranchExists scoped branch policy", () => {
         dispatched.resolve(undefined);
         return held.promise;
       };
-      const pending = f.read("missing");
+      const pending = f.settle();
       await dispatched.promise;
       held.resolve(corpusAnswer("held_ruleset", authority, token));
-      await expect(pending).resolves.toEqual(undecided);
+      await expect(pending).rejects.toMatchObject(TRANSIENT);
 
       // Selected capable, but the socket that takes the flagged command is older.
       f.serve("no_rules");
       f.runtime.refuseFlagged = true;
       f.runtime.sent = [];
       vi.mocked(sendRuntimeCommand).mockClear();
-      await expect(f.read("missing")).resolves.toEqual(undecided);
+      await expect(f.settle()).rejects.toBeInstanceOf(RuntimeRequiredError);
       // The flagged command reached the send path; the older socket refused it.
-      expect(sendRuntimeCommand).toHaveBeenCalledTimes(3);
-      expect(f.runtime.sent.map((op) => op.type)).toEqual(["branch_rules", "checkBranch"]);
+      expect(sendRuntimeCommand).toHaveBeenCalledTimes(2);
+      expect(sentShape(f.runtime).map((op) => op.flagged)).toEqual([null]);
       f.runtime.refuseFlagged = false;
 
       // Only an older runtime: no flagged command at all.
       await f.connect(OLD);
       f.runtime.sent = [];
-      await expect(f.read("missing")).resolves.toEqual(undecided);
-      expect(f.runtime.sent.map((op) => op.type)).toEqual(["branch_rules", "checkBranch"]);
+      await expect(f.settle()).rejects.toBeInstanceOf(RuntimeRequiredError);
+      expect(sentShape(f.runtime).map((op) => op.flagged)).toEqual([null]);
       await f.connect(CAPABLE);
 
       if (authority === "installation") {
@@ -837,61 +779,40 @@ describe("project.checkBranchExists scoped branch policy", () => {
           permissions: { contents: "write", metadata: "read" },
         });
         try {
-          mint.mockImplementation((_id, options) =>
-            options?.permissions && "administration" in options.permissions
-              ? Promise.reject(new GithubAppApiError("installation token", 422))
-              : Promise.resolve(installationToken(options)),
-          );
+          mint.mockRejectedValue(new GithubAppApiError("installation token", 422));
           f.runtime.sent = [];
           mint.mockClear();
-          await expect(f.read("missing")).resolves.toEqual(undecided);
-          expect(f.runtime.sent.map((op) => op.type)).toEqual(["checkBranch"]);
-          expect(mintedPermissions()).toEqual([rulesMint, checkMint, rulesMint]);
+          await expect(f.settle()).rejects.toMatchObject(TRANSIENT);
+          expect(f.runtime.sent).toEqual([]);
+          expect(mintedPermissions()).toEqual([rulesMint, rulesMint]);
         } finally {
           installation.mockRestore();
         }
       }
+      expect(await f.stored()).toBeNull();
     },
   );
 
   it.each(["installation", "account"] as const)(
-    "refuses consented evidence for a %s remote that lost coverage, names another repository, or rejects the credential",
+    "creates nothing for a remote that lost coverage, names another repository, or rejects the credential, with %s access",
     async (authority) => {
-      const f = await scopedFixture(db, authority);
+      const f = await policyFixture(db, authority);
       const token = AUTHORITY_TOKEN[authority];
-      const { cardChangeSeq } = await f.caller.task.repositorySetup({
-        projectId: f.projectId,
-        taskId: f.taskId,
-      });
-      await f.caller.task.update({
-        projectId: f.projectId,
-        taskId: f.taskId,
-        expectedCardChangeSeq: cardChangeSeq,
-        goalBaseProvision: { remoteId: f.b.id, branch: "feat/x-y", sourceRef: "develop" },
-      });
-      expect(
-        (await f.caller.task.repositorySetup({ projectId: f.projectId, taskId: f.taskId }))
-          .baseProvision,
-      ).toMatchObject({ branch: "feat/x-y", sourceRef: "develop" });
-
-      // The covering credential is removed while the existence check is out.
+      // The covering credential is removed while the evidence read is out.
       const [integration] = await db
         .select()
         .from(accountIntegrations)
         .where(eq(accountIntegrations.accountId, f.accountId));
       if (!integration) throw new Error("Expected B's credential");
-      f.runtime.check = async () => {
+      f.runtime.flagged = async () => {
         await db
           .update(accountIntegrations)
           .set({ coverage: [] })
           .where(eq(accountIntegrations.id, integration.id));
-        return { ok: true, value: { exists: false } };
+        return corpusAnswer("no_rules", authority, token);
       };
-      await expect(f.read("missing")).rejects.toMatchObject({
-        code: "BAD_REQUEST",
-        message: CONNECTION_CHANGED_MESSAGE,
-      });
-      expect(f.runtime.sent.map((op) => op.type)).toEqual(["branch_rules", "checkBranch"]);
+      await expect(f.settle()).rejects.toThrow(CONNECTION_CHANGED_MESSAGE);
+      expect(await f.stored()).toBeNull();
 
       // Coverage restored: the same read decides.
       await db
@@ -899,131 +820,39 @@ describe("project.checkBranchExists scoped branch policy", () => {
         .set({ coverage: integration.coverage })
         .where(eq(accountIntegrations.id, integration.id));
       f.serve("no_rules");
-      await expect(f.read("missing")).resolves.toEqual({
-        exists: false,
-        remoteId: f.b.id,
-        baseBranch: "feat/x-y",
-        requiresSignedCommits: false,
-        signingRuleObserved: true,
-      });
+      await expect(f.settle()).resolves.toBeUndefined();
 
-      f.serve("inventory_other_repository");
-      f.runtime.ordinary = () => corpusAnswer("no_rules", null, token);
-      await expect(f.read("missing")).rejects.toMatchObject({
-        code: "BAD_REQUEST",
-        message: "GitHub check the branch failed (repository_identity_mismatch)",
-      });
+      for (const [name, errorClass] of [
+        ["inventory_other_repository", "repository_identity_mismatch"],
+        ["credential_rejected", "unauthorized"],
+      ] as const) {
+        f.serve(name);
+        f.runtime.ordinary = () => corpusAnswer("no_rules", null, token);
+        await expect(f.settle(), name).rejects.toMatchObject({ errorClass });
+      }
 
-      f.serve("credential_rejected");
-      f.runtime.ordinary = () => corpusAnswer("no_rules", null, token);
-      await expect(f.read("missing")).rejects.toMatchObject({
-        code: "BAD_REQUEST",
-        message: "GitHub check the branch failed (unauthorized)",
+      // One rules endpoint requires signatures while the other rejects the
+      // credential: the rule is recorded and the credential is the error.
+      f.runtime.ordinary = () => ({
+        ok: true,
+        value: { requiresSignedCommits: true, credentialRejected: true },
       });
+      await expect(f.settle()).rejects.toMatchObject({ errorClass: "unauthorized" });
+      expect(await f.stored()).toBe(true);
     },
   );
 
-  it("sends no third command for a typed branch that exists", async () => {
-    const f = await scopedFixture(db, "installation");
-    await db.update(tasks).set({ baseBranch: "develop" }).where(eq(tasks.id, f.taskId));
-    f.runtime.check = () => ({ ok: true, value: { exists: true } });
-    await expect(f.read("missing", "develop")).resolves.toEqual({
-      exists: true,
-      remoteId: f.b.id,
-      baseBranch: "develop",
-      requiresSignedCommits: null,
-      signingRuleObserved: false,
-    });
-    expect(sentShape(f.runtime)).toEqual([
-      { type: "branch_rules", branch: "develop", expectedRepositoryId: "18", flagged: null },
-      { type: "checkBranch", branch: "develop", expectedRepositoryId: "18" },
-    ]);
-  });
-
-  it("ignores the policy request for a draft, an observed rule, and GitLab", async () => {
-    const f = await scopedFixture(db, "installation");
-    const draft = { deliverable: "code" as const, remoteId: f.b.id, baseBranch: "feat/x-y" };
-    await expect(f.read("missing", "feat/x-y", draft)).resolves.toEqual({
-      ...MISSING,
-      remoteId: f.b.id,
-      baseBranch: "feat/x-y",
-    });
-    f.runtime.ordinary = () => ({ ok: true, value: { requiresSignedCommits: false } });
-    await expect(f.read("missing")).resolves.toEqual({
-      exists: false,
-      remoteId: f.b.id,
-      baseBranch: "feat/x-y",
-      requiresSignedCommits: false,
-      signingRuleObserved: true,
-    });
-    expect(f.runtime.sent.map((op) => op.type)).toEqual([
-      "branch_rules",
-      "checkBranch",
-      "branch_rules",
-      "checkBranch",
-    ]);
-
-    const gitlab = await scopedFixture(db, "account", { gitlab: true });
-    gitlab.runtime.ordinary = () => ({ ok: true, value: { requiresSignedCommits: null } });
-    await expect(gitlab.read("missing")).resolves.toEqual({
-      ...MISSING,
-      remoteId: gitlab.b.id,
-      baseBranch: "feat/x-y",
-    });
-    expect(gitlab.runtime.sent.map((op) => op.type)).toEqual(["branch_rules", "checkBranch"]);
-  });
-
-  it("delivers a mixed rules refusal and veto through HTTP even with readable contents", async () => {
-    const f = await scopedFixture(db, "installation");
-    const client = createTRPCClient<typeof appRouter>({
-      links: [
-        httpLink({
-          url: "http://test.local/trpc",
-          transformer: superjson,
-          fetch: (url, init) =>
-            fetchRequestHandler({
-              endpoint: "/trpc",
-              req: new Request(url, init),
-              router: appRouter,
-              createContext: () => f.ctx,
-            }),
-        }),
-      ],
-    });
-    const { projectId, taskId } = f;
-    const { cardChangeSeq } = await f.caller.task.repositorySetup({ projectId, taskId });
-    const pair = { remoteId: f.b.id, baseBranch: "feat/x-y" };
-    const input = {
-      projectId,
-      branch: pair.baseBranch,
-      scope: { taskId, expectedCardChangeSeq: cardChangeSeq, remoteId: f.b.id },
-    };
-    const read = () => client.project.checkBranchExists.query(input);
-    f.runtime.check = () => ({ ok: true, value: { exists: true } });
-    f.runtime.ordinary = () => ({
-      ok: true,
-      value: { requiresSignedCommits: null, credentialRejected: true },
-    });
-    await expect(f.read("recheck")).rejects.toMatchObject({ code: "BAD_REQUEST" });
-    expect(f.runtime.sent.map((op) => op.type)).toEqual(["checkBranch", "branch_rules"]);
-    f.runtime.ordinary = () => ({
-      ok: true,
-      value: { requiresSignedCommits: true, credentialRejected: true },
-    });
-    await expect(read()).rejects.toMatchObject({
-      data: { code: "BAD_REQUEST", signingVeto: true },
-    });
+  it("asks GitLab for its ordinary rule only", async () => {
+    const f = await policyFixture(db, "account", { gitlab: true });
     f.runtime.ordinary = () => ({ ok: true, value: { requiresSignedCommits: null } });
-    await expect(read()).resolves.toMatchObject({ exists: true });
+    await expect(f.settle()).rejects.toMatchObject(TRANSIENT);
     f.runtime.ordinary = () => ({ ok: true, value: { requiresSignedCommits: false } });
-    await expect(read()).resolves.toMatchObject({
-      requiresSignedCommits: false,
-      signingRuleObserved: true,
-    });
+    await expect(f.settle()).resolves.toBeUndefined();
+    expect(sentShape(f.runtime).map((op) => op.flagged)).toEqual([null, null]);
   });
 
-  it("keeps the unscoped check as it is: a rules refusal is no verdict and no error", async () => {
-    const f = await scopedFixture(db, "installation");
+  it("answers a branch check whose rules read was refused with no verdict and no error", async () => {
+    const f = await policyFixture(db, "installation");
     await db.transaction((tx) =>
       setDefaultProjectRemote(tx, {
         accountId: f.accountId,
@@ -1035,29 +864,21 @@ describe("project.checkBranchExists scoped branch policy", () => {
       ok: false,
       error: { class: "forbidden", message: "Resource not accessible by integration" },
     });
-    for (const policyEvidence of [undefined, "missing"] as const) {
-      const reply = await f.caller.project.checkBranchExists({
-        projectId: f.projectId,
-        branch: "feat/x-y",
-        ...(policyEvidence ? { policyEvidence } : {}),
-      });
-      expect(reply).toStrictEqual({
-        exists: false,
-        remoteId: f.b.id,
-        baseBranch: "feat/x-y",
-        requiresSignedCommits: null,
-      });
-    }
-    expect(f.runtime.sent.map((op) => op.type)).toEqual([
-      "branch_rules",
-      "checkBranch",
-      "branch_rules",
-      "checkBranch",
-    ]);
+    const reply = await f.caller.project.checkBranchExists({
+      projectId: f.projectId,
+      branch: "feat/x-y",
+    });
+    expect(reply).toStrictEqual({
+      exists: false,
+      remoteId: f.b.id,
+      baseBranch: "feat/x-y",
+      requiresSignedCommits: null,
+    });
+    expect(f.runtime.sent.map((op) => op.type)).toEqual(["branch_rules", "checkBranch"]);
   });
 
-  it("keeps a positive unscoped verdict alongside a credential rejection", async () => {
-    const f = await scopedFixture(db, "installation");
+  it("refuses a branch check on a signing rule reported alongside a credential rejection", async () => {
+    const f = await policyFixture(db, "installation");
     await db.transaction((tx) =>
       setDefaultProjectRemote(tx, { accountId: f.accountId, projectId: f.projectId, id: f.b.id }),
     );
@@ -1068,132 +889,5 @@ describe("project.checkBranchExists scoped branch policy", () => {
     await expect(
       f.caller.project.checkBranchExists({ projectId: f.projectId, branch: "feat/x-y" }),
     ).rejects.toThrow(/requires signed commits/);
-  });
-
-  it("decides an ordinary scoped check from the exact branch's rule", async () => {
-    const f = await scopedFixture(db, "installation");
-    const pair = (branch: string) =>
-      db.update(tasks).set({ baseBranch: branch }).where(eq(tasks.id, f.taskId));
-    const REFUSED = {
-      code: "BAD_REQUEST",
-      message: "GitHub returned HTTP 401 for check the branch (unauthorized)",
-    };
-    const deadline = (): ProviderOpResult => ({
-      ok: false,
-      error: { class: "deadline", message: "Provider operation deadline exceeded" },
-    });
-    await db.insert(projectBranchRules).values({
-      projectId: f.projectId,
-      remoteId: f.b.id,
-      repoUrl: sql`(select repo_url from project_git_remotes where id=${f.b.id})`,
-      gitProvider: sql`(select git_provider from project_git_remotes where id=${f.b.id})`,
-      branch: "main",
-      requiresSignedCommits: true,
-      checkedAt: new Date(),
-    });
-
-    // B/main stored signed, the lookup timing out: the stored rule refuses.
-    await pair("main");
-    f.runtime.ordinary = deadline;
-    await expect(f.read(undefined, "main")).rejects.toMatchObject({
-      code: "BAD_REQUEST",
-      message: signedCommitsBaseMessage("main"),
-    });
-    // A refused lookup is an error, not a verdict.
-    f.runtime.ordinary = () => ({
-      ok: false,
-      error: { class: "unauthorized", message: "Bad credentials", httpStatus: 401 },
-    });
-    await expect(f.read(undefined, "main")).rejects.toMatchObject(REFUSED);
-    // A credential refusal earns one fresh attempt; existence is never checked.
-    expect(f.runtime.sent.map((op) => op.type)).toEqual([
-      "branch_rules",
-      "branch_rules",
-      "branch_rules",
-    ]);
-
-    // B/topic is decided by its own rule, never by main's.
-    await pair("topic");
-    f.runtime.ordinary = () => ({ ok: true, value: { requiresSignedCommits: false } });
-    f.runtime.check = () => ({ ok: true, value: { exists: true } });
-    await expect(f.read(undefined, "topic")).resolves.toEqual({
-      exists: true,
-      remoteId: f.b.id,
-      baseBranch: "topic",
-      requiresSignedCommits: false,
-      signingRuleObserved: true,
-    });
-    for (const exists of [true, false]) {
-      f.runtime.ordinary = deadline;
-      f.runtime.check = () => ({ ok: true, value: { exists } });
-      await expect(f.read(undefined, "topic")).resolves.toEqual({
-        exists,
-        remoteId: f.b.id,
-        baseBranch: "topic",
-        requiresSignedCommits: null,
-        signingRuleObserved: false,
-      });
-    }
-
-    // Two overlapping healthy checks, released in reverse: each gets its own
-    // verdict and neither writes a rule.
-    const overlap = async (answers: [ProviderOpResult, ProviderOpResult]) => {
-      const held = [
-        Promise.withResolvers<ProviderOpResult>(),
-        Promise.withResolvers<ProviderOpResult>(),
-      ];
-      const arrived = [Promise.withResolvers<undefined>(), Promise.withResolvers<undefined>()];
-      let next = 0;
-      f.runtime.ordinary = () => {
-        const index = next++;
-        // A refused first read's fresh attempt answers as the first did.
-        if (index > 1) return answers[0];
-        must(arrived[index], "arrival").resolve(undefined);
-        return must(held[index], "held read").promise;
-      };
-      f.runtime.check = () => ({ ok: true, value: { exists: true } });
-      const first = f.read(undefined, "topic");
-      await must(arrived[0], "first").promise;
-      const second = f.read(undefined, "topic");
-      await must(arrived[1], "second").promise;
-      must(held[1], "second").resolve(answers[1]);
-      const secondSettled = await second.then(
-        (value) => ({ value }),
-        (error: Error) => ({ error }),
-      );
-      must(held[0], "first").resolve(answers[0]);
-      const firstSettled = await first.then(
-        (value) => ({ value }),
-        (error: Error) => ({ error }),
-      );
-      return [firstSettled, secondSettled] as const;
-    };
-    const verdict = (requiresSignedCommits: boolean | null) => ({
-      value: {
-        exists: true,
-        remoteId: f.b.id,
-        baseBranch: "topic",
-        requiresSignedCommits,
-        signingRuleObserved: requiresSignedCommits !== null,
-      },
-    });
-    expect(
-      await overlap([
-        { ok: true, value: { requiresSignedCommits: false } },
-        { ok: true, value: { requiresSignedCommits: null } },
-      ]),
-    ).toEqual([verdict(false), verdict(null)]);
-    const [refused, healthy] = await overlap([
-      { ok: false, error: { class: "unauthorized", message: "Bad credentials", httpStatus: 401 } },
-      { ok: true, value: { requiresSignedCommits: false } },
-    ]);
-    expect(refused).toMatchObject({ error: REFUSED });
-    expect(healthy).toEqual(verdict(false));
-    expect(
-      await db
-        .select({ branch: projectBranchRules.branch })
-        .from(projectBranchRules)
-        .where(eq(projectBranchRules.remoteId, f.b.id)),
-    ).toEqual([{ branch: "main" }]);
   });
 });

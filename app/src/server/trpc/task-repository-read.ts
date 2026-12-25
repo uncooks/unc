@@ -60,7 +60,6 @@ async function projectContext(tx: Tx, userId: string, projectId: string) {
       state: remotes.state,
       isDefault: remotes.isDefault,
       repoUrl: remotes.repoUrl,
-      forgeRepoId: remotes.forgeRepoId,
       repositoryConflictRevision: remotes.repositoryConflictRevision,
     })
     .from(remotes)
@@ -188,7 +187,7 @@ async function taskPair(tx: Tx, task: Task, scope: z.infer<typeof repositoryScop
   );
 }
 
-/** Only draft fields select a new target. scope.remoteId and the top-level ref/branch are assertions for task reads. */
+/** Only draft fields select a new target. scope.remoteId and the top-level ref are assertions for task reads. */
 export function editorRepository(
   db: AppDb,
   userId: string,
@@ -234,7 +233,6 @@ export function editorRepository(
         kind: "remote" as const,
         owner: { accountId: project.accountId, projectId, remoteId: remote.id },
         repoUrl: remote.repoUrl,
-        forgeRepoId: remote.forgeRepoId,
         identity: { remoteId: remote.id, baseBranch },
       };
     },

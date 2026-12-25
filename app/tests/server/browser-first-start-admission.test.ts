@@ -1816,54 +1816,6 @@ describe("goal base consent and branch policy", () => {
     }
   });
 
-  it("replies the pair revision the next setup read reports, and null when the pair stays", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const p = await pinnedProject(db, { withB: false });
-      const task = await p.create("regular", "main");
-      const autosave = async (baseBranch: string) => {
-        const { cardChangeSeq } = await p.setup(task);
-        const { repositoryPairRevision } = await p.tasksApi.update({
-          ...p.scope(task),
-          baseBranch,
-          expectedCardChangeSeq: cardChangeSeq,
-        });
-        const next = await p.setup(task);
-        expect(next.baseBranch).toBe(baseBranch);
-        expect(repositoryPairRevision).toBe(next.cardChangeSeq);
-        return next.cardChangeSeq;
-      };
-      const first = await autosave("topic");
-      const second = await autosave("topic-2");
-      expect(second).toBeGreaterThan(first);
-
-      const b = await p.addB();
-      const pairSave = async (remoteId: string, baseBranch: string) => {
-        const { cardChangeSeq } = await p.setup(task);
-        const { repositoryPairRevision } = await p.tasksApi.update({
-          ...p.scope(task),
-          remoteId,
-          baseBranch,
-          expectedCardChangeSeq: cardChangeSeq,
-        });
-        return { repositoryPairRevision, next: await p.setup(task) };
-      };
-      const chosen = await pairSave(b.id, "develop");
-      expect(chosen.next).toMatchObject({ remoteId: b.id, baseBranch: "develop" });
-      expect(chosen.repositoryPairRevision).toBe(chosen.next.cardChangeSeq);
-      expect(chosen.next.cardChangeSeq).toBeGreaterThan(second);
-
-      // The re-save writes the same pair: it stamps a card revision, never a pair one.
-      const resaved = await pairSave(b.id, "develop");
-      expect(resaved.repositoryPairRevision).toBeNull();
-      expect(resaved.next).toMatchObject({ remoteId: b.id, baseBranch: "develop" });
-      const titled = await p.tasksApi.update({ ...p.scope(task), title: "Renamed" });
-      expect(titled.repositoryPairRevision).toBeNull();
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-
   it("refuses consent that no longer matches, is not allowed or names a pair, recording nothing", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -2320,125 +2272,51 @@ describe("goal base consent and branch policy", () => {
     }
   });
 
-  it("clears a retained signing veto only by a Recheck's own observation, and starts whatever the veto says", async () => {
-    const { db, pglite } = await createTestDatabase();
-    let ordinary: boolean | null | Error = null;
-    let evidence: () => Promise<{ requiresSignedCommits: boolean } | null> = () =>
-      Promise.resolve(null);
-    const rules = vi
-      .spyOn(RuntimeGitProvider.prototype, "branchRules")
-      .mockImplementation((branch) => {
-        expect(branch).toBe("topic");
-        return ordinary instanceof Error
-          ? Promise.reject(ordinary)
-          : Promise.resolve({ requiresSignedCommits: ordinary });
-      });
-    const lookup = vi
-      .spyOn(RuntimeGitProvider.prototype, "checkBranch")
-      .mockResolvedValue({ exists: true });
-    const policy = vi
-      .spyOn(RuntimeGitProvider.prototype, "branchPolicyEvidence")
-      .mockImplementation(() => evidence());
-    try {
-      const p = await pinnedProject(db);
-      const b = present(p.b);
-      const ref = { ...p.owned, remoteId: b.id };
-      const signing = 'Branch "topic" requires signed commits';
-      const stored = async () =>
-        (
-          await db
-            .select({ requiresSignedCommits: projectBranchRules.requiresSignedCommits })
+  it.each([true, false])(
+    "starts without reading or changing a recorded signing rule (required: %s)",
+    async (required) => {
+      const { db, pglite } = await createTestDatabase();
+      const rules = vi
+        .spyOn(RuntimeGitProvider.prototype, "branchRules")
+        .mockResolvedValue({ requiresSignedCommits: required });
+      const lookup = vi
+        .spyOn(RuntimeGitProvider.prototype, "checkBranch")
+        .mockResolvedValue({ exists: true });
+      const policy = vi
+        .spyOn(RuntimeGitProvider.prototype, "branchPolicyEvidence")
+        .mockResolvedValue(null);
+      try {
+        const p = await pinnedProject(db);
+        const b = present(p.b);
+        const stored = () =>
+          db
+            .select({
+              requiresSignedCommits: projectBranchRules.requiresSignedCommits,
+              checkedAt: projectBranchRules.checkedAt,
+            })
             .from(projectBranchRules)
             .where(
               and(eq(projectBranchRules.remoteId, b.id), eq(projectBranchRules.branch, "topic")),
-            )
-        )[0]?.requiresSignedCommits;
-      async function retain(value: boolean) {
-        ordinary = value;
-        await refreshRemoteBranchRules(db, ref, "topic");
-        expect(await stored()).toBe(value);
-        ordinary = null;
-      }
-      async function check(task: { id: string }, policyEvidence?: "recheck") {
-        const { cardChangeSeq } = await p.setup(task);
-        return p.projectApi.checkBranchExists({
-          projectId: p.s.projectId,
-          branch: "topic",
-          scope: { taskId: task.id, expectedCardChangeSeq: cardChangeSeq, remoteId: b.id },
-          ...(policyEvidence ? { policyEvidence } : {}),
-        });
-      }
-      // A start neither reads nor changes the recorded rule.
-      async function start(task: { id: string }) {
-        const before = await stored();
+            );
+        await refreshRemoteBranchRules(db, { ...p.owned, remoteId: b.id }, "topic");
+        const recorded = await stored();
+        expect(recorded).toMatchObject([{ requiresSignedCommits: required }]);
         rules.mockClear();
-        lookup.mockClear();
+
+        const task = await p.create("regular", "topic");
         const saved = await p.read(task.id);
         await expect(
           deferredPostCommitWork.run([], () => executeCanonicalFirstStart(db, p.startInput(saved))),
         ).resolves.toMatchObject({ spawned: true });
-        expect(rules).not.toHaveBeenCalled();
-        expect(lookup).not.toHaveBeenCalled();
-        expect(await stored()).toBe(before);
+        for (const read of [rules, lookup, policy]) expect(read).not.toHaveBeenCalled();
+        expect(await stored()).toEqual(recorded);
+      } finally {
+        rules.mockRestore();
+        lookup.mockRestore();
+        policy.mockRestore();
+        vi.unstubAllEnvs();
+        await destroyTestDatabase(pglite);
       }
-      const cleared = { exists: true, requiresSignedCommits: false, signingRuleObserved: true };
-
-      // Retained true, the rule since removed.
-      await retain(true);
-      const recheckedByEvidence = await p.create("regular", "topic");
-      await expect(check(recheckedByEvidence)).rejects.toThrow(signing);
-      evidence = () => Promise.resolve({ requiresSignedCommits: false });
-      await expect(check(recheckedByEvidence, "recheck")).resolves.toMatchObject(cleared);
-      expect(policy).toHaveBeenCalledOnce();
-      expect(await stored()).toBe(false);
-
-      await retain(true);
-      const recheckedByRule = await p.create("regular", "topic");
-      ordinary = false;
-      await expect(check(recheckedByRule, "recheck")).resolves.toMatchObject(cleared);
-      expect(policy).toHaveBeenCalledOnce();
-      expect(await stored()).toBe(false);
-      await start(recheckedByRule);
-
-      await retain(true);
-      for (const undecided of [
-        () => Promise.resolve(null),
-        () => Promise.reject(policyDeadline()),
-      ]) {
-        const task = await p.create("regular", "topic");
-        evidence = undecided;
-        await expect(check(task, "recheck")).rejects.toThrow(signing);
-        expect(await stored()).toBe(true);
-        await start(task);
-      }
-
-      // Retained false, a rule since added.
-      await retain(false);
-      const added = await p.create("regular", "topic");
-      ordinary = true;
-      await expect(check(added)).rejects.toThrow(signing);
-      expect(await stored()).toBe(false);
-      ordinary = policyDeadline();
-      evidence = () => Promise.reject(policyDeadline());
-      await expect(check(added, "recheck")).resolves.toEqual(
-        expect.objectContaining({
-          exists: true,
-          requiresSignedCommits: false,
-          signingRuleObserved: false,
-        }),
-      );
-      expect(await stored()).toBe(false);
-      ordinary = true;
-      await expect(check(added, "recheck")).rejects.toThrow(signing);
-      expect(await stored()).toBe(true);
-      expect(lookup).toHaveBeenCalled();
-      await start(added);
-    } finally {
-      rules.mockRestore();
-      lookup.mockRestore();
-      policy.mockRestore();
-      vi.unstubAllEnvs();
-      await destroyTestDatabase(pglite);
-    }
-  });
+    },
+  );
 });

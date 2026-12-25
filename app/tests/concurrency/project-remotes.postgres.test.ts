@@ -211,7 +211,7 @@ import { socketCheckpoint, startRuntimeWsTestServer } from "../helpers/runtime-w
 
 import * as remoteCredentials from "@/server/git/remote-credentials";
 import {
-  recheckEditorBranchSigningRule,
+  settleSelectedMissingBranchPolicy,
   SIGNING_SETTLEMENT_ATTEMPTS,
 } from "@/server/git/remote-branch-rules";
 import { checkSelectedBaseBranch } from "@/server/engine/runtime-pinning";
@@ -329,7 +329,7 @@ function heldRuleProvider(rejected = false) {
       pushBranch: () => Promise.reject(new Error("A rule check never creates a branch")),
     },
     /** The next read sent to this provider; fails if `caller` settles first. */
-    next(caller?: Promise<object>): Promise<HeldRuleRead> {
+    next(caller?: Promise<object> | Promise<void>): Promise<HeldRuleRead> {
       const queued = arrived.shift();
       const read = queued
         ? Promise.resolve(queued)
@@ -5728,8 +5728,8 @@ describePostgres("project remote storage", () => {
 
   /**
    * Remote A (the default) and B, both covered by one PAT, with B's own
-   * default `main`; tasks pinned to B. A start check and Rechecks of B/topic
-   * through held rule reads.
+   * default `main`; a task pinned to B/topic. Its branch guard and the guard
+   * before creating B/topic run on their own sessions, through held rule reads.
    */
   async function pinnedPairFixture() {
     const { db } = first;
@@ -5789,11 +5789,10 @@ describePostgres("project remote storage", () => {
       const [row] = await db.select().from(tasks).where(eq(tasks.id, id));
       return must(row, "pair task");
     }
-    const ref = { ...owner, remoteId: b.id };
     const branch = "topic";
     const selected = await readTaskRepositoryIdentity(db, await task("regular", branch));
     const starter = await env.session("start");
-    const checker = await env.session("recheck");
+    const creator = await env.session("create");
     const selectBranchProvider = remoteCredentials.createSelectedBranchProvider;
     const rule = and(eq(projectBranchRules.remoteId, b.id), eq(projectBranchRules.branch, branch));
     return {
@@ -5813,12 +5812,18 @@ describePostgres("project remote storage", () => {
         );
         return checkSelectedBaseBranch(starter.db, selected);
       },
-      /** A signing veto's Recheck of the same branch, its reads through `rules`. */
-      recheck(rules: ReturnType<typeof heldRuleProvider>) {
-        vi.spyOn(remoteCredentials, "createRemoteProvider").mockImplementationOnce(() =>
-          Promise.resolve(rules.provider as never),
+      /** The guard before creating the same branch, its reads through `rules`. */
+      create(rules: ReturnType<typeof heldRuleProvider>) {
+        const result = selectBranchProvider(creator.db, selected).then(({ anchor }) =>
+          settleSelectedMissingBranchPolicy(
+            creator.db,
+            { anchor, provider: rules.provider },
+            branch,
+          ),
         );
-        return recheckEditorBranchSigningRule(checker.db, ref, branch);
+        // Settles while a test answers other reads; every caller asserts it.
+        void result.catch(() => undefined);
+        return result;
       },
       async stored() {
         const [row] = await db
@@ -5845,7 +5850,8 @@ describePostgres("project remote storage", () => {
     };
   }
 
-  const clear = { requiresSignedCommits: false, signingRuleObserved: true };
+  /** The creation guard read nothing definitive. */
+  const undecided = { errorClass: "transient" };
 
   it("retains a signing veto when the other rules endpoint rejects Start credentials", async () => {
     const pair = await pinnedPairFixture();
@@ -5868,7 +5874,7 @@ describePostgres("project remote storage", () => {
     }
   });
 
-  it.each(["start", "recheck"] as const)(
+  it.each(["start", "create"] as const)(
     "retries superseded inconclusive %s and stops retryably despite a stored clear",
     async (kind) => {
       const pair = await pinnedPairFixture();
@@ -5880,15 +5886,12 @@ describePostgres("project remote storage", () => {
         for (let i = 0; i < SIGNING_SETTLEMENT_ATTEMPTS; i++) {
           const own = await rules.next(result);
           const other = heldRuleProvider();
-          const newer = pair.recheck(other);
+          const newer = pair.create(other);
           (await other.next(newer)).answer(null);
           (await other.next(newer)).answer(null);
-          await expect(newer).resolves.toEqual({
-            requiresSignedCommits: false,
-            signingRuleObserved: false,
-          });
+          await expect(newer).rejects.toMatchObject(undecided);
           own.answer(null);
-          if (kind === "recheck") (await rules.next(result)).answer(null);
+          if (kind === "create") (await rules.next(result)).answer(null);
         }
         await expect(result).rejects.toMatchObject({ errorClass: "transient" });
         expect((await pair.stored()).required).toBe(false);
@@ -5901,49 +5904,49 @@ describePostgres("project remote storage", () => {
     },
   );
 
-  it("clears a removed signing rule through overlapping Rechecks and starts that re-reserve", async () => {
+  it("clears a removed signing rule through overlapping branch creations and starts that re-reserve", async () => {
     const pair = await pinnedPairFixture();
     try {
-      // Overlapping Rechecks: each superseded one reserves again and clears.
+      // Overlapping creations: each superseded one reserves again and clears.
       await pair.save(true);
       const [r1, r2] = [heldRuleProvider(), heldRuleProvider()];
-      const firstRecheck = pair.recheck(r1);
+      const firstCreate = pair.create(r1);
       const r1Read = await r1.next();
-      const secondRecheck = pair.recheck(r2);
+      const secondCreate = pair.create(r2);
       const r2Read = await r2.next();
       r1Read.answer(false);
-      (await r1.next(firstRecheck)).answer(false);
-      await expect(firstRecheck).resolves.toEqual(clear);
+      (await r1.next(firstCreate)).answer(false);
+      await expect(firstCreate).resolves.toBeUndefined();
       r2Read.answer(false);
-      (await r2.next(secondRecheck)).answer(false);
-      await expect(secondRecheck).resolves.toEqual(clear);
+      (await r2.next(secondCreate)).answer(false);
+      await expect(secondCreate).resolves.toBeUndefined();
       expect([r1.sent(), r2.sent()]).toEqual([2, 2]);
       expect((await pair.stored()).required).toBe(false);
 
-      // A first start superseded by a pending Recheck reserves again, stores
+      // A first start superseded by a pending creation reserves again, stores
       // its own clear and is admitted.
       await pair.save(true);
       const [s1, pending] = [heldRuleProvider(), heldRuleProvider()];
       const start = pair.start(s1);
       const s1Read = await s1.next();
-      const pendingRecheck = pair.recheck(pending);
+      const pendingCreate = pair.create(pending);
       const pendingRead = await pending.next();
       s1Read.answer(false);
       (await s1.next(start)).answer(false);
       await expect(start).resolves.toEqual({ exists: true });
       expect((await pair.stored()).required).toBe(false);
       pendingRead.answer(false);
-      (await pending.next(pendingRecheck)).answer(false);
-      await expect(pendingRecheck).resolves.toEqual(clear);
+      (await pending.next(pendingCreate)).answer(false);
+      await expect(pendingCreate).resolves.toBeUndefined();
 
-      // The same against a Recheck that already settled its clear.
+      // The same against a creation that already settled its clear.
       await pair.save(true);
       const [s2, settled] = [heldRuleProvider(), heldRuleProvider()];
       const afterSettled = pair.start(s2);
       const s2Read = await s2.next();
-      const settledRecheck = pair.recheck(settled);
+      const settledCreate = pair.create(settled);
       (await settled.next()).answer(false);
-      await expect(settledRecheck).resolves.toEqual(clear);
+      await expect(settledCreate).resolves.toBeUndefined();
       s2Read.answer(false);
       (await s2.next(afterSettled)).answer(false);
       await expect(afterSettled).resolves.toEqual({ exists: true });
@@ -5951,19 +5954,19 @@ describePostgres("project remote storage", () => {
       expect((await pair.stored()).required).toBe(false);
 
       // Contention outlasting the bound: every own clear is superseded by an
-      // inconclusive Recheck. The start is refused as retryable, not as lost
+      // inconclusive creation. The start is refused as retryable, not as lost
       // access, and the veto stays.
       await pair.save(true);
       const s3 = heldRuleProvider();
       const contended = pair.start(s3);
       void contended.catch(() => undefined);
-      const contenders: { rules: ReturnType<typeof heldRuleProvider>; result: Promise<object> }[] =
+      const contenders: { rules: ReturnType<typeof heldRuleProvider>; result: Promise<void> }[] =
         [];
       const contenderReads: HeldRuleRead[] = [];
       for (let attempt = 1; attempt <= SIGNING_SETTLEMENT_ATTEMPTS; attempt++) {
         const own = await s3.next(contended);
         const rules = heldRuleProvider();
-        contenders.push({ rules, result: pair.recheck(rules) });
+        contenders.push({ rules, result: pair.create(rules) });
         contenderReads.push(await rules.next());
         own.answer(false);
       }
@@ -5978,10 +5981,7 @@ describePostgres("project remote storage", () => {
         // Earlier reservations must retry even when their answers are inconclusive.
         (await rules.next(result)).answer(null);
         (await rules.next(result)).fail(ruleReadTimeout());
-        await expect(result).resolves.toEqual({
-          requiresSignedCommits: true,
-          signingRuleObserved: false,
-        });
+        await expect(result).rejects.toMatchObject(undecided);
       }
       expect((await pair.stored()).required).toBe(true);
 
@@ -6012,53 +6012,47 @@ describePostgres("project remote storage", () => {
     const signing = signedCommitsBaseMessage(pair.branch);
     try {
       // Saved clear, signing now required. The start observes it while a
-      // Recheck superseded its reservation; the Recheck's reads time out.
+      // creation superseded its reservation; the creation's reads time out.
       await pair.save(false);
       const saved = await pair.stored();
       const [s1, r1] = [heldRuleProvider(), heldRuleProvider()];
       const pendingStart = pair.start(s1);
       void pendingStart.catch(() => undefined);
       const s1Read = await s1.next();
-      const timingOut = pair.recheck(r1);
+      const timingOut = pair.create(r1);
       const r1Read = await r1.next();
-      // Recheck pending.
+      // Creation pending.
       s1Read.answer(true);
       await expect(pendingStart).rejects.toThrow(signing);
       expect(s1.sent()).toBe(1);
       r1Read.fail(ruleReadTimeout());
       (await r1.next(timingOut)).fail(ruleReadTimeout());
-      await expect(timingOut).resolves.toEqual({
-        requiresSignedCommits: false,
-        signingRuleObserved: false,
-      });
+      await expect(timingOut).rejects.toMatchObject(undecided);
       const afterTimeout = await pair.stored();
       expect(afterTimeout.required).toBe(false);
       expect(afterTimeout.checkedAt.getTime()).toBeGreaterThan(saved.checkedAt.getTime());
 
-      // Recheck already timed out when the start's observation arrives.
+      // Creation already timed out when the start's observation arrives.
       const [s2, r2] = [heldRuleProvider(), heldRuleProvider()];
       const timedOutStart = pair.start(s2);
       void timedOutStart.catch(() => undefined);
       const s2Read = await s2.next();
-      const timedOut = pair.recheck(r2);
+      const timedOut = pair.create(r2);
       (await r2.next()).fail(ruleReadTimeout());
       (await r2.next(timedOut)).fail(ruleReadTimeout());
-      await expect(timedOut).resolves.toEqual({
-        requiresSignedCommits: false,
-        signingRuleObserved: false,
-      });
+      await expect(timedOut).rejects.toMatchObject(undecided);
       s2Read.answer(true);
       await expect(timedOutStart).rejects.toThrow(signing);
       expect((await pair.stored()).required).toBe(false);
 
-      // A Recheck settled its clear first: the start's own signing still refuses.
+      // A creation settled its clear first: the start's own signing still refuses.
       const [s3, r3] = [heldRuleProvider(), heldRuleProvider()];
       const settledStart = pair.start(s3);
       void settledStart.catch(() => undefined);
       const s3Read = await s3.next();
-      const settled = pair.recheck(r3);
+      const settled = pair.create(r3);
       (await r3.next()).answer(false);
-      await expect(settled).resolves.toEqual(clear);
+      await expect(settled).resolves.toBeUndefined();
       s3Read.answer(true);
       await expect(settledStart).rejects.toThrow(signing);
       expect(s3.sent()).toBe(1);
@@ -6070,25 +6064,22 @@ describePostgres("project remote storage", () => {
       await expect(admitted).resolves.toEqual({ exists: true });
       expect((await pair.stored()).required).toBe(false);
 
-      // A start whose last own clear cannot commit after a Recheck settled
+      // A start whose last own clear cannot commit after a creation settled
       // signing is refused, and the signing rule stays.
       const s5 = heldRuleProvider();
       const lastClear = pair.start(s5);
       void lastClear.catch(() => undefined);
-      const contenders: { rules: ReturnType<typeof heldRuleProvider>; result: Promise<object> }[] =
+      const contenders: { rules: ReturnType<typeof heldRuleProvider>; result: Promise<void> }[] =
         [];
       const contenderReads: HeldRuleRead[] = [];
       for (let attempt = 1; attempt <= SIGNING_SETTLEMENT_ATTEMPTS; attempt++) {
         const own = await s5.next(lastClear);
         const rules = heldRuleProvider();
-        contenders.push({ rules, result: pair.recheck(rules) });
+        contenders.push({ rules, result: pair.create(rules) });
         contenderReads.push(await rules.next());
         if (attempt === SIGNING_SETTLEMENT_ATTEMPTS) {
           must(contenderReads.pop(), "settling read").answer(true);
-          await expect(must(contenders.pop(), "settling Recheck").result).resolves.toEqual({
-            requiresSignedCommits: true,
-            signingRuleObserved: true,
-          });
+          await expect(must(contenders.pop(), "settling creation").result).rejects.toThrow(signing);
         }
         own.answer(false);
       }
@@ -6101,10 +6092,7 @@ describePostgres("project remote storage", () => {
         // Earlier reservations must retry even when their answers are inconclusive.
         (await rules.next(result)).answer(null);
         (await rules.next(result)).fail(ruleReadTimeout());
-        await expect(result).resolves.toEqual({
-          requiresSignedCommits: true,
-          signingRuleObserved: false,
-        });
+        await expect(result).rejects.toMatchObject(undecided);
       }
       expect((await pair.stored()).required).toBe(true);
     } finally {

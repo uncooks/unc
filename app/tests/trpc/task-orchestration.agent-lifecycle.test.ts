@@ -223,40 +223,26 @@ describe("resetConversation", () => {
           const listFiles = vi
             .fn()
             .mockResolvedValue({ files: [{ path: "readme.md", type: "blob" }], truncated: false });
-          const checkBranch = vi.fn().mockResolvedValue({ exists: true });
-          const provider = vi.spyOn(git, "createRemoteProvider").mockResolvedValue({
-            listFiles,
-            checkBranch,
-            branchRules: vi.fn().mockResolvedValue({ requiresSignedCommits: false }),
-          } as never);
+          const provider = vi
+            .spyOn(git, "createRemoteProvider")
+            .mockResolvedValue({ listFiles } as never);
           try {
             expect(await caller.project.listRepoFiles({ projectId, scope })).toMatchObject({
               remoteId: remote.id,
               baseBranch: "release/inherited",
             });
-            expect(
-              await caller.project.checkBranchExists({
-                projectId,
-                scope,
-                branch: "release/inherited",
-              }),
-            ).toMatchObject({ exists: true });
             expect(provider).toHaveBeenCalledWith(db, {
               accountId,
               projectId,
               remoteId: remote.id,
             });
             expect(listFiles).toHaveBeenCalledWith({ ref: "release/inherited" });
-            expect(checkBranch).toHaveBeenCalledWith("release/inherited");
           } finally {
             provider.mockRestore();
           }
           return;
         }
         expect(await caller.project.listRepoFiles({ projectId, scope })).toEqual({ files: [] });
-        await expect(
-          caller.project.checkBranchExists({ projectId, scope, branch: setup.baseBranch }),
-        ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
       } finally {
         await destroyTestDatabase(pglite);
       }

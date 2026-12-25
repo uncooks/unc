@@ -11,7 +11,6 @@ import { CoverageChangedError } from "./coverage-changed-error";
 import {
   GithubAppAdministrationReadRequiredError,
   GitProviderError,
-  SigningCredentialRefusal,
   SignedCommitsRequiredError,
 } from "./errors";
 import {
@@ -86,18 +85,20 @@ async function observeSigningRule(
 ): Promise<{
   required: boolean | null;
   readError: RuleReadError;
-  refusal?: SigningCredentialRefusal;
+  /** One endpoint requires signatures, the other rejected the credential. */
+  refusal?: GitProviderError;
 }> {
   try {
     const { requiresSignedCommits: required, credentialRejected } =
       await provider.branchRules(branch);
     if (scoped && credentialRejected) {
-      if (required) return { required, readError: null, refusal: new SigningCredentialRefusal() };
-      throw new GitProviderError(
+      const refusal = new GitProviderError(
         "GitHub rejected the signing policy credential.",
         401,
         "unauthorized",
       );
+      if (required) return { required, readError: null, refusal };
+      throw refusal;
     }
     return { required, readError: null };
   } catch (error) {
@@ -126,54 +127,6 @@ async function observeBranchPolicyEvidence(
     classifyRuleReadFailure(error as Error);
     return { policy: null, runtimeAbsent: false };
   }
-}
-
-/**
- * The signing policy a branch would get, from the evidence read: `null` when
- * undecided or no runtime can read it. Binding, identity and credential
- * refusals rethrow.
- */
-export async function readBranchPolicyEvidence(
-  provider: Pick<RuntimeGitProvider, "branchPolicyEvidence">,
-  branch: string,
-): Promise<boolean | null> {
-  return (await observeBranchPolicyEvidence(provider, branch)).policy;
-}
-
-/**
- * The editor's rule read for one exact branch: the provider's top-level rule
- * now (`null` when inconclusive) and the rule retained for that branch.
- * Writes nothing.
- */
-export async function readEditorBranchSigningRule(
-  db: AppDbOrTx,
-  ref: RemoteRef,
-  provider: Pick<RuntimeGitProvider, "branchRules">,
-  forgeRepoId: string | null,
-  branch: string,
-): Promise<{ top: boolean | null; retained: boolean | null }> {
-  const { required: top, refusal } = await observeSigningRule(provider, branch);
-  if (refusal) throw refusal;
-  const retained = forgeRepoId ? await readObservedSigningRule(db, ref, forgeRepoId, branch) : null;
-  return { top, retained };
-}
-
-/**
- * The scoped check's verdict: an observed top-level rule decides; else the
- * evidence, with a retained signing rule still winning; else the retained
- * rule, not observed.
- */
-export function combineEditorBranchRule(
-  rule: { top: boolean | null; retained: boolean | null },
-  branchPolicy: boolean | null,
-): { requiresSignedCommits: boolean | null; signingRuleObserved: boolean } {
-  if (rule.top !== null) return { requiresSignedCommits: rule.top, signingRuleObserved: true };
-  if (branchPolicy !== null)
-    return {
-      requiresSignedCommits: branchPolicy || rule.retained === true,
-      signingRuleObserved: true,
-    };
-  return { requiresSignedCommits: rule.retained, signingRuleObserved: false };
 }
 
 async function readObservedSigningRule(
@@ -298,9 +251,9 @@ async function settleSigningObservation(
 }
 
 /**
- * The guarded settlement for online callers: the Recheck, creating a missing
- * base branch, Git sync and goal base amendment, and a publication's reread of
- * a recorded rule. `observed` is this caller's own observation (`null` when it
+ * The guarded settlement for online callers: creating a missing base branch,
+ * Git sync and goal base amendment, and a publication's reread of a recorded
+ * rule. `observed` is this caller's own observation (`null` when it
  * read nothing definitive); `stored` is the durable rule after it. A definitive
  * observation is stored only while this caller's reservation is current;
  * `null` stores nothing. A reservation superseded with the fence intact
@@ -365,41 +318,6 @@ async function settleOnlineSigningObservation(
     if (attempt >= SIGNING_SETTLEMENT_ATTEMPTS)
       return { observed: null, stored: settled.stored, contended: true };
   }
-}
-
-/**
- * A Recheck of one exact branch: the ordinary rule read, else the evidence,
- * settled by this caller alone. Decisions use `observed ?? stored`; only an
- * observation answers `signingRuleObserved`, and contention answers nothing.
- */
-export async function recheckEditorBranchSigningRule(
-  db: AppDb,
-  ref: RemoteRef,
-  branch: string,
-): Promise<{ requiresSignedCommits: boolean | null; signingRuleObserved: boolean }> {
-  assertRuntimeIoOutsideTransaction("ProviderOp");
-  const { anchor } = await branchTarget(db, ref);
-  const provider = await createRemoteProvider(db, ref, anchor);
-  const { observed, stored, contended } = await settleOnlineSigningObservation(
-    db,
-    anchor,
-    branch,
-    async () => {
-      const ordinary = await observeSigningRule(provider, branch);
-      if (ordinary.required !== null) return ordinary;
-      return {
-        required: await readBranchPolicyEvidence(provider, branch),
-        readError: ordinary.readError,
-      };
-    },
-  );
-  if (contended)
-    throw new GitProviderError(
-      "The branch's signing policy could not be confirmed yet.",
-      503,
-      "transient",
-    );
-  return { requiresSignedCommits: observed ?? stored, signingRuleObserved: observed !== null };
 }
 
 /**
