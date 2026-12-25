@@ -12,7 +12,6 @@ import { NORMAL_RUNTIME_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
 import { armAgentAttentionNotice } from "@/server/integrations/outbound/agent-attention";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { endedSpawnReservationValues } from "@/server/engine/spawn-reservation";
-import type { GitActor } from "@/server/git/credentials";
 import {
   assertPinnedRepositoryReady,
   pinnedRepositoryMatchesSnapshot,
@@ -562,7 +561,6 @@ export async function buildExecutionSpawnGitConfig(
       | undefined;
     wireName: string;
     preloadedOverride?: { projectId: string; gitEmail: string | null };
-    actor?: GitActor;
     fresh?: boolean;
     renew?: ExecutionFetchCredential;
     retained?: ExecutionFetchCredential;
@@ -583,8 +581,7 @@ export async function buildExecutionSpawnGitConfig(
   await assertPinnedRepositoryReady(db, pinned);
   const credential = args.renew
     ? await renewExecutionFetchCredential(db, pinned, args.renew)
-    : (args.retained ??
-      (await prepareExecutionFetchCredential(db, pinned, args.actor, effectiveRepoUrl)));
+    : (args.retained ?? (await prepareExecutionFetchCredential(db, pinned, effectiveRepoUrl)));
   const repo = {
     repoUrl: effectiveRepoUrl,
     gitProvider: verifiedOwner.provider,

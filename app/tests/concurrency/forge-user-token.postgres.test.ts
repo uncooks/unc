@@ -1,5 +1,4 @@
 import { credentialAccountTokenRef } from "@/server/app-secrets/credential-accounts";
-import { userCredentialFence } from "@/server/git/user-credential-fence";
 import type { TimerArgs } from "../helpers/timer-args";
 import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
@@ -227,97 +226,77 @@ describePostgres("forge user-token refresh under real contention", () => {
     await env.destroy();
   });
 
-  it.each([false, true])(
-    "refreshes once under contention with rejected-version freshness=%s",
-    async (fresh) => {
-      if (fresh)
-        await first.db
-          .update(credentialAccounts)
-          .set({ accessTokenExpiresAt: new Date(NOW + 3600_000) })
-          .where(eq(credentialAccounts.id, "forge-link"));
-      const [link] = await first.db
-        .select()
-        .from(credentialAccounts)
-        .where(eq(credentialAccounts.id, "forge-link"));
-      const replaces = userCredentialFence(must(link, "Rejected link"));
-      const requested = barrier();
-      const mayReply = barrier();
-      let spent = false;
-      const fetch = vi.fn(async (input: string, init: RequestInit): Promise<Response> => {
-        expect(input).toBe("https://8.8.8.8/oauth/token");
-        if (!(init.body instanceof URLSearchParams)) throw new Error("Expected OAuth form body");
-        expect(init.body.get("grant_type")).toBe("refresh_token");
-        expect(init.body.get("refresh_token")).toBe("single-use-refresh");
-        expect(init.body.get("client_id")).toBe("synthetic-gitlab-client");
-        expect(init.body.get("client_secret")).toBe("synthetic-secret");
-        expect(init.body.get("redirect_uri")).toBe(
-          `http://localhost:3000/api/auth/callback/${PROVIDER_ID}`,
-        );
-        if (spent) return new Response('{"error":"invalid_grant"}', { status: 400 });
-        spent = true;
-        requested.release();
-        await mayReply.wait;
-        return new Response(
-          JSON.stringify({
-            access_token: "new-access",
-            refresh_token: "rotated-refresh",
-            expires_in: 3600,
-            refresh_token_expires_in: 86_400,
-            scope: "read_user write_repository",
-          }),
-        );
-      });
-      const refresh = (session: PostgresSession) =>
-        getForgeUserAccessToken(session.db, "forge-user", PROVIDER_ID, {
-          minRemaining: 60_000,
-          fresh,
-          replaces: fresh ? replaces : undefined,
-          minter: new InAppForgeTokenMinter({ db: session.db, fetch, now: () => NOW }),
-          now: () => NOW,
-        }).then(
-          (token) => ({ token }),
-          (error: Error) => ({ error }),
-        );
-      const a = refresh(first);
-      await requested.wait;
-      const b = refresh(second);
-      try {
-        expect(await env.waitUntilBlocked(second)).toContain(first.pid);
-        expect(await settleState(b)).toBe("pending");
-        expect(fetch).toHaveBeenCalledTimes(1);
-        const [stored] = await env.readCommitted<{ access_token_ciphertext: string }>(
-          "SELECT access_token_ciphertext FROM credential_accounts WHERE id='forge-link'",
-        );
-        expect(
-          decryptAppSecret(ACCESS_REF, must(stored, "Committed link").access_token_ciphertext),
-        ).toBe("old-access");
-      } finally {
-        mayReply.release();
-        expect(await Promise.all([a, b])).toEqual([
-          { token: "new-access" },
-          { token: "new-access" },
-        ]);
-      }
-      expect(fetch).toHaveBeenCalledTimes(1);
-      const [row] = await env.readCommitted<{
-        access_token_ciphertext: string;
-        refresh_token_ciphertext: string;
-        access_token_expires_at: Date;
-        refresh_token_expires_at: Date;
-        scope: string;
-      }>("SELECT * FROM credential_accounts WHERE id='forge-link'");
-      const stored = must(row, "Renewed link");
-      expect(decryptAppSecret(ACCESS_REF, stored.access_token_ciphertext)).toBe("new-access");
-      expect(decryptAppSecret(REFRESH_REF, stored.refresh_token_ciphertext)).toBe(
-        "rotated-refresh",
+  it("spends a single-use refresh token once under contention", async () => {
+    const requested = barrier();
+    const mayReply = barrier();
+    let spent = false;
+    const fetch = vi.fn(async (input: string, init: RequestInit): Promise<Response> => {
+      expect(input).toBe("https://8.8.8.8/oauth/token");
+      if (!(init.body instanceof URLSearchParams)) throw new Error("Expected OAuth form body");
+      expect(init.body.get("grant_type")).toBe("refresh_token");
+      expect(init.body.get("refresh_token")).toBe("single-use-refresh");
+      expect(init.body.get("client_id")).toBe("synthetic-gitlab-client");
+      expect(init.body.get("client_secret")).toBe("synthetic-secret");
+      expect(init.body.get("redirect_uri")).toBe(
+        `http://localhost:3000/api/auth/callback/${PROVIDER_ID}`,
       );
-      expect(stored.access_token_expires_at).toEqual(new Date(NOW + 3_600_000));
-      expect(stored.refresh_token_expires_at).toEqual(new Date(NOW + 86_400_000));
-      expect(stored.scope).toBe("read_user,write_repository");
-      expect(JSON.stringify(row)).not.toContain("new-access");
-      expect(JSON.stringify(row)).not.toContain("rotated-refresh");
-    },
-  );
+      if (spent) return new Response('{"error":"invalid_grant"}', { status: 400 });
+      spent = true;
+      requested.release();
+      await mayReply.wait;
+      return new Response(
+        JSON.stringify({
+          access_token: "new-access",
+          refresh_token: "rotated-refresh",
+          expires_in: 3600,
+          refresh_token_expires_in: 86_400,
+          scope: "read_user write_repository",
+        }),
+      );
+    });
+    const refresh = (session: PostgresSession) =>
+      getForgeUserAccessToken(session.db, "forge-user", PROVIDER_ID, {
+        minRemaining: 60_000,
+        minter: new InAppForgeTokenMinter({ db: session.db, fetch, now: () => NOW }),
+        now: () => NOW,
+      }).then(
+        (token) => ({ token }),
+        (error: Error) => ({ error }),
+      );
+    const a = refresh(first);
+    await requested.wait;
+    const b = refresh(second);
+    try {
+      expect(await env.waitUntilBlocked(second)).toContain(first.pid);
+      expect(await settleState(b)).toBe("pending");
+      expect(fetch).toHaveBeenCalledTimes(1);
+      const [stored] = await env.readCommitted<{ access_token_ciphertext: string }>(
+        "SELECT access_token_ciphertext FROM credential_accounts WHERE id='forge-link'",
+      );
+      expect(
+        decryptAppSecret(ACCESS_REF, must(stored, "Committed link").access_token_ciphertext),
+      ).toBe("old-access");
+    } finally {
+      mayReply.release();
+      expect(await Promise.all([a, b])).toEqual([{ token: "new-access" }, { token: "new-access" }]);
+    }
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [row] = await env.readCommitted<{
+      access_token_ciphertext: string;
+      refresh_token_ciphertext: string;
+      access_token_expires_at: Date;
+      refresh_token_expires_at: Date;
+      scope: string;
+    }>("SELECT * FROM credential_accounts WHERE id='forge-link'");
+    const stored = must(row, "Renewed link");
+    expect(decryptAppSecret(ACCESS_REF, stored.access_token_ciphertext)).toBe("new-access");
+    expect(decryptAppSecret(REFRESH_REF, stored.refresh_token_ciphertext)).toBe("rotated-refresh");
+    expect(stored.access_token_expires_at).toEqual(new Date(NOW + 3_600_000));
+    expect(stored.refresh_token_expires_at).toEqual(new Date(NOW + 86_400_000));
+    expect(stored.scope).toBe("read_user,write_repository");
+    expect(JSON.stringify(row)).not.toContain("new-access");
+    expect(JSON.stringify(row)).not.toContain("rotated-refresh");
+  });
 
   it("refreshes within a single-connection outer transaction using transaction-bound configuration", async () => {
     const fetch = vi.fn(() =>
