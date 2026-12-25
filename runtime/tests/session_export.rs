@@ -139,6 +139,22 @@ async fn exports_a_dead_agents_session_as_one_zip() {
     )
     .unwrap();
 
+    // The conversation list the runtime saved while the agent ran.
+    let lists = artifacts.parent().unwrap().join(".sessions");
+    std::fs::create_dir_all(&lists).unwrap();
+    let conversation = serde_json::json!({"provider": "claude", "id": "sess-1"});
+    let list = serde_json::json!({
+        "entries": [{
+            "key": conversation,
+            "folder": workspace,
+            "resumable": true,
+            "replaces": null,
+            "found": false,
+        }],
+        "current": conversation,
+    });
+    std::fs::write(lists.join("55"), list.to_string()).unwrap();
+
     let (base, shared) = serve("{\"seq\":1}\n{\"seq\":2}\n", StatusCode::OK).await;
     let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_path_buf()));
 

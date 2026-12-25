@@ -2293,6 +2293,26 @@ async fn review_fences_live_and_parked_checkout_identity_even_at_the_same_commit
     assert!(matches!(result, Signal::SpawnFailed { .. }), "{result:?}");
     assert!(!other_path.parent().unwrap().join(&id.0).exists());
     assert_eq!(fs::read(path.join("notes")).unwrap(), b"keep");
+
+    let start =
+        |generation| review_spawn_command(&id, url, &sha, generation, uuid::Uuid::new_v4(), None);
+    let restarted = spawn_outcome(&engine, &mut signals, start(3)).await;
+    assert_eq!(checkout_path(&restarted), path);
+    assert_eq!(fs::read(path.join("notes")).unwrap(), b"keep");
+    stop_agent(&engine, &mut signals, &id).await;
+    let answer = engine
+        .handle_command(Command::RemoveCheckout {
+            agent_id: id.clone(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer["done"], true, "{answer}");
+    assert!(!path.exists());
+    let fresh = spawn_outcome(&engine, &mut signals, start(4)).await;
+    assert_eq!(checkout_path(&fresh), path);
+    assert_eq!(git_head(&path), sha);
+    assert!(!path.join("notes").exists());
 }
 
 /// An old store without an owner record, plus hand-made worktrees wherever an

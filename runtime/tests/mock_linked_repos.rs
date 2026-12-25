@@ -85,6 +85,9 @@ fn spawn_command(agent_id: &str, linked_repos: Vec<LinkedRepo>) -> Command {
         spawn: Box::new(SpawnConfig {
             working_dir: std::path::PathBuf::from("."),
             inactivity_idle_secs: 3600,
+            // The control plane gives every start its own identity.
+            execution_generation: Some(1),
+            spawn_incarnation_id: Some(uuid::Uuid::new_v4()),
             ..Default::default()
         }),
         mcp: McpConfig::default(),
@@ -121,11 +124,17 @@ async fn spawn(
 
 /// Stop keeping the workspace — the dormancy path a respawn comes back through.
 async fn stop_keeping_workspace(eng: &RuntimeEngine, agent_id: &str) {
+    let running = eng
+        .active_agents()
+        .await
+        .into_iter()
+        .find(|record| record.id.0 == agent_id)
+        .expect("running agent");
     eng.handle_command(Command::StopAgent {
         agent_id: AgentId::new(agent_id),
         reason: None,
-        expected_execution_generation: None,
-        expected_spawn_incarnation_id: None,
+        expected_execution_generation: running.execution_generation,
+        expected_spawn_incarnation_id: running.spawn_incarnation_id,
     })
     .await
     .expect("stop");
