@@ -322,8 +322,18 @@ jobs:
       # out from under the check.
       - run: cargo fmt --all --check
         working-directory: runtime
-      - run: cargo test
+      # Hosted runners pipe cores to apport. The crash report reads them from the
+      # crashing process's cwd.
+      - run: sudo sysctl -w kernel.core_pattern=core
+      - run: scripts/with-crash-reports.sh ../target/crash-reports cargo test
         working-directory: runtime
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: runtime-crash-reports
+          path: target/crash-reports
+          if-no-files-found: ignore
+          retention-days: 7
       - run: cargo build --bin unc
         working-directory: runtime
       # The Kata images' PID 1. test-entrypoint has no Rust toolchain and skips
