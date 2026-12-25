@@ -22,32 +22,6 @@ pub(crate) async fn with_operation_lifetime<T>(
     OPERATION_LIFETIME.scope(lifetime, future).await
 }
 
-fn cleanup_limit(value: Option<&str>) -> usize {
-    value
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|n| (1..=64).contains(n))
-        .unwrap_or(1)
-}
-
-/// Destructive workspace cleanup has independent capacity from foreground git.
-/// UNC_CLEANUP_CONCURRENCY accepts 1 through 64; its default is one.
-/// The owned permit can be shared with blocking closures across cancellation.
-pub(crate) async fn acquire_cleanup_permit() -> Arc<tokio::sync::OwnedSemaphorePermit> {
-    static PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    let permits = PERMITS.get_or_init(|| {
-        Arc::new(Semaphore::new(cleanup_limit(
-            std::env::var("UNC_CLEANUP_CONCURRENCY").ok().as_deref(),
-        )))
-    });
-    Arc::new(
-        permits
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("cleanup semaphore closed"),
-    )
-}
-
 /// Cloneable executor with a shared limit. Jobs must not recursively submit
 /// work to the same executor while holding a permit.
 #[derive(Clone)]
@@ -386,15 +360,6 @@ impl Drop for ReleaseGateOnDrop {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn cleanup_configuration_has_independent_default_and_bounds() {
-        for v in [None, Some("0"), Some("65"), Some("bad")] {
-            assert_eq!(cleanup_limit(v), 1);
-        }
-        assert_eq!(cleanup_limit(Some("2")), 2);
-        assert_eq!(cleanup_limit(Some("64")), 64);
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cleanup_capacity_and_operation_lifetime_survive_cancellation() {
         let permits = Arc::new(Semaphore::new(1));

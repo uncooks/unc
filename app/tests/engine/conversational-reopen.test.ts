@@ -1,7 +1,8 @@
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { seedManagerWorkflow, setProjectManagerRole } from "@/server/engine/manager-workflow";
 import { z } from "zod";
 import { updateTaskPolicy } from "../helpers/fixtures";
-import { connectTestRuntime } from "../helpers/runtime-fixtures";
+import { confirmTestAgentDataRemoval, connectTestRuntime } from "../helpers/runtime-fixtures";
 import { describe, expect, it, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 // The module under test is imported FIRST, before any other `@/server/...`
 // import in this file: the spawn seam below is only intercepted when
@@ -15,9 +16,17 @@ import {
 import { publicErrorMessage } from "@/server/public-error";
 import { wireCommandId } from "@/server/runtime/command-id";
 import { executeDurableSpawn } from "@/server/engine/durable-spawn";
-import { and, eq, ne } from "drizzle-orm";
+import {
+  AGENT_DATA_REMOVAL_FAILURE_CODE,
+  requestAgentDataRemoval,
+  removalPending,
+} from "@/server/engine/agent-data-removal";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
+import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
+  agentDataRemovals,
   agents,
   artifacts,
   events,
@@ -57,36 +66,7 @@ vi.mock("@/server/runtime/connection", async (importOriginal) => {
   };
 });
 
-vi.mock("@/server/runtime/commands", async () => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
-    "@/server/runtime/commands",
-  );
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(async (...args) => {
-      const ack = await acceptRuntimeCommand(...args);
-      const command = args[1];
-      if (command.type !== "ProviderOp" || command.op.type !== "probe") return ack;
-      expect(command).toMatchObject({
-        repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
-        provider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
-      });
-      return {
-        ...ack,
-        result: {
-          ok: true,
-          value: {
-            gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
-            defaultBranch: "main",
-            repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
-          },
-        },
-      };
-    }),
-  };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
 
 const productionExecuteSpawnWorker = vi.hoisted(() =>
   vi.fn<typeof import("@/server/engine/lifecycle").executeSpawnWorker>(),
@@ -111,6 +91,28 @@ vi.mock("@/server/mcp/auth", () => ({
 
 import { isRuntimeConnected } from "@/server/runtime/connection";
 import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
+import * as runtimeCommands from "@/server/runtime/commands";
+
+checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(async (...args) => {
+  const ack = await acceptRuntimeCommand(...args);
+  const command = args[1];
+  if (command.type !== "ProviderOp" || command.op.type !== "probe") return ack;
+  expect(command).toMatchObject({
+    repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+    provider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+  });
+  return {
+    ...ack,
+    result: {
+      ok: true,
+      value: {
+        gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+        defaultBranch: "main",
+        repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+      },
+    },
+  };
+});
 import { buildCoordinatorInitialPrompt, executeSpawnWorker } from "@/server/engine/lifecycle";
 import { readTaskStatus, readTaskFinishedAt } from "../helpers/task-lifecycle";
 import { resolveTaskState } from "@/server/task-state/resolve";
@@ -166,7 +168,7 @@ async function setupRestedConversation(
   opts?: {
     taskStatus?: "completed" | "running" | "cancelled" | "failed";
     coordinatorState?: "unknown" | "errored" | "idle";
-    terminalStopState?: "pending" | "succeeded" | "none";
+    checkoutRemoval?: "pending" | "confirmed";
     closureCause?: "conversation" | "user";
     withGit?: boolean;
   },
@@ -196,6 +198,7 @@ async function setupRestedConversation(
       runtimeId,
       agentConfig: { type: "claude", model: "sonnet" },
       sessionId: "sess-1",
+      ...(requestedStatus === "completed" && !opts?.withGit ? { worktreePath: "" } : {}),
       turnIncarnationId: "00000000-0000-4000-8000-000000000001",
     })
     .where(eq(agents.id, s.coordinator.id));
@@ -207,87 +210,18 @@ async function setupRestedConversation(
     ciGreenNotifiedAt: CI_NOTIFIED_AT,
     dormantReleasedAt: new Date("2026-05-01T11:00:00Z"),
   });
-  let state = await resolveTaskState(db, s.taskId);
   if (requestedStatus === "completed") {
-    if (state?.phase !== "execute") throw new Error("expected executable fixture");
-    const closingCycle = state.cycle;
-    await db.transaction(async (tx) =>
-      appendAndProjectTaskLifecycle(tx, {
-        taskId: s.taskId,
-        dedupeKey: `test:conversation-closed:${s.taskId}`,
-        previousLifecycleEventId:
-          (
-            await tx
-              .select({ head: taskStates.lastLifecycleEventId })
-              .from(taskStates)
-              .where(eq(taskStates.taskId, s.taskId))
-              .limit(1)
-          )[0]?.head ?? null,
-        source: "system",
-        payload: {
-          type: "TaskCompleted",
-          cycle: closingCycle,
-          cause: opts?.closureCause ?? "conversation",
-        },
-      }),
-    );
-    state = await resolveTaskState(db, s.taskId);
-  }
-  const agent = await loadCoordinator(db, s.coordinator.id);
-  const [lifecycle] = await db
-    .select({ head: taskStates.lastLifecycleEventId })
-    .from(taskStates)
-    .where(eq(taskStates.taskId, s.taskId))
-    .limit(1);
-  const terminalStopState = opts?.terminalStopState ?? "succeeded";
-  if (state?.phase === "closed" && state.outcome === "success" && terminalStopState !== "none") {
-    await db.insert(taskEffects).values({
-      id: ulid(),
-      originKey: `lifecycle:${lifecycle?.head ?? "missing"}`,
-      taskId: s.taskId,
-      effectKind: "runtime_stop",
-      target: String(agent.id),
-      state: terminalStopState,
-      runtimeId: agent.runtimeId,
-      agentId: String(agent.id),
-      executionGeneration: agent.executionGeneration,
-      spawnIncarnationId: agent.turnIncarnationId,
-      originCycle: state.cycle,
-      payload: { reason: "successful conversation closure", keepWorktree: true },
+    await claimTaskCloseTransition(db, s.taskId, {
+      status: "completed",
+      cause: opts?.closureCause ?? "conversation",
+      commandId: `test:conversation-closed:${s.taskId}`,
+      ingress: "browser",
+      eagerDevNotification: false,
     });
-    if (terminalStopState === "succeeded") {
-      await insertExactExitFact(db, s.taskId, agent);
-    }
+    if (opts?.checkoutRemoval !== "pending")
+      await confirmTestAgentDataRemoval(db, runtimeId, s.coordinator.id);
   }
   return s;
-}
-
-async function insertExactExitFact(
-  db: TestDb,
-  taskId: string,
-  agent: typeof agents.$inferSelect,
-): Promise<void> {
-  const { runtimeId, turnIncarnationId } = agent;
-  if (!runtimeId || !turnIncarnationId) return;
-  await db.transaction((tx) =>
-    appendAndProjectAgentLifecycle(tx, {
-      taskId,
-      agentId: agent.id,
-      previousLifecycleEventId: agent.lastLifecycleEventId,
-      dedupeKey: `test:exact-exit:${taskId}:${String(agent.id)}:${agent.turnIncarnationId}`,
-      source: "runtime",
-      payload: {
-        type: "AgentLifecycleExited",
-        agentId: agent.id,
-        runtimeId,
-        executionGeneration: agent.executionGeneration,
-        spawnIncarnationId: turnIncarnationId,
-        exitCode: 0,
-        signal: null,
-        reason: "stopped",
-      },
-    }),
-  );
 }
 
 async function loadCoordinator(db: TestDb, coordinatorId: number) {
@@ -320,6 +254,112 @@ async function runtimeWakeEffects(taskId: string) {
 }
 
 describe("reopenConversationalTaskForAgent", () => {
+  it.each(["dormant", "error-closed"] as const)(
+    "waits without charging a retry, then surfaces the removal failure: %s conversation",
+    async (conversation) => {
+      const dormant = conversation === "dormant";
+      const s = await setupRestedConversation(db, { taskStatus: dormant ? "running" : "failed" });
+      const state = await resolveTaskState(db, s.taskId);
+      if (!state) throw new Error("task state missing");
+      if (dormant) {
+        await db
+          .update(taskStates)
+          .set({ phase: "assess", assessMode: "dormant" })
+          .where(eq(taskStates.taskId, s.taskId));
+      }
+      const agentId = s.coordinator.id;
+      await db
+        .update(agents)
+        .set({ state: "errored", pid: 4321, autoStartCount: 2 })
+        .where(eq(agents.id, agentId));
+      const agent = await loadCoordinator(db, agentId);
+      const runtimeId = must(agent.runtimeId ?? undefined);
+      const text = "Please continue the conversation.";
+      const chatId = await seedCoveringUserChat(db, s.taskId, text);
+      const inputId = ulid();
+      await db.insert(pendingAgentInputs).values({
+        id: inputId,
+        kind: "user_chat",
+        taskId: s.taskId,
+        targetAgentId: agentId,
+        triggeringEventId: chatId,
+        payload: text,
+      });
+      await db.transaction(async (tx) => {
+        await tx
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(eq(tasks.id, s.taskId))
+          .for(TASK_ROW_LOCK);
+        await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("update");
+        await requestAgentDataRemoval(tx, [{ runtimeId, agentId, scope: "checkout" }]);
+      });
+      const reopen = () =>
+        reopenConversationalTaskForAgent(db, s.taskId, agent, {
+          userId: s.userId,
+          source: "user",
+        });
+      const expectInputQueued = async () => {
+        const [input] = await db
+          .select()
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.id, inputId));
+        expect(input).toMatchObject({
+          payload: text,
+          dispatchClaimedAt: null,
+          deliveryAttemptId: null,
+        });
+      };
+
+      const waiting = await reopen();
+      expect(waiting).toMatchObject({ reopened: false, respawned: false });
+      expect(waiting.removalWait?.until).toBeInstanceOf(Date);
+      expect(await loadCoordinator(db, agentId)).toMatchObject({
+        autoStartCount: 2,
+        restartAttempts: agent.restartAttempts,
+        pid: agent.pid,
+      });
+      expect(await resolveTaskState(db, s.taskId)).toMatchObject(
+        dormant
+          ? { phase: "assess", assessMode: "dormant", cycle: state.cycle }
+          : { phase: "closed", outcome: "error", cycle: state.cycle },
+      );
+      expect(await runtimeWakeEffects(s.taskId)).toEqual([]);
+      await expectInputQueued();
+
+      const reason = "Checkout removal failed because the volume is read-only.";
+      await db
+        .update(agentDataRemovals)
+        .set({
+          attemptedAt: dbNow(),
+          retryAt: dbNowPlus(sql`interval '1 hour'`),
+          lastError: reason,
+        })
+        .where(
+          and(eq(agentDataRemovals.runtimeId, runtimeId), eq(agentDataRemovals.agentId, agentId)),
+        );
+      if (dormant) await expect(reopen()).rejects.toHaveProperty("cause.message", reason);
+      else {
+        await expect(reopen()).resolves.toMatchObject({ reopened: true });
+        expect(await resolveTaskState(db, s.taskId)).toMatchObject({
+          phase: "execute",
+          cycle: state.cycle + 1,
+        });
+      }
+      expect(await loadCoordinator(db, agentId)).toMatchObject({
+        state: "errored",
+        errorType: "spawn_failed",
+        lastErrorProviderCode: AGENT_DATA_REMOVAL_FAILURE_CODE,
+        lastErrorMessage: reason,
+      });
+      expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command.type)).toEqual(
+        [],
+      );
+      expect(executeSpawnWorker).not.toHaveBeenCalled();
+      await expectInputQueued();
+    },
+  );
+
   it.each([
     ["collab", null],
     ["manager", null],
@@ -360,8 +400,8 @@ describe("reopenConversationalTaskForAgent", () => {
       expect((await runtimeWakeEffects(s.taskId))[0]?.payload).toMatchObject({ freshBranch: true });
     },
   );
-  it("waits for the terminal stop before advancing the successful conversation generation", async () => {
-    const s = await setupRestedConversation(db, { terminalStopState: "pending" });
+  it("waits for checkout removal before advancing the successful conversation generation", async () => {
+    const s = await setupRestedConversation(db, { checkoutRemoval: "pending" });
     const coord = await loadCoordinator(db, s.coordinator.id);
 
     await expect(
@@ -369,16 +409,16 @@ describe("reopenConversationalTaskForAgent", () => {
         userId: "u1",
         source: "user",
       }),
-    ).resolves.toEqual({ reopened: false, respawned: false });
+    ).resolves.toMatchObject({
+      reopened: false,
+      respawned: false,
+      removalWait: { until: expect.any(Date) as Date },
+    });
     expect((await loadCoordinator(db, s.coordinator.id)).executionGeneration).toBe(0);
 
-    await db
-      .update(taskEffects)
-      .set({ state: "succeeded" })
-      .where(eq(taskEffects.taskId, s.taskId));
-    await insertExactExitFact(db, s.taskId, coord);
+    await confirmTestAgentDataRemoval(db, must(coord.runtimeId ?? undefined), coord.id);
     await expect(
-      reopenConversationalTaskForAgent(db, s.taskId, coord, {
+      reopenConversationalTaskForAgent(db, s.taskId, await loadCoordinator(db, coord.id), {
         userId: "u1",
         source: "user",
       }),
@@ -769,14 +809,28 @@ describe("reopenConversationalTaskForAgent", () => {
     expect((await loadCoordinator(db, s.coordinator.id)).state).toBe("idle");
   });
 
-  it("replaces even a stale live projection after confirmed successful stop", async () => {
-    const s = await setupRestedConversation(db, { coordinatorState: "idle" });
-    const coord = await loadCoordinator(db, s.coordinator.id);
-
-    const result = await reopenConversationalTaskForAgent(db, s.taskId, coord, {
-      userId: "u1",
-      source: "user",
+  it("does not reuse a live projection while removal is pending and replaces it after confirmation", async () => {
+    const s = await setupRestedConversation(db, {
+      coordinatorState: "idle",
+      checkoutRemoval: "pending",
     });
+    const coord = await loadCoordinator(db, s.coordinator.id);
+    expect(coord.state).toBe("idle");
+
+    const reopen = async () =>
+      reopenConversationalTaskForAgent(db, s.taskId, await loadCoordinator(db, coord.id), {
+        userId: "u1",
+        source: "user",
+      });
+    await expect(reopen()).resolves.toMatchObject({
+      reopened: false,
+      respawned: false,
+      removalWait: { until: expect.any(Date) as Date },
+    });
+    expect(await runtimeWakeEffects(s.taskId)).toHaveLength(0);
+
+    await confirmTestAgentDataRemoval(db, must(coord.runtimeId ?? undefined), coord.id);
+    const result = await reopen();
 
     expect(result).toEqual({ reopened: true, respawned: true });
     expect(
@@ -831,7 +885,10 @@ describe("reopenConversationalTaskForAgent", () => {
     // `unknown` with a non-null pid: the control plane lost track of the agent
     // but the runtime may still hold a handle, which would fail the spawn with
     // `agent already exists`.
-    const s = await setupRestedConversation(db, { coordinatorState: "unknown" });
+    const s = await setupRestedConversation(db, {
+      taskStatus: "running",
+      coordinatorState: "unknown",
+    });
     await db.update(agents).set({ pid: 4242 }).where(eq(agents.id, s.coordinator.id));
     const coord = await loadCoordinator(db, s.coordinator.id);
 
@@ -840,14 +897,21 @@ describe("reopenConversationalTaskForAgent", () => {
       source: "user",
     });
 
-    expect(result).toEqual({ reopened: true, respawned: true });
+    expect(result).toEqual({ reopened: false, respawned: true });
     const stopCommands = vi
       .mocked(sendRuntimeCommand)
       .mock.calls.filter(([, cmd]) => cmd.type === "StopAgent");
-    expect(stopCommands).toHaveLength(1);
-    expect(await runtimeWakeEffects(s.taskId)).toHaveLength(1);
+    expect(stopCommands.map(([, command]) => command)).toMatchObject([
+      {
+        agentId: String(coord.id),
+        expectedExecutionGeneration: coord.executionGeneration,
+        expectedSpawnIncarnationId: coord.turnIncarnationId,
+      },
+    ]);
+    expect(executeSpawnWorker).toHaveBeenCalledOnce();
+    expect(executeSpawnWorker).toHaveBeenCalledAfter(vi.mocked(sendRuntimeCommand));
     // sessionId survives the stop, so the CLI still resumes the conversation.
-    expect((await loadCoordinator(db, s.coordinator.id)).sessionId).toBeNull();
+    expect((await loadCoordinator(db, s.coordinator.id)).sessionId).toBe("sess-1");
   });
 
   it("serializes two open-conversation revives against the exact stopped process owner", async () => {
@@ -1183,56 +1247,16 @@ describe("reopenConversationalTaskForAgent", () => {
       deliveryCode: "not_required",
       origin: "channel",
     });
-    const beforeClose = await resolveTaskState(db, s.taskId);
-    const [beforeCloseRow] = await db
-      .select({ head: taskStates.lastLifecycleEventId })
-      .from(taskStates)
-      .where(eq(taskStates.taskId, s.taskId));
-    if (!beforeClose || !beforeCloseRow?.head) throw new Error("task lifecycle missing");
-    const closed = await db.transaction((tx) =>
-      appendAndProjectTaskLifecycle(tx, {
-        taskId: s.taskId,
-        dedupeKey: `test:worker-conversation-closed:${s.taskId}`,
-        previousLifecycleEventId: beforeCloseRow.head,
-        source: "system",
-        payload: { type: "TaskCompleted", cycle: beforeClose.cycle, cause: "conversation" },
-      }),
-    );
-    const workerId = must(s.worker).id;
-    const worker = await loadCoordinator(db, workerId);
-    const state = await resolveTaskState(db, s.taskId);
-    if (state?.phase !== "closed" || !worker.runtimeId) throw new Error("worker owner missing");
-    await db.insert(taskEffects).values({
-      id: ulid(),
-      originKey: `lifecycle:${closed.event.id}`,
-      taskId: s.taskId,
-      effectKind: "runtime_stop",
-      target: String(worker.id),
-      state: "succeeded",
-      runtimeId: worker.runtimeId,
-      agentId: String(worker.id),
-      executionGeneration: worker.executionGeneration,
-      spawnIncarnationId: worker.turnIncarnationId,
-      originCycle: state.cycle,
-      payload: { reason: "successful conversation closure", keepWorktree: true },
+    await claimTaskCloseTransition(db, s.taskId, {
+      status: "completed",
+      cause: "conversation",
+      commandId: `test:worker-conversation-closed:${s.taskId}`,
+      ingress: "browser",
+      eagerDevNotification: false,
     });
-    const coordinator = await loadCoordinator(db, s.coordinator.id);
-    await db.insert(taskEffects).values({
-      id: ulid(),
-      originKey: `lifecycle:${closed.event.id}`,
-      taskId: s.taskId,
-      effectKind: "runtime_stop",
-      target: String(coordinator.id),
-      state: "succeeded",
-      runtimeId: coordinator.runtimeId,
-      agentId: String(coordinator.id),
-      executionGeneration: coordinator.executionGeneration,
-      spawnIncarnationId: coordinator.turnIncarnationId,
-      originCycle: state.cycle,
-      payload: { reason: "successful conversation closure", keepWorktree: true },
-    });
-    await insertExactExitFact(db, s.taskId, worker);
-    await insertExactExitFact(db, s.taskId, coordinator);
+    await confirmTestAgentDataRemoval(db, runtimeId, s.coordinator.id);
+    const worker = await loadCoordinator(db, must(s.worker).id);
+    expect(await removalPending(db, runtimeId, worker.id)).toMatchObject({ scope: "checkout" });
 
     const result = await reopenConversationalTaskForAgent(db, s.taskId, worker, {
       userId: "u1",
@@ -1286,7 +1310,7 @@ describe("reopenConversationalTaskForAgent", () => {
 
   it("W4b — wakes a DORMANCY-PARKED conversation out of released `review`", async () => {
     // What the sweep leaves behind: released `review`, a live cycle anchor, and
-    // an `unknown` agent stopped with `keepWorktree`. Before W4b this status was
+    // an `unknown` agent stopped without removing its workspace. This status is
     // refused outright and the thread was stranded — the sweep only ever selects
     // `running`, so nothing else would have moved it again.
     const s = await setupRestedConversation(db);
@@ -1651,19 +1675,19 @@ describe("trigger-head recovery Archive and human follow-up", () => {
     "recovery cancellation",
     "initial refusal recovery cancellation",
     "initial refusal recovery cancellation with a stale Forge assignment",
-    "initial refusal recovery cancellation pending cleanup sweep",
-    "recovery cancellation pending cleanup",
-    "recovery cancellation pending cleanup sweep",
-    "finite recovery cancellation pending cleanup",
+    "initial refusal recovery cancellation pending removal sweep",
+    "recovery cancellation pending removal",
+    "recovery cancellation pending removal sweep",
+    "finite recovery cancellation pending removal",
     "successful conversation closure",
   ] as const)(
     "adopts the target branch for a human recovery or successful follow-up after %s",
     async (closure) => {
       const recovery = closure !== "successful conversation closure";
       const initialRefusal = closure.startsWith("initial refusal");
-      const pendingCleanup = closure.includes("pending cleanup");
-      const finite = closure === "finite recovery cancellation pending cleanup";
-      const sweepRepair = closure.endsWith("pending cleanup sweep");
+      const pendingRemoval = closure.includes("pending removal");
+      const finite = closure === "finite recovery cancellation pending removal";
+      const sweepRepair = closure.endsWith("pending removal sweep");
       const expectedAdoptSha = (initialRefusal ? "a" : "b").repeat(40);
       const s = await setupRestedConversation(db, {
         taskStatus: recovery ? "running" : "completed",
@@ -1738,15 +1762,13 @@ describe("trigger-head recovery Archive and human follow-up", () => {
           }),
         );
       }
-      if (recovery && !pendingCleanup) {
-        await db
-          .update(taskEffects)
-          .set({ state: "succeeded" })
-          .where(eq(taskEffects.taskId, s.taskId));
-        if (initialRefusal) {
-          // Cleanup parks a refused checkout without a process-exit receipt.
-          await db.update(agents).set({ state: "unknown" }).where(eq(agents.id, coordinator.id));
-        } else await insertExactExitFact(db, s.taskId, coordinator);
+      if (stale) {
+        expect(
+          await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, stale.id)),
+        ).toHaveLength(1);
+      }
+      if (recovery && !pendingRemoval) {
+        await confirmTestAgentDataRemoval(db, runtimeId, coordinator.id);
       }
       const closed = await resolveTaskState(db, s.taskId);
       expect(closed?.availableActions.some((action) => action.kind === "follow_up")).toBe(true);
@@ -1790,17 +1812,17 @@ describe("trigger-head recovery Archive and human follow-up", () => {
         kind: finite ? "regular" : "collab",
         executionPolicy: { retention: finite ? "standard" : "conversation" },
       });
-      const notificationId = pendingCleanup
+      const notificationId = pendingRemoval
         ? `successful-followup-chat:${covering}`
         : `target-followup:${covering}`;
       const pendingUserChat = {
-        id: pendingCleanup ? notificationId : ulid(),
+        id: pendingRemoval ? notificationId : ulid(),
         notificationId,
         triggeringEventId: covering,
         userText,
         defaultBranch: "main",
       };
-      if (pendingCleanup) {
+      if (pendingRemoval) {
         expect(
           await maybeReopenCoordinatorForFollowup(
             db,
@@ -1838,18 +1860,11 @@ describe("trigger-head recovery Archive and human follow-up", () => {
             },
           })
           .where(eq(events.id, covering));
-        expect(await recoverSuccessfulFollowupInput(db, covering)).toBe(
-          "retryable_pending_disposition",
-        );
+        expect(await recoverSuccessfulFollowupInput(db, covering)).toEqual({
+          next: expect.any(Date) as Date,
+        });
         expect(await runtimeWakeEffects(s.taskId)).toEqual([]);
-        await db
-          .update(taskEffects)
-          .set({ state: "succeeded" })
-          .where(eq(taskEffects.taskId, s.taskId));
-        if (initialRefusal) {
-          // Cleanup parks a refused checkout without a process-exit receipt.
-          await db.update(agents).set({ state: "unknown" }).where(eq(agents.id, coordinator.id));
-        } else await insertExactExitFact(db, s.taskId, coordinator);
+        await confirmTestAgentDataRemoval(db, runtimeId, coordinator.id);
         if (sweepRepair) {
           await sweepSuccessfulFollowupInputs(db);
           expect(await recoverSuccessfulFollowupInput(db, covering)).toBe("already_converged");
@@ -1861,42 +1876,6 @@ describe("trigger-head recovery Archive and human follow-up", () => {
             ?.followupInputEnqueuedAt,
         ).not.toBeNull();
       }
-      if (initialRefusal && !pendingCleanup) {
-        const failure = must(
-          (
-            await db
-              .select()
-              .from(events)
-              .where(
-                and(eq(events.taskId, s.taskId), eq(events.eventType, "AgentLifecycleSpawnFailed")),
-              )
-          )[0],
-        );
-        if (failure.payload.type !== "AgentLifecycleSpawnFailed")
-          throw new Error("Missing initial refusal");
-        for (const mismatch of [
-          { runtimeId: ulid() },
-          { executionGeneration: coordinator.executionGeneration + 1 },
-          { spawnIncarnationId: crypto.randomUUID() },
-          { streamObsoleteReason: "superseded runtime stream" },
-        ]) {
-          await db
-            .update(events)
-            .set({ payload: { ...failure.payload, ...mismatch } })
-            .where(eq(events.id, failure.id));
-          expect(
-            await maybeReopenCoordinatorForFollowup(
-              db,
-              task,
-              { id: s.projectId },
-              await loadCoordinator(db, s.coordinator.id),
-              { userId: s.userId, source: "user", pendingUserChat },
-            ),
-          ).toMatchObject({ outcome: "blocked_pending_disposition" });
-          expect(await runtimeWakeEffects(s.taskId)).toEqual([]);
-        }
-        await db.update(events).set({ payload: failure.payload }).where(eq(events.id, failure.id));
-      }
       const result = await maybeReopenCoordinatorForFollowup(
         db,
         task,
@@ -1905,12 +1884,11 @@ describe("trigger-head recovery Archive and human follow-up", () => {
         { userId: s.userId, source: "user", pendingUserChat },
       );
       expect(result).toMatchObject({
-        outcome: pendingCleanup ? "already_open" : "reopened",
+        outcome: pendingRemoval ? "already_open" : "reopened",
         newBranch: "b1",
       });
       if (stale) {
-        const { blockedByEarlierInput, retireUnsent } =
-          await import("@/server/engine/input-transport");
+        const { blockedByEarlierInput } = await import("@/server/engine/input-transport");
         const deliveryId = crypto.randomUUID();
         const successor = {
           ...stale,
@@ -1928,9 +1906,7 @@ describe("trigger-head recovery Archive and human follow-up", () => {
         const blocked = () => db.transaction((tx) => blockedByEarlierInput(tx, successor));
         expect(
           await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, stale.id)),
-        ).toHaveLength(1);
-        expect(await blocked()).toBe(true);
-        await deferredPostCommitWork.run([], () => db.transaction((tx) => retireUnsent(tx, stale)));
+        ).toEqual([]);
         expect(await blocked()).toBe(false);
         const [recovered] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
         expect(recovered?.initialAssignmentHandedOffAt).toBeNull();
@@ -1943,18 +1919,7 @@ describe("trigger-head recovery Archive and human follow-up", () => {
           cycle: 2,
           outcome: null,
         });
-        expect(
-          await db
-            .select()
-            .from(taskEffects)
-            .where(
-              and(
-                eq(taskEffects.taskId, s.taskId),
-                eq(taskEffects.originCycle, 2),
-                eq(taskEffects.effectKind, "worktree_cleanup"),
-              ),
-            ),
-        ).toEqual([]);
+        expect(await removalPending(db, runtimeId, coordinator.id)).toBeUndefined();
       }
       expect(await readTaskStatus(db, s.taskId)).toBe("running");
       const wakes = await runtimeWakeEffects(s.taskId);
@@ -2018,117 +1983,45 @@ describe("trigger-head recovery Archive and human follow-up", () => {
     },
   );
 
-  it("waits for runtime-loss retirement through the teardown tail before a recovery wake", async () => {
-    const { MAX_EFFECT_INTENTS } = await import("@/server/task-state/inert-input");
-    const { runEffectSweep } = await import("@/server/task-state/effects/dispatcher");
-    const { terminalTeardownBackfillKey } =
-      await import("@/server/engine/terminal-teardown-backfill");
+  it("resets a checkout with no runtime and lets Code recovery adopt the branch", async () => {
     const s = await scaffoldVerifiedGitTask(db, { withWorker: false });
     const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
     registerStubRuntimeSocket(runtimeId, HOST_RUNTIME_CAPABILITIES);
     await connectTestRuntime(db, runtimeId);
-    await db
-      .update(agents)
-      .set({
-        turnIncarnationId: crypto.randomUUID(),
-        agentConfig: { type: "claude", model: "opus" },
-      })
-      .where(eq(agents.id, s.coordinator.id));
-    const owners = await db
-      .insert(agents)
-      .values(
-        Array.from({ length: MAX_EFFECT_INTENTS }, (_, i) => ({
-          taskId: s.taskId,
-          roleId: s.workerRoleId,
-          wireName: `worker_${i}`,
-          instanceIndex: i + 1,
-          state: "unknown" as const,
-          worktreePath: `/tree/${i}`,
-          branchName: "worker",
-          agentConfig: { type: "claude" as const, model: "opus" },
-        })),
-      )
-      .returning({ id: agents.id });
-    const tail = String(must(owners.at(-1)).id);
+    const before = await loadCoordinator(db, s.coordinator.id);
+    expect(before).toMatchObject({ runtimeId: null, worktreePath: "/w1" });
     await installVerifiedCodeTarget(db, s.taskId, { refusedAt: new Date(), epoch: 3 });
-    await db.transaction((tx) =>
-      claimTaskCloseTransition(tx, s.taskId, {
-        status: "cancelled",
-        cause: "user",
-        ingress: "browser",
-        commandId: `archive:${s.taskId}`,
-      }),
-    );
-    const reopen = async () =>
-      reopenCompletedTaskForAgent(db, s.taskId, await loadCoordinator(db, s.coordinator.id), {
+    await claimTaskCloseTransition(db, s.taskId, {
+      status: "cancelled",
+      cause: "user",
+      ingress: "browser",
+      commandId: `archive:${s.taskId}`,
+      eagerDevNotification: false,
+    });
+    expect(
+      await db.select().from(agentDataRemovals).where(eq(agentDataRemovals.agentId, before.id)),
+    ).toEqual([]);
+    const retired = await loadCoordinator(db, before.id);
+    expect(retired).toMatchObject({
+      runtimeId: null,
+      state: "unknown",
+      pid: null,
+      worktreePath: "",
+    });
+    await expect(
+      reopenCompletedTaskForAgent(db, s.taskId, retired, {
         userId: s.userId,
         source: "user",
-      });
-    const effects = () => db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId));
-    const before = await effects();
-    const repair = must(
-      before.find(
-        (row) =>
-          row.effectKind === "db_repair" &&
-          JSON.stringify(row.payload).includes(terminalTeardownBackfillKey(s.taskId)),
-      ),
-    );
-    expect(before.some((row) => row.target === tail)).toBe(false);
-    expect((await reopen()).outcome).toBe("blocked_pending_disposition");
-    const sweep = (id: string) =>
-      runEffectSweep(db, { lane: "db", localSessions: [], effectIds: [id], limit: 1 });
-    await sweep(repair.id);
-    const cleanup = (await effects()).filter((row) => row.effectKind === "worktree_cleanup");
-    const last = must(cleanup.find((row) => row.target === tail));
-    expect(last.originKey).toMatch(/^projection:terminal-teardown:/);
-    // Isolate the coordinator and last owner from the other settled workers.
-    await db
-      .update(taskEffects)
-      .set({ state: "succeeded" })
-      .where(
-        and(
-          eq(taskEffects.taskId, s.taskId),
-          eq(taskEffects.effectKind, "worktree_cleanup"),
-          ne(taskEffects.target, tail),
-          ne(taskEffects.target, String(s.coordinator.id)),
-        ),
-      );
-    await sweep(must(cleanup.find((row) => row.target === String(s.coordinator.id))).id);
-    expect((await reopen()).outcome).toBe("blocked_pending_disposition");
-    await sweep(last.id);
-    const retired = await loadCoordinator(db, s.coordinator.id);
-    expect(retired).toMatchObject({ runtimeId: null, state: "unknown", worktreePath: "/w1" });
-    await db
-      .update(taskEffects)
-      .set({ lastError: "source_cleanup_owner_changed" })
-      .where(eq(taskEffects.id, last.id));
-    expect((await reopen()).outcome).toBe("blocked_pending_disposition");
-    await db
-      .update(taskEffects)
-      .set({ lastError: "source_runtime_deleted" })
-      .where(eq(taskEffects.id, last.id));
-    await db
-      .update(agents)
-      .set({ worktreePath: "/changed" })
-      .where(eq(agents.id, Number(tail)));
-    expect((await reopen()).outcome).toBe("blocked_pending_disposition");
-    await db
-      .update(agents)
-      .set({ worktreePath: `/tree/${MAX_EFFECT_INTENTS - 1}` })
-      .where(eq(agents.id, Number(tail)));
-    expect((await reopen()).reopened).toBe(true);
-    expect(await loadCoordinator(db, s.coordinator.id)).toMatchObject({
+      }),
+    ).resolves.toMatchObject({ reopened: true });
+    expect(await loadCoordinator(db, before.id)).toMatchObject({
       runtimeId,
       worktreePath: "",
-      executionGeneration: retired.executionGeneration + 1,
+      executionGeneration: before.executionGeneration + 1,
     });
     expect(await runtimeWakeEffects(s.taskId)).toMatchObject([
       { runtimeId, payload: { reason: "code_target_reopen", codeTargetLaunch: { mode: "adopt" } } },
     ]);
-    expect((await effects()).find((row) => row.id === last.id)).toMatchObject({
-      state: "dead",
-      lastError: "source_runtime_deleted",
-    });
   });
 
   it.each(["target human", "ordinary human", "target provider", "target automatic"] as const)(
@@ -2201,12 +2094,8 @@ describe("trigger-head recovery Archive and human follow-up", () => {
       expect(Boolean(await readCodeTargetRecoveryClosedOwner(db, s.taskId))).toBe(eligible);
       const closed = await resolveTaskState(db, s.taskId);
       expect(closed?.availableActions.some((action) => action.kind === "follow_up")).toBe(eligible);
-      await db
-        .update(taskEffects)
-        .set({ state: "succeeded" })
-        .where(eq(taskEffects.taskId, s.taskId));
-      const coordinator = await loadCoordinator(db, s.coordinator.id);
-      await insertExactExitFact(db, s.taskId, coordinator);
+      if (scenario === "target human" || scenario === "ordinary human")
+        await confirmTestAgentDataRemoval(db, runtimeId, s.coordinator.id);
       if (!eligible) {
         const sourceId = await seedCoveringUserChat(db, s.taskId, "Continue after cancellation");
         const [source] = await db.select().from(events).where(eq(events.id, sourceId));

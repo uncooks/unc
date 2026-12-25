@@ -1,3 +1,5 @@
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
+import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
 import { serveSnapshotContent, serveSnapshotPatch } from "@/server/engine/diff-snapshots/http";
 import { createHash } from "node:crypto";
 import JSZip from "jszip";
@@ -519,6 +521,23 @@ describe("immutable diff snapshots", () => {
       .where(eq(diffSnapshots.id, before.snapshotId ?? ""));
     expect(current).toMatchObject({ seq: 2, spawnIncarnationId: next });
     await expect(send(11)).rejects.toMatchObject({ status: 409 });
+  });
+
+  it("accepts only the final diff from the just-removed incarnation", async () => {
+    const ended = "550e8400-e29b-41d4-a716-446655440001";
+    await db.transaction((tx) =>
+      requestAgentDataRemoval(tx, [{ runtimeId, agentId, scope: "checkout" }]),
+    );
+    const removal = await removalPending(db, runtimeId, agentId);
+    if (!removal) throw new Error("Missing removal");
+    await settleAgentDataRemoval(db, removal, { done: true });
+    await expect(send(20, body, key, "task", false, incarnation)).rejects.toMatchObject({
+      status: 409,
+    });
+    expect(await send(20, body + "final removal diff", key, "task", false, ended)).toBe(201);
+    const restarted = "550e8400-e29b-41d4-a716-446655440002";
+    await db.update(agents).set({ turnIncarnationId: restarted }).where(eq(agents.id, agentId));
+    await expect(send(21, body, key, "task", false, ended)).rejects.toMatchObject({ status: 409 });
   });
 
   it("indexes deflate members and verifies CRC", async () => {

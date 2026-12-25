@@ -501,6 +501,60 @@ fn stdio_mcp_server() -> Value {
 fn command_message(id: &str, command: Value) -> Value {
     json!({"v":unc_runtime::wire::PROTOCOL_VERSION,"kind":"command","commandId":id,"command":command})
 }
+
+fn agent_data_commands() -> Value {
+    use unc_runtime::wire::{
+        ListAgentIdsAckResult, RemoveAgentDataAckResult, RetainedCheckoutSession,
+    };
+
+    let done = RemoveAgentDataAckResult {
+        done: true,
+        retry_soon: None,
+        error: None,
+        session: None,
+    };
+    let kept = RemoveAgentDataAckResult {
+        done: true,
+        retry_soon: None,
+        error: None,
+        session: Some(RetainedCheckoutSession {
+            id: "kept-session".into(),
+            resumable: true,
+            replaces: Some("previous-session".into()),
+        }),
+    };
+    let busy = RemoveAgentDataAckResult {
+        done: false,
+        retry_soon: Some(true),
+        error: Some("agent data is busy".into()),
+        session: None,
+    };
+    let pending = RemoveAgentDataAckResult {
+        done: false,
+        retry_soon: None,
+        error: Some("could not move agent data".into()),
+        session: None,
+    };
+    json!([
+        {
+            "command": command_message("01ARZ3NDEKTSV4RRFFQ69G5FA1", json!({"type": "RemoveCheckout", "agentId": 1})),
+            "ackResults": [&done, &kept, &busy]
+        },
+        {
+            "command": command_message("01ARZ3NDEKTSV4RRFFQ69G5FA2", json!({"type": "RemoveAgent", "agentId": i32::MAX})),
+            "ackResults": [&done, &busy, &pending]
+        },
+        {
+            "command": command_message("01ARZ3NDEKTSV4RRFFQ69G5FA3", json!({"type": "ListAgentIds", "after": null})),
+            "ackResults": [ListAgentIdsAckResult { ids: vec![1, 21], next: Some(21) }]
+        },
+        {
+            "command": command_message("01ARZ3NDEKTSV4RRFFQ69G5FA4", json!({"type": "ListAgentIds", "after": 21})),
+            "ackResults": [ListAgentIdsAckResult { ids: vec![42, i32::MAX], next: None }]
+        }
+    ])
+}
+
 fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
     use unc_runtime::types::ProviderOperation::*;
     let target = unc_runtime::types::ForgeCommentTarget {
@@ -1486,6 +1540,8 @@ fn main() -> Result<(), String> {
     write_or_check(&attach_task_ref, generated, check)?;
     let operations = root.join("tests/fixtures/protocol_secret_operations.json");
     write_or_check(&operations, formatted_json(&secret_operations())?, check)?;
+    let agent_data = root.join("tests/fixtures/protocol_agent_data_commands.json");
+    write_or_check(&agent_data, formatted_json(&agent_data_commands())?, check)?;
     for name in [
         "protocol_handshake_ack.json",
         "protocol_admission_proof.json",

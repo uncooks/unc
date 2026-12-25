@@ -19,15 +19,17 @@ Created
         └─▶ Failed  (coordinator cannot recover, or validation at Full runs out)
 ```
 
-| Status        | Description                                                                                   | Side effects on entry                  |
-| ------------- | --------------------------------------------------------------------------------------------- | -------------------------------------- |
-| **Created**   | Task exists, no agents                                                                        | None                                   |
-| **Planning**  | Coordinator spawned, plan in progress                                                         | Workers pre-created as **Not running** |
-| **Running**   | Work in progress                                                                              | None                                   |
-| **Review**    | All agents idle                                                                               | None                                   |
-| **Completed** | Done                                                                                          | All agents stopped                     |
-| **Cancelled** | User cancelled                                                                                | All agents stopped, worktrees removed  |
-| **Failed**    | The coordinator could not recover, or validation at Full ended with BLOCKER or MAJOR findings | All workers stopped                    |
+| Status        | Description                                                                                   | Side effects on entry                                                                      |
+| ------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| **Created**   | Task exists, no agents                                                                        | None                                                                                       |
+| **Planning**  | Coordinator spawned, plan in progress                                                         | Workers pre-created as **Not running**                                                     |
+| **Running**   | Work in progress                                                                              | None                                                                                       |
+| **Review**    | All agents idle                                                                               | None                                                                                       |
+| **Completed** | Done                                                                                          | Agents stop and their checkouts are removed, except a coordinator's kept scratch workspace |
+| **Cancelled** | User cancelled                                                                                | Agents stop and their checkouts are removed                                                |
+| **Failed**    | The coordinator could not recover, or validation at Full ended with BLOCKER or MAJOR findings | Work is kept for resuming. If work had not started, the checkout is removed                |
+
+Archiving a failed task removes its agents' checkouts. These removals keep the agents' conversations. A follow-up waits for any pending removal of its old files before starting, usually for a few seconds. See [Clean up worktrees](/concepts/runtimes#clean-up-worktrees).
 
 Two more labels override the status in the sidebar and on the dashboard:
 
@@ -65,7 +67,7 @@ Cancelled ── later directed reply ─▶ fresh task
 - After the idle TTL, unc asks the agents to review memory, then stops them and releases its runtime slots. A parked conversation shows as **Idle**, which means quiet, not "waiting for code review".
 - A directed reply moves the task back to **Running** and respawns the agents without a branch. With no runtime connected, the message waits for later delivery.
 - A Result submission does not end a conversation.
-- Retention completes a parked conversation once it outlives the retention window, and reclaims its runtime state.
+- Retention completes a parked conversation once it outlives the retention window, and removes its agents' checkouts and conversations. The task record stays until [task retention](/concepts/tasks#retention) ends.
 - Archiving or deleting the Slack channel, removing the bot, uninstalling the app or revoking its token closes that channel only. The task keeps its status and keeps working through any other channel it has. To stop it, cancel it.
 - **Cancelled** records a deliberate human action and is never reopened. A later directed message on the same external thread creates a fresh task.
 

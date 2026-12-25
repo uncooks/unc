@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
 import { agents, taskEffects, taskHandoffs, tasks } from "@/server/db/schema";
@@ -55,12 +55,7 @@ export async function closeHandoffFixtureTask(
   await db
     .update(taskEffects)
     .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
-    .where(
-      and(
-        eq(taskEffects.taskId, taskId),
-        inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
-      ),
-    );
+    .where(and(eq(taskEffects.taskId, taskId), eq(taskEffects.effectKind, "runtime_stop")));
 }
 
 /** Finite source: no subscription TTL supplies authority for its return. */

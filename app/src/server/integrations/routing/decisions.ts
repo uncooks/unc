@@ -1,3 +1,4 @@
+import { setInboxRetentionOwner, waitsForRemoval } from "./delivery-owner";
 import { recordHumanTaskActionInEntityMutation } from "@/server/engine/human-task-action-boundary";
 import { integrationActorSchema } from "./actor-schema";
 import { renderDeliveryMessage } from "./message-render";
@@ -299,6 +300,7 @@ export const routeAwaitingDecision: RoutingStageHook = async (db, context) => {
       .update(integrationInboxDeliveries)
       .set({
         status: "awaiting_decision",
+        ...(waitsForRemoval(live) ? { failureOwnerTaskId: null } : {}),
         decision: "awaiting_decision",
         decisionKey: key,
         decisionGroupId: root?.id ?? null,
@@ -307,6 +309,7 @@ export const routeAwaitingDecision: RoutingStageHook = async (db, context) => {
         dueAt: expiresAt,
       })
       .where(eq(integrationInboxDeliveries.id, live.id));
+    if (waitsForRemoval(live)) await setInboxRetentionOwner(tx, live.inboxId, live.taskId);
     if (live.receiptId)
       await tx
         .update(integrationReceipts)

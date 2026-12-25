@@ -1,4 +1,4 @@
-import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
+import { removalPending } from "@/server/engine/agent-data-removal";
 import { DEFAULT_COMMAND_TIMEOUT_MS } from "@/server/runtime/command-timeouts";
 import { effectLeaseRemainingMs, shortenEffectLease } from "../helpers/effect-retry-clock";
 import { seedVerifiedGitAgents } from "../helpers/verified-git-execution";
@@ -37,12 +37,7 @@ import { durableSpawnLaunchSchema } from "@/server/task-state/durable-spawn-laun
 import { runGuardedTerminalCommand } from "@/server/task-state/terminal-writers";
 import { confirmValidatorRecycleStop } from "@/server/task-state/effects/validator-recycle-confirmation";
 import { claimEffects } from "@/server/task-state/effects/claim";
-import {
-  completeEffect,
-  markDispatched,
-  failEffect,
-  renewLease,
-} from "@/server/task-state/effects/lease";
+import { completeEffect, markDispatched, failEffect } from "@/server/task-state/effects/lease";
 import {
   recoverExpiredEffectLeases,
   sweepExpiredLeases,
@@ -52,7 +47,7 @@ import { setTestDb } from "@/server/db/client";
 import { closeRuntimeSession, handleRuntimeSignal } from "@/server/runtime/signals";
 import { activeAgentsSignal, testSignalContext } from "../helpers/runtime-signal";
 import { reconcileActiveAgents } from "@/server/task-state/seams/runtime-reconciliation";
-import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
+import { confirmTestAgentDataRemoval, setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import { requestHardDeletion } from "@/server/engine/hard-deletion";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
@@ -341,67 +336,6 @@ describe("runtime effect ACK lease", () => {
       completed: 1,
     });
     expect(leaseAtSend).toEqual([longExpiry]);
-  });
-
-  it("extends the lease for each send of an invalidation stop and keeps a longer renewal", async () => {
-    const { effect, scaffold, agentId } = await insertRuntimeEffect("runtime_stop", "invalidation");
-    await seedVerifiedGitCoordinator(db, scaffold);
-    const [agent] = await db
-      .update(agents)
-      .set({
-        pid: null,
-        executionGeneration: 8,
-        errorType: "execution_repo_invalidated",
-        stopReason: "execution_repo_invalidated",
-        worktreePath: "/worktrees/invalidated",
-      })
-      .where(eq(agents.id, agentId))
-      .returning();
-    if (agent?.executionRepo?.kind !== "git") throw new Error("Missing Git fixture");
-    await db
-      .update(taskEffects)
-      .set({
-        payload: {
-          reason: "execution scope invalidated",
-          executionInvalidationCleanup: {
-            supersedingExecutionGeneration: 8,
-            worktreePath: agent.worktreePath,
-            repoUrl: agent.executionRepo.effectiveRepoUrl,
-            verifiedOwner: agent.executionRepo.verifiedOwner,
-            purgeSession: true,
-          },
-        },
-      })
-      .where(eq(taskEffects.id, effect.id));
-
-    const writes: string[] = [];
-    runtimeMocks.sendRuntimeCommand.mockImplementation(async (...args) => {
-      if (!args[6]) throw new Error("Missing invalidation dispatch fence");
-      await shortenEffectLease(db, effect.id);
-      await runSendBoundary(args, () => {
-        writes.push(args[1].type);
-      });
-      expect(await effectLeaseRemainingMs(db, effect.id)).toBeGreaterThan(
-        (args[2] ?? DEFAULT_COMMAND_TIMEOUT_MS) + 2_000,
-      );
-      if (args[1].type === "StopAgent") {
-        const [stopped] = await db.select().from(taskEffects).where(eq(taskEffects.id, effect.id));
-        if (!stopped?.leaseToken) throw new Error("Missing live stop lease");
-        expect(
-          await renewLease(db, { id: effect.id, leaseToken: stopped.leaseToken }, 1),
-        ).toMatchObject({ outcome: "applied", effect: { leaseExpiresAt: stopped.leaseExpiresAt } });
-      }
-      return {
-        v: RUNTIME_PROTOCOL_VERSION,
-        kind: "commandAck",
-        commandId: args[4] ?? effect.id,
-        accepted: true,
-      };
-    });
-    expect(await runEffectSweep(db, { effectIds: [effect.id], limit: 1 })).toMatchObject({
-      completed: 1,
-    });
-    expect(writes).toEqual(["StopAgent", "RemoveWorktree", "PurgeAgentSession"]);
   });
 });
 
@@ -1599,28 +1533,16 @@ describe("runtime process effect dispatch", () => {
           executionGeneration: 7,
           turnIncarnationId: effect.spawnIncarnationId,
         });
-        const cleanup = (
-          await db.select().from(taskEffects).where(eq(taskEffects.taskId, scaffold.taskId))
-        ).find((row) => row.effectKind === "worktree_cleanup" && row.target === String(worker.id));
-        if (!cleanup) throw new Error("terminal cleanup missing");
-        expect(await runEffectSweep(db, { effectIds: [cleanup.id], limit: 1 })).toMatchObject({
-          completed: 1,
-          ambiguous: 0,
+        expect(await removalPending(db, authority.runtimeId, worker.id)).toMatchObject({
+          scope: "checkout",
         });
-        expect(
-          runtimeMocks.sendRuntimeCommand.mock.calls.some(
-            ([, command]) =>
-              command.type === "StopAgent" &&
-              command.agentId === String(worker.id) &&
-              command.keepWorktree === false,
-          ),
-        ).toBe(true);
+        const sentBeforeRemoval = runtimeMocks.sendRuntimeCommand.mock.calls.length;
+        await confirmTestAgentDataRemoval(db, authority.runtimeId, worker.id);
+        expect(runtimeMocks.sendRuntimeCommand).toHaveBeenCalledTimes(sentBeforeRemoval);
+        expect(await removalPending(db, authority.runtimeId, worker.id)).toBeUndefined();
         expect(
           (await db.select().from(taskEffects).where(eq(taskEffects.id, effect.id)))[0]?.state,
         ).toBe("succeeded");
-        expect(
-          (await db.select().from(taskEffects).where(eq(taskEffects.id, cleanup.id)))[0],
-        ).toMatchObject({ state: "succeeded", lastError: null });
         expect((await db.select().from(agents).where(eq(agents.id, worker.id)))[0]).toMatchObject({
           executionGeneration: 7,
           worktreePath: "",
@@ -2082,7 +2004,6 @@ describe("runtime process effect dispatch", () => {
     ).toMatchObject({ state: "working", pid: 4242, restartAttempts: 2 });
     expect(runtimeMocks.sendRuntimeCommand.mock.calls[0]?.[1]).toMatchObject({
       type: "StopAgent",
-      keepWorktree: true,
       expectedExecutionGeneration: 7,
       expectedSpawnIncarnationId: f.effect.spawnIncarnationId,
     });
@@ -2568,7 +2489,6 @@ describe("runtime process effect dispatch", () => {
         expect(runtimeMocks.sendRuntimeCommand.mock.calls[0]?.[1]).toMatchObject({
           expectedExecutionGeneration: 7,
           expectedSpawnIncarnationId: f.effect.spawnIncarnationId,
-          keepWorktree: true,
         });
       } else {
         const streamEpoch = crypto.randomUUID();
@@ -2820,7 +2740,6 @@ describe("runtime process effect dispatch", () => {
           type: "StopAgent",
           agentId: effect.agentId,
           reason,
-          keepWorktree: true,
           expectedExecutionGeneration: 7,
           expectedSpawnIncarnationId: effect.spawnIncarnationId,
         },
@@ -3883,7 +3802,6 @@ describe("runtime process effect dispatch", () => {
                 ],
             authority.connectionId,
           ),
-          refireExecutionInvalidationFence: () => Promise.resolve(),
         });
         const expectedState = absent ? "unknown" : starting ? "working" : "idle";
         expect(await readOwner()).toMatchObject({

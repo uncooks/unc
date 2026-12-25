@@ -504,46 +504,44 @@ impl StartupGc {
         toolchains: Option<ToolchainState>,
         now: impl FnOnce() -> DateTime<Utc>,
     ) {
-        let pass = if let Some(toolchains) = toolchains {
-            let (lease, pass) = DeletionLease::new();
-            match toolchains.gc_decision(lease).await {
-                GcDecision::Default => Some(pass),
-                GcDecision::Skip => {
-                    tracing::warn!(
-                        "mise GC: configure was admitted but not committed; skipping deletion"
-                    );
-                    return;
-                }
-                GcDecision::Committed(retention) => {
-                    drop(pass);
-                    self.run_after_install(toolchains.subscribe_ready(), retention, now)
-                        .await;
-                    return;
-                }
-            }
-        } else {
-            None
+        let Some(toolchains) = toolchains else {
+            tracing::info!("mise GC: toolchain configuration unavailable; skipping deletion");
+            return;
         };
-        self.delete(now(), pass).await;
+        let (lease, pass) = DeletionLease::new();
+        match toolchains.gc_decision(lease).await {
+            GcDecision::Skip => {
+                tracing::info!(
+                    "mise GC: no complete configuration in this process; skipping deletion"
+                );
+            }
+            GcDecision::Committed(retention) => {
+                self.run_after_install(toolchains.subscribe_ready(), retention, pass, now)
+                    .await;
+            }
+        }
     }
 
     async fn run_after_install(
         mut self,
         mut ready: tokio::sync::watch::Receiver<Option<crate::toolchain::ToolchainsInstallOutcome>>,
         retention: Arc<RetentionMap>,
+        mut pass: DeletionPass,
         now: impl FnOnce() -> DateTime<Utc>,
     ) {
         // Wait independently of the deletion budget, which begins at listing.
         let budget = TOOLCHAIN_INSTALL_TIMEOUT + TOOLCHAIN_APPLY_TIMEOUT;
-        if !matches!(
-            tokio::time::timeout(budget, ready.wait_for(Option::is_some)).await,
-            Ok(Ok(_))
-        ) {
+        let ready = tokio::select! {
+            biased;
+            () = pass.cancelled() => return,
+            result = tokio::time::timeout(budget, ready.wait_for(Option::is_some)) => result.is_ok_and(|ready| ready.is_ok()),
+        };
+        if !ready {
             tracing::warn!("mise GC: no install outcome; skipping deletion");
             return;
         }
         self.retention = retention;
-        self.delete(now(), None).await;
+        self.delete(now(), Some(pass)).await;
     }
 
     async fn delete(self, now: DateTime<Utc>, pass: Option<DeletionPass>) {
@@ -775,20 +773,28 @@ pub(crate) async fn write_scoped_retention_snapshot(
     private: PinnedRoot,
     root: PinnedRoot,
     policies: RepoRetentionPolicies,
+    retention_complete: bool,
 ) -> io::Result<RetentionMap> {
     detached(move || {
-        let resolved = RepoStore::recorded_at(root)
-            .and_then(|markers| resolve_retention_policies(&markers, policies));
-        let map = match resolved {
-            Ok(map) => persist_retention_snapshot(&private, map, false)?,
-            Err(error) => {
-                tracing::warn!(%error, "mise GC: retaining prior policy because physical scope is unproven");
-                persist_retention_snapshot(
-                    &private,
-                    RetentionMap::from([(UNPROVEN_SCOPE.into(), None)]),
-                    true,
-                )?
+        let unproven = || {
+            persist_retention_snapshot(
+                &private,
+                RetentionMap::from([(UNPROVEN_SCOPE.into(), None)]),
+                true,
+            )
+        };
+        let map = if retention_complete {
+            let resolved = RepoStore::recorded_at(root)
+                .and_then(|markers| resolve_retention_policies(&markers, policies));
+            match resolved {
+                Ok(map) => persist_retention_snapshot(&private, map, false)?,
+                Err(error) => {
+                    tracing::warn!(%error, "mise GC: retaining prior policy because physical scope is unproven");
+                    unproven()?
+                }
             }
+        } else {
+            unproven()?
         };
         Ok(effective_policies(map))
     })
@@ -1398,7 +1404,12 @@ mod tests {
         let route = "https://github.com/team/a-b/c";
         let alias = "https://www.github.com:443/TEAM/A-B/C.git/";
         let sync = |policies| {
-            write_scoped_retention_snapshot(fx.gc.private.clone(), fx.gc.repos.clone(), policies)
+            write_scoped_retention_snapshot(
+                fx.gc.private.clone(),
+                fx.gc.repos.clone(),
+                policies,
+                true,
+            )
         };
         let mut ledger = fx.stale_node_ledger();
         let a_usage = &mut ledger.versions.get_mut("node@20.0.0").unwrap().repos;
@@ -1462,6 +1473,7 @@ mod tests {
             fx.gc.private.clone(),
             fx.gc.repos.clone(),
             RepoRetentionPolicies::new(),
+            true,
         )
         .await
         .unwrap();
@@ -1549,57 +1561,186 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mise_gc_no_command_uses_boot_snapshot_or_default_after_settle_deadline() {
+    async fn mise_gc_incomplete_scope_overrides_a_finite_commit_with_the_same_pins() {
+        use crate::toolchain::{
+            ConfigureToolchainsAckResult, ToolchainPin, ToolchainsInstallOutcome,
+        };
+        use crate::types::{GitProviderKind, VerifiedRepoOwner};
+
         let fx = Fixture::new();
         if fx.gc.sandbox.abi().is_none() {
             return;
         }
+        let marker = fx.verified_store("legacy", &[]);
+        let repo = physical_key(&marker);
         let mut ledger = fx.stale_node_ledger();
-        ledger.versions.get_mut("node@20.0.0").unwrap().last_seen =
-            fx.now() - chrono::Duration::days(8);
-        let repo = physical_key(&fx.verified_store("legacy", &[]));
         ledger.versions.get_mut("node@20.0.0").unwrap().repos = BTreeSet::from([repo.clone()]);
         fx.write_ledger(&ledger);
-        let listing = serde_json::json!({ "node": [fx.install_fixture("node", "20.0.0")] });
-        let log = fx.log_inventory_and_uninstall(&listing);
-        for persisted in [false, true] {
-            if persisted {
-                write_retention_snapshot(
+        let log = fx.log_inventory_and_uninstall(&serde_json::json!({
+            "node": [fx.install_fixture("node", "20.0.0")],
+        }));
+
+        let configure = fx._temp.path().join("configure");
+        let config = fx.gc.home.join(GLOBAL_CONFIG);
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        crate::test_exec::install_executable(
+            &configure,
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\nconfigure) cat >'{}';;\ninstall) exit 0;;\nesac\n",
+                config.display()
+            ),
+        );
+        let toolchains = vec![ToolchainPin {
+            tool: "jq".into(),
+            version: "1.7.1".into(),
+        }];
+        let policies = RepoRetentionPolicies::from([(
+            (
+                "https://github.com/team/a-b/c".into(),
+                VerifiedRepoOwner {
+                    provider: GitProviderKind::Github,
+                    forge_origin: "https://github.com".into(),
+                    repository_id: "17".into(),
+                },
+            ),
+            Some(7),
+        )]);
+        let state = ToolchainState::with_home(configure, fx.gc.home.clone());
+        let apply = |policies, complete| {
+            state.apply(
+                fx.gc.private.clone(),
+                fx.gc.repos.clone(),
+                toolchains.clone(),
+                policies,
+                complete,
+            )
+        };
+        assert!(matches!(
+            apply(policies, true).await.unwrap(),
+            ConfigureToolchainsAckResult::Applied { .. }
+        ));
+        assert_eq!(
+            *state
+                .subscribe_ready()
+                .wait_for(Option::is_some)
+                .await
+                .unwrap(),
+            Some(ToolchainsInstallOutcome::Ok)
+        );
+        assert_eq!(
+            read_retention_snapshot(&fx.gc.private).unwrap(),
+            RetentionMap::from([(repo.clone(), Some(7))])
+        );
+        assert_eq!(
+            apply(RepoRetentionPolicies::new(), false).await.unwrap(),
+            ConfigureToolchainsAckResult::AlreadyApplied
+        );
+        assert_eq!(
+            read_retention_snapshot(&fx.gc.private).unwrap(),
+            RetentionMap::from([(repo, Some(7)), (UNPROVEN_SCOPE.into(), None)])
+        );
+        fs::File::create_new(fx.marker()).unwrap();
+        let startup = fx.prepare().unwrap().1.unwrap();
+        startup.run_with_clock(Some(state), || fx.now()).await;
+        assert!(!log.exists());
+    }
+
+    #[tokio::test]
+    async fn mise_gc_late_incomplete_scope_is_persisted_after_the_window() {
+        use crate::toolchain::ConfigureToolchainsAckResult;
+
+        let fx = Fixture::new();
+        if fx.gc.sandbox.abi().is_none() {
+            return;
+        }
+        let repo = physical_key(&fx.verified_store("legacy", &[]));
+        let mut ledger = fx.stale_node_ledger();
+        ledger.versions.get_mut("node@20.0.0").unwrap().repos = BTreeSet::from([repo.clone()]);
+        fx.write_ledger(&ledger);
+        let log = fx.log_inventory_and_uninstall(&serde_json::json!({
+            "node": [fx.install_fixture("node", "20.0.0")],
+        }));
+        let prior = RetentionMap::from([(repo, Some(7))]);
+        write_retention_snapshot(fx.gc.private.clone(), prior.clone())
+            .await
+            .unwrap();
+        fs::File::create_new(fx.marker()).unwrap();
+        let startup = fx.prepare().unwrap().1.unwrap();
+
+        crate::test_clock::frozen(async {
+            let state = ToolchainState::with_home(fx.gc.program.clone(), fx.gc.home.clone());
+            state.mark_admitted();
+            let run = startup.run_with_clock(Some(state.clone()), || fx.now());
+            tokio::pin!(run);
+            assert!(futures_util::poll!(&mut run).is_pending());
+            tokio::time::advance(Duration::from_secs(121)).await;
+            run.await;
+            assert_eq!(read_retention_snapshot(&fx.gc.private).unwrap(), prior);
+            assert_eq!(
+                state
+                    .apply(
+                        fx.gc.private.clone(),
+                        fx.gc.repos.clone(),
+                        Vec::new(),
+                        Default::default(),
+                        false
+                    )
+                    .await
+                    .unwrap(),
+                ConfigureToolchainsAckResult::Late
+            );
+        })
+        .await;
+        let mut expected = prior;
+        expected.insert(UNPROVEN_SCOPE.into(), None);
+        assert_eq!(read_retention_snapshot(&fx.gc.private).unwrap(), expected);
+        assert!(!log.exists());
+    }
+
+    #[tokio::test]
+    async fn mise_gc_restart_requires_a_new_complete_scope() {
+        let fx = Fixture::new();
+        if fx.gc.sandbox.abi().is_none() {
+            return;
+        }
+        let repo = physical_key(&fx.verified_store("legacy", &[]));
+        let mut ledger = fx.stale_node_ledger();
+        ledger.versions.get_mut("node@20.0.0").unwrap().repos = BTreeSet::from([repo.clone()]);
+        fx.write_ledger(&ledger);
+        let log = fx.log_inventory_and_uninstall(&serde_json::json!({
+            "node": [fx.install_fixture("node", "20.0.0")],
+        }));
+        for marker in [false, true] {
+            let prior = RetentionMap::from([(repo.clone(), Some(7))]);
+            write_retention_snapshot(fx.gc.private.clone(), prior)
+                .await
+                .unwrap();
+            if marker {
+                write_scoped_retention_snapshot(
                     fx.gc.private.clone(),
-                    RetentionMap::from([(repo.clone(), Some(7))]),
+                    fx.gc.repos.clone(),
+                    Default::default(),
+                    false,
                 )
                 .await
                 .unwrap();
             }
-            fs::File::create_new(fx.marker()).unwrap();
-            let (_, startup) = fx.prepare().unwrap();
-            let startup = startup.unwrap();
-            if persisted {
-                // Startup uses the map captured at prepare, not this rewrite.
-                write_retention_snapshot(
-                    fx.gc.private.clone(),
-                    RetentionMap::from([(repo.clone(), None)]),
-                )
-                .await
-                .unwrap();
-            }
-            crate::test_clock::frozen(async {
-                let state = ToolchainState::new(fx.gc.program.clone());
-                let run = startup.run_with_clock(Some(state), || fx.now());
-                tokio::pin!(run);
-                assert!(futures_util::poll!(&mut run).is_pending());
+            for capable in [false, true] {
+                fs::File::create_new(fx.marker()).unwrap();
+                let startup = fx.prepare().unwrap().1.unwrap();
+                crate::test_clock::frozen(async {
+                    let state = capable.then(|| ToolchainState::new(fx.gc.program.clone()));
+                    let run = startup.run_with_clock(state, || fx.now());
+                    tokio::pin!(run);
+                    if capable {
+                        assert!(futures_util::poll!(&mut run).is_pending());
+                        tokio::time::advance(Duration::from_secs(121)).await;
+                    }
+                    run.await;
+                })
+                .await;
                 assert!(!log.exists());
-                tokio::time::advance(Duration::from_millis(120_001)).await;
-                run.await;
-            })
-            .await;
-            let expected = if persisted {
-                "ls:--installed\nuninstall:node@20.0.0\n"
-            } else {
-                "ls:--installed\n"
-            };
-            assert_eq!(fs::read_to_string(&log).unwrap(), expected);
-            fs::remove_file(&log).unwrap();
+            }
         }
     }
 
@@ -1633,10 +1774,12 @@ mod tests {
         let boot_policy = RetentionMap::from([("forever".into(), Some(7))]);
         let new_policy = RetentionMap::from([("forever".into(), None)]);
         let (installed, ready) = tokio::sync::watch::channel(None);
+        let (_lease, pass) = DeletionLease::new();
         crate::test_clock::frozen(async {
             let run = fx.startup(ledger, boot_policy).run_after_install(
                 ready,
                 Arc::new(new_policy),
+                pass,
                 || fx.now(),
             );
             tokio::pin!(run);
@@ -1665,7 +1808,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mise_gc_default_uninstall_quiesces_before_configure_and_never_resumes() {
+    async fn mise_gc_uninstall_quiesces_before_configuration_and_never_resumes() {
         let fx = Fixture::new();
         if fx.gc.sandbox.abi().is_none() {
             return;

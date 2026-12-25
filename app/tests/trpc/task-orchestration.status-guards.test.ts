@@ -28,6 +28,7 @@ import {
   pendingAgentInputs,
   taskResults,
   agents,
+  agentDataRemovals,
   artifacts,
   memories,
   memoryKinds,
@@ -52,16 +53,9 @@ import { ulid } from "ulid";
 import { createTestDatabase, destroyTestDatabase, observeTestDatabase } from "../helpers/db";
 import { attachFixtureRepository, scaffoldTask } from "../helpers/fixtures";
 import { acceptConversationResult, submitConversationResult } from "../helpers/result-fixtures";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { confirmTestAgentDataRemoval, createTestRuntime } from "../helpers/runtime-fixtures";
 import { markRuntimeReady, registerStubRuntimeSocket } from "@/server/runtime/connection";
 import type { TestDb } from "../helpers/db";
-
-vi.mock("@/server/engine/worktree-cleanup", async () => {
-  const actual = await vi.importActual<typeof import("@/server/engine/worktree-cleanup")>(
-    "@/server/engine/worktree-cleanup",
-  );
-  return { ...actual, cleanupTaskWorktrees: vi.fn(() => Promise.resolve()) };
-});
 
 vi.mock("@/server/runtime/connection", async (importOriginal) => {
   const { acceptCommandWithAck, checkedCommandWithAckMock } =
@@ -122,7 +116,6 @@ vi.mock("@/server/mcp/auth", () => ({
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
 import { reopenCompletedTaskForAgent } from "@/server/engine/review";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
-import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import type { PullRequestStatus } from "@/server/git/provider-types";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
@@ -148,7 +141,6 @@ import { resolveTaskState } from "@/server/task-state/resolve";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { PINNED_PR_POLICY } from "@/server/runtime/dispatch-policy";
 import { PINNED_PUBLICATION_CAPABILITY } from "@/server/runtime/protocol";
-import { cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
 import * as providerTerminal from "@/server/engine/results/provider-terminal";
 import * as terminalWriters from "@/server/task-state/terminal-writers";
 import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
@@ -164,7 +156,6 @@ import {
 
 beforeEach(() => {
   process.env.VITEST = "true";
-  vi.mocked(cleanupTaskWorktrees).mockClear();
   vi.mocked(sendRuntimeCommand).mockClear();
 });
 
@@ -278,7 +269,7 @@ describe("updateStatus expectedPhase (cross-project move)", () => {
       const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
       expect(state?.phase).toBe("plan");
       expect(await cancelledEvents(db, s.taskId)).toHaveLength(0);
-      expect(vi.mocked(cleanupTaskWorktrees)).not.toHaveBeenCalled();
+      expect(await removals(db, s.coordinator.id)).toEqual([]);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -423,15 +414,8 @@ describe("updateStatus composite abandon action", () => {
     return memoryId;
   }
 
-  async function cleanupEffects(db: TestDb, taskId: string) {
-    return db
-      .select()
-      .from(taskEffects)
-      .where(and(eq(taskEffects.taskId, taskId), eq(taskEffects.effectKind, "worktree_cleanup")));
-  }
-
   it.each(["before", "after"] as const)(
-    "retires a disconnected owner when its runtime is deleted %s cancellation",
+    "leaves no checkout removal for a runtime deleted %s cancellation",
     async (when) => {
       const { db, pglite } = await createTestDatabase();
       try {
@@ -446,25 +430,17 @@ describe("updateStatus composite abandon action", () => {
           id: s.taskId,
           ...(await abandonActionCredentials(db, s.taskId)),
         });
-        if (when === "after") await removeRuntime();
-        const [effect] = await cleanupEffects(db, s.taskId);
-        if (!effect) throw new Error("Missing cleanup");
-        expect(effect.payload).toMatchObject({
-          runtimeId: when === "before" ? null : runtimeId,
-          worktreePath: "/w1",
-        });
-        await runEffectSweep(db, {
-          lane: "db",
-          localSessions: [],
-          effectIds: [effect.id],
-          limit: 1,
-        });
-        expect(await cleanupEffects(db, s.taskId)).toMatchObject([
-          { state: "dead", lastError: "source_runtime_deleted" },
-        ]);
-        expect(await db.select().from(agents).where(eq(agents.taskId, s.taskId))).toMatchObject([
-          { state: "unknown", pid: null, worktreePath: "/w1" },
-        ]);
+        if (when === "after") {
+          expect(await removals(db, s.coordinator.id)).toMatchObject([
+            { runtimeId, scope: "checkout" },
+          ]);
+          await removeRuntime();
+        } else {
+          expect(await db.select().from(agents).where(eq(agents.taskId, s.taskId))).toMatchObject([
+            { state: "unknown", pid: null, worktreePath: "" },
+          ]);
+        }
+        expect(await removals(db, s.coordinator.id)).toEqual([]);
         expect(sendRuntimeCommand).not.toHaveBeenCalled();
       } finally {
         await destroyTestDatabase(pglite);
@@ -473,7 +449,7 @@ describe("updateStatus composite abandon action", () => {
   );
 
   it.each(["task", "goal"] as const)(
-    "closes a running %s and replays without awaiting owner cleanup",
+    "closes a running %s and replays without awaiting checkout removal",
     async (kind) => {
       const { db, pglite } = await createTestDatabase();
       try {
@@ -482,7 +458,7 @@ describe("updateStatus composite abandon action", () => {
           taskStatus: "running",
           coordinatorState: kind === "task" ? "unknown" : "working",
         });
-        await pinConnectedRuntime(db, s);
+        const runtimeId = await pinConnectedRuntime(db, s);
         await db
           .update(agents)
           .set({ turnIncarnationId: crypto.randomUUID() })
@@ -523,8 +499,8 @@ describe("updateStatus composite abandon action", () => {
         const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, taskId));
         expect(state).toMatchObject({ phase: "closed", outcome: "abandoned" });
         await expectTaskParticipation(db, taskId, s.userId, [peerId]);
-        const pending = await cleanupEffects(db, s.taskId);
-        expect(pending).toMatchObject([{ state: "pending", target: String(s.coordinator.id) }]);
+        const pending = await removals(db, s.coordinator.id);
+        expect(pending).toMatchObject([{ scope: "checkout", runtimeId }]);
         expect(await readTaskStatus(db, s.taskId)).toBe("cancelled");
 
         const replayed = await caller.updateStatus({
@@ -535,19 +511,10 @@ describe("updateStatus composite abandon action", () => {
         expect(replayed).toMatchObject({ id: taskId });
         expect(replayed).not.toHaveProperty("remoteId");
         await expectTaskParticipation(db, taskId, s.userId, [peerId]);
-        expect(cleanupTaskWorktrees).not.toHaveBeenCalled();
-        expect(await cleanupEffects(db, s.taskId)).toEqual(pending);
+        expect(await removals(db, s.coordinator.id)).toEqual(pending);
         expect(sendRuntimeCommand).not.toHaveBeenCalled();
-        await runEffectSweep(db, {
-          lane: "runtime",
-          effectIds: pending.map((row) => row.id),
-          limit: 1,
-        });
-        expect(await cleanupEffects(db, s.taskId)).toMatchObject([{ state: "succeeded" }]);
-        // An accepted destructive stop also removes the live child's tree.
-        expect(vi.mocked(sendRuntimeCommand).mock.calls.map((call) => call[1])).toMatchObject([
-          kind === "task" ? { type: "RemoveWorktree" } : { type: "StopAgent", keepWorktree: false },
-        ]);
+        await confirmTestAgentDataRemoval(db, runtimeId, s.coordinator.id);
+        expect(await removals(db, s.coordinator.id)).toEqual([]);
         expect(await db.select().from(agents).where(eq(agents.taskId, s.taskId))).toMatchObject([
           { worktreePath: "", state: "unknown" },
         ]);
@@ -574,7 +541,7 @@ describe("updateStatus composite abandon action", () => {
           },
         }),
       ).rejects.toMatchObject({ code: "CONFLICT" });
-      expect(vi.mocked(cleanupTaskWorktrees)).not.toHaveBeenCalled();
+      expect(await removals(db, s.coordinator.id)).toEqual([]);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -630,7 +597,7 @@ describe("updateStatus composite abandon action", () => {
           /from "task_states" where\b.*\bfor update\b/i.test(sql),
         ),
       ).toHaveLength(1);
-      expect(cleanupTaskWorktrees).not.toHaveBeenCalled();
+      expect(await removals(db, s.coordinator.id)).toEqual([]);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -1459,7 +1426,7 @@ describe("updateStatus on a merged pull request", () => {
         .from(resultAttempts)
         .where(eq(resultAttempts.id, attempt.attemptId));
       expect(untouched?.state).toBe("submitted");
-      expect(vi.mocked(cleanupTaskWorktrees)).not.toHaveBeenCalled();
+      expect(await removals(db, s.coordinator.id)).toEqual([]);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -2172,47 +2139,18 @@ async function completeByUser(db: TestDb, taskId: string): Promise<string> {
   return closed.eventId;
 }
 
-/**
- * Settle the closed cycle's stop and cleanup, then reopen it as a follow-up
- * cycle through the real reopen writer. Returns the reopen time.
- */
+function removals(db: TestDb, agentId: number) {
+  return db.select().from(agentDataRemovals).where(eq(agentDataRemovals.agentId, agentId));
+}
+
+/** Confirm the checkout removal and reopen through the real follow-up writer. */
 async function reopenClosedTask(db: TestDb, s: Awaited<ReturnType<typeof scaffoldTask>>) {
   const closed = await resolveTaskState(db, s.taskId);
   if (closed?.phase !== "closed") throw new Error("task is not closed");
-  const owners = await db.select().from(agents).where(eq(agents.taskId, s.taskId));
-  for (const owner of owners) {
-    if (owner.runtimeId === null || owner.turnIncarnationId === null) continue;
-    const { runtimeId, turnIncarnationId } = owner;
-    await db.transaction((tx) =>
-      appendAndProjectAgentLifecycle(tx, {
-        taskId: s.taskId,
-        agentId: owner.id,
-        dedupeKey: `test:archive-close-exit:${closed.transitionId}:${String(owner.id)}`,
-        previousLifecycleEventId: owner.lastLifecycleEventId,
-        source: "runtime",
-        payload: {
-          type: "AgentLifecycleExited",
-          agentId: owner.id,
-          runtimeId,
-          executionGeneration: owner.executionGeneration,
-          spawnIncarnationId: turnIncarnationId,
-          exitCode: 0,
-          signal: null,
-          reason: "stopped",
-        },
-      }),
-    );
-  }
-  await db
-    .update(taskEffects)
-    .set({ state: "succeeded" })
-    .where(
-      and(
-        eq(taskEffects.taskId, s.taskId),
-        inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
-      ),
-    );
-  const [coordinator] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+  const [owner] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+  if (!owner?.runtimeId) throw new Error("coordinator runtime missing");
+  await confirmTestAgentDataRemoval(db, owner.runtimeId, owner.id);
+  const [coordinator] = await db.select().from(agents).where(eq(agents.id, owner.id));
   if (!coordinator) throw new Error("coordinator missing");
   const reopened = await reopenCompletedTaskForAgent(db, s.taskId, coordinator, {
     userId: s.userId,
@@ -2562,7 +2500,7 @@ describe("member Close conversation", () => {
       ).filter((effect) => !before.has(effect.id));
       const armedKinds = armed.map((effect) => effect.effectKind);
       expect(armedKinds).toContain("memory_stage_publish_direct");
-      expect(armedKinds).toContain("worktree_cleanup");
+      expect(await removals(db, s.coordinator.id)).toMatchObject([{ scope: "checkout" }]);
       expect(
         armedKinds.filter((kind) => kind.startsWith("provider_") || kind.includes("document")),
       ).toEqual([]);
@@ -2704,6 +2642,7 @@ describe("member Close conversation", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      const runtimeId = await pinConnectedRuntime(db, s);
       const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
       if (!task) throw new Error("Task missing");
       await updateTaskPolicy(db, s.taskId, {
@@ -2747,11 +2686,9 @@ describe("member Close conversation", () => {
           (event) => event.eventType === "TaskCompleted",
         )?.payload,
       ).toMatchObject({ closingResult: { attemptId: accepted.attemptId } });
-      expect(
-        (await db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId))).map(
-          (effect) => effect.effectKind,
-        ),
-      ).toContain("worktree_cleanup");
+      expect(await removals(db, s.coordinator.id)).toMatchObject([
+        { runtimeId, scope: "checkout" },
+      ]);
     } finally {
       await destroyTestDatabase(pglite);
     }

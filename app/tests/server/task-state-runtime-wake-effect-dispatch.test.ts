@@ -1,3 +1,8 @@
+import { sendAgentDataRemovals } from "@/server/engine/agent-data-removal-dispatch";
+import { CommandAckLostError } from "@/server/runtime/command-errors";
+import { claimDueWakeups } from "@/server/scheduler/wakeups";
+import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import {
   accountIntegrationProjects,
   accountIntegrations,
@@ -1752,9 +1757,9 @@ describe("trigger-head wake ownership", () => {
     },
   );
 
-  it.each(["pending", "leased", "ambiguous"] as const)(
-    "waits for %s worktree cleanup before adopting the remote branch",
-    async (cleanupState) => {
+  it.each(["not sent yet", "runtime will retry", "ACK lost"] as const)(
+    "waits for checkout removal before adopting the remote branch (%s)",
+    async (removalState) => {
       const f = await insertWakeEffect();
       const { task } = await installTestCodeTarget(db, f.taskId, { adoptFromSha: "a".repeat(40) });
       await db.update(agents).set({ branchName: "b1" }).where(eq(agents.id, f.agentId));
@@ -1768,46 +1773,97 @@ describe("trigger-head wake ownership", () => {
           },
         })
         .where(eq(taskEffects.id, f.effect.id));
-      const cleanupId = ulid();
-      await db.insert(taskEffects).values({
-        id: cleanupId,
-        taskId: f.taskId,
-        effectKind: "worktree_cleanup",
-        target: String(f.agentId),
-        originCycle: 1,
-        runtimeId: f.runtimeId,
-        agentId: String(f.agentId),
-        executionGeneration: 6,
-        spawnIncarnationId: crypto.randomUUID(),
-        state: cleanupState,
-        ...(cleanupState === "leased"
-          ? { leaseToken: "cleanup-lease", leaseExpiresAt: new Date(Date.now() + 60_000) }
-          : {}),
-        payload: {
-          worktreePath: "/tmp/old-target",
-          runtimeId: f.runtimeId,
-          executionGeneration: 6,
-          spawnIncarnationId: crypto.randomUUID(),
-        },
+      const request = { runtimeId: f.runtimeId, agentId: f.agentId, scope: "checkout" as const };
+      await db.transaction(async (tx) => {
+        await tx
+          .select({ id: agents.id })
+          .from(agents)
+          .where(eq(agents.id, f.agentId))
+          .for("update");
+        await requestAgentDataRemoval(tx, [request]);
       });
+      const row = await removalPending(db, f.runtimeId, f.agentId);
+      if (!row) throw new Error("Missing checkout removal");
+      if (removalState !== "not sent yet") {
+        const now = new Date();
+        const [lease] = await claimDueWakeups(db, {
+          lane: "service",
+          now,
+          limit: 1,
+          localSessions: [f.authority],
+        });
+        if (!lease) throw new Error("Missing removal service lease");
+        const send = checkedSpyOn(commands, "sendRuntimeCommand");
+        await send.withImplementation(
+          async (...args) => {
+            const message = wireEnvelopeOf(args);
+            await runSendBoundary(args);
+            if (removalState === "ACK lost") {
+              throw new CommandAckLostError({
+                runtimeId: f.runtimeId,
+                commandId: message.commandId,
+                commandType: message.command.type,
+                dispatchedAt: now,
+                message: "Removal acknowledgement lost",
+              });
+            }
+            return {
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: message.commandId,
+              accepted: true,
+              result: { done: false, retrySoon: true },
+            };
+          },
+          async () => {
+            await sendAgentDataRemovals(
+              {
+                db,
+                runtimeId: f.runtimeId,
+                authority: f.authority,
+                leaseToken: lease.leaseToken,
+                leaseNow: () => now,
+              },
+              (removal, result) => settleAgentDataRemoval(db, removal, result),
+            );
+          },
+        );
+        expect(send).toHaveBeenLastCalledWith(
+          f.runtimeId,
+          { type: "RemoveCheckout", agentId: f.agentId },
+          90_000,
+          f.authority,
+          undefined,
+          undefined,
+          expect.any(Function),
+        );
+        expect(await removalPending(db, f.runtimeId, f.agentId)).toMatchObject({
+          id: row.id,
+          attemptedAt: now,
+          lastError: null,
+        });
+        send.mockRestore();
+      }
+
       const sends = countSends();
       await runEffectSweep(db, { effectIds: [f.effect.id] });
       expect(sends()).toBe(0);
       const [waiting] = await db.select().from(taskEffects).where(eq(taskEffects.id, f.effect.id));
-      expect(waiting).toMatchObject({ state: "pending" });
-      expect(
-        (await db.select().from(taskEffects).where(eq(taskEffects.id, cleanupId)))[0]?.state,
-      ).toBe(cleanupState);
-      await db.update(taskEffects).set({ state: "succeeded" }).where(eq(taskEffects.id, cleanupId));
-      if (!waiting) throw new Error("Missing waiting wake");
+      expect(waiting).toMatchObject({
+        state: "pending",
+        dispatchedAt: null,
+        attempts: f.effect.attempts,
+      });
+      expect(await removalPending(db, f.runtimeId, f.agentId)).toMatchObject({
+        id: row.id,
+        scope: "checkout",
+        wanted: true,
+      });
+      await settleAgentDataRemoval(db, row, { done: true });
+      expect(await removalPending(db, f.runtimeId, f.agentId)).toBeUndefined();
       await runEffectSweep(db, {
         effectIds: [f.effect.id],
-        now: new Date(
-          Math.max(
-            waiting.availableAt.getTime(),
-            (await effectRetryClock(db, { effectIds: [f.effect.id] })).getTime(),
-          ),
-        ),
+        now: await effectRetryClock(db, { effectIds: [f.effect.id] }),
       });
       expect(sends()).toBe(1);
       expect(runtimeMocks.sendCommandWithAck.mock.calls[0]?.[1].command).toMatchObject({

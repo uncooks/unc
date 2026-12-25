@@ -74,9 +74,7 @@ async function resolveManagerWorktreeForTask(
 
     const paths = [...new Set(owners.map((owner) => owner.worktreePath))];
     const result = parseWorktreePathCheckResult(await check(paths), paths);
-    // Only explicit path-check evidence proves a path missing; an ordinary
-    // listing supplies no absence evidence.
-    const missing = new Set(result.missingPaths ?? []);
+    const missing = new Set(result.missingPaths);
     const available = owners.find((owner) => !missing.has(owner.worktreePath));
     if (available) return available.worktreePath;
     if (owners.length < LIST_WORKTREES_MAX_CHECK_PATHS) return null;
@@ -133,7 +131,7 @@ export async function runUsageProbeStage(
         async (checkPaths) => {
           const ack = await sendRuntimeCommand(
             context.runtimeId,
-            listWorktreesCommand({ pageSize: 1, checkPaths }),
+            listWorktreesCommand(checkPaths),
             undefined,
             context.authority,
             undefined,

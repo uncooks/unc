@@ -145,6 +145,16 @@ pub struct DockerEnv {
 }
 
 impl DockerEnv {
+    pub(crate) fn removal_socket(&self) -> Option<PathBuf> {
+        use std::os::unix::fs::FileTypeExt;
+        let path = resolve_socket_path(self)?;
+        std::fs::metadata(&path)
+            .ok()?
+            .file_type()
+            .is_socket()
+            .then_some(path)
+    }
+
     pub fn capture() -> Self {
         Self {
             unc_docker_socket: std::env::var("UNC_DOCKER_SOCKET").ok(),

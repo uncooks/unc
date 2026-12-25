@@ -68,7 +68,6 @@ async fn inactivity_observation_fires() {
         .handle_command(Command::StopAgent {
             agent_id: id,
             reason: None,
-            keep_worktree: false,
             expected_execution_generation: None,
             expected_spawn_incarnation_id: None,
         })

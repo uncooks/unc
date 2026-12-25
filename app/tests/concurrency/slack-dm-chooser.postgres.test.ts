@@ -1,3 +1,5 @@
+import { removalPending } from "@/server/engine/agent-data-removal";
+import { confirmTestAgentDataRemoval, connectTestRuntime } from "../helpers/runtime-fixtures";
 import * as connection from "@/server/runtime/connection";
 import * as delivery from "@/server/engine/delivery";
 import { CommandAckTimeoutError } from "@/server/runtime/command-errors";
@@ -930,10 +932,11 @@ describePostgres("core DM decision protocol", () => {
         const original = await f.send("Original private closed holder");
         const taskId = (await row(original.id)).taskId;
         if (!taskId) throw new Error("missing holder task");
-        await f.startTask(taskId);
+        const agent = await f.startTask(taskId);
         const { taskStates } = await import("@/server/db/schema");
         const { closeHandoffFixtureTask } = await import("../helpers/handoff-return");
         await closeHandoffFixtureTask(seed.db, taskId);
+        if (!foreign) await confirmTestAgentDataRemoval(seed.db, f.runtimeId, agent.id);
         await f.expireBurst();
         if (foreign)
           await seed.db
@@ -1516,7 +1519,6 @@ describePostgres("core DM decision protocol", () => {
           const agent = await f.startTask(taskId, false);
           await seed.db.transaction((tx) => armTaskInputMailbox(tx, taskId));
           await drainTaskInputMailbox(taskId, seed.db);
-          const { taskStates, agents, taskEffects } = await import("@/server/db/schema");
           const [state] = await seed.db
             .select()
             .from(taskStates)
@@ -1533,33 +1535,7 @@ describePostgres("core DM decision protocol", () => {
               closure: { outcome: "success", cause: "user" },
             },
           });
-          const [owner] = await seed.db.select().from(agents).where(eq(agents.id, agent.id));
-          if (!owner?.lastLifecycleEventId || !owner.turnIncarnationId)
-            throw new Error("missing closed owner");
-          const { appendAndProjectAgentLifecycle } = await import("@/server/lifecycle/projector");
-          await seed.db.transaction((tx) =>
-            appendAndProjectAgentLifecycle(tx, {
-              taskId,
-              agentId: owner.id,
-              previousLifecycleEventId: owner.lastLifecycleEventId,
-              dedupeKey: `rearmed-exit:${randomUUID()}`,
-              source: "runtime",
-              payload: {
-                type: "AgentLifecycleExited",
-                agentId: owner.id,
-                runtimeId: f.runtimeId,
-                executionGeneration: owner.executionGeneration,
-                spawnIncarnationId: owner.turnIncarnationId ?? "",
-                exitCode: 0,
-                signal: null,
-                reason: "stopped",
-              },
-            }),
-          );
-          await seed.db
-            .update(taskEffects)
-            .set({ state: "succeeded" })
-            .where(eq(taskEffects.taskId, taskId));
+          await confirmTestAgentDataRemoval(seed.db, f.runtimeId, agent.id);
         }
         const { rearmIntegrationInputsOnTerminal } =
           await import("@/server/integrations/routing/claim-lifecycle");
@@ -2603,34 +2579,21 @@ describePostgres("core DM decision protocol", () => {
         },
       });
       expect(result).toBeTruthy();
-      const { agents, taskEffects } = await import("@/server/db/schema");
-      const [owner] = await seed.db.select().from(agents).where(eq(agents.id, startedAgent.id));
-      if (!owner?.lastLifecycleEventId || !owner.turnIncarnationId)
-        throw new Error("missing runtime owner");
-      const { appendAndProjectAgentLifecycle } = await import("@/server/lifecycle/projector");
-      await seed.db.transaction((tx) =>
-        appendAndProjectAgentLifecycle(tx, {
-          taskId: task.id,
-          agentId: owner.id,
-          previousLifecycleEventId: owner.lastLifecycleEventId,
-          dedupeKey: `dm-exit:${randomUUID()}`,
-          source: "runtime",
-          payload: {
-            type: "AgentLifecycleExited",
-            agentId: owner.id,
-            runtimeId: f.runtimeId,
-            executionGeneration: owner.executionGeneration,
-            spawnIncarnationId: owner.turnIncarnationId ?? "",
-            exitCode: 0,
-            signal: null,
-            reason: "stopped",
-          },
-        }),
-      );
+      const session = connection.authorityForRuntime(f.runtimeId);
+      if (!session) throw new Error("Missing runtime session");
+      connection.markRuntimeUnready(f.runtimeId, session.connectionId, session.activeConnectionSeq);
       await seed.db
-        .update(taskEffects)
-        .set({ state: "succeeded" })
-        .where(eq(taskEffects.taskId, task.id));
+        .update(runtimes)
+        .set({
+          status: "disconnected",
+          activeConnectionId: null,
+          activeConnectionSeq: null,
+          connectionLeaseAt: null,
+        })
+        .where(eq(runtimes.id, f.runtimeId));
+      expect(await removalPending(seed.db, f.runtimeId, startedAgent.id)).toMatchObject({
+        scope: "checkout",
+      });
       const before = await seed.db
         .select()
         .from(taskSubscriptions)
@@ -2656,7 +2619,33 @@ describePostgres("core DM decision protocol", () => {
         (await seed.db.select().from(taskStates).where(eq(taskStates.taskId, task.id)))[0]?.phase,
       ).toBe("closed");
       await f.outboxPass();
-      await processDecisionGroup(left.db, (await row(follow.id)).decisionGroupId ?? follow.id);
+      const groupId = (await row(follow.id)).decisionGroupId ?? follow.id;
+      await processDecisionGroup(left.db, groupId);
+      const waiting = await row(groupId);
+      expect(waiting).toMatchObject({
+        decisionRetryAttempts: 0,
+        decisionClaimToken: null,
+      });
+      const due = waiting.decisionDueAt;
+      if (!due) throw new Error("Missing decision-group removal retry");
+      expect(await pins()).toEqual([]);
+      expect((await activeInputs(task.id)).some((input) => input.deliveryId === follow.id)).toBe(
+        false,
+      );
+      expect(
+        (await seed.db.select().from(taskStates).where(eq(taskStates.taskId, task.id)))[0]?.phase,
+      ).toBe("closed");
+
+      await connectTestRuntime(seed.db, f.runtimeId, { session });
+      await confirmTestAgentDataRemoval(seed.db, f.runtimeId, startedAgent.id);
+      const claimed = await runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db), {
+        now: due,
+      });
+      expect(claimed.some(({ id }) => id === groupId)).toBe(true);
+      await processDecisionGroup(right.db, groupId);
+      expect(
+        (await activeInputs(task.id)).filter((input) => input.deliveryId === follow.id),
+      ).toHaveLength(1);
       const reopenedDelivery = await row(follow.id);
       expect(await pins()).toEqual([
         expect.objectContaining({

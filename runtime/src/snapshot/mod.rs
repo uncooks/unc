@@ -154,7 +154,7 @@ impl BuildPool {
         self.slots.clone().acquire_owned().await.unwrap()
     }
 
-    async fn acquire(&self, id: &str) -> BuildPermit {
+    async fn acquire_agent(&self, id: &str) -> OwnedMutexGuard<()> {
         let gate = {
             let mut turns = self.turns.lock().unwrap();
             match turns.iter().find(|turn| turn.id == id) {
@@ -169,8 +169,12 @@ impl BuildPool {
                 }
             }
         };
+        gate.lock_owned().await
+    }
+
+    async fn acquire(&self, id: &str) -> BuildPermit {
         // A final capture behind its own agent must not reserve another slot.
-        let agent = gate.lock_owned().await;
+        let agent = self.acquire_agent(id).await;
         BuildPermit {
             _agent: agent,
             _slot: self.slot().await,
@@ -878,46 +882,7 @@ impl SnapshotRuntime {
         let submitted = Instant::now();
         crate::blocking::run_blocking(move || {
             let _permit = permit;
-            #[cfg(test)]
-            let _logs = {
-                let probe = this.next_build_probe.lock().unwrap().take();
-                probe.map(|(gate, dispatch)| {
-                    gate.wait();
-                    tracing::dispatcher::set_default(&dispatch)
-                })
-            };
-            let result = this.build_locked(&path, &entry);
-            if result.is_err() {
-                // Publish retry eligibility before another worker can claim
-                // the agent. A UUID sidecar may already be gone or ready.
-                let _disk = this.disk.lock().unwrap();
-                if pending(&path).is_some()
-                    && !this
-                        .pending_dispositions
-                        .lock()
-                        .unwrap()
-                        .contains_key(&path)
-                {
-                    this.backoff(&path);
-                }
-            }
-            // The final caller may time out while this job is still running.
-            let elapsed = submitted.elapsed();
-            if result.is_err() || elapsed >= crate::timing::SLOW_OP {
-                let error = result.as_ref().err();
-                tracing::warn!(
-                    agent_id = %entry.context.agent_id,
-                    generation = entry.context.execution_generation,
-                    incarnation = %entry.context.spawn_incarnation_id,
-                    scope = %entry.scope,
-                    seq = entry.seq,
-                    elapsed_ms = crate::timing::ms(elapsed),
-                    error = error.map(tracing::field::display),
-                    "{}",
-                    if error.is_some() { "snapshot build deferred" } else { "snapshot build slow" },
-                );
-            }
-            result
+            this.build_on_worker(&path, &entry, submitted)
         })
         .await
         .map_err(|error| {
@@ -925,6 +890,46 @@ impl SnapshotRuntime {
             io::Error::other("snapshot builder panicked")
         })?
     }
+
+    fn build_on_worker(&self, path: &Path, entry: &Entry, submitted: Instant) -> io::Result<()> {
+        #[cfg(test)]
+        let _logs = {
+            let probe = self.next_build_probe.lock().unwrap().take();
+            probe.map(|(gate, dispatch)| {
+                gate.wait();
+                tracing::dispatcher::set_default(&dispatch)
+            })
+        };
+        let result = self.build_locked(path, entry);
+        if result.is_err() {
+            // Publish retry eligibility before another worker can claim
+            // the agent. A UUID sidecar may already be gone or ready.
+            let _disk = self.disk.lock().unwrap();
+            if pending(path).is_some()
+                && !self.pending_dispositions.lock().unwrap().contains_key(path)
+            {
+                self.backoff(path);
+            }
+        }
+        // The final caller may time out while this job is still running.
+        let elapsed = submitted.elapsed();
+        if result.is_err() || elapsed >= crate::timing::SLOW_OP {
+            let error = result.as_ref().err();
+            tracing::warn!(
+                agent_id = %entry.context.agent_id,
+                generation = entry.context.execution_generation,
+                incarnation = %entry.context.spawn_incarnation_id,
+                scope = %entry.scope,
+                seq = entry.seq,
+                elapsed_ms = crate::timing::ms(elapsed),
+                error = error.map(tracing::field::display),
+                "{}",
+                if error.is_some() { "snapshot build deferred" } else { "snapshot build slow" },
+            );
+        }
+        result
+    }
+
     fn build_locked(&self, path: &Path, entry: &Entry) -> io::Result<()> {
         let Some(config) = self.config() else {
             return Ok(());
@@ -1035,30 +1040,36 @@ impl SnapshotRuntime {
             }
         }
     }
-    /// Unqualified removal still uses retained identities, never a fabricated incarnation.
-    pub async fn capture_final_path(self: &Arc<Self>, path: &Path) {
-        let identities = self.retained_contexts(|ctx| ctx.worktree == path);
-        if identities.is_empty() && self.config().is_some() && path.join(".git").exists() {
-            let key = format!("path:{}", path.display());
-            if !self.missing_final_contexts.lock().unwrap().insert(key) {
-                return;
-            }
-            self.report_capture_failure(
-                RuntimeFailureScope::Runtime {},
-                RuntimeFailureCause::Unknown,
-                "final snapshot has no retained identity",
-            );
+
+    fn enqueue_final_scope(
+        &self,
+        config: &Config,
+        ctx: &Context,
+        scope: &str,
+    ) -> io::Result<Option<(PathBuf, Entry)>> {
+        let _disk = self.disk.lock().unwrap();
+        if !self.is_retained(ctx) {
+            return Ok(None);
         }
-        for ctx in identities {
-            self.capture_final_snapshot(
-                &ctx.agent_id,
-                Some(ctx.execution_generation),
-                Some(ctx.spawn_incarnation_id),
-                Some(path),
-            )
-            .await;
-        }
+        let entry = Entry {
+            context: ctx.clone(),
+            seq: next_seq(config, ctx)?,
+            scope: scope.into(),
+            commit_sha: None,
+            created_at: chrono::Utc::now().timestamp(),
+            archive: None,
+            content_hash: None,
+            terminal_failure: None,
+        };
+        let path = config
+            .root
+            .join("queue")
+            .join(format!("{}.json", Uuid::new_v4()));
+        atomic(&path, &serde_json::to_vec(&entry).unwrap())?;
+        self.notify.notify_one();
+        Ok(Some((path, entry)))
     }
+
     /// One helper for supervisor exit, retained cleanup and explicit destructive commands.
     pub async fn capture_final_snapshot(
         self: &Arc<Self>,
@@ -1076,7 +1087,7 @@ impl SnapshotRuntime {
         self.capture_selected(agent_id, generation, incarnation, path, contexts)
             .await;
     }
-    /// Final capture for owner-bearing `RemoveWorktree` and for `CleanWorktree`.
+    /// Final capture for `CleanWorktree`.
     ///
     /// Agent and path establish that a context is retained; validator recycle
     /// advances the row's generation without a new launch, so the command's
@@ -1172,52 +1183,24 @@ impl SnapshotRuntime {
                     return;
                 };
                 let mut success = true;
-                let scopes: &[&str] = if ctx.base_ref.is_some() {
-                    &["uncommitted", "task"]
-                } else {
-                    &["uncommitted"]
-                };
+                let scopes = final_scopes(&ctx);
                 let mut retired = false;
                 for (i, &scope) in scopes.iter().enumerate() {
-                    let entry = {
-                        let _disk = self.disk.lock().unwrap();
-                        if !self.is_retained(&ctx) {
+                    let (path, entry) = match self.enqueue_final_scope(&config, &ctx, scope) {
+                        Ok(Some(entry)) => entry,
+                        Ok(None) => {
                             retired = true;
                             break;
                         }
-                        match next_seq(&config, &ctx) {
-                            Ok(seq) => Entry {
-                                context: ctx.clone(),
-                                seq,
-                                scope: scope.into(),
-                                commit_sha: None,
-                                created_at: chrono::Utc::now().timestamp(),
-                                archive: None,
-                                content_hash: None,
-                                terminal_failure: None,
-                            },
-                            Err(e) => {
-                                unqueued
-                                    .push((ctx.clone(), format!("snapshot sequence failed: {e}")));
-                                success = false;
-                                continue;
-                            }
+                        Err(error) => {
+                            unqueued.push((
+                                ctx.clone(),
+                                format!("final snapshot could not be enqueued: {error}"),
+                            ));
+                            success = false;
+                            continue;
                         }
                     };
-                    let path = config
-                        .root
-                        .join("queue")
-                        .join(format!("{}.json", Uuid::new_v4()));
-                    if let Err(e) = atomic(&path, &serde_json::to_vec(&entry).unwrap()).map(|_| ())
-                    {
-                        unqueued.push((
-                            ctx.clone(),
-                            format!("final snapshot could not be enqueued: {e}"),
-                        ));
-                        success = false;
-                        continue;
-                    }
-                    self.notify.notify_one();
                     // Only a capture that did not make it to the durable queue
                     // can be lost when the caller's budget expires.
                     pending_context = (i + 1 < scopes.len()).then(|| ctx.clone());
@@ -1518,6 +1501,14 @@ impl SnapshotRuntime {
         }
     }
 }
+fn final_scopes(ctx: &Context) -> &'static [&'static str] {
+    if ctx.base_ref.is_some() {
+        &["uncommitted", "task"]
+    } else {
+        &["uncommitted"]
+    }
+}
+
 /// An unreadable repository reads as attached, so it keeps reporting.
 fn head_detached(path: &Path) -> bool {
     git2::Repository::open(path)
@@ -1835,8 +1826,7 @@ mod tests {
         }
     }
     /// A Detached adviser never registers a context: its stop and owner cleanup
-    /// select nothing and must not report a missing one. The identity-free
-    /// orphan sweep keeps its own diagnostic.
+    /// select nothing and must not report a missing one.
     #[tokio::test]
     async fn detached_worktree_without_context_reports_nothing() {
         let (dir, runtime, ctx) = fixture();
@@ -1859,8 +1849,6 @@ mod tests {
             .capture_final_snapshot("2", Some(3), Some(incarnation), Some(&detached))
             .await;
         assert_eq!(runtime.final_capture_probe(), (0, false));
-        runtime.capture_final_path(&detached).await;
-        assert_eq!(runtime.final_capture_probe(), (0, true));
     }
     /// A Branch validator reviewing a detached commit still captures from its
     /// retained context.
@@ -2925,44 +2913,19 @@ mod tests {
         assert!(config.root.join("queue").join(e.archive.unwrap()).exists());
     }
     #[tokio::test]
-    async fn remove_worktree_command_captures_retained_identity_before_unlink() {
+    async fn checkout_removal_does_not_capture_a_stopped_checkout() {
         let (_dir, engine, runtime, wt, _incarnation) = retained_owner_fixture();
-        engine
-            .handle_command(crate::types::Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_string_lossy().into_owned(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
+        let answer = engine
+            .handle_command(crate::types::Command::RemoveCheckout {
+                agent_id: AgentId::new("1"),
             })
             .await
+            .unwrap()
             .unwrap();
+        assert_eq!(answer["done"], true);
         assert!(!wt.exists());
-        assert_two_archives(&runtime);
-        assert_owner_retired(&runtime);
-    }
-
-    /// An identity-free retry whose artifact cleanup fails after the unlink
-    /// has already retired the context.
-    #[tokio::test]
-    async fn remove_worktree_retires_contexts_before_artifact_cleanup() {
-        let (_dir, engine, runtime, wt, _incarnation) = retained_owner_fixture();
-        engine
-            .fail_next_remove_worktree_artifact_cleanup
-            .store(true, Ordering::SeqCst);
-        assert!(engine
-            .handle_command(crate::types::Command::RemoveWorktree {
-                repo_url: None,
-                verified_owner: None,
-                worktree_path: wt.to_string_lossy().into_owned(),
-                expected_agent_id: None,
-                expected_execution_generation: None,
-                expected_spawn_incarnation_id: None,
-            })
-            .await
-            .is_err());
-        assert!(!wt.exists());
+        assert!(entries(&runtime.config().unwrap()).unwrap().is_empty());
+        runtime.reconcile();
         assert_owner_retired(&runtime);
     }
 
@@ -3031,54 +2994,6 @@ mod tests {
             )
             .unwrap();
         (dir, engine, runtime, wt, ctx.spawn_incarnation_id)
-    }
-
-    fn owner_removal(wt: &Path, generation: u64, incarnation: Uuid) -> crate::types::Command {
-        crate::types::Command::RemoveWorktree {
-            repo_url: None,
-            verified_owner: None,
-            worktree_path: wt.to_string_lossy().into_owned(),
-            expected_agent_id: Some(crate::types::AgentId::new("1")),
-            expected_execution_generation: Some(generation),
-            expected_spawn_incarnation_id: Some(incarnation),
-        }
-    }
-
-    /// Recycle advances the row's generation without a new launch: removal
-    /// names generation 8 while the retained context ran under 7.
-    #[tokio::test]
-    async fn remove_worktree_after_recycle_reports_nothing_and_captures_nothing() {
-        let (_dir, engine, runtime, wt, incarnation) = retained_owner_fixture();
-        engine
-            .handle_command(owner_removal(&wt, 8, incarnation))
-            .await
-            .unwrap();
-        assert!(!wt.exists());
-        assert_eq!(runtime.final_capture_probe(), (0, false));
-    }
-
-    #[tokio::test]
-    async fn remove_worktree_at_the_retained_generation_captures_it() {
-        let (_dir, engine, runtime, wt, incarnation) = retained_owner_fixture();
-        engine
-            .handle_command(owner_removal(&wt, 7, incarnation))
-            .await
-            .unwrap();
-        assert!(!wt.exists());
-        assert_two_archives(&runtime);
-        assert_eq!(runtime.final_capture_probe(), (2, false));
-        assert_owner_retired(&runtime);
-    }
-
-    #[tokio::test]
-    async fn remove_worktree_naming_an_unretained_incarnation_captures_nothing() {
-        let (_dir, engine, runtime, wt, _incarnation) = retained_owner_fixture();
-        engine
-            .handle_command(owner_removal(&wt, 7, Uuid::new_v4()))
-            .await
-            .unwrap();
-        assert!(!wt.exists());
-        assert_eq!(runtime.final_capture_probe(), (0, false));
     }
 
     /// A genuinely missing context still reaches the control plane scoped to

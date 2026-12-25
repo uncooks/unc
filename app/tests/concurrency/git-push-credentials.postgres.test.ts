@@ -1,3 +1,6 @@
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
+import { removalHeld } from "@/server/engine/agent-data-removal-dispatch";
 import { ulid } from "ulid";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -28,6 +31,7 @@ import {
 } from "@/server/engine/git-push-requests";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { gitPushCommand, sendRuntimeCommand } from "@/server/runtime/commands";
+import * as commands from "@/server/runtime/commands";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import * as remoteCredentials from "@/server/git/remote-credentials";
 import { resolvedCredentialIdentity } from "@/server/git/credential-identity";
@@ -54,22 +58,23 @@ import {
 import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import { createTestRuntime, connectTestRuntime } from "../helpers/runtime-fixtures";
 import { sealTestSecret, seedTestUserCredentialFence } from "../helpers/secrets";
-import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import {
   barrier,
   createPostgresTestEnv,
   describePostgres,
+  gateBeforeCommit,
   instrumentPostgresPool,
   rolledBackSkip,
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
 
-vi.mock("@/server/runtime/commands", async (original) => {
-  const actual = await original<typeof import("@/server/runtime/commands")>();
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  return { ...actual, sendRuntimeCommand: checkedRuntimeCommandMock() };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
 
 describePostgres("Git push credential row locking", () => {
   let env: PostgresTestEnv;
@@ -90,18 +95,19 @@ describePostgres("Git push credential row locking", () => {
     second = await env.session("second credential writer");
     holder = await env.session("push row holder");
     setTestDb(seed.db);
-    vi.mocked(sendRuntimeCommand).mockReset();
-    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-      const { assertRuntimeIoOutsideTransaction } = await import("@/server/db/transaction-scope");
-      assertRuntimeIoOutsideTransaction(args[1].type);
-      await runSendBoundary(args);
-      return {
-        v: RUNTIME_PROTOCOL_VERSION,
-        kind: "commandAck",
-        commandId: args[4] ?? "test",
-        accepted: true,
-      };
-    });
+    checkedSpyOn(commands, "sendRuntimeCommand")
+      .mockReset()
+      .mockImplementation(async (...args) => {
+        const { assertRuntimeIoOutsideTransaction } = await import("@/server/db/transaction-scope");
+        assertRuntimeIoOutsideTransaction(args[1].type);
+        await runSendBoundary(args);
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: args[4] ?? "test",
+          accepted: true,
+        };
+      });
   }, 120_000);
   afterEach(async () => {
     vi.restoreAllMocks();
@@ -352,6 +358,98 @@ describePostgres("Git push credential row locking", () => {
       renewalId: crypto.randomUUID(),
     };
   }
+
+  it.each(["push first", "removal first"] as const)(
+    "fences a checkout push against removal: %s",
+    async (order) => {
+      const f = await fixture(false, true);
+      const reached = barrier();
+      const release = barrier();
+      const framed = vi.fn();
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        if (order === "removal first") {
+          reached.release();
+          await release.wait;
+        }
+        await runSendBoundary(args, framed);
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: args[4] ?? "test",
+          accepted: true,
+          result: { pushId: f.pushId, started: true },
+        };
+      });
+      const sending = driveGitPush(first.db, f.pushId, {
+        credential: { kind: "token" },
+        ...(order === "push first"
+          ? {
+              lockOwners: async () => {
+                reached.release();
+                await release.wait;
+              },
+            }
+          : {}),
+      });
+      const sent = Promise.allSettled([sending]);
+      const removalGate = gateBeforeCommit(second);
+      let removalSettled: Promise<PromiseSettledResult<void>[]> | undefined;
+      try {
+        await Promise.race([
+          reached.wait,
+          sending.then((row) => {
+            throw new Error(`push settled before admission: ${row?.state}/${row?.errorClass}`);
+          }),
+        ]);
+        const mark = (order === "push first" ? second.db : removalGate.db).transaction(
+          async (tx) => {
+            await tx
+              .select({ id: tasks.id })
+              .from(tasks)
+              .where(eq(tasks.id, f.taskId))
+              .for(TASK_ROW_LOCK);
+            await tx
+              .select({ id: agents.id })
+              .from(agents)
+              .where(eq(agents.id, f.coordinator.id))
+              .for("update");
+            await requestAgentDataRemoval(tx, [
+              { agentId: f.coordinator.id, runtimeId: f.runtimeId, scope: "checkout" },
+            ]);
+          },
+        );
+        removalSettled = Promise.allSettled([mark]);
+        if (order === "push first") {
+          await env.waitUntilBlocked(second, { operation: mark });
+          expect(await removalPending(seed.db, f.runtimeId, f.coordinator.id)).toBeUndefined();
+        } else {
+          await removalGate.entered;
+          // This send fence uses NOWAIT. Commit the removal before letting the
+          // already prepared command enter the fence.
+          removalGate.release();
+          await mark;
+          release.release();
+        }
+      } finally {
+        release.release();
+        removalGate.release();
+        await Promise.all([sent, removalSettled]);
+      }
+      expect((await removalSettled)[0]).toMatchObject({ status: "fulfilled" });
+      const row = await sending;
+      expect(framed).toHaveBeenCalledTimes(order === "push first" ? 1 : 0);
+      expect(row).toMatchObject(
+        order === "push first"
+          ? { state: "running" }
+          : { state: "failed", error: "Agent data removal is pending for this checkout" },
+      );
+      const removal = must(
+        await removalPending(seed.db, f.runtimeId, f.coordinator.id),
+        "removal not saved",
+      );
+      expect(await removalHeld(seed.db, removal)).toBe(order === "push first");
+    },
+  );
 
   it("settles one pinned terminal failure under concurrent original reports after takeover, without replacement", async () => {
     const f = await fixture(true);

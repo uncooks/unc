@@ -121,7 +121,7 @@ Each agent also gets its own `XDG_CACHE_HOME`, which keeps its `playwright-cli` 
 
 ### Old versions
 
-At startup, the runtime uninstalls tool versions that no project or runtime-wide setting has used within their retention period. A version's retention period is the longest **Clear stale tasks** period among the verified repository stores that used it. It is 30 days when no repository did. A repository with **Clear stale tasks** off keeps its versions forever. A policy cannot shorten retention for another repository at the same URL. Usage without a verified policy stays protected, and the runtime skips collection for deletion when it cannot verify the repository scope. The runtime never removes a selected version or the default Rust toolchain.
+At startup, the runtime uninstalls tool versions that no project or runtime-wide setting has used within their retention period. A version's retention period is the longest **Clear stale tasks** period among the verified repository stores that used it. It is 30 days when no repository did. A repository with **Clear stale tasks** off keeps its versions forever. A policy cannot shorten retention for another repository at the same URL. The runtime takes these policies from the recorded repositories of the projects with checkouts on it. It installs tools even if it cannot verify a repository, but uninstalls nothing if a repository has to be left out or it has not received a complete list since startup. The runtime never removes a selected version or the default Rust toolchain.
 
 The runtime records which versions are in use by scanning worktrees at shutdown. After a crash there is no scan, so it deletes nothing. `~/.local/state/unc-mise/used.json` shows what the last scan saw.
 
@@ -186,7 +186,7 @@ An agent that ignores `DOCKER_HOST` and opens the default socket still gets its 
 
 A runtime on the host's Docker socket never prunes. It deletes only what its own agents created. Your other containers, volumes, and images stay. Agent containers still run on the same daemon as your own, so prefer the dind or Kata image.
 
-Containers can leave files in a worktree that the runtime's user can't delete, such as a database's data directory owned by the container's uid. A runtime that owns its daemon hands those directories back to its user before it removes the worktree. It uses a short-lived root container that mounts only the worktree. On the host's daemon it can't do that, so the cleanup fails with an error that names the directory's owner and mode.
+Containers can leave files in a worktree that the runtime's user can't delete, such as a database's data directory owned by the container's uid. A runtime that owns its daemon hands those directories back to its user before it removes the worktree. It uses a short-lived root container that mounts only the worktree. On the host's daemon it can't do that, so removal can fail with a runtime log error that names the directory's owner and mode. Fix the permissions and unc retries automatically. See [Clean up worktrees](/concepts/runtimes#clean-up-worktrees).
 
 ### Run the Docker images
 

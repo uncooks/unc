@@ -51,7 +51,6 @@ import type { RuntimeStageContext } from "./types";
 import type { Tx } from "@/server/task-state/tx";
 import { registerRuntimePlanCase } from "./runtime-plan-cases";
 import { runtimeRepositoryDemandSql } from "@/server/runtime/repository-reach";
-import { SERVICE_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
 
 /**
  * Which maintenance sub-sweeps have work, read in one statement.
@@ -511,16 +510,6 @@ registerRuntimePlanCase(
   () => runtimeEffectDeadlineSql(planContext),
   effectPlanColumns,
 );
-registerRuntimePlanCase(
-  "runtime-pass:service-effect-due",
-  () => sql`SELECT ${runtimeEffectDueSql(planContext, SERVICE_EFFECT_KINDS)}`,
-  effectPlanColumns,
-);
-registerRuntimePlanCase(
-  "runtime-pass:service-effect-deadline",
-  () => runtimeEffectDeadlineSql(planContext, SERVICE_EFFECT_KINDS),
-  effectPlanColumns,
-);
 for (const [suffix, after] of [
   ["first", null],
   ["resume", "00000000000000000000000001"],
@@ -528,11 +517,6 @@ for (const [suffix, after] of [
   registerRuntimePlanCase(
     `runtime-pass:effect-page:${suffix}`,
     () => runtimeEffectPageSql(planContext, after),
-    effectPlanColumns,
-  );
-  registerRuntimePlanCase(
-    `runtime-pass:service-effect-page:${suffix}`,
-    () => runtimeEffectPageSql(planContext, after, SERVICE_EFFECT_KINDS),
     effectPlanColumns,
   );
 }

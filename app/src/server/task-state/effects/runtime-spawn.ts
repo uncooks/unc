@@ -144,6 +144,13 @@ import {
 import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
 import { defineDispatchPolicy } from "@/server/runtime/dispatch-policy";
 import {
+  AGENT_DATA_REMOVAL_FAILURE_CODE,
+  agentDataLaunchDecision,
+  assertAgentDataRemovalCleared,
+  isAgentDataRemovalPendingError,
+  noAgentDataRemovalSql,
+} from "@/server/engine/agent-data-removal";
+import {
   isRuntimeAsleep,
   isRuntimeConnectedDb,
   runtimeConnectedSql,
@@ -1056,6 +1063,11 @@ async function lockRuntimeStartDispatchOwners(
       .select({
         ...getColumns(taskEffects),
         rolloverId: activeConversationBranchRolloverIdSql(taskEffects.taskId),
+        ...(input.phase === "mark"
+          ? {
+              removalClear: noAgentDataRemovalSql(input.attempt.runtimeId, sql`${agent.id}`),
+            }
+          : {}),
       })
       .from(taskEffects)
       .where(eq(taskEffects.id, input.effect.id))
@@ -1124,6 +1136,12 @@ async function lockRuntimeStartDispatchOwners(
         throw new FirstStartSpawnOwnerStaleError(ownerFence.field);
       }
     }
+    if (currentEffect.state !== "leased" || currentEffect.leaseToken !== input.leaseToken)
+      throw new RuntimeSpawnLeaseLostError();
+    // The mark pass can reset launch flags and restart counters. Its effect read
+    // follows the agent lock; the socket pass needs its own fresh removal check.
+    if (input.phase === "send" || currentEffect.removalClear === false)
+      await assertAgentDataRemovalCleared(tx, input.attempt.runtimeId, agent.id);
     const assertBoundCredentials = async () => {
       await assertSpawnRepositoryCredentials(
         tx,
@@ -1190,8 +1208,6 @@ async function lockRuntimeStartDispatchOwners(
           ),
         );
     if (input.attempt.restartBudget === "charge") {
-      if (currentEffect.state !== "leased" || currentEffect.leaseToken !== input.leaseToken)
-        throw new RuntimeSpawnLeaseLostError();
       // Both fences check the locked record: a human reset between the marker
       // and the socket write clears the debit for this attempt.
       if (currentEffect.autoStartChargedAt !== null)
@@ -1507,6 +1523,7 @@ async function settleRefusedRuntimeStart(
     marker: SpawnFailureMarker;
     parked?: true;
     catalogRefusedBeforeSend?: true;
+    removalRefusedBeforeSend?: true;
     firstStartPrerequisiteRefusal?: FirstStartPrerequisiteRefusal;
   },
 ): Promise<boolean | "prepared" | "uncertain"> {
@@ -1586,7 +1603,30 @@ async function settleRefusedRuntimeStart(
                 sources: result === "prepared" ? ["agents"] : [],
               };
           }
-          const marker = refusal?.marker ?? null;
+          let marker = refusal?.marker ?? null;
+          let reason = error;
+          if (refusal?.removalRefusedBeforeSend) {
+            const decision = await agentDataLaunchDecision(
+              ownerTx,
+              attempt.runtimeId,
+              attempt.agentId,
+            );
+            if (decision.kind !== "failed") {
+              const deferred = await deferEffectForRuntime(ownerTx, {
+                effect: locked.effect,
+                leaseToken,
+                refundAttempt: true,
+                parkUnsent: false,
+                waitUntil: decision.kind === "wait" ? decision.until : undefined,
+              });
+              return {
+                value: deferred.outcome === "applied" ? "prepared" : false,
+                sources: ["task_effects.start_owner"],
+              };
+            }
+            reason = decision.error;
+            marker = { errorType: "spawn_failed", message: reason };
+          }
           if (exactUnsent && (!marker || !isRetiredAgent(agent))) {
             await ownerTx
               .update(agents)
@@ -1595,6 +1635,9 @@ async function settleRefusedRuntimeStart(
                 runningSince: null,
                 stoppedAt: dbNow(),
                 ...(marker ? spawnFailureMarkerFields(marker) : {}),
+                ...(refusal?.removalRefusedBeforeSend
+                  ? { lastErrorProviderCode: AGENT_DATA_REMOVAL_FAILURE_CODE }
+                  : {}),
                 ...(marker && locked.effect.autoStartChargedAt !== null
                   ? { autoStartCount: sql`greatest(0, ${agents.autoStartCount} - 1)` }
                   : {}),
@@ -1606,6 +1649,15 @@ async function settleRefusedRuntimeStart(
                 .update(taskEffects)
                 .set({
                   autoStartChargedAt: null,
+                  ...(refusal?.removalRefusedBeforeSend
+                    ? {
+                        attempts: sql`greatest(0, ${taskEffects.attempts} - 1)`,
+                        attemptState: "claimed" as const,
+                        dispatchedAt: null,
+                        dispatchConnectionSeq: null,
+                        dispatchInstanceId: null,
+                      }
+                    : {}),
                   ...(attempt.firstStart === true && refusal?.catalogRefusedBeforeSend
                     ? { result: { catalogRefusedBeforeSend: true } }
                     : refusal?.firstStartPrerequisiteRefusal
@@ -1631,7 +1683,7 @@ async function settleRefusedRuntimeStart(
               attempt.spawnIncarnationId,
             );
           }
-          const killed = await killEffect(ownerTx, { id: effect.id, leaseToken }, error);
+          const killed = await killEffect(ownerTx, { id: effect.id, leaseToken }, reason);
           if (killed.outcome !== "applied") throw new RuntimeSpawnLeaseLostError();
           if (refusal) await requestRuntimeSlotWake(ownerTx, attempt.runtimeId);
           return { value: true, sources: ["agents", "task_effects", "pending_agent_inputs"] };
@@ -1642,6 +1694,85 @@ async function settleRefusedRuntimeStart(
   );
   if (markerEvent) await publishInsertedTaskEvent(db, markerEvent);
   return settled;
+}
+
+async function settleRemovalBlockedStart(
+  db: AppDb,
+  effect: TaskEffectRow,
+  attempt: RuntimeSpawnAttempt,
+  now?: Date,
+  recheckAfterRefusal = false,
+): Promise<EffectHandlerResult | undefined> {
+  const leaseToken = effect.leaseToken;
+  if (!leaseToken) return { outcome: "lost_lease" };
+  const boundary = productionTaskEntityMutationBoundary(db);
+  const blocked = await boundary.settle(
+    db.transaction(async (tx) => {
+      await lockRuntimeCapacity(tx, attempt.runtimeId);
+      return boundary.mutateInTransaction<
+        | Exclude<Awaited<ReturnType<typeof agentDataLaunchDecision>>, { kind: "wait" }>
+        | { kind: "stale"; error: FirstStartSpawnOwnerStaleError }
+        | { kind: "deferred"; applied: boolean }
+      >(tx, attempt.taskId, async (ownerTx) => {
+        await ownerTx
+          .select({ id: agents.id })
+          .from(agents)
+          .where(eq(agents.id, attempt.agentId))
+          .for("update");
+        const owner = await recheckEffectExecution(ownerTx, effect);
+        if (owner.outcome === "rejected")
+          return {
+            value: { kind: "stale", error: new FirstStartSpawnOwnerStaleError(owner.field) },
+            sources: [],
+          };
+        const decision = await agentDataLaunchDecision(ownerTx, attempt.runtimeId, attempt.agentId);
+        if (decision.kind === "failed" || (decision.kind === "clear" && !recheckAfterRefusal))
+          return { value: decision, sources: [] };
+        // Keep the agent lock through deferral so removal completion cannot miss this waiter.
+        const deferred = await deferEffectForRuntime(ownerTx, {
+          effect,
+          leaseToken,
+          now,
+          refundAttempt: true,
+          parkUnsent: false,
+          waitUntil: decision.kind === "wait" ? decision.until : undefined,
+        });
+        return {
+          value: { kind: "deferred" as const, applied: deferred.outcome === "applied" },
+          sources: ["task_effects.start_owner"],
+        };
+      });
+    }),
+    [attempt.taskId],
+  );
+  if (blocked.kind === "clear") return;
+  if (blocked.kind === "stale")
+    return settleStaleRuntimeStart(db, effect, attempt, leaseToken, blocked.error);
+  if (blocked.kind === "deferred")
+    return { outcome: blocked.applied ? "wait_deferred" : "lost_lease" };
+  const settled = await settleRefusedRuntimeStart(db, effect, attempt, blocked.error, {
+    marker: { errorType: "spawn_failed", message: blocked.error },
+    removalRefusedBeforeSend: true,
+  });
+  return {
+    outcome: settled === "prepared" ? "wait_deferred" : settled ? "already_settled" : "lost_lease",
+  };
+}
+
+async function settleStaleRuntimeStart(
+  db: AppDb,
+  effect: TaskEffectRow,
+  attempt: RuntimeSpawnAttempt,
+  leaseToken: string,
+  error: FirstStartSpawnOwnerStaleError,
+): Promise<EffectHandlerResult> {
+  if (attempt.firstStart !== true) return { outcome: "compensated", error: error.message };
+  const finalized = await settleRejectedFirstStart(db, {
+    effect,
+    leaseToken,
+    error: error.message,
+  });
+  return finalized === "settled" ? { outcome: "settled" } : { outcome: "lost_lease" };
 }
 
 async function handleRuntimeStartAttempt(
@@ -1663,6 +1794,7 @@ async function handleRuntimeStartAttempt(
         accountId: projects.accountId,
         connected: runtimeConnectedSql(now),
         eligible: runtimeTaskEligibilitySql(),
+        removalClear: noAgentDataRemovalSql(attempt.runtimeId, sql`${attempt.agentId}`),
         ...(projectPause
           ? {
               unpaused: taskExecutionUnpausedSql({
@@ -1709,6 +1841,10 @@ async function handleRuntimeStartAttempt(
       (preflight?.unpaused === undefined && (await runtimeEffectExecutionPaused(db, effect)))
     )
       return pausedRuntimeStartResult(effect);
+    if (preflight?.removalClear === false) {
+      const blocked = await settleRemovalBlockedStart(db, effect, attempt, now);
+      if (blocked) return blocked;
+    }
     const resolvePreparationRefusal = async (
       db: AppDb,
     ): Promise<EffectHandlerResult | undefined> => {
@@ -1723,22 +1859,10 @@ async function handleRuntimeStartAttempt(
             ),
           )
           .limit(1);
-        const [cleanup] = await db
-          .select({ id: taskEffects.id })
-          .from(taskEffects)
-          .where(
-            and(
-              eq(taskEffects.taskId, attempt.taskId),
-              eq(taskEffects.effectKind, "worktree_cleanup"),
-              eq(taskEffects.target, String(attempt.agentId)),
-              inArray(taskEffects.state, ["pending", "leased", "ambiguous"]),
-            ),
-          )
-          .limit(1);
-        if (push || cleanup)
+        if (push)
           return {
             outcome: "waiting",
-            reason: "Code target reopen waits for push and worktree cleanup",
+            reason: "Code target reopen waits for a push already in progress",
           };
       }
       if (!preflight?.connected) {
@@ -1862,6 +1986,7 @@ async function handleRuntimeStartAttempt(
           const dispatchOptions: NonNullable<Parameters<typeof respawnAgent>[2]> = {
             authority,
             spawnAttempt: attempt,
+            spawnAttemptLeaseToken: leaseToken,
             codeTargetLaunch: attempt.codeTargetLaunch ?? attempt.launch?.codeTargetLaunch,
             now,
             ...(attempt.restartBudget === "manual_reset" ? { manual: true } : {}),
@@ -2011,6 +2136,13 @@ async function handleRuntimeStartAttempt(
         }
       }
     } catch (error) {
+      if (isAgentDataRemovalPendingError(error)) {
+        return (
+          (await settleRemovalBlockedStart(db, settlementEffect, attempt, now, true)) ?? {
+            outcome: "lost_lease",
+          }
+        );
+      }
       if (
         error instanceof Error &&
         !(error instanceof RuntimeSpawnPostAckError) &&
@@ -2086,15 +2218,7 @@ async function handleRuntimeStartAttempt(
         return { outcome: "lost_lease" };
       }
       if (error instanceof FirstStartSpawnOwnerStaleError) {
-        if (attempt.firstStart === true) {
-          const finalized = await settleRejectedFirstStart(db, {
-            effect,
-            leaseToken,
-            error: error.message,
-          });
-          return finalized === "settled" ? { outcome: "settled" } : { outcome: "lost_lease" };
-        }
-        return { outcome: "compensated", error: error.message };
+        return await settleStaleRuntimeStart(db, effect, attempt, leaseToken, error);
       }
       const errorName =
         typeof error === "object" && error !== null && "name" in error ? String(error.name) : "";
@@ -2555,6 +2679,7 @@ export async function dispatchArmedRuntimeSpawn(
     }
     if (routed.outcome === "lost_lease") return "stale";
     if (routed.outcome === "already_settled") return "settled";
+    if (routed.outcome === "wait_deferred") return "retryable";
     if (routed.outcome === "waiting" || routed.outcome === "capacity_waiting") {
       const mutation = await deferEffectForRuntime(db, {
         effect: claimed,

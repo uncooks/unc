@@ -215,11 +215,7 @@ async function createFollowingReplacement(
   });
 }
 
-async function retireSource(
-  db: TestDb,
-  fixture: CancellationFixture,
-  replacementTaskId: string,
-): Promise<void> {
+async function retireSource(db: TestDb, replacementTaskId: string): Promise<void> {
   const [retire] = await db
     .select()
     .from(taskEffects)
@@ -230,31 +226,9 @@ async function retireSource(
       ),
     );
   if (!retire) throw new Error("replacement retirement effect is missing");
-  await runEffectSweep(db, { effectIds: [retire.id], limit: 1 });
-  const cleanup = await db
-    .select()
-    .from(taskEffects)
-    .where(
-      and(
-        eq(taskEffects.taskId, fixture.sourceTaskId),
-        eq(taskEffects.effectKind, "worktree_cleanup"),
-      ),
-    );
-  await db
-    .update(taskEffects)
-    .set({ availableAt: new Date(0) })
-    .where(eq(taskEffects.taskId, fixture.sourceTaskId));
-  if (cleanup.length > 0) {
-    await runEffectSweep(db, {
-      effectIds: cleanup.map((effect) => effect.id),
-      limit: cleanup.length,
-    });
-  }
-  await db
-    .update(taskEffects)
-    .set({ availableAt: new Date(0) })
-    .where(eq(taskEffects.id, retire.id));
-  await runEffectSweep(db, { effectIds: [retire.id], limit: 1 });
+  expect(await runEffectSweep(db, { effectIds: [retire.id], limit: 1 })).toMatchObject({
+    completed: 1,
+  });
 }
 
 describe("replacement goal-child cancellation", () => {
@@ -329,7 +303,7 @@ describe("replacement goal-child cancellation", () => {
       const fixture = await seedCancellationFixture(db);
       const started = await startReplacement(db, fixture);
       await consumeReplacement(db, fixture.replacementTaskId, started);
-      await retireSource(db, fixture, fixture.replacementTaskId);
+      await retireSource(db, fixture.replacementTaskId);
       const [source] = await db
         .select({ errorArchivedAt: tasks.errorArchivedAt })
         .from(tasks)
@@ -353,7 +327,7 @@ describe("replacement goal-child cancellation", () => {
       const started = await startReplacement(db, fixture, following.taskDbId);
       await consumeReplacement(db, following.taskDbId, started);
 
-      await retireSource(db, fixture, following.taskDbId);
+      await retireSource(db, following.taskDbId);
 
       const [source] = await db.select().from(tasks).where(eq(tasks.id, fixture.sourceTaskId));
       expect(source?.errorArchivedAt).toBeInstanceOf(Date);

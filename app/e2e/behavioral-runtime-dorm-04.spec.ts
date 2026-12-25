@@ -1,5 +1,6 @@
 // Covers DORM-04 (including dormant Pause/Resume).
-import { writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import {
   addsWorker,
@@ -15,8 +16,10 @@ import {
   script,
 } from "./helpers/agent-script";
 import {
+  expectRemovedPaths,
   runDormancyPass,
   sendBehavioralChat,
+  settleAgentDataRemovals,
   settleTaskEffects,
   waitForDormancyPark,
   waitForMemoryReviewCompletion,
@@ -428,6 +431,16 @@ test("DORM-04 Retained web conversation", async ({ page }, testInfo) => {
         await park(2, secondReview);
       });
       await test.step("DORM-04-Retention-Reap", async () => {
+        const expiredAgents = (await state.agents()).agents.filter(
+          (row) => row.runtimeId === fixture.runtimeId,
+        );
+        expect(expiredAgents.map((row) => row.wireName).sort()).toEqual(
+          [WORKER, "coordinator"].sort(),
+        );
+        const scratch = expiredAgents.map((row) => row.worktreePath).filter(Boolean);
+        expect(scratch).not.toHaveLength(0);
+        const conversation = join(fixture.fakeAgentDir, "sessions", `${originalSession}.json`);
+        await fixture.shutdownRuntime();
         const parkedAt = (await state.task())?.task.phaseChangedAt;
         if (!parkedAt) throw new Error("Conversation park timestamp missing");
         const now = new Date(new Date(parkedAt).getTime() + 91 * 86_400_000).toISOString();
@@ -453,7 +466,26 @@ test("DORM-04 Retained web conversation", async ({ page }, testInfo) => {
           outcome: "success",
           cause: "conversation",
         });
-        await settleTaskEffects(fixture, ["task_data_purge", "worktree_cleanup"]);
+        const { remaining } = await fixture.seeded.client.e2e.settleTaskAgentDataRemovals.mutate({
+          ...state.owner,
+          observe: true,
+        });
+        expect(remaining).toHaveLength(expiredAgents.length);
+        for (const row of expiredAgents) {
+          expect(remaining).toContainEqual(
+            expect.objectContaining({
+              agentId: row.id,
+              runtimeId: fixture.runtimeId,
+              scope: "agent",
+            }),
+          );
+        }
+        for (const path of scratch) expect((await stat(path)).isDirectory()).toBe(true);
+        expect((await stat(conversation)).isFile()).toBe(true);
+        await fixture.restartRuntime();
+        await settleAgentDataRemovals(fixture);
+        await settleTaskEffects(fixture, ["task_data_purge"]);
+        await expectRemovedPaths([...scratch, conversation]);
         expect((await agent()).sessionId).toBeNull();
         expect(await count(REVIEW)).toBe(2);
         await expectOneIdleReminder();
@@ -483,6 +515,35 @@ test("DORM-04 Retained web conversation", async ({ page }, testInfo) => {
         expect(await count(REMINDER)).toBe(0);
         await expectOneIdleReminder();
         await assertScriptedTurns(fixture, ["coordinator", WORKER]);
+      });
+      await test.step("DORM-04-Member-Close-Keeps-Scratch", async () => {
+        const { client } = fixture.seeded;
+        const coordinator = await agent();
+        expect(coordinator.worktreePath).not.toBe("");
+        const marker = join(coordinator.worktreePath, "retained-note.txt");
+        await writeFile(marker, "A kept scratch workspace retains its files.");
+        const action = required(
+          (await client.task.actions.query(state.owner))?.availableActions.find(
+            (action) => action.kind === "close_conversation",
+          ),
+          "Close conversation action",
+        );
+        await client.task.closeConversation.mutate({
+          ...state.owner,
+          commandId: crypto.randomUUID(),
+          action,
+        });
+        await state.waitForPhase("closed");
+        await settleTaskEffects(fixture, ["runtime_stop"]);
+        await expect.poll(async () => (await agent()).pid).toBeNull();
+        const { remaining } = await client.e2e.settleTaskAgentDataRemovals.mutate({
+          ...state.owner,
+          observe: true,
+        });
+        expect(remaining.map((row) => row.agentId)).not.toContain(coordinator.id);
+        await settleAgentDataRemovals(fixture);
+        expect(await readFile(marker, "utf8")).toBe("A kept scratch workspace retains its files.");
+        expect((await agent()).sessionId).toBe(coordinator.sessionId);
       });
     },
   );

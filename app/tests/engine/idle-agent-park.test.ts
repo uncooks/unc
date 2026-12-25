@@ -604,7 +604,7 @@ describe("idle process rest stop identity", () => {
     },
   );
 
-  it("sends one exact keep-worktree stop", async () => {
+  it("sends one exact stop", async () => {
     const s = await seed({ withWorker: false });
     const agent = await row(s.coordinator.id);
     const result = await sweep(s.now);
@@ -614,7 +614,6 @@ describe("idle process rest stop identity", () => {
       type: "StopAgent",
       agentId: String(agent.id),
       reason: "idle_ttl",
-      keepWorktree: true,
       expectedExecutionGeneration: 0,
       expectedSpawnIncarnationId: agent.turnIncarnationId,
     });

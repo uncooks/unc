@@ -1,0 +1,90 @@
+[
+  {
+    "ackResults": [
+      {
+        "done": true
+      },
+      {
+        "done": true,
+        "session": {
+          "id": "kept-session",
+          "replaces": "previous-session",
+          "resumable": true
+        }
+      },
+      {
+        "done": false,
+        "error": "agent data is busy",
+        "retrySoon": true
+      }
+    ],
+    "command": {
+      "command": {
+        "agentId": 1,
+        "type": "RemoveCheckout"
+      },
+      "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FA1",
+      "kind": "command",
+      "v": 37
+    }
+  },
+  {
+    "ackResults": [
+      {
+        "done": true
+      },
+      {
+        "done": false,
+        "error": "agent data is busy",
+        "retrySoon": true
+      },
+      {
+        "done": false,
+        "error": "could not move agent data"
+      }
+    ],
+    "command": {
+      "command": {
+        "agentId": 2147483647,
+        "type": "RemoveAgent"
+      },
+      "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FA2",
+      "kind": "command",
+      "v": 37
+    }
+  },
+  {
+    "ackResults": [
+      {
+        "ids": [1, 21],
+        "next": 21
+      }
+    ],
+    "command": {
+      "command": {
+        "after": null,
+        "type": "ListAgentIds"
+      },
+      "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FA3",
+      "kind": "command",
+      "v": 37
+    }
+  },
+  {
+    "ackResults": [
+      {
+        "ids": [42, 2147483647],
+        "next": null
+      }
+    ],
+    "command": {
+      "command": {
+        "after": 21,
+        "type": "ListAgentIds"
+      },
+      "commandId": "01ARZ3NDEKTSV4RRFFQ69G5FA4",
+      "kind": "command",
+      "v": 37
+    }
+  }
+]

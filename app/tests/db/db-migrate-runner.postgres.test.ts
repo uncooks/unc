@@ -1,3 +1,6 @@
+import { ulid } from "ulid";
+import { PROVIDER_HOME_ENV_NAMES } from "@/server/runtime/provider-home-env";
+import { scaffoldTask } from "../helpers/fixtures";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { resolveOwnedArtifactRef } from "@/server/engine/artifacts";
 import { formatArtifactRef } from "@/lib/unc-ref";
@@ -10,12 +13,12 @@ import { connectTestRuntime } from "../helpers/runtime-fixtures";
 import { conversionHookMode, conversionProjects } from "../../scripts/conversion-project";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import { retryPushId } from "@/server/engine/persisted-push";
-import { agents, taskEffects } from "@/server/db/schema";
+import { agents, projects, runtimes, taskEffects } from "@/server/db/schema";
 import { requireRemoteSelection, currentRemoteSelection } from "@/server/git/remote-connection";
 import { legacyOriginId } from "@/server/git/legacy-authority";
 import { decryptAppSecret, encryptAppSecret } from "@/server/app-secrets/aead";
 import { appRelations, members, users, tasks } from "@/server/db/schema";
-import { provisionTestAccountKeys, sealTestSecret } from "../helpers/secrets";
+import { provisionTestAccountKeys, sealTestSecret, seedSecret } from "../helpers/secrets";
 import { LOOP_SEED_INVALIDATION_SQL } from "@/server/db/loop-seed-invalidation";
 import { TEST_APP_SECRETS_KEYRING } from "../fixtures/app-secrets";
 import { spawn } from "node:child_process";
@@ -308,12 +311,20 @@ describePostgres("migration runner", () => {
       "unc_dirty_remote_loop_seeds",
       "unc_dirty_slack_loop_seeds",
     ]);
-    const { rows: triggers } = await client.query<{ tgname: string; definition: string }>(`
-      select tgname, pg_get_triggerdef(oid) as definition from pg_trigger where tgrelid='public.projects'::regclass
-        and tgname in ('unc_loop_seed_input_changed', 'task_retention_project_policy')`);
-    expect(triggers.map(({ tgname }) => tgname)).toEqual(["task_retention_project_policy"]);
-    expect(triggers[0]?.definition).toContain("task_data_retention_days");
-    expect(triggers[0]?.definition).not.toContain("repo_url");
+    const { rows: triggers } = await client.query<{ tgname: string }>(
+      `select tgname from pg_trigger where tgname like 'task_retention_%'
+        or tgname like 'a_task_retention_%'
+        or (tgrelid = 'public.projects'::regclass and tgname = 'unc_loop_seed_input_changed')`,
+    );
+    expect(triggers).toEqual([]);
+    const { rows: retentionFunctions } = await client.query(
+      `select proname from pg_proc where proname like 'task_retention_%'`,
+    );
+    expect(retentionFunctions).toEqual([]);
+    const { rows: retentionTables } = await client.query(
+      `select tablename from pg_tables where schemaname = 'public' and tablename like 'task_retention_%'`,
+    );
+    expect(retentionTables).toEqual([{ tablename: "task_retention_blocked_witnesses" }]);
     const { rows: keptIndexes } = await client.query<{ relname: string; valid: boolean }>(`
       select c.relname, i.indisvalid as valid from pg_class c join pg_index i on i.indexrelid=c.oid
        where c.relname in ('integration_inbox_deliveries_hold_expiry_idx','task_input_mailbox_repair_idx')
@@ -323,6 +334,532 @@ describePostgres("migration runner", () => {
       { relname: "task_input_mailbox_repair_idx", valid: true },
     ]);
   }
+
+  async function applyBeforeAgentRemovalBackfill() {
+    const prefix = join(directory, database);
+    await mkdir(prefix);
+    const index = migrations.findIndex((name) => name.endsWith("_backfill_agent_data_removals"));
+    expect(index).toBeGreaterThan(0);
+    for (const name of migrations.slice(0, index)) {
+      await cp(join(MIGRATIONS, name), join(prefix, name), { recursive: true });
+    }
+    await migrate(drizzle({ client }), { migrationsFolder: prefix });
+    return drizzle({ client: appPool, relations: appRelations });
+  }
+
+  it.each(["project", "runtime", "neither"] as const)(
+    "reports %s provider storage settings only on the migration run and never prints values",
+    async (which) => {
+      const db = await applyBeforeAgentRemovalBackfill();
+      const f = await scaffoldTask(db, { repository: false, withWorker: false });
+      const runtimeId = "provider-storage-runtime";
+      await db.insert(runtimes).values({
+        id: runtimeId,
+        accountId: f.accountId,
+        name: "Synthetic runtime",
+        apiKeyHash: "fixture-hash",
+        status: "disconnected",
+      });
+      const value = "synthetic-provider-storage-value";
+      if (which === "project") {
+        await db
+          .update(projects)
+          .set({
+            harnessSettings: {
+              version: 1,
+              opencode: {
+                env: {
+                  OPENCODE_DB: value,
+                  OPENCODE_DISABLE_CHANNEL_DB: value,
+                  XDG_DATA_HOME: value,
+                  UNRELATED_PROJECT_ENV: value,
+                },
+              },
+              codex: { native: { sqlite_home: value } },
+            },
+          })
+          .where(eq(projects.id, f.projectId));
+      }
+      if (which === "runtime") {
+        for (const name of [...PROVIDER_HOME_ENV_NAMES, "UNRELATED_RUNTIME_ENV"]) {
+          await seedSecret(db, {
+            accountId: f.accountId,
+            scope: "runtime",
+            scopeId: runtimeId,
+            name,
+            plaintext: value,
+          });
+        }
+      }
+      const expected =
+        which === "project"
+          ? ["OPENCODE_DB", "OPENCODE_DISABLE_CHANNEL_DB", "XDG_DATA_HOME", "sqlite_home"].map(
+              (name) => `Provider storage setting: project "${f.projectId}": ${name}`,
+            )
+          : which === "runtime"
+            ? [...PROVIDER_HOME_ENV_NAMES]
+                .sort()
+                .map((name) => `Provider storage setting: runtime "${runtimeId}": ${name}`)
+            : [];
+      const first = await cli().done;
+      expect(first.code, first.output).toBe(0);
+      expect(
+        first.stdout
+          .split("\n")
+          .filter((line) => line.startsWith("Provider storage setting: "))
+          .sort(),
+      ).toEqual(expected.sort());
+      expect(first.output).not.toContain(value);
+      expect(first.output).not.toContain("UNRELATED_");
+      const second = await cli().done;
+      expect(second.code, second.output).toBe(0);
+      expect(second.output).not.toContain("Provider storage setting:");
+    },
+    90_000,
+  );
+
+  it("backfills only outstanding legacy agent removal debt in a populated database", async () => {
+    const db = await applyBeforeAgentRemovalBackfill();
+    const open = await scaffoldTask(db, { repository: false, taskStatus: "running" });
+    const runtimeId = "cleanup-runtime";
+    const secondRuntime = "other-runtime";
+    await db.insert(runtimes).values(
+      [runtimeId, secondRuntime].map((id) => ({
+        id,
+        accountId: open.accountId,
+        name: id,
+        apiKeyHash: id,
+        status: "disconnected" as const,
+      })),
+    );
+    const task = (taskStatus: "completed" | "cancelled" | "failed") =>
+      scaffoldTask(db, {
+        repository: false,
+        accountId: open.accountId,
+        userId: open.userId,
+        withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
+        withoutCheckout: true,
+        taskStatus,
+      });
+    const goal = await task("completed");
+    const abandoned = await task("cancelled");
+    const exactFailure = await task("failed");
+    const unrelatedFailure = await task("failed");
+    const archivedFailure = await task("failed");
+    const expired = await task("completed");
+    const expiredWithReceipts = await task("completed");
+    const old = new Date("2025-01-01T00:00:00Z");
+    const newer = new Date("2025-01-02T00:00:00Z");
+    const later = new Date("2025-01-03T00:00:00Z");
+
+    async function closeFact(
+      taskId: string,
+      type: "TaskFailed" | "TaskCompleted",
+      isExpiry = false,
+    ) {
+      const result = await client.query<{ id: string; cycle: number }>(
+        `SELECT e.id, s.cycle FROM task_states s
+         JOIN events e ON e.id = s.last_lifecycle_event_id AND e.event_type = $2
+         WHERE s.task_id = $1`,
+        [taskId, type],
+      );
+      const close = result.rows[0];
+      if (!close) throw new Error("Missing task closure fact");
+      if (isExpiry)
+        await client.query("UPDATE events SET dedupe_key = $2 WHERE id = $1", [
+          close.id,
+          `task-lifecycle-command:retention:${taskId}:episode`,
+        ]);
+      return { originKey: `lifecycle:${close.id}`, originCycle: close.cycle };
+    }
+
+    const goalClose = await closeFact(goal.taskId, "TaskCompleted");
+    const failedClose = await closeFact(exactFailure.taskId, "TaskFailed");
+    const expiry = await closeFact(expired.taskId, "TaskCompleted", true);
+    const settledExpiry = await closeFact(expiredWithReceipts.taskId, "TaskCompleted", true);
+    await client.query("UPDATE tasks SET kind = 'goal' WHERE id = $1", [goal.taskId]);
+    await client.query("UPDATE tasks SET error_archived_at = $2 WHERE id = $1", [
+      archivedFailure.taskId,
+      newer,
+    ]);
+    const { rows: goalTail } = await client.query<{ id: number }>(
+      `INSERT INTO agents(task_id,runtime_id,role_id,state,agent_config,worktree_path,branch_name,wire_name)
+       SELECT $1, $2, $3, 'unknown', '{"type":"claude","model":"opus"}','', '', 'worker_'||n
+       FROM generate_series(1,300) n RETURNING id`,
+      [goal.taskId, runtimeId, goal.workerRoleId],
+    );
+
+    const workerId = (fixture: typeof open) => {
+      if (!fixture.worker) throw new Error("Missing worker");
+      return fixture.worker.id;
+    };
+    const effect = (
+      id: string,
+      effectKind: string,
+      target: string,
+      payload: object,
+      extra: Partial<typeof taskEffects.$inferInsert> = {},
+    ) =>
+      ({
+        id,
+        taskId: open.taskId,
+        effectKind,
+        target,
+        payload,
+        originCycle: 1,
+        createdAt: old,
+        ...extra,
+      }) as typeof taskEffects.$inferInsert;
+    const cleanup = (
+      id: string,
+      agentId: number,
+      extra: Partial<typeof taskEffects.$inferInsert> = {},
+      payload: object = {},
+    ) =>
+      effect(
+        id,
+        "worktree_cleanup",
+        String(agentId),
+        {
+          worktreePath: "/checkout",
+          runtimeId,
+          executionGeneration: 1,
+          spawnIncarnationId: "old-launch",
+          ...payload,
+        },
+        extra,
+      );
+    const owner = (agentId: number) => ({
+      agentId,
+      repoUrl: null,
+      spawnIncarnationId: "old-launch",
+      executionGeneration: 1,
+      worktreePath: "/checkout",
+    });
+    const session = (
+      id: string,
+      parent: string,
+      ids: readonly number[],
+      extra: Partial<typeof taskEffects.$inferInsert> = {},
+    ) =>
+      effect(
+        id,
+        "agent_session_purge",
+        runtimeId,
+        {
+          parentEffectId: parent,
+          cycle: extra.originCycle ?? 1,
+          runtimeId,
+          sessions: ids.map(owner),
+        },
+        { originKey: `task_data_purge:${parent}:${runtimeId}`, ...extra },
+      );
+    const parent = (
+      id: string,
+      ids: readonly number[],
+      extra: Partial<typeof taskEffects.$inferInsert> = {},
+    ) => {
+      const taskId = extra.taskId ?? open.taskId;
+      return effect(
+        id,
+        "task_data_purge",
+        taskId,
+        {
+          deleteAllUploads: true,
+          sessionOwners: ids.map((agentId) => ({ ...owner(agentId), runtimeId })),
+        },
+        extra,
+      );
+    };
+    const invalidation = (
+      id: string,
+      agentId: number,
+      extra: Partial<typeof taskEffects.$inferInsert> = {},
+    ) =>
+      effect(
+        id,
+        "runtime_stop",
+        String(agentId),
+        {
+          reason: "execution scope invalidated",
+          executionInvalidationCleanup: {
+            supersedingExecutionGeneration: 2,
+            worktreePath: "/checkout",
+            purgeSession: true,
+            repoUrl: null,
+          },
+        },
+        {
+          runtimeId,
+          agentId: String(agentId),
+          executionGeneration: 1,
+          spawnIncarnationId: "old-launch",
+          ...extra,
+        },
+      );
+    const withOldLaunch = {
+      runtimeId,
+      executionGeneration: 1,
+      turnIncarnationId: "old-launch",
+      lastSpawnAt: old,
+    };
+    const exactFailureWorker = workerId(exactFailure);
+    const unrelatedFailureWorker = workerId(unrelatedFailure);
+    const expiredWorker = workerId(expired);
+    const settledWorker = workerId(expiredWithReceipts);
+    await db.update(agents).set(withOldLaunch).where(sql`${agents.id} IN (
+      ${exactFailureWorker}, ${unrelatedFailureWorker}, ${expiredWorker}, ${settledWorker})`);
+    await db
+      .update(agents)
+      .set({ ...withOldLaunch, turnIncarnationId: "new-launch", lastSpawnAt: later })
+      .where(eq(agents.id, open.coordinator.id));
+    await db
+      .update(agents)
+      .set({
+        ...withOldLaunch,
+        runtimeId: secondRuntime,
+        errorType: "execution_repo_invalidated",
+        intentionalStopAt: newer,
+        executionGeneration: 2,
+      })
+      .where(eq(agents.id, workerId(open)));
+    await db
+      .update(agents)
+      .set({ stopReason: "fork_setup_failed", intentionalStopAt: newer })
+      .where(eq(agents.id, abandoned.coordinator.id));
+    await db
+      .update(agents)
+      .set({ executionRepo: { kind: "scratch", projectId: goal.projectId, readOnly: false } })
+      .where(eq(agents.id, goal.coordinator.id));
+
+    const orphan = {
+      checkout: 2001,
+      merged: 2002,
+      completed: 2003,
+      onlyKept: 2004,
+      completedKept: 2005,
+      sessionPending: 2006,
+      parentSucceeded: 2007,
+      sessionSettled: 2008,
+      parentPending: 2009,
+      invalidPending: 2010,
+      invalidAmbiguous: 2011,
+      runtimeGone: 2012,
+      invalidDead: 2013,
+      full: 2014,
+      changedRun: 2015,
+      invalidSucceeded: 2016,
+      incompletePayload: 2017,
+    };
+    await db.insert(taskEffects).values([
+      cleanup("checkout", orphan.checkout),
+      cleanup("merge-with-purge", orphan.merged),
+      cleanup("checkout-settled", orphan.completed, { state: "succeeded", createdAt: newer }),
+      cleanup("checkout-duplicate", orphan.completed),
+      cleanup("keep", orphan.onlyKept, {}, { keepWorktree: true }),
+      cleanup(
+        "keep-succeeded",
+        orphan.completedKept,
+        { state: "succeeded", createdAt: newer },
+        { keepWorktree: true },
+      ),
+      cleanup("still-needed", orphan.completedKept),
+      cleanup("runtime-deleted", orphan.runtimeGone, {}, { runtimeId: "deleted" }),
+      cleanup("legacy-full", orphan.full, {}, { purgeSessions: true }),
+      cleanup("same-run-checkout-done", orphan.full, { state: "succeeded" }),
+      cleanup(
+        "prior-run-checkout-done",
+        orphan.changedRun,
+        { state: "succeeded" },
+        { spawnIncarnationId: "older-launch" },
+      ),
+      cleanup("current-run-checkout-due", orphan.changedRun),
+      cleanup("new-incarnation", open.coordinator.id),
+      cleanup(
+        "invalid-generation",
+        orphan.incompletePayload,
+        {},
+        { executionGeneration: 2147483648 },
+      ),
+      effect("malformed-large-target", "worktree_cleanup", "922337203685477580812", { runtimeId }),
+      session("old-child-pending", "missing-parent", [orphan.sessionPending]),
+      parent(
+        "old-parent-completed",
+        [orphan.sessionSettled, orphan.parentSucceeded, orphan.merged],
+        { state: "succeeded", createdAt: newer },
+      ),
+      session("old-child-completed", "old-parent-completed", [orphan.sessionSettled], {
+        state: "succeeded",
+        createdAt: later,
+      }),
+      parent("old-parent-pending-uploads", [orphan.parentPending]),
+      effect("malformed-purge-list", "task_data_purge", open.taskId, {
+        sessionOwners: "unexpected",
+      }),
+      invalidation("invalid-pending", orphan.invalidPending),
+      invalidation("invalid-ambiguous", orphan.invalidAmbiguous, { state: "ambiguous" }),
+      invalidation("invalid-dead", orphan.invalidDead, { state: "dead" }),
+      invalidation("invalid-succeeded", orphan.invalidSucceeded, { state: "succeeded" }),
+      invalidation("invalid-previous-runtime", workerId(open)),
+      invalidation("replaced-invalidation", open.coordinator.id, { state: "ambiguous" }),
+      effect(
+        "ordinary-stop",
+        "runtime_stop",
+        String(open.coordinator.id),
+        { reason: "user stop" },
+        {
+          runtimeId,
+          agentId: String(open.coordinator.id),
+          executionGeneration: 1,
+          spawnIncarnationId: "new-launch",
+        },
+      ),
+      cleanup("exact-failed-close", exactFailureWorker, {
+        taskId: exactFailure.taskId,
+        ...failedClose,
+      }),
+      cleanup("wrong-failed-close", unrelatedFailureWorker, { taskId: unrelatedFailure.taskId }),
+      effect(
+        "goal-continuation",
+        "db_repair",
+        goal.taskId,
+        { repairKey: `terminal_teardown_backfill:${goal.taskId}` },
+        { taskId: goal.taskId, ...goalClose },
+      ),
+      effect(
+        "kept-scratch",
+        "runtime_stop",
+        String(goal.coordinator.id),
+        {
+          reason: "successful Other scratch retention",
+          workspaceRetention: { worktreePath: "/scratch" },
+        },
+        {
+          taskId: goal.taskId,
+          ...goalClose,
+          runtimeId,
+          agentId: String(goal.coordinator.id),
+          executionGeneration: 0,
+        },
+      ),
+      session("expired-session-only", "expiry-parent", [expiredWorker], {
+        state: "succeeded",
+        originCycle: expiry.originCycle,
+        taskId: expired.taskId,
+        createdAt: later,
+      }),
+      cleanup("expired-checkout-complete", settledWorker, {
+        taskId: expiredWithReceipts.taskId,
+        ...settledExpiry,
+        state: "succeeded",
+        createdAt: later,
+      }),
+      session("expired-session-complete", "settled-expiry-parent", [settledWorker], {
+        state: "succeeded",
+        originCycle: settledExpiry.originCycle,
+        taskId: expiredWithReceipts.taskId,
+        createdAt: later,
+      }),
+    ]);
+    // Historical spawn proves a relaunch on the old runtime even after the
+    // current agent row has moved to another runtime.
+    await client.query(
+      `INSERT INTO events(id, task_id, agent_id, event_type, source, payload, created_at)
+      VALUES ($1, $2, $3, 'AgentLifecycleSpawned', 'runtime', $4, $5)`,
+      [
+        ulid(),
+        open.taskId,
+        open.coordinator.id,
+        {
+          type: "AgentLifecycleSpawned",
+          runtimeId: secondRuntime,
+          spawnIncarnationId: "later-launch",
+          executionGeneration: 1,
+        },
+        later,
+      ],
+    );
+    await db
+      .insert(taskEffects)
+      .values(
+        cleanup("historical-relaunch", open.coordinator.id, {}, { runtimeId: secondRuntime }),
+      );
+
+    await client.query(
+      `INSERT INTO task_effects(id, task_id, effect_kind, target, state, origin_cycle)
+      SELECT 'other-effect-'||n, $1, 'db_repair', n::text, 'succeeded', 1 FROM generate_series(1,50000) n`,
+      [open.taskId],
+    );
+    await client.query("ANALYZE task_effects");
+    const parentBefore = (
+      await client.query("SELECT * FROM task_effects WHERE id = 'old-parent-pending-uploads'")
+    ).rows;
+    const run = await cli().done;
+    expect(run.code, run.output).toBe(0);
+    expect(run.output).toContain("3 unrecognized legacy owner records skipped");
+    const removals = await client.query<{
+      agent_id: number;
+      runtime_id: string;
+      scope: string;
+      created_at: Date;
+    }>(
+      "SELECT agent_id, runtime_id, scope, created_at FROM agent_data_removals ORDER BY agent_id, runtime_id",
+    );
+    const debts = new Map(removals.rows.map((r) => [`${r.runtime_id}:${r.agent_id}`, r.scope]));
+    const expected = new Map<number, string>([
+      [orphan.checkout, "checkout"],
+      [orphan.merged, "agent"],
+      [orphan.completedKept, "checkout"],
+      [orphan.sessionPending, "agent"],
+      [orphan.parentSucceeded, "agent"],
+      [orphan.parentPending, "agent"],
+      [orphan.invalidPending, "agent"],
+      [orphan.invalidAmbiguous, "agent"],
+      [orphan.invalidDead, "agent"],
+      [orphan.full, "agent"],
+      [orphan.changedRun, "checkout"],
+      [workerId(open), "agent"],
+      [workerId(goal), "checkout"],
+      [abandoned.coordinator.id, "agent"],
+      [workerId(abandoned), "checkout"],
+      [exactFailureWorker, "checkout"],
+      [archivedFailure.coordinator.id, "checkout"],
+      [workerId(archivedFailure), "checkout"],
+      [expired.coordinator.id, "agent"],
+      [expiredWorker, "agent"],
+      [expiredWithReceipts.coordinator.id, "agent"],
+      ...goalTail.map(({ id }): [number, string] => [id, "checkout"]),
+    ]);
+    expect(debts).toEqual(
+      new Map([
+        ...[...expected].map(([id, scope]): [string, string] => [`${runtimeId}:${id}`, scope]),
+        [`${secondRuntime}:${workerId(open)}`, "agent"],
+      ]),
+    );
+    expect(removals.rows.find(({ agent_id }) => agent_id === orphan.merged)?.created_at).toEqual(
+      old,
+    );
+    expect(
+      (await client.query("SELECT * FROM task_effects WHERE id = 'old-parent-pending-uploads'"))
+        .rows,
+    ).toEqual(parentBefore);
+    expect(
+      (
+        await client.query(`SELECT id FROM task_effects WHERE effect_kind = 'runtime_stop'
+      OR effect_kind IN ('worktree_cleanup','agent_session_purge') ORDER BY id`)
+      ).rows,
+    ).toEqual(["invalid-succeeded", "kept-scratch", "ordinary-stop"].map((id) => ({ id })));
+    const rerun = await cli().done;
+    expect(rerun.code, rerun.output).toBe(0);
+    expect(rerun.output).not.toContain("unrecognized legacy owner records");
+    expect(
+      (
+        await client.query(
+          "SELECT agent_id, runtime_id, scope, created_at FROM agent_data_removals ORDER BY agent_id, runtime_id",
+        )
+      ).rows,
+    ).toEqual(removals.rows);
+  }, 120_000);
 
   async function publishedPrefix(tip: "common" | "dev" = "dev") {
     const prefix = join(directory, database);

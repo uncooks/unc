@@ -1,15 +1,15 @@
 import type { AppDb } from "@/server/db/client";
-import { withoutJit } from "@/server/db/jit";
 import { runtimes } from "@/server/db/schema";
-import { sweepWorktrees, WORKTREE_SWEEP_INTERVAL_MS } from "@/server/engine/worktree-sweep";
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
+import {
+  nextAgentDataRemovalDueAt,
+  sendAgentDataRemovals,
+} from "@/server/engine/agent-data-removal-dispatch";
+import { sweepRuntimeAgentData } from "@/server/engine/agent-data-removal-sweep";
 import { sessionAuthority } from "@/server/runtime/session-authority";
-import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
-import { SERVICE_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
-import { reconcileRuntimeEffectOwner } from "@/server/task-state/effects/routing";
-import { and, eq, gt } from "drizzle-orm";
-import { runtimeAdmissionHooks, withSchedulerAdmission } from "./admission";
+import { eq } from "drizzle-orm";
+import { runtimeAdmissionHooks } from "./admission";
 import { earliestDeadline, refreshRuntimePassNow } from "./runtime-pass";
-import { runtimeEffectDeadlineSql, runtimeEffectPageSql } from "./runtime-probes";
 import { assertWakeupLease, type ClaimedWakeup } from "./wakeups";
 import type { RuntimePassDeps, RuntimePassResult, RuntimeStageContext } from "./types";
 
@@ -41,85 +41,47 @@ export async function runRuntimeServicePass(
     if (!context.leaseNow) context.now = now;
   });
   const admission = runtimeAdmissionHooks(context);
-  const writer = withSchedulerAdmission(context.db, admission);
-  let after: string | null = null;
-  for (;;) {
-    await refreshRuntimePassNow(context);
-    const { rows: effects }: { rows: { id: string }[] } = await withoutJit(context.db, (tx) =>
-      // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Read the indexed effect candidates.
-      tx.execute<{ id: string }>(runtimeEffectPageSql(context, after, SERVICE_EFFECT_KINDS)),
-    );
-    if (effects.length)
-      await runEffectSweep(context.db, {
-        effectIds: effects.map((effect) => effect.id),
-        kinds: SERVICE_EFFECT_KINDS,
-        limit: effects.length,
-        lane: "runtime",
-        runtimeId: context.runtimeId,
-        localSessions: [
-          {
-            runtimeId: context.runtimeId,
-            connectionId: context.authority.connectionId,
-            activeConnectionSeq: context.authority.activeConnectionSeq,
-          },
-        ],
-        now: context.leaseNow ? () => refreshRuntimePassNow(context) : undefined,
-        claimAdmission: admission,
-        reconciliationProvider: reconcileRuntimeEffectOwner,
-      });
-    const last = effects.at(-1);
-    if (!last || effects.length < 500) break;
-    after = last.id;
-  }
+  const removalsProcessed = await sendAgentDataRemovals(context, (row, result) =>
+    settleAgentDataRemoval(context.db, row, result),
+  );
   await refreshRuntimePassNow(context);
+  let sweepContinues = false;
+  let sweepDueAt: Date | null = null;
   if (process.env.WORKTREE_SWEEP_DISABLED !== "true") {
-    const [runtime] = await context.db
-      .select({ dueAt: runtimes.worktreeSweepDueAt })
-      .from(runtimes)
-      .where(eq(runtimes.id, context.runtimeId));
-    if (runtime && (!runtime.dueAt || runtime.dueAt <= context.now)) {
-      await sweepWorktrees(context.db, {
-        runtimeId: context.runtimeId,
-        now: context.now,
+    const readSweepDeadline = async () => {
+      const [runtime] = await context.db
+        .select({ dueAt: runtimes.worktreeSweepDueAt })
+        .from(runtimes)
+        .where(eq(runtimes.id, context.runtimeId));
+      return runtime;
+    };
+    const runtime = await readSweepDeadline();
+    sweepDueAt = runtime?.dueAt ?? null;
+    if (runtime && (!sweepDueAt || sweepDueAt <= context.now)) {
+      sweepContinues = await sweepRuntimeAgentData(context.db, {
         authority: context.authority,
         admission,
+        observedDueAt: sweepDueAt,
+        now: () => refreshRuntimePassNow(context),
       });
-      await writer.transaction(async (tx) => {
-        const dueAt = new Date(
-          (await refreshRuntimePassNow(context)).getTime() + WORKTREE_SWEEP_INTERVAL_MS,
-        );
-        await tx
-          .update(runtimes)
-          .set({ worktreeSweepDueAt: dueAt })
-          .where(eq(runtimes.id, context.runtimeId));
-      });
+      await refreshRuntimePassNow(context);
+      sweepDueAt = (await readSweepDeadline())?.dueAt ?? null;
     }
+    // Readiness advances the sweep deadline and re-arms this lane atomically.
+    // Wakeup completion preserves that newer demand even if this pass skips the sweep.
   }
-  await refreshRuntimePassNow(context);
-  const effects = await withoutJit(context.db, (tx) =>
-    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Effect deadline read only.
-    tx.execute<{ due: string | null }>(runtimeEffectDeadlineSql(context, SERVICE_EFFECT_KINDS)),
-  );
-  const [runtime] =
-    process.env.WORKTREE_SWEEP_DISABLED !== "true"
-      ? await context.db
-          .select({ dueAt: runtimes.worktreeSweepDueAt })
-          .from(runtimes)
-          .where(
-            and(
-              eq(runtimes.id, context.runtimeId),
-              gt(runtimes.worktreeSweepDueAt, context.passStartedAt),
-            ),
-          )
-      : [];
   const nextDueAt = earliestDeadline(
-    effects.rows[0]?.due ? new Date(effects.rows[0].due) : null,
-    runtime?.dueAt,
+    sweepContinues ? context.now : null,
+    sweepDueAt,
+    await nextAgentDataRemovalDueAt(context.db, context.runtimeId),
   );
   await refreshRuntimePassNow(context);
   return {
-    more: false,
+    more: sweepContinues,
     nextDueAt: nextDueAt ? new Date(Math.max(nextDueAt.getTime(), context.now.getTime())) : null,
     selfRearm: context.selfRearmed === true || (nextDueAt !== null && nextDueAt <= context.now),
+    ...(sweepContinues || (removalsProcessed && nextDueAt !== null && nextDueAt <= context.now)
+      ? { continuation: true }
+      : {}),
   };
 }

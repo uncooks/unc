@@ -1,10 +1,5 @@
 import { sshPushExecutionSchema } from "./git-push-witness";
 import {
-  purgeRepositorySchema,
-  sessionPurgeAddressSchema,
-  sessionPurgeOwnerSchema,
-} from "@/server/engine/session-purge-owner";
-import {
   reportedProcessIdentitiesSchema,
   runtimeProcessingFailurePayloadSchema,
 } from "@/server/runtime/runtime-processing-failure-contract";
@@ -177,15 +172,6 @@ export const dbRepairPayloadSchema = z
   })
   .strict();
 
-export const archiveRetirementCleanupSchema = z
-  .object({
-    goalTaskId: z.string().min(1),
-    commandId: z.string().min(1),
-    retiredAt: z.iso.datetime(),
-    mustStop: z.boolean(),
-  })
-  .strict();
-
 export interface EffectIntentSpec {
   payloadSchema: z.ZodType;
   requiresRuntimeOwner: boolean;
@@ -249,14 +235,6 @@ const ordinaryRuntimeStopPayloadSchema = z
     validatorRecycleToken: z.string().min(1).optional(),
     goalAcceptanceFreezeToken: z.string().min(1).optional(),
     conversationRolloverId: z.string().min(1).optional(),
-    executionInvalidationCleanup: purgeRepositorySchema
-      .extend({
-        supersedingExecutionGeneration: z.number().int().positive(),
-        worktreePath: z.string(),
-        purgeSession: z.boolean(),
-        reconciliationWitnessId: z.string().min(1).optional(),
-      })
-      .optional(),
   })
   .strict();
 
@@ -353,37 +331,6 @@ export const EFFECT_INTENT_SPECS = {
     conversationBranchRolloverPayloadSchema,
   ),
   base_branch_provision: intentSpec("base_branch_provision", baseBranchProvisionPayloadSchema),
-  // Armed only where the directory is meant to go: cancellation, abandonment,
-  // purge, delete. A failed close arms `runtime_stop` instead and leaves the
-  // tree, the uploads and the task tmp dir exactly as the agent left them.
-  worktree_cleanup: intentSpec(
-    "worktree_cleanup",
-    z
-      .object({
-        // Retention cleanup still purges sessions/uploads after eager cleanup
-        // has already blanked the worktree path.
-        worktreePath: z.string(),
-        runtimeId: z.string().min(1).nullable(),
-        executionGeneration: z.number().int().nonnegative(),
-        spawnIncarnationId: z.string().min(1).nullable(),
-        repository: verifiedGitRepositorySchema.optional(),
-        purgeSessions: z.boolean().optional(),
-        deleteAllUploads: z.boolean().optional(),
-        archiveRetirement: archiveRetirementCleanupSchema.optional(),
-      })
-      .strict(),
-  ),
-  agent_session_purge: intentSpec(
-    "agent_session_purge",
-    z
-      .object({
-        parentEffectId: z.string().min(1),
-        cycle: z.number().int().nonnegative(),
-        runtimeId: z.string().min(1),
-        sessions: z.array(sessionPurgeAddressSchema).max(256),
-      })
-      .strict(),
-  ),
   repository_mergeability_probe: intentSpec(
     "repository_mergeability_probe",
     z
@@ -449,12 +396,7 @@ export const EFFECT_INTENT_SPECS = {
   ),
   task_data_purge: intentSpec(
     "task_data_purge",
-    z
-      .object({
-        deleteAllUploads: z.boolean().optional(),
-        sessionOwners: z.array(sessionPurgeOwnerSchema).max(256),
-      })
-      .strict(),
+    z.object({ deleteAllUploads: z.boolean().optional() }),
   ),
   goal_cascade: intentSpec(
     "goal_cascade",

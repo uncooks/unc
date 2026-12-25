@@ -1,4 +1,4 @@
-import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
+import { agentDataRemovals } from "@/server/db/schema";
 import { updateTaskPolicy } from "../helpers/fixtures";
 /**
  * Coverage for `resetConversation`, a task-orchestration.ts agent-lifecycle
@@ -73,8 +73,7 @@ import {
   EXECUTION_REPO_INVALIDATED,
 } from "@/server/engine/agent-execution-repo";
 import { executeStopAgent } from "@/server/engine/lifecycle";
-import { sendRuntimeCommand } from "@/server/runtime/commands";
-import { getConnectedRuntimeIds, isRuntimeConnected } from "@/server/runtime/connection";
+import { isRuntimeConnected } from "@/server/runtime/connection";
 
 beforeEach(() => {
   process.env.VITEST = "true";
@@ -264,7 +263,7 @@ describe("resetConversation", () => {
     },
   );
 
-  it("settles an unconsumed replacement assignment and removes its ordinary queued rows", async () => {
+  it.each([true, false])("settles a replacement first assignment (run: %s)", async (hasRun) => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { seedReplacementGoalChildFixture } = await import("../helpers/replacement-goal-child");
@@ -273,7 +272,7 @@ describe("resetConversation", () => {
         .update(tasks)
         .set({ runtimeId: replacement.runtimeId })
         .where(eq(tasks.id, replacement.replacementTaskId));
-      const spawnIncarnationId = crypto.randomUUID();
+      const spawnIncarnationId = hasRun ? crypto.randomUUID() : null;
       const [coordinator] = await db
         .update(agents)
         .set({
@@ -313,12 +312,13 @@ describe("resetConversation", () => {
         },
       ]);
 
-      await taskOrchestrationRouter
-        .createCaller(buildCtx(db, replacement.scaffold))
-        .resetConversation({
-          projectId: replacement.scaffold.projectId,
-          taskId: replacement.replacementTaskId,
-        });
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, replacement.scaffold));
+      const input = {
+        projectId: replacement.scaffold.projectId,
+        taskId: replacement.replacementTaskId,
+      };
+      await caller.resetConversation(input);
+      await caller.resetConversation(input);
 
       const [replacementTask] = await db
         .select()
@@ -340,6 +340,30 @@ describe("resetConversation", () => {
           .from(pendingAgentInputs)
           .where(eq(pendingAgentInputs.taskId, replacement.replacementTaskId)),
       ).toHaveLength(0);
+      expect(
+        await db
+          .select()
+          .from(events)
+          .where(
+            and(
+              eq(events.taskId, replacement.replacementTaskId),
+              eq(events.eventType, "TaskFailed"),
+            ),
+          ),
+      ).toHaveLength(1);
+      const notices = await db
+        .select()
+        .from(events)
+        .where(
+          and(eq(events.taskId, replacement.scaffold.taskId), eq(events.eventType, "SystemInput")),
+        );
+      expect(
+        notices.filter(
+          (notice) =>
+            notice.payload.type === "SystemInput" &&
+            notice.payload.kind === "goal_replacement_notice",
+        ),
+      ).toHaveLength(1);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -401,12 +425,19 @@ describe("resetConversation", () => {
         })
         .where(eq(agents.id, s.coordinator.id));
 
+      await db
+        .insert(agentDataRemovals)
+        .values({ runtimeId, agentId: s.coordinator.id, scope: "agent" });
       await expect(
         taskOrchestrationRouter.createCaller(buildCtx(db, s)).resetConversation({
           projectId: s.projectId,
           taskId: s.taskId,
         }),
-      ).rejects.toThrow(/exact incarnation authority.*manually/i);
+      ).resolves.toEqual({ ok: true });
+      expect(vi.mocked(executeStopAgent)).not.toHaveBeenCalled();
+      expect(await db.select().from(agentDataRemovals)).toMatchObject([
+        { runtimeId, agentId: s.coordinator.id, scope: "agent" },
+      ]);
 
       const [row] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
       if (!row) throw new Error("coordinator row missing");
@@ -431,18 +462,7 @@ describe("resetConversation", () => {
       const [afterResume] = await db.select().from(agents).where(eq(agents.id, row.id));
       expect(afterResume?.restartAttempts).toBe(0);
       expect(row.stopReason).toBe("execution_repo_invalidated");
-      vi.mocked(getConnectedRuntimeIds).mockReturnValue([runtimeId]);
-      vi.mocked(sendRuntimeCommand).mockResolvedValue({
-        v: RUNTIME_PROTOCOL_VERSION,
-        kind: "commandAck",
-        commandId: "sweep",
-        accepted: true,
-        result: { entries: [], unparsed: [], nextCursor: null },
-      });
-      const { sweepWorktrees } = await import("@/server/engine/worktree-sweep");
-      await sweepWorktrees(db);
-      const [afterSweep] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
-      expect(afterSweep?.worktreePath).toBe("/invalidated-conversation-worktree");
+      expect(afterResume?.worktreePath).toBe("/invalidated-conversation-worktree");
       expect(vi.mocked(executeStopAgent)).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);

@@ -63,7 +63,7 @@ export const wireSecretSchema = sealedEnvelopeSchema;
 export type WireSecret = z.infer<typeof wireSecretSchema>;
 
 /** Wire protocol version; bump when breaking JSON shape. */
-export const RUNTIME_PROTOCOL_VERSION = 36 as const;
+export const RUNTIME_PROTOCOL_VERSION = 37 as const;
 
 /**
  * WebSocket close code for a Handshake refused because another runtime process
@@ -192,6 +192,8 @@ export const wireAgentIdSchema = z
     const n = Number(s);
     return Number.isSafeInteger(n) && n >= 1;
   }, "agentId must be a positive integer in Number.MAX_SAFE_INTEGER range");
+/** Agent data commands carry the database's positive serial ID as a JSON number. */
+const numericWireAgentIdSchema = z.int().min(1).max(2_147_483_647);
 const exactAgentCommandIdentitySchema = {
   expectedExecutionGeneration: z.number().int().nonnegative(),
   expectedSpawnIncarnationId: z.uuid(),
@@ -285,24 +287,7 @@ export const MAX_ARTIFACT_CONTENTS_LEN = Math.ceil(MAX_PRESENT_FILE_BYTES / 3) *
  */
 export const MAX_BRANCH_COMMITS = 1000;
 
-export const LIST_WORKTREES_MAX_PAGE_SIZE = 512;
 export const LIST_WORKTREES_MAX_CHECK_PATHS = 128;
-export const LIST_WORKTREES_MAX_CURSOR_BYTES = 2 * 1024;
-const listWorktreesCursorSchema = z
-  .string()
-  .min(1)
-  .max(LIST_WORKTREES_MAX_CURSOR_BYTES)
-  .superRefine((cursor, ctx) => {
-    if (Buffer.byteLength(cursor, "utf8") > LIST_WORKTREES_MAX_CURSOR_BYTES) {
-      ctx.addIssue({
-        code: "too_big",
-        maximum: LIST_WORKTREES_MAX_CURSOR_BYTES,
-        origin: "string",
-        inclusive: true,
-        message: "ListWorktrees cursor exceeds the 2 KiB UTF-8 limit",
-      });
-    }
-  });
 
 const pathStringSchema = z.string().min(1).max(MAX_PATH_LEN);
 const agentPathComponentSchema = z
@@ -635,11 +620,6 @@ function matchingGitCredential(input: {
 // On the wire repoUrl is the verified effective HTTPS route, never the
 // logical selection stored on the project or frozen execution.
 const verifiedGitRepositoryFields = verifiedGitRepositorySchema.shape;
-const optionalVerifiedGitRepositoryFields = {
-  repoUrl: effectiveGitRepoUrlSchema.optional(),
-  verifiedOwner: verifiedRepositoryOwnerSchema.optional(),
-};
-
 function matchingOptionalGitRepository(input: {
   repoUrl?: string | null;
   verifiedOwner?: VerifiedRepositoryOwner;
@@ -1795,6 +1775,7 @@ export const configureToolchainsAckResultSchema = z.union([
 const configureToolchainsCommandSchema = z.strictObject({
   type: z.literal("ConfigureToolchains"),
   toolchains: z.array(runtimeToolchainSchema).max(RUNTIME_TOOLCHAINS_MAX),
+  retentionComplete: z.boolean(),
   repoRetentionDays: z
     .array(
       verifiedGitRepositorySchema.safeExtend({
@@ -1803,44 +1784,6 @@ const configureToolchainsCommandSchema = z.strictObject({
     )
     .max(TOOLCHAINS_RETENTION_KEYS_MAX),
 });
-
-export const RETAINED_METADATA_CAPABILITY = "retained_metadata_v1";
-const directoryWitness = z
-  .object({
-    root: z.string().regex(/^\d{1,20}:\d{1,20}$/),
-    target: z
-      .string()
-      .regex(/^\d{1,20}:\d{1,20}$/)
-      .nullable(),
-  })
-  .strict();
-export const retainedEntrySchema = z.discriminatedUnion("kind", [
-  z
-    .object({
-      kind: z.literal("workspace"),
-      agentId: wireAgentIdSchema,
-      revision: z.uuid(),
-      executionGeneration: z.number().int().nonnegative().nullable(),
-      spawnIncarnationId: z.uuid().nullable(),
-      ordinal: z.number().int().nonnegative(),
-      ownerOrdinal: z.number().int().nonnegative(),
-      path: pathStringSchema,
-      workspace: directoryWitness,
-      agentDir: directoryWitness,
-      runtimeDir: directoryWitness,
-    })
-    .strict(),
-  z
-    .object({ kind: z.literal("sessionLocator"), agentId: wireAgentIdSchema, revision: z.uuid() })
-    .strict(),
-]);
-export type RetainedEntry = z.infer<typeof retainedEntrySchema>;
-export const retainedPageSchema = z
-  .object({
-    entries: z.array(retainedEntrySchema).max(128),
-    nextCursor: z.string().min(1).max(512).nullable(),
-  })
-  .strict();
 
 export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   rewrapAccountSecretsCommandSchema,
@@ -2090,37 +2033,30 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
       type: z.literal("StopAgent"),
       agentId: wireAgentIdSchema,
       reason: z.string().max(MAX_SHORT_TEXT).optional(),
-      keepWorktree: z.boolean().optional(),
       expectedExecutionGeneration: z.number().int().nonnegative(),
       expectedSpawnIncarnationId: z.uuid(),
     })
     .strict(),
-  // A qualified request supplies the effective endpoint and its verified
-  // owner together. Without them the runtime must independently prove the
-  // opaque path, the workspace and any associated store before mutating.
-  // The enumerating runtime is authoritative for the path and its confinement;
-  // the control plane corroborates the path with the reported bucket/agent and
-  // any surviving owner before sending.
-  z
-    .object({
-      type: z.literal("RemoveWorktree"),
-      ...optionalVerifiedGitRepositoryFields,
-      worktreePath: z.string().min(1).max(MAX_PATH_LEN),
-      expectedAgentId: wireAgentIdSchema.optional(),
-      expectedExecutionGeneration: z.number().int().nonnegative().optional(),
-      expectedSpawnIncarnationId: z.uuid().optional(),
-    })
-    .strict()
-    .refine(matchingOptionalGitRepository, "Expected a matching repository URL and owner"),
+  z.strictObject({
+    type: z.literal("RemoveCheckout"),
+    agentId: numericWireAgentIdSchema,
+  }),
+  z.strictObject({
+    type: z.literal("RemoveAgent"),
+    agentId: numericWireAgentIdSchema,
+  }),
+  z.strictObject({
+    type: z.literal("ListAgentIds"),
+    after: numericWireAgentIdSchema.nullable(),
+  }),
   // Run the project's cleanup command inside a worktree the control plane is
   // KEEPING, to drop the build artifacts a finished agent left behind. It is not
   // a delete: the tree, its git state and its dependencies stay.
   //
   // SECURITY: arbitrary shell plus a caller-supplied path. The RUNTIME is the
-  // load-bearing check, and it is stricter than `RemoveWorktree`'s: same
-  // canonicalisation and `<repos_dir>/worktrees/<bucket>/<agent>` confinement,
-  // PLUS the directory leaf must equal `expectedAgentId` (worktree dirs are
-  // named by agent id), PLUS the agent must be neither live nor spawning.
+  // load-bearing check: the canonical path must be confined to
+  // `<repos_dir>/worktrees/<bucket>/<agent>`, its leaf must equal
+  // `expectedAgentId`, and the agent must be neither live nor spawning.
   // Without the leaf check a stale command for stopped agent 7 would run a
   // project's command inside stopped agent 8's tree.
   z
@@ -2133,48 +2069,10 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
       timeoutSecs: z.number().int().positive().max(WORKSPACE_CLEAN_TIMEOUT_SECS),
     })
     .strict(),
-  z
-    .object({
-      type: z.literal("ListRetainedMetadata"),
-      pageSize: z.number().int().min(1).max(128),
-      cursor: z.string().min(1).max(512).optional(),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal("ReconcileRetainedMetadata"),
-      entry: retainedEntrySchema,
-      scope: z.enum(["workspace", "agent", "locator"]),
-    })
-    .strict(),
-  // Read-only enumeration of the worktree directories a runtime holds on disk.
-  // The repository binding is optional. Omitting both fields (enumerate every repo) is the case
-  // that motivates the command: when a project or account is deleted the
-  // `tasks → agents` cascade drops the rows, so the control plane no longer
-  // knows either the agent ids or the repo URL of the worktrees left behind.
-  // Those directories are findable ONLY by asking the runtime to list its disk.
-  z
-    .object({
-      type: z.literal("ListWorktrees"),
-      ...optionalVerifiedGitRepositoryFields,
-      // Recursive sizing is EXPENSIVE — benchmarked at 155s for 305 entries /
-      // 8.76M files on a real host, against a 30s `DEFAULT_COMMAND_TIMEOUT_MS`.
-      // Default false: no walk, `sizeBytes: null`, completes in milliseconds.
-      // Pass true only with a long `timeoutMs` override (~300s) on
-      // `sendRuntimeCommand`. Sizing only the sweep candidates does not rescue
-      // it — the orphans ARE the bulk of the bytes, so walking just them costs
-      // about the same.
-      includeSizes: z.boolean().optional(),
-      // Required in protocol v8. The control plane always requests 512. A
-      // smaller value is available to manual callers that need tighter pages.
-      pageSize: z.number().int().min(1).max(LIST_WORKTREES_MAX_PAGE_SIZE),
-      // Opaque runtime-issued continuation. Callers must not parse or derive it.
-      cursor: listWorktreesCursorSchema.optional(),
-      // Exact-path absence check instead of pagination; no listing absence inference.
-      checkPaths: z.array(pathStringSchema).min(1).max(LIST_WORKTREES_MAX_CHECK_PATHS).optional(),
-    })
-    .strict()
-    .refine(matchingOptionalGitRepository, "Expected a matching repository URL and owner"),
+  z.strictObject({
+    type: z.literal("ListWorktrees"),
+    checkPaths: z.array(pathStringSchema).min(1).max(LIST_WORKTREES_MAX_CHECK_PATHS),
+  }),
   // Delete local branches (`refs/heads/*`) of the runtime's bare clones. `repos`
   // is the KEEP set, grouped by repo URL: the branch names that must survive.
   // The runtime inventories its clones itself, treats a clone without an entry
@@ -2611,19 +2509,6 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
       expectedExecutionGeneration: z.number().int().nonnegative().optional(),
     })
     .strict(),
-  // Permanent-delete paths address the original execution, not a replacement.
-  // The runtime proves the exact saved cwd before deleting its transcript.
-  z
-    .object({
-      type: z.literal("PurgeAgentSession"),
-      agentId: wireAgentIdSchema,
-      ...exactTaskExecutionFields,
-      repoUrl: savedGitRepoUrlSchema.optional(),
-      verifiedOwner: verifiedRepositoryOwnerSchema.optional(),
-      worktreePath: pathStringSchema.optional(),
-    })
-    .strict()
-    .refine(matchingSessionGitRepository, "Repository endpoint and forge origin do not match"),
 ]);
 
 export type RuntimeCommandBody = z.infer<typeof runtimeCommandBodySchema>;
@@ -2731,14 +2616,9 @@ export const signalRejectSchema = z
   .strict();
 export type SignalRejectMessage = z.infer<typeof signalRejectSchema>;
 
-/**
- * Machine-readable command rejection codes. `cleanup_permission_denied`: an
- * agent-tree removal found a directory owned by another uid (a container wrote
- * it) that the runtime could not hand back; retrying cannot succeed.
- */
+/** Machine-readable command rejection codes. */
 export const commandAckErrorCodeSchema = z.enum([
   "redaction_capacity_exceeded",
-  "cleanup_permission_denied",
   "workspace_cleanup_in_progress",
 ]);
 export type CommandAckErrorCode = z.infer<typeof commandAckErrorCodeSchema>;
@@ -2767,18 +2647,32 @@ export const fetchRepoResultSchema = z.strictObject({
 
 export type CommandAckMessage = z.infer<typeof commandAckSchema>;
 
-/**
- * Accepted result for a `StopAgent` whose exited execution's worktree path is
- * held or recreated by a later execution of the same agent. The runtime
- * removed nothing and retired its record; the tree belongs to the replacement.
- * An ack without a result is an ordinary stop.
- */
-export const stopAgentResultSchema = z.object({ worktree: z.literal("replacementOwned") }).strict();
+export const removeAgentResultSchema = z.strictObject({
+  done: z.boolean(),
+  retrySoon: z.boolean().optional(),
+  error: z.string().optional(),
+});
 
-/** Whether a `StopAgent` ack reports a replacement-owned worktree. */
-export function stopAgentReplacementOwned(ack: Pick<CommandAckMessage, "result">): boolean {
-  return stopAgentResultSchema.safeParse(ack.result).success;
-}
+export const removeCheckoutResultSchema = removeAgentResultSchema.extend({
+  session: z
+    .strictObject({
+      id: z.string(),
+      resumable: z.boolean(),
+      replaces: z.string().optional(),
+    })
+    .optional(),
+});
+
+export const listAgentIdsResultSchema = z.strictObject({
+  ids: z
+    .array(numericWireAgentIdSchema)
+    .max(10_000)
+    .refine(
+      (ids) => ids.every((id, i) => id > (ids[i - 1] ?? 0)),
+      "Agent IDs must be strictly ascending",
+    ),
+  next: numericWireAgentIdSchema.nullable(),
+});
 
 /** Exact accepted result for `AttachUploads`. */
 export const attachUploadsResultSchema = z
@@ -2879,116 +2773,25 @@ export const compactAgentOutcomeSchema = z
   })
   .strict();
 
-/**
- * Shape of `CommandAck.result` for a `ListWorktrees` command.
- *
- * `repo` is the runtime's opaque directory bucket (the middle segment of
- * `<repos_dir>/worktrees/<repo>/<agentId>`), not a repository URL or identity.
- * Consumers may corroborate the reported absolute path for orphan checks, but
- * must not derive a bucket from a URL or synthesize a replacement path.
- *
- * `hasGitdir: false` marks an orphan — the worktree's `.git` file points at a
- * `<repo>.git/worktrees/<agentId>` metadata directory that no longer exists.
- * Git itself cannot see these (`git worktree list` omits them, `git worktree
- * remove` fails on them); only an unlink reclaims them.
- *
- * `entries` and `unparsed` share one 512-record page budget. `nextCursor` is
- * required and null only on the final page. Cursors are opaque, bounded to 2
- * KiB, and valid only for the same request options. Consumers must reject an
- * empty continuing page, a repeated cursor, or any other non-progress cycle.
- * No deletion may rely on an incomplete scan.
- *
- * `unparsed` carries directory names that did not match the `<agentId>` shape.
- * They are NEVER swept: an unrecognised name is exactly the case where we
- * cannot prove the directory is garbage.
- */
-export const listWorktreesResultSchema = z
-  .object({
-    entries: z
-      .array(
-        z
-          .object({
-            repo: z.string().min(1).max(MAX_PATH_LEN),
-            agentId: z.number().int().positive(),
-            // NULLABLE, not defaulted to 0 — `null` means "not measured" (the
-            // `includeSizes: false` default). A zero would read as "empty
-            // directory" and surface as "reclaimed 0 bytes" when the truth is
-            // that nobody looked.
-            sizeBytes: z.number().int().nonnegative().nullable(),
-            hasGitdir: z.boolean(),
-            // Absolute path, authoritative, straight from the runtime that walked
-            // its own disk. The control plane CANNOT derive this: the repos root
-            // is runtime-side config, and an orphan has no surviving row to read a
-            // prefix off. Required — the runtime always has it in hand while
-            // enumerating.
-            path: pathStringSchema,
-          })
-          .strict(),
-      )
-      .max(LIST_WORKTREES_MAX_PAGE_SIZE),
-    unparsed: z
-      .array(
-        z
-          .object({
-            repo: z.string().min(1).max(MAX_PATH_LEN),
-            name: z.string().min(1).max(MAX_PATH_LEN),
-          })
-          .strict(),
-      )
-      .max(LIST_WORKTREES_MAX_PAGE_SIZE),
-    nextCursor: listWorktreesCursorSchema.nullable(),
-    missingPaths: z.array(pathStringSchema).max(LIST_WORKTREES_MAX_CHECK_PATHS).optional(),
-    artifactFreePaths: z.array(pathStringSchema).max(LIST_WORKTREES_MAX_CHECK_PATHS).optional(),
-  })
-  .strict()
-  .superRefine((page, ctx) => {
-    if (
-      page.artifactFreePaths !== undefined &&
-      (page.missingPaths === undefined ||
-        page.artifactFreePaths.some((path) => !page.missingPaths?.includes(path)))
-    ) {
-      ctx.addIssue({
-        code: "custom",
-        message: "Artifact absence requires matching workspace absence",
-      });
-    }
-    if (
-      page.missingPaths !== undefined &&
-      (page.entries.length > 0 || page.unparsed.length > 0 || page.nextCursor !== null)
-    ) {
-      ctx.addIssue({
-        code: "custom",
-        message: "Exact path check must not contain listing records",
-      });
-    }
-    if (page.entries.length + page.unparsed.length > LIST_WORKTREES_MAX_PAGE_SIZE) {
-      ctx.addIssue({
-        code: "too_big",
-        maximum: LIST_WORKTREES_MAX_PAGE_SIZE,
-        origin: "array",
-        inclusive: true,
-        message: "ListWorktrees entries and unparsed exceed the shared page budget",
-      });
-    }
-  });
+/** Exact paths the runtime checked and found absent. */
+export const listWorktreesResultSchema = z.strictObject({
+  missingPaths: z.array(pathStringSchema).max(LIST_WORKTREES_MAX_CHECK_PATHS),
+});
 
 export type ListWorktreesResult = z.infer<typeof listWorktreesResultSchema>;
 
-/** Only explicit requested-path evidence
- * can establish absence. Validate the entire reply before using any evidence. */
+/** Only requested paths can establish absence. */
 export function parseWorktreePathCheckResult(
   result: CommandAckMessage["result"],
   paths: readonly string[],
 ): ListWorktreesResult {
   const parsed = listWorktreesResultSchema.parse(result);
   const requested = new Set(paths);
-  if (parsed.missingPaths?.some((path) => !requested.has(path))) {
+  if (parsed.missingPaths.some((path) => !requested.has(path))) {
     throw new Error("ListWorktrees returned absence evidence for an unrequested path");
   }
   return parsed;
 }
-
-export type WorktreeEntry = ListWorktreesResult["entries"][number];
 
 /** Shape of `CommandAck.result` for a `PruneBranches` command. */
 export const pruneBranchesResultSchema = z

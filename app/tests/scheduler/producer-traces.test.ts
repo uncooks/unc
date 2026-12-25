@@ -452,21 +452,6 @@ describe("socket-free follow-up source recovery", () => {
       signal: null,
       reason: "stopped",
     });
-    await db.insert(taskEffects).values({
-      id: ulid(),
-      taskId: f.taskId,
-      originCycle: 1,
-      originKey: `lifecycle:${closed.event.id}`,
-      effectKind: "worktree_cleanup",
-      target: String(f.coordinator.id),
-      state: "succeeded",
-      payload: {
-        worktreePath: f.coordinator.worktreePath,
-        runtimeId: f.b.runtimeId,
-        executionGeneration: 0,
-        spawnIncarnationId: f.incarnation,
-      },
-    });
     const sourceId = ulid();
     await db.transaction(async (tx) => {
       await tx.insert(events).values({

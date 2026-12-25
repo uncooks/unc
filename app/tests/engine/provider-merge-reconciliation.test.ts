@@ -1,3 +1,9 @@
+import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { agentDataRemovals } from "@/server/db/schema";
+import { requestAgentDataRemoval, removalPending } from "@/server/engine/agent-data-removal";
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
+import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
 import type { Tx } from "@/server/task-state/tx";
 import { handleRepositoryLineageProbe } from "@/server/engine/results/repository-lineage-probe";
 import { insertChildAdmission } from "@/server/engine/child-admissions";
@@ -101,6 +107,7 @@ import {
   taskEffects,
   taskResults,
   taskStates,
+  projectGitRemotes,
   tasks,
   userNotifications,
   validationFindings,
@@ -919,7 +926,7 @@ async function handleInboxPrEvent(
     for (let pass = 0; pass < 2; pass++) {
       await db
         .update(integrationInboxDeliveries)
-        .set({ dueAt: sql`clock_timestamp()` })
+        .set({ dueAt: sql`clock_timestamp() - interval '1 second'` })
         .where(
           and(
             eq(integrationInboxDeliveries.machineKind, "request"),
@@ -1130,7 +1137,22 @@ function memberMergeInput(f: Awaited<ReturnType<typeof seedPublishedResult>>, co
  * record a post-merge repair. The task is closed and ready for a follow-up
  * reopen; the repair effect has run once and holds a stale lease.
  */
-async function seedRecordedPostmergeRepair(db: AppDb) {
+async function requestDocumentRepairCheckoutRemoval(db: AppDb, taskId: string, agentId: number) {
+  const runtimeId = await db.transaction(async (tx) => {
+    await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, taskId)).for(TASK_ROW_LOCK);
+    const [agent] = await tx
+      .select({ runtimeId: agents.runtimeId })
+      .from(agents)
+      .where(eq(agents.id, agentId))
+      .for("update");
+    const runtimeId = must(agent?.runtimeId, "document repair runtime");
+    await requestAgentDataRemoval(tx, [{ agentId, runtimeId, scope: "checkout" }]);
+    return runtimeId;
+  });
+  return must(await removalPending(db, runtimeId, agentId), "document repair checkout removal");
+}
+
+async function seedRecordedPostmergeRepair(db: AppDb, removalError?: string) {
   const f = await seedPublishedResultWithNativeUpdateProposal(db, 23);
   const { base, proposal } = f.source;
   const merged = {
@@ -1198,17 +1220,23 @@ async function seedRecordedPostmergeRepair(db: AppDb) {
       (event) => event.eventType === "ResultDocumentApplicationStarted",
     ),
   ).toHaveLength(1);
+  const removal = await requestDocumentRepairCheckoutRemoval(
+    db,
+    f.seeded.taskId,
+    f.seeded.coordinator.id,
+  );
+  if (removalError) {
+    await db
+      .update(agentDataRemovals)
+      .set({
+        lastError: removalError,
+        attemptedAt: dbNow(),
+        retryAt: dbNowPlus(sql`interval '1 hour'`),
+      })
+      .where(eq(agentDataRemovals.id, removal.id));
+  }
   const [effect] = await claimEffects(db, { kinds: ["result_document_apply"], limit: 1 });
   if (!effect) throw new Error("repair-owned document application effect missing");
-  await expect(handleResultDocumentApplyEffect(db, effect)).resolves.toMatchObject({
-    outcome: "retryable",
-  });
-  expect(
-    await db
-      .select({ state: documentProposals.state })
-      .from(documentProposals)
-      .where(eq(documentProposals.id, proposal.id)),
-  ).toEqual([{ state: "conflicted" }]);
   expect(
     await db
       .select({ state: resultAttempts.state })
@@ -1269,20 +1297,31 @@ async function seedRecordedPostmergeRepair(db: AppDb) {
     .set({ acceptedHeadSha: f.submittedHeadSha })
     .where(eq(resultReviews.id, review.id));
 
-  const [closedCoordinator] = await db
-    .select()
-    .from(agents)
-    .where(eq(agents.id, f.seeded.coordinator.id));
-  if (!closedCoordinator?.runtimeId) throw new Error("closed coordinator runtime missing");
-  await db
-    .update(taskEffects)
-    .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
-    .where(
-      and(
-        eq(taskEffects.taskId, f.seeded.taskId),
-        inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
-      ),
-    );
+  await expect(handleResultDocumentApplyEffect(db, effect)).resolves.toMatchObject({
+    outcome: "retry_scheduled",
+  });
+  expect(
+    await db
+      .select({ state: documentProposals.state })
+      .from(documentProposals)
+      .where(eq(documentProposals.id, proposal.id)),
+  ).toEqual([{ state: "conflicted" }]);
+  const [deferred] = await db.select().from(taskEffects).where(eq(taskEffects.id, effect.id));
+  expect(deferred?.lastError).toContain(removalError ?? "waits for agent data removal");
+  expect(deferred).toMatchObject({
+    state: "pending",
+    retryAttempts: 0,
+    attempts: effect.attempts - 1,
+  });
+  expect(
+    await db.select().from(taskStates).where(eq(taskStates.taskId, f.seeded.taskId)),
+  ).toMatchObject([{ phase: "closed", cycle: 1 }]);
+  await settleAgentDataRemoval(db, removal, { done: true });
+  const [woken] = await db.select().from(taskEffects).where(eq(taskEffects.id, effect.id));
+  expect(must(woken, "woken document repair").availableAt.getTime()).toBeLessThan(
+    must(deferred, "deferred repair").availableAt.getTime(),
+  );
+  const closedCoordinator = { id: removal.agentId, runtimeId: removal.runtimeId };
   await db
     .update(agents)
     .set({ state: "unknown", runtimeId: null, pid: null, worktreePath: "" })
@@ -3353,16 +3392,17 @@ describe("provider receipt Result reconciliation", () => {
             rationale: "Exercise exact document base",
           },
         );
-        if (when === "before") await handleInboxPrEvent(db, f, terminal(f, "merged"));
+        if (when === "before") {
+          await handleInboxPrEvent(db, f, terminal(f, "merged"));
+          await requestDocumentRepairCheckoutRemoval(db, f.seeded.taskId, f.seeded.coordinator.id);
+        }
         const [effect] = await claimEffects(db, { kinds: ["result_document_apply"], limit: 1 });
         if (!effect) throw new Error("Document repair effect missing");
-        await expect(handleResultDocumentApplyEffect(db, effect)).resolves.toMatchObject({
-          outcome: "retryable",
-          error:
-            when === "after"
-              ? "document proposal base is no longer current"
-              : "post-merge document repair is waiting for task cleanup",
-        });
+        await expect(handleResultDocumentApplyEffect(db, effect)).resolves.toMatchObject(
+          when === "after"
+            ? { outcome: "retryable", error: "document proposal base is no longer current" }
+            : { outcome: "retry_scheduled" },
+        );
         expect(
           (
             await db.select().from(documentProposals).where(eq(documentProposals.id, proposal.id))
@@ -9795,14 +9835,13 @@ describe("a provider merge settles the open Result of the cycle it closes", () =
       .where(eq(agents.id, f.seeded.coordinator.id));
     const runtimeId = coordinator?.runtimeId;
     if (!runtimeId) return;
+    const removal = await removalPending(db, runtimeId, f.seeded.coordinator.id);
+    if (removal) await settleAgentDataRemoval(db, removal, { done: true });
     await db
       .update(taskEffects)
       .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
       .where(
-        and(
-          eq(taskEffects.taskId, f.seeded.taskId),
-          inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
-        ),
+        and(eq(taskEffects.taskId, f.seeded.taskId), eq(taskEffects.effectKind, "runtime_stop")),
       );
     await db
       .update(agents)
@@ -10064,6 +10103,139 @@ describe("a provider merge settles the open Result of the cycle it closes", () =
     }
   });
 
+  it.each([
+    { condition: "matching pin", reason: null },
+    { condition: "mismatched checkout URL", reason: "checkout URL does not match" },
+    { condition: "missing pin", reason: "no recorded repository" },
+    { condition: "retired pin", reason: "recorded repository is not attached" },
+    { condition: "conflicted pin", reason: "recorded repository identity cannot be verified" },
+    { condition: "invalidated", reason: "checkout is unavailable or invalidated" },
+  ])(
+    "repairs only a verified repository after merge: $condition",
+    async ({ condition, reason }) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { f, effect, mergePullRequest } = await seedRecordedPostmergeRepair(db);
+        const executionRepo = {
+          kind: "git",
+          projectId: f.seeded.projectId,
+          repoUrl:
+            condition === "mismatched checkout URL"
+              ? "https://github.com/o/elsewhere"
+              : FIXTURE_GIT_ROUTE.repoUrl,
+          gitProvider: "github",
+          defaultBranch: "main",
+          readOnly: false,
+        } as const;
+        await db
+          .update(agents)
+          .set({
+            executionRepo,
+            ...(condition === "invalidated" ? { errorType: "execution_repo_invalidated" } : {}),
+          })
+          .where(eq(agents.id, f.seeded.coordinator.id));
+        if (condition === "missing pin")
+          await db.update(tasks).set({ remoteId: null }).where(eq(tasks.id, f.seeded.taskId));
+        if (condition === "retired pin" || condition === "conflicted pin") {
+          const remote = must(
+            await defaultProjectRemote(db, f.seeded),
+            "Missing recorded repository",
+          );
+          if (condition === "conflicted pin") {
+            await db
+              .update(projectGitRemotes)
+              .set({
+                repositoryConflictRevision: crypto.randomUUID(),
+              })
+              .where(eq(projectGitRemotes.id, remote.id));
+          } else {
+            await db.transaction(async (tx) => {
+              await retireProjectRemote(tx, remote, "retiring");
+              await retireProjectRemote(tx, remote, "retired");
+            });
+          }
+        }
+        await db
+          .update(taskEffects)
+          .set({
+            state: "pending",
+            leaseToken: null,
+            leaseExpiresAt: null,
+          })
+          .where(eq(taskEffects.id, effect.id));
+        const [leased] = await claimEffects(db, { effectIds: [effect.id], limit: 1 });
+        if (!leased) throw new Error("Repair lease missing");
+        await expect(handleResultDocumentApplyEffect(db, leased)).resolves.toEqual({
+          outcome: reason === null ? "settled" : "retry_scheduled",
+        });
+        const [agent] = await db
+          .select()
+          .from(agents)
+          .where(eq(agents.id, f.seeded.coordinator.id));
+        const [state] = await db
+          .select()
+          .from(taskStates)
+          .where(eq(taskStates.taskId, f.seeded.taskId));
+        const [application] = await db
+          .select()
+          .from(taskEffects)
+          .where(eq(taskEffects.id, effect.id));
+        if (!application) throw new Error("Repair effect missing");
+        if (reason === null) {
+          expect(state).toMatchObject({ phase: "execute", cycle: 2 });
+          expect(application.state).toBe("succeeded");
+          expect(agent?.executionRepo).toEqual({
+            ...executionRepo,
+            effectiveRepoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+            verifiedOwner: { ...FIXTURE_GIT_ROUTE.verifiedOwner, repositoryId: "7" },
+          });
+        } else {
+          expect(state).toMatchObject({ phase: "closed", cycle: 1 });
+          expect(agent?.executionRepo).toEqual(executionRepo);
+          expect(application).toMatchObject({
+            state: "pending",
+            leaseToken: null,
+            retryGaveUpAt: null,
+          });
+          expect(application.lastError).toContain(reason);
+          expect(application.lastError).toContain("Start a new task");
+          expect(application.availableAt.getTime() - application.updatedAt.getTime()).toBe(
+            86_400_000,
+          );
+          await expect(claimEffects(db, { effectIds: [effect.id], limit: 1 })).resolves.toEqual([]);
+        }
+        expect(mergePullRequest).toHaveBeenCalledOnce();
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it("records the removal failure for document repair, then repairs as soon as removal is confirmed", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { f, effect, mergePullRequest } = await seedRecordedPostmergeRepair(
+        db,
+        "Checkout is locked by the filesystem",
+      );
+      const [leased] = await claimEffects(db, {
+        kinds: ["result_document_apply"],
+        effectIds: [effect.id],
+        limit: 1,
+      });
+      if (!leased) throw new Error("confirmed removal did not wake the repair");
+      await expect(handleResultDocumentApplyEffect(db, leased)).resolves.toEqual({
+        outcome: "settled",
+      });
+      expect(
+        await db.select().from(taskStates).where(eq(taskStates.taskId, f.seeded.taskId)),
+      ).toMatchObject([{ phase: "execute", cycle: 2 }]);
+      expect(mergePullRequest).toHaveBeenCalledOnce();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("compensates a leased post-merge repair whose Result a follow-up reopen cancelled", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -10168,14 +10340,13 @@ describe("goal document publication after matched merge", () => {
         .from(agents)
         .where(eq(agents.id, f.seeded.coordinator.id));
       if (!closedGoalie?.runtimeId) throw new Error("goal runtime missing");
+      const removal = await removalPending(db, closedGoalie.runtimeId, closedGoalie.id);
+      if (removal) await settleAgentDataRemoval(db, removal, { done: true });
       await db
         .update(taskEffects)
         .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
         .where(
-          and(
-            eq(taskEffects.taskId, f.seeded.taskId),
-            inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
-          ),
+          and(eq(taskEffects.taskId, f.seeded.taskId), eq(taskEffects.effectKind, "runtime_stop")),
         );
       await db
         .update(agents)
@@ -10513,14 +10684,13 @@ describe("goal document publication after matched merge", () => {
         .from(agents)
         .where(eq(agents.id, f.seeded.coordinator.id));
       if (!closedGoalie?.runtimeId) throw new Error("goal runtime missing");
+      const removal = await removalPending(db, closedGoalie.runtimeId, closedGoalie.id);
+      if (removal) await settleAgentDataRemoval(db, removal, { done: true });
       await db
         .update(taskEffects)
         .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
         .where(
-          and(
-            eq(taskEffects.taskId, f.seeded.taskId),
-            inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
-          ),
+          and(eq(taskEffects.taskId, f.seeded.taskId), eq(taskEffects.effectKind, "runtime_stop")),
         );
       await db
         .update(agents)

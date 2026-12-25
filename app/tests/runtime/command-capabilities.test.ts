@@ -25,7 +25,13 @@ import { must } from "../helpers/assert";
 import fixture from "../../../runtime/tests/fixtures/commands/configure-toolchains.json";
 import { readFileSync } from "node:fs";
 import { eq } from "drizzle-orm";
-import { agents, projects, runtimes, runtimeToolchains } from "@/server/db/schema";
+import {
+  agents,
+  projectGitRemotes,
+  projects,
+  runtimes,
+  runtimeToolchains,
+} from "@/server/db/schema";
 import * as toolchainsSync from "@/server/runtime/toolchains-sync";
 import { newWireCommandId } from "@/server/runtime/command-id";
 import { seedAccount, sealTestSecret, seedProjectGitToken } from "../helpers/secrets";
@@ -65,6 +71,7 @@ import {
   RUNTIME_PROTOCOL_VERSION,
   WORKSPACE_CLEAN_TIMEOUT_SECS,
   controlPlaneToRuntimeMessageSchema,
+  type CommandAckMessage,
   type ControlPlaneToRuntimeMessage,
   HOST_RUNTIME_CAPABILITIES,
   TOOLCHAINS_CAPABILITY,
@@ -154,6 +161,10 @@ describe("runtime command dispatch", () => {
 
       const secret = "sentinel-must-not-leak-from-verification-ack";
       const otherDiagnostic = "legacy-probe-ack-error";
+      const verificationDiagnostics = {
+        errorClass: "worktree_git_failed",
+        errorCode: "workspace_cleanup_in_progress",
+      } satisfies Pick<CommandAckMessage, "errorClass" | "errorCode">;
       let commands = 0;
       const gitlabProof = {
         gitProvider: "gitlab",
@@ -180,8 +191,7 @@ describe("runtime command dispatch", () => {
             error: verification ? secret : otherDiagnostic,
             ...(verification
               ? {
-                  errorClass: "worktree_git_failed",
-                  errorCode: "cleanup_permission_denied",
+                  ...verificationDiagnostics,
                   result:
                     mode === "typed"
                       ? { ok: true, value: { denied: "public_write_unverified" } }
@@ -310,7 +320,7 @@ describe("runtime command dispatch", () => {
       repositoryId: "17",
     } as const;
 
-    it("refuses a missing checkout snapshot through retirement without blocking scratch", async () => {
+    it("includes retired remotes without needing a verified agent snapshot", async () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const { accountId, projectId, coordinator } = await scaffoldTask(db, {
@@ -323,28 +333,38 @@ describe("runtime command dispatch", () => {
         });
         const { runtimeId } = await createTestRuntime(db, { accountId });
         const read = () => toolchainsSync.readToolchainsConfiguration(db, runtimeId);
-        const unsafe = "unsafe or unverified repository";
         await db
           .update(projects)
           .set({ taskDataRetentionDays: 9 })
           .where(eq(projects.id, projectId));
         await db
           .update(agents)
-          .set({ runtimeId, executionRepo: null })
+          .set({
+            runtimeId,
+            executionRepo: null,
+            worktreePath: "",
+          })
           .where(eq(agents.id, coordinator.id));
-        await expect(read()).rejects.toThrow(unsafe);
+        expect(await read()).toMatchObject({ repoRetentionDays: [], retentionComplete: true });
         const remote = must(
           await defaultProjectRemote(db, { accountId, projectId }),
           "missing retention fixture attachment",
         );
         await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
         await db.transaction((tx) => retireProjectRemote(tx, remote, "retired"));
-        await expect(read()).rejects.toThrow(unsafe);
+        const repoRetentionDays = [{ repoUrl: retainedUrl, verifiedOwner: retainedOwner, days: 9 }];
         await db
           .update(agents)
-          .set({ executionRepo: { kind: "scratch", projectId, readOnly: false } })
+          .set({ worktreePath: "/retained" })
           .where(eq(agents.id, coordinator.id));
-        expect((await read()).repoRetentionDays).toEqual([]);
+        expect(await read()).toMatchObject({ repoRetentionDays, retentionComplete: false });
+        await db
+          .update(agents)
+          .set({
+            executionRepo: { kind: "scratch", projectId, readOnly: false },
+          })
+          .where(eq(agents.id, coordinator.id));
+        expect(await read()).toMatchObject({ repoRetentionDays, retentionComplete: true });
         await db
           .update(agents)
           .set({
@@ -355,14 +375,10 @@ describe("runtime command dispatch", () => {
               gitProvider: "gitlab",
               defaultBranch: "stable",
               repoUrl: retainedUrl,
-              effectiveRepoUrl: retainedUrl,
-              verifiedOwner: retainedOwner,
             },
           })
           .where(eq(agents.id, coordinator.id));
-        expect((await read()).repoRetentionDays).toEqual([
-          { repoUrl: retainedUrl, verifiedOwner: retainedOwner, days: 9 },
-        ]);
+        expect(await read()).toMatchObject({ repoRetentionDays, retentionComplete: true });
       } finally {
         await destroyTestDatabase(pglite);
       }
@@ -371,12 +387,21 @@ describe("runtime command dispatch", () => {
     it("aggregates an exact URL and owner without merging colliding paths or replacement repositories", async () => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const a = await scaffoldTask(db, { withWorker: true });
-        const b = await scaffoldTask(db, { withWorker: false });
-        const replacement = await scaffoldTask(db, { withWorker: false });
-        const { runtimeId } = await createTestRuntime(db, { accountId: a.accountId });
         const first = "https://example.test/org/a-b/c";
         const second = "https://example.test/org/a/b-c";
+        const a = await scaffoldTask(db, {
+          withWorker: true,
+          repository: { repoUrl: first, forgeRepoId: "17" },
+        });
+        const b = await scaffoldTask(db, {
+          withWorker: false,
+          repository: { repoUrl: second, forgeRepoId: "18" },
+        });
+        const replacement = await scaffoldTask(db, {
+          withWorker: false,
+          repository: { repoUrl: first, forgeRepoId: "19" },
+        });
+        const { runtimeId } = await createTestRuntime(db, { accountId: a.accountId });
         const scopes = [
           { task: a, url: first, id: "17", days: null },
           { task: b, url: second, id: "18", days: 7 },
@@ -418,12 +443,22 @@ describe("runtime command dispatch", () => {
     });
 
     it.each([
-      "https://user:fixture-secret@example.test/org/retained",
-      "https://example.test/org/retained?token=fixture-secret",
-    ])("refuses a retention snapshot with unsafe stored URL data", async (repoUrl) => {
+      ["unsafe", "https://user:fixture-secret@example.test/org/retained"],
+      ["unsafe", "https://example.test/org/retained?token=fixture-secret"],
+      ["quarantined", retainedUrl],
+      ["conflicted", retainedUrl],
+    ])("omits a %s remote without logging its URL", async (state, repoUrl) => {
       const { db, pglite } = await createTestDatabase();
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
       try {
-        const task = await scaffoldTask(db, { withWorker: false });
+        const task = await scaffoldTask(db, {
+          withWorker: false,
+          repository: { repoUrl: retainedUrl, forgeRepoId: retainedOwner.repositoryId },
+        });
+        const remote = must(
+          await defaultProjectRemote(db, task),
+          "missing retention fixture attachment",
+        );
         const { runtimeId } = await createTestRuntime(db, { accountId: task.accountId });
         await db
           .update(agents)
@@ -432,29 +467,37 @@ describe("runtime command dispatch", () => {
             executionRepo: {
               kind: "git",
               projectId: task.projectId,
-              repoUrl,
-              effectiveRepoUrl: repoUrl,
-              defaultBranch: "main",
-              gitProvider: "gitlab",
               readOnly: false,
-              verifiedOwner: retainedOwner,
+              gitProvider: "gitlab",
+              defaultBranch: "stable",
+              repoUrl: retainedUrl,
             },
           })
           .where(eq(agents.id, task.coordinator.id));
-        try {
-          await toolchainsSync.readToolchainsConfiguration(db, runtimeId);
-        } catch (error) {
-          expect(error).toBeInstanceOf(Error);
-          expect(String(error)).not.toContain("fixture-secret");
-          return;
-        }
-        throw new Error("unsafe retention scope was accepted");
+        await db
+          .update(projectGitRemotes)
+          .set({
+            repoUrl,
+            ...(state === "quarantined" ? { state, isDefault: false } : {}),
+            ...(state === "conflicted" ? { repositoryConflictRevision: crypto.randomUUID() } : {}),
+          })
+          .where(eq(projectGitRemotes.id, remote.id));
+        expect(await toolchainsSync.readToolchainsConfiguration(db, runtimeId)).toMatchObject({
+          repoRetentionDays: [],
+          retentionComplete: false,
+        });
+        expect(warn).toHaveBeenCalledOnce();
+        expect(warn.mock.calls[0]?.[1]).toMatchObject({
+          invalidRemotes: { count: 1, ids: [remote.id] },
+        });
+        expect(inspect(warn.mock.calls)).not.toContain("fixture-secret");
       } finally {
+        warn.mockRestore();
         await destroyTestDatabase(pglite);
       }
     });
 
-    it("rejects physical bucket entries and an ownerless repository policy on v36", () => {
+    it("rejects physical bucket entries and an ownerless repository policy", () => {
       const envelope = {
         v: RUNTIME_PROTOCOL_VERSION,
         kind: "command",
@@ -467,7 +510,12 @@ describe("runtime command dispatch", () => {
         expect(
           controlPlaneToRuntimeMessageSchema.safeParse({
             ...envelope,
-            command: { type: "ConfigureToolchains", toolchains: [], repoRetentionDays },
+            command: {
+              type: "ConfigureToolchains",
+              toolchains: [],
+              repoRetentionDays,
+              retentionComplete: true,
+            },
           }).success,
         ).toBe(false);
       }
@@ -645,7 +693,11 @@ describe("runtime command dispatch", () => {
         const sync = vi.spyOn(toolchainsSync, "sendConfigureToolchains");
         const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
         try {
-          const task = await scaffoldTask(db, { withWorker: false, taskStatus: "created" });
+          const task = await scaffoldTask(db, {
+            withWorker: false,
+            taskStatus: "created",
+            repository: { repoUrl: retainedUrl, forgeRepoId: retainedOwner.repositoryId },
+          });
           const { runtimeId, apiKey } = await createTestRuntime(db, {
             accountId: task.accountId,
             assigneeUserId: kind === "dedicated" ? task.userId : undefined,
@@ -666,10 +718,25 @@ describe("runtime command dispatch", () => {
                 defaultBranch: "main",
                 gitProvider: "gitlab",
                 readOnly: false,
-                verifiedOwner: retainedOwner,
               },
             })
             .where(eq(agents.id, task.coordinator.id));
+          if (kind === "dedicated") {
+            const unresolved = await scaffoldTask(db, {
+              accountId: task.accountId,
+              userId: task.userId,
+              withWorker: false,
+              repository: false,
+            });
+            await db
+              .update(agents)
+              .set({
+                runtimeId,
+                executionRepo: null,
+                worktreePath: "/retained",
+              })
+              .where(eq(agents.id, unresolved.coordinator.id));
+          }
           await db
             .insert(runtimeToolchains)
             .values({ runtimeId, tool: "removed-from-registry", version: "1.2.3" });
@@ -691,6 +758,7 @@ describe("runtime command dispatch", () => {
             expect(sent.map(({ command }) => command)).toEqual([
               {
                 type: "ConfigureToolchains",
+                retentionComplete: kind === "shared",
                 toolchains: [{ tool: "removed-from-registry", version: "1.2.3" }],
                 repoRetentionDays: [
                   { repoUrl: retainedUrl, verifiedOwner: retainedOwner, days: 7 },
@@ -740,6 +808,7 @@ describe("runtime command dispatch", () => {
               runtimeId,
               {
                 type: "ConfigureToolchains",
+                retentionComplete: true,
                 toolchains: [],
                 repoRetentionDays: [],
               },
@@ -803,6 +872,7 @@ describe("runtime command dispatch", () => {
           for (const { command } of sent) {
             expect(command).toEqual({
               type: "ConfigureToolchains",
+              retentionComplete: true,
               toolchains: [{ tool: "jq", version: "1.7.1" }],
               repoRetentionDays: [],
             });

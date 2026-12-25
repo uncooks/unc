@@ -1,3 +1,9 @@
+import {
+  isAgentDataRemovalPendingError,
+  removalPending,
+  requestAgentDataRemoval,
+  type RemovalRequest,
+} from "./agent-data-removal";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { dispatchValidatorRestartLoss } from "./manual-agent-replacement";
 import {
@@ -972,35 +978,12 @@ export async function mcpStopAgent(
       source: "agent",
       fence: stopFence,
     });
-    // A retire that could not stop what it buried must not read as an
-    // unqualified success. It happens on a repository-invalidated row, whose
-    // surviving process belongs to an execution generation the row no longer
-    // records, so the stop targets a dead incarnation and the runtime rejects
-    // it (`engine/agent-retire.ts`). The row IS retired and its todos ARE
-    // released — that half is real and the coordinator should carry on — but
-    // the process may still be running, and saying so here is the only way the
-    // caller learns it.
-    //
-    // ONLY that case carries the extra fields. Ordinary retirement answers
-    // exactly what it always did: an unaccepted stop there means the runtime is
-    // absent or has no such agent — nothing survived, so `stopped: false` would
-    // be a false alarm on the common path, and a signal that fires when nothing
-    // is wrong is one nobody reads when it matters.
-    //
-    // A FENCED retire taken while the runtime was down answers the plain shape
-    // too, and that is not an omission. No stop was attempted, so there is no
-    // refused teardown to report; retire did exactly what it claims here — row
-    // buried, todos released — and the teardown retry on reconnect is still
-    // ahead of it (`retireAgent` logs that as pending cleanup). Saying
-    // `stopped: false` would report a teardown failure that never occurred, on
-    // the commonest fenced path of all.
-    if (outcome.liveProcessResidue) {
+    if (outcome.pendingRuntimeCleanup) {
       return {
         ok: true,
         retired: true,
         stopped: false,
-        warning:
-          "retired and todos released, but the stop was not accepted: this worker's execution repository was invalidated and its surviving process (if any) could not be reached — it may still be running until its runtime reconnects",
+        warning: "Worker retired and todos released; runtime data removal is pending.",
       };
     }
     return { ok: true, retired: true };
@@ -1165,6 +1148,15 @@ export async function mcpForkAgent(
         });
         continue;
       }
+      if (settled === "queued") {
+        forkWorkDeferred = true;
+        forks.push({
+          agent_id: wireName,
+          status: "waiting",
+          error: "waiting for agent data removal",
+        });
+        continue;
+      }
       if (settled === "stale") throw new McpToolError("fork spawn was superseded; retry");
       forks.push({ agent_id: wireName, status: "spawned" });
     } catch (err) {
@@ -1292,6 +1284,9 @@ async function prepareForks(
   const source = sourceRows[0];
   if (!source) throw new McpToolError("source agent not found");
   if (source.taskId !== session.taskId) throw new McpToolError("source agent not found");
+  if (source.runtimeId && (await removalPending(db, source.runtimeId, source.id)))
+    throw new McpToolError(FORK_FAILURE_REASONS.sourceRemovalPending);
+
   const stoppedSource = isRevivableStoppedAgent(source, { isValidator: false });
   if (
     (!stoppedSource &&
@@ -1575,8 +1570,12 @@ async function prepareForks(
       ) {
         throw err;
       }
-      await markForkSetupFailed(db, session.taskId, forkId);
-      batch.failures.push({ wireName: meta.wireName, error: describeErrorForAgent(asError(err)) });
+      const removalError = isAgentDataRemovalPendingError(err) ? err.message : undefined;
+      await markForkSetupFailed(db, session.taskId, forkId, removalError);
+      batch.failures.push({
+        wireName: meta.wireName,
+        error: removalError ?? describeErrorForAgent(asError(err)),
+      });
       recordFailure(meta.wireName, session.taskId, asError(err));
     }
   }
@@ -1727,7 +1726,12 @@ export async function dispatchDeferredForkBatch(
           { wireName: target.wireName, error: reportPublicFailure(error, "plan") },
         ]),
       );
-      await markForkSetupFailed(db, effect.taskId, target.agentId);
+      await markForkSetupFailed(
+        db,
+        effect.taskId,
+        target.agentId,
+        isAgentDataRemovalPendingError(error) ? error.message : undefined,
+      );
     }
   }
   const inFlight: ForkAgentSpawnInFlight[] = [];
@@ -1986,16 +1990,18 @@ export async function failDeferredForkBatch(
       .for(TASK_ROW_LOCK);
     if (await readTaskExecutionPaused(tx, { taskId: effect.taskId, agentId: demand.agentId }))
       return "cancelled" as const;
+    const removals: RemovalRequest[] = [];
     if (demand.batchId) {
       const freshBatch = await readForkBatch(tx, demand.batchId);
       if (freshBatch?.batch.sourceAssignmentCancelled) return "cancelled" as const;
       const active = await tx
-        .select({ attempt: forkSpawnAttempts })
+        .select({ attempt: forkSpawnAttempts, runtimeId: agents.runtimeId })
         .from(forkSpawnAttempts)
         .innerJoin(
           agents,
           and(
             eq(agents.id, forkSpawnAttempts.agentId),
+            eq(agents.runtimeId, forkSpawnAttempts.runtimeId),
             eq(agents.executionGeneration, forkSpawnAttempts.generation),
             eq(agents.turnIncarnationId, forkSpawnAttempts.incarnation),
           ),
@@ -2009,16 +2015,25 @@ export async function failDeferredForkBatch(
         )
         .orderBy(agents.id)
         .for("update", { of: agents });
-      for (const { attempt } of active) {
+      for (const { attempt, runtimeId } of active) {
         await tx
           .update(forkSpawnAttempts)
-          .set({ state: "failed", captureError: error, dueAt: null })
+          .set({
+            state: "failed",
+            captureError: error,
+            dueAt: null,
+            claimToken: null,
+            claimUntil: null,
+          })
           .where(eq(forkSpawnAttempts.attemptId, attempt.attemptId));
         await tx
           .update(agents)
           .set({
             ...endedSpawnReservationValues(),
             state: "errored",
+            pid: null,
+            forkCleanupAttemptId: null,
+            ...clearResourceUsageOnProcessChange({ pid: null }),
             intentionalStopAt: dbNow(),
             stopReason: FORK_SETUP_FAILED_STOP_REASON,
             ...stoppedAtFor("errored"),
@@ -2031,7 +2046,10 @@ export async function failDeferredForkBatch(
               eq(agents.turnIncarnationId, attempt.incarnation),
             ),
           );
+        if (runtimeId !== null)
+          removals.push({ runtimeId, agentId: attempt.agentId, scope: "agent" });
       }
+      await requestAgentDataRemoval(tx, removals);
       if (active.length) {
         await declareTaskEntitySources(tx, effect.taskId, ["fork_spawn_attempts", "agents"]);
         if (runtimeId) await requestRuntimeSlotWake(tx, runtimeId);
@@ -2096,6 +2114,7 @@ export async function markForkSetupFailed(
   db: AppDb,
   taskId: string,
   forkId: number,
+  removalError?: string,
 ): Promise<void> {
   await commitOptionalTaskCardMutation(
     db,
@@ -2103,6 +2122,12 @@ export async function markForkSetupFailed(
     async (tx) => {
       if (await readTaskExecutionPaused(tx, { taskId, agentId: forkId }))
         return { changed: false, value: undefined };
+      const [owner] = await tx
+        .select({ runtimeId: agents.runtimeId })
+        .from(agents)
+        .where(and(eq(agents.id, forkId), eq(agents.taskId, taskId), eq(agents.state, "unknown")))
+        .for("update");
+      if (!owner) return { changed: false, value: undefined };
       const [cancelled] = await tx
         .select({ id: forkSpawnAttempts.attemptId })
         .from(forkSpawnAttempts)
@@ -2122,14 +2147,22 @@ export async function markForkSetupFailed(
         .set({
           ...endedSpawnReservationValues(),
           state: "errored",
+          forkCleanupAttemptId: null,
           pid: null,
           intentionalStopAt: new Date(),
           ...clearResourceUsageOnProcessChange({ pid: null }),
           stopReason: FORK_SETUP_FAILED_STOP_REASON,
+          ...(removalError === undefined
+            ? {}
+            : { errorType: "spawn_failed", lastErrorMessage: removalError }),
           ...stoppedAtFor("errored"),
         })
         .where(and(eq(agents.id, forkId), eq(agents.state, "unknown")))
         .returning({ id: agents.id });
+      if (rows.length > 0 && owner.runtimeId !== null)
+        await requestAgentDataRemoval(tx, [
+          { runtimeId: owner.runtimeId, agentId: forkId, scope: "agent" },
+        ]);
       return { changed: rows.length > 0, value: undefined };
     },
   );

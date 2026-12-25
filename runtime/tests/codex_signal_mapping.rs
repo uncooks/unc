@@ -181,7 +181,6 @@ async fn tool_call_emits_full_signal_chain() {
     eng.handle_command(Command::StopAgent {
         agent_id: AgentId::new("codex-sig-1"),
         reason: None,
-        keep_worktree: false,
         expected_execution_generation: Some(identity.generation),
         expected_spawn_incarnation_id: Some(identity.incarnation_id),
     })

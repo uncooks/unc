@@ -144,7 +144,6 @@ async fn stop(engine: &RuntimeEngine, id: &AgentId) {
         .handle_command(Command::StopAgent {
             agent_id: id.clone(),
             reason: Some("opencode auth e2e cleanup".into()),
-            keep_worktree: false,
             expected_execution_generation: None,
             expected_spawn_incarnation_id: None,
         })

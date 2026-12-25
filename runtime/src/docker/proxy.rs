@@ -63,7 +63,8 @@
 
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Full, LengthLimitError, Limited};
@@ -258,6 +259,7 @@ pub struct DockerProxy {
     socket_path: PathBuf,
     incarnation: u64,
     accept: JoinHandle<()>,
+    closed: Arc<AtomicBool>,
 }
 
 impl DockerProxy {
@@ -273,6 +275,20 @@ impl DockerProxy {
         policy: Policy,
         incarnation: u64,
     ) -> std::io::Result<Self> {
+        Self::start_tracked(upstream, socket_path, labels, policy, incarnation, None).await
+    }
+
+    pub(super) async fn start_tracked(
+        upstream: PathBuf,
+        socket_path: PathBuf,
+        labels: Labels,
+        policy: Policy,
+        incarnation: u64,
+        creates: Option<(
+            std::sync::Weak<super::claim::ProxyState>,
+            crate::types::AgentId,
+        )>,
+    ) -> std::io::Result<Self> {
         if let Some(parent) = socket_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -286,6 +302,8 @@ impl DockerProxy {
         )
         .await;
 
+        let closed = Arc::new(AtomicBool::new(false));
+        let admission = closed.clone();
         let accept = tokio::spawn(async move {
             loop {
                 let stream = match listener.accept().await {
@@ -298,9 +316,18 @@ impl DockerProxy {
                 let upstream = upstream.clone();
                 let labels = labels.clone();
                 let policy = policy.clone();
+                let admission = admission.clone();
+                let creates = creates.clone();
                 tokio::spawn(async move {
                     let service = hyper::service::service_fn(move |req| {
-                        forward(req, upstream.clone(), labels.clone(), policy.clone())
+                        forward(
+                            req,
+                            upstream.clone(),
+                            labels.clone(),
+                            policy.clone(),
+                            admission.clone(),
+                            creates.clone(),
+                        )
                     });
                     if let Err(e) = hyper::server::conn::http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), service)
@@ -318,6 +345,7 @@ impl DockerProxy {
             socket_path,
             incarnation,
             accept,
+            closed,
         })
     }
 
@@ -362,10 +390,9 @@ impl DockerProxy {
         self.incarnation
     }
 
-    /// Stop accepting and remove the socket file. In-flight connections are
-    /// dropped with the accept task; an agent that is going away has no use for
-    /// them, and the containers behind them are about to be reaped anyway.
+    /// Stop accepting and fence creates on already-open connections.
     pub async fn shutdown(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         self.accept.abort();
         let _ = tokio::fs::remove_file(&self.socket_path).await;
     }
@@ -407,6 +434,11 @@ async fn forward(
     upstream: PathBuf,
     labels: Labels,
     policy: Policy,
+    closed: Arc<AtomicBool>,
+    creates: Option<(
+        std::sync::Weak<super::claim::ProxyState>,
+        crate::types::AgentId,
+    )>,
 ) -> Result<Response<ProxyBody>, Infallible> {
     // Claim the client-side upgrade future before the body is touched; on a 101
     // this is one half of the splice.
@@ -427,6 +459,27 @@ async fn forward(
     } else {
         // Archive and export remount the container filesystem without a start.
         policy::classify_remount_read(&normalized)
+    };
+
+    let creating = is_post
+        && (normalized == "/networks/create"
+            || matches!(
+                route,
+                Some(policy::Route::ContainerCreate | policy::Route::VolumeCreate)
+            ));
+    let create = if creating {
+        let create = creates
+            .as_ref()
+            .and_then(|(registry, agent)| Some(registry.upgrade()?.begin_create(agent)));
+        if closed.load(Ordering::SeqCst) {
+            return Ok(docker_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unc docker proxy is closed",
+            ));
+        }
+        create
+    } else {
+        None
     };
 
     // Requests that carry a JSON body we validate (and sometimes relabel).
@@ -515,7 +568,19 @@ async fn forward(
         BoxBody::new(IdleBody::new(body))
     };
     let outgoing = Request::from_parts(parts, body);
-    match send_upstream(&upstream, outgoing, client_upgrade).await {
+    let result = if let Some(create) = create {
+        // A disconnected client cannot cancel a create already sent upstream.
+        tokio::spawn(async move {
+            let _create = create;
+            send_upstream(&upstream, outgoing, client_upgrade).await
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|result| result)
+    } else {
+        send_upstream(&upstream, outgoing, client_upgrade).await
+    };
+    match result {
         Ok(res) => Ok(res),
         Err(e) => {
             tracing::warn!(path = %raw_path, "docker proxy: upstream failed: {e}");
@@ -861,6 +926,45 @@ mod tests {
     use crate::docker::fake::FakeDaemon;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn removal_tracks_creates_after_proxy_shutdown_and_client_disconnect() {
+        let daemon = FakeDaemon::start().await;
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("proxy.sock");
+        let agent = crate::types::AgentId::new("15");
+        let registry = super::super::claim::ProxyRegistry::default();
+        let proxy = DockerProxy::start_tracked(
+            daemon.socket().to_path_buf(),
+            socket.clone(),
+            Labels::for_agent("15", "test-runtime", 1, None),
+            Policy::new(Vec::new(), Vec::new()),
+            1,
+            Some((Arc::downgrade(&registry), agent.clone())),
+        )
+        .await
+        .unwrap();
+        let mut client = UnixStream::connect(&socket).await.unwrap();
+        client.write_all(
+            b"POST /containers/create?holdForTest=1 HTTP/1.1\r\nHost: local\r\nContent-Length: 2\r\n\r\n{}"
+        ).await.unwrap();
+        tokio::time::timeout(DOCKER_CONNECT_TIMEOUT, async {
+            while daemon.requests_to("/containers/create").await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the request reached the daemon");
+        drop(client);
+        proxy.shutdown().await;
+        assert!(!socket.exists());
+        drop(proxy);
+        let wait = registry.wait_for_creates(&agent);
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        daemon.release_stream();
+        wait.await;
+    }
 
     #[test]
     fn endpoint_timeout_policy() {

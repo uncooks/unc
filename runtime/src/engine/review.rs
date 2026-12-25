@@ -368,7 +368,6 @@ pub(super) async fn installed_park(
         .filter(|r| {
             r.installed_checkout
                 && !r.review_reservation
-                && r.keep_worktree
                 && !r.physical_cleanup_complete
                 && r.worktree_disposition == crate::ws_client::ExitedAgentDisposition::Retained
                 && r.terminal_kind == crate::ws_client::ExitedAgentTerminalKind::AgentExited

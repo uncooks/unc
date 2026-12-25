@@ -61,7 +61,6 @@ import {
   taskEffects,
   validationFindings,
   validationRounds,
-  taskRetentionClaims,
   taskCardChanges,
   tasks,
   validations,
@@ -426,7 +425,6 @@ export async function preDeleteWave1ProjectData(
     .where(inArray(validationFindings.validationId, projectValidationIds));
   await tx.delete(validations).where(inArray(validations.id, projectValidationIds));
   await tx.delete(validationRounds).where(inArray(validationRounds.id, projectValidationRoundIds));
-  await tx.delete(taskRetentionClaims).where(inArray(taskRetentionClaims.taskId, projectTaskIds));
   await tx
     .delete(resultMemberMergeCommands)
     .where(inArray(resultMemberMergeCommands.projectId, projectIds));

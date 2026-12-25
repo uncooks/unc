@@ -34,6 +34,10 @@ pub(super) fn command_lane_keys(command: &WireCommand) -> Vec<LaneKey> {
     match command {
         WireCommand::RewrapAccountSecrets { .. } => vec![LaneKey::Global],
         WireCommand::PrepareRepo { .. } => vec![LaneKey::Global],
+        WireCommand::ListAgentIds(_) => vec![LaneKey::Maintenance],
+        WireCommand::RemoveCheckout(request) | WireCommand::RemoveAgent(request) => {
+            vec![LaneKey::Agent(request.agent_id())]
+        }
         WireCommand::PruneBranches { .. } => vec![LaneKey::Maintenance],
         WireCommand::FetchRepo {
             repo_url,
@@ -65,9 +69,6 @@ pub(super) fn command_lane_keys(command: &WireCommand) -> Vec<LaneKey> {
             }
             keys
         }
-        WireCommand::RemoveWorktree {
-            expected_agent_id, ..
-        } => vec![expected_agent_id.as_ref().map_or(LaneKey::Global, agent)],
         WireCommand::CleanWorktree {
             expected_agent_id, ..
         } => vec![agent(expected_agent_id)],
@@ -103,13 +104,10 @@ pub(super) fn command_lane_keys(command: &WireCommand) -> Vec<LaneKey> {
         | WireCommand::PresentWireframe { agent_id, .. }
         | WireCommand::ExportAgentSession { agent_id, .. }
         | WireCommand::StartPreviewTunnel { agent_id, .. }
-        | WireCommand::StopPreviewTunnel { agent_id, .. }
-        | WireCommand::PurgeAgentSession { agent_id, .. } => vec![agent(agent_id)],
+        | WireCommand::StopPreviewTunnel { agent_id, .. } => vec![agent(agent_id)],
         WireCommand::SetGitPushSshPermission(_) => vec![LaneKey::SshPushPermission],
         WireCommand::RefuseGitPushCredentialRenewal { .. }
         | WireCommand::RenewGitPushCredential { .. }
-        | WireCommand::ListRetainedMetadata { .. }
-        | WireCommand::ReconcileRetainedMetadata { .. }
         | WireCommand::ListWorktrees { .. }
         | WireCommand::AuthenticateCLI { .. }
         | WireCommand::ProvideAuthInput { .. }
@@ -139,6 +137,10 @@ impl<T> LaneScheduler<T> {
 
     pub(super) fn push(&mut self, keys: Vec<LaneKey>, item: T) {
         self.waiting.push_back((keys, item));
+    }
+
+    pub(super) fn retain(&mut self, keep: impl Fn(&T) -> bool) {
+        self.waiting.retain(|(_, item)| keep(item));
     }
 
     /// Remove every waiting item that may start now, in admission order, and
@@ -312,22 +314,6 @@ mod tests {
             "forkFrom": { "sessionId": "s", "agentId": "a", "attemptId": "t" },
         }));
         assert_eq!(keys, [agent("b"), agent("a")]);
-    }
-
-    #[test]
-    fn orphan_reclaim_uses_global_lane_and_owned_reclaim_uses_agent_lane() {
-        assert_eq!(
-            lane_keys(serde_json::json!({ "type": "RemoveWorktree", "worktreePath": "/w" })),
-            [LaneKey::Global]
-        );
-        assert_eq!(
-            lane_keys(serde_json::json!({
-                "type": "RemoveWorktree",
-                "worktreePath": "/w",
-                "expectedAgentId": "a",
-            })),
-            [agent("a")]
-        );
     }
 
     #[test]

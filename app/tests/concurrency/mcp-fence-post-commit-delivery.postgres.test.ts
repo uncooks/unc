@@ -40,7 +40,7 @@ const CONNECTION_ID = "post-commit-delivery-connection";
 /** Each runtime command with the actor's query log length when it was sent. */
 const sent = vi.hoisted(() => ({
   log: [] as string[],
-  commands: [] as { type: string; agentId: string | null; logIndex: number }[],
+  commands: [] as { type: string; agentId: string | number | null; logIndex: number }[],
 }));
 
 vi.mock("@/server/runtime/connection", { spy: true });

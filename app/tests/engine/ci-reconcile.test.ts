@@ -138,7 +138,7 @@ async function fixture(db: TestDb) {
   const run = async (count = 1) => {
     await db
       .update(forgeCiHeadStates)
-      .set({ dueAt: sql`clock_timestamp()` })
+      .set({ dueAt: sql`clock_timestamp() - interval '1 second'` })
       .where(
         and(eq(forgeCiHeadStates.accountId, s.accountId), eq(forgeCiHeadStates.headSha, HEAD)),
       );

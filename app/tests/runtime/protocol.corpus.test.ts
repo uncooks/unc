@@ -14,6 +14,9 @@ import {
   parseInboundFromRuntime,
   runtimeCommandBodySchema,
   configureToolchainsAckResultSchema,
+  listAgentIdsResultSchema,
+  removeAgentResultSchema,
+  removeCheckoutResultSchema,
   runtimeSignalSchema,
   wireAgentStatePayloadSchema,
 } from "@/server/runtime/protocol";
@@ -297,9 +300,9 @@ describe("runtime protocol golden corpus", () => {
     });
   });
 
-  it("rejects the previous protocol v7", () => {
+  it("rejects the previous wire protocol", () => {
     const entry = firstCorpusEntry();
-    entry.v = 7;
+    entry.v = RUNTIME_PROTOCOL_VERSION - 1;
     expect(() => parseInboundFromRuntime(JSON.stringify(entry))).toThrow();
   });
 
@@ -751,4 +754,41 @@ it("round-trips the shared ConfigureToolchains command and all ack outcomes", ()
     "ignored",
     "late",
   ]);
+});
+
+it("round-trips the shared agent data commands and their ack results", () => {
+  const entries = z
+    .array(z.strictObject({ command: z.json(), ackResults: z.array(z.json()).min(1) }))
+    .parse(
+      JSON.parse(
+        readFileSync(
+          new URL(
+            "../../../runtime/tests/fixtures/protocol_agent_data_commands.json",
+            import.meta.url,
+          ),
+          "utf8",
+        ),
+      ),
+    );
+  const resultSchemas = {
+    RemoveCheckout: removeCheckoutResultSchema,
+    RemoveAgent: removeAgentResultSchema,
+    ListAgentIds: listAgentIdsResultSchema,
+  };
+  const commandTypes = new Set<string>();
+  const listCursors = new Set<number | null>();
+  for (const { command, ackResults } of entries) {
+    const parsed = controlPlaneToRuntimeMessageSchema.parse(command);
+    expect(parsed).toEqual(command);
+    const { type } = parsed.command;
+    if (type !== "RemoveCheckout" && type !== "RemoveAgent" && type !== "ListAgentIds") {
+      throw new Error(`Unexpected agent data command: ${type}`);
+    }
+    commandTypes.add(type);
+    if (parsed.command.type === "ListAgentIds") listCursors.add(parsed.command.after);
+    expect(ackResults.map((result) => resultSchemas[type].parse(result))).toEqual(ackResults);
+  }
+  expect(commandTypes).toEqual(new Set(Object.keys(resultSchemas)));
+  expect(listCursors.has(null)).toBe(true);
+  expect([...listCursors].some((cursor) => cursor !== null)).toBe(true);
 });

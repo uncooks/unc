@@ -1,3 +1,4 @@
+import { removalPending } from "@/server/engine/agent-data-removal";
 import * as spawnRepair from "@/server/engine/spawn-repair";
 import * as engineLifecycle from "@/server/engine/lifecycle";
 import * as userSignals from "@/server/engine/user-signals";
@@ -354,7 +355,7 @@ describe("runtime WebSocket protocol", () => {
       );
       await sendRuntimeCommand(
         runtimeId,
-        stopAgentCommand("1", "terminal cleanup", false, 0, "00000000-0000-4000-8000-000000000007"),
+        stopAgentCommand("1", "terminal stop", 0, "00000000-0000-4000-8000-000000000007"),
         5000,
       );
       expect(received[0]).toMatchObject({ expectedExecutionGeneration: 0 });
@@ -830,7 +831,12 @@ describe("runtime WebSocket protocol", () => {
 
   it("ActiveAgents tears down a live stale generation without reconciling its replacement", async () => {
     const { db, pglite } = await createTestDatabase();
-    const { port, close } = await startRuntimeWsTestServer();
+    const reconciled = Promise.withResolvers<undefined>();
+    const { port, close } = await startRuntimeWsTestServer({
+      afterSignal: (signal) => {
+        if (signal.type === "ActiveAgents") reconciled.resolve(undefined);
+      },
+    });
     try {
       const accountId = crypto.randomUUID();
       const { runtimeId, apiKey } = await createTestRuntime(db, {
@@ -851,14 +857,15 @@ describe("runtime WebSocket protocol", () => {
         })
         .where(eq(agents.id, workerAgentId));
 
-      const commands: string[] = [];
+      const commands: ControlPlaneToRuntimeMessage["command"][] = [];
+      const staleIncarnation = crypto.randomUUID();
       const ws = await connectAndHandshake(port, runtimeId, apiKey, {
         autoAck: true,
         capabilities: [],
       });
       ws.on("message", (raw) => {
         const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
-        if (parsed.success) commands.push(parsed.data.command.type);
+        if (parsed.success) commands.push(parsed.data.command);
       });
       ws.send(
         JSON.stringify(
@@ -868,7 +875,7 @@ describe("runtime WebSocket protocol", () => {
                 {
                   agentId: String(workerAgentId),
                   executionGeneration: 1,
-                  spawnIncarnationId: crypto.randomUUID(),
+                  spawnIncarnationId: staleIncarnation,
                   state: "idle",
                   pid: 111,
                   worktreePath: "/stale-generation",
@@ -879,9 +886,17 @@ describe("runtime WebSocket protocol", () => {
           ),
         ),
       );
-      await waitFor(() => commands.includes("RemoveWorktree"));
+      await reconciled.promise;
 
-      expect(commands).toEqual(expect.arrayContaining(["StopAgent", "RemoveWorktree"]));
+      expect(commands).toEqual([
+        expect.objectContaining({
+          type: "StopAgent",
+          agentId: String(workerAgentId),
+          expectedExecutionGeneration: 1,
+          expectedSpawnIncarnationId: staleIncarnation,
+        }),
+      ]);
+      expect(await removalPending(db, runtimeId, workerAgentId)).toBeUndefined();
       const row = must(
         (await db.select().from(agents).where(eq(agents.id, workerAgentId)).limit(1))[0],
         "replacement agent",
@@ -893,7 +908,6 @@ describe("runtime WebSocket protocol", () => {
         worktreePath: "/replacement",
         sessionId: "replacement-session",
       });
-      expect(commands).not.toContain("SpawnAgent");
       ws.close();
     } finally {
       await close();
@@ -2571,7 +2585,6 @@ describe("ActiveAgents isolation refuses un-attributable failures", () => {
           command?: {
             type?: string;
             agentId?: string;
-            keepWorktree?: boolean;
             expectedExecutionGeneration?: number;
             expectedSpawnIncarnationId?: string;
           };
@@ -2633,7 +2646,6 @@ describe("ActiveAgents isolation refuses un-attributable failures", () => {
             expect(stops[0]).toMatchObject({
               type: "StopAgent",
               agentId: String(id),
-              keepWorktree: true,
               expectedExecutionGeneration: 0,
               expectedSpawnIncarnationId: TEST_SPAWN_INCARNATION_ID,
             });

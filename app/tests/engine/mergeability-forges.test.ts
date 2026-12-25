@@ -484,7 +484,7 @@ describe.each(["github", "gitlab"] as const)(
       const poll = async () => {
         await db
           .update(integrationInboxDeliveries)
-          .set({ dueAt: sql`clock_timestamp()` })
+          .set({ dueAt: sql`clock_timestamp() - interval '1 second'` })
           .where(eq(integrationInboxDeliveries.id, (await work()).id));
         const [claim] = await job.claim(db, { limit: 1 });
         await executeDueWorkItem(job, must(claim));

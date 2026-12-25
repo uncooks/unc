@@ -19,7 +19,9 @@ import {
   runsCommands,
 } from "./helpers/agent-script";
 import {
+  expectRemovedPaths,
   sendBehavioralChat,
+  settleAgentDataRemovals,
   settleTaskEffects,
   waitForDormancyPark,
   waitForMemoryReviewCompletion,
@@ -85,6 +87,18 @@ test("DORM-03 Follow-up survives a rest", async ({ page }, testInfo) => {
       const wakeMarker = "DORM-03-wake-user-message";
       const prompts = () => readAgentPrompts(fixture.fakeAgentDir, fixture.branch("coordinator"));
       const count = async (marker: string) => countPromptOccurrences(await prompts(), marker);
+      const coordinator = async () =>
+        required(
+          (await state.agents()).agents.find((agent) => agent.wireName === "coordinator"),
+          "Coordinator",
+        );
+      const settleCheckout = async (worktreePath: string) => {
+        await settleAgentDataRemovals(fixture);
+        await expectRemovedPaths([worktreePath]);
+        await expect
+          .poll(async () => (await state.agents()).agents.every((agent) => agent.pid === null))
+          .toBe(true);
+      };
       const completed = async (marker: string) => {
         await expect
           .poll(
@@ -102,12 +116,6 @@ test("DORM-03 Follow-up survives a rest", async ({ page }, testInfo) => {
             { timeout: 40_000 },
           )
           .toMatchObject({ state: "idle", dreamingRequestedAt: null });
-      };
-      const effects = async () => {
-        await settleTaskEffects(fixture, ["worktree_cleanup"]);
-        await expect
-          .poll(async () => (await state.agents()).agents.every((agent) => agent.pid === null))
-          .toBe(true);
       };
       await fixture.program(
         "coordinator",
@@ -163,9 +171,10 @@ test("DORM-03 Follow-up survives a rest", async ({ page }, testInfo) => {
       await waitForMemoryReviewCompletion(fixture);
       expect(await count(REVIEW)).toBe(1);
       await settleTaskEffects(fixture, ["result_publish"]);
+      const initialWorktree = (await coordinator()).worktreePath;
       await acceptAndMergeResult(page);
       await waitForAcceptedResult(fixture);
-      await effects();
+      await settleCheckout(initialWorktree);
 
       let promptsAtPark = 0;
       await test.step("DORM-03-Reopen", async () => {
@@ -175,10 +184,9 @@ test("DORM-03 Follow-up survives a rest", async ({ page }, testInfo) => {
         expect((await state.task())?.task).toMatchObject({ cycle: 2, followup: true });
         await expect(page.getByRole("img", { name: /Follow-up/ }).first()).toBeVisible();
         expect(fixture.branch("coordinator")).toBe(`${initialBranch}-followup-1`);
-        expect(
-          (await state.agents()).agents.find((agent) => agent.wireName === "coordinator")
-            ?.branchName,
-        ).toBe(`${initialBranch}-followup-1`);
+        const reopened = await coordinator();
+        expect(reopened.branchName).toBe(`${initialBranch}-followup-1`);
+        expect(await worktreeHead(reopened.worktreePath)).toMatch(/^[a-f0-9]{40}$/);
         expect((await readAgentSession(fixture.fakeAgentDir, initialBranch)).id).toBe(
           initialSession,
         );
@@ -260,10 +268,11 @@ test("DORM-03 Follow-up survives a rest", async ({ page }, testInfo) => {
         await state.waitForAttempts(1);
         await completed(wakeMarker);
         await settleTaskEffects(fixture, ["result_publish"]);
+        const followupWorktree = (await coordinator()).worktreePath;
         await acceptAndMergeResult(page);
         await waitForAcceptedResult(fixture);
         expect((await state.task())?.task.cycle).toBe(2);
-        await effects();
+        await settleCheckout(followupWorktree);
         expect(await count(REVIEW)).toBe(1);
         expect(await count(REMINDER)).toBe(1);
         await assertScriptedTurns(fixture, ["coordinator"]);
@@ -523,7 +532,8 @@ test.describe("DORM-08", () => {
           await test.step("DORM-08-Closure-No-Review", async () => {
             await acceptAndMergeResult(page);
             await state.waitForPhase("closed");
-            await settleTaskEffects(fixture, ["worktree_cleanup"]);
+            await settleAgentDataRemovals(fixture);
+            await expectRemovedPaths([goalWorktree]);
             await expect.poll(async () => (await agent()).pid).toBeNull();
             await noGoalReview();
             expect(await reviewTurns("dev_2")).toHaveLength(1);

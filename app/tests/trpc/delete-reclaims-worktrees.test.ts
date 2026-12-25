@@ -1,3 +1,8 @@
+import { removalPending } from "@/server/engine/agent-data-removal";
+import { sendAgentDataRemovals } from "@/server/engine/agent-data-removal-dispatch";
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
+import { authorityForRuntime, markRuntimeReady } from "@/server/runtime/connection";
+import { claimDueWakeups } from "@/server/scheduler/wakeups";
 import { insertFixtureCredential } from "../helpers/fixture-authority";
 import { seedSecret, seedTestGitPat } from "../helpers/secrets";
 import { describe, expect, it, vi, beforeEach } from "vitest";
@@ -160,7 +165,6 @@ async function seedTaskWithLiveAgent(opts: {
     roleId: coord.id,
     taskId: task.id,
     agentId: agent.id,
-    turnIncarnationId,
   };
 }
 
@@ -175,9 +179,9 @@ async function closeDeletionDatabase(pglite: Parameters<typeof destroyTestDataba
 }
 
 /** Capture real fenced command frames and reply at the transport boundary. */
-async function openCleanupRuntime(
+async function openRemovalRuntime(
   runtime: { runtimeId: string; apiKey: string },
-  options: { refusePurge?: boolean; onCommand?: (cmd: RuntimeCommandBody) => void } = {},
+  options: { done?: boolean } = {},
 ) {
   const commands: RuntimeCommandBody[] = [];
   const server = await startRuntimeWsTestServer();
@@ -193,15 +197,13 @@ async function openCleanupRuntime(
     if (!parsed.success) return;
     const { command, commandId } = parsed.data;
     commands.push(command);
-    options.onCommand?.(command);
-    const refused = options.refusePurge && command.type === "PurgeAgentSession";
     ws.send(
       JSON.stringify({
         v: RUNTIME_PROTOCOL_VERSION,
         kind: "commandAck",
         commandId,
-        accepted: !refused,
-        ...(refused ? { error: "Session retirement is temporarily unavailable" } : {}),
+        accepted: true,
+        ...(command.type === "RemoveAgent" ? { result: { done: options.done ?? true } } : {}),
       }),
     );
   });
@@ -223,13 +225,39 @@ async function openCleanupRuntime(
     ),
   );
   await ws.waitForAdmission();
-  return commands;
+  const authority = must(authorityForRuntime(runtime.runtimeId), "runtime session");
+  markRuntimeReady(runtime.runtimeId, authority.connectionId, authority.activeConnectionSeq);
+  return { commands, authority };
+}
+
+async function sendProjectRemovals(
+  db: AppDb,
+  { authority }: Awaited<ReturnType<typeof openRemovalRuntime>>,
+) {
+  const now = new Date();
+  const [lease] = await claimDueWakeups(db, {
+    lane: "service",
+    localSessions: [authority],
+    limit: 1,
+    now,
+  });
+  if (!lease) throw new Error("Missing removal service lease");
+  await sendAgentDataRemovals(
+    {
+      db,
+      runtimeId: authority.runtimeId,
+      authority,
+      leaseToken: lease.leaseToken,
+      leaseNow: () => now,
+    },
+    (row, result) => settleAgentDataRemoval(db, row, result),
+  );
 }
 
 beforeEach(() => vi.clearAllMocks());
 
-describe("project/account delete reclaims task worktrees", () => {
-  it("project delete stops the live agent on a reachable runtime and leaves no orphan rows", async () => {
+describe("project/account deletion and runtime data removal", () => {
+  it("publishes the project fence and cascades its rows before runtime removal", async () => {
     const { db: testDb, pglite } = await createTestDatabase();
     try {
       const auth = await getAuth();
@@ -247,7 +275,7 @@ describe("project/account delete reclaims task worktrees", () => {
         accountId: organizationId,
       });
 
-      const { projectId, taskId, agentId, turnIncarnationId } = await seedTaskWithLiveAgent({
+      const { projectId, taskId, agentId } = await seedTaskWithLiveAgent({
         caller,
         accountId: organizationId,
         slug: "p-reclaim",
@@ -274,16 +302,18 @@ describe("project/account delete reclaims task worktrees", () => {
         }),
       );
 
-      const order: string[] = [];
-      const commands = await openCleanupRuntime(runtime, {
-        onCommand: (cmd) => order.push(cmd.type),
-      });
-      const listedAtPublish: string[][] = [];
+      const socket = await openRemovalRuntime(runtime);
+      const publications: { visible: boolean; taskPresent: boolean; removalScope?: string }[] = [];
       const publishListChanged = vi
         .spyOn(userSignals, "publishProjectListChanged")
         .mockImplementation(async () => {
-          order.push("publish");
-          listedAtPublish.push((await caller.project.list()).map((project) => project.id));
+          publications.push({
+            visible: (await caller.project.list()).some((project) => project.id === projectId),
+            taskPresent:
+              (await db.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, taskId))).length ===
+              1,
+            removalScope: (await removalPending(db, runtime.runtimeId, agentId))?.scope,
+          });
         });
       try {
         expect(
@@ -296,24 +326,17 @@ describe("project/account delete reclaims task worktrees", () => {
         publishListChanged.mockRestore();
       }
 
-      // Clients see the hidden project before the exact runtime session is retired.
-      expect(order.slice(0, 3)).toEqual(["publish", "StopAgent", "PurgeAgentSession"]);
-      expect(listedAtPublish[0]).not.toContain(projectId);
-      expect(commands[0]).toMatchObject({
-        type: "StopAgent",
-        agentId: String(agentId),
-        keepWorktree: false,
-        expectedExecutionGeneration: 0,
-        expectedSpawnIncarnationId: turnIncarnationId,
+      expect(publications).toEqual([
+        { visible: false, taskPresent: true, removalScope: undefined },
+        { visible: false, taskPresent: false, removalScope: "agent" },
+      ]);
+      expect(socket.commands).toEqual([]);
+      expect(await removalPending(db, runtime.runtimeId, agentId)).toMatchObject({
+        scope: "agent",
       });
-      expect(commands[1]).toMatchObject({
-        type: "PurgeAgentSession",
-        taskId,
-        agentId: String(agentId),
-        worktreePath: "/repos/worktrees/r/1",
-        expectedExecutionGeneration: 0,
-        expectedSpawnIncarnationId: turnIncarnationId,
-      });
+      await sendProjectRemovals(db, socket);
+      expect(socket.commands).toEqual([{ type: "RemoveAgent", agentId }]);
+      expect(await removalPending(db, runtime.runtimeId, agentId)).toBeUndefined();
 
       // No orphaned rows survive.
       expect(
@@ -346,7 +369,7 @@ describe("project/account delete reclaims task worktrees", () => {
   });
 
   it.each([false, true])(
-    "project delete defers without cascading when runtime cleanup fails (connected=%s)",
+    "project deletion cascades even without runtime removal confirmation (connected=%s)",
     async (connected) => {
       const { db: testDb, pglite } = await createTestDatabase();
       try {
@@ -373,27 +396,38 @@ describe("project/account delete reclaims task worktrees", () => {
           worktreePath: "/repos/worktrees/r/1",
         });
 
-        const commands = connected ? await openCleanupRuntime(runtime, { refusePurge: true }) : [];
+        const socket = connected ? await openRemovalRuntime(runtime, { done: false }) : null;
         await expect(
           caller.project.deleteForAccount({ accountId: organizationId, id: projectId }),
-        ).resolves.toEqual({ status: "deleting" });
+        ).resolves.toEqual({ status: "deleted" });
 
-        expect(commands.map((cmd) => cmd.type)).toEqual(
-          connected ? ["StopAgent", "PurgeAgentSession"] : [],
-        );
         expect(
           await db.select({ id: projects.id }).from(projects).where(eq(projects.id, projectId)),
-        ).toHaveLength(1);
+        ).toHaveLength(0);
         expect(
           await db.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)),
-        ).toHaveLength(1);
+        ).toHaveLength(0);
+        expect(await removalPending(db, runtime.runtimeId, agentId)).toMatchObject({
+          scope: "agent",
+          attemptedAt: null,
+        });
+        if (socket) {
+          await sendProjectRemovals(db, socket);
+          expect(socket.commands).toEqual([{ type: "RemoveAgent", agentId }]);
+          const pending = await removalPending(db, runtime.runtimeId, agentId);
+          expect(pending).toMatchObject({
+            scope: "agent",
+            lastError: "Runtime could not remove agent data",
+          });
+          expect(pending?.attemptedAt).toBeInstanceOf(Date);
+        }
       } finally {
         await closeDeletionDatabase(pglite);
       }
     },
   );
 
-  it("account delete reclaims worktrees across every project", async () => {
+  it("account deletion requests removal for agents across every project", async () => {
     const { db: testDb, pglite } = await createTestDatabase();
     try {
       const auth = await getAuth();
@@ -426,15 +460,19 @@ describe("project/account delete reclaims task worktrees", () => {
         worktreePath: "/repos/worktrees/r/2",
       });
 
-      const commands = await openCleanupRuntime(runtime);
+      const { commands } = await openRemovalRuntime(runtime);
       const result = await caller.account.delete({ accountId: organizationId });
       expect(result.status).toBe("deleted");
 
-      const stopped = new Set(
-        commands.filter((cmd) => cmd.type === "StopAgent").map((cmd) => cmd.agentId),
+      expect(commands).toHaveLength(2);
+      expect(commands).toEqual(
+        expect.arrayContaining([
+          { type: "RemoveAgent", agentId: a.agentId },
+          { type: "RemoveAgent", agentId: b.agentId },
+        ]),
       );
-      expect(stopped.has(String(a.agentId))).toBe(true);
-      expect(stopped.has(String(b.agentId))).toBe(true);
+      expect(await removalPending(db, runtime.runtimeId, a.agentId)).toBeUndefined();
+      expect(await removalPending(db, runtime.runtimeId, b.agentId)).toBeUndefined();
 
       expect(await db.select({ id: agents.id }).from(agents)).toHaveLength(0);
     } finally {
@@ -443,7 +481,7 @@ describe("project/account delete reclaims task worktrees", () => {
   });
 });
 
-async function routingDeletionFixture({ connectCleanupRuntime = true } = {}) {
+async function routingDeletionFixture({ connectRemovalRuntime = true } = {}) {
   const identity = await signUpAndCreateOrganization({
     auth: await getAuth(),
     email: "routing-delete@example.com",
@@ -539,7 +577,7 @@ async function routingDeletionFixture({ connectCleanupRuntime = true } = {}) {
   );
   expect(repeat).toMatchObject({ decision: "followup", taskId: materialized?.id });
   expect(await db.select().from(taskInputMailbox)).not.toHaveLength(0);
-  if (connectCleanupRuntime) await openCleanupRuntime(runtime);
+  if (connectRemovalRuntime) await openRemovalRuntime(runtime);
   return {
     ...identity,
     db,
@@ -718,7 +756,7 @@ describe("routing hard deletion", () => {
     async (scope) => {
       const { pglite } = await createTestDatabase();
       try {
-        const f = await routingDeletionFixture({ connectCleanupRuntime: false });
+        const f = await routingDeletionFixture({ connectRemovalRuntime: false });
         const definition = {
           ...f.definition,
           name: "Webhook deletion",
@@ -816,7 +854,7 @@ describe("routing hard deletion", () => {
           ]),
         );
 
-        await openCleanupRuntime(f.runtime);
+        await openRemovalRuntime(f.runtime);
         if (scope === "project")
           await f.caller.project.deleteForAccount({ accountId: f.organizationId, id: projectId });
         else await f.caller.account.delete({ accountId: f.organizationId });

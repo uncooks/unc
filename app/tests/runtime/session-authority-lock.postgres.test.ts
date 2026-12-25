@@ -575,7 +575,7 @@ describe.skipIf(!postgresUrl)(
  * `AgentStateChanged` event; it accepted a `SessionAuthority` but never
  * asserted it inside the transaction, so a superseded session could commit an
  * invalidation after takeover. It now calls `assertHeld(tx)` first, and its
- * StopAgent/RemoveWorktree dispatches moved after commit.
+ * Dispatch the exact stop only after commit.
  *
  * ## Schema strategy
  *
@@ -786,7 +786,6 @@ describe.skipIf(!postgresUrl)(
             runtimeId: fixture.runtimeId,
             generation: 0,
             snapshot: gitSnapshot(fixture.projectId),
-            worktreePath: "/w",
             authority,
           }).then(
             (result) => {
@@ -860,7 +859,6 @@ describe.skipIf(!postgresUrl)(
             runtimeId: fixture.runtimeId,
             generation: 0,
             snapshot: gitSnapshot(fixture.projectId),
-            worktreePath: "/w",
             authority: sessionAuthority(fixture.runtimeId, fixture.connectionId, 0),
           }),
         ).rejects.toThrow(/superseded|does not match expected session/i);
@@ -900,7 +898,6 @@ describe.skipIf(!postgresUrl)(
           runtimeId: fixture.runtimeId,
           generation: 0,
           snapshot: gitSnapshot(fixture.projectId),
-          worktreePath: "/w",
           authority: sessionAuthority(fixture.runtimeId, fixture.connectionId, 0),
         });
 

@@ -1,3 +1,5 @@
+import { agentDataRemovals } from "@/server/db/schema";
+import { requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
 import { requestBrowserAgentRespawn } from "@/server/engine/browser-agent-actions";
 import * as validationModule from "@/server/engine/validation";
 import { armValidatorRestartLoss } from "@/server/engine/manual-agent-replacement";
@@ -61,8 +63,6 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { eq, and, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { createTestDatabase, destroyTestDatabase, observeTestDatabase } from "../helpers/db";
-import { waitFor } from "../helpers/assert";
-import { makeGate, awaitGateBeforeSettle } from "../helpers/db-gate";
 import { mockFixtureGitProbe, seedVerifiedGitAgents } from "../helpers/verified-git-execution";
 import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import { createTestRuntime, seedWorkflowWithTwoAgents } from "../helpers/runtime-fixtures";
@@ -607,175 +607,6 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
     }
   });
 
-  it.each([false, true])(
-    "refires exact invalidation teardown without holding the repair lock (reset during stop: %s)",
-    async (reset) => {
-      const { db, pglite } = await createTestDatabase();
-      const gate = makeGate();
-      let resetWrite: Promise<void> | undefined;
-      let refire:
-        | ReturnType<typeof import("@/server/runtime/signals").handleRuntimeSignal>
-        | undefined;
-      try {
-        const { runtimeId } = await createTestRuntime(db, { accountId: crypto.randomUUID() });
-        const { coordinatorAgentId, taskId, accountId } = await seedIdentifiedWorkflowWithTwoAgents(
-          db,
-          {
-            workerRuntimeId: runtimeId,
-            coordinatorRuntimeId: runtimeId,
-          },
-        );
-        await db.update(runtimes).set({ accountId }).where(eq(runtimes.id, runtimeId));
-        const [task] = await db
-          .select({ projectId: tasks.projectId })
-          .from(tasks)
-          .where(eq(tasks.id, taskId));
-        if (!task) throw new Error("task missing");
-        await db
-          .update(agents)
-          .set({
-            state: "errored",
-            pid: null,
-            runtimeId,
-            errorType: "execution_repo_invalidated",
-            executionGeneration: 7,
-            turnIncarnationId: TEST_EXECUTION_IDENTITY.spawnIncarnationId,
-            turnEpoch: TEST_EXECUTION_IDENTITY.turnEpoch,
-            executionProjectId: task.projectId,
-            executionRepo: { kind: "scratch", projectId: task.projectId, readOnly: false },
-            worktreePath: "/old-generation-worktree",
-          })
-          .where(eq(agents.id, coordinatorAgentId));
-
-        // Refire requires the durable predecessor stop.
-        const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, taskId));
-        if (!state) throw new Error("Missing task state");
-        const effectId = ulid();
-        const agentId = String(coordinatorAgentId);
-        await db.insert(taskEffects).values({
-          id: effectId,
-          taskId,
-          effectKind: "runtime_stop",
-          target: agentId,
-          originCycle: state.cycle,
-          runtimeId,
-          agentId,
-          executionGeneration: 6,
-          spawnIncarnationId: TEST_EXECUTION_IDENTITY.spawnIncarnationId,
-          payload: {
-            reason: "execution scope invalidated",
-            executionInvalidationCleanup: {
-              supersedingExecutionGeneration: 7,
-              worktreePath: "/old-generation-worktree",
-              repoUrl: null,
-              purgeSession: true,
-            },
-          },
-        });
-        const { handleRuntimeSignal } = await import("@/server/runtime/signals");
-        const session = connectionModule.registerStubRuntimeSocket(runtimeId);
-        await connectTestRuntime(db, runtimeId, { session });
-        await setRuntimeStateStream(db, runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
-        const signalContext = testSignalContext({
-          runtimeId,
-          connectionId: session.connectionId,
-          sessionAuthority: session,
-          signalId: testSignalId(104),
-        });
-        vi.mocked(authorityForRuntime).mockReturnValue(session);
-        const sent: Parameters<typeof sendRuntimeCommand>[1][] = [];
-        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-          if (args[6]?.policy?.kind !== "invalidation-runtime-stop")
-            throw new Error("Missing stop policy");
-          const before = sent.length;
-          await runSendBoundary(args, () => {
-            sent.push(args[1]);
-          });
-          if (sent.length !== before + 1) throw new Error("Expected one fenced teardown write");
-          if (args[1].type === "StopAgent") {
-            gate.arrive();
-            await gate.released;
-          }
-          return {
-            v: RUNTIME_PROTOCOL_VERSION,
-            kind: "commandAck",
-            commandId: args[4] ?? "test",
-            accepted: true,
-          };
-        });
-        refire = handleRuntimeSignal(
-          identifiedRuntimeSignal({
-            type: "AgentStateChanged",
-            agentId: String(coordinatorAgentId),
-            // The surviving process reports generation 6.
-            executionGeneration: 6,
-            spawnIncarnationId: TEST_EXECUTION_IDENTITY.spawnIncarnationId,
-            state: { newState: "idle" },
-          }),
-          signalContext,
-        );
-        await awaitGateBeforeSettle(gate, refire, "invalidation StopAgent dispatch");
-        const predecessor = {
-          expectedExecutionGeneration: 6,
-          expectedSpawnIncarnationId: TEST_EXECUTION_IDENTITY.spawnIncarnationId,
-        };
-        const stop = { type: "StopAgent", agentId, keepWorktree: true, ...predecessor };
-        expect(sent).toMatchObject([stop]);
-        if (reset) {
-          // Bound the lock probe so a blocked write cannot strand the held ACK.
-          let settled = false;
-          resetWrite = db
-            .update(agents)
-            .set({
-              executionGeneration: sql`${agents.executionGeneration} + 1`,
-              errorType: null,
-              state: "working",
-              pid: 9876,
-              sessionId: "fresh-replacement",
-            })
-            .where(eq(agents.id, coordinatorAgentId))
-            .then(() => undefined);
-          void Promise.allSettled([resetWrite]).then(() => {
-            settled = true;
-          });
-          await waitFor(() => settled, { message: "Reset blocked behind the StopAgent ACK" });
-          await resetWrite;
-        }
-        gate.release();
-        await refire;
-        const [effect] = await db.select().from(taskEffects).where(eq(taskEffects.id, effectId));
-        if (!reset) {
-          expect(effect?.state).toBe("succeeded");
-          const workspace = { ...predecessor, worktreePath: "/old-generation-worktree" };
-          expect(sent).toMatchObject([
-            stop,
-            { type: "RemoveWorktree", expectedAgentId: agentId, ...workspace },
-            { type: "PurgeAgentSession", agentId, taskId, ...workspace },
-          ]);
-          return;
-        }
-        expect(sent).toMatchObject([stop]);
-        expect(effect).toMatchObject({ state: "dead", attempts: 1, retryAttempts: 0 });
-        const [replacement] = await db
-          .select()
-          .from(agents)
-          .where(eq(agents.id, coordinatorAgentId));
-        expect(replacement).toMatchObject({
-          executionGeneration: 8,
-          errorType: null,
-          state: "working",
-          pid: 9876,
-          sessionId: "fresh-replacement",
-          worktreePath: "/old-generation-worktree",
-        });
-      } finally {
-        gate.release();
-        await Promise.allSettled([refire, resetWrite]);
-        await destroyTestDatabase(pglite);
-      }
-    },
-  );
-
   it("ignores an exit from a replaced spawn incarnation", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -914,14 +745,7 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
         spawnIncarnationId: TEST_EXECUTION_IDENTITY.spawnIncarnationId,
         payload: { reason: "terminal error" },
       });
-      expect(
-        await db
-          .select()
-          .from(taskEffects)
-          .where(
-            and(eq(taskEffects.taskId, taskId), eq(taskEffects.effectKind, "worktree_cleanup")),
-          ),
-      ).toHaveLength(0);
+      expect(await db.select().from(agentDataRemovals)).toEqual([]);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -952,6 +776,9 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
           worktreePath: "/surviving-invalidated-worktree",
         })
         .where(eq(agents.id, workerAgentId));
+      await db.transaction((tx) =>
+        requestAgentDataRemoval(tx, [{ agentId: workerAgentId, runtimeId, scope: "agent" }]),
+      );
       await db
         .update(agents)
         .set({ state: "working", pid: 1234 })
@@ -975,20 +802,10 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
       await expect(resolveStoredAgentExecutionTarget(db, row)).rejects.toBeInstanceOf(
         ExecutionRepoUnavailableError,
       );
-      const connection = await import("@/server/runtime/connection");
-      const { sendRuntimeCommand } = await import("@/server/runtime/commands");
-      vi.spyOn(connection, "getConnectedRuntimeIds").mockReturnValue([runtimeId]);
-      vi.mocked(sendRuntimeCommand).mockResolvedValue({
-        v: RUNTIME_PROTOCOL_VERSION,
-        kind: "commandAck",
-        commandId: "sweep",
-        accepted: true,
-        result: { entries: [], unparsed: [], nextCursor: null },
-      });
-      const { sweepWorktrees } = await import("@/server/engine/worktree-sweep");
-      await sweepWorktrees(db);
-      const [afterSweep] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
-      expect(afterSweep?.worktreePath).toBe("/surviving-invalidated-worktree");
+      expect(await db.select().from(agentDataRemovals)).toMatchObject([
+        { agentId: workerAgentId, runtimeId, scope: "agent", attemptedAt: null },
+      ]);
+      expect(row.worktreePath).toBe("/surviving-invalidated-worktree");
       expect(row.stopReason).toBe("execution_repo_invalidated");
       expect(row.intentionalStopAt).toEqual(invalidatedAt);
       const liveAgents = await db
@@ -998,7 +815,7 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
       expect(liveAgents).toEqual([]);
       expect(
         vi
-          .mocked(sendRuntimeCommand)
+          .mocked(commandsModule.sendRuntimeCommand)
           .mock.calls.some(
             ([, command]) =>
               command.type === "StopAgent" && command.agentId === String(workerAgentId),
@@ -1801,6 +1618,8 @@ describe("AgentExited handler — dead-validator validation reset", () => {
           workerRuntimeId: runtimeId,
           coordinatorRuntimeId: runtimeId,
         });
+        await seedVerifiedGitAgents(db, f, [f.workerAgentId]);
+        await mockFixtureGitProbe();
         await db
           .update(agents)
           .set({ state: "working", pid: 1111 })

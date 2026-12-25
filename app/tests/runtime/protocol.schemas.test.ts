@@ -20,9 +20,11 @@ import {
   gitMergeabilityResultSchema,
   runtimeCommandBodySchema,
   configureToolchainsAckResultSchema,
-  LIST_WORKTREES_MAX_CURSOR_BYTES,
-  LIST_WORKTREES_MAX_PAGE_SIZE,
+  listAgentIdsResultSchema,
+  removeAgentResultSchema,
+  removeCheckoutResultSchema,
   listWorktreesResultSchema,
+  parseWorktreePathCheckResult,
   MAX_ARTIFACT_CONTENTS_LEN,
   MAX_PRESENT_FILE_BYTES,
   attachWireframeBundleResultSchema,
@@ -32,7 +34,13 @@ import { describe, expect, it } from "vitest";
 import { ulid } from "ulid";
 import { TEST_CONNECTION_ID } from "../helpers/runtime-signal";
 import { TEST_SEALED_ENVELOPE } from "../fixtures/sealed-envelope";
-import { sendInputCommand, listWorktreesCommand } from "@/server/runtime/commands";
+import {
+  sendInputCommand,
+  listWorktreesCommand,
+  listAgentIdsCommand,
+  removeAgentCommand,
+  removeCheckoutCommand,
+} from "@/server/runtime/commands";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
@@ -642,105 +650,32 @@ describe("SendInput/InputSent correlation", () => {
   });
 });
 
-const entry = {
-  repo: "repo",
-  agentId: 1,
-  sizeBytes: null,
-  hasGitdir: true,
-  path: "/repos/worktrees/repo/1",
-};
+describe("ListWorktrees path checks", () => {
+  const path = "/repos/worktrees/repo/1";
 
-describe("protocol v11 ListWorktrees pagination", () => {
-  it("builds the default 512-record first page and preserves an opaque cursor", () => {
-    expect(listWorktreesCommand()).toEqual({ type: "ListWorktrees", pageSize: 512 });
-    const command = {
-      type: "ListWorktrees",
-      repoUrl: "https://example.com/repo.git",
-      verifiedOwner: exampleOwner,
-      includeSizes: false,
-      pageSize: 17,
-      cursor: "opaque:page:2",
-    };
+  it("serializes only requested paths and requires one to 128 bounded paths", () => {
+    const command = listWorktreesCommand([path]);
+    expect(command).toEqual({ type: "ListWorktrees", checkPaths: [path] });
     expect(runtimeCommandBodySchema.parse(command)).toEqual(command);
-    expect(
-      runtimeCommandBodySchema.safeParse({ ...command, verifiedOwner: undefined }).success,
-    ).toBe(false);
-  });
-
-  it("requires pageSize in 1..512 and caps cursor UTF-8 bytes at 2 KiB", () => {
     expect(runtimeCommandBodySchema.safeParse({ type: "ListWorktrees" }).success).toBe(false);
-    expect(runtimeCommandBodySchema.safeParse({ type: "ListWorktrees", pageSize: 0 }).success).toBe(
-      false,
-    );
-    expect(
-      runtimeCommandBodySchema.safeParse({
-        type: "ListWorktrees",
-        pageSize: LIST_WORKTREES_MAX_PAGE_SIZE + 1,
-      }).success,
-    ).toBe(false);
-    expect(
-      runtimeCommandBodySchema.safeParse({
-        type: "ListWorktrees",
-        pageSize: 1,
-        cursor: "😀".repeat(LIST_WORKTREES_MAX_CURSOR_BYTES / 4),
-      }).success,
-    ).toBe(true);
-    expect(
-      runtimeCommandBodySchema.safeParse({
-        type: "ListWorktrees",
-        pageSize: 1,
-        cursor: `${"😀".repeat(LIST_WORKTREES_MAX_CURSOR_BYTES / 4)}x`,
-      }).success,
-    ).toBe(false);
-  });
-
-  it("validates bounded exact-path checks and distinguishes them from listings", () => {
-    const command = listWorktreesCommand({ pageSize: 1, checkPaths: [entry.path] });
-    expect(runtimeCommandBodySchema.parse(command)).toEqual(command);
-    for (const checkPaths of [[], [""], ["x".repeat(4097)], Array(129).fill(entry.path)]) {
+    for (const checkPaths of [[], [""], ["x".repeat(4097)], Array(129).fill(path)]) {
       expect(runtimeCommandBodySchema.safeParse({ ...command, checkPaths }).success).toBe(false);
     }
-    const listing = { entries: [], unparsed: [], nextCursor: null };
-    const result = { ...listing, missingPaths: [entry.path], artifactFreePaths: [entry.path] };
-    expect(listWorktreesResultSchema.parse(result)).toEqual(result);
-    expect(listWorktreesResultSchema.parse(listing).missingPaths).toBeUndefined();
-    expect(
-      listWorktreesResultSchema.safeParse({ ...listing, artifactFreePaths: [entry.path] }).success,
-    ).toBe(false);
-    expect(
-      listWorktreesResultSchema.safeParse({ ...result, artifactFreePaths: ["/unrequested"] })
-        .success,
-    ).toBe(false);
-    expect(listWorktreesResultSchema.safeParse({ ...result, entries: [entry] }).success).toBe(
-      false,
-    );
-    expect(listWorktreesResultSchema.safeParse({ ...result, nextCursor: "next" }).success).toBe(
-      false,
-    );
-    expect(
-      listWorktreesResultSchema.safeParse({
-        ...listing,
-        missingPaths: Array(129).fill(entry.path),
-      }).success,
-    ).toBe(false);
+    const bounded = listWorktreesCommand(Array.from({ length: 128 }, () => "x".repeat(4096)));
+    expect(runtimeCommandBodySchema.safeParse(bounded).success).toBe(true);
   });
 
-  it("requires nextCursor and shares one 512-record result budget", () => {
-    expect(listWorktreesResultSchema.safeParse({ entries: [], unparsed: [] }).success).toBe(false);
+  it("accepts only explicit missing paths from the request", () => {
+    expect(parseWorktreePathCheckResult({ missingPaths: [path] }, [path])).toEqual({
+      missingPaths: [path],
+    });
+    expect(listWorktreesResultSchema.safeParse({}).success).toBe(false);
     expect(
-      listWorktreesResultSchema.safeParse({ entries: [entry], unparsed: [], nextCursor: null })
-        .success,
-    ).toBe(true);
-    expect(
-      listWorktreesResultSchema.safeParse({
-        entries: Array.from({ length: 300 }, (_, index) => ({ ...entry, agentId: index + 1 })),
-        unparsed: Array.from({ length: 213 }, (_, index) => ({
-          repo: "repo",
-          name: `bad-${String(index)}`,
-        })),
-        nextCursor: "next",
-      }).success,
+      listWorktreesResultSchema.safeParse({ missingPaths: Array(129).fill(path) }).success,
     ).toBe(false);
+    expect(() => parseWorktreePathCheckResult({ missingPaths: ["/unrequested"] }, [path])).toThrow(
+      "unrequested path",
+    );
   });
 });
 
@@ -1538,6 +1473,95 @@ describe("McpStdioExited strict signal schema", () => {
   );
 });
 
+describe("agent data commands", () => {
+  const maxAgentId = 2_147_483_647;
+
+  it.each([
+    ["RemoveCheckout", removeCheckoutCommand],
+    ["RemoveAgent", removeAgentCommand],
+  ] as const)("%s carries only a numeric agent ID", (type, buildCommand) => {
+    for (const agentId of [1, maxAgentId]) {
+      expect(runtimeCommandBodySchema.parse(buildCommand(agentId))).toEqual({ type, agentId });
+    }
+    for (const agentId of [undefined, null, "1", -1, 0, 1.5, maxAgentId + 1]) {
+      expect(runtimeCommandBodySchema.safeParse({ type, agentId }).success).toBe(false);
+    }
+    expect(runtimeCommandBodySchema.safeParse({ ...buildCommand(1), ...exact }).success).toBe(
+      false,
+    );
+  });
+
+  it("requires a nullable numeric listing cursor", () => {
+    for (const after of [null, 1, maxAgentId]) {
+      expect(runtimeCommandBodySchema.parse(listAgentIdsCommand(after))).toEqual({
+        type: "ListAgentIds",
+        after,
+      });
+    }
+    for (const after of [undefined, "1", -1, 0, 1.5, maxAgentId + 1]) {
+      expect(runtimeCommandBodySchema.safeParse({ type: "ListAgentIds", after }).success).toBe(
+        false,
+      );
+    }
+  });
+
+  it("requires both listing fields and a bounded, strictly ascending page", () => {
+    for (const page of [
+      { ids: [], next: null },
+      { ids: [1, maxAgentId], next: null },
+      { ids: Array.from({ length: 10_000 }, (_, i) => i + 1), next: 10_000 },
+    ]) {
+      expect(listAgentIdsResultSchema.parse(page)).toEqual(page);
+    }
+    for (const page of [
+      { ids: [], next: "1" },
+      { ids: [] },
+      { next: null },
+      { ids: null, next: null },
+      { ids: [2, 1], next: null },
+      { ids: [1, 1], next: null },
+      { ids: Array.from({ length: 10_001 }, (_, i) => i + 1), next: null },
+    ]) {
+      expect(listAgentIdsResultSchema.safeParse(page).success).toBe(false);
+    }
+    for (const id of ["1", null, -1, 0, 1.5, maxAgentId + 1]) {
+      expect(listAgentIdsResultSchema.safeParse({ ids: [id], next: null }).success).toBe(false);
+    }
+    for (const next of [-1, 0, 1.5, maxAgentId + 1]) {
+      expect(listAgentIdsResultSchema.safeParse({ ids: [1], next }).success).toBe(false);
+    }
+  });
+
+  it("requires done and omits unavailable removal result fields rather than sending null", () => {
+    for (const schema of [removeAgentResultSchema, removeCheckoutResultSchema]) {
+      expect(schema.parse({ done: true })).toEqual({ done: true });
+      const unfinished = { done: false, retrySoon: true, error: "busy" };
+      expect(schema.parse(unfinished)).toEqual(unfinished);
+      expect(schema.safeParse({}).success).toBe(false);
+      for (const key of ["done", "retrySoon", "error"]) {
+        const result = { done: true, [key]: null };
+        expect(schema.safeParse(result).success).toBe(false);
+      }
+    }
+  });
+
+  it("allows a kept session only for RemoveCheckout", () => {
+    const session = { id: "session", resumable: true };
+    for (const result of [
+      { done: true, session },
+      { done: true, session: { ...session, replaces: "previous" } },
+    ]) {
+      expect(removeCheckoutResultSchema.parse(result)).toEqual(result);
+      expect(removeAgentResultSchema.safeParse(result).success).toBe(false);
+    }
+    for (const invalid of [null, { id: "session" }, { ...session, replaces: null }]) {
+      expect(removeCheckoutResultSchema.safeParse({ done: true, session: invalid }).success).toBe(
+        false,
+      );
+    }
+  });
+});
+
 describe("ConfigureToolchains", () => {
   const tool = { tool: "node", version: "22.11.0" };
   const retention = {
@@ -1549,7 +1573,18 @@ describe("ConfigureToolchains", () => {
     type: "ConfigureToolchains",
     toolchains: [tool],
     repoRetentionDays: [retention],
+    retentionComplete: true,
   };
+
+  it("requires a retention completeness boolean", () => {
+    const incomplete = { ...command, retentionComplete: false };
+    expect(runtimeCommandBodySchema.parse(incomplete)).toEqual(incomplete);
+    for (const retentionComplete of [undefined, null, "true"]) {
+      expect(runtimeCommandBodySchema.safeParse({ ...command, retentionComplete }).success).toBe(
+        false,
+      );
+    }
+  });
 
   it.each([
     "22.11.0",

@@ -1,3 +1,7 @@
+import { sendRuntimeCommand } from "@/server/runtime/commands";
+import { agentDataRemovals } from "@/server/db/schema";
+import { requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
+import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 import * as wakeupModule from "@/server/scheduler/wakeups";
 import {
   SCHEDULER_POLL_WATCHDOG_MS,
@@ -5,13 +9,11 @@ import {
   type SchedulerWorkerOptions,
 } from "@/server/scheduler/worker";
 import { armMemoryConflictMaterialize } from "@/server/engine/memory/conflict-materialization";
-import { armLifecycleEffects, preallocateEffectIntents } from "@/server/task-state/effects/arm";
 import { EFFECT_HANDLERS } from "@/server/task-state/effects/routing";
 import { runRuntimeServicePass } from "@/server/scheduler/runtime-service-pass";
 import {
   agents,
   pendingAgentInputs,
-  taskStates,
   runtimes,
   schedulerServiceWakeups,
   schedulerWakeups,
@@ -37,7 +39,7 @@ import {
 import { DORMANCY_IDLE_TTL_MS } from "@/server/task-state/dormancy-policy";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import * as preExecution from "@/server/task-state/effects/pre-execution";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { ulid } from "ulid";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
@@ -54,6 +56,8 @@ import {
   type PostgresTestEnv,
 } from "../helpers/postgres";
 import { NOW, at, seedSchedulerRuntime } from "../helpers/scheduler-foundation";
+
+vi.mock("@/server/runtime/commands", { spy: true });
 
 // Every claim/complete uses the production helper on an independent backend.
 describePostgres("durable runtime wakeups under PostgreSQL overlap", () => {
@@ -86,36 +90,12 @@ describePostgres("durable runtime wakeups under PostgreSQL overlap", () => {
       [id],
     );
 
-  it("dispatches freshly armed materialization while a serial service batch holds its effect lease, not the runtime row", async () => {
+  it("dispatches freshly armed materialization while a removal awaits its ACK", async () => {
     vi.stubEnv("WORKTREE_SWEEP_DISABLED", "true");
     const session = await fresh();
-    const closed = await scaffoldTask(seed.db, { withWorker: false, taskStatus: "cancelled" });
-    const [state] = await seed.db
-      .select()
-      .from(taskStates)
-      .where(eq(taskStates.taskId, closed.taskId));
-    const rows = await seed.db.transaction((tx) =>
-      armLifecycleEffects(
-        tx,
-        {
-          taskId: closed.taskId,
-          originCycle: 1,
-          lifecycleEventId: must(state, "closed state").lastLifecycleEventId,
-        },
-        preallocateEffectIntents(
-          Array.from({ length: 30 }, (_, index) => ({
-            kind: "worktree_cleanup" as const,
-            target: String(200_000 + index),
-            payload: {
-              runtimeId: session.runtimeId,
-              worktreePath: `/pg-cleanup/${String(index)}`,
-              executionGeneration: 0,
-              spawnIncarnationId: null,
-            },
-          })),
-        ),
-        NOW,
-      ),
+    const agentId = 200_001;
+    await seed.db.transaction((tx) =>
+      requestAgentDataRemoval(tx, [{ agentId, runtimeId: session.runtimeId, scope: "agent" }]),
     );
     const normalSession = await env.session("materialize-pass"),
       serviceSession = await env.session("slow-service-pass"),
@@ -129,26 +109,12 @@ describePostgres("durable runtime wakeups under PostgreSQL overlap", () => {
     });
     const release = barrier(),
       entered = barrier();
-    let started = 0,
-      completed = 0,
-      inFlight = 0,
-      maxInFlight = 0;
-    let blockedEffectId = "";
-    vi.spyOn(EFFECT_HANDLERS, "worktree_cleanup").mockImplementation(async (effect) => {
-      started += 1;
-      inFlight += 1;
-      maxInFlight = Math.max(maxInFlight, inFlight);
-      try {
-        if (started === 5) {
-          blockedEffectId = effect.id;
-          entered.release();
-          await release.wait;
-        }
-        completed += 1;
-        return { outcome: "succeeded" };
-      } finally {
-        inFlight -= 1;
-      }
+    const remove = vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      const ack = await acceptRuntimeCommand(...args);
+      expect(args[1]).toEqual({ type: "RemoveAgent", agentId });
+      entered.release();
+      await release.wait;
+      return { ...ack, result: { done: true } };
     });
     const materialize = vi
       .spyOn(EFFECT_HANDLERS, "memory_conflict_materialize")
@@ -160,26 +126,14 @@ describePostgres("durable runtime wakeups under PostgreSQL overlap", () => {
     void Promise.allSettled([passing]);
     try {
       await Promise.race([entered.wait, passing]);
-      expect(started).toBe(5);
-      expect(completed).toBe(4);
+      expect(remove).toHaveBeenCalledTimes(1);
       await assertSessionConnectionFree(serviceSession);
-      const [blocked] = await seed.db
-        .select()
-        .from(taskEffects)
-        .where(eq(taskEffects.id, blockedEffectId));
-      expect(blocked?.state).toBe("leased");
-      expect(blocked?.leaseToken).toBeTypeOf("string");
-      const batch = await seed.db
-        .select()
-        .from(taskEffects)
-        .where(
-          inArray(
-            taskEffects.id,
-            rows.map((row) => row.id),
-          ),
-        );
-      expect(batch.filter((row) => row.state === "leased")).toHaveLength(1);
-      expect(batch.filter((row) => row.state === "pending")).toHaveLength(25);
+      expect(
+        await seed.db
+          .select()
+          .from(agentDataRemovals)
+          .where(eq(agentDataRemovals.agentId, agentId)),
+      ).toMatchObject([{ attemptedAt: NOW }]);
       expect(
         (
           await seed.db
@@ -237,28 +191,14 @@ describePostgres("durable runtime wakeups under PostgreSQL overlap", () => {
           ),
         );
       expect(normalEffect?.state).toBe("succeeded");
-      expect(completed).toBe(4);
-      expect(inFlight).toBe(1);
     } finally {
       release.release();
       await Promise.allSettled([passing]);
     }
     await passing;
-    expect(completed).toBe(30);
-    expect(maxInFlight).toBe(1);
     expect(
-      (
-        await seed.db
-          .select()
-          .from(taskEffects)
-          .where(
-            inArray(
-              taskEffects.id,
-              rows.map((row) => row.id),
-            ),
-          )
-      ).every((row) => row.state === "succeeded"),
-    ).toBe(true);
+      await seed.db.select().from(agentDataRemovals).where(eq(agentDataRemovals.agentId, agentId)),
+    ).toEqual([]);
   });
 
   it("accepts an old-shape upsert and cascades both lanes on runtime deletion", async () => {

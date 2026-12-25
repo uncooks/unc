@@ -76,7 +76,7 @@ export type AcceptanceFlow =
   | "goalie-accept";
 export type MutationFlow = "approve-plan" | "answer-question" | "start-task";
 export type McpFlow = "ask-agent" | "assign";
-export type ProductFlow = AcceptanceFlow | MutationFlow | McpFlow;
+export type ProductFlow = AcceptanceFlow | MutationFlow | McpFlow | "cancel-task";
 /**
  * `replay`: the warm run's command identity re-sent after settlement.
  * `retry`: the same authenticated MCP invocation is re-sent after settlement;
@@ -90,7 +90,8 @@ export type ProductRun = "cold" | "warm" | "replay" | "retry";
  * - `accepted`: request start → the commit that accepts the Result, teardown excluded;
  * - `frame`: request start → the run's own runtime command (SendInput, or SpawnAgent for start-task);
  * - `response`: request start → the procedure/tool returns (mutations, MCP, replays);
- * - `teardown`: task-closure stop/cleanup/retention/notice work, by phase label;
+ * - `teardown`: task-closure stop, removal, retention and notice work, by phase label;
+ * - `removalService`: the runtime service lane that drains the committed removal rows; included in `teardown` and `total`;
  * - `memoryApply`: the Result memory application inside `result_document_apply`
  *   (analysis, publication units, links, index), part of `accepted`.
  */
@@ -98,6 +99,7 @@ export type ProductCheckpoint =
   | "admission"
   | "accepted"
   | "memoryApply"
+  | "removalService"
   | "frame"
   | "response"
   | "settled"
@@ -217,6 +219,7 @@ export const SQL_BUDGETS: {
 } = {
   chat: {
     // N=0 registered external operations in these chat fixtures: ledger delta+0.
+    // Each SendInput includes a removal read under its final agent lock.
     /**
      * The commit's publications wait for its row's frame (publication gate), so
      * the frame goes out before any of them and nothing settles after it.
@@ -224,34 +227,34 @@ export const SQL_BUDGETS: {
     plain: {
       cold: {
         auth: COLD_AUTH,
-        frame: b(56, 4),
-        delivery: b(23, 2),
+        frame: b(54, 4),
+        delivery: b(24, 2),
         settled: NONE,
-        toSettled: b(69, 6),
-        due: b(25, 5),
+        toSettled: b(67, 6),
+        due: b(22, 4),
         teardown: NONE,
-        total: b(94, 11),
+        total: b(89, 10),
       },
       warm: {
         auth: WARM_AUTH,
-        frame: b(46, 3),
-        delivery: b(23, 2),
+        frame: b(47, 3),
+        delivery: b(24, 2),
         settled: NONE,
-        toSettled: b(58, 5),
-        due: b(25, 5),
+        toSettled: b(59, 5),
+        due: b(22, 4),
         teardown: NONE,
-        total: b(83, 10),
+        total: b(81, 9),
       },
       replay: REPLAY,
       http: {
         auth: WARM_AUTH,
-        frame: b(46, 3),
-        delivery: b(23, 2),
+        frame: b(47, 3),
+        delivery: b(24, 2),
         settled: NONE,
-        toSettled: b(58, 5),
-        due: b(25, 5),
+        toSettled: b(59, 5),
+        due: b(22, 4),
         teardown: NONE,
-        total: b(83, 10),
+        total: b(81, 9),
       },
     },
     /**
@@ -261,25 +264,25 @@ export const SQL_BUDGETS: {
     doc: {
       cold: {
         auth: COLD_AUTH,
-        frame: b(86, 4),
-        delivery: b(23, 2),
+        frame: b(83, 4),
+        delivery: b(24, 2),
         // Phase boundary: doc notice fence may land either side of settle.
         settled: b(0, 0),
-        toSettled: b(141, 9),
-        due: b(25, 5),
+        toSettled: b(139, 9),
+        due: b(22, 4),
         teardown: NONE,
-        total: b(166, 14),
+        total: b(161, 13),
       },
       warm: {
         auth: WARM_AUTH,
         frame: b(76, 3),
-        delivery: b(23, 2),
+        delivery: b(24, 2),
         // Phase boundary: doc notice fence may land either side of settle.
         settled: b(9, 1),
-        toSettled: b(130, 8),
-        due: b(25, 5),
+        toSettled: b(131, 8),
+        due: b(22, 4),
         teardown: NONE,
-        total: b(155, 13),
+        total: b(153, 12),
       },
       replay: REPLAY,
     },
@@ -291,23 +294,23 @@ export const SQL_BUDGETS: {
     assess: {
       cold: {
         auth: COLD_AUTH,
-        frame: b(58, 4),
-        delivery: b(24, 2),
+        frame: b(56, 4),
+        delivery: b(25, 2),
         settled: NONE,
-        toSettled: b(70, 6),
-        due: b(25, 5),
+        toSettled: b(68, 6),
+        due: b(22, 4),
         teardown: NONE,
-        total: b(95, 11),
+        total: b(90, 10),
       },
       warm: {
         auth: WARM_AUTH,
-        frame: b(48, 3),
-        delivery: b(24, 2),
+        frame: b(49, 3),
+        delivery: b(25, 2),
         settled: NONE,
-        toSettled: b(60, 5),
-        due: b(25, 5),
+        toSettled: b(61, 5),
+        due: b(22, 4),
         teardown: NONE,
-        total: b(85, 10),
+        total: b(83, 9),
       },
       replay: REPLAY,
     },
@@ -321,29 +324,25 @@ export const SQL_BUDGETS: {
         auth: COLD_AUTH,
         frame: null,
         delivery: null,
-        inputPath: b(20, 2),
+        inputPath: b(21, 2),
         // The first MCP config delivery (5 statements, 1 transaction) lands on
         // either side of the routed frame; after it, settled carries it.
         settled: b(58, 5),
-        toSettled: b(543, 41),
-        // MCP delivery's reachability fence adds one transaction (+7 statements).
-        due: b(81, 12),
+        toSettled: b(540, 41),
+        due: b(76, 11),
         teardown: NONE,
-        // The spawned agent's two default-ceiling admission occupancy counts (+2).
-        total: b(622, 53),
+        total: b(616, 52),
       },
       warm: {
         auth: WARM_AUTH,
         frame: null,
         delivery: null,
-        inputPath: b(20, 2),
+        inputPath: b(21, 2),
         settled: b(55, 4),
-        // Includes the spawned agent's two default-ceiling admission occupancy counts.
-        toSettled: b(533, 40),
-        due: b(81, 12),
+        toSettled: b(532, 40),
+        due: b(76, 11),
         teardown: NONE,
-        // The spawned agent's two default-ceiling admission occupancy counts (+2).
-        total: b(614, 52),
+        total: b(608, 51),
       },
       replay: REPLAY,
     },
@@ -351,13 +350,13 @@ export const SQL_BUDGETS: {
   /** Two warm requests; `frame2` and `total` cover both. */
   chatConcurrent: {
     auth: b(8, 0),
-    frame1: b(49, 3),
-    frame2: b(108, 8),
+    frame1: b(47, 3),
+    frame2: b(107, 8),
     settled: NONE,
-    toSettled: b(120, 10),
-    due: b(25, 5),
+    toSettled: b(119, 10),
+    due: b(22, 4),
     teardown: NONE,
-    total: b(145, 15),
+    total: b(141, 14),
   },
   /**
    * Each chat commit is one group. Neither flow has a lazy group.
@@ -373,64 +372,44 @@ export const SQL_BUDGETS: {
   // guardrails on top of these domain-query ceilings, preserving raw journals.
   product: {
     /**
-     * Acceptance cancels the running round; its settlement notice to the closed
-     * coordinator resolves without a pending input, so `due` runs
-     * the coordinator's closure review dream (`signal:AgentStateChanged`) and
-     * `teardown` the worktree cleanup without a hold. The closed owner's teardown
-     * supersedes the validator recycle in either ACK/exit order: no confirmation
-     * or entity frame runs, and the validator's exit settles at its frozen
-     * generation (+20 statements / +5 transactions per validator).
-     * An ordinary exact coordinator exit also checks the prior exit fact,
-     * retirement witness and captured validation ids under the owner lock:
-     * three statements in teardown and total, with no extra checkout or transaction.
-     * Due work retains its exact deadline frontier; no timing allowance is added.
+     * Acceptance cancels the round and commits a batched set of removal rows.
+     * The removal service holds the coordinator while the review dream runs.
+     * It confirms each removal under the runtime, task and agent owner locks.
+     * The validator recycle keeps its exact exit receipt in either ACK order;
+     * closed ownership precludes a recycle confirmation or generation change.
+     * The service subtotal includes its claim, sends, confirmation/wake,
+     * publication and completion. Two concurrent acknowledgements can split
+     * a publication group; the exact cases include both observed shapes.
      */
-    // N=2 reached getPullRequest gates: member merge and receipt reconciliation.
-    // Each adds one lock-free read/check-out; no healthy ledger writes, locks,
-    // controls, metadata/clock reads or success clear. DB-only continuation adds 0.
-    // Generation ownership and the committed execution/receipt fences add a
-    // fixed cost, independent of memory count. Reusing one execution proof
-    // keeps MemoryApply at exactly 43/3tx/4checkouts; 10 memories or 16 edits
-    // 46/3/4; 200 creates/edits 490/27/28. No duplicate recovery scans or
-    // per-executor execution transactions are charged to the hot path.
-    // Folding member-merge dispatch into its existing lease transaction saves
-    // one transaction and two checkouts; the document execution fence adds
-    // one transaction in due work (+7 statements), leaving accepted/total
-    // transaction counts unchanged. Due caps retain the exact exit-first ceiling.
-    // The locked task policy read selects terminal versus conversational ingress.
-    // Ordinary terminal ingress does not read a checkpoint state; repeated receipts
-    // carry immutable source-event type in their existing receipt read.
-    // The member merge waits for the document application that commits its
-    // command in one rearm transaction (+1 statement / +1 transaction until
-    // settled) and sends no failed attempt to retry (-39 statements /
-    // -6 transactions / -18 checkouts of due work).
     "accept-merge": {
       cold: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         // Admission runs the member acceptance gates: frozen-input provider
         // authorities before the task row, then their recheck under it.
         auth: COLD_AUTH,
-        admission: bc(47, 4, 11),
-        accepted: bc(616, 42, 110),
+        admission: bc(45, 4, 11),
+        accepted: bc(606, 40, 99),
         memoryApply: bc(43, 3, 4),
         // Two lease statements for the status send; one extension for the mutation send.
         settled: b(370, 21),
-        toSettled: b(416, 25),
-        due: b(571, 65),
-        teardown: b(377, 31),
-        total: b(1357, 120),
+        toSettled: b(415, 25),
+        due: bc(466, 47, 103),
+        teardown: bc(357, 31, 126),
+        removalService: bc(292, 25, 107),
+        total: bc(1238, 103, 299),
       },
       warm: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: WARM_AUTH,
-        admission: bc(40, 3, 9),
-        accepted: bc(609, 41, 108),
+        admission: bc(38, 3, 9),
+        accepted: bc(599, 39, 97),
         memoryApply: bc(43, 3, 4),
         settled: b(370, 21),
-        toSettled: b(409, 24),
-        due: b(571, 65),
-        teardown: b(377, 31),
-        total: b(1350, 119),
+        toSettled: b(408, 24),
+        due: bc(466, 47, 103),
+        teardown: bc(357, 31, 126),
+        removalService: bc(292, 25, 107),
+        total: bc(1231, 102, 297),
       },
       replay: {
         auth: WARM_AUTH,
@@ -453,6 +432,7 @@ export const SQL_BUDGETS: {
         toSettled: null,
         due: null,
         teardown: null,
+        removalService: bc(292, 25, 107),
         total: null,
       },
     },
@@ -462,12 +442,13 @@ export const SQL_BUDGETS: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: null,
         admission: null,
-        accepted: bc(612, 41, 108),
+        accepted: bc(602, 39, 97),
         memoryApply: bc(46, 3, 4),
         settled: null,
         toSettled: null,
         due: null,
         teardown: null,
+        removalService: bc(292, 25, 107),
         total: null,
       },
     },
@@ -477,30 +458,32 @@ export const SQL_BUDGETS: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: null,
         admission: null,
-        accepted: bc(1056, 65, 132),
+        accepted: bc(1046, 63, 121),
         memoryApply: bc(490, 27, 28),
         settled: null,
         toSettled: null,
         due: null,
         teardown: null,
+        removalService: bc(292, 25, 107),
         total: null,
       },
     },
     /**
-     * Validator cancellation, findings and purge intents remain set-based.
-     * Each validator owns one fresh pause admission; terminal cleanup owns two reads.
+     * Validator cancellation, findings and removal requests write set-based SQL.
+     * Each validator owns one pause admission; closure owns the bounded pause-owner reads.
      */
     "accept-sets-1": {
       warm: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: null,
-        admission: bc(175, 5, 11),
-        accepted: bc(158, 1, 7),
+        admission: bc(166, 5, 10),
+        accepted: bc(148, 1, 6),
         memoryApply: null,
         settled: null,
         toSettled: null,
         due: null,
         teardown: null,
+        removalService: bc(287, 25, 102),
         total: null,
       },
     },
@@ -509,14 +492,15 @@ export const SQL_BUDGETS: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: null,
         // Cumulative admission includes the same five acceptance authority statements.
-        admission: bc(177, 5, 11),
+        admission: bc(168, 5, 10),
         // Three validator pause probes and two bounded terminal pause-owner reads.
-        accepted: bc(160, 1, 7),
+        accepted: bc(150, 1, 6),
         memoryApply: null,
         settled: null,
         toSettled: null,
         due: null,
         teardown: null,
+        removalService: bc(394, 33, 125),
         total: null,
       },
     },
@@ -530,6 +514,7 @@ export const SQL_BUDGETS: {
         toSettled: null,
         due: null,
         teardown: null,
+        removalService: bc(292, 25, 107),
         total: null,
       },
     },
@@ -538,24 +523,26 @@ export const SQL_BUDGETS: {
       cold: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: COLD_AUTH,
-        admission: bc(170, 6, 13),
-        accepted: bc(153, 2, 9),
+        admission: bc(161, 6, 12),
+        accepted: bc(143, 2, 8),
         settled: NONE,
-        toSettled: b(170, 6),
-        due: b(347, 45),
-        teardown: b(372, 31),
-        total: b(885, 81),
+        toSettled: b(161, 6),
+        due: bc(257, 30, 74),
+        teardown: bc(352, 31, 121),
+        removalService: bc(287, 25, 102),
+        total: bc(770, 67, 207),
       },
       warm: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: WARM_AUTH,
-        admission: bc(163, 5, 11),
-        accepted: bc(146, 1, 7),
+        admission: bc(154, 5, 10),
+        accepted: bc(136, 1, 6),
         settled: NONE,
-        toSettled: b(163, 5),
-        due: b(347, 45),
-        teardown: b(372, 31),
-        total: b(878, 80),
+        toSettled: b(154, 5),
+        due: bc(257, 30, 74),
+        teardown: bc(352, 31, 121),
+        removalService: bc(287, 25, 102),
+        total: bc(763, 66, 205),
       },
       replay: {
         auth: WARM_AUTH,
@@ -567,29 +554,31 @@ export const SQL_BUDGETS: {
         total: b(5, 0),
       },
     },
-    /** The worktree cleanup and AgentExited settle order varies the teardown. */
+    /** A single coordinator settles checkout removal without a review dream or a recycle. */
     "accept-no-round": {
       cold: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: COLD_AUTH,
-        admission: bc(122, 5, 13),
-        accepted: bc(106, 2, 9),
+        admission: bc(119, 5, 12),
+        accepted: bc(102, 2, 8),
         settled: NONE,
-        toSettled: b(122, 5),
-        due: b(123, 21),
-        teardown: b(107, 8),
-        total: b(352, 34),
+        toSettled: b(119, 5),
+        due: bc(51, 9, 18),
+        teardown: bc(73, 7, 22),
+        removalService: bc(73, 7, 22),
+        total: bc(243, 21, 52),
       },
       warm: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: WARM_AUTH,
-        admission: bc(115, 4, 11),
-        accepted: bc(99, 1, 7),
+        admission: bc(112, 4, 10),
+        accepted: bc(95, 1, 6),
         settled: NONE,
-        toSettled: b(115, 4),
-        due: b(123, 21),
-        teardown: b(107, 8),
-        total: b(345, 33),
+        toSettled: b(112, 4),
+        due: bc(51, 9, 18),
+        teardown: bc(73, 7, 22),
+        removalService: bc(73, 7, 22),
+        total: bc(236, 20, 50),
       },
       replay: {
         auth: WARM_AUTH,
@@ -602,8 +591,8 @@ export const SQL_BUDGETS: {
       },
     },
     /**
-     * Complete pause scope authorization brackets runtime I/O; terminal cleanup
-     * deletes scoped holds with RETURNING, retaining the owned-marker lookup.
+     * Pause authorization brackets runtime I/O, and the terminal writer clears scoped holds.
+     * The goalie freeze and the subsequent checkout removal have independent authority fences.
      * Cold/warm share measured maxima. Gate controls and exact freeze-confirmation
      * work remain separately attributed, with every closed descendant counted.
      * The child transition arm adds one parent discovery and two durable
@@ -614,29 +603,30 @@ export const SQL_BUDGETS: {
       cold: {
         // Pause scope ownership, terminal hold cleanup and exact stop evidence stay in their measured phases.
         auth: b(13, 1),
-        admission: bc(331, 22, 70),
-        accepted: bc(301, 18, 67),
+        admission: bc(327, 20, 62),
+        accepted: bc(297, 16, 59),
         settled: NONE,
-        toSettled: b(347, 25),
+        toSettled: b(343, 23),
         // Advisory and final quiescence pause predicates share no authority across the
         // wait; the child's closed notice admits and wakes the goal coordinator.
-        due: b(214, 23),
-        // The child's last runtime_stop step lands before or after its
-        // AgentExited signal: a 5-statement no-op check or an 8-statement
-        // write, in the same transactions. Warm shares the pin.
-        teardown: b(120, 10),
-        total: b(684, 58),
+        due: bc(203, 20, 50),
+        // The independently pinned freeze confirmation can add three statements.
+        // Checkout removal claims its own lease after acceptance commits.
+        teardown: bc(156, 14, 31),
+        removalService: bc(69, 7, 18),
+        total: b(705, 57),
       },
       warm: {
         // Pause scope ownership, terminal hold cleanup and exact stop evidence stay in their measured phases.
         auth: b(13, 1),
-        admission: bc(331, 22, 70),
-        accepted: bc(301, 18, 67),
+        admission: bc(327, 20, 62),
+        accepted: bc(297, 16, 59),
         settled: NONE,
-        toSettled: b(347, 25),
-        due: b(214, 23),
-        teardown: b(120, 10),
-        total: b(684, 58),
+        toSettled: b(343, 23),
+        due: bc(203, 20, 50),
+        teardown: bc(156, 14, 31),
+        removalService: bc(69, 7, 18),
+        total: b(705, 57),
       },
       replay: {
         auth: b(13, 1),
@@ -649,21 +639,42 @@ export const SQL_BUDGETS: {
         total: b(71, 6),
       },
     },
+    "cancel-task": {
+      warm: {
+        auth: WARM_AUTH,
+        response: bc(97, 6, 27),
+        settled: NONE,
+        toSettled: bc(97, 6, 27),
+        due: bc(82, 11, 27),
+        teardown: bc(68, 7, 17),
+        removalService: bc(68, 7, 17),
+        total: bc(247, 24, 71),
+      },
+      replay: {
+        auth: WARM_AUTH,
+        response: bc(7, 0, 7),
+        settled: NONE,
+        toSettled: bc(7, 0, 7),
+        due: NONE,
+        teardown: NONE,
+        total: bc(7, 0, 7),
+      },
+    },
     "approve-plan": {
       cold: {
         auth: COLD_AUTH,
-        frame: b(119, 6),
+        frame: b(120, 6),
         settled: b(1, 0),
-        toSettled: b(120, 6),
+        toSettled: b(121, 6),
         due: b(32, 6),
         teardown: NONE,
         total: b(152, 12),
       },
       warm: {
         auth: WARM_AUTH,
-        frame: b(112, 5),
+        frame: b(113, 5),
         settled: b(1, 0),
-        toSettled: b(113, 5),
+        toSettled: b(114, 5),
         due: b(32, 6),
         teardown: NONE,
         total: b(145, 11),
@@ -725,21 +736,21 @@ export const SQL_BUDGETS: {
         auth: COLD_AUTH,
         frame: null,
         settled: null,
-        // The final SpawnAgent fence extends the effect lease under its existing owner lock.
-        toSettled: b(289, 22),
-        due: b(85, 13),
+        // SpawnAgent and its first SendInput each check for removal under the owner lock.
+        toSettled: b(290, 22),
+        due: b(82, 12),
         teardown: NONE,
-        total: b(373, 35),
+        total: b(372, 34),
       },
       warm: {
         // Required durable slot-release wake/admission work, pinned to measured checkpoint costs.
         auth: WARM_AUTH,
         frame: null,
         settled: null,
-        toSettled: b(282, 21),
-        due: b(85, 13),
+        toSettled: b(284, 21),
+        due: b(82, 12),
         teardown: NONE,
-        total: b(366, 34),
+        total: b(366, 33),
       },
       replay: {
         auth: WARM_AUTH,
@@ -829,7 +840,7 @@ export const SQL_BUDGETS: {
   // Includes the account-key-reseal empty claim: 4 statements / 1 transaction / 1 checkout.
   // Runtime connection lease expiry: +1 statement (the expired-connection SELECT).
   // Forge CI parked-head wake sweep (at most every 5s): one autocommit candidate read.
-  // Released-Result publication repair and wedged recycle cleanup repair: +1 statement each.
+  // Released-Result publication repair: one candidate read.
   // Idle schedule tick, GitLab bot change consumer and effect lease recovery polls: 1, 1 and 2
   // autocommit reads, no explicit BEGIN/COMMIT.
   idleSweep: b(176, 39),
@@ -1002,16 +1013,16 @@ export const BACKGROUND_JOB_BUDGETS: Record<
   // The archive step ends with one bounded prune of expired memory calls and
   // copies none: memory_calls rows outlive their task without an archive copy.
   retentionGroup1: {
-    run: { statements: 194, transactions: 12 },
-    total: { statements: 198, transactions: 13 },
+    run: { statements: 155, transactions: 4 },
+    total: { statements: 159, transactions: 5 },
   },
   retentionGroup10: {
-    run: { statements: 594, transactions: 75 },
-    total: { statements: 598, transactions: 76 },
+    run: { statements: 228, transactions: 4 },
+    total: { statements: 232, transactions: 5 },
   },
   retentionGroup50: {
-    run: { statements: 2354, transactions: 355 },
-    total: { statements: 2358, transactions: 356 },
+    run: { statements: 548, transactions: 4 },
+    total: { statements: 552, transactions: 5 },
   },
   memoryGraphRefresh: {
     run: { statements: 27, transactions: 4 },
@@ -1029,8 +1040,9 @@ export const BACKGROUND_JOB_BUDGETS: Record<
   // the request owner transactions; the empty poll adds one statement.
   effectAgentSpawnRequest: {
     // Completion's slot wake reads occupancy against the default ceiling (+1).
-    run: { statements: 42, transactions: 2 },
-    total: { statements: 43, transactions: 2 },
+    // The locked start owner classifies pending removal before storing a waiter.
+    run: { statements: 43, transactions: 2 },
+    total: { statements: 44, transactions: 2 },
   },
   effectGoalResultReview: {
     run: { statements: 109, transactions: 7 },
@@ -1363,9 +1375,9 @@ export const SCHEDULER_DEMAND_BUDGETS: Readonly<
     stage: { name: "pass/4 dispatch", counts: [17, 1, 15] },
   },
   // Mixed drains include two fenced input transactions and one bounded
-  // runtime-slot wake transaction; totals retain their independent ceiling.
-  mixedDrain49: { total: [63, 6, 20], stage: { name: "pass/1 maintenance", counts: [40, 3, 9] } },
-  mixedDrain99: { total: [63, 6, 20], stage: { name: "pass/1 maintenance", counts: [40, 3, 9] } },
+  // runtime-slot wake transaction. The final SendInput reads pending removal.
+  mixedDrain49: { total: [61, 6, 15], stage: { name: "pass/1 maintenance", counts: [41, 3, 8] } },
+  mixedDrain99: { total: [61, 6, 15], stage: { name: "pass/1 maintenance", counts: [41, 3, 8] } },
   overlappingDrains: {
     total: [38, 4, 18],
     stage: { name: "pass/1 maintenance", counts: [10, 1, 6] },
@@ -1427,8 +1439,8 @@ export const PRODUCT_CHECKOUT_BUDGETS: Partial<
 > = {
   "goalie-accept": {
     // The child transition's socket-free claim, publication and settlement own these checkouts.
-    cold: { toSettled: 75, due: 51, total: 154 },
-    warm: { toSettled: 75, due: 51, total: 154 },
+    cold: { toSettled: 67, due: 50, total: 148 },
+    warm: { toSettled: 67, due: 50, total: 148 },
     replay: { toSettled: 26, due: 0, total: 26 },
   },
   "ask-agent": {
@@ -1453,8 +1465,8 @@ export const PRODUCT_CHECKOUT_BUDGETS: Partial<
   },
   "start-task": {
     // MCP delivery's reachability precheck and fenced send add two checkouts.
-    cold: { toSettled: 66, due: 29, total: 95 },
-    warm: { toSettled: 64, due: 29, total: 93 },
-    replay: { toSettled: 8, due: 0, total: 8 },
+    cold: { toSettled: 63, due: 28, total: 91 },
+    warm: { toSettled: 61, due: 28, total: 89 },
+    replay: { toSettled: 7, due: 0, total: 7 },
   },
 };

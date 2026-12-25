@@ -28,15 +28,23 @@ import { SessionSupersededError, type SessionAuthority } from "@/server/runtime/
  * directly: the claim below is what makes exactly one of them win, and what
  * keeps a late ack from stamping a row that has moved on.
  */
-import { and, eq, isNull, lt, or } from "drizzle-orm";
+import { and, asc, eq, isNull, lt, or, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { agents, projects, taskStates, tasks } from "@/server/db/schema";
-import { agentWorkspaceIsRetired, WORKSPACE_CLEAN_CLAIM_TTL_MS } from "@/server/db/lifecycle";
+import {
+  agentWorkspaceIsRetired,
+  RETIRED_STOP_REASON,
+  WORKSPACE_CLEAN_CLAIM_TTL_MS,
+} from "@/server/db/lifecycle";
 import { cleanWorktreeCommand, sendRuntimeCommand } from "@/server/runtime/commands";
 import { isRuntimeConnected } from "@/server/runtime/connection";
+import { noAgentDataRemovalSql } from "./agent-data-removal-state";
 import { WORKSPACE_CLEAN_TIMEOUT_SECS } from "@/server/runtime/protocol";
 import type { AppDb } from "@/server/db/client";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
+
+const CLEAN_WORKTREE_ACK_TIMEOUT_MS = 30_000;
+const WORKSPACE_CLEAN_SWEEP_LIMIT = 50;
 
 /** The exact workspace owner a clean is claimed and settled against. */
 export interface WorkspaceCleanOwner {
@@ -166,7 +174,7 @@ export async function cleanAgentWorkspace(
           },
           timeoutSecs: WORKSPACE_CLEAN_TIMEOUT_SECS,
         }),
-        undefined,
+        CLEAN_WORKTREE_ACK_TIMEOUT_MS,
         opts.authority,
         opts.commandId,
         undefined,
@@ -334,6 +342,52 @@ export async function cleanWorkspaceIfRetired(
   });
   if (!retired) return "not_claimed";
   return cleanWorkspaceForStoppedAgent(db, row.agent, opts);
+}
+
+/** Cleanup commands keep the checkout; select retired owners from the database, not disk. */
+export async function cleanRetiredRuntimeWorkspaces(
+  db: AppDb,
+  runtimeId: string,
+  opts: { authority: SessionAuthority; admission: SchedulerAdmissionHooks; now: Date },
+): Promise<void> {
+  const staleBefore = new Date(opts.now.getTime() - WORKSPACE_CLEAN_CLAIM_TTL_MS);
+  const candidates = await db
+    .select({
+      agentId: agents.id,
+      worktreePath: agents.worktreePath,
+      executionGeneration: agents.executionGeneration,
+      spawnIncarnationId: agents.turnIncarnationId,
+    })
+    .from(agents)
+    .innerJoin(tasks, eq(tasks.id, agents.taskId))
+    .innerJoin(projects, eq(projects.id, tasks.projectId))
+    .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
+    .where(
+      and(
+        eq(agents.runtimeId, runtimeId),
+        sql`${agents.state} IN ('unknown','errored')`,
+        sql`${agents.worktreePath} <> '' AND right(${agents.worktreePath}, length('/agents/' || ${agents.id}::text || '/scratch')) <> '/agents/' || ${agents.id}::text || '/scratch'`,
+        sql`btrim(${projects.cleanupCommand}) <> ''`,
+        isNull(agents.workspaceCleanedAt),
+        or(isNull(agents.workspaceCleanClaimId), lt(agents.workspaceCleanClaimedAt, staleBefore)),
+        or(
+          eq(taskStates.phase, "closed"),
+          sql`${agents.shutdownRequestedAt} IS NOT NULL`,
+          eq(agents.stopReason, RETIRED_STOP_REASON),
+          and(
+            eq(agents.state, "unknown"),
+            sql`${agents.validatorRecycleStopConfirmedAt} IS NOT NULL AND
+            (${agents.lastSpawnAt} IS NULL OR ${agents.lastSpawnAt} <= ${agents.validatorRecycleStopConfirmedAt})`,
+          ),
+        ),
+        noAgentDataRemovalSql(runtimeId, sql`${agents.id}`),
+      ),
+    )
+    .orderBy(asc(agents.id))
+    .limit(WORKSPACE_CLEAN_SWEEP_LIMIT);
+  for (const owner of candidates) {
+    await cleanAgentWorkspace(db, { ...owner, runtimeId }, opts);
+  }
 }
 
 const workspaceCleanDispatchPolicy = defineDispatchPolicy(

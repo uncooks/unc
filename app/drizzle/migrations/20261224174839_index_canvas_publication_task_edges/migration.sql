@@ -1,0 +1,2 @@
+CREATE INDEX "slack_canvas_publication_documents_owner_task_idx" ON "slack_canvas_publication_documents" ("document_owner_task_id") WHERE "document_owner_task_id" IS NOT NULL;--> statement-breakpoint
+CREATE INDEX "slack_canvas_publication_documents_destination_task_idx" ON "slack_canvas_publication_documents" (("destination"->>'taskId'));

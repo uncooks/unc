@@ -1,6 +1,6 @@
 import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { agents, tasks, forkSpawnAttempts } from "@/server/db/schema";
 import type { AppDbOrTx } from "./session-authority";
@@ -63,7 +63,8 @@ export async function waitForForkContext(
         .where(ownerPredicate(owner))
         .limit(1);
       if (row?.state === "cancelled") throw new Error(row.error ?? "cancelled: task paused");
-      if (row?.state === "failed") throw new Error(row.error ?? "fork context capture failed");
+      if (row?.state === "failed" || (row?.state === "dispatching" && row.error !== null))
+        throw new Error(row.error ?? "fork context capture failed");
       return row?.state === "captured" || row?.state === "superseded" ? true : null;
     },
     hint,
@@ -81,8 +82,14 @@ export async function rejectForkContext(
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Dispatching-only capture settlement cannot change waiting_slot or pause applicability; declared fork sources retain the receipt publication path.
   await db
     .update(forkSpawnAttempts)
-    .set({ state: "failed", captureError: error })
-    .where(and(ownerPredicate(owner), eq(forkSpawnAttempts.state, "dispatching")));
+    .set({ captureError: error })
+    .where(
+      and(
+        ownerPredicate(owner),
+        eq(forkSpawnAttempts.state, "dispatching"),
+        isNull(forkSpawnAttempts.captureError),
+      ),
+    );
   await declareTaskEntitySources(db, owner.taskId, ["fork_spawn_attempts"]);
   resolveForkContext(owner.attemptId, owner.agentId);
 }
@@ -93,11 +100,12 @@ export async function rejectForkContextsForRuntime(
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Disconnect settles capture evidence only from dispatching; it cannot change waiting_slot or pause applicability, and declares each affected task below.
   const rows = await db
     .update(forkSpawnAttempts)
-    .set({ state: "failed", captureError: "runtime disconnected during fork context capture" })
+    .set({ captureError: "runtime disconnected during fork context capture" })
     .where(
       and(
         eq(forkSpawnAttempts.runtimeId, runtimeId),
         eq(forkSpawnAttempts.state, "dispatching"),
+        isNull(forkSpawnAttempts.captureError),
         sql`EXISTS (SELECT 1 FROM ${agents} WHERE ${agents.id} = ${forkSpawnAttempts.agentId}
         AND ${agents.runtimeId} = ${forkSpawnAttempts.runtimeId} AND ${agents.executionGeneration} = ${forkSpawnAttempts.generation}
         AND ${agents.turnIncarnationId} = ${forkSpawnAttempts.incarnation})`,
@@ -160,10 +168,16 @@ export async function completeForkContext(
     await tx
       .update(forkSpawnAttempts)
       .set({
-        state: input.error === undefined ? "captured" : "failed",
+        state: input.error === undefined ? "captured" : "dispatching",
         captureError: input.error ?? null,
       })
-      .where(and(ownerPredicate(attempt), eq(forkSpawnAttempts.state, "dispatching")));
+      .where(
+        and(
+          ownerPredicate(attempt),
+          eq(forkSpawnAttempts.state, "dispatching"),
+          isNull(forkSpawnAttempts.captureError),
+        ),
+      );
     await declareTaskEntitySources(tx, attempt.taskId, ["fork_spawn_attempts"]);
   });
 }

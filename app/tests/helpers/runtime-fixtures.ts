@@ -418,3 +418,17 @@ async function seedWorkflowWithTwoAgentsImpl(
     workflowId,
   };
 }
+
+/** Deliver the runtime's successful answer for an expected agent data removal. */
+export async function confirmTestAgentDataRemoval(
+  db: AppDb,
+  runtimeId: string,
+  agentId: number,
+  scope: "checkout" | "agent" = "checkout",
+) {
+  const { removalPending } = await import("@/server/engine/agent-data-removal");
+  const { settleAgentDataRemoval } = await import("@/server/engine/agent-data-removal-settlement");
+  const row = await removalPending(db, runtimeId, agentId);
+  if (row?.scope !== scope) throw new Error(`Missing ${scope} removal for agent ${agentId}`);
+  await settleAgentDataRemoval(db, row, { done: true });
+}

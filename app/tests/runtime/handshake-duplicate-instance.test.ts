@@ -252,7 +252,7 @@ describe("handshake refusal for a second runtime process", () => {
         expect(isRuntimeConnected(runtimeId)).toBe(true);
         const ack = await sendRuntimeCommand(
           runtimeId,
-          stopAgentCommand("1", "probe", true, 0, "550e8400-e29b-41d4-a716-446655440000"),
+          stopAgentCommand("1", "probe", 0, "550e8400-e29b-41d4-a716-446655440000"),
           5_000,
         );
         expect(ack.accepted).toBe(true);

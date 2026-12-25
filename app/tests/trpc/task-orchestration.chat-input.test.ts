@@ -16,9 +16,14 @@ import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
 import { uiEventWireFromRowOrNull } from "@/server/ui/event-wire";
 import { actionCredentials } from "../helpers/action-envelope";
-import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import {
+  confirmTestAgentDataRemoval,
+  connectTestRuntime,
+  createTestRuntime,
+} from "../helpers/runtime-fixtures";
 import { toTaskAvailableAction } from "@/lib/task-state/presentation-dto";
 import {
+  agentDataRemovals,
   agents,
   events,
   pendingAgentInputs,
@@ -27,7 +32,6 @@ import {
   taskAttachments,
   taskDormantEpisodeOwners,
   taskEffects,
-  taskRetentionClaims,
   tasks,
   taskStates,
   todos,
@@ -90,6 +94,8 @@ import {
   registerStubRuntimeSocket,
 } from "@/server/runtime/connection";
 import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
+import { runDueWorkJobBatch } from "@/server/scheduler/due-work";
+import { registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
 import { readTaskStatus } from "../helpers/task-lifecycle";
 import {
   scaffoldVerifiedGitTask,
@@ -420,21 +426,6 @@ async function seedReadyClosedFollowup(db: Db, withWorker = false) {
   const [stateRow] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
   if (!stateRow?.lastLifecycleEventId) throw new Error("closed lifecycle head missing");
   await db.update(taskEffects).set({ state: "succeeded" }).where(eq(taskEffects.taskId, s.taskId));
-  await db.insert(taskEffects).values({
-    id: ulid(),
-    originKey: `lifecycle:${stateRow.lastLifecycleEventId}`,
-    taskId: s.taskId,
-    effectKind: "worktree_cleanup",
-    target: String(owner.id),
-    state: "succeeded",
-    originCycle: state.cycle,
-    payload: {
-      worktreePath: owner.worktreePath,
-      runtimeId: owner.runtimeId,
-      executionGeneration: owner.executionGeneration,
-      spawnIncarnationId: null,
-    },
-  });
   await appendCoordinatorExit(db, s);
   return s;
 }
@@ -448,21 +439,6 @@ async function makeClosedFollowupDispositionReady(db: Db, s: Scaffold) {
     throw new Error("closed follow-up owner missing");
   }
   await db.update(taskEffects).set({ state: "succeeded" }).where(eq(taskEffects.taskId, s.taskId));
-  await db.insert(taskEffects).values({
-    id: ulid(),
-    originKey: `lifecycle:${stateRow.lastLifecycleEventId}`,
-    taskId: s.taskId,
-    effectKind: "worktree_cleanup",
-    target: String(owner.id),
-    state: "succeeded",
-    originCycle: state.cycle,
-    payload: {
-      worktreePath: owner.worktreePath,
-      runtimeId: owner.runtimeId,
-      executionGeneration: owner.executionGeneration,
-      spawnIncarnationId: null,
-    },
-  });
   await appendCoordinatorExit(db, s);
 }
 
@@ -1504,36 +1480,22 @@ describe("sendCoordinatorInput", () => {
       });
       expect(source?.followupInputEnqueuedAt).toBeNull();
 
-      await pinConnectedRuntime(db, s);
-      const state = await resolveTaskState(db, s.taskId);
-      const [owner] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
-      if (state?.phase !== "closed" || !owner || !source) throw new Error("intent owner missing");
-      const [stateRow] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
-      if (!stateRow?.lastLifecycleEventId) throw new Error("closed lifecycle head missing");
+      const runtimeId = await pinConnectedRuntime(db, s);
+      if (!source) throw new Error("intent owner missing");
       await db
         .update(taskEffects)
         .set({ state: "succeeded" })
         .where(eq(taskEffects.taskId, s.taskId));
-      await db.insert(taskEffects).values({
-        id: ulid(),
-        originKey: `lifecycle:${stateRow.lastLifecycleEventId}`,
-        taskId: s.taskId,
-        effectKind: "worktree_cleanup",
-        target: String(owner.id),
-        state: "succeeded",
-        originCycle: state.cycle,
-        payload: {
-          worktreePath: owner.worktreePath,
-          runtimeId: owner.runtimeId,
-          executionGeneration: owner.executionGeneration,
-          spawnIncarnationId: null,
-        },
+      await db.insert(agentDataRemovals).values({
+        runtimeId,
+        agentId: s.coordinator.id,
+        scope: "checkout",
       });
-      await expect(recoverSuccessfulFollowupInput(db, source.id)).resolves.toBe(
-        "retryable_pending_disposition",
-      );
+      await expect(recoverSuccessfulFollowupInput(db, source.id)).resolves.toEqual({
+        next: expect.any(Date) as Date,
+      });
       expect(await readTaskStatus(db, s.taskId)).toBe("completed");
-      await appendCoordinatorExit(db, s);
+      await confirmTestAgentDataRemoval(db, runtimeId, s.coordinator.id);
       await expect(recoverSuccessfulFollowupInput(db, source.id)).resolves.toBe("recovered");
       expect(await readTaskStatus(db, s.taskId)).toBe("running");
       expect(
@@ -1559,6 +1521,63 @@ describe("sendCoordinatorInput", () => {
       expect(claimedSource?.followupInputEnqueuedAt).toBeInstanceOf(Date);
     } finally {
       restoreForgeRead?.();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("ends the follow-up recovery retry episode while waiting for checkout removal", async () => {
+    const { db, pglite } = await createTestDatabase();
+    let unregister: (() => void) | undefined;
+    try {
+      const s = await scaffoldVerifiedGitTask(db, {
+        taskStatus: "completed",
+        coordinatorState: "unknown",
+        withWorker: false,
+      });
+      await installClosedLifecycleHead(db, s.taskId);
+      const runtimeId = await pinConnectedRuntime(db, s);
+      await db.insert(agentDataRemovals).values({
+        runtimeId,
+        agentId: s.coordinator.id,
+        scope: "checkout",
+      });
+      const now = new Date("2030-01-01T00:00:00Z");
+      const sourceId = ulid();
+      await db.insert(events).values({
+        id: sourceId,
+        taskId: s.taskId,
+        eventType: "UserChat",
+        source: "user",
+        payload: {
+          type: "UserChat",
+          userId: s.userId,
+          text: "Continue after checkout removal",
+          followupIntent: { kind: "closed_success_followup", cycle: 1 },
+        },
+        followupRepairAt: now,
+        followupRetryAttempts: 2,
+        followupRetryFirstFailedAt: new Date(now.getTime() - 10 * 60_000),
+        followupRetryLastError: "no_progress",
+        followupRetryNotBefore: now,
+      });
+
+      unregister = registerSchedulerDueWorkJobs(db);
+      const recover = () => runDueWorkJobBatch(db, "followup-recovery", { now, limit: 1 });
+      expect(await recover()).toMatchObject({ claimed: 1, failed: 0 });
+      const [source] = await db.select().from(events).where(eq(events.id, sourceId));
+      expect(source).toMatchObject({
+        followupRetryAttempts: 0,
+        followupRetryFirstFailedAt: null,
+        followupRetryLastError: null,
+        followupRetryNotBefore: null,
+        followupInputEnqueuedAt: null,
+      });
+      expect(source?.followupRepairAt?.getTime()).toBeGreaterThan(now.getTime());
+      expect(await recover()).toMatchObject({ claimed: 0, failed: 0 });
+      expect(await readTaskStatus(db, s.taskId)).toBe("completed");
+      expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
+    } finally {
+      unregister?.();
       await destroyTestDatabase(pglite);
     }
   });
@@ -1712,7 +1731,7 @@ describe("sendCoordinatorInput", () => {
     },
   );
 
-  it("does not treat a succeeded stop command as the retiring incarnation's exit", async () => {
+  it("waits for removal even when the retiring incarnation has a succeeded stop", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
@@ -1739,6 +1758,9 @@ describe("sendCoordinatorInput", () => {
       ) {
         throw new Error("retiring owner missing");
       }
+      await db
+        .insert(agentDataRemovals)
+        .values({ runtimeId, agentId: retiring.id, scope: "checkout" });
       await db.insert(taskEffects).values({
         id: ulid(),
         originKey: `lifecycle:${closedEventId}`,
@@ -1751,7 +1773,7 @@ describe("sendCoordinatorInput", () => {
         executionGeneration: retiring.executionGeneration,
         spawnIncarnationId: retiring.turnIncarnationId,
         originCycle: state.cycle,
-        payload: { reason: "completed", keepWorktree: true },
+        payload: { reason: "completed" },
       });
 
       const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
@@ -1778,25 +1800,7 @@ describe("sendCoordinatorInput", () => {
       });
       expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
 
-      await db.transaction((tx) =>
-        appendAndProjectAgentLifecycle(tx, {
-          taskId: s.taskId,
-          agentId: retiring.id,
-          dedupeKey: `test:followup-retiring-exit:${s.taskId}`,
-          previousLifecycleEventId: retiring.lastLifecycleEventId,
-          source: "runtime",
-          payload: {
-            type: "AgentLifecycleExited",
-            agentId: retiring.id,
-            runtimeId,
-            executionGeneration: retiring.executionGeneration,
-            spawnIncarnationId: retiring.turnIncarnationId,
-            exitCode: 0,
-            signal: null,
-            reason: "stopped",
-          },
-        }),
-      );
+      await confirmTestAgentDataRemoval(db, runtimeId, retiring.id);
       if (!source) throw new Error("follow-up intent missing");
       await sweepSuccessfulFollowupInputs(db);
       expect(await readTaskStatus(db, s.taskId)).toBe("running");
@@ -1925,16 +1929,6 @@ describe("sendCoordinatorInput", () => {
         const [beforeTask] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
         const [closed] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
         if (!s.worker || !closed?.lastLifecycleEventId) throw new Error("closed worker missing");
-        await db.insert(taskEffects).values({
-          id: ulid(),
-          originKey: `lifecycle:${closed.lastLifecycleEventId}`,
-          taskId: s.taskId,
-          effectKind: "worktree_cleanup",
-          target: String(s.worker.id),
-          state: "succeeded",
-          originCycle: closed.cycle,
-          payload: {},
-        });
         const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
         const response = await caller.sendCoordinatorInput({
           commandId: ulid(),
@@ -1979,30 +1973,15 @@ describe("sendCoordinatorInput", () => {
         withWorker: false,
       });
       await installClosedLifecycleHead(db, s.taskId);
-      await pinConnectedRuntime(db, s);
-      const state = await resolveTaskState(db, s.taskId);
-      const [owner] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
-      if (state?.phase !== "closed" || owner === undefined) throw new Error("closed owner missing");
-      const [stateRow] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
-      if (!stateRow?.lastLifecycleEventId) throw new Error("closed lifecycle head missing");
+      const runtimeId = await pinConnectedRuntime(db, s);
       await db
         .update(taskEffects)
         .set({ state: "succeeded" })
         .where(eq(taskEffects.taskId, s.taskId));
-      await db.insert(taskEffects).values({
-        id: ulid(),
-        originKey: `lifecycle:${stateRow.lastLifecycleEventId}`,
-        taskId: s.taskId,
-        effectKind: "worktree_cleanup",
-        target: String(owner.id),
-        state: "succeeded",
-        originCycle: state.cycle,
-        payload: {
-          worktreePath: owner.worktreePath,
-          runtimeId: owner.runtimeId,
-          executionGeneration: owner.executionGeneration,
-          spawnIncarnationId: null,
-        },
+      await db.insert(agentDataRemovals).values({
+        runtimeId,
+        agentId: s.coordinator.id,
+        scope: "checkout",
       });
       const actor = { projectId: s.projectId, userId: s.userId };
       const document = await createDocumentAsHuman(db, actor, {
@@ -2054,14 +2033,18 @@ describe("sendCoordinatorInput", () => {
           (event) => event.eventType === "TaskReopened",
         ),
       ).toHaveLength(0);
-      await appendCoordinatorExit(db, s);
+      await confirmTestAgentDataRemoval(db, runtimeId, s.coordinator.id);
+      const [removedCard] = await db
+        .select({ cardChangeSeq: tasks.cardChangeSeq })
+        .from(tasks)
+        .where(eq(tasks.id, s.taskId));
       await sweepSuccessfulFollowupInputs(db);
 
       const taskRow = (await db.select().from(tasks).where(eq(tasks.id, s.taskId)).limit(1))[0];
       expect(await readTaskStatus(db, taskRow?.id)).toBe("running");
       // Reopening changes the lifecycle projection and advances the attached
       // document grant to the revision frozen into the follow-up input.
-      expect(taskRow?.cardChangeSeq).toBe((queuedCard?.cardChangeSeq ?? 0) + 2);
+      expect(taskRow?.cardChangeSeq).toBe((removedCard?.cardChangeSeq ?? 0) + 2);
 
       expect(vi.mocked(executeSpawnWorker)).not.toHaveBeenCalled();
       const [wake] = await db
@@ -3451,6 +3434,7 @@ describe("browser admission with held runtime ACK", () => {
         const s = await scaffoldTask(db, {
           coordinatorState: kind === "respawn" ? "errored" : "idle",
           withWorker: false,
+          freezeGitExecution: kind === "respawn",
           taskStatus: isPlan ? "planning" : "running",
           requirePlanApproval: isPlan,
         });
@@ -3608,52 +3592,6 @@ it.each(["answer", "dismiss"] as const)(
 );
 
 describe("composer task citations", () => {
-  it("refuses a library document citation while the chat task has a live group retention claim", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await scaffoldTask(db, { withWorker: false });
-      const leaseOwner = await scaffoldTask(db, {
-        accountId: s.accountId,
-        userId: s.userId,
-        withWorker: false,
-      });
-      const cited = await citableDocument(db, s);
-      const token = ulid();
-      await db
-        .update(tasks)
-        .set({
-          taskDataRetentionClaimToken: token,
-          taskDataRetentionClaimUntil: sql`clock_timestamp() + interval '10 minutes'`,
-        })
-        .where(eq(tasks.id, leaseOwner.taskId));
-      await db
-        .insert(taskRetentionClaims)
-        .values({ taskId: s.taskId, leaseOwnerTaskId: leaseOwner.taskId, token });
-
-      const input = {
-        projectId: s.projectId,
-        taskId: s.taskId,
-        commandId: ulid(),
-        text: `Read ${cited.wire}.`,
-      };
-      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
-      await expect(caller.sendCoordinatorInput(input)).rejects.toThrow("being retained");
-      expect(await attachedDocumentIds(db, s.taskId)).toEqual([]);
-      expect(
-        await db
-          .select({ id: events.id })
-          .from(events)
-          .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "UserChat"))),
-      ).toEqual([]);
-
-      await db.delete(taskRetentionClaims).where(eq(taskRetentionClaims.taskId, s.taskId));
-      await expect(caller.sendCoordinatorInput(input)).resolves.toMatchObject({ ok: true });
-      expect(await attachedDocumentIds(db, s.taskId)).toEqual([cited.id]);
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-
   it.each(["coordinator", "worker", "people", "reopen"] as const)(
     "pins only accessible authored refs for %s chat and does not backfill on replay",
     async (surface) => {

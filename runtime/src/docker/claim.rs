@@ -27,7 +27,67 @@ use crate::types::AgentId;
 /// any agent able to touch docker right now?" — a proxy exists for exactly as
 /// long as an incarnation that could create a container, which is what gates
 /// the prune at agent exit.
-pub type ProxyRegistry = Arc<RwLock<HashMap<AgentId, Arc<DockerProxy>>>>;
+pub type ProxyRegistry = Arc<ProxyState>;
+
+#[derive(Default)]
+pub struct ProxyState {
+    proxies: RwLock<HashMap<AgentId, Arc<DockerProxy>>>,
+    creates: std::sync::Mutex<HashMap<AgentId, usize>>,
+    creates_changed: tokio::sync::Notify,
+}
+
+impl std::ops::Deref for ProxyState {
+    type Target = RwLock<HashMap<AgentId, Arc<DockerProxy>>>;
+    fn deref(&self) -> &Self::Target {
+        &self.proxies
+    }
+}
+
+pub(super) struct CreateRequest {
+    registry: ProxyRegistry,
+    agent: AgentId,
+}
+
+impl ProxyState {
+    pub(super) fn begin_create(self: &Arc<Self>, agent: &AgentId) -> CreateRequest {
+        *self
+            .creates
+            .lock()
+            .unwrap()
+            .entry(agent.clone())
+            .or_default() += 1;
+        CreateRequest {
+            registry: self.clone(),
+            agent: agent.clone(),
+        }
+    }
+
+    pub(crate) async fn wait_for_creates(&self, agent: &AgentId) {
+        loop {
+            let changed = self.creates_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !self.creates.lock().unwrap().contains_key(agent) {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
+impl Drop for CreateRequest {
+    fn drop(&mut self) {
+        let mut creates = self.registry.creates.lock().unwrap();
+        let count = creates
+            .get_mut(&self.agent)
+            .expect("active create is registered");
+        *count -= 1;
+        if *count == 0 {
+            creates.remove(&self.agent);
+            self.registry.creates_changed.notify_waiters();
+        }
+    }
+}
 
 /// A claim captured at spawn and cashed in by the supervisor's exit block.
 #[derive(Clone)]
@@ -137,12 +197,13 @@ pub async fn start_for_agent(
     );
 
     let proxy = Arc::new(
-        DockerProxy::start(
+        DockerProxy::start_tracked(
             ctx.socket.clone(),
             socket_path.clone(),
             labels,
             policy,
             incarnation,
+            Some((Arc::downgrade(registry), agent_id.clone())),
         )
         .await?,
     );
@@ -228,7 +289,7 @@ mod tests {
             .respond("/containers/json", serde_json::json!([{"Id": "c1"}]))
             .await;
         let repos = tempfile::tempdir().unwrap();
-        let registry: ProxyRegistry = Arc::new(RwLock::new(HashMap::new()));
+        let registry: ProxyRegistry = Arc::default();
         let agent = AgentId("agent1".into());
 
         let (claim, docker_host) = start_for_agent(
@@ -269,7 +330,7 @@ mod tests {
     async fn a_stale_claim_leaves_the_replacement_alone() {
         let daemon = FakeDaemon::start().await;
         let repos = tempfile::tempdir().unwrap();
-        let registry: ProxyRegistry = Arc::new(RwLock::new(HashMap::new()));
+        let registry: ProxyRegistry = Arc::default();
         let agent = AgentId("agent1".into());
         let ctx = ctx(&daemon);
 
@@ -328,7 +389,7 @@ mod tests {
     async fn no_prune_while_another_agent_still_has_a_proxy() {
         let daemon = FakeDaemon::start().await;
         let repos = tempfile::tempdir().unwrap();
-        let registry: ProxyRegistry = Arc::new(RwLock::new(HashMap::new()));
+        let registry: ProxyRegistry = Arc::default();
         let ctx = ctx(&daemon);
 
         let (claim_a, _) = start_for_agent(
@@ -390,7 +451,7 @@ mod tests {
     async fn unconditional_reap_filters_on_the_agent_id_alone() {
         let daemon = FakeDaemon::start().await;
         let repos = tempfile::tempdir().unwrap();
-        let registry: ProxyRegistry = Arc::new(RwLock::new(HashMap::new()));
+        let registry: ProxyRegistry = Arc::default();
         let agent = AgentId("agent1".into());
         let ctx = ctx(&daemon);
         start_for_agent(
@@ -417,7 +478,7 @@ mod tests {
     async fn proxy_bind_failure_is_distinct_from_unconfigured_docker() {
         let daemon = FakeDaemon::start().await;
         let repos = tempfile::NamedTempFile::new().unwrap();
-        let registry: ProxyRegistry = Arc::new(RwLock::new(HashMap::new()));
+        let registry: ProxyRegistry = Arc::default();
         assert!(start_for_agent(
             Some(&ctx(&daemon)),
             &registry,
@@ -434,7 +495,7 @@ mod tests {
     #[tokio::test]
     async fn a_claim_without_a_daemon_is_inert() {
         DockerClaim::none().shutdown_and_reap().await;
-        let registry: ProxyRegistry = Arc::new(RwLock::new(HashMap::new()));
+        let registry: ProxyRegistry = Arc::default();
         assert!(start_for_agent(
             None,
             &registry,

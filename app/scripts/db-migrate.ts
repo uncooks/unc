@@ -14,6 +14,7 @@ import { assertMasterKeyAvailable, KbsUnavailableError } from "../src/server/kbs
 import { dbErrorSummary } from "../src/server/db/error";
 import { getUrlPolicy } from "../src/server/routing/url-policy";
 import { convertRepositories } from "./convert-repositories";
+import { PROVIDER_HOME_ENV_NAMES } from "../src/server/runtime/provider-home-env";
 import { finalizeTaskAttachmentOrigins } from "./db-migrate-attachment-origins";
 
 const SCRIPT_CONNECT_TIMEOUT_MS = 10_000;
@@ -76,6 +77,36 @@ async function testLockBarrier(): Promise<void> {
   throw new MigrationRunnerError("Migration test lock barrier timed out");
 }
 
+async function providerHomeSettings(client: Client) {
+  const { rows } = await client.query<{ kind: "project" | "runtime"; id: string; name: string }>(
+    `SELECT 'project' AS kind, p.id, setting.name
+       FROM projects p
+       CROSS JOIN LATERAL (
+         SELECT name
+         FROM unnest($2::text[]) AS names(name)
+         WHERE (p.harness_settings #> '{opencode,env}') ? name
+         UNION ALL
+         SELECT 'sqlite_home' WHERE (p.harness_settings #> '{codex,native}') ? 'sqlite_home'
+       ) setting
+       UNION ALL
+       SELECT 'runtime', r.id, s.name
+       FROM secrets s
+       JOIN runtimes r ON r.id = s.scope_id
+       WHERE s.scope = 'runtime' AND s.name = ANY($1::text[])
+       ORDER BY 1, 2, 3`,
+    [
+      PROVIDER_HOME_ENV_NAMES,
+      PROVIDER_HOME_ENV_NAMES.filter(
+        (name) =>
+          name === "OPENCODE_DB" ||
+          name === "OPENCODE_DISABLE_CHANNEL_DB" ||
+          name === "XDG_DATA_HOME",
+      ),
+    ],
+  );
+  return rows;
+}
+
 /** A dedicated `unc-migrate` session holds the advisory lock while pending migrations apply. */
 export async function runMigrations(options: MigrationRunnerOptions = {}): Promise<void> {
   // Validate before even opening a connection or creating the migration journal.
@@ -105,10 +136,45 @@ export async function runMigrations(options: MigrationRunnerOptions = {}): Promi
     const db = drizzle({ client, relations: appRelations });
     const config = { migrationsFolder };
     const files = readMigrationFiles(config);
+    const backfill = files.findIndex((file) => file.name.endsWith("_backfill_agent_data_removals"));
+    async function applyRemainingMigrations() {
+      if (backfill < 0) {
+        await migrate(files, db, config);
+        return;
+      }
+      await migrate(files.slice(0, backfill), db, config);
+      const applied = await client.query(
+        "select 1 from drizzle.__drizzle_migrations where name=$1",
+        [files[backfill]?.name],
+      );
+      const settings = applied.rowCount ? [] : await providerHomeSettings(client);
+      const notices: string[] = [];
+      const recordNotice = ({ message }: { message?: string }) => {
+        if (
+          message &&
+          /^Agent data removal backfill: [0-9]+ unrecognized legacy owner records skipped$/.test(
+            message,
+          )
+        )
+          notices.push(message);
+      };
+      client.on("notice", recordNotice);
+      try {
+        await migrate(files.slice(0, backfill + 1), db, config);
+      } finally {
+        client.off("notice", recordNotice);
+      }
+      for (const notice of notices) console.log(notice);
+      for (const { kind, id, name } of settings) {
+        console.log(`Provider storage setting: ${kind} ${JSON.stringify(id)}: ${name}`);
+      }
+      if (backfill + 1 < files.length) await migrate(files, db, config);
+    }
+
     const start = files.findIndex((file) => file.name.endsWith("_repository_owners"));
     if (start < 0) {
       if (!options.migrationsFolder) throw new MigrationRunnerError("Repository migration missing");
-      await migrate(files, db, config);
+      await applyRemainingMigrations();
     } else {
       // The PAT enum must commit before use. Drizzle owns the entire journal.
       await migrate(files.slice(0, start), db, config);
@@ -131,7 +197,7 @@ export async function runMigrations(options: MigrationRunnerOptions = {}): Promi
           await migrate(files.slice(0, end + 1), tx, config);
         });
       }
-      await migrate(files, db, config);
+      await applyRemainingMigrations();
     }
     await finalizeTaskAttachmentOrigins(client, () => {
       try {

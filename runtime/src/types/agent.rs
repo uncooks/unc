@@ -349,9 +349,7 @@ pub struct AgentRecord {
     /// about to create and which may not exist on disk yet.
     ///
     /// This is what `ActiveAgents` reports on reconnect, and the control plane
-    /// stores it as `agents.worktreePath` — the path a later `RemoveWorktree`
-    /// teardown is issued against. It is deliberately NOT `worktree_name`:
-    /// a branch name there makes teardown a silent no-op.
+    /// stores it as `agents.worktreePath`.
     pub worktree_path: Option<std::path::PathBuf>,
     pub last_activity: SystemTime,
 }

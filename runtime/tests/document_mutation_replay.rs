@@ -86,7 +86,6 @@ async fn crash_after_delivered_response_replays_one_logical_mutation() {
         agent_id: AgentId::new("1"),
         agent_root: None,
         materialization: None,
-        created_agent_root: false,
         repository_flush: None,
     })
     .await

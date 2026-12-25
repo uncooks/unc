@@ -1,3 +1,13 @@
+import {
+  queueDeletedAgentData,
+  sendFinalAccountRemovals,
+} from "@/server/engine/deletion-agent-data";
+import { removalPending } from "@/server/engine/agent-data-removal";
+import * as runtimeDeletion from "@/server/runtime/delete-runtimes";
+import * as runtimeConnections from "@/server/runtime/connection";
+import { checkedSpyOn } from "../helpers/runtime-command-mocks";
+import { getRepositoryRoot } from "@/server/trpc/repository-root";
+import { accounts, schedulerServiceWakeups } from "@/server/db/schema";
 import { storeTestBlob } from "../helpers/upload-storage";
 import { createClient } from "redis";
 import superjson from "superjson";
@@ -645,6 +655,284 @@ describe("runtime replica relay", () => {
       } finally {
         await replicas?.close();
         ws?.close();
+        await close();
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it("gives both remote runtimes a single final removal deadline without waiting for a lost ACK", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const network = replicaTestNetwork();
+    const a = new ReplicaTransport(network.endpoint().io);
+    const b = new ReplicaTransport(network.endpoint().io);
+    const presences: {
+      runtimeId: string;
+      connectionId: string;
+      activeConnectionSeq: number;
+      ready: boolean;
+      capabilities: string[];
+    }[] = [];
+    const caller = new RuntimeReplicaRouter(db, a, {
+      sessions: () => [],
+      validate: () => Promise.resolve(false),
+      send: () => Promise.reject(new Error("caller has no socket")),
+    });
+    const slowSent = barrier();
+    const slowAck = barrier();
+    const sent: { runtimeId: string; agentId: number; deadline: number }[] = [];
+    let slowRuntimeId = "";
+    const owner = new RuntimeReplicaRouter(db, b, {
+      sessions: () => presences,
+      validate: () => Promise.resolve(true),
+      async send(request, deadline) {
+        const { runtimeId, message, dispatchFence } = request;
+        if (!dispatchFence || message.command.type !== "RemoveAgent")
+          throw new Error("Missing removal dispatch authority");
+        const { agentId } = message.command;
+        await dispatchFence(() => {
+          sent.push({ runtimeId, agentId, deadline });
+        });
+        if (runtimeId === slowRuntimeId) {
+          slowSent.release();
+          await slowAck.wait;
+        }
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: message.commandId,
+          accepted: true,
+          result: { done: true },
+        };
+      },
+    });
+    try {
+      const fixture = await scaffoldTask(db, { withWorker: true });
+      const workerId = fixture.worker?.id;
+      if (!workerId) throw new Error("Missing removal fixture worker");
+      const [fast, slow] = await Promise.all(
+        [fixture.coordinator.id, workerId].map(async (agentId) => {
+          const { runtimeId } = await createTestRuntime(db, { accountId: fixture.accountId });
+          const connectionId = crypto.randomUUID();
+          const activeConnectionSeq = 1;
+          presences.push({
+            runtimeId,
+            connectionId,
+            activeConnectionSeq,
+            ready: true,
+            capabilities: [],
+          });
+          await db
+            .update(runtimes)
+            .set({
+              status: "connected",
+              activeConnectionId: connectionId,
+              activeConnectionSeq,
+              connectionLeaseAt: new Date(),
+            })
+            .where(eq(runtimes.id, runtimeId));
+          await db.update(agents).set({ runtimeId }).where(eq(agents.id, agentId));
+          return { runtimeId, agentId };
+        }),
+      );
+      if (!fast || !slow) throw new Error("Missing runtime fixtures");
+      slowRuntimeId = slow.runtimeId;
+      await db.transaction(async (tx) => {
+        await tx
+          .update(accounts)
+          .set({ deletionStartedAt: new Date() })
+          .where(eq(accounts.id, fixture.accountId));
+        await queueDeletedAgentData(tx, { accountId: fixture.accountId });
+      });
+      await a.start();
+      await b.start();
+      await caller.start();
+      await owner.start();
+      installRuntimeReplicaPort(caller);
+      await vi.waitFor(() => {
+        expect(caller.remote(fast.runtimeId)).toMatchObject({ ready: true });
+        expect(caller.remote(slow.runtimeId)).toMatchObject({ ready: true });
+      });
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      const start = Date.now();
+      let finished = false;
+      const flush = sendFinalAccountRemovals(db, fixture.accountId).then(() => {
+        finished = true;
+      });
+
+      await slowSent.wait;
+      await vi.waitFor(async () => {
+        expect(await removalPending(db, fast.runtimeId, fast.agentId)).toBeUndefined();
+      });
+      expect(sent).toEqual(
+        expect.arrayContaining([
+          { ...fast, deadline: start + 5_000 },
+          { ...slow, deadline: start + 5_000 },
+        ]),
+      );
+      await vi.advanceTimersByTimeAsync(start + 4_999 - Date.now());
+      expect(finished).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await flush;
+      expect(Date.now() - start).toBe(5_000);
+      expect((await removalPending(db, slow.runtimeId, slow.agentId))?.attemptedAt).toBeInstanceOf(
+        Date,
+      );
+      vi.useRealTimers();
+      await vi.waitFor(async () => {
+        const [wakeup] = await db
+          .select()
+          .from(schedulerServiceWakeups)
+          .where(eq(schedulerServiceWakeups.runtimeId, slow.runtimeId));
+        expect(wakeup?.leaseToken).toBeNull();
+      });
+    } finally {
+      vi.useRealTimers();
+      slowAck.release();
+      installRuntimeReplicaPort(undefined);
+      await caller.close();
+      await owner.close();
+      await a.close();
+      await b.close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each(["local", "remote"] as const)(
+    "sends removal and closes the %s runtime after account deletion",
+    async (ownership) => {
+      const { db, pglite } = await createTestDatabase();
+      const { port, close } = await startRuntimeWsTestServer();
+      let socket: WebSocket | undefined;
+      let replicas: Awaited<ReturnType<typeof socketOwnerTestReplicas>> | undefined;
+      try {
+        const fixture = await scaffoldTask(db, { withWorker: false });
+        await db.update(members).set({ role: "owner" }).where(eq(members.id, fixture.membershipId));
+        const { runtimeId, apiKey } = await createTestRuntime(db, {
+          accountId: fixture.accountId,
+        });
+        await db.update(agents).set({ runtimeId }).where(eq(agents.id, fixture.coordinator.id));
+        const connectionId = crypto.randomUUID();
+        const ws = new WebSocket(`ws://127.0.0.1:${String(port)}/ws/runtime`);
+        socket = ws;
+        await new Promise<void>((resolve, reject) => {
+          ws.once("open", resolve);
+          ws.once("error", reject);
+        });
+        ws.send(
+          JSON.stringify(
+            signalEnvelope({
+              type: "Handshake",
+              store: { encrypted: false, tokenKid: null },
+              connectionId,
+              runtimeId,
+              apiKey,
+              version: "test",
+              availableAdapters: [],
+              capabilities: [],
+            }),
+          ),
+        );
+        await ws.waitForAdmission();
+        const authority = runtimeConnections.authorityForRuntime(runtimeId);
+        if (!authority) throw new Error("Missing runtime session");
+        runtimeConnections.markRuntimeReady(runtimeId, connectionId, authority.activeConnectionSeq);
+        const received: number[] = [];
+        ws.on("message", (raw) => {
+          const text = Array.isArray(raw)
+            ? Buffer.concat(raw).toString("utf8")
+            : Buffer.isBuffer(raw)
+              ? raw.toString("utf8")
+              : Buffer.from(raw).toString("utf8");
+          const message = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(text));
+          if (!message.success || message.data.command.type !== "RemoveAgent") return;
+          received.push(message.data.command.agentId);
+          ws.send(
+            JSON.stringify({
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: message.data.commandId,
+              accepted: true,
+              result: { done: true },
+            }),
+          );
+        });
+        if (ownership === "remote") replicas = await socketOwnerTestReplicas(db, runtimeId);
+        const remote = replicas;
+        if (remote) {
+          await vi.waitFor(() => {
+            expect(remote.caller.remote(runtimeId)).toMatchObject({ connectionId, ready: true });
+          });
+        }
+        // The socket fixture shares connection maps with the caller in this process.
+        // Route the caller directly to its replica port instead of selecting that local socket.
+        const relay = remote
+          ? checkedSpyOn(runtimeConnections, "sendCommandWithAck").mockImplementation(
+              (
+                runtimeId,
+                message,
+                timeoutMs,
+                required,
+                authority,
+                beforeDispatch,
+                dispatchFence,
+                deadline,
+              ) => {
+                if (timeoutMs === undefined) throw new Error("Missing removal timeout");
+                return remote.caller.send({
+                  runtimeId,
+                  message,
+                  timeoutMs,
+                  authority,
+                  beforeDispatch,
+                  dispatchFence,
+                  deadline,
+                  requiredCapabilities:
+                    typeof required === "string" ? [required] : (required ?? []),
+                });
+              },
+            )
+          : null;
+        const closed = new Promise<void>((resolve) => {
+          ws.once("close", () => {
+            resolve();
+          });
+        });
+        // In the remote case the deleting replica cannot invalidate this socket locally.
+        const invalidate =
+          ownership === "remote"
+            ? vi
+                .spyOn(runtimeDeletion, "closeDeletedRuntimeSockets")
+                .mockImplementation(() => undefined)
+            : null;
+        try {
+          await expect(
+            getRepositoryRoot(db).automation.deletion.remove({
+              target: { kind: "account", accountId: fixture.accountId },
+              actorUserId: fixture.userId,
+              forceAbandonSlackCanvases: false,
+              forceAbandonSlackTokens: false,
+            }),
+          ).resolves.toEqual({ status: "deleted" });
+          expect(received).toEqual([fixture.coordinator.id]);
+          expect(await db.select().from(runtimes).where(eq(runtimes.id, runtimeId))).toEqual([]);
+          if (invalidate) {
+            expect(remote?.admitted).toHaveLength(1);
+            const [call] = invalidate.mock.calls;
+            expect(call?.[0][0]).toMatchObject({ id: runtimeId, activeConnectionId: connectionId });
+            expect(typeof call?.[0][0]?.activeConnectionSeq).toBe("number");
+            expect(ws.readyState).toBe(WebSocket.OPEN);
+            ws.ping();
+          }
+          await closed;
+          expect(ws.readyState).toBe(WebSocket.CLOSED);
+        } finally {
+          invalidate?.mockRestore();
+          relay?.mockRestore();
+        }
+      } finally {
+        await replicas?.close();
+        socket?.close();
         await close();
         await destroyTestDatabase(pglite);
       }

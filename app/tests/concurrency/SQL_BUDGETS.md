@@ -8,7 +8,7 @@ The product harness drives due jobs with explicit ticks and settles each job's p
 
 Document-chat `settled` uses transaction-BEGIN ownership at its lower boundary. A transaction whose BEGIN precedes that boundary contributes its post-boundary statements to `settledPriorTail`. Physical frame checkpoints and cumulative/total gates include every statement. The cold settled budget is 29 statements.
 
-On an N100 chat-mean failure, diagnostics print at most 15 lines of normalized SQL-family deltas with new-shape markers and SHA256 identifiers. `runtime-load-chat-families.json` provides the diagnostic reference decomposition of 1,355 statements across 30 chat operations; concurrent gates derive from `runtime-load-calibration.json`. The fake runtime answers ListWorktrees with a schema-validated empty terminal page, and the workload asserts that maintenance requests it. Inventory classification returns without candidate SQL for an empty page.
+On an N100 chat-mean failure, diagnostics print at most 15 lines of normalized SQL-family deltas with new-shape markers and SHA256 identifiers. `runtime-load-chat-families.json` provides the diagnostic reference decomposition of 1,355 statements across 30 chat operations; concurrent gates derive from `runtime-load-calibration.json`. The inventory responder sends a schema-validated empty terminal page; the workload verifies its maintenance request. An empty inventory page needs no candidate SQL.
 
 ## Current exit, first-start and acceptance measurements
 
@@ -26,15 +26,33 @@ An exact `AgentExited` receipt scans for dispatched stop effects under the journ
 
 First start extends its effect lease before sending `SpawnAgent`. The warm scaling sample costs 323/23/66 with either assignment claimant and with 0 or 100 unrelated owners. These totals count all SQL; the regression ceilings charge verified lock-control and admission statements separately.
 
-| Acceptance fixture, closed total                       | Cold         | Warm         |
-| ------------------------------------------------------ | ------------ | ------------ |
-| Terminal three sets, coordinator ACK first             | —            | 1154/97/318  |
-| Terminal three sets, coordinator exit first            | —            | 1160/97/318  |
-| Validator Accept, either validator recycle order       | 871/74/244   | 864/73/242   |
-| Validator Accept+Merge, either validator recycle order | 1337/110/336 | 1330/109/334 |
-| Goalie Accept with stop confirmation                   | 678/53/146   | 678/53/146   |
+### Durable removal in closed product flows
 
-These closed totals include the coordinator's exact exit scan. Accept+Merge also checks and extends the effect lease before the status probe and extends it before the merge mutation.
+The terminal writer commits one batched removal request for the task's agents. The harness drives the real service wakeup claim, pass and completion, and then drains the resulting publications and due work. The `service:agent-data-removal` label is reported as `removalService`, a subset of `teardown` and `total`. It includes the coordinator's review-dream hold and input dispatch when needed. The periodic inventory sweep is outside this measurement.
+
+| Closed fixture                                      | Cold total S/T/C      | Warm total S/T/C      | Due S/T/C  | Removal service S/T/C |
+| --------------------------------------------------- | --------------------- | --------------------- | ---------- | --------------------- |
+| Accept without a round                              | 246/21/52             | 239/20/50             | 51/9/18    | 75/7/22               |
+| Accept with a round, either validator recycle order | 783–791/67/206–207    | 776–784/66/204–205    | 263/30/74  | 288–296/25/101–102    |
+| Accept+Merge, either validator recycle order        | 1251–1259/103/298–299 | 1244–1252/102/296–297 | 472/47/103 | 293–301/25/106–107    |
+| Accept with three validator sets                    | —                     | 1041–1049/86/267–268  | 265/30/76  | 397–405/33/124–125    |
+| Goalie Accept with exit-first freeze                | 716/57/148            | 716/57/148            | 205/20/50  | 71/7/18               |
+| Cancel with one coordinator                         | —                     | 250/24/71             | 82/11/27   | 70/7/17               |
+
+A split in the publication group for concurrent removal acknowledgements accounts for eight statements and one checkout, with no additional transaction. Validator recycling retains its ACK/exit orders and exact receipt identity. The goalie confirms the child's freeze stop before the merge, then confirms the checkout removal after the close. Cancel holds the removal acknowledgement while asserting that the committed request and checkout remain visible and that no database connection is retained.
+
+The confirmation uses the already locked task and agent rows to release input claims. It also wakes waiting inbound replies and handoffs for the coordinator using their task-owner indexes; validator acknowledgements do not write those queues. A service pass that skips periodic inventory reads its sweep deadline once. Replays produce no removal command or new removal work; Cancel replay costs 7/0/7. The approve-plan frame includes a single removal lookup in a separate statement after the target agent lock so it sees a removal committed while the lock acquisition waited.
+
+The goalie's single-removal service pass breaks down as follows. Its independent freeze stop and exit are outside this subtotal.
+
+| Service phase | S/T/C   | Scope                                                                                           |
+| ------------- | ------- | ----------------------------------------------------------------------------------------------- |
+| Claim         | 11/2/2  | Ready wakeup probe and claim; runtime authority and service lease admission                     |
+| Send          | 14/1/7  | Due removal discovery, hold checks, and exact fenced socket write                               |
+| Confirm       | 31/2/2  | Delete exact removal, settle process and inputs, wake waiters and release the runtime slot      |
+| Publish       | 8/1/3   | Marker and card capture in the confirmation transaction, audience fetch and marker finalization |
+| Complete      | 7/1/4   | Empty removal poll, next deadlines, and fenced wakeup completion                                |
+| Total         | 71/7/18 | All recorded service SQL                                                                        |
 
 ## Baseline provenance
 
@@ -58,7 +76,7 @@ All four final warm flows have zero rollbacks and zero lazy publication groups. 
 
 ## Product before / after
 
-Warm successful requests; acceptance admission and accepted are not interchangeable. Full totals include separately measured due/teardown work. Ask/assign command-conflict cases are measured separately and excluded from this successful-row comparison.
+Warm successful requests from the C1b comparison; acceptance admission and accepted are not interchangeable. See the durable removal measurements above for closed flows. Full totals include separately measured due/teardown work. Ask/assign command-conflict cases are measured separately and excluded from this successful-row comparison.
 
 | flow            | C1b settled               | final settled S/T/C | C1b total                     | final total S/T/C | final due S/T/C |
 | --------------- | ------------------------- | ------------------- | ----------------------------- | ----------------- | --------------- |
@@ -171,18 +189,18 @@ Runnable demand N 1/N 50 is 309/23/71 and N 100 is 310/23/71; ten tasks/capacity
 
 Each job drains one item/batch to quiet, including its final empty poll. Run is the costliest batch; total is the complete drain.
 
-| job                                                               | C1c batch                  | final batch      | C1c total                  | final total      |
-| ----------------------------------------------------------------- | -------------------------- | ---------------- | -------------------------- | ---------------- |
-| retentionGroup1                                                   | 250 / 12 · 17              | 184 / 12 · 16    | 254 / 13 · 18              | 188 / 13 · 17    |
-| retentionGroup10                                                  | 3706 / 84 · 125            | 602 / 75 · 106   | 3710 / 85 · 126            | 606 / 76 · 107   |
-| retentionGroup50                                                  | extended fixture: see note | 2442 / 355 · 506 | extended fixture: see note | 2446 / 356 · 507 |
-| memoryGraphRefresh                                                | 53 / 6 · 15                | 27 / 4 · 10      | 60 / 7 · 17                | 34 / 5 · 12      |
-| memoryGraphRefreshBatch32                                         | extended fixture: see note | 224 / 53 · 60    | extended fixture: see note | 231 / 54 · 62    |
-| effectRuntimeAgentExit                                            | 36 / 4 · 19                | 16 / 1 · 3       | 38 / 4 · 21                | 17 / 1 · 4       |
-| agent_spawn_request (pending_input: queued input, no live socket) | 71 / 4 · 20                | 30 / 1 · 3       | 73 / 4 · 22                | 31 / 1 · 4       |
-| effectGoalResultReview                                            | 128 / 7 · 76               | 82 / 6 · 11      | 130 / 7 · 78               | 83 / 6 · 12      |
+| job                                                               | C1c batch                  | final batch   | C1c total                  | final total   |
+| ----------------------------------------------------------------- | -------------------------- | ------------- | -------------------------- | ------------- |
+| retentionGroup1                                                   | 250 / 12 · 17              | 150 / 4 · 5   | 254 / 13 · 18              | 154 / 5 · 6   |
+| retentionGroup10                                                  | 3706 / 84 · 125            | 223 / 4 · 5   | 3710 / 85 · 126            | 227 / 5 · 6   |
+| retentionGroup50                                                  | extended fixture: see note | 543 / 4 · 5   | extended fixture: see note | 547 / 5 · 6   |
+| memoryGraphRefresh                                                | 53 / 6 · 15                | 27 / 4 · 10   | 60 / 7 · 17                | 34 / 5 · 12   |
+| memoryGraphRefreshBatch32                                         | extended fixture: see note | 224 / 53 · 60 | extended fixture: see note | 231 / 54 · 62 |
+| effectRuntimeAgentExit                                            | 36 / 4 · 19                | 16 / 1 · 3    | 38 / 4 · 21                | 17 / 1 · 4    |
+| agent_spawn_request (pending_input: queued input, no live socket) | 71 / 4 · 20                | 30 / 1 · 3    | 73 / 4 · 22                | 31 / 1 · 4    |
+| effectGoalResultReview                                            | 128 / 7 · 76               | 82 / 6 · 11   | 130 / 7 · 78               | 83 / 6 · 12   |
 
-The graph32 fixture is 512 memories × 8 chunks in 16 clusters with one memory re-chunked in each of 8 clusters. Its per-statement reference writer measures 1,175/131 batch, 1,182/132 total; the refresh with writer-only dirty rows and a project scan for short chunks measures 224/53/60 batch, 231/54/62 total. Its two fresh-read batches add eight statements. Budget limits retain two statements of lease-renewal headroom. Its 8 dirty memories / 64 dirty chunks / 1,255 short chunks / 1,527 expanded sources / 48 batches are distinct from the one-dirty-memory fixture. The extended retention50 baseline is 66,070 statements; original C1c captures only 1/10 groups. Final retention50 is 2,446/356/507 total with exactly three full inspections; no claim is made that this is an original C1c 50-group row.
+The graph32 fixture is 512 memories × 8 chunks in 16 clusters with one memory re-chunked in each of 8 clusters. Its per-statement reference writer measures 1,175/131 batch, 1,182/132 total; the refresh with writer-only dirty rows and a project scan for short chunks measures 224/53/60 batch, 231/54/62 total. Its two fresh-read batches add eight statements. Budget limits retain two statements of lease-renewal headroom. Its 8 dirty memories / 64 dirty chunks / 1,255 short chunks / 1,527 expanded sources / 48 batches are distinct from the one-dirty-memory fixture. The extended retention50 baseline is 66,070 statements; original C1c captures only 1/10 groups. The retention fixtures require one component inspection and one set-based protected-upload delete, both in the transaction that deletes the task records. Their observed deletion transaction durations were 71, 82 and 147 ms for 1, 10 and 50 tasks respectively; these are measurements, not timeout budgets.
 
 ## N 100 workload, measurement boundaries and modes
 
@@ -336,16 +354,16 @@ Existing owner-specific prefixes (authority gates/runtime, Canvas/chat, goal-fir
 
 ### Every overlapping owner family
 
-| Path                                                                                            | Relevant lock order / disposition                                                                                                                                                                                         |
-| ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| receipt handler + card publication (`signals.ts`, `signals/lifecycle.ts`, `entity-mutation.ts`) | Exact authority/owner prefix → lifecycle/transcript/card allocation → fresh final card snapshot/preparation → late finalizer. Mutable final cursor/notification/agent fields are re-read, never taken from initial prefix |
-| chat (`task-orchestration.ts`, `engine/delivery.ts`)                                            | Existing Canvas/task/agent/input owners and card capture; due work precedes project card counter; root precommit capture completes before late finalization. No receipt-retention writer                                  |
-| task settlement (`task-state/entity-mutation.ts`, terminal/lifecycle seams)                     | Existing goal-first task/state/agent prefix and card counter; no receipt-retention writer outside receipt owner transaction                                                                                               |
-| task-data retention (`engine/retention/task-data-retention.ts`, task-retention-gate/group)      | Project SHARE → ordered retention task component → states, provider receipts/merge/outbox as applicable → cleanup. No runtime receipt-retention counter access; active tasks decline after locked inspection              |
-| conversation retention (`engine/retention/conversation-retention.ts`)                           | Project SHARE → cancellation owner prefix → task lease → state/episode → guarded terminal command/card capture. No runtime receipt-retention counter access                                                               |
-| routing/outbound/memory-stage retention                                                         | Own domain rows/leases; no runtime receipt-retention counter access                                                                                                                                                       |
-| scheduler wakeup (`scheduler/wakeups.ts`, `dispatch-collection.ts`)                             | Claim has its independent transaction; final lease check flushes/seals demand after due work and any finalizers. Queuing receipt finalization after sealing throws. No wakeup-then-retention acquisition                  |
-| delivery claim (`engine/delivery.ts`, runtime-spawn effect)                                     | Fresh task/state/agent/input/effect owner locks in claim transaction, claim committed before wire; final socket fence remains independent. No receipt-retention access                                                    |
+| Path                                                                                            | Relevant lock order / disposition                                                                                                                                                                                               |
+| ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| receipt handler + card publication (`signals.ts`, `signals/lifecycle.ts`, `entity-mutation.ts`) | Exact authority/owner prefix → lifecycle/transcript/card allocation → fresh final card snapshot/preparation → late finalizer. Mutable final cursor/notification/agent fields are re-read, never taken from initial prefix       |
+| chat (`task-orchestration.ts`, `engine/delivery.ts`)                                            | Existing Canvas/task/agent/input owners and card capture; due work precedes project card counter; root precommit capture completes before late finalization. No receipt-retention writer                                        |
+| task settlement (`task-state/entity-mutation.ts`, terminal/lifecycle seams)                     | Existing goal-first task/state/agent prefix and card counter; no receipt-retention writer outside receipt owner transaction                                                                                                     |
+| task-data retention (`engine/retention/task-data-retention.ts`, task-retention-gate/group)      | Project KEY SHARE and Canvas/handoff prefix → ordered task component upgraded to FOR UPDATE → unconditional NOWAIT fences on dependent rows → fresh eligibility reads and deletion. No runtime receipt-retention counter access |
+| conversation retention (`engine/retention/conversation-retention.ts`)                           | Project SHARE → cancellation owner prefix → task lease → state/episode → guarded terminal command/card capture. No runtime receipt-retention counter access                                                                     |
+| routing/outbound/memory-stage retention                                                         | Own domain rows/leases; no runtime receipt-retention counter access                                                                                                                                                             |
+| scheduler wakeup (`scheduler/wakeups.ts`, `dispatch-collection.ts`)                             | Claim has its independent transaction; final lease check flushes/seals demand after due work and any finalizers. Queuing receipt finalization after sealing throws. No wakeup-then-retention acquisition                        |
+| delivery claim (`engine/delivery.ts`, runtime-spawn effect)                                     | Fresh task/state/agent/input/effect owner locks in claim transaction, claim committed before wire; final socket fence remains independent. No receipt-retention access                                                          |
 
 ### Receipt owner task lock mode
 

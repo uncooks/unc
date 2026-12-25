@@ -2,23 +2,16 @@ import * as userSignals from "@/server/engine/user-signals";
 /** Optional host capabilities and toolchain retention. */
 import { eq, sql } from "drizzle-orm";
 import { agents, projects, runtimes, type AgentExecutionRepo } from "@/server/db/schema";
-import {
-  readToolchainsConfiguration,
-  sendConfigureToolchains,
-} from "@/server/runtime/toolchains-sync";
+import { readToolchainsConfiguration } from "@/server/runtime/toolchains-sync";
 import { scaffoldTask } from "../helpers/fixtures";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { trace } from "@opentelemetry/api";
 import { completeTestHandshake as handleHandshakeSignal } from "../helpers/runtime-admission";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
-import {
-  markRuntimeReady,
-  registerStubRuntimeSocket,
-  resetRuntimeConnectionsForTests,
-  stubRuntimeSocketForTests,
-} from "@/server/runtime/connection";
+import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
 import type { RuntimeSignalContext } from "@/server/runtime/connection";
+import { TOOLCHAINS_RETENTION_KEYS_MAX } from "@/lib/runtime-toolchains";
 import { TOOLCHAINS_CAPABILITY } from "@/server/runtime/protocol";
 import { TEST_CONNECTION_ID, testSignalContext } from "../helpers/runtime-signal";
 
@@ -85,7 +78,7 @@ describe("toolchain worktree retention scope", () => {
     repositoryId: "7",
   } as const;
 
-  it("uses Git agent ownership, snapshot URLs and conservative aggregation", async () => {
+  it("uses execution projects and aggregates their repository records conservatively", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { runtimeId } = await createTestRuntime(db, {
@@ -147,7 +140,7 @@ describe("toolchain worktree retention scope", () => {
       const host = await seed("https://github.com/org/host", 90);
       await db
         .update(agents)
-        .set({ executionRepo: snap })
+        .set({ executionRepo: snap, executionProjectId: linked.projectId })
         .where(eq(agents.id, host.coordinator.id));
       const scratch = await seed("https://github.com/org/scratch", 10);
       await db
@@ -158,70 +151,45 @@ describe("toolchain worktree retention scope", () => {
         .where(eq(agents.id, scratch.coordinator.id));
 
       expect((await readToolchainsConfiguration(db, runtimeId)).repoRetentionDays).toEqual([
-        { repoUrl: "https://github.com/org/captured.git", verifiedOwner, days: 7 },
         { repoUrl: "https://github.com/org/conservative", verifiedOwner, days: null },
         { repoUrl: "https://github.com/org/max", verifiedOwner, days: 45 },
         { repoUrl: "https://github.com/org/scoped", verifiedOwner, days: 7 },
+        { repoUrl: "https://github.com/org/scratch", verifiedOwner, days: 10 },
       ]);
     } finally {
       await destroyTestDatabase(pglite);
     }
   });
 
-  it.each(["missing owner", "scope exceeds the key cap"])(
-    "does not send or retry when %s",
-    async (failure) => {
-      const { db, pglite } = await createTestDatabase();
-      const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-      try {
-        const { runtimeId } = await createTestRuntime(db, {
-          accountId: crypto.randomUUID(),
-        });
-        const task = await scaffoldTask(db, { withWorker: false });
-        const authority = registerStubRuntimeSocket(runtimeId, [TOOLCHAINS_CAPABILITY]);
-        markRuntimeReady(runtimeId, authority.connectionId, authority.activeConnectionSeq);
-        const socket = stubRuntimeSocketForTests(runtimeId);
-        if (!socket) throw new Error("stub runtime socket missing");
-        const send = vi.spyOn(socket, "send");
-        if (failure === "missing owner") {
-          await db
-            .update(agents)
-            .set({
-              runtimeId,
-              executionRepo: {
-                kind: "git",
-                projectId: task.projectId,
-                repoUrl: "https://github.com/org/unverified",
-                gitProvider: "github",
-                defaultBranch: "main",
-                readOnly: false,
-              },
-            })
-            .where(eq(agents.id, task.coordinator.id));
-        } else {
-          await db.execute(sql`
-        insert into agents (task_id, role_id, runtime_id, state, agent_config, worktree_path,
-                            branch_name, wire_name, instance_index, execution_repo)
-        select task_id, role_id, ${runtimeId}, 'unknown', agent_config, '', '', 'repo-' || n, n + 1,
-               jsonb_build_object('kind', 'git', 'projectId', ${task.projectId}::text,
-                                  'gitProvider', 'github', 'defaultBranch', 'main',
-                                  'readOnly', false,
-                                  'verifiedOwner', ${JSON.stringify(verifiedOwner)}::jsonb,
-                                  'effectiveRepoUrl', 'https://github.com/org/repo-' || n,
-                                  'repoUrl', 'https://github.com/org/repo-' || n)
-        from agents cross join generate_series(1, 16385) as n
-        where id = ${task.coordinator.id}
-        `);
-        }
-        const sleep = vi.fn(() => Promise.reject(new Error("unexpected retry")));
-        await sendConfigureToolchains(runtimeId, authority, { db, sleep });
-        expect(error).toHaveBeenCalled();
-        expect(send).not.toHaveBeenCalled();
-        expect(sleep).not.toHaveBeenCalled();
-      } finally {
-        resetRuntimeConnectionsForTests();
-        await destroyTestDatabase(pglite);
-      }
-    },
-  );
+  it("omits policies above the wire cap and marks the scope incomplete", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const task = await scaffoldTask(db, { withWorker: false, repository: false });
+      const { runtimeId } = await createTestRuntime(db, { accountId: task.accountId });
+      await db
+        .update(agents)
+        .set({
+          runtimeId,
+          executionRepo: { kind: "scratch", projectId: task.projectId, readOnly: false },
+        })
+        .where(eq(agents.id, task.coordinator.id));
+      await db.execute(sql`
+        insert into project_git_remotes
+          (id, account_id, project_id, name, repo_url, repo_url_key, default_branch,
+           git_provider, origin, forge_repo_id, state)
+        select gen_random_uuid()::text, ${task.accountId}, ${task.projectId}, 'repo-' || n,
+               'https://github.com/org/repo-' || n, 'github.com/org/repo-' || n, 'main',
+               'github', 'https://github.com', n::text, 'attached'
+        from generate_series(1, ${TOOLCHAINS_RETENTION_KEYS_MAX + 1}::int) as n
+      `);
+      const warn = vi.mocked(console.warn);
+      const config = await readToolchainsConfiguration(db, runtimeId);
+      expect(config.retentionComplete).toBe(false);
+      expect(config.repoRetentionDays).toHaveLength(TOOLCHAINS_RETENTION_KEYS_MAX);
+      expect(warn).toHaveBeenCalledOnce();
+      expect(warn.mock.calls[0]?.[1]).toMatchObject({ excessRemotes: { count: 1 } });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
 });

@@ -274,7 +274,6 @@ async fn engine_pty_agent_is_confined() {
         .handle_command(EngineCommand::StopAgent {
             agent_id: AgentId::new("sbx-pty"),
             reason: None,
-            keep_worktree: false,
             expected_execution_generation: None,
             expected_spawn_incarnation_id: None,
         })
@@ -354,7 +353,6 @@ async fn proxy(origin: &str, agent: &str, session: &str) -> McpProxy {
         agent_id: AgentId::new(agent),
         agent_root: None,
         materialization: None,
-        created_agent_root: false,
         repository_flush: None,
     })
     .await
@@ -787,6 +785,7 @@ async fn toolchain_hook_runs_in_the_tool_domain() {
                 version: "1.7.1".into(),
             }],
             repo_retention_days: Default::default(),
+            retention_complete: true,
         })
         .await
         .unwrap()

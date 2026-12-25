@@ -1,3 +1,6 @@
+import { FOLLOWUP_REMOVAL_WAIT_CODE } from "@/server/engine/agent-data-removal-state";
+import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { repositoryDeletionProcedures } from "../helpers/repository-procedures";
 import { hasRuntimeDueWork } from "@/server/runtime/idle";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
@@ -121,7 +124,6 @@ import {
   deferredPostCommitWork,
   type DeferredPostCommitWork,
 } from "@/server/task-state/effects/deferred-dispatch";
-import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import { runGuardedTerminalCommand } from "@/server/task-state/terminal-writers";
 import {
   terminallyRemovePendingInput,
@@ -208,7 +210,7 @@ import {
   stubFakeGithubAppEnv,
 } from "../helpers/fake-github-app";
 import { installTriggerGate } from "../helpers/postgres-lock-probes";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { confirmTestAgentDataRemoval, createTestRuntime } from "../helpers/runtime-fixtures";
 import {
   testSignalContext,
   identifiedRuntimeSignal,
@@ -630,8 +632,8 @@ describePostgres("remote webhook transport", () => {
             (launches && command.type === "SpawnAgent") ||
             command.type === "SendInput" ||
             command.type === "StopAgent" ||
-            command.type === "RemoveWorktree" ||
-            command.type === "PurgeAgentSession"
+            command.type === "RemoveCheckout" ||
+            command.type === "RemoveAgent"
           ) {
             if (command.type === "SpawnAgent")
               launches?.push({ command, commandId, runtimeId: host.runtimeId });
@@ -2087,11 +2089,30 @@ describePostgres("remote webhook transport", () => {
         );
         expect(await remove()).toEqual({ status: "deleting" });
         for (const remoteId of ["rb", "rc"]) await detachHook(remoteId);
+        const child = { kind: "project" as const, accountId, projectId: id };
+        const childJob = createRepositoryRoot(first.db).automation.jobs.deletion;
+        await first.query(
+          "update hard_deletion_requests set due_at=to_timestamp(1),retry_not_before=null where id=$1",
+          [id],
+        );
+        expect(await childJob.claim(first.db, { limit: 1, target: child })).toHaveLength(1);
         const take = () =>
           repositoryDeletionProcedures(first.db)
             .account.createCaller(browserContext())
             .delete({ accountId });
         expect(await take()).toEqual({ status: "deleting" });
+        expect(
+          await first.query(
+            "select due_at from hard_deletion_requests where kind='project' and id=$1",
+            [id],
+          ),
+        ).toEqual([{ due_at: null }]);
+        // An expired child claim and a late scheduler wake cannot retake deletion from the account.
+        await first.query(
+          "update hard_deletion_requests set claim_until=to_timestamp(1),due_at=to_timestamp(1),retry_not_before=null where id=$1",
+          [id],
+        );
+        expect(await childJob.claim(first.db, { limit: 1, target: child })).toEqual([]);
         await first.query(
           "update integration_outbox set provider_dispatch_lease_until=null,reconcile_retry_after=null; update hard_deletion_requests set due_at=to_timestamp(1),retry_not_before=null",
         );
@@ -4821,7 +4842,6 @@ describePostgres("remote webhook transport", () => {
               },
             }),
           );
-          await finishClose(taskId);
         };
 
         await first.db
@@ -4835,7 +4855,67 @@ describePostgres("remote webhook transport", () => {
         const text = "@unc implement this follow-up";
         const payload = prComment(702, text);
         expect((await signedDirect(b, "resolver-follow", payload)).status).toBe(200);
+        const [incoming] = (await deliveries()).filter((d) => !d.decision);
+        const startedAt = await dueWorkTime(first.db);
+        await first.db
+          .update(integrationInboxDeliveries)
+          .set({
+            retryFirstFailedAt: startedAt,
+            retryAttempts: 1,
+            retryLastError: "lease_expired",
+          })
+          .where(eq(integrationInboxDeliveries.id, must(incoming, "staged follow-up").id));
         await deferredPostCommitWork.run([], () => processPending());
+        const deferred = must(
+          (await deliveries()).find((d) => !d.decision),
+          "deferred reply",
+        );
+        expect(deferred).toMatchObject({
+          status: "pending",
+          retryAttempts: 0,
+          retryFirstFailedAt: null,
+          retryLastError: null,
+          claimToken: null,
+        });
+        expect(deferred.routingTrace.at(-1)).toMatchObject({
+          step: "deferred",
+          reason: FOLLOWUP_REMOVAL_WAIT_CODE,
+        });
+        expect(await first.db.$count(taskInputMailbox)).toBe(0);
+        expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+
+        const { createStagedForgeDeliveryJob } =
+          await import("@/server/integrations/routing/processor");
+        const job = createStagedForgeDeliveryJob(first.db);
+        const later = new Date(startedAt.getTime() + RETRY_GIVE_UP_MS + 1);
+        await runTasklessExpiry(first.db, { now: later, tables: ["integration_inbox"] });
+        const [waiting] = await job.claim(first.db, { limit: 1, now: later });
+        expect(waiting?.id).toBe(deferred.id);
+        await executeMachine(job, must(waiting, "late staged claim"));
+        const polled = must(
+          (await deliveries()).find((d) => d.id === deferred.id),
+          "staged wait",
+        );
+        expect(polled).toMatchObject({
+          status: "pending",
+          retryFirstFailedAt: null,
+          retryGaveUpAt: null,
+          taskId: null,
+        });
+        await finishClose(taskId);
+        const ready = must(
+          (await deliveries()).find((d) => d.id === deferred.id),
+          "ready reply",
+        );
+        expect(must(ready.dueAt, "wake").getTime()).toBeLessThan(
+          must(polled.dueAt, "poll").getTime(),
+        );
+        const [claim] = await job.claim(first.db, {
+          limit: 1,
+          now: must(ready.dueAt, "scheduled recheck"),
+        });
+        expect(claim?.id).toBe(deferred.id);
+        await deferredPostCommitWork.run([], () => executeMachine(job, must(claim, "reply claim")));
         expect(await first.db.$count(taskInputMailbox), await reportDeliveries()).toBe(1);
         await assertPinnedPrFollowUp(taskId, revisionId, text);
         expect(await first.db.$count(taskChannels)).toBe(0);
@@ -5961,9 +6041,10 @@ describePostgres("remote webhook transport", () => {
         await attempt("initial hold");
         const hold = await state();
         expect(hold.status).toBe("awaiting_identity");
-        await first.query("update integration_inbox_deliveries set due_at=now() where id=$1", [
-          hold.id,
-        ]);
+        await first.query(
+          "update integration_inbox_deliveries set due_at=now()-interval '1 second' where id=$1",
+          [hold.id],
+        );
         if (midsize) await first.query("analyze integration_outbox");
         await attempt("unlinked retry");
         expect((await state()).identityExpiresAt).toEqual(hold.identityExpiresAt);
@@ -6020,7 +6101,7 @@ describePostgres("remote webhook transport", () => {
         // The inherited lease still evaluates due foreign rows. Keep this
         // cost separate from discovery over the same unrelated history.
         await first.query(
-          "update integration_inbox_deliveries set status='pending', due_at=now() where id<>$1",
+          "update integration_inbox_deliveries set status='pending', due_at=now()-interval '1 second' where id<>$1",
           [hold.id],
         );
         await first.query("analyze integration_inbox_deliveries");
@@ -6846,30 +6927,11 @@ describePostgres("remote webhook transport", () => {
       exerciseDrain("github", "maintainer"));
 
     async function finishClose(taskId: string) {
-      const agent = must((await first.db.select().from(agents))[0], "coordinator");
-      await first.db.transaction((tx) =>
-        appendAndProjectAgentLifecycle(tx, {
-          taskId,
-          agentId: agent.id,
-          previousLifecycleEventId: agent.lastLifecycleEventId,
-          dedupeKey: "close-exit:" + taskId + ":" + agent.executionGeneration,
-          source: "runtime",
-          payload: {
-            type: "AgentLifecycleExited",
-            agentId: agent.id,
-            runtimeId,
-            executionGeneration: agent.executionGeneration,
-            spawnIncarnationId: agent.turnIncarnationId,
-            exitCode: 0,
-            signal: null,
-            reason: "stopped",
-          },
-        }),
-      );
-      await first.db
-        .update(taskEffects)
-        .set({ state: "succeeded" })
-        .where(eq(taskEffects.taskId, taskId));
+      const [agent] = await first.db
+        .select({ id: agents.id })
+        .from(agents)
+        .where(and(eq(agents.taskId, taskId), eq(agents.wireName, "coordinator")));
+      await confirmTestAgentDataRemoval(first.db, runtimeId, must(agent, "coordinator").id);
     }
 
     async function drainStagedHead() {
@@ -7856,7 +7918,6 @@ describePostgres("remote webhook transport", () => {
           const owed = mode === "scalarEditBeforeClose" ? await editReply(pending) : pending;
           const slackId = must(owed.integrationDeliveryId, "Slack input");
           await close();
-          await finishClose(task.id);
           expect(await first.db.$count(pendingAgentInputs)).toBe(0);
           expect(await first.db.$count(taskInputMailbox)).toBe(0);
           const lookup = async (id: string) =>
@@ -7864,23 +7925,45 @@ describePostgres("remote webhook transport", () => {
               (await deliveries()).find((x) => x.id === id),
               "delivery",
             );
-          expect((await lookup(slackId)).status).toBe("pending");
+          expect(await lookup(slackId)).toMatchObject({
+            status: "pending",
+            decision: null,
+            retryAttempts: 0,
+            retryFirstFailedAt: null,
+            retryLastError: null,
+          });
           expect((await lookup(slackId)).inputRearmedAt).toBeInstanceOf(Date);
           const refuseCorrection = mode === "scalarCorrectionRefuse";
 
           if (refuseCorrection) {
             const { reopenCompletedTaskForAgent } = await import("@/server/engine/review");
-            const [closed] = await first.db.select().from(agents).where(eq(agents.id, agentId));
-            await deferredPendingInputTargets.run(new Set(), () =>
-              deferredPostCommitWork.run([], () =>
-                reopenCompletedTaskForAgent(first.db, task.id, must(closed, "closed agent"), {
-                  source: "user",
-                  userId,
-                }),
-              ),
-            );
+            const reopen = async () => {
+              const [closed] = await first.db.select().from(agents).where(eq(agents.id, agentId));
+              return deferredPendingInputTargets.run(new Set(), () =>
+                deferredPostCommitWork.run([], () =>
+                  reopenCompletedTaskForAgent(first.db, task.id, must(closed, "closed agent"), {
+                    source: "user",
+                    userId,
+                  }),
+                ),
+              );
+            };
+            const blocked = await reopen();
+            expect(blocked).toMatchObject({
+              outcome: "blocked_pending_disposition",
+              reopened: false,
+            });
+            if (blocked.outcome !== "blocked_pending_disposition")
+              throw new Error("Expected a removal wait");
+            expect(blocked.removalWait?.until).toBeInstanceOf(Date);
+            expect((await lookup(slackId)).retryAttempts).toBe(0);
+            await finishClose(task.id);
+            expect(await reopen()).toMatchObject({ outcome: "reopened", reopened: true });
             await post(356, prefix + "owner correction", true, true);
-          } else await post(357, "first");
+          } else {
+            await finishClose(task.id);
+            await post(357, "first");
+          }
           const frozen = must(
             (await deliveries()).find((x) => x.id !== slackId && !x.decision),
             await reportDeliveries(),
@@ -10868,117 +10951,77 @@ describePostgres("remote webhook transport", () => {
         .where(eq(projectGitRemotes.id, remoteId));
     }
 
-    it("fences workspace pending at the physical send", async () => {
-      const { scaffoldTask } = await import("../helpers/fixtures");
-      const commands = await import("@/server/runtime/commands");
-      const invalidation = await import("@/server/engine/agent-execution-repo");
-      await disconnectRuntime();
-      const host = await scaffoldTask(first.db, {
-        accountId,
-        userId,
-        withWorker: false,
-        withRuntime: { coordinatorRuntimeId: runtimeId },
-      });
-      const id = "linked";
-      await first.db.insert(projects).values({ id, accountId, slug: id });
-      await first.db
-        .update(agents)
-        .set({
-          turnIncarnationId: randomUUID(),
-          executionGeneration: 3,
-          executionProjectId: id,
-          executionRepo: {
-            kind: "git",
-            gitProvider: "github",
-            repoUrl: "https://github.com/o/r",
-            defaultBranch: "main",
-            projectId: id,
-            readOnly: true,
-          },
-          worktreePath: "/workspace",
-        })
-        .where(eq(agents.id, host.coordinator.id))
-        .returning();
-      const project = repositoryDeletionProcedures(first.db).project.createCaller(browserContext());
-      const remove = () => project.deleteForAccount({ accountId, id });
-      const account = repositoryDeletionProcedures(second.db).account.createCaller({
-        ...browserContext(),
-        db: second.db,
-      });
-      const frames = () =>
-        runtimeCommands.filter((x) =>
-          ["StopAgent", "RemoveWorktree", "PurgeAgentSession"].includes(x),
-        );
-
-      expect(await remove()).toEqual({ status: "deleting" });
-      expect(
-        await first.query("select state from task_effects where effect_kind='runtime_stop'"),
-      ).toEqual([{ state: "pending" }]);
-      await first.query(
-        "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
-      );
-      await reconnect();
-
-      const at = "StopAgent";
-      const send = commands.sendRuntimeCommand;
-      let tookOver = false;
-      using spy = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(
-        async (...args) => {
-          if (args[1].type === at && !tookOver) {
-            tookOver = true;
-            expect(await account.delete({ accountId })).toEqual({ status: "deleting" });
-          }
-          return send(...args);
-        },
-      );
-      expect(await remove()).toEqual({ status: "deleting" });
-      expect(tookOver).toBe(true);
-      expect(spy).toHaveBeenCalled();
-
-      expect(frames()).toEqual([]);
-      {
-        const [current] = await first.db
-          .select()
-          .from(agents)
+    it.each(["live", "unconfirmed"] as const)(
+      "commits project deletion without a removal ACK from a connected runtime (%s)",
+      async (kind) => {
+        const { scaffoldTask } = await import("../helpers/fixtures");
+        const host = await scaffoldTask(first.db, {
+          accountId,
+          userId,
+          withWorker: false,
+          withRuntime: { coordinatorRuntimeId: runtimeId },
+        });
+        const id = "linked";
+        await first.db.insert(projects).values({ id, accountId, slug: id });
+        await first.db
+          .update(agents)
+          .set({
+            ...(kind === "live"
+              ? { state: "working", pid: 4242 }
+              : { state: "unknown", pid: null, processUnconfirmedAt: now() }),
+            turnIncarnationId: randomUUID(),
+            executionGeneration: 3,
+            executionProjectId: id,
+            executionRepo: {
+              kind: "git",
+              gitProvider: "github",
+              repoUrl: "https://github.com/o/r",
+              defaultBranch: "main",
+              projectId: id,
+              readOnly: true,
+            },
+            worktreePath: "/workspace",
+          })
           .where(eq(agents.id, host.coordinator.id));
-        await invalidation.ensureExecutionInvalidationTeardown(
-          first.db,
-          must(current, "linked execution"),
+
+        const project = repositoryDeletionProcedures(first.db).project.createCaller(
+          browserContext(),
         );
-        expect(frames()).toEqual([]);
-      }
-      expect(
-        await first.query("select due_at from hard_deletion_requests where kind='project'"),
-      ).toEqual([{ due_at: null }]);
-      await first.query(
-        "update hard_deletion_requests set claim_until=to_timestamp(1) where kind='project'",
-      );
-      await first.query(
-        "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1) where kind='account'",
-      );
-      // A late child wake must not race the account that supersedes it.
-      await first.query(
-        "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1) where kind='project'",
-      );
-      const job = createRepositoryRoot(first.db).automation.jobs.deletion;
-      expect(
-        await job.claim(first.db, {
-          limit: 1,
-          target: { kind: "project", accountId, projectId: id },
-        }),
-      ).toEqual([]);
-      const result = await account.delete({ accountId });
-      expect(
-        result,
-        JSON.stringify({
-          frames: frames(),
-          effects: await first.query(
-            "select state,last_error from task_effects where effect_kind='runtime_stop'",
+        expect(await project.deleteForAccount({ accountId, id })).toEqual({ status: "deleted" });
+
+        expect(await second.db.$count(projects, eq(projects.id, id))).toBe(0);
+        expect(await second.db.$count(tasks, eq(tasks.id, host.taskId))).toBe(1);
+        expect(
+          await second.db.select().from(agents).where(eq(agents.id, host.coordinator.id)),
+        ).toMatchObject([
+          { errorType: "execution_repo_invalidated", executionGeneration: 4, pid: null },
+        ]);
+        expect(
+          await second.query(
+            "select agent_id,runtime_id,scope,attempted_at from agent_data_removals where agent_id=$1",
+            [host.coordinator.id],
           ),
-        }),
-      ).toEqual({ status: "deleted" });
-      expect(frames()).toContain("PurgeAgentSession");
-    });
+        ).toEqual([
+          {
+            agent_id: host.coordinator.id,
+            runtime_id: runtimeId,
+            scope: "agent",
+            attempted_at: null,
+          },
+        ]);
+        expect(
+          await second.query(
+            "select id from task_effects where agent_id=$1 and effect_kind='runtime_stop'",
+            [String(host.coordinator.id)],
+          ),
+        ).toEqual([]);
+        expect(
+          runtimeCommands.filter((type) =>
+            ["StopAgent", "RemoveCheckout", "RemoveAgent"].includes(type),
+          ),
+        ).toEqual([]);
+      },
+    );
 
     async function removeUnhooked({ target: { projectId, remoteId } }: Remote) {
       await detachHook(remoteId);

@@ -124,7 +124,7 @@ function agentStateChangedWorkingMessage(
 
 interface CapturedCommand {
   commandId: string;
-  command: { type: string; agentId?: string; text?: string; deliveryAttemptId?: string };
+  command: { type: string; agentId?: string | number; text?: string; deliveryAttemptId?: string };
 }
 
 async function connectAndHandshake(

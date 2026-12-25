@@ -98,6 +98,7 @@ export async function projectLoopEvents(
     const prepared = delivery.preparedOccurrence;
     result.push({
       ...delivery,
+      failureOwnerTaskId: null,
       retryLastError: delivery.retryLastError && publicRoutingRetryReason(delivery.retryLastError),
       routingTrace: delivery.routingTrace.map((entry) => ({
         ...entry,

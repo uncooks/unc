@@ -26,6 +26,7 @@ pub mod opencode_models;
 mod opencode_protocol;
 mod opencode_reset;
 mod opencode_sse;
+pub mod provider_server;
 pub mod tailer_worker;
 pub mod wait_observer;
 

@@ -1,3 +1,6 @@
+import { FOLLOWUP_REMOVAL_WAIT_CODE } from "@/server/engine/agent-data-removal-state";
+import { setInboxRetentionOwner, waitsForRemoval } from "./delivery-owner";
+import { lockedFollowupRemovalRetryAt } from "@/server/engine/agent-data-removal";
 import { isStagedForgeDelivery, routingDeliveryLaneSql } from "./delivery-lane";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { jsonValueSchema } from "@/lib/json-value";
@@ -389,6 +392,7 @@ export async function routeDecisionGroup(
         .update(integrationInboxDeliveries)
         .set({
           status: "awaiting_decision",
+          ...(waitsForRemoval(live) ? { failureOwnerTaskId: null } : {}),
           decision: "awaiting_decision",
           decisionKey: key,
           decisionGroupId: root.id,
@@ -431,6 +435,7 @@ export async function routeDecisionGroup(
         .update(integrationInboxDeliveries)
         .set({
           status: "awaiting_decision",
+          ...(waitsForRemoval(live) ? { failureOwnerTaskId: null } : {}),
           decision: "awaiting_decision",
           decisionKey: key,
           decisionGeneration: 1,
@@ -447,6 +452,7 @@ export async function routeDecisionGroup(
       if (!root) throw new RoutingRetry("decision_missing");
       await notify(tx, root, inbox, choices.length ? "held" : "selected");
     }
+    if (waitsForRemoval(live)) await setInboxRetentionOwner(tx, live.inboxId, live.taskId);
     wakeDueWorkJobs(["integration-decision-group"]);
     await wakeNextIntake(tx, live);
     if (live.receiptId)
@@ -522,6 +528,16 @@ class DecisionGroupReopen extends Error {
     readonly profile: OwnerRoutingProfile,
   ) {
     super("decision_owner_reopen");
+  }
+}
+
+class DecisionGroupRemovalWait extends Error {
+  constructor(
+    readonly taskId: string,
+    readonly memberId: string,
+    readonly memberToken: string,
+  ) {
+    super(FOLLOWUP_REMOVAL_WAIT_CODE);
   }
 }
 
@@ -1131,12 +1147,17 @@ async function drainClaimedDecisionGroup(db: AppDb, claimed: InboxDelivery): Pro
     try {
       const opts = { ...options, source: "system" as const, userId: profile.task.createdBy };
       const blocked = hasConversationRetention(profile.task)
-        ? await reopenConversationalTaskForAgent(db, profile.task.id, agent, opts).then(
-            (value) => !value.reopened && !value.respawned,
-          )
-        : await reopenCompletedTaskForAgent(db, profile.task.id, agent, opts).then(
-            (value) => value.outcome === "blocked_pending_disposition",
-          );
+        ? await reopenConversationalTaskForAgent(db, profile.task.id, agent, opts).then((value) => {
+            if (value.removalWait)
+              throw new DecisionGroupRemovalWait(profile.task.id, context.delivery.id, token);
+            return !value.reopened && !value.respawned;
+          })
+        : await reopenCompletedTaskForAgent(db, profile.task.id, agent, opts).then((value) => {
+            if (value.outcome !== "blocked_pending_disposition") return false;
+            if (value.removalWait)
+              throw new DecisionGroupRemovalWait(profile.task.id, context.delivery.id, token);
+            return true;
+          });
       if (blocked) throw new RoutingDeferred("blocked_pending_disposition");
     } catch (error) {
       if (error instanceof Error && isRuntimeOfflineError(error))
@@ -1212,6 +1233,45 @@ export function createDecisionGroupJob(db: AppDb): DueWorkJob<InboxDelivery> {
           );
           return { retryable: "decision_deferred" };
         }
+        if (error instanceof DecisionGroupRemovalWait)
+          return {
+            next: null,
+            fenceExternal: async (tx) => {
+              if (!row.decisionKey || !row.decisionClaimToken)
+                throw new RoutingRetry("decision_lease_lost");
+              await lockDecisionGroup(tx, row.decisionKey);
+              const next = await lockedFollowupRemovalRetryAt(tx, error.taskId, false);
+              const members = await lockDecisionMembers(tx, row);
+              const root = members.find((member) => member.id === row.id);
+              const member = members.find((member) => member.id === error.memberId);
+              const now = await dueWorkTime(tx);
+              if (
+                !root ||
+                member?.claimToken !== error.memberToken ||
+                !member.claimUntil ||
+                member.claimUntil <= now ||
+                member.status === "settled"
+              )
+                throw new RoutingRetry("decision_group_changed");
+              assertDecisionGroupLease(root, row.decisionClaimToken, now);
+              await setInboxRetentionOwner(tx, member.inboxId, error.taskId);
+              await tx
+                .update(integrationInboxDeliveries)
+                .set({
+                  claimToken: null,
+                  claimUntil: null,
+                  routingTrace: [
+                    ...member.routingTrace.slice(-63),
+                    {
+                      step: "deferred",
+                      reason: FOLLOWUP_REMOVAL_WAIT_CODE,
+                    },
+                  ],
+                })
+                .where(eq(integrationInboxDeliveries.id, member.id));
+              return { next };
+            },
+          };
         if (
           error instanceof RoutingDeferred ||
           error instanceof RoutingRetry ||

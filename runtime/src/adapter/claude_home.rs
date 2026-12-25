@@ -24,8 +24,7 @@ use super::claude_jsonl::{account_home, claude_config_dir};
 const CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
 const CUSTOM_OAUTH_ENV: &str = "CLAUDE_CODE_CUSTOM_OAUTH_URL";
 
-/// The `CLAUDE_CONFIG_DIR` a Claude child runs with: the one its spawn env
-/// sets, else the runtime's own value, else the platform default.
+/// The `CLAUDE_CONFIG_DIR` a Claude child runs with.
 ///
 /// On Linux the default is `$HOME/.claude`, because the sandbox closes HOME
 /// to Claude's temp-file rename. macOS has no such sandbox and leaves the
@@ -33,6 +32,9 @@ const CUSTOM_OAUTH_ENV: &str = "CLAUDE_CODE_CUSTOM_OAUTH_URL";
 /// `CLAUDE_CONFIG_DIR` is set, so even naming the default directory points
 /// the child at a different, usually empty, credential.
 pub fn child_config_dir(spawn_env: &crate::kbs::SecretMap) -> Option<String> {
+    if let Some(homes) = crate::agent_env::configured_provider_homes() {
+        return homes.claude_config_env();
+    }
     spawn_env
         .get(CONFIG_DIR_ENV)
         .filter(|dir| !dir.is_empty())
@@ -59,7 +61,10 @@ fn default_child_config_dir() -> Option<String> {
 /// `projects` entries may be dropped.
 pub fn prepare(repos_dir: &Path) {
     let env = |key: &str| std::env::var(key).ok();
-    let Some(home) = account_home(&env) else {
+    let Some(home) = crate::agent_env::configured_provider_homes()
+        .map(|homes| homes.home.clone())
+        .or_else(|| account_home(&env))
+    else {
         tracing::warn!("no home directory; skipping Claude config preparation");
         return;
     };

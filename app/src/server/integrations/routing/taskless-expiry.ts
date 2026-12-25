@@ -280,7 +280,10 @@ async function expireInbox(
   if (discovered.some((row) => !prepared.has(lockScope(row)))) return false;
   const holders = decisionKey && rootId ? await orderingSubscriptions(tx, rootId) : [];
   const taskIds = new Set(holders.map((row) => row.taskId));
-  for (const row of discovered) if (row.taskId) taskIds.add(row.taskId);
+  for (const row of discovered) {
+    const owner = row.taskId ?? byId.get(row.inboxId)?.taskId;
+    if (owner) taskIds.add(owner);
+  }
   const lockedTasks = await lockTaskBatch(tx, taskIds, { skipLocked: true });
   const lockedTaskIds = new Set(lockedTasks.map((task) => task.id));
   const skippedTaskIds = [...taskIds].filter((taskId) => !lockedTaskIds.has(taskId));
@@ -309,15 +312,19 @@ async function expireInbox(
   // A partial cohort cannot authorize lease checks, promotion, or unlinking.
   const lockedMemberIds = new Set(members.map((row) => row.id));
   const currentMembers = await tx
-    .select({ id: integrationInboxDeliveries.id })
+    .select({ id: integrationInboxDeliveries.id, mirror: integrationInbox.taskId })
     .from(integrationInboxDeliveries)
+    .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
     .where(cohortWhere);
+  const mirrors = new Map(currentMembers.map(({ id, mirror }) => [id, mirror]));
+  const owners = new Map(members.map(({ id, taskId }) => [id, taskId ?? mirrors.get(id) ?? null]));
   if (currentMembers.some((row) => !lockedMemberIds.has(row.id)) || members.some(pendingStaged))
     return false;
   if (
-    members.some(
-      (row) => !prepared.has(lockScope(row)) || (row.taskId && !lockedTaskIds.has(row.taskId)),
-    )
+    members.some((row) => {
+      const owner = owners.get(row.id);
+      return !prepared.has(lockScope(row)) || (owner && !lockedTaskIds.has(owner));
+    })
   )
     return false;
   const live = members.find((row) => row.id === observed.id);
@@ -328,6 +335,7 @@ async function expireInbox(
   const lockedCiHeadIds = new Set(lockedCiHeads.map((head) => head.id));
   if ((await linkedCiHeads(tx, live.id)).some((head) => !lockedCiHeadIds.has(head.id)))
     return false;
+  if (mirrors.get(live.id)) return false;
   if (live.taskId) {
     // Verify the actual owner before aging out a row written without the mirror.
     await setDeliveryTask(tx, live.id, live.taskId);
@@ -375,7 +383,7 @@ async function expireInbox(
   )
     return false;
   if (root?.id === live.id && (root.decisionState || root.identityKey))
-    await expireDecisionCohort(tx, root, members, guards.now);
+    await expireDecisionCohort(tx, root, members, owners, guards.now);
   else if (root?.decisionState && live.decisionSequence !== null) {
     if (!(await expireDecisionMember(tx, root, live, guards.now))) return false;
   } else if (!(await expireRoutingDelivery(tx, live, guards.now))) return false;

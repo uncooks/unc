@@ -155,7 +155,7 @@ async fn attach_rejects_non_http_urls() {
 #[test]
 fn wire_attach_uploads_deserializes_url_reference() {
     use unc_runtime::wire::{wire_command_to_command, ControlPlaneMessage};
-    let raw = r#"{"v":36,"kind":"command","commandId":"c","command":{"type":"AttachUploads","agentId":"42","projectSlug":"unc","taskNumber":42,"expectedExecutionGeneration":0,"expectedSpawnIncarnationId":"00000000-0000-0000-0000-000000000000","files":[{"uploadId":"u-1","filename":"report.pdf","url":"https://control.example/api/upload/u-1?token=jwt","sizeBytes":5}]}}"#;
+    let raw = r#"{"v":37,"kind":"command","commandId":"c","command":{"type":"AttachUploads","agentId":"42","projectSlug":"unc","taskNumber":42,"expectedExecutionGeneration":0,"expectedSpawnIncarnationId":"00000000-0000-0000-0000-000000000000","files":[{"uploadId":"u-1","filename":"report.pdf","url":"https://control.example/api/upload/u-1?token=jwt","sizeBytes":5}]}}"#;
     let msg: ControlPlaneMessage = serde_json::from_str(raw).unwrap();
     match wire_command_to_command(msg.command).unwrap() {
         Command::AttachUploads { files, .. } => {

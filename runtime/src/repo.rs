@@ -19,7 +19,7 @@ pub(crate) fn prune_endpoint_key(url: &str) -> std::io::Result<String> {
 pub(crate) use store::assigned_tip;
 pub use store::{RepoLayout, RepoStore, ResolvedRepo, StoreOwnerMarker};
 
-use crate::safe_remove::PassPinnedRoots;
+use crate::safe_remove::{PassPinnedRoots, PinnedRoot};
 use crate::timing::{DeadlineCommand, LOCAL_GIT_TIMEOUT};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -944,12 +944,7 @@ fn absolute_repos_dir(repos_dir: &Path) -> PathBuf {
 /// The single directory every agent working tree lives under:
 /// `<repos_dir>/worktrees/`.
 ///
-/// One definition, because three separate invariants rest on the layout being
-/// identical everywhere: the teardown containment guard
-/// ([`crate::worktree::ensure_within_worktrees_root`]), `ListWorktrees`
-/// enumeration (which is how the control plane's sweeper finds leaks), and the
-/// producers below. A second hardcoded `"worktrees"` literal that drifts is a
-/// directory that can be created but never enumerated or reclaimed.
+/// All Git checkout producers and removal must use this root.
 pub fn worktrees_root(repos_dir: &Path) -> PathBuf {
     absolute_repos_dir(repos_dir).join("worktrees")
 }
@@ -961,12 +956,7 @@ pub fn worktrees_root(repos_dir: &Path) -> PathBuf {
 /// this is the checked form — it must be a single safe component (no
 /// separators, not `.` or `..`).
 ///
-/// Enforcement point, deliberately: the `SpawnAgent` **ack path**, which is
-/// where a wire-supplied repo URL first becomes a directory. [`worktree_dir_for`]
-/// itself still takes a raw URL — every other caller (`RemoveWorktree`,
-/// `PurgeAgentSession`, `GitPush`) bounds its result some other way
-/// (`ensure_within_worktrees_root`, the `<claude-config>/projects/` assert),
-/// so this is not a universal gate and should not be read as one.
+/// Use before deriving an on-disk bucket from a repository URL.
 pub fn repo_dir_name(repo_url: &str) -> Option<String> {
     let name = normalize_repo_name(repo_url);
     if crate::engine::is_safe_filename(&name) {
@@ -1285,18 +1275,6 @@ impl RepoLockMap {
     {
         self.with_idle_bucket_lock_blocking(&Self::key(repo_url), deadline, f)
             .await
-    }
-
-    pub(crate) fn try_acquire_bucket_now(
-        &self,
-        bucket: &str,
-    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        let mut map = self.inner.try_lock().ok()?;
-        map.entry(bucket.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
-            .try_lock_owned()
-            .ok()
     }
 
     pub(crate) async fn try_acquire_bucket(
@@ -1817,10 +1795,7 @@ fn read_state_file(path: &Path) -> Result<Option<String>, String> {
 
 /// Whether the worktree registration `dir` is stale by git's own rule for an
 /// unlocked registration: its `gitdir` backlink, an absolute
-/// `<checkout>/.git`, names a `<checkout>` that does not exist. An orphan's
-/// `RemoveWorktree` unlinks the checkout and leaves such a registration. A
-/// checkout moved without `git worktree repair` looks the same; git prunes
-/// that registration too, and the runtime never moves checkouts. A missing,
+/// `<checkout>/.git`, names a `<checkout>` that does not exist. A missing,
 /// relative or malformed backlink, or an unreadable path, is not stale.
 fn checkout_is_gone(dir: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
@@ -2007,6 +1982,177 @@ fn registration_branch_holds(dir: &Path, usage: BranchUse) -> Result<HashSet<Str
     let mut holds = operation_branch_holds(dir, usage)?;
     hold_head(&dir.join("HEAD"), &mut holds)?;
     Ok(holds)
+}
+
+fn registration_parent(root: &PinnedRoot, name: &Path) -> std::io::Result<Option<PinnedRoot>> {
+    match root.child(name, false) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn registration_link(
+    directory: &PinnedRoot,
+    file: &str,
+    prefix: &[u8],
+) -> std::io::Result<Option<PathBuf>> {
+    use std::{ffi::OsStr, io::Read, os::unix::ffi::OsStrExt};
+    const MAX_LINK: u64 = 4096;
+    let mut bytes = Vec::new();
+    directory
+        .open_regular(Path::new(file))?
+        .take(MAX_LINK + 1)
+        .read_to_end(&mut bytes)?;
+    let link = bytes
+        .strip_prefix(prefix)
+        .unwrap_or_default()
+        .trim_ascii_end();
+    if bytes.len() as u64 > MAX_LINK
+        || link.is_empty()
+        || link.contains(&0)
+        || link.contains(&b'\n')
+    {
+        return Ok(None);
+    }
+    Ok(Some(lexically_normalized(
+        &directory.path().join(OsStr::from_bytes(link)),
+    )))
+}
+
+fn scan_registrations(
+    root: &PinnedRoot,
+    mut visit: impl FnMut(&Path, &PinnedRoot) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(root.descriptor_path())? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            let name = entry.file_name();
+            let name = Path::new(&name);
+            if let Some(dir) = registration_parent(root, name)? {
+                visit(name, &dir)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Find registrations whose backlink names this checkout or a checkout in its scratch.
+pub(crate) fn scan_agent_registrations(
+    bare: &PinnedRoot,
+    worktrees: &Path,
+    scratch: &Path,
+    agent: &str,
+    check: impl Fn() -> std::io::Result<()>,
+    mut visit: impl FnMut(&PinnedRoot, &Path) -> std::io::Result<()>,
+    warned: &mut bool,
+) -> std::io::Result<()> {
+    use std::{ffi::OsStr, io};
+    let Some(root) = registration_parent(bare, Path::new("worktrees"))? else {
+        return Ok(());
+    };
+    scan_registrations(&root, |name, dir| {
+        check()?;
+        let link = match registration_link(dir, "gitdir", b"") {
+            Ok(link) => link.filter(|link| link.file_name() == Some(OsStr::new(".git"))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if name != Path::new(agent) {
+                    return Ok(());
+                }
+                None
+            }
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("Git registration {}: {error}", dir.path().display()),
+                ))
+            }
+        };
+        let Some(checkout) = link.as_deref().and_then(Path::parent) else {
+            // A missing or invalid backlink names no checkout.
+            if !*warned {
+                tracing::warn!(agent_id = agent, path = %dir.path().display(), "Git registration has no usable backlink");
+                *warned = true;
+            }
+            return Ok(());
+        };
+        if checkout.starts_with(scratch)
+            || checkout.strip_prefix(worktrees).is_ok_and(|relative| {
+                let mut parts = relative.iter();
+                parts.next().is_some()
+                    && parts.next() == Some(OsStr::new(agent))
+                    && parts.next().is_none()
+            })
+        {
+            visit(&root, name)?;
+        }
+        Ok(())
+    })?;
+    root.sync_directory()
+}
+
+/// Remove only registrations whose exact managed checkout has disappeared.
+pub(crate) fn recover_missing_registrations(
+    bare: &PinnedRoot,
+    worktrees: &PinnedRoot,
+    bucket: &str,
+) -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    let Some(registrations) = registration_parent(bare, Path::new("worktrees"))? else {
+        return Ok(());
+    };
+    let mut live_backlinks = HashSet::new();
+    if let Some(bucket_dir) = registration_parent(worktrees, Path::new(bucket))? {
+        for entry in std::fs::read_dir(bucket_dir.descriptor_path())? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if entry.file_type()?.is_dir() && is_agent_dir_name(&name) {
+                if let Some(checkout) = registration_parent(&bucket_dir, Path::new(&name))? {
+                    if let Ok(Some(registration)) =
+                        registration_link(&checkout, ".git", b"gitdir: ")
+                    {
+                        live_backlinks.insert(registration);
+                    }
+                }
+            }
+        }
+    }
+    scan_registrations(&registrations, |name, registration| {
+        if live_backlinks.contains(registration.path()) {
+            return Ok(());
+        }
+        let Ok(Some(link)) = registration_link(registration, "gitdir", b"") else {
+            return Ok(());
+        };
+        let Some(checkout) = link.parent() else {
+            return Ok(());
+        };
+        let Ok(relative) = checkout.strip_prefix(worktrees.path()) else {
+            return Ok(());
+        };
+        let [std::path::Component::Normal(repo), std::path::Component::Normal(id)] =
+            relative.components().collect::<Vec<_>>()[..]
+        else {
+            return Ok(());
+        };
+        if repo != bucket || !is_agent_dir_name(id) || link.file_name() != Some(OsStr::new(".git"))
+        {
+            return Ok(());
+        }
+        if !matches!(worktrees.directory_identity(relative), Ok(None)) {
+            return Ok(());
+        }
+        let removed = registration
+            .identity()
+            .and_then(|(device, inode)| {
+                registrations.remove_dir_all_if_identity(name, device, inode)
+            })
+            .and_then(|_| registrations.sync_directory());
+        if let Err(error) = removed {
+            tracing::warn!(bucket, name = %name.display(), %error, "could not unregister missing managed checkout");
+        }
+        Ok(())
+    })
 }
 
 /// `path` as registrations name it: under the real path of its folder. The
@@ -2878,9 +3024,6 @@ mod tests {
         );
     }
 
-    /// The scratch workspace shares the `worktrees` root with real worktrees —
-    /// that containment is what teardown (`ensure_within_worktrees_root`) and
-    /// the orphan sweeper (`ListWorktrees`) both depend on.
     #[test]
     fn scratch_workspace_dir_for_layout() {
         let p = scratch_workspace_dir_for(Path::new("/repos"), "42");
@@ -2989,7 +3132,7 @@ mod tests {
     }
 
     /// Every producer of an agent directory must agree on the root the
-    /// teardown guard and `ListWorktrees` use — a drifted literal is a
+    /// checkout removal and path probes use — a drifted literal is a
     /// directory that can be created but never enumerated or reclaimed.
     #[test]
     fn every_agent_dir_shares_one_worktrees_root() {

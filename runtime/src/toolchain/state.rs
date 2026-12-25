@@ -20,7 +20,7 @@ pub(crate) const TOOLCHAIN_GC_QUIESCE_TIMEOUT: Duration = Duration::from_secs(10
 const TOOLCHAIN_SPAWN_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REPORTED_WAITERS: usize = 4096;
 
-/// A default deletion pass and the configure attempt share this lease.
+/// A startup deletion pass can be revoked by an incomplete configuration.
 #[derive(Clone)]
 pub(crate) struct DeletionLease {
     cancel: watch::Sender<bool>,
@@ -52,6 +52,10 @@ impl DeletionLease {
 }
 
 impl DeletionPass {
+    pub(crate) async fn cancelled(&mut self) {
+        let _ = self.cancel.wait_for(|cancelled| *cancelled).await;
+    }
+
     pub(crate) fn is_cancelled(&self) -> bool {
         *self.cancel.borrow()
     }
@@ -73,7 +77,6 @@ pub enum ToolchainsInstallOutcome {
 
 pub(crate) enum GcDecision {
     Committed(Arc<RetentionMap>),
-    Default,
     Skip,
 }
 
@@ -103,7 +106,7 @@ struct Gate {
     next_attempt: u64,
     waiters: BTreeSet<ToolchainWaiter>,
     status: Vec<StatusFrame>,
-    attempted: bool,
+    retention_incomplete: bool,
     closed: bool,
     stalled: bool,
     // An unconfirmed activation closes ConfigureToolchains admission, but
@@ -192,8 +195,8 @@ impl ToolchainState {
         self.inner.ready.subscribe()
     }
 
-    /// Register a default pass while holding the same lock as configure
-    /// admission. The first configure then quiesces that pass before writing.
+    /// Only this process's complete configuration can authorize deletion.
+    /// Register its pass under the admission lock so an incomplete list can revoke it.
     pub(crate) async fn gc_decision(&self, lease: DeletionLease) -> GcDecision {
         let deadline = self.inner.started + TOOLCHAIN_GC_SETTLE_TIMEOUT;
         let mut changed = self.inner.changed.subscribe();
@@ -201,18 +204,15 @@ impl ToolchainState {
             {
                 let mut gate = self.inner.gate.lock().unwrap();
                 self.close_if_due(&mut gate);
-                if let Some(map) = &gate.committed {
-                    return GcDecision::Committed(map.clone());
-                }
-                if gate.indeterminate {
+                if gate.retention_incomplete || gate.indeterminate {
                     return GcDecision::Skip;
                 }
-                if gate.closed || Instant::now() >= deadline {
-                    if gate.attempted {
-                        return GcDecision::Skip;
-                    }
+                if let Some(map) = gate.committed.clone() {
                     gate.deletion = Some(lease);
-                    return GcDecision::Default;
+                    return GcDecision::Committed(map);
+                }
+                if gate.closed || Instant::now() >= deadline {
+                    return GcDecision::Skip;
                 }
             }
             let _ = tokio::time::timeout_at(deadline, changed.changed()).await;
@@ -355,14 +355,15 @@ impl ToolchainState {
         repos_root: PinnedRoot,
         pins: Vec<ToolchainPin>,
         policies: crate::types::RepoRetentionPolicies,
+        retention_complete: bool,
     ) -> Result<ConfigureToolchainsAckResult, String> {
         let mut shutdown = self.inner.shutdown.subscribe();
         tokio::select! {
             biased;
             _ = shutdown.wait_for(|stop| *stop) => Err("toolchain configuration interrupted by shutdown".into()),
             result = self.apply_inner(
-                runtime_dir, pins, policies,
-                |private, policies| crate::mise_gc::write_scoped_retention_snapshot(private, repos_root, policies),
+                runtime_dir, pins, policies, retention_complete,
+                |private, policies| crate::mise_gc::write_scoped_retention_snapshot(private, repos_root, policies, retention_complete),
                 super::config_matches,
             ) => result,
         }
@@ -373,6 +374,7 @@ impl ToolchainState {
         runtime_dir: PinnedRoot,
         mut pins: Vec<ToolchainPin>,
         repos: T,
+        retention_complete: bool,
         write_snapshot: impl FnOnce(PinnedRoot, T) -> F,
         read_witness: impl FnOnce(PathBuf, String) -> std::io::Result<bool> + Send + 'static,
     ) -> Result<ConfigureToolchainsAckResult, String>
@@ -382,33 +384,47 @@ impl ToolchainState {
         pins.sort();
         pins.dedup();
         let mut changed = self.inner.changed.subscribe();
-        let (generation, deletion) = loop {
+        let (generation, deletion, early_ack) = loop {
             {
                 let mut gate = self.inner.gate.lock().unwrap();
                 self.close_if_due(&mut gate);
-                if gate.closed || gate.stalled || gate.indeterminate {
-                    return Ok(ConfigureToolchainsAckResult::Late);
+                if !retention_complete && !gate.retention_incomplete {
+                    gate.retention_incomplete = true;
+                    self.inner.changed.send_replace(());
+                }
+                if gate.stalled {
+                    return if retention_complete {
+                        Ok(ConfigureToolchainsAckResult::Late)
+                    } else {
+                        Err("toolchain retention writer is stalled".into())
+                    };
                 }
                 if gate.in_flight.is_none() {
-                    if let Some(latched) = &gate.latched {
-                        if latched != &pins {
-                            tracing::info!(
-                                "ignoring a different toolchain selection until restart"
-                            );
-                            return Ok(ConfigureToolchainsAckResult::Ignored);
-                        }
-                        if gate.committed.is_some() {
-                            return Ok(ConfigureToolchainsAckResult::AlreadyApplied);
-                        }
+                    let early_ack = if gate.closed || gate.indeterminate {
+                        Some(ConfigureToolchainsAckResult::Late)
+                    } else if gate
+                        .latched
+                        .as_ref()
+                        .is_some_and(|latched| latched != &pins)
+                    {
+                        tracing::info!("ignoring a different toolchain selection until restart");
+                        Some(ConfigureToolchainsAckResult::Ignored)
+                    } else if gate.committed.is_some() {
+                        Some(ConfigureToolchainsAckResult::AlreadyApplied)
                     } else {
-                        gate.latched = Some(pins.clone());
+                        gate.latched.get_or_insert_with(|| pins.clone());
+                        None
+                    };
+                    if retention_complete {
+                        if let Some(ack) = early_ack {
+                            return Ok(ack);
+                        }
                     }
-                    gate.attempted = true;
                     gate.next_attempt += 1;
                     let generation = gate.next_attempt;
                     gate.in_flight = Some(generation);
                     self.inner.changed.send_replace(());
-                    break (generation, gate.deletion.clone());
+                    break (generation, gate.deletion.clone(), early_ack);
                 }
             }
             let _ = changed.changed().await;
@@ -423,8 +439,11 @@ impl ToolchainState {
                 .map_err(|_| "toolchain GC did not quiesce")?;
         }
 
-        let rendered =
-            super::render_config(&pins).map_err(|_| "could not render toolchain config")?;
+        let rendered = if early_ack.is_none() {
+            Some(super::render_config(&pins).map_err(|_| "could not render toolchain config")?)
+        } else {
+            None
+        };
         let deadline = Instant::now() + TOOLCHAIN_APPLY_TIMEOUT;
         let map =
             match tokio::time::timeout_at(deadline, write_snapshot(runtime_dir.clone(), repos))
@@ -440,7 +459,13 @@ impl ToolchainState {
                     return Err("toolchain retention write stalled".into());
                 }
             };
-        let selection = Arc::new(installed::Selection::new(rendered, pins));
+        if let Some(ack) = early_ack {
+            return Ok(ack);
+        }
+        let selection = Arc::new(installed::Selection::new(
+            rendered.expect("admitted configuration renders a selection"),
+            pins,
+        ));
         let unchanged = {
             let runtime = runtime_dir.clone();
             let inner = self.inner.clone();
@@ -727,7 +752,7 @@ mod tests {
                 biased;
                 _ = shutdown.wait_for(|stop| *stop) => Err("toolchain configuration interrupted by shutdown".into()),
                 result = self.state.apply_inner(
-                    self.private.clone(), pins, policy(), crate::mise_gc::write_retention_snapshot, super::super::config_matches,
+                    self.private.clone(), pins, policy(), true, crate::mise_gc::write_retention_snapshot, super::super::config_matches,
                 ) => result,
             }
         }
@@ -1113,28 +1138,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn default_gc_lease_is_kept_across_quiesce_timeouts_and_delayed_admission() {
+    async fn revoked_gc_lease_is_kept_across_quiesce_timeouts() {
         frozen(async {
             let fx = Fixture::new("cat > 'CONFIG'", ":");
-            let original = std::fs::read(&fx.config).unwrap();
+            expect_ack(fx.apply(vec![pin("1.7.1")]).await.unwrap(), "applied");
             let (lease, pass) = DeletionLease::new();
-            tokio::time::advance(TOOLCHAIN_GC_SETTLE_TIMEOUT + Duration::from_secs(1)).await;
             assert!(matches!(
                 fx.state.gc_decision(lease).await,
-                GcDecision::Default
+                GcDecision::Committed(_)
             ));
-
-            fx.state.mark_admitted();
+            let repos = PinnedRoot::admit(fx._tmp.path(), false).unwrap();
+            let apply = || {
+                fx.state.apply(
+                    fx.private.clone(),
+                    repos.clone(),
+                    vec![pin("1.7.1")],
+                    Default::default(),
+                    false,
+                )
+            };
+            let original = std::fs::read(&fx.snapshot).unwrap();
             for _ in 0..2 {
-                let apply = fx.apply(vec![pin("1.7.1")]);
-                tokio::pin!(apply);
-                assert!(futures_util::poll!(&mut apply).is_pending());
+                let next = apply();
+                tokio::pin!(next);
+                assert!(futures_util::poll!(&mut next).is_pending());
                 assert!(pass.is_cancelled());
                 tokio::time::advance(TOOLCHAIN_GC_QUIESCE_TIMEOUT + TICK).await;
-                assert_eq!(apply.await.unwrap_err(), "toolchain GC did not quiesce");
-                assert!(!fx.snapshot.exists());
-                assert!(!fx.configure_started.exists());
-                assert_eq!(std::fs::read(&fx.config).unwrap(), original);
+                assert_eq!(next.await.unwrap_err(), "toolchain GC did not quiesce");
+                assert_eq!(std::fs::read(&fx.snapshot).unwrap(), original);
             }
             let (lease, _pass) = DeletionLease::new();
             assert!(matches!(
@@ -1142,7 +1173,7 @@ mod tests {
                 GcDecision::Skip
             ));
             drop(pass);
-            expect_ack(fx.apply(vec![pin("1.7.1")]).await.unwrap(), "applied");
+            expect_ack(apply().await.unwrap(), "alreadyApplied");
         })
         .await;
     }
@@ -1167,7 +1198,7 @@ mod tests {
             let (lease, _pass) = DeletionLease::new();
             assert!(matches!(
                 fx.state.gc_decision(lease).await,
-                GcDecision::Default
+                GcDecision::Skip
             ));
         })
         .await;
@@ -1185,6 +1216,7 @@ mod tests {
                     fx.private.clone(),
                     vec![pin("1.7.1")],
                     policy(),
+                    true,
                     |_, _| async { Err(std::io::Error::other("snapshot write rejected")) },
                     super::super::config_matches,
                 )
@@ -1214,6 +1246,7 @@ mod tests {
                 fx.private.clone(),
                 vec![pin("1.7.1")],
                 policy(),
+                true,
                 |_, repos| async {
                     let _ = rx.await;
                     Ok(repos)
@@ -1273,6 +1306,7 @@ mod tests {
                 fx.private.clone(),
                 vec![pin("1.7.1")],
                 policy(),
+                true,
                 crate::mise_gc::write_retention_snapshot,
                 move |home, rendered| {
                     entered.send(()).unwrap();

@@ -1,11 +1,14 @@
+import { checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { seedTerminalPollEvidence } from "../helpers/terminal-poll-evidence";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { updateTaskPolicy } from "../helpers/fixtures";
 /* eslint-disable @typescript-eslint/no-restricted-types -- settled race results stay untyped at the test boundary */
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { setTestDb } from "@/server/db/client";
+import { removalPending } from "@/server/engine/agent-data-removal";
+import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import {
   agents,
   artifacts,
@@ -24,7 +27,7 @@ import { requestResultChangesAs } from "@/server/engine/results/review";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { reopenCompletedTaskForAgent } from "@/server/engine/review";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
-import { sendRuntimeCommand } from "@/server/runtime/commands";
+import * as runtimeCommands from "@/server/runtime/commands";
 import { scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 import {
   createPostgresTestEnv,
@@ -40,13 +43,7 @@ vi.mock("@/server/runtime/connection", async (importOriginal) => ({
   isRuntimeConnected: vi.fn(() => true),
   runtimeHasCapability: vi.fn(() => true),
 }));
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await importOriginal<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(),
-  };
-});
+vi.mock("@/server/runtime/commands", { spy: true });
 
 /**
  * A system change request (red CI on the reviewed head) and the provider merge
@@ -83,7 +80,7 @@ describePostgres("provider merge settles the open Result against a change reques
   });
 
   beforeEach(() => {
-    vi.mocked(sendRuntimeCommand).mockResolvedValue({
+    checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockResolvedValue({
       v: RUNTIME_PROTOCOL_VERSION,
       kind: "commandAck",
       commandId: "provider-merge-open-result",
@@ -241,13 +238,15 @@ describePostgres("provider merge settles the open Result against a change reques
   }
 
   async function expectFollowupSubmits(fixture: Fixture) {
+    const removal = await removalPending(seed.db, fixture.runtimeId, fixture.seeded.coordinator.id);
+    if (removal) await settleAgentDataRemoval(seed.db, removal, { done: true });
     await seed.db
       .update(taskEffects)
       .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
       .where(
         and(
           eq(taskEffects.taskId, fixture.seeded.taskId),
-          inArray(taskEffects.effectKind, ["runtime_stop", "worktree_cleanup"]),
+          eq(taskEffects.effectKind, "runtime_stop"),
         ),
       );
     await seed.db

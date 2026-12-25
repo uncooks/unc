@@ -176,7 +176,6 @@ async fn interrupt_mid_turn_returns_to_idle() {
     eng.handle_command(Command::StopAgent {
         agent_id: AgentId::new("codex-stop-1"),
         reason: Some("interrupt test cleanup".into()),
-        keep_worktree: false,
         expected_execution_generation: Some(identity.generation),
         expected_spawn_incarnation_id: Some(identity.incarnation_id),
     })
@@ -220,7 +219,6 @@ async fn graceful_stop_idle_session_is_fast() {
     eng.handle_command(Command::StopAgent {
         agent_id: AgentId::new("codex-stop-2"),
         reason: None,
-        keep_worktree: false,
         expected_execution_generation: Some(identity.generation),
         expected_spawn_incarnation_id: Some(identity.incarnation_id),
     })

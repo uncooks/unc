@@ -362,6 +362,7 @@ impl RuntimeEngine {
         destination: &AgentId,
         adapter: &str,
         git: Option<&GitConfig>,
+        source_read: super::agent_removal::SessionUseGuard,
     ) -> Result<ForkCapture> {
         if adapter != "claude" {
             return Err(RuntimeError::Other(
@@ -378,6 +379,8 @@ impl RuntimeEngine {
         let layout = stores.provisional(&binding)?;
         let source = source.clone();
         let destination = destination.clone();
+        self.check_conversation_source(&source.agent_id, adapter, &source.session_id)
+            .await?;
         let live = if source.reuse_capture {
             None
         } else {
@@ -420,6 +423,7 @@ impl RuntimeEngine {
             .ok_or_else(busy)?;
         blocking_phase(move || {
             let _guard = guard;
+            let _source_read = source_read;
             let resolved = stores.lookup(&binding)?.ok_or_else(invalid)?;
             if resolved.layout() != &layout {
                 return Err(invalid());

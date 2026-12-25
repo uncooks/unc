@@ -12,6 +12,7 @@ import {
 } from "@/server/integrations/outbound/errors";
 import { mergeDueDemandForColumn } from "@/server/scheduler/retry-demand";
 import { and, asc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import type { PgTransactionConfig } from "drizzle-orm/pg-core";
 import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
@@ -489,8 +490,9 @@ export function withTerminalLeaseNotificationTransaction<T>(
 export function withNotificationPublicationTransaction<T>(
   db: AppDb,
   run: (tx: Tx) => Promise<T>,
+  transaction?: PgTransactionConfig,
 ): Promise<T> {
-  return settleNotificationTransaction(db, run, false);
+  return settleNotificationTransaction(db, run, false, { transaction });
 }
 
 let notificationPublicationSeq = 0;
@@ -499,7 +501,7 @@ async function settleNotificationTransaction<T>(
   db: AppDb,
   run: (tx: Tx) => Promise<T>,
   retryTerminalLease: boolean,
-  options?: { retryLockContention?: true },
+  options?: { retryLockContention?: true; transaction?: PgTransactionConfig },
 ): Promise<T> {
   return withOutboxRetryBoundary(async () => {
     let keys: NotificationPublicationKey[] = [];
@@ -521,7 +523,7 @@ async function settleNotificationTransaction<T>(
               (root) => publishNotificationSnapshots(root, committedKeys),
             );
           return result;
-        });
+        }, options?.transaction);
       } catch (error) {
         if (ownerTx) throw sanitizeOrDeferOutboxBearingFailure(ownerTx, error);
         throw error;

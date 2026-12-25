@@ -1,3 +1,4 @@
+import { isAgentDataRemovalPendingError, removalPending } from "@/server/engine/agent-data-removal";
 import { remoteWebUrl } from "../task-repository-read";
 import { effectiveGitRepoUrl, pullRequestBelongsToRepository } from "@/server/git/repo-url";
 import { createRemoteProvider } from "@/server/git/remote-credentials";
@@ -290,7 +291,6 @@ import {
 
 import {
   claimAgentRowWithFence,
-  requireExecutionInvalidationTeardown,
   EXECUTION_REPO_INVALIDATED,
   ExecutionRepoUnavailableError,
   TaskRuntimePinChangedError,
@@ -327,6 +327,7 @@ import { registerSessionExport, rejectSessionExport } from "@/server/runtime/ses
 import {
   registerExport,
   waitForExport,
+  discardUnsentExport,
   failExport,
   getDownloadableExport,
 } from "@/server/engine/session-export-store";
@@ -393,6 +394,7 @@ import {
   validateDirectHumanTaskRefsInTransaction,
 } from "@/server/engine/document-ref-ingress";
 import {
+  AttachmentDestinationNotFoundError,
   lockTaskRefAttachmentAuthorityInTransaction,
   lockTaskRefAttachmentOwnersInTransaction,
 } from "@/server/engine/task-ref-attachments";
@@ -1661,12 +1663,10 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
         const factsInput = {
           taskId: input.taskId,
           userId: ctx.session.user.id,
-          checkAttachmentClaim: (directDocuments?.documents.length ?? 0) > 0,
+          checkAttachmentHost: (directDocuments?.documents.length ?? 0) > 0,
         };
         let observed = await readTaskOwnerFacts(tx, owners, factsInput);
         if (observed.facts.attachmentHostChanged) throw new NormalWorkPreparationChangedError();
-        if (observed.facts.attachmentClaimed)
-          throw new McpToolError("Attachment destination is being retained; retry");
         if (
           !peopleOnly &&
           observed.state?.phase === "closed" &&
@@ -1967,6 +1967,10 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
       const committed = await channelAttachmentBoundary(() =>
         retryWhileBusy(() => withLifecyclePolicyRetry(ctx.db, () => ctx.db.transaction(commit)), {
           isBusy: (error) => error instanceof NormalWorkPreparationChangedError,
+        }).catch((error: Error) => {
+          if (error instanceof AttachmentDestinationNotFoundError)
+            throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+          throw error;
         }),
       );
       const { emitted, attachmentNotices, mentions, routeMentions } = committed;
@@ -5039,11 +5043,7 @@ export const taskOrchestrationRouter = router({
       const agentRows = await ctx.db.select().from(agents).where(eq(agents.taskId, input.taskId));
       await resetConversationTestHooks.afterAgentRead?.();
       const resetIncarnations: { id: number; executionGeneration: number }[] = [];
-      for (const selectedAgent of agentRows) {
-        const agent =
-          selectedAgent.errorType === EXECUTION_REPO_INVALIDATED
-            ? await requireExecutionInvalidationTeardown(ctx.db, selectedAgent)
-            : selectedAgent;
+      for (const agent of agentRows) {
         // Preserve repository invalidation while clearing the transcript. The
         // exact generation/marker CAS rechecks concurrent invalidation and keeps
         // recovery behind normal execution-target validation. Unknown is set
@@ -5092,8 +5092,7 @@ export const taskOrchestrationRouter = router({
         // (`runtime/src/engine/mod.rs`) while the live process stayed up.
         const stopTarget = claim.updated ?? claim.observed;
         const before = claim.observed;
-        // Invalidated rows already sit at their superseding generation, which
-        // their teardown gate checks exactly; they are not bumped again.
+        // Repository invalidation already fenced this execution.
         if (claim.updated && !claim.invalidated) {
           resetIncarnations.push({
             id: claim.updated.id,
@@ -5102,7 +5101,12 @@ export const taskOrchestrationRouter = router({
         }
         const hadProcess =
           before.state !== "unknown" && before.state !== "errored" && before.pid != null;
-        if (hadProcess && stopTarget.runtimeId && isRuntimeConnected(stopTarget.runtimeId)) {
+        if (
+          !claim.invalidated &&
+          hadProcess &&
+          stopTarget.runtimeId &&
+          isRuntimeConnected(stopTarget.runtimeId)
+        ) {
           try {
             await executeStopAgent(stopTarget);
           } catch (err) {
@@ -5403,13 +5407,35 @@ export const taskOrchestrationRouter = router({
         exportedAt: new Date().toISOString(),
       };
 
+      const removalResponse = (row: Awaited<ReturnType<typeof removalPending>>) => {
+        if (row?.scope === "agent")
+          return buildEventsOnlyExport(ctx.db, meta, manifestBase, [
+            "This agent's conversation is being removed — this export contains the event feed only.",
+          ]);
+        if (row?.lastError)
+          return buildEventsOnlyExport(ctx.db, meta, manifestBase, [
+            `The runtime could not remove this agent's checkout: ${row.lastError}. This export contains the event feed only.`,
+          ]);
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message:
+            "Download the session again after this agent's files are removed. This usually takes a few seconds.",
+        });
+      };
+      const runtimeId =
+        agent.runtimeId && isRuntimeConnected(agent.runtimeId) ? agent.runtimeId : null;
+      if (runtimeId) {
+        const removal = await removalPending(ctx.db, runtimeId, agent.id);
+        if (removal) return removalResponse(removal);
+      }
+
       const checkout = sessionExportCheckout(agent);
       if (!checkout)
         return buildEventsOnlyExport(ctx.db, meta, manifestBase, [
           "The agent's original checkout cannot be verified — this export contains the event feed only.",
         ]);
 
-      if (agent.runtimeId && isRuntimeConnected(agent.runtimeId)) {
+      if (runtimeId) {
         const { eventsUrl, uploadUrl } = await runtimeSessionExportUrls(exportId);
         await registerExport(ctx.db, meta);
         const completion = registerSessionExport(meta);
@@ -5417,7 +5443,6 @@ export const taskOrchestrationRouter = router({
         // handled below, so keep an early failure from surfacing as an
         // unhandled rejection.
         completion.catch(() => undefined);
-        const runtimeId = agent.runtimeId;
         try {
           const authority = authorityForRuntime(runtimeId);
           if (!authority) throw new SessionSupersededError();
@@ -5465,6 +5490,11 @@ export const taskOrchestrationRouter = router({
           rejectSessionExport(exportId, "durable export completed");
           return { url: `/api/session-export/${exportId}/download`, filename };
         } catch (err) {
+          if (isAgentDataRemovalPendingError(err)) {
+            rejectSessionExport(exportId, "Agent data removal prevented the export");
+            await discardUnsentExport(ctx.db, exportId);
+            return removalResponse(await removalPending(ctx.db, runtimeId, agent.id));
+          }
           await failExport(ctx.db, exportId);
           rejectSessionExport(exportId, "superseded by events-only fallback");
           if (await getDownloadableExport(ctx.db, exportId))
@@ -5775,9 +5805,8 @@ export const taskOrchestrationRouter = router({
           )
           .limit(1);
 
-        // Liveness = the codebase's canonical definition (worktree-sweep.ts
-        // "keep-agent-live"): a non-`unknown`, non-`errored` state on a connected
-        // runtime. We deliberately do NOT gate on `pid != null`: a mid-spawn agent
+        // A non-`unknown`, non-`errored` agent on a connected runtime is live.
+        // Do not gate on `pid != null`: a mid-spawn agent
         // — the `state:"working", pid:null` row written before the runtime's pid
         // ack lands — is live, and treating it as dead would respawn it and
         // duplicate the coordinator on a race.

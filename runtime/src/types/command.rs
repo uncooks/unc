@@ -144,57 +144,6 @@ pub struct SpawnFile {
     pub content: String,
 }
 
-/// Opaque filesystem witnesses are decimal device/inode pairs rather than JSON
-/// numbers: a control plane must echo even a 64-bit inode without rounding.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RetainedDirectory {
-    pub root: Box<str>,
-    pub target: Option<Box<str>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum RetainedEntry {
-    Workspace {
-        agent_id: String,
-        execution_generation: Option<u64>,
-        spawn_incarnation_id: Option<uuid::Uuid>,
-        revision: uuid::Uuid,
-        ordinal: u64,
-        owner_ordinal: u64,
-        path: String,
-        workspace: RetainedDirectory,
-        agent_dir: RetainedDirectory,
-        runtime_dir: RetainedDirectory,
-    },
-    SessionLocator {
-        agent_id: String,
-        revision: uuid::Uuid,
-    },
-}
-
-impl RetainedEntry {
-    pub fn agent_id(&self) -> &str {
-        match self {
-            Self::Workspace { agent_id, .. } | Self::SessionLocator { agent_id, .. } => agent_id,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum RetainedScope {
-    Workspace,
-    Agent,
-    Locator,
-}
-
 /// The branches of one repository that a `PruneBranches` must keep.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchKeepSet {
@@ -212,6 +161,7 @@ pub enum Command {
     ConfigureToolchains {
         toolchains: Vec<crate::toolchain::ToolchainPin>,
         repo_retention_days: super::RepoRetentionPolicies,
+        retention_complete: bool,
     },
     RewrapAccountSecrets {
         result: serde_json::Value,
@@ -274,7 +224,6 @@ pub enum Command {
     StopAgent {
         agent_id: AgentId,
         reason: Option<String>,
-        keep_worktree: bool,
         expected_execution_generation: Option<u64>,
         expected_spawn_incarnation_id: Option<uuid::Uuid>,
     },
@@ -451,31 +400,11 @@ pub enum Command {
         expected_execution_generation: u64,
         expected_spawn_incarnation_id: uuid::Uuid,
     },
-    /// Remove a worktree without requiring a live agent. Used for cleanup
-    /// when a task reaches terminal state and the agent is already gone.
-    ///
-    /// A supplied `repo_url` must be paired with the verified forge owner.
-    /// Without the pair, removal requires independent local ownership proof
-    /// for the exact workspace. Prune only the positively identified store.
-    ///
-    /// SECURITY: `worktree_path` is an absolute path supplied over the wire,
-    /// which makes this an arbitrary-recursive-delete primitive. It is bounded
-    /// by canonicalising the path and rejecting anything that does not resolve
-    /// strictly under `<repos_dir>/worktrees/` — enforced whether or not
-    /// `repo_url` is present. Do not remove that check.
-    RemoveWorktree {
-        repo_url: Option<String>,
-        verified_owner: Option<super::VerifiedRepoOwner>,
-        worktree_path: String,
-        expected_agent_id: Option<AgentId>,
-        expected_execution_generation: Option<u64>,
-        expected_spawn_incarnation_id: Option<uuid::Uuid>,
-    },
     /// Run the project's cleanup command inside a worktree that is being KEPT,
     /// to drop the build artifacts a finished agent left in it.
     ///
-    /// SECURITY: arbitrary shell plus a caller-supplied path. Confined exactly
-    /// like [`Command::RemoveWorktree`] — canonicalise, refuse anything not
+    /// SECURITY: arbitrary shell plus a caller-supplied path. Canonicalise,
+    /// refuse anything not
     /// strictly under `<repos_dir>/worktrees/<bucket>/<agent>` — and, because
     /// worktree dirs are named by agent id, the leaf must equal
     /// `expected_agent_id`. Refused outright for an agent that is live or
@@ -487,13 +416,14 @@ pub enum Command {
         expected_execution_generation: u64,
         timeout_secs: u64,
     },
-    ListRetainedMetadata {
-        page_size: usize,
-        cursor: Option<String>,
+    RemoveCheckout {
+        agent_id: AgentId,
     },
-    ReconcileRetainedMetadata {
-        entry: crate::types::RetainedEntry,
-        scope: crate::types::RetainedScope,
+    RemoveAgent {
+        agent_id: AgentId,
+    },
+    ListAgentIds {
+        after: Option<i32>,
     },
     /// Delete stale local branches (`refs/heads/*`) of every bare clone under
     /// `--repos-dir`. `repos` is the KEEP set by repo URL; a clone without an
@@ -504,27 +434,9 @@ pub enum Command {
     PruneBranches {
         repos: Vec<BranchKeepSet>,
     },
-    /// Enumerate worktree directories on disk. Read-only: it never deletes,
-    /// prunes, or repairs anything — the control plane inspects the listing and
-    /// follows up with per-path `RemoveWorktree` for whatever it decides to
-    /// reclaim.
-    ///
-    /// `repo_url` is optional because the motivating case cannot supply it:
-    /// deleting a project cascades its `agents` rows away without telling the
-    /// runtime, so the control plane is left hunting orphans for a repo it can
-    /// no longer name. `None` scans every repo under `<repos_dir>/worktrees/`.
-    ///
-    /// `include_sizes` defaults to false: the sweeper only needs `path` +
-    /// `has_gitdir` to act, and those are nearly free, while sizing walks every
-    /// file on the host (~155s, past the 30s ack budget). Callers wanting sizes
-    /// opt in and raise their own timeout.
+    /// Read-only absence probe for exact managed workspace paths.
     ListWorktrees {
-        repo_url: Option<String>,
-        verified_owner: Option<super::VerifiedRepoOwner>,
-        include_sizes: bool,
-        page_size: usize,
-        cursor: Option<String>,
-        check_paths: Option<Vec<String>>,
+        check_paths: Vec<String>,
     },
     /// Read-only snapshot of one agent's worktree: HEAD sha, branch, and
     /// whether anything is uncommitted. Answered synchronously in the command
@@ -760,7 +672,7 @@ pub enum Command {
     ///
     /// Deliberately liveness-INDEPENDENT: every path is reconstructed from
     /// `--repos-dir` + `agent_id` + `repo_url` (the same derivation
-    /// [`Command::PurgeAgentSession`] uses), so an export works long after the
+    /// the runtime records), so an export works long after the
     /// agent process exited. Looking the agent up in the live map — what the
     /// old codex-only export command did — is exactly what made downloads need a
     /// running pid.
@@ -820,29 +732,6 @@ pub enum Command {
         service: PreviewService,
         expected_execution_generation: Option<u64>,
     },
-    /// Permanently delete an agent's Claude CLI session transcript directory
-    /// (`<claude-config>/projects/<hash(cwd)>`), keyed on the agent's worktree
-    /// cwd. Sent only from permanent-delete paths (task-data retention, project
-    /// delete) — NOT normal terminal teardown, since a resumed task replays that
-    /// transcript at the same cwd hash.
-    ///
-    /// The runtime uses execution-bound evidence of the original absolute cwd,
-    /// even if the workspace is gone. Repository and path hints cannot replace
-    /// that evidence.
-    ///
-    /// SECURITY: like `RemoveWorktree` this is a recursive-delete primitive; the
-    /// handler asserts the resolved directory sits under `<claude-config>/projects/`
-    /// before removing it. Only Claude's cwd-keyed transcript store is per-agent;
-    /// codex/opencode use shared session stores and are intentionally out of scope.
-    PurgeAgentSession {
-        repo_url: Option<String>,
-        verified_owner: Option<super::VerifiedRepoOwner>,
-        task_id: String,
-        expected_execution_generation: u64,
-        expected_spawn_incarnation_id: uuid::Uuid,
-        worktree_path: Option<String>,
-        agent_id: AgentId,
-    },
 }
 
 /// Which local service a preview tunnel proxies to.
@@ -901,7 +790,8 @@ impl Command {
             | Command::ExportAgentSession { agent_id, .. }
             | Command::StartPreviewTunnel { agent_id, .. }
             | Command::StopPreviewTunnel { agent_id, .. }
-            | Command::PurgeAgentSession { agent_id, .. } => Some(agent_id.0.as_str()),
+            | Command::RemoveCheckout { agent_id }
+            | Command::RemoveAgent { agent_id } => Some(agent_id.0.as_str()),
             Command::CleanWorktree {
                 expected_agent_id, ..
             } => Some(expected_agent_id.0.as_str()),
@@ -916,9 +806,7 @@ impl Command {
             | Command::ProvideAuthInput { .. }
             | Command::ConfigureToolchains { .. }
             | Command::OpencodeAuth { .. }
-            | Command::RemoveWorktree { .. }
-            | Command::ListRetainedMetadata { .. }
-            | Command::ReconcileRetainedMetadata { .. }
+            | Command::ListAgentIds { .. }
             | Command::PruneBranches { .. }
             | Command::ListWorktrees { .. }
             | Command::QueryClaudeUsage { .. } => None,
@@ -962,10 +850,10 @@ impl Command {
             Command::OpencodeAuth { .. } => "OpencodeAuth",
             Command::ProvideAnswers { .. } => "ProvideAnswers",
             Command::ProvideFeedback { .. } => "ProvideFeedback",
-            Command::RemoveWorktree { .. } => "RemoveWorktree",
             Command::CleanWorktree { .. } => "CleanWorktree",
-            Command::ListRetainedMetadata { .. } => "ListRetainedMetadata",
-            Command::ReconcileRetainedMetadata { .. } => "ReconcileRetainedMetadata",
+            Command::RemoveCheckout { .. } => "RemoveCheckout",
+            Command::RemoveAgent { .. } => "RemoveAgent",
+            Command::ListAgentIds { .. } => "ListAgentIds",
             Command::PruneBranches { .. } => "PruneBranches",
             Command::ListWorktrees { .. } => "ListWorktrees",
             Command::WorktreeStatus { .. } => "WorktreeStatus",
@@ -992,7 +880,6 @@ impl Command {
             Command::ExportAgentSession { .. } => "ExportAgentSession",
             Command::StartPreviewTunnel { .. } => "StartPreviewTunnel",
             Command::StopPreviewTunnel { .. } => "StopPreviewTunnel",
-            Command::PurgeAgentSession { .. } => "PurgeAgentSession",
         }
     }
 
@@ -1022,24 +909,14 @@ impl Command {
             Command::StopAgent {
                 agent_id,
                 reason,
-                keep_worktree,
                 expected_execution_generation,
                 expected_spawn_incarnation_id,
             } => format!(
-                "StopAgent(agent_id={}, reason={:?}, keep_worktree={}, expected_execution_generation={:?}, expected_spawn_incarnation_id={:?})",
+                "StopAgent(agent_id={}, reason={:?}, expected_execution_generation={:?}, expected_spawn_incarnation_id={:?})",
                 agent_id,
                 reason,
-                keep_worktree,
                 expected_execution_generation,
                 expected_spawn_incarnation_id,
-            ),
-            Command::RemoveWorktree {
-                repo_url,
-                worktree_path,
-                ..
-            } => format!(
-                "RemoveWorktree(repo_url={:?}, worktree_path={:?})",
-                repo_url, worktree_path
             ),
             Command::CleanWorktree {
                 worktree_path,
@@ -1051,25 +928,17 @@ impl Command {
                 "CleanWorktree(worktree_path={:?}, expected_agent_id={}, expected_execution_generation={}, timeout_secs={})",
                 worktree_path, expected_agent_id, expected_execution_generation, timeout_secs
             ),
-            Command::ListRetainedMetadata { .. } => "ListRetainedMetadata".to_owned(),
-            Command::ReconcileRetainedMetadata { entry,.. } => format!("ReconcileRetainedMetadata(agent_id={})",entry.agent_id()),
+            Command::RemoveCheckout { agent_id } | Command::RemoveAgent { agent_id } => {
+                format!("{}(agent_id={agent_id})", self.kind())
+            }
+            Command::ListAgentIds { after } => format!("ListAgentIds(after={after:?})"),
             Command::PruneBranches { repos } => format!(
                 "PruneBranches(repos={}, keep_branches={})",
                 repos.len(),
                 repos.iter().map(|repo| repo.keep_branches.len()).sum::<usize>()
             ),
-            Command::ListWorktrees {
-                repo_url,
-                include_sizes,
-                page_size,
-                cursor,
-                check_paths,
-                ..
-            } => {
-                format!(
-                    "ListWorktrees(repo_url={:?}, include_sizes={}, page_size={}, cursor={}, check_paths={:?})",
-                    repo_url, include_sizes, page_size, cursor.is_some(), check_paths.as_ref().map(Vec::len)
-                )
+            Command::ListWorktrees { check_paths } => {
+                format!("ListWorktrees(paths={})", check_paths.len())
             }
             Command::WorktreeStatus { agent_id, .. } => {
                 format!("WorktreeStatus(agent_id={})", agent_id)
@@ -1341,10 +1210,6 @@ impl Command {
             } => format!(
                 "StopPreviewTunnel(agent_id={}, tunnel_id={:?}, service={:?})",
                 agent_id, tunnel_id, service
-            ),
-            Command::PurgeAgentSession { repo_url, agent_id, .. } => format!(
-                "PurgeAgentSession(agent_id={}, repo_url={:?})",
-                agent_id, repo_url
             ),
             Command::ConfigureToolchains { .. } => "ConfigureToolchains".into(),
             // Five fields here hold secrets: `key`, `code`, the oauth prompt

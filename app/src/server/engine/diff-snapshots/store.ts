@@ -66,7 +66,13 @@ function ownerWhere(owner: UploadIdentity) {
     eq(agents.id, owner.agentId),
     eq(agents.runtimeId, owner.runtimeId),
     eq(agents.executionGeneration, owner.generation),
-    eq(agents.turnIncarnationId, owner.incarnation),
+    or(
+      eq(agents.turnIncarnationId, owner.incarnation),
+      and(
+        isNull(agents.turnIncarnationId),
+        eq(agents.runtimeSpawnTerminalIncarnationId, owner.incarnation),
+      ),
+    ),
   );
 }
 export async function uploadSnapshot(db: AppDb, request: Request): Promise<number> {

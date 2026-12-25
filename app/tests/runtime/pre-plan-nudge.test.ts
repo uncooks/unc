@@ -98,7 +98,7 @@ interface CapturedCommand {
   commandId: string;
   command: {
     type: string;
-    agentId?: string;
+    agentId?: string | number;
     text?: string;
     expectedExecutionGeneration?: number;
     expectedSpawnIncarnationId?: string;

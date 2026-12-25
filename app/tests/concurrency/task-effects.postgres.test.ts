@@ -671,7 +671,7 @@ describePostgres("task effect outbox under real concurrency", () => {
             v: RUNTIME_PROTOCOL_VERSION,
             kind: "command" as const,
             commandId: newWireCommandId(),
-            command: stopAgentCommand(String(agent.id), "relay proof", true, 0, incarnation),
+            command: stopAgentCommand(String(agent.id), "relay proof", 0, incarnation),
           },
           dispatchFence: Object.assign(
             () => Promise.reject(new Error("Caller fence must remain serializable")),
@@ -792,12 +792,12 @@ describePostgres("task effect outbox under real concurrency", () => {
     const scope = await freshScope();
     const held = await insertPendingEffect(seeder, {
       ...scope,
-      kind: "worktree_cleanup",
+      kind: "task_data_purge",
       target: "held",
     });
     const free = await insertPendingEffect(seeder, {
       ...scope,
-      kind: "worktree_cleanup",
+      kind: "task_data_purge",
       target: "free",
     });
 
@@ -836,7 +836,7 @@ describePostgres("task effect outbox under real concurrency", () => {
       ids.push(
         await insertPendingEffect(seeder, {
           ...scope,
-          kind: "worktree_cleanup",
+          kind: "task_data_purge",
           target: `disjoint-${String(i)}`,
         }),
       );
@@ -1035,7 +1035,7 @@ describePostgres("task effect outbox under real concurrency", () => {
     const scope = await freshScope();
     const effectId = await insertPendingEffect(seeder, {
       ...scope,
-      kind: "worktree_cleanup",
+      kind: "task_data_purge",
       target: "reclaim",
     });
 
@@ -1112,7 +1112,7 @@ describePostgres("task effect outbox under real concurrency", () => {
   it("returns an expired unsent effect without charging an attempt when recovery overlaps", async () => {
     const id = await insertPendingEffect(seeder, {
       ...(await freshScope()),
-      kind: "worktree_cleanup",
+      kind: "task_data_purge",
       target: "late-unsent-release",
     });
     const claimant = await env.session("unsent effect release");
@@ -1249,12 +1249,12 @@ describePostgres("task effect outbox under real concurrency", () => {
     const scope = await freshScope();
     const dueNow = await insertPendingEffect(seeder, {
       ...scope,
-      kind: "worktree_cleanup",
+      kind: "task_data_purge",
       target: "due-now",
     });
     const dueLater = await insertPendingEffect(seeder, {
       ...scope,
-      kind: "worktree_cleanup",
+      kind: "task_data_purge",
       target: "due-later",
       availableInSeconds: 3600,
     });
@@ -1305,7 +1305,7 @@ describePostgres("task effect outbox under real concurrency", () => {
     const scope = await freshScope();
     const effectId = await insertPendingEffect(seeder, {
       ...scope,
-      kind: "worktree_cleanup",
+      kind: "task_data_purge",
       target: "ttl-anchor",
     });
     const worker = await env.session("ttl-worker");
@@ -1361,7 +1361,7 @@ describePostgres("task effect outbox under real concurrency", () => {
       `INSERT INTO task_effects
          (id, origin_key, task_id, effect_kind, target, state, available_at,
           origin_cycle, payload)
-       SELECT 'plan-terminal-' || n, 'lifecycle:'||$1, $2, 'worktree_cleanup',
+       SELECT 'plan-terminal-' || n, 'lifecycle:'||$1, $2, 'task_data_purge',
               'plan-terminal-target-' || n, 'succeeded', now() - interval '1 day',
               1, '{}'::jsonb
        FROM generate_series(1, 20000) AS n`,
@@ -1371,7 +1371,7 @@ describePostgres("task effect outbox under real concurrency", () => {
       `INSERT INTO task_effects
          (id, origin_key, task_id, effect_kind, target, state, available_at,
           origin_cycle, payload)
-       SELECT 'plan-pending-' || n, 'lifecycle:'||$1, $2, 'worktree_cleanup',
+       SELECT 'plan-pending-' || n, 'lifecycle:'||$1, $2, 'task_data_purge',
               'plan-pending-target-' || n, 'pending', now() - interval '1 minute',
               1, '{}'::jsonb
        FROM generate_series(1, 10) AS n`,
@@ -1382,7 +1382,7 @@ describePostgres("task effect outbox under real concurrency", () => {
          (id, origin_key, task_id, effect_kind, target, state, available_at,
           lease_token, lease_expires_at, attempts, attempt_state,
           origin_cycle, payload)
-       SELECT 'plan-leased-' || n, 'lifecycle:'||$1, $2, 'worktree_cleanup',
+       SELECT 'plan-leased-' || n, 'lifecycle:'||$1, $2, 'task_data_purge',
               'plan-leased-target-' || n, 'leased', now() - interval '2 minutes',
               'plan-token-' || n, now() - interval '1 minute', 1, 'claimed',
               1, '{}'::jsonb
@@ -1395,7 +1395,7 @@ describePostgres("task effect outbox under real concurrency", () => {
       `EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)
        SELECT id FROM task_effects
        WHERE state = 'pending' AND available_at <= now()
-         AND effect_kind IN ('worktree_cleanup')
+         AND effect_kind IN ('task_data_purge')
        ORDER BY available_at, id
        FOR UPDATE SKIP LOCKED
        LIMIT 5`,
