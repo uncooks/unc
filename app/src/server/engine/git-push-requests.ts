@@ -2312,7 +2312,10 @@ async function driveGitPushInner(
     } else if (error instanceof CommandAckRejectedError) {
       if (error.errorCode === "redaction_capacity_exceeded")
         await failNotStarted("runtime redaction registry is full", "redaction_capacity_exceeded");
-      else await notStarted(reportPublicFailure(error, "git-push"), "permanent");
+      else {
+        reportPublicFailure(error, "git-push");
+        await notStarted(publicFailureReason("push_runtime_refused"), "permanent");
+      }
     } else if (error instanceof GitPushFenceError || error instanceof CoverageChangedError) {
       await notStarted(error.message, "permanent");
     } else if (error instanceof CommandNotDispatchedError) {
@@ -3737,8 +3740,11 @@ export function pushFailureCatalogCopy(row: GitPushRequestRow): string {
     case "transient":
       return publicFailureReason("push_transient_exhausted");
     case "permanent":
-    case null:
-      return publicFailureReason("push_refused");
+    case null: {
+      // A rejected start is stored as this text; every other refusal came after the start.
+      const runtimeRefused = publicFailureReason("push_runtime_refused");
+      return row.error === runtimeRefused ? runtimeRefused : publicFailureReason("push_refused");
+    }
   }
 }
 

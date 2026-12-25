@@ -95,7 +95,7 @@ describe("pushCoordinatorIfDirty failure events", () => {
           dedupeKey: `auto-push-failed:${row.ownerEffectId}`,
           payload: {
             type: "SystemPushFailed",
-            reason: `${publicFailureReason("push_refused")}. Details: Internal server error`,
+            reason: publicFailureReason("push_runtime_refused"),
           },
         },
       ]);

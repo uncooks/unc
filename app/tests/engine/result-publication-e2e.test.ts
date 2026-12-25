@@ -2635,9 +2635,7 @@ describe("exact Result publication outbox", () => {
           runtimeId: identity.runtimeId,
           executionGeneration: identity.executionGeneration,
           spawnIncarnationId: identity.spawnIncarnationId,
-          commandId: ulid(),
           payload: {},
-          state: "pending",
         });
         return identity.spawnIncarnationId;
       },
@@ -5052,7 +5050,7 @@ describe("exact Result publication outbox", () => {
       const { db, pglite, seeded, headSha } = await fixture(2204);
       try {
         await attachRuntime(db, seeded);
-        await submit(db, seeded, "cache-publication");
+        const result = await submit(db, seeded, "cache-publication");
         const push = cachedPush(headSha, failure === "rejected" ? "rejected" : "timeout");
         const provider = providerForHead(headSha);
         await runPublication(db, seeded.taskId);
@@ -5061,6 +5059,14 @@ describe("exact Result publication outbox", () => {
           resultPublishPushSequence: failure === "rejected" ? 1 : 0,
         });
         if (failure === "rejected") {
+          const refused = publicFailureReason("push_runtime_refused");
+          expect(first).toMatchObject({ state: "failed", errorClass: "permanent", error: refused });
+          expect(
+            await loadResultPublicationView(db, {
+              taskId: seeded.taskId,
+              attemptId: result.attemptId,
+            }),
+          ).toMatchObject({ failure: refused });
           await expect(runPublication(db, seeded.taskId)).resolves.toEqual({ outcome: "settled" });
           expect(push.sentIds).toHaveLength(2);
           expect(push.sentIds[1]).not.toBe(push.sentIds[0]);
