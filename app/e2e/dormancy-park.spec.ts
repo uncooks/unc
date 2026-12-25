@@ -10,7 +10,11 @@ import { taskEntitySchema } from "@/lib/task-state/entity";
 import { clientCheckpointSchema } from "@/lib/client-cache/schema";
 import { readCheckpointRows } from "./helpers/client-db";
 import { captureTrpcProcedureCalls } from "./helpers/trpc-request-capture";
-import { gitLabWebhookRegistrationRequests } from "./helpers/gitlab-webhooks";
+import { createGitLabWebhooks, gitLabWebhookRegistrationRequests } from "./helpers/gitlab-webhooks";
+import {
+  PINNED_START_BRANCH_CHECK_CAPABILITY,
+  REPOSITORY_BOUND_HOOKS_CAPABILITY,
+} from "@/server/runtime/protocol";
 import { fakeGitLabRuntimeResults } from "./helpers/fake-gitlab-runtime";
 import { test, expect, type Page } from "@playwright/test";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
@@ -82,6 +86,7 @@ test.describe("Dormancy park", () => {
   let seed: Awaited<ReturnType<typeof seedAuthUserAndOrg>>;
   let client: ReturnType<typeof createTrpcClient>;
   let projectId = "";
+  let remoteId = "";
   let workflowId = "";
   let conversationWorkflowId = "";
   let coordinatorRoleId = "";
@@ -137,9 +142,14 @@ test.describe("Dormancy park", () => {
 
     if (!fakeRuntime) throw new Error("Fake runtime is not connected");
     const commandBaseline = fakeRuntime.commands().length;
+    const { cardChangeSeq } = await client.task.repositorySetup.query({
+      projectId,
+      taskId: task.id,
+    });
     const started = await client.task.startTask.mutate({
       projectId,
       taskId: task.id,
+      expectedCardChangeSeq: cardChangeSeq,
       adapterType: "claude",
       model: "claude",
       runtimeId: fakeRuntime.runtimeId,
@@ -239,7 +249,7 @@ test.describe("Dormancy park", () => {
     if (!fakeGitLab) throw new Error("Fake GitLab is not running");
     expect(fakeGitLab.requests).toEqual(
       gitLabWebhookRegistrationRequests(
-        `${new URL(projectBaseURL()).origin}/api/webhooks/${projectId}`,
+        `${new URL(projectBaseURL()).origin}/api/webhooks/${projectId}/${remoteId}`,
       ),
     );
     fakeGitLab.assertNoErrors();
@@ -286,7 +296,7 @@ test.describe("Dormancy park", () => {
     if (!fakeGitLab) throw new Error("Fake GitLab is not running");
     fakeRuntime = await connectFakeRuntime(client, origin, {
       ackCommands: true,
-      capabilities: [],
+      capabilities: [PINNED_START_BRANCH_CHECK_CAPABILITY, REPOSITORY_BOUND_HOOKS_CAPABILITY],
       results: { ProviderOp: fakeGitLabRuntimeResults(fakeGitLab) },
     });
     const project = await client.e2e.seedRepositoryProject.mutate({
@@ -301,9 +311,13 @@ test.describe("Dormancy park", () => {
       },
     });
     projectId = project.id;
+    ({ remoteId } = await createGitLabWebhooks({
+      provider: fakeGitLab,
+      baseURL: origin,
+    }).ensureRegistered(client, projectId));
     expect(fakeGitLab.requests).toEqual(
       gitLabWebhookRegistrationRequests(
-        `${new URL(projectBaseURL()).origin}/api/webhooks/${projectId}`,
+        `${new URL(projectBaseURL()).origin}/api/webhooks/${projectId}/${remoteId}`,
       ),
     );
     fakeGitLab.assertNoErrors();
