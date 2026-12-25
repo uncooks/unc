@@ -489,7 +489,7 @@ export async function remotePatOwnerEmails(db: AppDbOrTx, refs: readonly RemoteR
 /**
  * Credential readiness of exact attached remotes, in request order: whether
  * automation can authenticate to each, and what stops it. No branch rule is
- * read; the exact branch check owns branch policy.
+ * read; whatever pushes to a branch checks its rule.
  */
 export async function remoteCredentialReadiness(db: AppDbOrTx, refs: readonly Request[]) {
   return (await resolve(db, refs, "automation")).map((r) =>

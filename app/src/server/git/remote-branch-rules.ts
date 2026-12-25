@@ -198,7 +198,10 @@ async function readObservedSigningRule(
 
 interface SettlementOptions {
   branchIndependent?: true;
-  /** A first start: cap lock waits and report contention as unsent, so its owner retries. */
+  /**
+   * Creating a first start's missing base: cap lock waits and report contention
+   * as unsent, so its owner retries.
+   */
   firstStart?: true;
 }
 
@@ -295,9 +298,10 @@ async function settleSigningObservation(
 }
 
 /**
- * The guarded settlement for online callers (the Recheck and the pinned
- * start). `observed` is this caller's own observation (`null` when it read
- * nothing definitive); `stored` is the durable rule after it. A definitive
+ * The guarded settlement for online callers: the Recheck, creating a missing
+ * base branch, Git sync and goal base amendment, and a publication's reread of
+ * a recorded rule. `observed` is this caller's own observation (`null` when it
+ * read nothing definitive); `stored` is the durable rule after it. A definitive
  * observation is stored only while this caller's reservation is current;
  * `null` stores nothing. A reservation superseded with the fence intact
  * re-reserves and reads again, at most `SIGNING_SETTLEMENT_ATTEMPTS` times:
@@ -436,11 +440,11 @@ export async function settleSelectedMissingBranchPolicy(
 }
 
 /**
- * The pinned start's check of an existing selected branch: a fresh rule read
- * settled by this caller alone, deciding from its own observation, else the
- * stored rule. Still contended → a transient error, never lost access.
- * Signing evidence can block, but cannot authorize a checkout or stand in for
- * branch lookup.
+ * The rule check of Git sync and goal base amendment, before they look the
+ * branch up: a fresh read settled by this caller alone, deciding from its own
+ * observation, else the stored rule. Still contended → a transient error,
+ * never lost access. A rule that allows the branch says nothing about whether
+ * it exists.
  */
 export async function assertSelectedRemoteBranchRules(
   db: AppDb,

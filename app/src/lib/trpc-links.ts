@@ -234,8 +234,8 @@ function observedFetch(
  * without waiting for unrelated readers in its batch.
  *
  * `project.checkBranchExists` goes out unbatched as well: it waits on the
- * forge through a runtime, and the task page's slices, requested in the same
- * tick once the repository setup is cached, must not wait behind it.
+ * forge through a runtime, and other queries Loop settings sends in the same
+ * tick must not wait behind it.
  *
  * Each historical branch or commit open travels alone: the server answers
  * null to any HTTP request carrying more than one operation, so an explicit

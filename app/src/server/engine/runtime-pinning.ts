@@ -80,7 +80,7 @@ export function taskBaseBranch(
   return task.baseBranch ?? execution.defaultBranch;
 }
 
-/** Check the exact writable branch before branch existence or creation. */
+/** Check the exact branch's signing rule, then whether the branch exists. */
 async function checkSelectedBranch(db: AppDb, target: SelectedBranchProvider, branch: string) {
   const normalized = normalizeBranchName(branch);
   if (!normalized.ok || normalized.value !== branch)
