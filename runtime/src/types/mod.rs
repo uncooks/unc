@@ -20,7 +20,8 @@ pub use config::{
     ModelTier, ParkedSibling, SpawnConfig,
 };
 pub use error::{
-    AdapterError, ErrorClass, RuntimeError, SpawnError, WorktreeCliError, WorktreePaths,
+    AdapterError, ErrorClass, PushExecution, PushExecutionMismatch, RuntimeError, SpawnError,
+    WorktreeCliError, WorktreePaths,
 };
 pub use guardrail::{
     flatten_display_text, write_owned_atomic, CommandGuardrailLabel, CommandTokenPrefix,

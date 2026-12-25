@@ -53,6 +53,79 @@ pub enum AdapterError {
     Other(String),
 }
 
+/// One run of an agent, as a push or the runtime's own records name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushExecution {
+    pub generation: Option<u64>,
+    pub incarnation: Option<uuid::Uuid>,
+}
+
+impl std::fmt::Display for PushExecution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.generation {
+            Some(generation) => write!(f, "generation {generation}")?,
+            None => f.write_str("unknown generation")?,
+        }
+        match self.incarnation {
+            Some(incarnation) => write!(f, " incarnation {incarnation}"),
+            None => f.write_str(" unknown incarnation"),
+        }
+    }
+}
+
+/// Why a push names an execution or checkout this runtime cannot match. Every
+/// text is distinct, so the rejection log line identifies the failed check.
+#[derive(Debug, thiserror::Error)]
+pub enum PushExecutionMismatch {
+    #[error("the push names a different worktree path")]
+    WorktreePath,
+    #[error("the runtime has no durable signal store")]
+    NoDurableStore,
+    #[error(
+        "the push expects {expected} of task {task_id}, but the last recorded session is {known} \
+         of task {known_task_id}"
+    )]
+    SessionExecution {
+        expected: PushExecution,
+        task_id: String,
+        known: PushExecution,
+        known_task_id: String,
+    },
+    #[error("the session of {expected} ran in a different directory")]
+    SessionDirectory { expected: PushExecution },
+    #[error("the session of {expected} used a different repository")]
+    SessionRepository { expected: PushExecution },
+    #[error("the agent has no recorded session and is not known to run task {task_id}")]
+    UnknownTask { task_id: String },
+    #[error("an agent start is in progress")]
+    StartInProgress,
+    #[error("the push expects {expected}, but the live process is {known}")]
+    LiveExecution {
+        expected: PushExecution,
+        known: PushExecution,
+    },
+    #[error("the live process of {expected} has no recorded session")]
+    LiveSessionMissing { expected: PushExecution },
+    #[error("the live process of {expected} uses a different repository")]
+    LiveRepository { expected: PushExecution },
+    #[error("there is no exit record of {expected}")]
+    NoExitRecord { expected: PushExecution },
+    #[error("{expected} failed to start")]
+    ExitIsSpawnFailure { expected: PushExecution },
+    #[error("the worktree of {expected} was already cleaned up")]
+    WorktreeSettled { expected: PushExecution },
+    #[error("the push expects {expected}, but {newer} may have exited after it")]
+    NewerExit {
+        expected: PushExecution,
+        newer: PushExecution,
+    },
+    #[error("the exit record of {expected} has no {missing}")]
+    CheckoutEvidence {
+        expected: PushExecution,
+        missing: &'static str,
+    },
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
     #[error(transparent)]
@@ -74,6 +147,8 @@ pub enum RuntimeError {
     WorkspaceCleanupInProgress,
     #[error("agent already exists: {0}")]
     AgentExists(String),
+    #[error("Git push execution or checkout does not match: {0}")]
+    PushExecutionMismatch(#[from] PushExecutionMismatch),
     #[error("WorktreeStatus: {diagnostic}")]
     WorktreeGitFailed {
         cause: super::RuntimeFailureCause,
@@ -302,5 +377,69 @@ mod repo_auth_tests {
         let other =
             RuntimeError::Other("failure".into()).with_failed_repo("https://github.com/o/r");
         assert!(other.failed_repo_url().is_none());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_execution_mismatches_have_distinct_texts() {
+        use PushExecutionMismatch::*;
+        let expected = PushExecution {
+            generation: Some(0),
+            incarnation: Some(uuid::Uuid::from_u128(1)),
+        };
+        let known = PushExecution {
+            generation: None,
+            incarnation: None,
+        };
+        let e = || expected.clone();
+        let k = || known.clone();
+        let mismatches = [
+            WorktreePath,
+            NoDurableStore,
+            SessionExecution {
+                expected: e(),
+                task_id: "1".into(),
+                known: k(),
+                known_task_id: "2".into(),
+            },
+            SessionDirectory { expected: e() },
+            SessionRepository { expected: e() },
+            UnknownTask {
+                task_id: "1".into(),
+            },
+            StartInProgress,
+            LiveExecution {
+                expected: e(),
+                known: k(),
+            },
+            LiveSessionMissing { expected: e() },
+            LiveRepository { expected: e() },
+            NoExitRecord { expected: e() },
+            ExitIsSpawnFailure { expected: e() },
+            WorktreeSettled { expected: e() },
+            NewerExit {
+                expected: e(),
+                newer: k(),
+            },
+            CheckoutEvidence {
+                expected: e(),
+                missing: "worktree",
+            },
+        ];
+        let count = mismatches.len();
+        let texts: std::collections::BTreeSet<String> = mismatches
+            .into_iter()
+            .map(|mismatch| RuntimeError::from(mismatch).to_string())
+            .collect();
+        assert_eq!(texts.len(), count, "{texts:#?}");
+        assert!(texts.contains(
+            "Git push execution or checkout does not match: the push expects generation 0 \
+             incarnation 00000000-0000-0000-0000-000000000001 of task 1, but the last recorded \
+             session is unknown generation unknown incarnation of task 2"
+        ));
     }
 }

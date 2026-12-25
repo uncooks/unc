@@ -57,8 +57,9 @@ use crate::pty::PtySession;
 use crate::repo::{self, RepoLockMap};
 use crate::types::{
     AgentId, AgentRecord, AgentState, Command, ErrorClass, ExitReason, ForkSource, GitConfig,
-    LinkedRepo, McpConfig, Result, RuntimeError, RuntimeFailureCause, RuntimeFailureScope,
-    RuntimeOperation, RuntimeOperationFailure, Signal, SpawnConfig, SpawnFile, WorktreeKind,
+    LinkedRepo, McpConfig, PushExecution, PushExecutionMismatch, Result, RuntimeError,
+    RuntimeFailureCause, RuntimeFailureScope, RuntimeOperation, RuntimeOperationFailure, Signal,
+    SpawnConfig, SpawnFile, WorktreeKind,
 };
 use crate::worktree;
 use git_push_renewal::{PushCredentialRenewals, RenewedCredential};
@@ -9402,30 +9403,56 @@ impl RuntimeEngine {
             GitPushCredential::Ssh(execution, _) => Some(execution),
             GitPushCredential::Token(..) => pinned.as_ref(),
         };
-        let stale = || RuntimeError::Other("Git push execution or checkout does not match".into());
+        let expected = |execution: &SshPushExecution| PushExecution {
+            generation: Some(execution.execution_generation),
+            incarnation: Some(execution.spawn_incarnation_id),
+        };
         let exact_session = if let Some(execution) = ssh {
             if execution.worktree_path != path {
-                return Err(stale());
+                return Err(PushExecutionMismatch::WorktreePath.into());
             }
-            let store = self.durable_store.read().await.clone().ok_or_else(stale)?;
+            let store = self
+                .durable_store
+                .read()
+                .await
+                .clone()
+                .ok_or(PushExecutionMismatch::NoDurableStore)?;
             match store.session_execution(job.agent_id.to_string()).await? {
-                Some(known)
-                    if known.key.task_id == execution.task_id
-                        && known.key.generation == execution.execution_generation
-                        && known.key.incarnation == execution.spawn_incarnation_id
-                        && known.cwd.as_deref().map(std::path::Path::new) == Some(path)
-                        && known.repo.as_ref().is_some_and(|known_repo| {
-                            known_repo.endpoint_key == job.selected.binding.endpoint_key()
-                                && &known_repo.owner == job.selected.binding.owner()
-                        }) =>
-                {
+                Some(known) => {
+                    let expected = expected(execution);
+                    let recorded = PushExecution {
+                        generation: Some(known.key.generation),
+                        incarnation: Some(known.key.incarnation),
+                    };
+                    if recorded != expected || known.key.task_id != execution.task_id {
+                        return Err(PushExecutionMismatch::SessionExecution {
+                            expected,
+                            task_id: execution.task_id.clone(),
+                            known: recorded,
+                            known_task_id: known.key.task_id,
+                        }
+                        .into());
+                    }
+                    if known.cwd.as_deref().map(std::path::Path::new) != Some(path) {
+                        return Err(PushExecutionMismatch::SessionDirectory { expected }.into());
+                    }
+                    if !known.repo.as_ref().is_some_and(|known_repo| {
+                        known_repo.endpoint_key == job.selected.binding.endpoint_key()
+                            && &known_repo.owner == job.selected.binding.owner()
+                    }) {
+                        return Err(PushExecutionMismatch::SessionRepository { expected }.into());
+                    }
                     true
                 }
-                Some(_) => return Err(stale()),
                 // Parked executions without a session locator need exact
                 // exit-inode evidence below as well as a matching task.
                 None if store.agent_has_task(&job.agent_id.0, &execution.task_id) => false,
-                None => return Err(stale()),
+                None => {
+                    return Err(PushExecutionMismatch::UnknownTask {
+                        task_id: execution.task_id.clone(),
+                    }
+                    .into())
+                }
             }
         } else {
             false
@@ -9435,51 +9462,87 @@ impl RuntimeEngine {
         let spawning = self.spawning.read().await;
         let deferred = self.deferred_spawns.read().await;
         if spawning.contains_key(&job.agent_id) || deferred.contains_key(&job.agent_id) {
-            return Err(stale());
+            return Err(PushExecutionMismatch::StartInProgress.into());
         }
         if let Some(handle) = agents.get(&job.agent_id) {
             let workspace = job.selected.check_handle(handle, path)?;
             if let Some(execution) = ssh {
-                let status = handle.status_rx.borrow();
-                if !exact_session
-                    || status.execution_generation != Some(execution.execution_generation)
-                    || status.spawn_incarnation_id != Some(execution.spawn_incarnation_id)
-                    || handle.repo_binding.as_ref() != Some(&job.selected.binding)
-                {
-                    return Err(stale());
+                let expected = expected(execution);
+                let known = {
+                    let status = handle.status_rx.borrow();
+                    PushExecution {
+                        generation: status.execution_generation,
+                        incarnation: status.spawn_incarnation_id,
+                    }
+                };
+                if known != expected {
+                    return Err(PushExecutionMismatch::LiveExecution { expected, known }.into());
+                }
+                if !exact_session {
+                    return Err(PushExecutionMismatch::LiveSessionMissing { expected }.into());
+                }
+                if handle.repo_binding.as_ref() != Some(&job.selected.binding) {
+                    return Err(PushExecutionMismatch::LiveRepository { expected }.into());
                 }
             }
             return Ok(PushExecutionEvidence::Live(workspace));
         }
         if let Some(execution) = ssh {
+            let expected = expected(execution);
             let key = CleanupExecutionKey {
                 agent_id: job.agent_id.clone(),
                 execution_generation: Some(execution.execution_generation),
                 spawn_incarnation_id: Some(execution.spawn_incarnation_id),
             };
-            let record = exited
-                .get(&key)
-                .filter(|record| {
-                    !record.worktree_disposition.worktree_settled()
-                        && record.terminal_kind
-                            == crate::ws_client::ExitedAgentTerminalKind::AgentExited
-                })
-                .ok_or_else(stale)?;
-            if exited.keys().any(|other| {
-                other.agent_id == key.agent_id
-                    && other != &key
-                    && other.execution_generation >= key.execution_generation
-            }) {
-                return Err(stale());
+            let Some(record) = exited.get(&key) else {
+                return Err(PushExecutionMismatch::NoExitRecord { expected }.into());
+            };
+            if record.terminal_kind != crate::ws_client::ExitedAgentTerminalKind::AgentExited {
+                return Err(PushExecutionMismatch::ExitIsSpawnFailure { expected }.into());
             }
+            if record.worktree_disposition.worktree_settled() {
+                return Err(PushExecutionMismatch::WorktreeSettled { expected }.into());
+            }
+            // Idle sleep and wake keep the generation, so the exits of one
+            // generation are ordered by the ordinal they were published at.
+            // An exit without an ordinal has an unknown place and may be newer.
+            let newer = exited.iter().find(|(other, exit)| {
+                other.agent_id == key.agent_id
+                    && **other != key
+                    && match other.execution_generation.cmp(&key.execution_generation) {
+                        std::cmp::Ordering::Less => false,
+                        std::cmp::Ordering::Greater => true,
+                        std::cmp::Ordering::Equal => !exit
+                            .ordinal
+                            .zip(record.ordinal)
+                            .is_some_and(|(other, this)| other < this),
+                    }
+            });
+            if let Some((newer, _)) = newer {
+                return Err(PushExecutionMismatch::NewerExit {
+                    expected,
+                    newer: PushExecution {
+                        generation: newer.execution_generation,
+                        incarnation: newer.spawn_incarnation_id,
+                    },
+                }
+                .into());
+            }
+            let missing = |missing| PushExecutionMismatch::CheckoutEvidence {
+                expected: expected.clone(),
+                missing,
+            };
             let root = self
                 .cleanup_roots
                 .as_ref()
-                .ok_or_else(stale)?
+                .ok_or_else(|| missing("worktree root"))?
                 .worktrees
                 .clone();
-            let workspace = record.worktree.clone().ok_or_else(stale)?;
-            let bare = record.bare_repo.clone().ok_or_else(stale)?;
+            let workspace = record.worktree.clone().ok_or_else(|| missing("worktree"))?;
+            let bare = record
+                .bare_repo
+                .clone()
+                .ok_or_else(|| missing("Git store"))?;
             return Ok(PushExecutionEvidence::Parked {
                 root,
                 workspace,
@@ -16420,7 +16483,7 @@ esac
     }
 
     #[cfg(test)]
-    fn fake_supervisor_handle_for_identity(
+    pub(super) fn fake_supervisor_handle_for_identity(
         agent_id: &AgentId,
         repo_root: Option<std::path::PathBuf>,
         worktree_path: Option<std::path::PathBuf>,
@@ -24726,7 +24789,8 @@ mod cleanup_root_tests {
     }
     mod classified_spawn_tests {
         use super::super::tests::{
-            await_push_finished, initialize_command_test_store, test_command_owner,
+            await_push_finished, fake_supervisor_handle_for_identity,
+            initialize_command_test_store, test_command_owner,
         };
         use super::*;
         use crate::git_transport::test_forge::{
@@ -26491,6 +26555,378 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
             forge.set_faults([Fault::Status(403)]);
             let result = run_fixture_push(&engine, job).await;
             assert!(result.is_err());
+        }
+
+        /// One coordinator whose runs share a checkout and generation 0, as
+        /// idle sleep and wake do. Only the incarnation tells its runs apart.
+        struct SleepingCoordinator {
+            engine: RuntimeEngine,
+            store: Arc<crate::ws_client::DurableSignalStore>,
+            durable: tempfile::TempDir,
+            repos: tempfile::TempDir,
+            forge: TestForge,
+            agent_id: AgentId,
+            wt: std::path::PathBuf,
+            head: String,
+        }
+
+        impl SleepingCoordinator {
+            async fn new() -> Self {
+                let (engine, repos, forge, job, _bare, wt, head) = renewal_fixture().await;
+                let durable = tempfile::tempdir().unwrap();
+                let store = Self::open_store(&engine, durable.path()).await;
+                Self {
+                    engine,
+                    store,
+                    durable,
+                    repos,
+                    forge,
+                    agent_id: job.agent_id,
+                    wt,
+                    head,
+                }
+            }
+
+            async fn open_store(
+                engine: &RuntimeEngine,
+                durable: &std::path::Path,
+            ) -> Arc<crate::ws_client::DurableSignalStore> {
+                let store = Arc::new(
+                    crate::ws_client::DurableSignalStore::open(
+                        durable,
+                        "01TEST00000000000000000000",
+                    )
+                    .await
+                    .unwrap(),
+                );
+                engine
+                    .install_durable_signal_store(store.clone())
+                    .await
+                    .unwrap();
+                store
+            }
+
+            /// Lose the process without a stop: no run reports its exit.
+            async fn hard_kill(self) -> Self {
+                let Self {
+                    engine,
+                    store,
+                    durable,
+                    repos,
+                    forge,
+                    agent_id,
+                    wt,
+                    head,
+                } = self;
+                drop((engine, store));
+                let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
+                let store = Self::open_store(&engine, durable.path()).await;
+                Self {
+                    engine,
+                    store,
+                    durable,
+                    repos,
+                    forge,
+                    agent_id,
+                    wt,
+                    head,
+                }
+            }
+
+            fn selected(&self) -> GitStoreSelection {
+                let url = self.forge.url(PUSH_TEST_REPO);
+                self.engine
+                    .select_git_store("test", &url, &test_command_owner(&url))
+                    .unwrap()
+            }
+
+            async fn start(&self) -> uuid::Uuid {
+                let incarnation = uuid::Uuid::new_v4();
+                let selected = self.selected();
+                self.engine
+                    .begin_session_attempt(&self.agent_id, "1", Some(0), Some(incarnation))
+                    .await
+                    .unwrap();
+                self.engine
+                    .record_session_cwd(
+                        &self.agent_id,
+                        "1",
+                        Some(0),
+                        Some(incarnation),
+                        Some(session_paths::session_repo(&selected.binding)),
+                        &self.wt,
+                    )
+                    .await
+                    .unwrap();
+                self.engine.agents.write().await.insert(
+                    self.agent_id.clone(),
+                    fake_supervisor_handle_for_identity(
+                        &self.agent_id,
+                        Some(selected.layout.bare_path()),
+                        Some(self.wt.clone()),
+                        Some(0),
+                        Some(incarnation),
+                    ),
+                );
+                incarnation
+            }
+
+            /// Exit one run and let the control plane acknowledge it. Returns
+            /// the older runs its record replaced.
+            async fn sleep(
+                &self,
+                incarnation: uuid::Uuid,
+            ) -> Vec<crate::ws_client::ExitedAgentKey> {
+                assert!(self
+                    .engine
+                    .retire_exact_agent(
+                        &self.agent_id,
+                        Some(0),
+                        Some(incarnation),
+                        Signal::AgentExited {
+                            agent_id: self.agent_id.clone(),
+                            execution_generation: Some(0),
+                            spawn_incarnation_id: Some(incarnation),
+                            exit_code: Some(0),
+                            signal: None,
+                            exit_reason: ExitReason::Stopped,
+                        },
+                    )
+                    .await
+                    .unwrap());
+                let pending = self.store.pending_after(None, 64).await.unwrap();
+                self.store
+                    .acknowledge_batch(
+                        pending.iter().map(|p| (p.signal_id, p.ordinal)).collect(),
+                        |_| {},
+                    )
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .flat_map(|acked| acked.superseded)
+                    .collect()
+            }
+
+            async fn clean_services(
+                &self,
+                incarnation: uuid::Uuid,
+                superseded: Vec<crate::ws_client::ExitedAgentKey>,
+            ) -> Result<bool> {
+                self.engine
+                    .cleanup_exited_agent_services(
+                        &self.agent_id,
+                        Some(0),
+                        Some(incarnation),
+                        superseded,
+                    )
+                    .await
+            }
+
+            fn push(&self, incarnation: uuid::Uuid) -> GitPushJob {
+                let url = self.forge.url(PUSH_TEST_REPO);
+                let selected = self.selected();
+                GitPushJob {
+                    pinned: Some(crate::wire::PinnedPush {
+                        task_id: "1".into(),
+                        expected_execution_generation: 0,
+                        expected_spawn_incarnation_id: incarnation,
+                        worktree_path: self.wt.to_str().unwrap().into(),
+                        source_sha: Some(self.head.clone()),
+                    }),
+                    expected_remote_head_sha: None,
+                    already_landed_proof_sha: None,
+                    agent_id: self.agent_id.clone(),
+                    repo_url: url.clone(),
+                    verified_owner: test_command_owner(&url),
+                    credential: token_target(&selected, TOKEN),
+                    selected,
+                    branch: "feature".into(),
+                    push_id: "sleeping-push".into(),
+                    hook_timeout: Duration::from_secs(5),
+                    merge_check_base: None,
+                    credential_expires_at: None,
+                }
+            }
+
+            fn remote_head(&self) -> String {
+                crate::git_transport::test_forge::git(
+                    &self.forge.repo_path(PUSH_TEST_REPO),
+                    &["rev-parse", "refs/heads/feature"],
+                )
+            }
+        }
+
+        #[tokio::test]
+        async fn git_push_lands_from_the_latest_sleep_after_a_hard_kill() {
+            let _executors = crate::blocking::isolate_test_executors(4, 4);
+            // A wake that beats the previous exit's service cleanup leaves that
+            // older exit record behind, in the same generation.
+            for woken_before_cleanup in [false, true] {
+                let coordinator = SleepingCoordinator::new().await;
+                coordinator.start().await;
+                let coordinator = coordinator.hard_kill().await;
+
+                let first = coordinator.start().await;
+                let superseded = coordinator.sleep(first).await;
+                if !woken_before_cleanup {
+                    assert!(coordinator.clean_services(first, superseded).await.unwrap());
+                }
+                let second = coordinator.start().await;
+                if woken_before_cleanup {
+                    let refused = coordinator.clean_services(first, Vec::new()).await;
+                    assert!(refused
+                        .unwrap_err()
+                        .to_string()
+                        .contains("replacement owns agent"));
+                }
+                let superseded = coordinator.sleep(second).await;
+                assert_eq!(superseded.is_empty(), woken_before_cleanup);
+                assert!(coordinator
+                    .clean_services(second, superseded)
+                    .await
+                    .unwrap());
+
+                assert_ne!(coordinator.remote_head(), coordinator.head);
+                assert!(
+                    run_fixture_push(&coordinator.engine, coordinator.push(first))
+                        .await
+                        .is_err(),
+                    "only the latest exit may push"
+                );
+                assert_ne!(coordinator.remote_head(), coordinator.head);
+                let landed = run_fixture_push(&coordinator.engine, coordinator.push(second)).await;
+                assert_eq!(
+                    landed.expect("the latest exit owns the checkout"),
+                    coordinator.head,
+                    "woken before cleanup: {woken_before_cleanup}"
+                );
+                assert_eq!(coordinator.remote_head(), coordinator.head);
+            }
+        }
+
+        #[tokio::test]
+        async fn git_push_refusals_name_the_failed_check() {
+            let _executors = crate::blocking::isolate_test_executors(4, 4);
+            let coordinator = SleepingCoordinator::new().await;
+            let engine = &coordinator.engine;
+            let agent_id = &coordinator.agent_id;
+            let mut reasons = std::collections::BTreeSet::new();
+            let mut refused = |job: GitPushJob, reason: &str| {
+                assert!(reasons.insert(reason.to_owned()), "{reason} is not unique");
+                let reason = reason.to_owned();
+                async move {
+                    let error = run_fixture_push(engine, job).await.unwrap_err();
+                    assert!(matches!(error, RuntimeError::PushExecutionMismatch(_)));
+                    let text = error.to_string();
+                    assert!(
+                        text.starts_with("Git push execution or checkout does not match: ")
+                            && text.contains(&reason),
+                        "expected {reason:?} in {text:?}"
+                    );
+                }
+            };
+            let pinned = |incarnation, change: fn(&mut crate::wire::PinnedPush)| {
+                let mut job = coordinator.push(incarnation);
+                change(job.pinned.as_mut().unwrap());
+                job
+            };
+
+            let unknown = uuid::Uuid::new_v4();
+            refused(
+                coordinator.push(unknown),
+                "the agent has no recorded session and is not known to run task 1",
+            )
+            .await;
+            let first = coordinator.start().await;
+            refused(
+                pinned(first, |pin| pin.worktree_path.push('x')),
+                "the push names a different worktree path",
+            )
+            .await;
+            refused(
+                coordinator.push(unknown),
+                &format!(
+                    "the push expects generation 0 incarnation {unknown} of task 1, but the last \
+                     recorded session is generation 0 incarnation {first} of task 1"
+                ),
+            )
+            .await;
+            refused(
+                pinned(first, |pin| pin.task_id = "2".into()),
+                &format!("incarnation {first} of task 2, but the last recorded session"),
+            )
+            .await;
+
+            coordinator.sleep(first).await;
+            let key = CleanupExecutionKey {
+                agent_id: agent_id.clone(),
+                execution_generation: Some(0),
+                spawn_incarnation_id: Some(first),
+            };
+            let exited = engine.exited_agents.read().await[&key].clone();
+            let run = format!("generation 0 incarnation {first}");
+            for (change, reason) in [
+                (
+                    (|record| {
+                        record.terminal_kind =
+                            crate::ws_client::ExitedAgentTerminalKind::SpawnFailed
+                    }) as fn(&mut crate::ws_client::ExitedAgentRecord),
+                    format!("{run} failed to start"),
+                ),
+                (
+                    |record| {
+                        record.worktree_disposition =
+                            crate::ws_client::ExitedAgentDisposition::Cleaned
+                    },
+                    format!("the worktree of {run} was already cleaned up"),
+                ),
+                (
+                    |record| record.worktree = None,
+                    format!("the exit record of {run} has no worktree"),
+                ),
+                (
+                    |record| record.bare_repo = None,
+                    format!("the exit record of {run} has no Git store"),
+                ),
+            ] {
+                let mut record = exited.clone();
+                change(&mut record);
+                engine
+                    .exited_agents
+                    .write()
+                    .await
+                    .insert(key.clone(), record);
+                refused(coordinator.push(first), &reason).await;
+            }
+
+            // An exit that is not published yet has no place in the order.
+            let unordered = uuid::Uuid::new_v4();
+            let mut other = exited.clone();
+            other.spawn_incarnation_id = Some(unordered);
+            other.ordinal = None;
+            let other_key = CleanupExecutionKey {
+                spawn_incarnation_id: Some(unordered),
+                ..key.clone()
+            };
+            {
+                let mut records = engine.exited_agents.write().await;
+                records.insert(key.clone(), exited);
+                records.insert(other_key.clone(), other);
+            }
+            refused(
+                coordinator.push(first),
+                &format!(
+                    "the push expects {run}, but generation 0 incarnation {unordered} may have \
+                     exited after it"
+                ),
+            )
+            .await;
+            engine.exited_agents.write().await.clear();
+            refused(
+                coordinator.push(first),
+                &format!("there is no exit record of {run}"),
+            )
+            .await;
         }
 
         #[tokio::test]
