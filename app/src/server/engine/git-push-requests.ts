@@ -3741,7 +3741,7 @@ export function pushFailureCatalogCopy(row: GitPushRequestRow): string {
       return publicFailureReason("push_transient_exhausted");
     case "permanent":
     case null: {
-      // A rejected start is stored as this text; every other refusal came after the start.
+      // Only a start that the runtime rejected is stored as this text.
       const runtimeRefused = publicFailureReason("push_runtime_refused");
       return row.error === runtimeRefused ? runtimeRefused : publicFailureReason("push_refused");
     }
