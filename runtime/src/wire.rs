@@ -8610,6 +8610,22 @@ mod tests {
             "uploadUrl": "https://cp.example/api/export/upload?token=t",
             "manifest": "{\"taskId\":7}",
         });
+        // An owner needs a repository, and an empty URL is not one.
+        let owner = serde_json::json!({
+            "provider": "gitlab", "forgeOrigin": "https://example.com", "repositoryId": "17",
+        });
+        for (url, owner, reason) in [
+            (serde_json::Value::Null, owner.clone(), "must be paired"),
+            ("".into(), owner, "repository"),
+            ("".into(), serde_json::Value::Null, "repository"),
+        ] {
+            let mut unpaired = json.clone();
+            unpaired["repoUrl"] = url;
+            unpaired["verifiedOwner"] = owner;
+            let error = wire_command_to_command(serde_json::from_value(unpaired).unwrap())
+                .expect_err("the repository and its owner must agree");
+            assert!(error.to_string().contains(reason), "{error}");
+        }
         let cmd = wire_command_to_command(serde_json::from_value(json).unwrap()).unwrap();
         match cmd {
             Command::ExportAgentSession {

@@ -2760,8 +2760,6 @@ pub struct SupervisorHandle {
     pub worktree_path: Option<std::path::PathBuf>,
     /// Stable `<bucket>/<agent>` key beneath the admitted worktrees descriptor.
     pub worktree_relative: Option<std::path::PathBuf>,
-    /// Monotonic teardown intent. Once false-keep cleanup is requested, a
-    /// later StopAgent cannot downgrade the same execution to keep files.
     /// Per-agent playwright daemon cache dir (`XDG_CACHE_HOME`). Used for
     /// playwright teardown (close-all) and playwright session polling.
     pub playwright_cache_dir: Option<std::path::PathBuf>,

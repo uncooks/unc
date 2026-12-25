@@ -9144,6 +9144,7 @@ impl RuntimeEngine {
                     }
                     None => None,
                 };
+                let mut execution_recorded = false;
                 if let (None, Some(store), Some(folder)) = (
                     live.as_ref(),
                     self.signal_tx.durable_store(),
@@ -9162,6 +9163,7 @@ impl RuntimeEngine {
                                 "session repository does not match the recorded checkout".into(),
                             ));
                         }
+                        execution_recorded = true;
                     }
                 }
                 let (workspace, live_facts, include_artifacts) =
@@ -9186,24 +9188,36 @@ impl RuntimeEngine {
                                 verified_owner.as_ref(),
                             )
                             .await?;
-                        let record = self.latest_session_exit(&agent_id).await.filter(|record| {
-                            session_id.is_some()
-                                && record.live_session_facts.session_id == session_id
-                                && !record.review_reservation
-                                && !record.physical_cleanup_complete
-                        });
-                        let verified =
-                            if let Some(record) = record {
+                        let exit = self.latest_session_exit(&agent_id).await;
+                        let verified = match exit {
+                            Some(r) if r.review_reservation || r.physical_cleanup_complete => false,
+                            Some(record) if record.live_session_facts.session_id.is_some() => {
                                 let roots = cleanup_roots.clone();
                                 let workspace = kept.clone();
-                                blocking_phase(move || {
-                                    Ok(session_paths::witness_path(&roots, &record, &workspace)
-                                        .is_ok())
+                                record.live_session_facts.session_id == session_id
+                                    && blocking_phase(move || {
+                                        Ok(session_paths::witness_path(&roots, &record, &workspace)
+                                            .is_ok())
+                                    })
+                                    .await?
+                            }
+                            // The runtime died while the agent ran, or a later start
+                            // failed: no exit names the session. The agent's own
+                            // scratch folder or recorded checkout does, unless its
+                            // current conversation is another one.
+                            _ if execution_recorded || hints.repo.is_none() => {
+                                let lists = self.session_lists();
+                                let id = agent_id.clone();
+                                let current = blocking_phase(move || {
+                                    let current = lists.map(|lists| lists.retained_current(&id));
+                                    Ok(current.transpose()?.flatten())
                                 })
-                                .await?
-                            } else {
-                                false
-                            };
+                                .await?;
+                                session_id.is_some()
+                                    && current.is_none_or(|c| Some(c.id) == session_id)
+                            }
+                            _ => false,
+                        };
                         (verified.then_some(kept), None, verified)
                     } else {
                         (None, None, false)
@@ -17133,6 +17147,156 @@ esac
         assert!(zip.contains_key("transcript/claude/sess-1/subagents/child.jsonl"));
         assert!(!zip.contains_key("transcript/claude/sess-2.jsonl"));
         assert!(!zip.contains_key("pty/session.cast"));
+    }
+
+    /// The runtime was killed while the agent ran, and later a start may have
+    /// failed: no exit record names the conversation.
+    #[tokio::test]
+    async fn export_after_a_runtime_crash_keeps_the_recording_of_the_current_conversation() {
+        const RUNTIME: &str = "01TEST00000000000000000000";
+        for git in [false, true] {
+            let disk = tempfile::tempdir().unwrap();
+            let codex = disk.path().join("codex");
+            let new_engine = || {
+                engine_with_test_cleanup_roots(
+                    &disk.path().join("repos"),
+                    &disk.path().join("claude"),
+                    &codex,
+                )
+            };
+            let agent = AgentId::new("61");
+            let incarnation = uuid::Uuid::new_v4();
+            let engine = new_engine();
+            engine
+                .install_durable_signal_store_at(disk.path(), RUNTIME, codex.clone())
+                .await
+                .unwrap();
+            let roots = engine.cleanup_roots.as_ref().unwrap();
+            let scratch = roots.agents.path().join("61/scratch");
+            let (route, cwd) = if git {
+                let (url, owner, binding, cwd) = init_export_git_checkout(&engine, &agent);
+                (Some((url, owner, binding)), cwd)
+            } else {
+                std::fs::create_dir_all(&scratch).unwrap();
+                (None, scratch)
+            };
+            let repo = route
+                .as_ref()
+                .map(|(_, _, binding)| crate::ws_client::SessionRepo {
+                    endpoint_key: binding.endpoint_key().into(),
+                    owner: binding.owner().clone(),
+                });
+            engine
+                .begin_session_attempt(&agent, "1", Some(1), Some(incarnation))
+                .await
+                .unwrap();
+            engine
+                .record_session_cwd(&agent, "1", Some(1), Some(incarnation), repo, &cwd)
+                .await
+                .unwrap();
+            for id in ["sess-1", "sess-2"] {
+                engine
+                    .session_lists()
+                    .unwrap()
+                    .started(
+                        &agent,
+                        agent_sessions::Provider::Claude,
+                        id,
+                        Some(&cwd),
+                        true,
+                        None,
+                    )
+                    .unwrap();
+            }
+            let artifacts = roots.runtime_private.path().join(&agent.0);
+            std::fs::create_dir_all(&artifacts).unwrap();
+            std::fs::write(
+                crate::pty::recorder::pty_recording_path_for(&artifacts),
+                "{\"version\":2}\n[0.5,\"o\",\"last words\"]\n",
+            )
+            .unwrap();
+            drop(engine);
+
+            for failed_start in [false, true] {
+                let engine = new_engine();
+                engine
+                    .install_durable_signal_store_at(disk.path(), RUNTIME, codex.clone())
+                    .await
+                    .unwrap();
+                if failed_start {
+                    let failed = uuid::Uuid::new_v4();
+                    let terminal = Signal::SpawnFailed {
+                        failed_repo_url: None,
+                        agent_id: agent.clone(),
+                        execution_generation: Some(2),
+                        spawn_incarnation_id: Some(failed),
+                        error: "failed launch".into(),
+                        error_class: None,
+                    };
+                    let roots = engine.cleanup_roots.as_ref().unwrap();
+                    let own = |root| {
+                        RuntimeEngine::durable_relative_path(
+                            root,
+                            std::path::Path::new(&agent.0),
+                            None,
+                        )
+                        .unwrap()
+                    };
+                    let record = RuntimeEngine::exited_agent_record(
+                        &agent,
+                        Some(2),
+                        Some(failed),
+                        &terminal,
+                        None,
+                        None,
+                        Some(own(&roots.runtime_private)),
+                        Some(own(&roots.agents)),
+                        Default::default(),
+                    )
+                    .unwrap();
+                    let store = engine.signal_tx.durable_store().unwrap();
+                    let prepared = store.prepare_exited_agent(record, terminal).await.unwrap();
+                    let published = store.publish_exited_agent(&prepared).await.unwrap();
+                    engine.exited_agents.write().await.insert(
+                        CleanupExecutionKey {
+                            agent_id: agent.clone(),
+                            execution_generation: Some(2),
+                            spawn_incarnation_id: Some(failed),
+                        },
+                        published,
+                    );
+                }
+                assert_eq!(
+                    engine.latest_session_exit(&agent).await.is_some(),
+                    failed_start
+                );
+                let (server, events, mut uploaded) = export_test_server().await;
+                for (session, current) in [("sess-1", false), ("sess-2", true)] {
+                    Box::pin(engine.handle_command(Command::ExportAgentSession {
+                        agent_id: agent.clone(),
+                        adapter: "claude".into(),
+                        session_id: Some(session.into()),
+                        repo_url: route.as_ref().map(|(url, ..)| url.clone()),
+                        verified_owner: route.as_ref().map(|(_, owner, _)| owner.clone()),
+                        worktree_path: Some(cwd.to_str().unwrap().into()),
+                        export_id: uuid::Uuid::new_v4().to_string(),
+                        events_url: format!("{server}/events"),
+                        upload_url: format!("{server}/upload"),
+                        manifest: "{}".into(),
+                    }))
+                    .await
+                    .unwrap();
+                    events.add_permits(1);
+                    let zip = read_export_test_zip(&mut uploaded).await;
+                    assert_eq!(
+                        zip.get("pty/session.cast")
+                            .is_some_and(|cast| cast.contains("last words")),
+                        current,
+                        "git={git} failed_start={failed_start} {session}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
