@@ -197,6 +197,17 @@ export function gitlabCiRequest(event: string, raw: JsonObject) {
   return { requestId: id(mr.id), targetProjectId: id(mr.target_project_id), pipeline };
 }
 
+/**
+ * What only the hook tells about its pipeline. GitLab puts a tag's name in `ref`
+ * like a branch, and its pipeline list leaves out child pipelines alone.
+ */
+export function gitlabPipelineKind(event: string, raw: JsonObject): "tag" | "child" | undefined {
+  if (!["Pipeline Hook", "Job Hook", "Build Hook"].includes(event)) return undefined;
+  const { tag, source } = event === "Pipeline Hook" ? object(raw.object_attributes) : raw;
+  if (tag === true) return "tag";
+  return source === "parent_pipeline" ? "child" : undefined;
+}
+
 /** Source verification owns repository identity; staged facts carry no automation credential. */
 export function normalizeCredentiallessForgeFacts(
   event: string,

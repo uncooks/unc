@@ -27,15 +27,18 @@ export interface TaskEntityFrameReconcileDependencies {
    */
   applyAgentPatch?: (frame: TaskEntityChangeFrame) => boolean;
   fetchEntity: (scope: TaskEntityFrameScope) => Promise<TaskEntity | null>;
-  invalidateActions: (scope: TaskEntityFrameScope) => void | Promise<void>;
+  /** `atVersion`: a response already read at this task version needs no refetch. */
+  invalidateActions: (scope: TaskEntityFrameScope, atVersion?: number) => void | Promise<void>;
   invalidateSlice: (
     scope: TaskEntityFrameScope,
     slice: TaskEntityLazySlice,
     targets?: Set<string>,
+    atVersion?: number,
   ) => void | Promise<void>;
   /**
    * Children lists are keyed by the parent, not by the child a frame is about,
-   * and at most one parent query is mounted. So this takes no scope.
+   * and a child's version says nothing about its parent's list. So this takes
+   * no scope and no version.
    */
   invalidateChildren: () => void | Promise<void>;
   invalidateDoneReads: () => void | Promise<void>;
@@ -87,6 +90,7 @@ function invalidateTargets(
   scope: TaskEntityFrameScope,
   slices: readonly TaskEntityLazySlice[],
   actions: boolean,
+  atVersion: number | undefined,
 ): void {
   const targets = new Set<TaskEntityLazySlice>();
   const queryTargets = new Set<string>();
@@ -94,9 +98,9 @@ function invalidateTargets(
     const target = slice === "usage" ? "agents" : slice;
     if (targets.has(target)) continue;
     targets.add(target);
-    void observeClientWork(deps.invalidateSlice(scope, slice, queryTargets));
+    void observeClientWork(deps.invalidateSlice(scope, slice, queryTargets, atVersion));
   }
-  if (actions) void observeClientWork(deps.invalidateActions(scope));
+  if (actions) void observeClientWork(deps.invalidateActions(scope, atVersion));
 }
 
 function trackDirectRead(deps: TaskEntityFrameReconcileDependencies, work: void | Promise<void>) {
@@ -133,7 +137,16 @@ async function runEntityHeal(
     // Slices are staled once the server has answered, so a heal that fails
     // during an outage sends no slice requests.
     if (round === 1) {
-      invalidateTargets(deps, scope, taskEntityLazySliceEnum, true);
+      // A deleted task has no version its slices could have been read at.
+      const atVersion =
+        entity === null
+          ? 0
+          : Math.max(
+              entity.version ?? 0,
+              state.outstandingVersion,
+              deps.cache.effectiveVersion(scope.taskId) ?? 0,
+            );
+      invalidateTargets(deps, scope, taskEntityLazySliceEnum, true, atVersion || undefined);
       trackDirectRead(deps, deps.invalidateChildren());
     }
     if (entity !== null && (entity.id !== scope.taskId || entity.projectId !== scope.projectId)) {
@@ -215,7 +228,13 @@ export async function reconcileTaskEntityFrame(
       result === "applied" &&
       (deps.applyAgentPatch?.(frame) ?? false);
     const slices = patched ? frame.lazySlices : withoutAgentPatch(frame).lazySlices;
-    invalidateTargets(deps, scope, slices, frame.actions.includes("task.actions"));
+    invalidateTargets(
+      deps,
+      scope,
+      slices,
+      frame.actions.includes("task.actions"),
+      frame.entity === null ? undefined : frame.toVersion,
+    );
     if (movesChildren(frame)) trackDirectRead(deps, deps.invalidateChildren());
   } else if (result === "mismatch" || result === "invalid") {
     // A heal already invalidates children lists, so a cold child — not resident

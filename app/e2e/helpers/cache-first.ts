@@ -108,14 +108,20 @@ function heldStage(): StageControl {
  * Holds network in independently released stages. A tRPC request goes to the
  * first stage whose matcher accepts its procedure names, and requests no stage
  * matches pass through. With `ws`, `/ws/ui` frames from the server are
- * buffered under the `ws` stage; `/ws/user` is untouched. `uiSockets` counts
+ * buffered under the `ws` stage; `/ws/user` is untouched. With `connectAfter`,
+ * each socket reaches the server only once its promise resolves, so a write
+ * before that is one the server announced to nobody. `uiSockets` counts
  * the `/ws/ui` sockets opened while routed. WebSocket routing only reaches
  * documents loaded after it is set up, so a spec holding frames later in the
  * same document routes before navigating and re-arms with `ws.hold()`.
  */
 export async function holdCacheNetworkStaged<Name extends string>(
   page: Page,
-  options: { stages: Record<Name, (procedures: string[]) => boolean>; ws: boolean },
+  options: {
+    stages: Record<Name, (procedures: string[]) => boolean>;
+    ws: boolean;
+    connectAfter?: { ui: Promise<null>; user: Promise<null> };
+  },
 ) {
   const names = Object.keys(options.stages) as Name[];
   const stages = Object.fromEntries(names.map((name) => [name, heldStage()])) as Record<
@@ -142,9 +148,16 @@ export async function holdCacheNetworkStaged<Name extends string>(
   let wsReleased = false;
   const frames: { socket: WebSocketRoute; message: string | Buffer }[] = [];
   let uiSockets = 0;
+  const { connectAfter } = options;
+  if (connectAfter)
+    await page.routeWebSocket(/\/ws\/user(?:\?|$)/, async (socket) => {
+      await connectAfter.user;
+      socket.connectToServer();
+    });
   if (options.ws) {
-    await page.routeWebSocket(/\/ws\/ui(?:\?|$)/, (socket) => {
+    await page.routeWebSocket(/\/ws\/ui(?:\?|$)/, async (socket) => {
       uiSockets += 1;
+      await connectAfter?.ui;
       const server = socket.connectToServer();
       socket.onMessage((message) => {
         server.send(message);

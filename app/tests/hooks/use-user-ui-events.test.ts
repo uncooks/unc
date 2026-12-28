@@ -34,6 +34,8 @@ import {
   type RepositorySetup,
 } from "@/lib/task-repository-pair";
 import { catchUpRepositoryReads, UserUiEventsProvider } from "@/contexts/user-ui-events";
+import { useApplyTaskEntityFrame } from "@/hooks/use-apply-task-entity-frame";
+import { existingTaskSliceFreshness } from "@/lib/task-slice-freshness";
 import { startHistoricalBranchOpen } from "@/lib/historical-branch-open";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
 import { readRepositorySignal } from "@/lib/repository-signal-generation";
@@ -370,7 +372,8 @@ describe("connection edge during visibility catch-up", () => {
     cache.hydrateEntity(scope.taskId, entity);
     const failedSearch = vi.fn();
     const setDefault = vi.fn();
-    const fetchedEntity = vi.fn(() => ({ ...entity, version: 4 }));
+    const entityAt = (version: number) => ({ ...entity, version });
+    const fetchedEntity = vi.fn(() => entityAt(4));
     const client = createTRPCClient<AppRouter>({
       links: [
         () =>
@@ -418,6 +421,7 @@ describe("connection edge during visibility catch-up", () => {
       invalidate: (...args: Parameters<typeof utils.invalidate>) => utils.invalidate(...args),
       task: utils.task,
       project: utils.project,
+      role: utils.role,
       user: utils.user,
       account: utils.account,
       playbook: utils.playbook,
@@ -461,6 +465,8 @@ describe("connection edge during visibility catch-up", () => {
       setDefault,
       failedSearch,
       queryClient,
+      cache,
+      entityAt,
       fetchedEntity,
       version: () => cache.effectiveVersion(scope.taskId),
       send: (frame: UserSignal) => {
@@ -1132,7 +1138,7 @@ describe("connection edge during visibility catch-up", () => {
       slug: "project",
       repositoryConflict: true,
     });
-    await settle();
+    await vi.advanceTimersByTimeAsync(SLICE_INVALIDATION_DEBOUNCE_MS);
     expect(observer.getCurrentResult().isFetching).toBe(true);
     expect(link()).toBe("https://github.com/o/b/blob/release/file.ts");
     conflict.resolve({ viewVersion: 4, repository: null });
@@ -1165,6 +1171,7 @@ describe("connection edge during visibility catch-up", () => {
     await vi.advanceTimersByTimeAsync(200);
     expect(setup.read).toHaveBeenCalledOnce();
     expect(readiness.read).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(SLICE_INVALIDATION_DEBOUNCE_MS);
     expect(commits.read).toHaveBeenCalledOnce();
     expect(readRepositorySignal(projectId)).toBe(checksBefore);
     expect(check.read).not.toHaveBeenCalled();
@@ -1227,9 +1234,10 @@ describe("connection edge during visibility catch-up", () => {
     f.queryClient.setQueryData(key, cached);
     f.visible();
     f.send({ type: "projectChanged", projectId: scope.projectId, slug: "project" });
-    expect(current.read).toHaveBeenCalledOnce();
+    expect(f.queryClient.getQueryState(key)?.isInvalidated).toBe(true);
     expect(f.queryClient.getQueryData(key)).toEqual(cached);
-    await vi.advanceTimersByTimeAsync(200);
+    // The signal's own flush adds more slices to the same window.
+    await vi.advanceTimersByTimeAsync(200 + SLICE_INVALIDATION_DEBOUNCE_MS);
     expect(current.read).toHaveBeenCalledOnce();
     expect(other.read).not.toHaveBeenCalled();
     current.release();
@@ -1315,6 +1323,7 @@ describe("connection edge during visibility catch-up", () => {
         await expect(open.outcome).resolves.toBe("stale");
         expect(closedImmediately).toBe(true);
         expect(navigate).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(200 + SLICE_INVALIDATION_DEBOUNCE_MS);
         if (source === "projectChanged" || source === "reconnect")
           expect(slice.read).toHaveBeenCalledOnce();
         else expect(slice.read).not.toHaveBeenCalled();
@@ -1371,6 +1380,392 @@ describe("connection edge during visibility catch-up", () => {
       });
     },
   );
+
+  describe("slice refetches through the shared batching", () => {
+    type Slice = "agentSlice" | "artifactSlice" | "childrenSlice" | "planSlice";
+    /** A mounted query whose reads the test answers one by one. */
+    function mounted(f: ReturnType<typeof providerHarness>, queryKey: QueryKey) {
+      const respond = async (data: object, duration = 0) => {
+        await vi.advanceTimersByTimeAsync(duration);
+        opens.shift()?.resolve(data);
+        await settle();
+      };
+      const opens: PromiseWithResolvers<object>[] = [];
+      const aborts = vi.fn();
+      const read = vi.fn(({ signal }: { signal: AbortSignal }) => {
+        signal.addEventListener("abort", aborts);
+        const open = Promise.withResolvers<object>();
+        opens.push(open);
+        return open.promise;
+      });
+      const observer = new QueryObserver(f.queryClient, {
+        queryKey,
+        queryFn: read,
+        staleTime: Infinity,
+      });
+      cleanups.push(observer.subscribe(() => undefined));
+      return {
+        read,
+        aborts,
+        state: () => f.queryClient.getQueryState(queryKey),
+        respond,
+        answer: (viewVersion: number, duration = 0) => respond({ viewVersion }, duration),
+      };
+    }
+    const slice = (name: Slice, input = scope) => getQueryKey(trpc.task[name], input, "query");
+    /** Does not start at the resident version 3, so the page heals to version 4. */
+    const gap: UserSignal = {
+      type: "TaskEntityChanged",
+      ...scope,
+      fromVersion: 2,
+      toVersion: 4,
+      entity: {},
+      lazySlices: [],
+      actions: [],
+    };
+    const reconnect = () => {
+      must(mocks.options, "user socket").onOpen?.(false);
+    };
+    async function opened(f: ReturnType<typeof providerHarness>) {
+      f.visible();
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    /** One batch of memory descriptions, as an open transcript holds it. */
+    const descriptions = (
+      f: ReturnType<typeof providerHarness>,
+      seqs: number[],
+      projectId = "p1",
+    ) => mounted(f, getQueryKey(trpc.memory.descriptionsBySeqs, { projectId, seqs }, "query"));
+    const described = (description: string) => [{ seq: 1, description }];
+    const flush = () => vi.advanceTimersByTimeAsync(SLICE_INVALIDATION_DEBOUNCE_MS);
+    /** The hub's first frame on a connection, sent once the socket is registered. */
+    const registered = { type: "runtimeChanged" } satisfies UserSignal;
+
+    it("rereads each description batch of a project once when a shared memory changed", async () => {
+      const f = providerHarness();
+      await opened(f);
+      f.send(registered);
+      const batches = [descriptions(f, [1, 4]), descriptions(f, [7])];
+      const linked = descriptions(f, [1], "p2");
+      for (const batch of [...batches, linked]) await batch.respond(described("old"));
+      f.send({ type: "memoryChanged", projectId: "p1", taskId: scope.taskId });
+      f.send({ type: "projectChanged", projectId: "p1", slug: "unc" });
+      await vi.advanceTimersByTimeAsync(6000);
+      for (const batch of batches) expect(batch.read).toHaveBeenCalledTimes(1);
+      // What an edit in settings publishes before its own response arrives.
+      f.send({ type: "projectMemoryChanged", projectId: "p1" });
+      f.send({ type: "projectChanged", projectId: "p1", slug: "unc" });
+      await flush();
+      for (const batch of batches) {
+        expect(batch.read).toHaveBeenCalledTimes(2);
+        await batch.respond(described("new"));
+        expect(batch.state()?.data).toEqual(described("new"));
+      }
+      await vi.advanceTimersByTimeAsync(6000);
+      for (const batch of batches) expect(batch.read).toHaveBeenCalledTimes(2);
+      expect(linked.read).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(["taskChanges", "taskChangeSummaries"] as const)(
+      "follows a slow memory.%s read once for the writes that arrive during it",
+      async (name) => {
+        const f = providerHarness();
+        await opened(f);
+        const [own, other] = [scope, { ...scope, taskId: "other" }].map((input) =>
+          mounted(f, getQueryKey(trpc.memory[name], input, "query")),
+        );
+        await must(own, "own").respond({ entries: [] });
+        await must(other, "other").respond({ entries: [] });
+        const write = () => {
+          f.send({ type: "memoryChanged", projectId: scope.projectId, taskId: scope.taskId });
+        };
+        write();
+        await flush();
+        const { read, aborts, respond, state } = must(own, "own");
+        expect(read).toHaveBeenCalledTimes(2);
+        write();
+        await vi.advanceTimersByTimeAsync(1000);
+        write();
+        await respond({ entries: ["older"] }, 1000);
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(read).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(300);
+        expect(read).toHaveBeenCalledTimes(3);
+        await respond({ entries: ["newest"] });
+        await vi.advanceTimersByTimeAsync(6000);
+        expect(state()?.data).toEqual({ entries: ["newest"] });
+        expect(read).toHaveBeenCalledTimes(3);
+        expect(aborts).not.toHaveBeenCalled();
+        expect(must(other, "other").read).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each([
+      ["a memory change", { type: "projectMemoryChanged", projectId: "p1" }],
+      ["the socket's registration", registered],
+    ] satisfies [string, UserSignal][])(
+      "follows a first description read once when %s falls into it",
+      async (_name, signal) => {
+        const f = providerHarness();
+        await opened(f);
+        if (signal !== registered) f.send(registered);
+        const batch = descriptions(f, [1]);
+        f.send(signal);
+        await vi.advanceTimersByTimeAsync(600);
+        expect(batch.read).toHaveBeenCalledTimes(1);
+        await batch.respond(described("old"));
+        expect(batch.read).toHaveBeenCalledTimes(2);
+        await batch.respond(described("new"));
+        await vi.advanceTimersByTimeAsync(6000);
+        expect(batch.state()?.data).toEqual(described("new"));
+        expect(batch.read).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it("rereads descriptions once per connection, after the socket is registered", async () => {
+      const f = providerHarness();
+      await opened(f);
+      const batch = descriptions(f, [1]);
+      // Edited after the socket opened and before the hub could signal it.
+      await batch.respond(described("old"));
+      f.send(registered);
+      f.send(registered);
+      await flush();
+      expect(batch.read).toHaveBeenCalledTimes(2);
+      await batch.respond(described("new"));
+      expect(batch.state()?.data).toEqual(described("new"));
+      must(mocks.options, "user socket").onConnecting?.(false);
+      reconnect();
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(batch.read).toHaveBeenCalledTimes(2);
+      f.send(registered);
+      await flush();
+      await batch.respond(described("newer"));
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(batch.read).toHaveBeenCalledTimes(3);
+      expect(batch.state()?.data).toEqual(described("newer"));
+    });
+
+    /** The open task page's own socket, on the frame queue the user socket shares. */
+    function TaskPageRender(f: ReturnType<typeof providerHarness>) {
+      const view = useTaskUiEvents(scope.taskId, "concise", () => Promise.resolve());
+      const { applyTaskEntityFrame, healTaskEntity, reachTaskVersion } = useApplyTaskEntityFrame();
+      cleanups.push(...mocks.effects.map((effect) => effect()));
+      view.setOnTaskEntityFrame(applyTaskEntityFrame);
+      view.setOnResync((target) => healTaskEntity(target ?? scope));
+      view.setOnReplayVersion((version, heal) => {
+        reachTaskVersion(scope, version, heal);
+      });
+      // A list row keeps the entity resident, as in the open project's sidebar.
+      f.cache.hydrateQuery(
+        [["task", "list"], { input: { projectId: scope.projectId } }],
+        [f.entityAt(3)],
+      );
+      must(existingTaskSliceFreshness(f.queryClient), "freshness").confirmTask(scope);
+    }
+    async function taskPage() {
+      const f = providerHarness();
+      await opened(f);
+      mocks.effects = [];
+      TaskPageRender(f);
+      await settle();
+      const socket = must(mocks.options, "task socket");
+      socket.url();
+      socket.onOpen?.(true);
+      const artifacts = mounted(f, slice("artifactSlice"));
+      await artifacts.answer(3);
+      return {
+        ...f,
+        artifacts,
+        receive: async (...frames: object[]) => {
+          for (const frame of frames) socket.onMessage(JSON.stringify(frame));
+          await vi.advanceTimersByTimeAsync(16);
+        },
+      };
+    }
+    const artifactCreated = {
+      type: "EventBatch",
+      events: [
+        {
+          id: "01M00000000000000000000001",
+          taskId: scope.taskId,
+          agentId: null,
+          source: "system",
+          createdAt: "2026-11-19T12:00:00.000Z",
+          eventType: "ArtifactCreated",
+          payload: {
+            type: "ArtifactCreated",
+            artifactType: "commit",
+            title: "commit",
+            artifactId: "artifact",
+          },
+        },
+      ],
+    };
+    /** The change frame of an artifact write, as either socket delivers it. */
+    const artifactFrame = {
+      type: "TaskEntityChanged",
+      ...scope,
+      fromVersion: 3,
+      toVersion: 4,
+      entity: {},
+      lazySlices: ["artifacts"],
+      actions: [],
+    } satisfies UserSignal;
+
+    it.each([
+      ["above the page's entity", 4, 1],
+      ["equal to it", 3, 0],
+      ["below it", 2, 0],
+      ["missing", undefined, 0],
+    ])(
+      "reads the task and its artifacts once for a replay version %s",
+      async (_name, version, reads) => {
+        const page = await taskPage();
+        await page.receive(artifactCreated, { ...UI_REPLAY_COMPLETE, version });
+        await vi.advanceTimersByTimeAsync(SLICE_INVALIDATION_DEBOUNCE_MS);
+        expect(page.fetchedEntity).toHaveBeenCalledTimes(reads);
+        expect(page.artifacts.read).toHaveBeenCalledTimes(1 + reads);
+        await page.artifacts.answer(4);
+        await vi.advanceTimersByTimeAsync(6000);
+        expect(page.fetchedEntity).toHaveBeenCalledTimes(reads);
+        expect(page.artifacts.read).toHaveBeenCalledTimes(1 + reads);
+      },
+    );
+
+    it("reads no artifacts for a live event and its frame after a response that includes both", async () => {
+      const page = await taskPage();
+      await page.receive({ ...UI_REPLAY_COMPLETE, version: 3 });
+      void page.queryClient.refetchQueries({ queryKey: slice("artifactSlice") });
+      await page.artifacts.answer(4);
+      expect(page.artifacts.read).toHaveBeenCalledTimes(2);
+      page.send(artifactFrame);
+      await page.receive(artifactCreated, artifactFrame);
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(page.version()).toBe(4);
+      expect(page.artifacts.read).toHaveBeenCalledTimes(2);
+    });
+
+    it("reads artifacts once when the other socket delivered the frame of a held replay", async () => {
+      const page = await taskPage();
+      page.send(artifactFrame);
+      await vi.advanceTimersByTimeAsync(SLICE_INVALIDATION_DEBOUNCE_MS);
+      await page.artifacts.answer(4);
+      expect(page.artifacts.read).toHaveBeenCalledTimes(2);
+      // The socket dropped its own copy of the frame while the replay ran.
+      await page.receive(artifactCreated, { ...UI_REPLAY_COMPLETE, version: 3, resync: true });
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(page.fetchedEntity).toHaveBeenCalledOnce();
+      expect(page.artifacts.read).toHaveBeenCalledTimes(2);
+    });
+
+    it("reads the task and its artifacts once when the server could not send a frame", async () => {
+      const page = await taskPage();
+      await page.receive({ ...UI_REPLAY_COMPLETE, version: 3 });
+      page.send(artifactFrame);
+      await vi.advanceTimersByTimeAsync(SLICE_INVALIDATION_DEBOUNCE_MS);
+      await page.artifacts.answer(4);
+      expect(page.artifacts.read).toHaveBeenCalledTimes(2);
+      page.fetchedEntity.mockImplementation(() => page.entityAt(5));
+      await page.receive(artifactCreated, { type: "TaskEntityChanged", taskId: scope.taskId });
+      await vi.advanceTimersByTimeAsync(SLICE_INVALIDATION_DEBOUNCE_MS);
+      expect(page.fetchedEntity).toHaveBeenCalledOnce();
+      expect(page.artifacts.read).toHaveBeenCalledTimes(3);
+      await page.artifacts.answer(5);
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(page.fetchedEntity).toHaveBeenCalledOnce();
+      expect(page.artifacts.read).toHaveBeenCalledTimes(3);
+    });
+
+    it("refetches after a reconnect right after the window, or after the pause of a slow read", async () => {
+      const f = providerHarness();
+      await opened(f);
+      const fast = mounted(f, slice("planSlice"));
+      await fast.answer(3);
+      const slow = mounted(f, slice("agentSlice"));
+      await slow.answer(3, 2000);
+      reconnect();
+      expect(fast.state()?.isInvalidated).toBe(true);
+      expect(slow.state()?.isInvalidated).toBe(true);
+      await vi.advanceTimersByTimeAsync(SLICE_INVALIDATION_DEBOUNCE_MS);
+      expect(fast.read).toHaveBeenCalledTimes(2);
+      expect(slow.read).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(2049 - SLICE_INVALIDATION_DEBOUNCE_MS);
+      expect(slow.read).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(slow.read).toHaveBeenCalledTimes(2);
+    });
+
+    it("reads each slice once when a heal follows the reconnect", async () => {
+      const f = providerHarness();
+      await opened(f);
+      const plan = mounted(f, slice("planSlice"));
+      await plan.answer(3);
+      reconnect();
+      f.send(gap);
+      await vi.advanceTimersByTimeAsync(SLICE_INVALIDATION_DEBOUNCE_MS);
+      expect(f.fetchedEntity).toHaveBeenCalled();
+      expect(plan.read).toHaveBeenCalledTimes(2);
+      await plan.answer(4);
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(plan.read).toHaveBeenCalledTimes(2);
+    });
+
+    it("sends one follow-up for a role change during a running read", async () => {
+      const f = providerHarness();
+      await opened(f);
+      const agents = mounted(f, slice("agentSlice"));
+      f.send({ type: "roleChanged", projectId: scope.projectId });
+      await vi.advanceTimersByTimeAsync(600);
+      expect(agents.state()?.isInvalidated).toBe(true);
+      expect(agents.read).toHaveBeenCalledTimes(1);
+      expect(agents.aborts).not.toHaveBeenCalled();
+      await agents.answer(3);
+      expect(agents.read).toHaveBeenCalledTimes(2);
+      await agents.answer(3);
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(agents.read).toHaveBeenCalledTimes(2);
+    });
+
+    it("skips slices a heal already read at its version, and rereads the ones without a version", async () => {
+      const f = providerHarness();
+      await opened(f);
+      const plan = mounted(f, slice("planSlice"));
+      await plan.answer(4);
+      const agents = mounted(f, slice("agentSlice"));
+      await agents.answer(3);
+      const cards = mounted(f, getQueryKey(trpc.task.findingDecisionCards, scope, "query"));
+      await cards.answer(4);
+      f.send(gap);
+      await vi.advanceTimersByTimeAsync(SLICE_INVALIDATION_DEBOUNCE_MS);
+      expect(f.version()).toBe(4);
+      expect(plan.read).toHaveBeenCalledTimes(1);
+      expect(agents.read).toHaveBeenCalledTimes(2);
+      expect(cards.read).toHaveBeenCalledTimes(2);
+    });
+
+    it("follows a running child-list read once, without canceling it, and leaves another goal's list out of it", async () => {
+      const f = providerHarness();
+      await opened(f);
+      const own = mounted(f, slice("childrenSlice"));
+      const other = mounted(f, slice("childrenSlice", { ...scope, taskId: "goal-a" }));
+      await own.answer(3);
+      f.send(gap);
+      await settle();
+      // The heal rereads the idle list at once; the running one waits for its answer.
+      expect(own.read).toHaveBeenCalledTimes(2);
+      expect(other.read).toHaveBeenCalledTimes(1);
+      await own.answer(4);
+      await other.answer(3, 500);
+      expect(own.read).toHaveBeenCalledTimes(2);
+      expect(other.read).toHaveBeenCalledTimes(2);
+      await other.answer(3);
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(own.read).toHaveBeenCalledTimes(2);
+      expect(other.read).toHaveBeenCalledTimes(2);
+      expect(other.aborts).not.toHaveBeenCalled();
+    });
+  });
 
   it("refreshes the open workflow library only for the changed project", async () => {
     const f = providerHarness();

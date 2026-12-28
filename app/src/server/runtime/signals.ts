@@ -3084,13 +3084,18 @@ export async function handleRuntimeSignal(
   );
 }
 
-/** An authenticated terminal body, not the command/transport receipt, settles a push. */
+/**
+ * An authenticated terminal report settles the push.
+ * The owner effect is re-armed in the receipt transaction, so the scheduler can
+ * publish without this signal and its ACK need not wait for the eager owner run.
+ */
 function settleGitPushFinished(
   tx: AppDbOrTx,
   runtimeId: string,
   signal: Extract<RuntimeSignal, { type: "GitPushFinished" }>,
   receiptReplay?: true,
 ) {
+  acknowledgeRuntimeSignalAtCommit();
   // If both are present the error wins: there is no vouched-for landed head.
   const outcome =
     signal.error === undefined && signal.headSha !== undefined

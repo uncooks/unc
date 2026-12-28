@@ -1373,11 +1373,15 @@ export function certifiedHorizon(
  *   (null when the server cannot certify one).
  * - `head`: the task's newest event id when the replay read began.
  * - `resync`: the server dropped task entity frames while the replay ran.
+ * - `version`: the task version read after the socket was registered. A write
+ *   above it sends its frame to this socket; one at or below it may have sent
+ *   it earlier (null when the server states none).
  */
 export interface UiReplayCompleteFields {
   horizon: string | null;
   head: string | null;
   resync: boolean;
+  version: number | null;
   /** The capability params the replay applied. */
   capabilities: string[];
 }
@@ -1390,6 +1394,10 @@ export function parseUiReplayComplete(frame: JsonValue): UiReplayCompleteFields 
     horizon: cursor(frame.horizon),
     head: cursor(frame.head),
     resync: frame.resync === true,
+    version:
+      typeof frame.version === "number" && Number.isSafeInteger(frame.version)
+        ? frame.version
+        : null,
     capabilities: Array.isArray(frame.capabilities)
       ? frame.capabilities.filter((name): name is string => typeof name === "string")
       : [],
@@ -1421,10 +1429,15 @@ export function parseUiEventBatchMessage(raw: JsonValue): UiEventWire[] | null {
 // Non-persisted task entity frames. These are control frames, not journal rows.
 // ---------------------------------------------------------------------------
 
+/**
+ * An incomplete frame asks for a fresh entity. Without its ids `onIncomplete`
+ * gets no scope and refreshes the socket's own task: the server sends such a
+ * frame when it could not build the one for a committed change.
+ */
 export function routeTaskEntityChangeFrame(
   raw: JsonValue,
   onMessage: (message: TaskEntityChangeFrame) => void,
-  onMalformed: (scope: { projectId: string; taskId: string }) => void,
+  onIncomplete: (scope?: { projectId: string; taskId: string }) => void,
 ): boolean {
   if (!isJsonObject(raw) || raw.type !== "TaskEntityChanged") {
     return false;
@@ -1435,7 +1448,7 @@ export function routeTaskEntityChangeFrame(
   } else {
     const projectId = jsonStringField(raw, "projectId");
     const taskId = jsonStringField(raw, "taskId");
-    if (projectId && taskId) onMalformed({ projectId, taskId });
+    onIncomplete(projectId && taskId ? { projectId, taskId } : undefined);
   }
   return true;
 }

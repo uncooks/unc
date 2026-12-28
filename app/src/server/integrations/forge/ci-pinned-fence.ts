@@ -14,6 +14,7 @@ import {
   ciReaderAuthority,
   pinnedRequests,
   lockedCiOwners,
+  type LoopCiReader,
   type PinnedOwner,
 } from "./ci-pinned-owners";
 import type { ForgeCiHeadState } from "./ci-settle";
@@ -28,9 +29,14 @@ export const ciReadFenceSchema = z.strictObject({
 });
 export type CiReadFence = z.infer<typeof ciReadFenceSchema>;
 
-export function ciReadFence(row: ForgeCiHeadState, owners: PinnedOwner[]): CiReadFence {
-  const witnessHash = hashTaskStatePayload(
-    owners.map(({ pin, taskId, prs, pushId, branches, attempt }) => ({
+/** A task claiming the commit empties `loopReaders`, which invalidates their read. */
+export function ciReadFence(
+  row: ForgeCiHeadState,
+  owners: PinnedOwner[],
+  loopReaders: LoopCiReader[],
+): CiReadFence {
+  const witnessHash = hashTaskStatePayload([
+    ...owners.map(({ pin, taskId, prs, pushId, branches, attempt }) => ({
       pin,
       taskId,
       pushId,
@@ -45,7 +51,8 @@ export function ciReadFence(row: ForgeCiHeadState, owners: PinnedOwner[]): CiRea
         a.refData.branch,
       ]),
     })),
-  );
+    ...loopReaders,
+  ]);
   return {
     id: row.id,
     claimToken: row.claimToken ?? "",
@@ -69,18 +76,26 @@ export async function lockCiReadParticipants(
     .from(forgeCiHeadStates)
     .where(eq(forgeCiHeadStates.id, fence.id));
   if (!sample || sample.accountId !== anchor.accountId || sample.headSha !== fence.sha) return null;
-  const { owners, deferred, structural, retentionIds, participatingMrs } = await lockedCiOwners(
-    tx,
-    sample,
-    phase === "settle" ? "settle" : "reader",
-  );
-  // Only an eligible current owner can receive rearmed work on a resumed lease.
-  if (phase === "resume" && !owners.length) throw new RetiredOwner();
+  const { owners, loopReaders, deferred, structural, retentionIds, participatingMrs } =
+    await lockedCiOwners(tx, sample, phase === "settle" ? "settle" : "reader");
+  const readers: { pin: PinnedOwner["pin"] }[] = owners.length ? owners : loopReaders;
+  // Only an eligible current reader can receive rearmed work on a resumed lease.
+  if (phase === "resume" && !readers.length) throw new RetiredOwner();
   const reader =
-    ciReadFence(sample, owners).witnessHash === fence.witnessHash
-      ? owners.find((o) => isDeepStrictEqual(o.pin, anchor))
+    ciReadFence(sample, owners, loopReaders).witnessHash === fence.witnessHash
+      ? readers.find((o) => isDeepStrictEqual(o.pin, anchor))
       : undefined;
-  return { sample, reader, owners, deferred, structural, retentionIds, participatingMrs };
+  return {
+    sample,
+    reader,
+    readers,
+    owners,
+    loopReaders,
+    deferred,
+    structural,
+    retentionIds,
+    participatingMrs,
+  };
 }
 
 /** The account coverage fence must span this check and the synchronous send or settlement. */
@@ -99,8 +114,16 @@ export async function assertCiRead(
     settling ? "settle" : "reader",
   );
   if (!participants?.reader) throw new CoverageChangedError();
-  const { sample, reader, owners, deferred, structural, retentionIds, participatingMrs } =
-    participants;
+  const {
+    sample,
+    reader,
+    owners,
+    loopReaders,
+    deferred,
+    structural,
+    retentionIds,
+    participatingMrs,
+  } = participants;
   const publish = settling ? await lockPinnedCiProjection(tx, [sample]) : undefined;
   const [row] = await tx
     .select()
@@ -124,5 +147,14 @@ export async function assertCiRead(
     !isCurrentCiRead(row, fence, await dueWorkTime(tx))
   )
     throw new CoverageChangedError();
-  return { row, owners, deferred, publish, structural, retentionIds, participatingMrs };
+  return {
+    row,
+    owners,
+    loopReaders,
+    deferred,
+    publish,
+    structural,
+    retentionIds,
+    participatingMrs,
+  };
 }

@@ -69,6 +69,9 @@ export type PtyOutputCallback = (base64: string) => void;
 /** Callback for non-persisted task entity changes. */
 export type TaskEntityFrameCallback = (msg: TaskEntityChangeFrame) => void;
 
+/** Callback for the task version a replay covers; `heal` refetches an older entity. */
+export type ReplayVersionCallback = (version: number, heal: () => void) => void;
+
 // No inbound frame (event or the server's 30s app-level keepalive) within this
 // window means the connection died silently — the browser often never fires
 // `close` for a half-open socket. 45s tolerates one missed keepalive before we
@@ -85,7 +88,6 @@ export interface TaskJournalHydration {
   taskId: string;
   verbosity: JournalVerbosity;
   events: UiEventWire[];
-  maxId: string | null;
 }
 
 function idMax(a: string | null, b: string | null | undefined): string | null {
@@ -224,6 +226,7 @@ export function useTaskUiEvents(
   const onPtyOutputRef = useRef<PtyOutputCallback | null>(null);
   const onTaskEntityFrameRef = useRef<TaskEntityFrameCallback | null>(null);
   const onResyncRef = useRef<((scope?: TaskEntityFrameScope) => Promise<void>) | null>(null);
+  const onReplayVersionRef = useRef<ReplayVersionCallback | null>(null);
   useEffect(() => {
     const merge = (forTask: string, incoming: UiEventWire[]) => {
       if (forTask !== taskId || isRealtimeShutdown()) return;
@@ -461,8 +464,13 @@ export function useTaskUiEvents(
         });
       }
       // Entity frames the server dropped while the replay ran are refetched
-      // once the replay has applied.
+      // once the replay has applied. Frames sent before the socket was
+      // registered show only as an entity older than the replay's version.
       if (marked?.fields.resync) resync();
+      else if (marked && marked.fields.version !== null)
+        onReplayVersionRef.current?.(marked.fields.version, () => {
+          if (active) resync();
+        });
       finishMarker();
       if (visitMarker) finishVisit();
     };
@@ -640,9 +648,8 @@ export function useTaskUiEvents(
         if (!active) return;
         incarnation = opened.incarnation;
         resumeRef.current = opened.resumeAfter;
-        const maxId = opened.events.at(-1)?.id ?? null;
-        setJournal({ taskId, verbosity, events: opened.events, maxId });
-        noteReceived(maxId);
+        setJournal({ taskId, verbosity, events: opened.events });
+        noteReceived(opened.events.at(-1)?.id ?? null);
         connect();
       });
 
@@ -723,6 +730,11 @@ export function useTaskUiEvents(
     [],
   );
 
+  /** Register/unregister the callback for a replay's task version. */
+  const setOnReplayVersion = useCallback((cb: ReplayVersionCallback | null) => {
+    onReplayVersionRef.current = cb;
+  }, []);
+
   const journalHydration =
     journal !== null && journal.taskId === taskId && journal.verbosity === verbosity
       ? journal
@@ -745,6 +757,7 @@ export function useTaskUiEvents(
     setOnPtyOutput,
     setOnTaskEntityFrame,
     setOnResync,
+    setOnReplayVersion,
     filterAgentId,
     setFilterAgentId,
     selectFilterAgentForTask,

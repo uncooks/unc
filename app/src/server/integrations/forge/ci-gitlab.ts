@@ -177,20 +177,58 @@ export const ciHintSchema = z.object({
   mrPipeline: z.boolean().optional(),
 });
 export type CiHint = z.infer<typeof ciHintSchema>;
+export const pipelineKindSchema = z.enum(["tag", "child"]);
 export type Hint = CiHint & {
   fact: string;
   id: string | null;
+  kind?: z.infer<typeof pipelineKindSchema>;
   mrPipelineRequestId?: string;
   /** The fact is not attached to the head: it only disproves an empty inventory. */
   unattached?: true;
+  /** An unattached fact whose handoff has not run, so it can still be attached. */
+  queued?: boolean;
 };
 export function hintPending(id: SQL) {
   return sql`exists(select 1 from integration_inbox hint where hint.connection_key=${STAGED}
  and hint.access_target#>>'{frozen,machine,ciHint,head}'=${id}::text)`;
 }
+/** Unknown or malformed completion is not proof that a staged fact was handed off. */
+export function factPending() {
+  return sql<boolean>`(${inbox.accessTarget}#>>'{frozen,machine,state}') is distinct from 'discarded' and ( (${inbox.accessTarget}#>>'{frozen,completion,kind}') IS NULL
+    OR (${inbox.accessTarget}#>>'{frozen,completion,kind}') NOT IN ('handed_off', 'deletion_cancelled') )`;
+}
+/** A retained CI fact of the head's commit, whether or not it is attached to the head. */
+function factNamesCommit(h: Head) {
+  return sql`(${inbox.payload}#>>'{ci,headSha}'=${h.headSha}
+    and ${inbox.payload}#>>'{repository,host}'=${h.host}
+    and ${inbox.payload}#>>'{repository,id}'=${h.forgeRepoId}
+    and ${inbox.accessTarget}#>>'{frozen,machine,state}'<>'discarded'
+    and ${inbox.createdAt}>${dbNow()}-${FORGE_STAGED_FACT_RETAINED_MS}*interval '1 millisecond')`;
+}
+/** Branches that stored webhooks name for this commit and no handoff has added to the head yet. */
+export async function queuedBranches(db: Db, h: Head): Promise<string[]> {
+  const rows = await db
+    .selectDistinct({ branch: sql<string>`${inbox.payload}#>>'{ci,branch}'` })
+    .from(inbox)
+    .where(
+      and(
+        eq(inbox.accountId, h.accountId),
+        eq(inbox.provider, h.provider),
+        eq(inbox.connectionKey, STAGED),
+        factNamesCommit(h),
+        factPending(),
+        sql`${inbox.payload}#>>'{ci,branch}' is not null
+          and ${inbox.payload}#>>'{ci,mergeRequestIid}' is null
+          and ${inbox.accessTarget}#>'{frozen,machine,gitlabMr}' is null
+          and ${inbox.accessTarget}#>>'{frozen,machine,pipelineKind}' is distinct from 'tag'`,
+      ),
+    );
+  return rows.map(({ branch }) => branch);
+}
 const machineHintSchema = z.object({
   ciHint: ciHintSchema.optional(),
   terminalPipelineId: z.string().optional(),
+  pipelineKind: pipelineKindSchema.optional(),
   gitlabMr: z
     .object({ requestId: z.string(), targetProjectId: z.string(), pipeline: z.boolean() })
     .optional(),
@@ -208,6 +246,7 @@ export async function signedHints(db: Db, h: Head, commit = false): Promise<Hint
       fact: inbox.id,
       machine: sql<JsonValue>`${inbox.accessTarget}#>'{frozen,machine}'`,
       mr: sql<number | null>`(${inbox.payload}#>>'{ci,mergeRequestIid}')::int`,
+      queued: factPending(),
     })
     .from(inbox)
     .where(
@@ -216,31 +255,36 @@ export async function signedHints(db: Db, h: Head, commit = false): Promise<Hint
         eq(inbox.provider, "gitlab"),
         eq(inbox.connectionKey, STAGED),
         commit
-          ? or(
-              attached,
-              sql`(${inbox.payload}#>>'{ci,headSha}'=${h.headSha}
-                and ${inbox.payload}#>>'{ci,terminal}'='true'
-                and ${inbox.payload}#>>'{repository,host}'=${h.host}
-                and ${inbox.payload}#>>'{repository,id}'=${h.forgeRepoId}
-                and ${inbox.accessTarget}#>>'{frozen,machine,state}'<>'discarded'
-                and ${inbox.createdAt}>${dbNow()}-${FORGE_STAGED_FACT_RETAINED_MS}*interval '1 millisecond')`,
-            )
+          ? or(attached, and(factNamesCommit(h), sql`${inbox.payload}#>>'{ci,terminal}'='true'`))
           : attached,
       ),
     );
-  const hints = rows.flatMap(({ fact, machine, mr }): Hint[] => {
-    const { ciHint, terminalPipelineId, gitlabMr } = machineHintSchema.parse(machine);
+  const hints = rows.flatMap(({ fact, machine, mr, queued }): Hint[] => {
+    const {
+      ciHint,
+      terminalPipelineId,
+      pipelineKind: kind,
+      gitlabMr,
+    } = machineHintSchema.parse(machine);
     if (ciHint?.head === h.id)
       return [
         {
           ...ciHint,
           fact,
           id: terminalPipelineId ?? null,
+          kind,
           mrPipelineRequestId: ciHint.mrPipeline ? ciHint.requestId : undefined,
         },
       ];
     if (!terminalPipelineId) return [];
-    const base = { head: h.id, fact, id: terminalPipelineId, unattached: true as const };
+    const base = {
+      head: h.id,
+      fact,
+      id: terminalPipelineId,
+      kind,
+      unattached: true as const,
+      queued,
+    };
     if (!mr && !gitlabMr) return [base];
     if (!mr || !gitlabMr?.requestId || gitlabMr.targetProjectId !== h.forgeRepoId) return [];
     const { requestId, pipeline } = gitlabMr;

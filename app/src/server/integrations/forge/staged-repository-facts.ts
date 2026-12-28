@@ -1,4 +1,10 @@
-import { ciHintSchema, proofOwners, livePhaseSql } from "./ci-gitlab";
+import {
+  ciHintSchema,
+  factPending,
+  pipelineKindSchema,
+  proofOwners,
+  livePhaseSql,
+} from "./ci-gitlab";
 import { recoverRow, restarting } from "@/server/git/forge-recovery";
 import { tagAccess, tagStageSchema, tagStages, type TagStage } from "./tag-stage";
 import { CHANGE, lockTagRepository, atBirth } from "./tag-owner";
@@ -7,7 +13,12 @@ import { lockPinnedCiProjection } from "./ci-handoff";
 import type { AppDb } from "@/server/db/client";
 
 import { mergeCiHeadDemand } from "./ci-demand";
-import { ciReaderAuthority, lockedCiOwners, type PinnedOwner } from "./ci-pinned-owners";
+import {
+  ciReaderAuthority,
+  lockedCiOwners,
+  readerlessCiAuthority,
+  type PinnedOwner,
+} from "./ci-pinned-owners";
 import { requestsFor } from "./request-fence";
 import { requestSchema } from "./request-schema";
 import { armRequest } from "./request-work";
@@ -87,6 +98,7 @@ const frozenSchema = z.strictObject({
       // A source flag alone carries no target identity.
       terminalMrPipeline: z.literal(true).optional(),
       gitlabMr: gitlabMrSchema.optional(),
+      pipelineKind: pipelineKindSchema.optional(),
       recipients: z.array(
         z.strictObject({
           taskId: z.string(),
@@ -131,6 +143,7 @@ interface RepositoryFactInput {
   reservation?: {
     pipelineId?: string;
     gitlabMr?: GitlabMr;
+    pipelineKind?: z.infer<typeof pipelineKindSchema>;
   } & ({ binding: string; phase: "reserve" | "consume" } | { phase: "admit" });
 }
 
@@ -142,12 +155,6 @@ function ownership(ref: RemoteRef) {
     sql`${inbox.accessTarget}#>>'{frozen,target,projectId}' = ${ref.projectId}`,
     sql`${inbox.accessTarget}#>>'{frozen,target,remoteId}' = ${ref.remoteId}`,
   );
-}
-
-// Unknown or malformed completion is not proof of settlement.
-function pending() {
-  return sql`(${inbox.accessTarget}#>>'{frozen,machine,state}') is distinct from 'discarded' and ( (${inbox.accessTarget}#>>'{frozen,completion,kind}') IS NULL
-    OR (${inbox.accessTarget}#>>'{frozen,completion,kind}') NOT IN ('handed_off', 'deletion_cancelled') )`;
 }
 
 function payloadForFact(occurrence: FactOccurrence) {
@@ -259,6 +266,7 @@ export async function stageForgeRepositoryFact(
     if (m.terminalPipelineId && m.terminalPipelineId !== terminalPipelineId)
       throw Error("Signed pipeline changed");
     m.terminalPipelineId = terminalPipelineId;
+    m.pipelineKind ??= copy.pipelineKind;
     if (phase !== "reserve") {
       m.state = "admitted";
     } else {
@@ -281,6 +289,7 @@ export async function stageForgeRepositoryFact(
       state: phase === "admit" ? "admitted" : "reserved",
       copies: phase === "admit" ? [] : [machine.binding],
       gitlabMr: machine.gitlabMr,
+      pipelineKind: machine.pipelineKind,
       recipients: await freezeRecipients(tx, target, payload, machine.pipelineId, machine.gitlabMr),
     };
   }
@@ -341,7 +350,7 @@ export async function hasPendingForgeRepositoryFacts(tx: Tx, ref: RemoteRef): Pr
   const [row] = await tx
     .select({ id: inbox.id })
     .from(inbox)
-    .where(and(or(ownership(ref), destinationTag(ref)), pending()))
+    .where(and(or(ownership(ref), destinationTag(ref)), factPending()))
     .limit(1);
   return !!row;
 }
@@ -401,7 +410,7 @@ export async function handoffStagedForgeRepositoryFact(
     tx
       .select()
       .from(inbox)
-      .where(and(ownership(ref), pending(), eq(inbox.id, factId)));
+      .where(and(ownership(ref), factPending(), eq(inbox.id, factId)));
   // Repository-only sinks do not touch task state. Task-backed sinks take the
   // task lock before the inbox lock, so their effect and settlement are atomic.
   if (options.taskId) {
@@ -502,7 +511,7 @@ export async function cancelStagedForgeRepositoryFactsForDeletion(
   const affected = await tx
     .select()
     .from(inbox)
-    .where(and(tagStages, or(ownership(ref), destinationTag(ref)), pending()))
+    .where(and(tagStages, or(ownership(ref), destinationTag(ref)), factPending()))
     .for("update");
   const claim = { ...ref, claimToken: ref.claimToken ?? "" };
   if (affected.length) {
@@ -525,7 +534,7 @@ export async function cancelStagedForgeRepositoryFactsForDeletion(
     .set({
       accessTarget: sql`jsonb_set(${inbox.accessTarget}, '{frozen,completion}', ${JSON.stringify(terminal)}::jsonb)`,
     })
-    .where(and(ownership(ref), pending()));
+    .where(and(ownership(ref), factPending()));
   if (affected.length) await liveDeletion(tx, claim, !!account.deletionStartedAt);
 }
 
@@ -791,6 +800,59 @@ async function freezeRecipients(
   return recipients;
 }
 
+type MachineFact = NonNullable<FrozenFact["machine"]>;
+
+/**
+ * Demand for a branch commit no live task owns, read for the create loops of
+ * the fact's own attachment. A merge request pipeline or a tag has no branch.
+ */
+async function loopDemand(
+  tx: Tx,
+  ref: RemoteHookTarget,
+  m: MachineFact,
+  payload: z.infer<typeof forgePayloadSchema>,
+) {
+  const ci = payload.kind === "state" ? payload.ci : undefined;
+  if (!ci?.headSha || m.pipelineKind === "tag" || m.gitlabMr || ci.mergeRequestIid) return null;
+  // A later batch of the same fact settles it. Only that one adds demand.
+  if (m.recipients.length > machineBatchSize) return null;
+  const head = {
+    accountId: ref.accountId,
+    provider: ref.provider,
+    host: new URL(ref.origin).host,
+    forgeRepoId: ref.forgeRepoId,
+    headSha: ci.headSha.toLowerCase(),
+  };
+  const { loopWitnesses, loopReaders } = await lockedCiOwners(
+    tx,
+    { ...head, projectIds: [ref.projectId] },
+    "retain",
+  );
+  const witness = loopWitnesses.find((w) => w.remoteId === ref.remoteId);
+  if (!witness) return null;
+  const reader = loopReaders.find((r) => r.pin.remoteId === ref.remoteId);
+  return {
+    head,
+    merge: (signedFact: MachineFact | undefined) =>
+      mergeCiHeadDemand(tx, {
+        authority: reader
+          ? ciReaderAuthority(reader.pin)
+          : readerlessCiAuthority(ref.accountId, witness),
+        readerless: !reader,
+        projectIds: [ref.projectId],
+        sha: head.headSha,
+        branch: ci.branch,
+        ...(ci.terminal && {
+          terminal: true,
+          signedFact,
+          terminalPipelineId: m.terminalPipelineId,
+        }),
+        observation: true,
+        settled: true,
+      }),
+  };
+}
+
 export async function recoverMachineFacts(db: AppDb, id?: string) {
   const rows = await db
     .select({ id: inbox.id, access: inbox.accessTarget })
@@ -798,7 +860,7 @@ export async function recoverMachineFacts(db: AppDb, id?: string) {
     .where(
       and(
         eq(inbox.connectionKey, FORGE_STAGED_FACT_CONNECTION_KEY),
-        pending(),
+        factPending(),
         id !== undefined ? eq(inbox.id, id) : undefined,
         sql`${inbox.accessTarget}#>'{frozen,machine}' is not null`,
       ),
@@ -818,7 +880,7 @@ export async function recoverMachineFacts(db: AppDb, id?: string) {
       const [current] = await tx
         .select()
         .from(inbox)
-        .where(and(eq(inbox.id, row.id), pending()))
+        .where(and(eq(inbox.id, row.id), factPending()))
         .for("update", { noWait: true });
       if (!current) return;
       const frozen = frozenSchema.parse(current.accessTarget.frozen);
@@ -861,9 +923,12 @@ export async function recoverMachineFacts(db: AppDb, id?: string) {
         }
         if (owner?.pin.remoteId === ref.remoteId && !owner.displaced) ready.push({ r, owner });
       }
+      const loops = await loopDemand(tx, ref, m, forgePayloadSchema.parse(current.payload));
+      const shas = new Set(ready.map(({ r }) => r.sha));
+      if (loops) shas.add(loops.head.headSha);
       const publish = await lockPinnedCiProjection(
         tx,
-        [...new Set(ready.map(({ r }) => r.sha))].map((headSha) => ({
+        [...shas].map((headSha) => ({
           accountId: ref.accountId,
           provider: ref.provider,
           host: new URL(ref.origin).host,
@@ -964,6 +1029,7 @@ export async function recoverMachineFacts(db: AppDb, id?: string) {
                 settled: true,
               });
           }
+          await loops?.merge(handed.machine);
         },
         { machineBatch: true },
       );

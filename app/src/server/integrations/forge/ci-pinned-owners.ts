@@ -1,3 +1,4 @@
+import type { JsonObject } from "@/lib/json-value";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { lockLiveProjects, restarting } from "@/server/git/forge-recovery";
 import { readCiRun } from "@/lib/ci-status";
@@ -9,7 +10,9 @@ import {
   forgeCiHeadStates,
   gitPushRequests,
   projectGitRemotes,
+  projectLoops,
   projects,
+  projectSubscriptions,
   resultAttemptPublications,
   resultItems,
   tasks,
@@ -33,7 +36,18 @@ import { artifactHeadShaSql } from "@/server/scheduler/due-owner-liveness";
 import { parentFirstTaskOrder, taskNotClosedSql } from "@/server/task-state/task-batch-locks";
 import type { Tx } from "@/server/task-state/tx";
 import { liveCiAttemptSql, submittedHeadAttempts } from "./ci-attempt-liveness";
-import type { ForgeFrozenAuthority } from "./contracts";
+import {
+  forgeRemoteSubscriptionConfigSchema,
+  type ForgeFrozenAuthority,
+  type ForgeRemoteAuthority,
+} from "./contracts";
+import {
+  isForgeRemoteActivated,
+  matchesForgeRemoteSubscription,
+  readForgeRemote,
+  snapshotForgeRemote,
+} from "./remote-authority";
+import { loopSubscriptionOnRemote } from "./ci-loop-heads";
 import { exactDesignationCurrent } from "@/server/engine/results/publication";
 
 type Head = Pick<
@@ -82,6 +96,20 @@ export function ciReaderAuthority(pin: Pin): ForgeFrozenAuthority {
     accessRevision: pat ? null : pin.accessRevision,
     secretId: pin.slot?.secretId ?? null,
     secretUpdatedAt: pin.slot?.updatedAt ?? null,
+  };
+}
+
+/** Accounting coordinates for demand no credential can read yet. */
+export function readerlessCiAuthority(accountId: string, pin: Coordinates): ForgeFrozenAuthority {
+  return {
+    provider: pin.provider,
+    accountId,
+    repository: ciRepository(pin),
+    config: { via: "pat", projectId: pin.projectId },
+    secretId: null,
+    secretUpdatedAt: null,
+    lifecycleRevision: null,
+    accessRevision: null,
   };
 }
 
@@ -233,6 +261,13 @@ export interface StructuralCiOwner {
   pushBranch?: string;
   branches: Artifact[];
   attempt: Exclude<Awaited<ReturnType<typeof attemptEvidence>>, { deferred: true }>;
+}
+
+/** Reads a commit no live task owns, for the create loops of its project. */
+export interface LoopCiReader {
+  pin: Pin;
+  /** The loop's own connection. Admission routes the verdict through it. */
+  authority: ForgeRemoteAuthority;
 }
 
 /** Read witnesses only. Linked designations never join the artifact owner list. */
@@ -411,6 +446,52 @@ function headCandidateSql(head: Head, retention: boolean) {
       AND ${witnessSql(head.headSha, participant, retention)})`;
 }
 
+async function loopCandidates(tx: Tx, head: Head, excludingProjects: string[]) {
+  const projectIds = head.projectIds.filter((id) => !excludingProjects.includes(id));
+  if (!projectIds.length) return [];
+  const { rows } = await tx.execute<{
+    projectId: string;
+    remoteId: string;
+    config: JsonObject;
+  }>(sql`
+    SELECT r.project_id AS "projectId", r.id AS "remoteId",
+      ${projectSubscriptions.authorityConfig} AS config
+    FROM project_git_remotes r
+    JOIN projects p ON p.id=r.project_id AND p.account_id=r.account_id
+      AND p.canvas_deletion_started_at IS NULL
+    CROSS JOIN ${projectSubscriptions} CROSS JOIN ${projectLoops}
+    WHERE r.account_id=${head.accountId} AND r.project_id IN ${projectIds}
+      AND r.git_provider=${head.provider} AND r.forge_repo_id=${head.forgeRepoId}
+      AND split_part(r.origin,'://',2)=${head.host} AND ${loopSubscriptionOnRemote}
+    ORDER BY r.project_id, r.id, ${projectSubscriptions.id}`);
+  return rows;
+}
+
+/** One reader per attachment. Its authority must still be the one the loop subscribed with. */
+async function selectLoopReaders(
+  tx: Tx,
+  candidates: Awaited<ReturnType<typeof loopCandidates>>,
+  pins: ReadonlyMap<string, { reader: Pin | null }>,
+) {
+  const readers: LoopCiReader[] = [];
+  for (const remoteId of new Set(candidates.map((c) => c.remoteId))) {
+    const pin = pins.get(remoteId)?.reader;
+    const row = pin && (await readForgeRemote(tx, pin));
+    const authority = row && (await snapshotForgeRemote(tx, pin, pin, { row }));
+    if (!authority || !isForgeRemoteActivated(row, authority)) continue;
+    const subscribed = candidates.some((c) => {
+      const config = forgeRemoteSubscriptionConfigSchema.safeParse(c.config);
+      return (
+        c.remoteId === remoteId &&
+        config.success &&
+        matchesForgeRemoteSubscription(authority, config.data)
+      );
+    });
+    if (subscribed) readers.push({ pin, authority });
+  }
+  return readers;
+}
+
 /** The status modes take no locks: display, intake and expiry evidence, which a locking reader must prove again
  * before it acts. Mutations own account coverage and lock pins and tasks before the aggregate. */
 export async function lockedCiOwners(
@@ -456,23 +537,27 @@ export async function lockedCiOwners(
       ),
     )
     .orderBy(asc(tasks.projectId), asc(tasks.remoteId), asc(tasks.id));
+  // Whether a candidate task really owns the commit is known only under its
+  // lock, so loop attachments join the same project and remote prefix.
+  const loops = "provider" in scope ? await loopCandidates(tx, scope, excludingProjects) : [];
+  const attachments = [...candidates, ...loops];
   if (!display)
     await lockProjectCoverage(
       tx,
       scope.accountId,
-      candidates.map((c) => c.projectId),
+      attachments.map((c) => c.projectId),
     );
   // Reader loss is reversible. Only the attached coordinates and live task
   // evidence decide whether outstanding demand can be retired.
-  if (!display && candidates.length)
+  if (!display && attachments.length)
     await lockLiveProjects(
       tx,
       scope.accountId,
-      candidates.map((c) => c.projectId),
+      attachments.map((c) => c.projectId),
     );
   const pins = new Map<string, { coordinates: Coordinates; reader: Pin | null }>();
   const refs: RemoteRef[] = [];
-  const ids = [...new Set(candidates.flatMap((c) => (c.remoteId ? [c.remoteId] : [])))];
+  const ids = [...new Set(attachments.flatMap((c) => (c.remoteId ? [c.remoteId] : [])))];
   const query = tx
     .select({
       id: projectGitRemotes.id,
@@ -495,7 +580,7 @@ export async function lockedCiOwners(
     const { id: remoteId, projectId, gitProvider: provider, repoUrl, forgeRepoId } = remote;
     if (
       !forgeRepoId ||
-      !candidates.some((c) => c.remoteId === remoteId && c.projectId === projectId)
+      !attachments.some((c) => c.remoteId === remoteId && c.projectId === projectId)
     )
       continue;
     const coordinates = { provider, projectId, repoUrl, forgeRepoId };
@@ -518,6 +603,16 @@ export async function lockedCiOwners(
   let liveWitness = false;
   // An admitted mailbox input needs current access, not an outstanding CI owner.
   const taskPin = "taskId" in scope ? pins.values().next().value?.reader : undefined;
+  // A live task takes the commit from the loops, with or without a reader.
+  const loopParticipants = async () => {
+    const attached = liveWitness ? [] : loops.filter((l) => pins.has(l.remoteId));
+    return {
+      loopWitnesses: [...pins].flatMap(([remoteId, { coordinates }]) =>
+        attached.some((l) => l.remoteId === remoteId) ? [{ ...coordinates, remoteId }] : [],
+      ),
+      loopReaders: await selectLoopReaders(tx, attached, pins),
+    };
+  };
   if (!pins.size)
     return {
       owners,
@@ -528,6 +623,7 @@ export async function lockedCiOwners(
       retentionIds,
       participatingMrs,
       structural,
+      ...(await loopParticipants()),
     };
   const taskQuery = tx
     .select()
@@ -696,6 +792,7 @@ export async function lockedCiOwners(
     retentionIds,
     participatingMrs,
     structural,
+    ...(await loopParticipants()),
   };
 }
 

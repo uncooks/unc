@@ -433,6 +433,7 @@ describe("user-hub", () => {
       { type: "projectListChanged" },
       { type: "runtimeChanged" },
       { type: "documentChanged", projectId: "p-1" },
+      { type: "projectMemoryChanged", projectId: "p-1" },
       { type: "taskListChanged", projectId: "p-1" },
       { type: "workflowChanged", projectId: "p-1" },
       { type: "loopChanged", projectId: "p-1" },
@@ -451,7 +452,7 @@ describe("user-hub", () => {
     expect(admitted).toEqual([
       { kind: "account" },
       { kind: "account" },
-      ...Array.from({ length: 4 }, () => ({ kind: "project", projectId: "p-1" })),
+      ...Array.from({ length: 5 }, () => ({ kind: "project", projectId: "p-1" })),
       ...Array.from({ length: 6 }, () => ({ kind: "task", projectId: "p-1", taskId: "t-1" })),
     ]);
     expect(ws.sentMessages).toHaveLength(signals.length);

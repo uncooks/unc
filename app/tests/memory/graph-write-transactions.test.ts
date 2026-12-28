@@ -1,6 +1,7 @@
 import { attachFixtureRepository } from "../helpers/fixtures";
 /* eslint-disable @typescript-eslint/no-restricted-types -- The fake registrar erases per-tool Zod input types to store callable handlers. */
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { WebSocket } from "ws";
 import { eq, inArray } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { JsonObject } from "@/lib/json-value";
@@ -14,7 +15,9 @@ import {
   memoryStageChunks,
   memoryChangelog,
   memorySeqCounters,
+  members,
   projects,
+  tasks,
 } from "@/server/db/schema";
 import {
   clearChunkGraphRefresh,
@@ -25,7 +28,8 @@ import { recordMemoryGraphChunkRemoval } from "@/server/scheduler/due-work-produ
 import { memoryRouter } from "@/server/trpc/routers/memory";
 import { projectTransferRouter } from "@/server/trpc/routers/project-transfer";
 import { registerMemoryTools } from "@/server/mcp/tools/memory";
-import { publishUserSignal } from "@/server/ui/user-hub";
+import { publishUserSignal, registerUserSubscriber } from "@/server/ui/user-hub";
+import { analyzeTaskMemoryHeads, publishTaskMemoryHeads } from "@/server/engine/memory/stage-apply";
 import type { RunTool, ToolRegistrar } from "@/server/mcp/register-tools";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { buildMcpSession, scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
@@ -196,6 +200,144 @@ describe("direct MCP memory writes", () => {
       });
     },
   );
+});
+
+describe("the project-wide memory signal", () => {
+  /** Runs one write and returns the project-wide signals it published. */
+  async function projectSignals(write: () => Promise<object>) {
+    vi.mocked(publishUserSignal).mockClear();
+    await write();
+    return vi
+      .mocked(publishUserSignal)
+      .mock.calls.flatMap(([, , signal]) =>
+        signal.type === "projectMemoryChanged" ? [signal.projectId] : [],
+      );
+  }
+  const changed = () => [scaffold.projectId];
+  const longer = `${content} The ledger includes a new transaction.`;
+
+  it("follows description changes and deletions of the agent tools, not content edits", async () => {
+    const call = mcpHandlers("manager");
+    expect(
+      await projectSignals(() =>
+        call("save_memory", { description: "Original", kind: "entity", content }),
+      ),
+    ).toEqual([]);
+    const { id: memoryId, seq: id } = must(
+      (await db.select().from(memories).where(eq(memories.projectId, scaffold.projectId)))[0],
+      "memory",
+    );
+    const update = (fields: JsonObject) =>
+      projectSignals(() => call("update_memory", { id, rationale: "Edit fixture", ...fields }));
+    expect(await update({ content: longer })).toEqual([]);
+    expect(await update({ description: "Original", content })).toEqual([]);
+    expect(
+      await projectSignals(() =>
+        call("patch_memory", {
+          id,
+          old_string: "runtime cache",
+          new_string: "distributed runtime cache",
+          rationale: "Patch fixture",
+        }),
+      ),
+    ).toEqual([]);
+    expect(await update({ description: "Renamed" })).toEqual(changed());
+    expect(await update({ description: "Renamed again", content: longer })).toEqual(changed());
+    expect(await projectSignals(() => call("delete_memory", { id }))).toEqual(changed());
+    expect(await db.select().from(memories).where(eq(memories.id, memoryId))).toEqual([]);
+  });
+
+  it("follows description changes and deletions in settings, not other edits", async () => {
+    const caller = memoryRouter.createCaller(context());
+    const { projectId } = scaffold;
+    const { id } = await caller.create({ projectId, kindId, description: "Original", content });
+    const update = (fields: { description?: string; content?: string; visibility?: number }) =>
+      projectSignals(() => caller.update({ projectId, id, ...fields }));
+    expect(await update({ description: "Original", content: longer })).toEqual([]);
+    expect(await update({ description: "Original" })).toEqual([]);
+    expect(await update({ visibility: 7 })).toEqual([]);
+    expect(await update({ description: "Renamed" })).toEqual(changed());
+    expect(await update({ description: "Renamed again", content })).toEqual(changed());
+    expect(await projectSignals(() => caller.delete({ projectId, id }))).toEqual(changed());
+  });
+
+  it("waits for shared application of staged writes", async () => {
+    const call = mcpHandlers("regular");
+    const { projectId, taskId } = scaffold;
+    async function apply() {
+      const lease = { renew: () => Promise.resolve() };
+      const target = { ownerTaskId: taskId, destination: "shared" as const, lease };
+      const analysis = await analyzeTaskMemoryHeads(db, target);
+      return publishTaskMemoryHeads(db, {
+        ...target,
+        ...analysis,
+        assertOwner: () => Promise.resolve(),
+      });
+    }
+    const caller = memoryRouter.createCaller(context());
+    const { seq: id } = await caller.create({
+      projectId,
+      kindId,
+      description: "Original",
+      content,
+    });
+    const steps: [string, JsonObject, string[]][] = [
+      ["save_memory", { description: "Staged create", kind: "entity", content }, changed()],
+      ["update_memory", { id, content: longer, rationale: "Edit fixture" }, []],
+      ["update_memory", { id, description: "Renamed", rationale: "Edit fixture" }, changed()],
+      ["delete_memory", { id }, changed()],
+    ];
+    for (const [tool, input, applied] of steps) {
+      expect(await projectSignals(() => call(tool, input))).toEqual([]);
+      expect(await projectSignals(apply)).toEqual(applied);
+    }
+    const left = await db.select().from(memories).where(eq(memories.projectId, projectId));
+    expect(left.map((memory) => memory.description)).toEqual(["Staged create"]);
+  });
+
+  it("reaches a member who cannot see the writer's private manager task", async () => {
+    const other = await scaffoldTask(db, { withWorker: false });
+    const { accountId, membershipId, projectId, taskId, userId } = scaffold;
+    const otherMembershipId = ulid();
+    await db.insert(members).values({
+      id: otherMembershipId,
+      userId: other.userId,
+      organizationId: accountId,
+      role: "member",
+      createdAt: new Date(),
+    });
+    await db.update(tasks).set({ kind: "manager" }).where(eq(tasks.id, taskId));
+    const connect = (identity: { membershipId: string; userId: string }) => {
+      const types: string[] = [];
+      const socket = {
+        readyState: WebSocket.OPEN,
+        send: (text: string) => {
+          types.push((JSON.parse(text) as { type: string }).type);
+        },
+        close: vi.fn(),
+      } as unknown as WebSocket;
+      onTestFinished(registerUserSubscriber({ ...identity, accountId }, socket));
+      return types;
+    };
+    const owner = connect({ membershipId, userId });
+    const member = connect({ membershipId: otherMembershipId, userId: other.userId });
+    const call = mcpHandlers("manager");
+    await call("save_memory", { description: "Original", kind: "entity", content });
+    const [row] = await db
+      .select({ seq: memories.seq })
+      .from(memories)
+      .where(eq(memories.projectId, projectId));
+    owner.length = 0;
+    member.length = 0;
+    await call("update_memory", {
+      id: must(row, "memory").seq,
+      description: "Renamed",
+      rationale: "Edit fixture",
+    });
+    expect(owner).toEqual(expect.arrayContaining(["memoryChanged", "projectMemoryChanged"]));
+    expect(member).toContain("projectMemoryChanged");
+    expect(member).not.toContain("memoryChanged");
+  });
 });
 
 describe("memory writers commit graph demand with chunk changes", () => {
