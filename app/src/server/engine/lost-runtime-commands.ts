@@ -71,6 +71,7 @@ import {
 } from "@/server/db/schema";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import { IDLE_TTL_STOP_REASON } from "@/server/engine/idle-agent-rest";
+import { confirmManualAgentReplacementStopInTransaction } from "@/server/engine/manual-agent-replacement";
 import { ensureQueuedInputOwner } from "@/server/engine/spawn-repair";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
 import { dispatchedStopLeaseDeadlineSql } from "@/server/db/effective-due";
@@ -96,6 +97,7 @@ import {
   RUNTIME_INPUT_UNKNOWN_AGENT,
   runtimeInputClosedTaskSql,
 } from "@/server/task-state/effects/lease";
+import type { TaskEntityDependencySource } from "@/server/task-state/entity-dependencies";
 import type { Tx } from "@/server/task-state/tx";
 import { settleLostRuntimeStart } from "@/server/runtime/signals";
 import { unclaimPendingInputsForIncarnation } from "@/server/engine/pending-input-outbox";
@@ -822,7 +824,7 @@ async function settleLockedLostStopFromJournal(
   effect: TaskEffectRow,
   spawnIncarnationId: string,
   idleRest: boolean,
-): Promise<LostRuntimeCommandOutcome> {
+): Promise<{ value: LostRuntimeCommandOutcome; sources: TaskEntityDependencySource[] }> {
   await lockAgent(tx, effect);
   const [locked] = await tx
     .select()
@@ -835,13 +837,17 @@ async function settleLockedLostStopFromJournal(
       ),
     )
     .for("update");
-  if (!locked) return "skipped";
-  if (await settleLockedStopFromExit(tx, locked)) return "settled";
-  if (idleRest) return "skipped";
+  if (!locked) return { value: "skipped", sources: [] };
+  if (await settleLockedStopFromExit(tx, locked)) return { value: "settled", sources: [] };
+  if (idleRest) return { value: "skipped", sources: [] };
+  // The snapshot that lost this stop also journals its process as absent, which
+  // is the proof a manual replacement waits for.
+  if ((await confirmManualAgentReplacementStopInTransaction(tx, locked, "journal")) !== null)
+    return { value: "settled", sources: ["task_effects"] };
   const lost = await lockLostEffect(tx, locked.id, spawnIncarnationId);
-  if (!lost) return "skipped";
+  if (!lost) return { value: "skipped", sources: [] };
   const result = await killLockedLostEffect(tx, lost, LOST_TARGET_ERROR);
-  return result.outcome === "applied" ? "settled" : "skipped";
+  return { value: result.outcome === "applied" ? "settled" : "skipped", sources: [] };
 }
 
 async function settleLostStop(
@@ -935,7 +941,7 @@ async function settleLostStop(
         if (!(await lockRuntimeAuthorityGates(tx, [runtimeId])).includes(runtimeId))
           return { value: "runtime_missing" as const, installs: [] };
         return boundary.mutateBatchInTransaction(tx, taskIds, async (ownerTx) => {
-          const value = await settleLockedLostStopFromJournal(
+          const { value, sources } = await settleLockedLostStopFromJournal(
             ownerTx,
             effect,
             spawnIncarnationId,
@@ -943,7 +949,7 @@ async function settleLostStop(
           );
           return {
             value,
-            targets: [{ taskId: effect.taskId, armDueWork: value === "settled", sources: [] }],
+            targets: [{ taskId: effect.taskId, armDueWork: value === "settled", sources }],
           };
         });
       }),

@@ -790,7 +790,7 @@ describePostgres("duplicate provider merge receipts keep the winning Result", ()
       (await seed.db.select().from(agents).where(eq(agents.id, original.id)))[0],
       "writer missing",
     );
-    const exited = await seed.db.transaction((tx) =>
+    await seed.db.transaction((tx) =>
       appendAndProjectAgentLifecycle(tx, {
         taskId: s.taskId,
         agentId: original.id,
@@ -810,7 +810,7 @@ describePostgres("duplicate provider merge receipts keep the winning Result", ()
       }),
     );
     const repairId = must(
-      await confirmManualAgentReplacementStop(webhook.db, stop, { exitEventId: exited.event.id }),
+      await confirmManualAgentReplacementStop(webhook.db, stop, "journal"),
       "manual repair missing",
     );
     const repair = must(

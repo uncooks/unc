@@ -53,6 +53,8 @@ import { maybeFireLongIdleWorkersNudge } from "@/server/engine/long-idle-workers
 import { maybeFireWorkersIdleUnstoppedNudge } from "@/server/engine/quiescence-nudges";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
+import { runRuntimePass } from "@/server/scheduler/runtime-pass";
+import { claimDueWakeups, completeWakeup } from "@/server/scheduler/wakeups";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import {
@@ -441,6 +443,175 @@ describe("snapshot-covered TTL stop evidence", () => {
       await signal(s, replay);
       expect(commands("SpawnAgent")).toHaveLength(1);
       expect(sentInputs()).toHaveLength(1);
+    },
+  );
+});
+
+describe("input held by a succeeded wake", () => {
+  /**
+   * The wake's start was accepted but its process never reported, so the agent
+   * is unknown without a pid and the reconnect snapshot journals no absence.
+   * Without a session, reconnect recovery starts nothing on its own.
+   */
+  async function heldWakeFixture() {
+    const s = await seedIdleDreamTask(db, { withWorker: false });
+    const original = await dreamAgent(db, s.coordinator.id);
+    const identity = {
+      agentId: original.id,
+      runtimeId: s.runtimeId,
+      executionGeneration: original.executionGeneration,
+    };
+    await appendDreamLifecycle(db, original.id, {
+      type: "AgentLifecycleExited",
+      ...identity,
+      spawnIncarnationId: original.turnIncarnationId,
+      exitCode: 0,
+      signal: null,
+      reason: "stopped",
+    });
+    const spawnIncarnationId = crypto.randomUUID();
+    await appendDreamLifecycle(db, original.id, {
+      type: "AgentLifecycleSpawnRequested",
+      ...identity,
+      spawnIncarnationId,
+    });
+    await db.update(agents).set({ sessionId: null }).where(eq(agents.id, original.id));
+    await db.insert(taskEffects).values({
+      id: ulid(),
+      taskId: s.taskId,
+      effectKind: "runtime_wake",
+      target: String(original.id),
+      state: "succeeded",
+      attemptState: "acked",
+      originCycle: 1,
+      originKey: ulid(),
+      runtimeId: s.runtimeId,
+      agentId: String(original.id),
+      executionGeneration: original.executionGeneration,
+      spawnIncarnationId,
+      createdAt: new Date(Date.now() - 60_000),
+      payload: {},
+    });
+    const queueInput = async () => {
+      await deliverOrQueueToAgent(db, {
+        taskId: s.taskId,
+        targetAgentId: original.id,
+        payload: "waiting for the process",
+        interruptAfterInput: false,
+        kind: "review_notice",
+        notificationId: ulid(),
+      });
+      await startOwedProcess();
+    };
+    const startOwedProcess = async () => {
+      await flushBackgroundWork();
+      await runEffectSweep(db, { kinds: ["db_repair", "agent_spawn_request"] });
+      await runEffectSweep(db, { lane: "runtime", kinds: ["runtime_spawn", "runtime_wake"] });
+      await flushBackgroundWork();
+    };
+    const runRequestedPass = async () => {
+      const [wakeup] = await claimDueWakeups(db, {
+        limit: 1,
+        localSessions: [
+          { runtimeId: s.runtimeId, connectionId: `test:${s.runtimeId}`, activeConnectionSeq: 1 },
+        ],
+      });
+      if (!wakeup) return false;
+      const outcome = await runRuntimePass(wakeup, {
+        db,
+        isRuntimeConnected: () => Promise.resolve(true),
+      });
+      await completeWakeup(db, s.runtimeId, wakeup.leaseToken, { ...outcome, failed: false });
+      await startOwedProcess();
+      return true;
+    };
+    let stateSequence = 90;
+    const exit = (incarnation = spawnIncarnationId) =>
+      signal(s, {
+        type: "AgentExited",
+        agentId: String(original.id),
+        executionGeneration: original.executionGeneration,
+        spawnIncarnationId: incarnation,
+        exitCode: 0,
+        signal: null,
+        exitReason: "stopped",
+        streamEpoch: TEST_STREAM_EPOCH,
+        stateSequence: ++stateSequence,
+      });
+    await signal(
+      s,
+      activeAgentsSignal([], `test:${s.runtimeId}`, {
+        streamEpoch: TEST_STREAM_EPOCH,
+        stateSequenceHighWater: 100,
+      }),
+    );
+    await startOwedProcess();
+    while (await runRequestedPass());
+    expect(await dreamAgent(db, original.id)).toMatchObject({
+      state: "unknown",
+      pid: null,
+      processUnconfirmedAt: null,
+      turnIncarnationId: spawnIncarnationId,
+    });
+    expect(commands("SpawnAgent")).toHaveLength(0);
+    return {
+      ...s,
+      identity: { ...identity, spawnIncarnationId },
+      queueInput,
+      runRequestedPass,
+      exit,
+    };
+  }
+
+  it("starts one process for input already waiting when the exit arrives after the snapshot", async () => {
+    const s = await heldWakeFixture();
+    await s.queueInput();
+    while (await s.runRequestedPass());
+    expect(commands("SpawnAgent")).toHaveLength(0);
+    await s.exit();
+    expect(await s.runRequestedPass()).toBe(true);
+    expect(commands("SpawnAgent")).toHaveLength(1);
+    await s.exit();
+    while (await s.runRequestedPass());
+    expect(commands("SpawnAgent")).toHaveLength(1);
+  });
+
+  it("starts one process for input that arrives after the exit", async () => {
+    const s = await heldWakeFixture();
+    await s.exit();
+    expect(commands("SpawnAgent")).toHaveLength(0);
+    await s.queueInput();
+    expect(commands("SpawnAgent")).toHaveLength(1);
+  });
+
+  it.each(["other incarnation", "other obsolete reason", "covered spawn failure"] as const)(
+    "keeps holding input after %s",
+    async (fact) => {
+      const s = await heldWakeFixture();
+      await s.queueInput();
+      if (fact === "other incarnation") await s.exit(crypto.randomUUID());
+      else
+        await appendDreamLifecycle(
+          db,
+          s.identity.agentId,
+          fact === "other obsolete reason"
+            ? {
+                type: "AgentLifecycleExited",
+                ...s.identity,
+                exitCode: 0,
+                signal: null,
+                reason: "stopped",
+                streamObsoleteReason: "stale_incarnation",
+              }
+            : {
+                type: "AgentLifecycleSpawnFailed",
+                ...s.identity,
+                error: "never started",
+                streamObsoleteReason: "sequence_superseded",
+              },
+        );
+      while (await s.runRequestedPass());
+      expect(commands("SpawnAgent")).toHaveLength(0);
     },
   );
 });

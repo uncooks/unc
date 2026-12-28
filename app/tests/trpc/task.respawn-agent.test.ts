@@ -24,6 +24,7 @@ import { resolveEffectiveFirstStartLaunchSpec } from "@/server/task-state/effect
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
 import {
+  activeAgentsSignal,
   identifiedRuntimeSignal,
   testSignalContext,
   TEST_STREAM_EPOCH,
@@ -1835,7 +1836,7 @@ describe("task.respawnAgent", () => {
           and(eq(taskEffects.taskId, input.taskId), eq(taskEffects.effectKind, "runtime_stop")),
         );
       if (!stop) throw new Error("missing replacement stop");
-      const exit = await db.transaction(async (tx) => {
+      await db.transaction(async (tx) => {
         const [owner] = await tx.select().from(agents).where(eq(agents.id, agent.id)).for("update");
         if (!owner) throw new Error("missing owner");
         return appendAndProjectAgentLifecycle(tx, {
@@ -1861,9 +1862,7 @@ describe("task.respawnAgent", () => {
       // The old incarnation's exit proves the stop; the Start stays pending until its replacement runs.
       const [afterExit] = await resolveAgentCommandAttempts(db, input.taskId, [stop.id]);
       expect(afterExit?.state).toBe("pending");
-      const repairId = await confirmManualAgentReplacementStop(db, stop, {
-        exitEventId: exit.event.id,
-      });
+      const repairId = await confirmManualAgentReplacementStop(db, stop, "journal");
       if (!repairId) throw new Error("exact exit did not confirm replacement");
       await runEffectSweep(db, { effectIds: [repairId], limit: 1 });
       const [replacement] = await db.select().from(agents).where(eq(agents.id, agent.id));
@@ -1895,13 +1894,168 @@ describe("task.respawnAgent", () => {
       const [after] = await db.select().from(agents).where(eq(agents.id, agent.id));
       expect(after?.turnIncarnationId).toBe(replacement.turnIncarnationId);
       expect(after?.state).toBe(replacement.state);
-      expect(
-        await confirmManualAgentReplacementStop(db, stop, { exitEventId: exit.event.id }),
-      ).toBeNull();
+      expect(await confirmManualAgentReplacementStop(db, stop, "journal")).toBeNull();
     } finally {
       await destroyTestDatabase(pglite);
     }
   });
+
+  it.each([
+    { restarted: false, otherExits: false },
+    { restarted: false, otherExits: true },
+    { restarted: true, otherExits: false },
+    { restarted: true, otherExits: true },
+  ])(
+    "settles a lost replacement stop from the reconnect journal (restarted=$restarted, otherExits=$otherExits)",
+    async ({ restarted, otherExits }) => {
+      const { closeRuntimeSession } = await import("@/server/runtime/signals");
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { caller, agent, input, runtimeId } = await setupLiveReplacement(db);
+        await db
+          .update(runtimes)
+          .set({ activeInstanceId: "instance-a" })
+          .where(eq(runtimes.id, runtimeId));
+        vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+          await runSendBoundary(args);
+          throw new CommandAckLostError({
+            runtimeId,
+            commandId: "stop",
+            commandType: "StopAgent",
+            dispatchedAt: new Date(),
+            message: "lost stop ACK",
+          });
+        });
+        await respawnAgentFromBrowser(db, caller, input);
+        const readStop = async () => {
+          const [stop] = await db
+            .select()
+            .from(taskEffects)
+            .where(
+              and(eq(taskEffects.taskId, input.taskId), eq(taskEffects.effectKind, "runtime_stop")),
+            );
+          return must(stop, "replacement stop missing");
+        };
+        const readAgent = async () =>
+          must((await db.select().from(agents).where(eq(agents.id, agent.id)))[0], "agent missing");
+        expect(await readStop()).toMatchObject({ state: "ambiguous" });
+
+        const closing = must(authorityForRuntime(runtimeId), "runtime authority missing");
+        expect(await closeRuntimeSession(db, runtimeId, closing)).toBe("released");
+        const authority = registerStubRuntimeSocket(runtimeId);
+        await connectTestRuntime(db, runtimeId, { session: authority });
+        if (restarted)
+          await db
+            .update(runtimes)
+            .set({ activeInstanceId: "instance-b" })
+            .where(eq(runtimes.id, runtimeId));
+        expect(await readAgent()).toMatchObject({ state: "unknown", pid: null });
+
+        // Neither another obsolete reason nor another incarnation proves the stop.
+        // The first one still ends the snapshot's search for this process, so
+        // the snapshot journals no absence and only an exact exit is left.
+        const unrelated = [
+          { reason: "stale_incarnation", spawnIncarnationId: agent.turnIncarnationId },
+          { reason: "sequence_superseded", spawnIncarnationId: crypto.randomUUID() },
+        ];
+        for (const other of otherExits ? unrelated : []) {
+          const owner = await readAgent();
+          await db.transaction((tx) =>
+            appendAndProjectAgentLifecycle(tx, {
+              taskId: input.taskId,
+              agentId: agent.id,
+              previousLifecycleEventId: owner.lastLifecycleEventId,
+              source: "runtime",
+              dedupeKey: `other-exit:${other.reason}`,
+              preclassifiedObsoleteReason: other.reason,
+              payload: {
+                type: "AgentLifecycleExited",
+                agentId: agent.id,
+                runtimeId,
+                executionGeneration: agent.executionGeneration,
+                spawnIncarnationId: other.spawnIncarnationId,
+                exitCode: 0,
+                signal: null,
+                reason: "stopped",
+              },
+            }),
+          );
+          expect(
+            await confirmManualAgentReplacementStop(db, await readStop(), "journal"),
+          ).toBeNull();
+        }
+
+        const send = (signal: Parameters<typeof handleRuntimeSignal>[0]) =>
+          handleRuntimeSignal(
+            signal,
+            testSignalContext({
+              runtimeId,
+              connectionId: authority.connectionId,
+              sessionAuthority: authority,
+              signalId: crypto.randomUUID(),
+            }),
+          );
+        const sendExit = (stateSequence: number, spawnIncarnationId: string | null) =>
+          send(
+            identifiedRuntimeSignal({
+              type: "AgentExited",
+              agentId: String(agent.id),
+              executionGeneration: agent.executionGeneration,
+              spawnIncarnationId,
+              streamEpoch: TEST_STREAM_EPOCH,
+              stateSequence,
+              exitCode: 0,
+              signal: null,
+              exitReason: "stopped",
+            }),
+          );
+        await send(
+          activeAgentsSignal([], authority.connectionId, {
+            streamEpoch: TEST_STREAM_EPOCH,
+            stateSequenceHighWater: 100,
+          }),
+        );
+        await flushBackgroundWork();
+        // A restarted runtime cannot answer the lost stop, so its snapshot
+        // settles it. The same process can still deliver the exit.
+        const settled = otherExits ? "dead" : "succeeded";
+        expect(await readStop()).toMatchObject({ state: restarted ? settled : "ambiguous" });
+        await sendExit(98, crypto.randomUUID());
+        expect(await readStop()).toMatchObject({ state: restarted ? settled : "ambiguous" });
+        if (restarted && otherExits) return;
+        await sendExit(99, agent.turnIncarnationId);
+        expect(await readStop()).toMatchObject({ state: "succeeded" });
+
+        const readRepairs = async () =>
+          (
+            await db
+              .select()
+              .from(taskEffects)
+              .where(
+                and(eq(taskEffects.taskId, input.taskId), eq(taskEffects.effectKind, "db_repair")),
+              )
+          ).filter((effect) => JSON.stringify(effect.payload).includes("manual_replacement:"));
+        await flushBackgroundWork();
+        await runEffectSweep(db, { effectIds: (await readRepairs()).map(({ id }) => id) });
+        await flushBackgroundWork();
+        await sendExit(100, agent.turnIncarnationId);
+        await flushBackgroundWork();
+        expect(await readRepairs()).toMatchObject([{ state: "succeeded" }]);
+        const replacement = await readAgent();
+        expect(replacement.turnIncarnationId).not.toBe(agent.turnIncarnationId);
+        expect(replacement.stopReason).toBeNull();
+        expect(
+          vi
+            .mocked(sendRuntimeCommand)
+            .mock.calls.map(([, command]) => command.type)
+            .filter((type) => type === "StopAgent" || type === "SpawnAgent"),
+        ).toEqual(["StopAgent", "SpawnAgent"]);
+        await db.transaction((tx) => verifyAgentLifecycleProjection(tx, input.taskId, agent.id));
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("fails closed when manual Start of a live agent lacks an exact incarnation", async () => {
     const { db, pglite } = await createTestDatabase();

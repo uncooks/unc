@@ -1715,6 +1715,7 @@ describe("durable conversation branch rollover", () => {
     { live: false, revoke: null, manager: false, budget: null },
     { live: false, revoke: null, manager: false, budget: null, customBranch: true },
     { live: true, revoke: null, manager: false, budget: null },
+    { live: true, revoke: null, manager: false, budget: null, lateExit: true },
     { live: true, revoke: "repository", manager: false, budget: null },
     { live: true, revoke: "pin", manager: false, budget: null },
     { live: false, revoke: null, manager: false, budget: "finished" },
@@ -1723,7 +1724,7 @@ describe("durable conversation branch rollover", () => {
     { live: false, revoke: null, manager: false, budget: null, fence: "before arm" },
     { live: false, revoke: null, manager: false, budget: null, fence: "after arm" },
   ] as const)(
-    "stops exact writers before replacement, retaining sessions and names on replay (live=$live, revoke=$revoke, manager=$manager, budget=$budget, fence=$fence)",
+    "stops exact writers before replacement, retaining sessions and names on replay (live=$live, revoke=$revoke, manager=$manager, budget=$budget, fence=$fence, lateExit=$lateExit)",
     async (scenario) => {
       const { live, revoke, manager, budget } = scenario;
       const fence = "fence" in scenario ? scenario.fence : undefined;
@@ -1978,6 +1979,96 @@ describe("durable conversation branch rollover", () => {
               (row) => row.executionGeneration === 0,
             ),
           ).toBe(true);
+        }
+        if (live && "lateExit" in scenario) {
+          // The socket close and the snapshot skip agents that are already
+          // unknown without a pid, so only their stored exits prove the stop.
+          const { closeRuntimeSession, handleRuntimeSignal } =
+            await import("@/server/runtime/signals");
+          const { authorityForRuntime, registerStubRuntimeSocket } =
+            await import("@/server/runtime/connection");
+          const {
+            activeAgentsSignal,
+            identifiedRuntimeSignal,
+            testSignalContext,
+            TEST_STREAM_EPOCH,
+          } = await import("../helpers/runtime-signal");
+          const closing = must(authorityForRuntime(runtimeId), "runtime authority missing");
+          expect(await closeRuntimeSession(db, runtimeId, closing)).toBe("released");
+          const authority = registerStubRuntimeSocket(runtimeId);
+          await connectTestRuntime(db, runtimeId, { session: authority });
+          const send = (signal: Parameters<typeof handleRuntimeSignal>[0]) =>
+            handleRuntimeSignal(
+              signal,
+              testSignalContext({
+                runtimeId,
+                connectionId: authority.connectionId,
+                sessionAuthority: authority,
+                signalId: crypto.randomUUID(),
+              }),
+            );
+          await send(
+            activeAgentsSignal([], authority.connectionId, {
+              streamEpoch: TEST_STREAM_EPOCH,
+              stateSequenceHighWater: 100,
+            }),
+          );
+          expect((await handleConversationBranchRollover(db, leased)).outcome).toBe("waiting");
+          let stateSequence = 90;
+          const sendExit = (
+            participant: (typeof payload.participants)[number],
+            spawnIncarnationId: string | null,
+          ) =>
+            send(
+              identifiedRuntimeSignal({
+                type: "AgentExited",
+                agentId: String(participant.agentId),
+                executionGeneration: participant.generation,
+                spawnIncarnationId,
+                streamEpoch: TEST_STREAM_EPOCH,
+                stateSequence: ++stateSequence,
+                exitCode: 0,
+                signal: null,
+                exitReason: "stopped",
+              }),
+            );
+          for (const participant of payload.participants) {
+            await sendExit(participant, crypto.randomUUID());
+            const [agent] = await db
+              .select()
+              .from(agents)
+              .where(eq(agents.id, participant.agentId));
+            await db.transaction((tx) =>
+              appendAndProjectAgentLifecycle(tx, {
+                taskId: s.taskId,
+                agentId: participant.agentId,
+                previousLifecycleEventId: must(agent, "fixture missing").lastLifecycleEventId,
+                dedupeKey: `rollover-stale-exit:${participant.agentId}`,
+                source: "runtime",
+                preclassifiedObsoleteReason: "stale_incarnation",
+                payload: {
+                  type: "AgentLifecycleExited",
+                  agentId: participant.agentId,
+                  runtimeId,
+                  executionGeneration: participant.generation,
+                  spawnIncarnationId: participant.incarnation,
+                  exitCode: 0,
+                  signal: null,
+                  reason: "stopped",
+                },
+              }),
+            );
+          }
+          expect((await handleConversationBranchRollover(db, leased)).outcome).toBe("waiting");
+          expect(
+            (await db.select().from(agents).where(eq(agents.taskId, s.taskId))).every(
+              (row) => row.executionGeneration === 0,
+            ),
+          ).toBe(true);
+          for (const participant of payload.participants)
+            await sendExit(participant, participant.incarnation);
+          expect((await handleConversationBranchRollover(db, leased)).outcome).toBe("waiting");
+        } else if (live) {
           for (const participant of payload.participants)
             await db
               .update(taskEffects)

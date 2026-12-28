@@ -24,7 +24,6 @@ import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
 import {
   agents,
-  events,
   projects,
   runtimes,
   roles,
@@ -39,6 +38,7 @@ import {
   stableTaskEffectOriginKey,
 } from "@/server/task-state/effects/arm";
 import { completeEffect, lockActiveEffectLeaseForCommit } from "@/server/task-state/effects/lease";
+import { exactStoppedProcessEvidence } from "@/server/task-state/effects/stop-journal";
 import {
   appendAndProjectAgentLifecycle,
   loadTaskLifecycleReplay,
@@ -432,30 +432,13 @@ export async function handleConversationBranchRollover(
             changed = true;
             continue;
           }
-          const exits = await ownerTx
-            .select({ payload: events.payload })
-            .from(events)
-            .where(
-              and(
-                eq(events.lifecycleTaskId, task.id),
-                eq(events.lifecycleAgentId, agent.id),
-                eq(events.eventType, "AgentLifecycleExited"),
-              ),
-            );
-          const exited = exits.some(
-            (row) =>
-              row.payload.type === "AgentLifecycleExited" &&
-              !row.payload.streamObsoleteReason &&
-              row.payload.executionGeneration === participant.generation &&
-              row.payload.spawnIncarnationId === participant.incarnation &&
-              row.payload.runtimeId === participant.runtimeId,
-          );
+          const stopped = await exactStoppedProcessEvidence(ownerTx, agent, stop);
           const absent =
             stop.result &&
             "conversationStopConfirmed" in stop.result &&
             stop.result.conversationStopConfirmed;
-          if (exited && stop.state !== "succeeded") {
-            // Exact exit revokes a stalled or ambiguous stop lease before any replacement.
+          if (stopped && stop.state !== "succeeded") {
+            // Exact evidence revokes a stalled or ambiguous stop lease before any replacement.
             await ownerTx
               .update(taskEffects)
               .set({
@@ -474,7 +457,7 @@ export async function handleConversationBranchRollover(
                 ),
               );
             effectRowsChanged = true;
-          } else if (stop.state !== "succeeded" || (!exited && !absent)) waitingForStop = true;
+          } else if (stop.state !== "succeeded" || (!stopped && !absent)) waitingForStop = true;
         }
         if (waitingForStop)
           return result(

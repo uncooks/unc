@@ -1,4 +1,5 @@
 import { sql, type SQL } from "drizzle-orm";
+import { exitEvidenceSql } from "@/server/task-state/effects/stop-journal";
 
 interface SpawnOwnerIdentityQuery {
   agentId: number | SQL;
@@ -12,7 +13,7 @@ function succeededWakeInputOwnerSql<T>(
   notificationId?: string,
 ): SQL<T | null> {
   return sql`(SELECT ${select} FROM (
-    SELECT e.id, e.task_id, e.created_at, e.spawn_incarnation_id FROM task_effects e
+    SELECT e.id, e.task_id, e.created_at, e.spawn_incarnation_id, a.state FROM task_effects e
     JOIN agents a ON a.id = ${identity.agentId} AND a.task_id = e.task_id
       AND a.runtime_id = e.runtime_id AND a.execution_generation = e.execution_generation
       AND a.turn_incarnation_id = e.spawn_incarnation_id AND a.pid IS NULL
@@ -31,7 +32,9 @@ function succeededWakeInputOwnerSql<T>(
       AND ev.created_at >= owner.created_at
       AND ev.payload->>'spawnIncarnationId' = owner.spawn_incarnation_id
       AND ev.payload->>'executionGeneration' = (${identity.executionGeneration})::text
-      AND ev.payload->>'streamObsoleteReason' IS NULL
+      AND CASE WHEN ev.event_type = 'AgentLifecycleExited'
+        THEN ${exitEvidenceSql(sql`ev.payload`, sql`owner.state = 'unknown'`)}
+        ELSE ev.payload->>'streamObsoleteReason' IS NULL END
   ))`;
 }
 

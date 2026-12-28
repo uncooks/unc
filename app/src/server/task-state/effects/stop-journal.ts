@@ -66,6 +66,16 @@ export function stoppedRuntimeEvidenceSql(exitId?: string): SQL {
 }
 
 /**
+ * Whether a journaled exit proves that its process ended. A reconnect snapshot
+ * can overtake a stored exit, which remains proof while its owner is absent:
+ * `unknown` without a pid.
+ */
+export function exitEvidenceSql(payload: SQLWrapper, ownerAbsent: SQL): SQL {
+  return sql`(${payload}->>'streamObsoleteReason' IS NULL
+    OR (${payload}->>'streamObsoleteReason' = 'sequence_superseded' AND ${ownerAbsent}))`;
+}
+
+/**
  * Process-death evidence for the exact incarnation a stop targeted:
  * its exit, a covered exit replay for an absent owner, or a runtime snapshot
  * reconciliation after the stop that reports it absent. A stop ACK or a socket
@@ -92,12 +102,9 @@ export async function exactStoppedProcessEvidence(
         or(
           and(
             eq(events.eventType, "AgentLifecycleExited"),
-            or(
-              sql`${events.payload}->>'streamObsoleteReason' IS NULL`,
-              // A covered terminal fact remains evidence for an absent exact owner.
-              agent.state === "unknown" && agent.pid === null
-                ? sql`${events.payload}->>'streamObsoleteReason' = 'sequence_superseded'`
-                : undefined,
+            exitEvidenceSql(
+              events.payload,
+              agent.state === "unknown" && agent.pid === null ? sql`true` : sql`false`,
             ),
           ),
           and(
