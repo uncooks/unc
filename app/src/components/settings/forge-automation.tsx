@@ -38,6 +38,7 @@ import {
   SelectItem,
 } from "@/components/ui/select";
 import type { ForgeAutomationField } from "@/lib/forge-automation";
+import { ControlHint } from "@/components/ui/control-hint";
 import { NoRuntimeAvailable } from "./no-runtime-available";
 import { useSettingsModal } from "@/contexts/settings-modal";
 import { useSettingsSubview } from "./settings-modal-shell";
@@ -146,6 +147,7 @@ function ChoiceEditor({
     empty: string;
     savedValue: string | null | undefined;
   }[];
+  const locked = pending || !permission.canManage;
   return (
     <form
       className="settings-col flex flex-col"
@@ -183,67 +185,75 @@ function ChoiceEditor({
         >
           <div className="w-full min-w-0 sm:w-64 sm:shrink-0">
             {field.options.length || field.value ? (
-              <Select
-                disabled={pending || !permission.canManage}
-                value={field.value}
-                onValueChange={(value) => {
-                  if (value && value !== field.value) {
-                    submission.changed();
-                    field.change(value);
-                  }
-                  if (!pending) reset();
-                }}
-              >
-                <SelectTrigger
-                  {...submission.asyncProps}
-                  id={`forge-${field.key}`}
-                  className="w-full"
-                  aria-label={field.label}
-                  data-testid={`forge-${field.key}`}
-                  aria-invalid={Boolean(errors[field.key])}
-                  aria-describedby={errors[field.key] ? `forge-${field.key}-error` : undefined}
-                >
-                  <SelectValue placeholder={field.placeholder}>
-                    {(value: string) => {
-                      const option = field.options.find((option) => option.id === value);
-                      return option
-                        ? field.key === "runtime"
-                          ? runtimeChoiceLabel(option)
-                          : option.name
-                        : value === field.savedValue
-                          ? "Unavailable choice"
-                          : field.placeholder;
-                    }}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  {field.savedValue &&
-                  !field.options.some((option) => option.id === field.savedValue) ? (
-                    <SelectItem value={field.savedValue} disabled>
-                      Unavailable choice
-                    </SelectItem>
-                  ) : null}
-                  {field.options.map((option) => (
-                    <SelectItem key={option.id} value={option.id}>
-                      {field.key === "runtime" ? runtimeChoiceLabel(option) : option.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            ) : field.key === "runtime" ? (
-              <NoRuntimeAvailable testId="forge-no-runtime" />
-            ) : (
-              <span className="text-13 text-t3">{field.empty}</span>
-            )}
-            {errors[field.key] ? (
-              <p
-                id={`forge-${field.key}-error`}
+              <ControlHint
+                hint={errors[field.key]}
                 role="alert"
-                className="mt-1 text-13 text-destructive"
+                focusLabel={locked ? field.label : undefined}
+                className="flex"
               >
-                {errors[field.key]}
-              </p>
-            ) : null}
+                {(describedBy) => (
+                  <Select
+                    disabled={locked}
+                    value={field.value}
+                    onValueChange={(value) => {
+                      if (value && value !== field.value) {
+                        submission.changed();
+                        field.change(value);
+                      }
+                      if (!pending) reset();
+                    }}
+                  >
+                    <SelectTrigger
+                      {...submission.asyncProps}
+                      id={`forge-${field.key}`}
+                      className="w-full"
+                      aria-label={field.label}
+                      data-testid={`forge-${field.key}`}
+                      aria-invalid={Boolean(errors[field.key])}
+                      aria-describedby={describedBy}
+                    >
+                      <SelectValue placeholder={field.placeholder}>
+                        {(value: string) => {
+                          const option = field.options.find((option) => option.id === value);
+                          return option
+                            ? field.key === "runtime"
+                              ? runtimeChoiceLabel(option)
+                              : option.name
+                            : value === field.savedValue
+                              ? "Unavailable choice"
+                              : field.placeholder;
+                        }}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      {field.savedValue &&
+                      !field.options.some((option) => option.id === field.savedValue) ? (
+                        <SelectItem value={field.savedValue} disabled>
+                          Unavailable choice
+                        </SelectItem>
+                      ) : null}
+                      {field.options.map((option) => (
+                        <SelectItem key={option.id} value={option.id}>
+                          {field.key === "runtime" ? runtimeChoiceLabel(option) : option.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+              </ControlHint>
+            ) : field.key === "runtime" ? (
+              <NoRuntimeAvailable testId="forge-no-runtime" error={errors[field.key]} />
+            ) : (
+              <ControlHint hint={errors[field.key]} role="alert" focusLabel={field.label}>
+                {() => (
+                  <span
+                    className={errors[field.key] ? "text-13 text-destructive" : "text-13 text-t3"}
+                  >
+                    {field.empty}
+                  </span>
+                )}
+              </ControlHint>
+            )}
           </div>
         </SettingsRow>
       ))}

@@ -71,6 +71,7 @@ import {
 import { AsyncWriteQueue, type AsyncWriteResult } from "@/lib/async-write-queue";
 import type { AsyncValueSource } from "@/lib/async-value-core";
 import { parseNumericSetting } from "@/lib/settings-numeric-value";
+import { ControlHint } from "@/components/ui/control-hint";
 import { cn } from "@/lib/utils";
 import type { AppRouter } from "@/server/trpc/router";
 
@@ -534,7 +535,7 @@ function PollAudienceCheckbox({
   confirm,
   write,
   submit,
-  invalid,
+  error,
 }: {
   audience: AgentAudience;
   value: boolean;
@@ -543,7 +544,7 @@ function PollAudienceCheckbox({
   confirm: () => Promise<void>;
   write: (edit: PollEdit) => Promise<void>;
   submit: (edit: PollDiscreteEdit, write: () => Promise<AsyncWriteResult>) => void;
-  invalid: boolean;
+  error: string | null;
 }) {
   const control = useAsyncControl({
     key: `audience:${audience}`,
@@ -555,19 +556,23 @@ function PollAudienceCheckbox({
   });
   const id = `poll-audience-${audience}`;
   return (
-    <label htmlFor={id} className="flex cursor-pointer items-center gap-2 text-13">
-      <Checkbox
-        id={id}
-        {...control.asyncProps}
-        checked={control.value}
-        aria-invalid={invalid || undefined}
-        aria-describedby={invalid ? "poll-audience-error" : undefined}
-        onCheckedChange={(next) => {
-          submit({ field: "audience", audience, value: next }, () => control.set(next));
-        }}
-      />
-      {AUDIENCE_LABELS[audience]}
-    </label>
+    <ControlHint hint={error} role="alert">
+      {(describedBy) => (
+        <label htmlFor={id} className="flex cursor-pointer items-center gap-2 text-13">
+          <Checkbox
+            id={id}
+            {...control.asyncProps}
+            checked={control.value}
+            aria-invalid={error !== null || undefined}
+            aria-describedby={describedBy}
+            onCheckedChange={(next) => {
+              submit({ field: "audience", audience, value: next }, () => control.set(next));
+            }}
+          />
+          {AUDIENCE_LABELS[audience]}
+        </label>
+      )}
+    </ControlHint>
   );
 }
 
@@ -685,7 +690,6 @@ function PollSettingsForm({ projectId, settings }: { projectId: string; settings
     commit: (value) => write({ field: "mode", value }),
   });
   const modeError = discreteError?.edit.field === "mode" ? discreteError.message : null;
-  const audienceError = discreteError?.edit.field === "audience" ? discreteError : null;
 
   return (
     <div data-testid="poll-settings-form">
@@ -693,36 +697,33 @@ function PollSettingsForm({ projectId, settings }: { projectId: string; settings
         label="Mode"
         description="Nudge repetitive polling, or nudge and then interrupt it."
       >
-        <div className="flex w-52 max-w-full flex-col gap-1">
-          <Select
-            value={mode.value}
-            onValueChange={(value) => {
-              if (value === "off" || value === "nudge" || value === "nudge_then_interrupt")
-                submitDiscrete({ field: "mode", value }, () => mode.set(value));
-            }}
-          >
-            <SelectTrigger
-              {...mode.asyncProps}
-              aria-label="Polling protection mode"
-              aria-invalid={!!modeError || undefined}
-              aria-describedby={modeError ? "poll-mode-error" : undefined}
-              className="w-full"
+        <ControlHint hint={modeError} role="alert" className="w-52">
+          {(describedBy) => (
+            <Select
+              value={mode.value}
+              onValueChange={(value) => {
+                if (value === "off" || value === "nudge" || value === "nudge_then_interrupt")
+                  submitDiscrete({ field: "mode", value }, () => mode.set(value));
+              }}
             >
-              {/* Base UI renders the raw value without a function child. */}
-              <SelectValue>{(v: string | null) => POLL_MODE_LABELS[v ?? "off"] ?? v}</SelectValue>
-            </SelectTrigger>
-            <SelectContent align="end">
-              <SelectItem value="off">Off</SelectItem>
-              <SelectItem value="nudge">Nudge</SelectItem>
-              <SelectItem value="nudge_then_interrupt">Nudge, then interrupt</SelectItem>
-            </SelectContent>
-          </Select>
-          {modeError && (
-            <p id="poll-mode-error" role="alert" className="text-xs text-destructive">
-              {modeError}
-            </p>
+              <SelectTrigger
+                {...mode.asyncProps}
+                aria-label="Polling protection mode"
+                aria-invalid={!!modeError || undefined}
+                aria-describedby={describedBy}
+                className="w-full"
+              >
+                {/* Base UI renders the raw value without a function child. */}
+                <SelectValue>{(v: string | null) => POLL_MODE_LABELS[v ?? "off"] ?? v}</SelectValue>
+              </SelectTrigger>
+              <SelectContent align="end">
+                <SelectItem value="off">Off</SelectItem>
+                <SelectItem value="nudge">Nudge</SelectItem>
+                <SelectItem value="nudge_then_interrupt">Nudge, then interrupt</SelectItem>
+              </SelectContent>
+            </Select>
           )}
-        </div>
+        </ControlHint>
       </SettingsRow>
       <div className="py-2">
         <div className="mb-3 text-14 font-medium text-[var(--t1)]">Audience</div>
@@ -739,19 +740,16 @@ function PollSettingsForm({ projectId, settings }: { projectId: string; settings
                 {...fieldSource(checked)}
                 write={write}
                 submit={submitDiscrete}
-                invalid={
-                  audienceError?.edit.field === "audience" &&
-                  audienceError.edit.audience === audience
+                error={
+                  discreteError?.edit.field === "audience" &&
+                  discreteError.edit.audience === audience
+                    ? discreteError.message
+                    : null
                 }
               />
             );
           })}
         </div>
-        {audienceError && (
-          <p id="poll-audience-error" role="alert" className="mt-1 text-xs text-destructive">
-            {audienceError.message}
-          </p>
-        )}
       </div>
       {POLL_NUMERIC_ROWS.map(({ field, id, label, description, unit }) => (
         <SettingsRow key={field} label={label} description={description} htmlFor={id}>

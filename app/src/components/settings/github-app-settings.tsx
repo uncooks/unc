@@ -8,7 +8,9 @@ import { RefreshCw, Link2 } from "lucide-react";
 
 import { GithubAppPrivateInstallHint } from "@/components/github-app-visibility";
 import { useSearchParams } from "next/navigation";
+import { ControlHint } from "@/components/ui/control-hint";
 import { Radio } from "@/components/ui/radio";
+import { cn } from "@/lib/utils";
 import { reconnectForgeLink } from "./linked-accounts-settings";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -601,29 +603,38 @@ export function GithubAppConnectSubview({
         <fieldset className="flex flex-col gap-2">
           <legend className="mb-2 text-13">GitHub installation</legend>
           {(installations.data ?? []).map((row) => (
-            <label
+            <ControlHint
               key={row.id}
-              className="flex items-center gap-2 rounded-8 border border-line p-3 text-13"
+              hint={row.boundElsewhere ? "Bound to another organization" : null}
+              focusLabel={`${row.login} ${row.type}`}
+              className="w-full"
             >
-              <Radio
-                name="github-installation"
-                value={row.id}
-                checked={selected === row.id}
-                disabled={row.boundElsewhere}
-                {...submission.asyncProps}
-                onChange={() => {
-                  submission.changed();
-                  setSelected(row.id);
-                  setError(null);
-                }}
-              />
-              <span>
-                {row.login} <span className="text-t3">{row.type}</span>
-                {row.boundElsewhere ? (
-                  <span className="block text-t3">Bound to another organization</span>
-                ) : null}
-              </span>
-            </label>
+              {(describedBy) => (
+                <label
+                  className={cn(
+                    "flex w-full items-center gap-2 rounded-8 border border-line p-3 text-13",
+                    row.boundElsewhere && "opacity-50",
+                  )}
+                >
+                  <Radio
+                    name="github-installation"
+                    value={row.id}
+                    checked={selected === row.id}
+                    disabled={row.boundElsewhere}
+                    aria-describedby={describedBy}
+                    {...submission.asyncProps}
+                    onChange={() => {
+                      submission.changed();
+                      setSelected(row.id);
+                      setError(null);
+                    }}
+                  />
+                  <span>
+                    {row.login} <span className="text-t3">{row.type}</span>
+                  </span>
+                </label>
+              )}
+            </ControlHint>
           ))}
           {installations.data?.length === 0 ? (
             <p className="text-13 text-t3">

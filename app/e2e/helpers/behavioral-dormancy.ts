@@ -84,6 +84,20 @@ export async function expectRemovedPaths(paths: readonly string[]) {
   }
 }
 
+/** The runtime confirms a removal once the files are moved, then deletes conversations. */
+export async function expectConversationDeleted(path: string) {
+  await expect
+    .poll(
+      () =>
+        stat(path).then(
+          () => "present",
+          (error: NodeJS.ErrnoException) => error.code,
+        ),
+      { message: `Provider deleted ${path}`, timeout: 40_000 },
+    )
+    .toBe("ENOENT");
+}
+
 /** A completed provider turn plus the cleared control-plane review owner. */
 export async function waitForMemoryReviewCompletion(
   fixture: BehavioralRuntime,

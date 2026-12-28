@@ -1,5 +1,7 @@
 "use client";
 
+import { hashKey, type QueryKey } from "@tanstack/react-query";
+
 // An upload id survives adoption by a task. Neither a previous preview nor
 // an HTTP read issued before user-stream admission can authorize navigation.
 let socket: Pick<WebSocket, "readyState"> | null = null;
@@ -55,6 +57,15 @@ export function invalidateDraftUploads(projectId: string) {
 
 export function uploadOpeningRevision() {
   return revision;
+}
+
+/**
+ * Keeps each opening's read apart from the others of the same upload. The hash
+ * covers the key: an exact cache lookup hashes the key it wants with every
+ * query's own function, so one that ignores the key answers any lookup.
+ */
+export function uploadViewerKeyHash(opening: number | null, issued: number) {
+  return (queryKey: QueryKey) => hashKey([queryKey, opening, issued]);
 }
 
 interface UploadScope {

@@ -947,10 +947,21 @@ test.describe("Project settings (roles, workflows, memories)", () => {
       "aria-pressed",
       "true",
     );
+    const typeRow = editToCollab
+      .getByTestId("settings-workflow-kind-collab")
+      .locator("xpath=ancestor::div[contains(@class, 'min-h-[48px]')][1]");
+    const mark = typeRow.locator('[data-slot="control-hint-mark"]');
+    await expect(mark).toBeHidden();
     await editToCollab.getByTestId("settings-workflow-kind-collab").click();
     // Changing an existing workflow's kind warns, and says the one thing people
     // assume otherwise: existing tasks keep the kind they were created with.
     await expect(editToCollab.getByTestId("settings-workflow-kind-change-note")).toContainText(
+      "keep the type they were created with",
+    );
+    await expect(mark).toBeVisible();
+    const heightWithNote = (await typeRow.boundingBox())?.height;
+    await typeRow.getByRole("group", { name: "Type", exact: true }).hover();
+    await expect(page.locator('[data-slot="tooltip-content"][data-open]')).toContainText(
       "keep the type they were created with",
     );
     await editToCollab.getByTestId("settings-workflow-submit").click();
@@ -970,6 +981,13 @@ test.describe("Project settings (roles, workflows, memories)", () => {
       "aria-pressed",
       "true",
     );
+    // The note sits behind an icon beside the label, so Collab's row is as tall
+    // with it as without it.
+    const savedTypeRow = editBack
+      .getByTestId("settings-workflow-kind-collab")
+      .locator("xpath=ancestor::div[contains(@class, 'min-h-[48px]')][1]");
+    await expect(savedTypeRow.locator('[data-slot="control-hint-mark"]')).toBeHidden();
+    expect((await savedTypeRow.boundingBox())?.height).toBe(heightWithNote);
     await editBack.getByTestId("settings-workflow-kind-regular").click();
     await editBack.getByTestId("settings-workflow-submit").click();
     await waitForWorkflowWrite();
@@ -1557,6 +1575,72 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     });
   }
 
+  test("a Forge choice's error sits in its own tooltip, moves nothing and holds Connect back", async ({
+    page,
+  }) => {
+    const f = await start(page);
+    const project = await realProject(page, "choice-error");
+    const remoteId = f.seedRemote(project, {
+      name: "origin",
+      repoUrl: "https://gitlab.com/group/choices",
+    });
+    const { status, options } = f.automation(project.id, remoteId);
+    if (!status.repositoryId) throw new Error("Missing repository");
+    status.state = "configured";
+    status.choices = {
+      provider: "gitlab",
+      host: status.host,
+      connectionKey: "pat",
+      repositoryId: status.repositoryId,
+      runtimeId: "machine",
+      implementWorkflowId: "retired",
+      converseWorkflowId: "chat",
+      runAsUserId: "owner",
+    };
+    status.invalidFields = { implementWorkflow: "Code workflow “Retired” is archived." };
+    const change = async () => {
+      await openSettings(page, project.id, "desktop");
+      const section = await remotesSection(page);
+      await section.getByTestId("forge-automation-change").click();
+    };
+    await change();
+    const editor = page.getByTestId("forge-automation-form");
+    const code = editor.getByTestId("forge-implementWorkflow");
+    const conversation = editor.getByTestId("forge-converseWorkflow");
+    const tooltip = page.locator('[data-slot="tooltip-content"][data-open]');
+    const connect = editor.getByRole("button", { name: "Connect", exact: true });
+    await expect(code).toHaveAttribute("aria-invalid", "true");
+    await expect(conversation).toHaveAttribute("aria-invalid", "false");
+    // Every field has a value: the refused choice alone holds Connect back.
+    await expect(connect).toBeDisabled();
+    await code.hover();
+    await expect(tooltip).toHaveText("Code workflow “Retired” is archived.");
+
+    const boxes = () =>
+      Promise.all([code, conversation, connect].map((part) => part.boundingBox()));
+    const refused = await boxes();
+    await code.click();
+    await page.getByRole("option", { name: "Code", exact: true }).click();
+    await expect(code).toHaveAttribute("aria-invalid", "false");
+    expect(await boxes()).toEqual(refused);
+    await expect(connect).toBeEnabled();
+
+    // Nobody can be chosen: the text in the picker's place carries the error.
+    status.choices.implementWorkflowId = "code";
+    status.choices.runAsUserId = "";
+    status.invalidFields = { runAs: "Run as member is no longer in this organization." };
+    options.members = [];
+    await change();
+    const nobody = editor.getByRole("group", { name: "Run as", exact: true });
+    await expect(nobody).toHaveAccessibleDescription(
+      "Run as member is no longer in this organization.",
+    );
+    await nobody.hover();
+    await expect(tooltip).toHaveText("Run as member is no longer in this organization.");
+    await expect(connect).toBeDisabled();
+    expect(f.callsTo("projectRemotes.connectForgeAutomation")).toHaveLength(0);
+  });
+
   test("attachment notices stream, open only B and clear; missing targets never open A", async ({
     page,
   }) => {
@@ -1765,7 +1849,9 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       status.authorityVersion = "b".repeat(64);
       await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
       await expect(editor).toHaveCount(0);
-      await expect(page.getByTestId("stale-repository-form")).toBeVisible();
+      await expect(
+        page.getByText("Forge settings changed. Reopen this form to continue."),
+      ).toBeVisible();
       expect(inputsOf(f, "projectRemotes.connectForgeAutomation")).toHaveLength(1);
       await page.getByTestId("settings-modal-back").click();
       await panel.getByTestId("forge-automation-configure").click();

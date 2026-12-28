@@ -48,7 +48,7 @@ function ToggleGroup({
         // `items-center`, not the default stretch: items carry an explicit
         // height, so they opt out of stretching and would sit at the track's
         // top edge.
-        "group/toggle-group flex w-fit flex-row items-center gap-0.5 rounded-8 bg-tint p-[3px] data-vertical:flex-col data-vertical:items-stretch",
+        "group/toggle-group flex w-fit flex-row items-center gap-0.5 rounded-8 bg-tint p-[3px] data-vertical:flex-col data-vertical:items-stretch aria-invalid:inset-ring aria-invalid:inset-ring-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20",
         className,
       )}
       {...props}

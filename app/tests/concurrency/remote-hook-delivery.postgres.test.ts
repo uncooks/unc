@@ -10162,28 +10162,12 @@ describePostgres("remote webhook transport", () => {
         const taskId = await setupTask(binding, goal ? "goal" : "regular");
         if (goal) {
           missingBranch = "goal/delivery";
-          const edit = { projectId: "a", taskId };
-          const seq = async () =>
-            must(
-              (await first.db.select().from(tasks).where(eq(tasks.id, taskId)))[0]?.cardChangeSeq,
-              "saved card",
-            );
+          const [saved] = await first.db.select().from(tasks).where(eq(tasks.id, taskId));
           await commitSetupTaskEdit(first.db, {
-            ...edit,
+            projectId: "a",
+            taskId,
             baseBranch: missingBranch,
-            expectedCardChangeSeq: await seq(),
-          });
-          await commitSetupTaskEdit(first.db, edit, {
-            goalBaseProvision: {
-              actor: { userId },
-              request: {
-                kind: "create_if_missing",
-                expectedCardChangeSeq: await seq(),
-                branch: missingBranch,
-                repositoryOwner: { provider: "github", forgeOrigin: origin, repositoryId: repoId },
-                sourceRef: "trunk-a",
-              },
-            },
+            expectedCardChangeSeq: must(saved?.cardChangeSeq, "saved card"),
           });
         }
         launches = [];

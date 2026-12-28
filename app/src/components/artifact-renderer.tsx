@@ -5,6 +5,7 @@ import {
   uploadLinkCurrent,
   uploadRevision,
   uploadOpeningRevision,
+  uploadViewerKeyHash,
 } from "@/lib/upload-link-authority";
 import type { inferRouterOutputs } from "@trpc/server";
 import type { AppRouter } from "@/server/trpc/router";
@@ -396,7 +397,7 @@ function useUploadViewer(id: string | null) {
       enabled: id !== null && (!previous?.data || uploadLinkCurrent(previous.data, revision)),
       retry: retryRepositoryRead,
       gcTime: 0,
-      queryKeyHashFn: () => JSON.stringify(["upload.viewer", opening?.key, revision]),
+      queryKeyHashFn: uploadViewerKeyHash(opening?.key ?? null, revision),
     },
   );
   const refused = uploadRefusals.has(trpcErrorCode(query.error) ?? "");

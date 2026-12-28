@@ -83,6 +83,7 @@ import {
 } from "@/components/ui/select";
 import { TableCell, TableRow } from "@/components/ui/table";
 
+import { ControlHint } from "@/components/ui/control-hint";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 /** Shape of a project role as the workflows tab consumes it. */
@@ -877,8 +878,26 @@ function WorkflowForm({
           `WorkflowKindChoice`. The description below the label tracks the
           selection, so the meaning of what you just picked is on screen rather
           than behind a hover. */}
+      {/* Changing an EXISTING workflow's kind is guarded server-side (bound
+          tasks, loops, Slack bindings, goal child policies). Warn before the
+          round-trip, and say the one thing people assume otherwise: tasks
+          snapshot their kind at creation, so none of them change identity. */}
       <SettingsRow
-        label="Type"
+        label={
+          <ControlHint
+            hint={
+              savedKind != null && savedKind !== wfKind
+                ? `Changing type affects tasks created from now on — tasks that already exist keep the type they were created with. The change is refused if anything already depends on this workflow being ${savedKind === "regular" ? "standard" : savedKind}.`
+                : null
+            }
+            role="status"
+            testId="settings-workflow-kind-change-note"
+            focusLabel="Type"
+            mark
+          >
+            {() => "Type"}
+          </ControlHint>
+        }
         description={WORKFLOW_KINDS.find((k) => k.value === wfKind)?.description}
       >
         <ToggleGroup
@@ -922,20 +941,6 @@ function WorkflowForm({
           })}
         </ToggleGroup>
       </SettingsRow>
-      {/* Changing an EXISTING workflow's kind is guarded server-side (bound
-          tasks, loops, Slack bindings, goal child policies). Warn before the
-          round-trip, and say the one thing people assume otherwise: tasks
-          snapshot their kind at creation, so none of them change identity. */}
-      {savedKind != null && savedKind !== wfKind ? (
-        <p
-          className="px-1 text-13 text-[var(--t3)]"
-          data-testid="settings-workflow-kind-change-note"
-        >
-          Changing type affects tasks created from now on — tasks that already exist keep the type
-          they were created with. The change is refused if anything already depends on this workflow
-          being {savedKind === "regular" ? "standard" : savedKind}.
-        </p>
-      ) : null}
       {wfKind === "regular" ? (
         <SettingsRow
           label="Delegation"

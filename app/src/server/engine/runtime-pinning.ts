@@ -131,10 +131,25 @@ export async function ensureSelectedBaseBranchAvailable(
   // committed clear. An existing one is only read.
   if ((await target.provider.checkBranch(recipe.branch)).exists) return;
   await settleSelectedMissingBranchPolicy(db, target, recipe.branch);
-  await target.provider.pushBranch({
-    branchName: recipe.branch,
-    baseShaOrRef: boundBaseProvisionSource(recipe),
-  });
+  try {
+    await target.provider.pushBranch({
+      branchName: recipe.branch,
+      baseShaOrRef: boundBaseProvisionSource(recipe),
+    });
+  } catch (error) {
+    // Another start can create the branch after the lookup above. Providers
+    // refuse a duplicate with the statuses of other bad requests, so the
+    // branch itself says which one this was.
+    if (!(error instanceof GitProviderError) || !isRefusedCreate(error)) throw error;
+    if (!(await target.provider.checkBranch(recipe.branch)).exists) throw error;
+  }
+}
+
+/** GitHub refuses a duplicate branch with 422, GitLab with 400 or 409. */
+const DUPLICATE_BRANCH_STATUSES: ReadonlySet<number | null> = new Set([400, 409, 422]);
+
+function isRefusedCreate(error: GitProviderError): boolean {
+  return !error.mutationUnsent && DUPLICATE_BRANCH_STATUSES.has(error.statusCode);
 }
 
 /**

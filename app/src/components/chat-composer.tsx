@@ -65,6 +65,7 @@ export function ComposerSendButton({
   onMouseDown,
   testId,
   className,
+  describedBy,
 }: {
   disabled: boolean;
   sending: boolean;
@@ -73,6 +74,8 @@ export function ComposerSendButton({
   testId: string;
   /** Overrides the 28px composer-chrome size, e.g. `size-8` in a 32px row. */
   className?: string;
+  /** The id of the reason `ControlHint` shows on this control. */
+  describedBy?: string | undefined;
 }) {
   const available = useComposerSendAvailability();
   return (
@@ -82,6 +85,7 @@ export function ComposerSendButton({
       onClick={onClick}
       onMouseDown={onMouseDown}
       aria-label="Send message"
+      aria-describedby={describedBy}
       data-testid={testId}
       className={cn("iconbtn btn-primary md:ml-1 size-7", "disabled:opacity-40", className)}
     >

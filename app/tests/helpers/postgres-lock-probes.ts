@@ -116,7 +116,8 @@ export interface TriggerGate {
 
 /**
  * Park any transaction that fires a `<timing> <event>` row trigger on `table`
- * with `condition` true. `AFTER` parks with the row already written. The gate
+ * with `condition` true. `AFTER` parks with the row already written, `COMMIT`
+ * at the writer's commit, with every lock of the transaction held. The gate
  * is a session-level advisory lock held by `keeper`; the trigger takes the
  * same lock transaction-scoped, so the writer waits inside its transaction
  * with every earlier lock still held.
@@ -126,7 +127,7 @@ export async function installTriggerGate(
   table: string,
   event: "INSERT" | "UPDATE",
   condition: string,
-  timing: "BEFORE" | "AFTER" = "BEFORE",
+  timing: "BEFORE" | "AFTER" | "COMMIT" = "BEFORE",
 ): Promise<TriggerGate> {
   const suffix = ulid().toLowerCase();
   const fn = `lock_probe_gate_${suffix}`;
@@ -140,7 +141,11 @@ export async function installTriggerGate(
       END IF;
       RETURN NEW;
     END $$;
-    CREATE TRIGGER ${trigger} ${timing} ${event} ON ${table}
+    ${
+      timing === "COMMIT"
+        ? `CREATE CONSTRAINT TRIGGER ${trigger} AFTER ${event} ON ${table} DEFERRABLE INITIALLY DEFERRED`
+        : `CREATE TRIGGER ${trigger} ${timing} ${event} ON ${table}`
+    }
       FOR EACH ROW EXECUTE FUNCTION ${fn}();
   `);
   return {

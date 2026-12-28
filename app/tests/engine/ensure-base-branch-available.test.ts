@@ -13,7 +13,13 @@ import { readTaskExecutionRepository } from "@/server/git/task-repository";
 import { insertProjectRemote } from "@/server/git/project-remotes";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { commitSetupTaskEdit } from "@/server/task-state/setup-owner-mutation";
-import { readSelectedBaseProvisionIntent } from "@/server/task-state/goal-base-provision-intent";
+import {
+  assertSelectedBaseProvisionRecipe,
+  grantGoalBaseProvision,
+  readSelectedBaseProvisionIntent,
+  SelectedBaseProvisionRecipeChanged,
+} from "@/server/task-state/goal-base-provision-intent";
+import { must } from "../helpers/assert";
 import { scaffoldTask } from "../helpers/fixtures";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { seedAccount } from "../helpers/secrets";
@@ -413,6 +419,53 @@ describe("pinned base branch policy", () => {
     },
   );
 
+  it.each([
+    ["GitHub", 422],
+    ["GitLab", 400],
+    ["GitLab", 409],
+  ] as const)(
+    "uses the branch another start created first: %s refuses the duplicate with %i",
+    async (_provider, status) => {
+      mockPolicyEvidence.mockResolvedValue({ requiresSignedCommits: false });
+      mockCheckBranch
+        .mockResolvedValueOnce({ exists: false })
+        .mockResolvedValueOnce({ exists: true });
+      mockPushBranch.mockRejectedValueOnce(new GitProviderError("Reference exists", status));
+      await expect(
+        ensureSelectedBaseBranchAvailable(db, selected, recipe),
+      ).resolves.toBeUndefined();
+      expect(mockPushBranch).toHaveBeenCalledOnce();
+      expect(mockCheckBranch.mock.calls).toEqual([["topic"], ["topic"]]);
+    },
+  );
+
+  it("keeps a refused creation while the branch is still missing, and looks again only after one", async () => {
+    mockPolicyEvidence.mockResolvedValue({ requiresSignedCommits: false });
+    mockCheckBranch.mockResolvedValue({ exists: false });
+    const invalid = new GitProviderError("Source branch is gone", 422);
+    mockPushBranch.mockRejectedValueOnce(invalid);
+    await expect(ensureSelectedBaseBranchAvailable(db, selected, recipe)).rejects.toBe(invalid);
+    expect(mockCheckBranch).toHaveBeenCalledTimes(2);
+    for (const refusal of [
+      new GitProviderError("token rejected", 401, "unauthorized"),
+      new GitProviderError("no write access", 403, "forbidden"),
+      new GitProviderError("bad gateway", 502, "transient"),
+    ]) {
+      mockCheckBranch.mockClear();
+      mockPushBranch.mockRejectedValueOnce(refusal);
+      await expect(ensureSelectedBaseBranchAvailable(db, selected, recipe)).rejects.toBe(refusal);
+      expect(mockCheckBranch).toHaveBeenCalledOnce();
+    }
+    mockCheckBranch.mockClear();
+    mockPushBranch.mockClear();
+    mockPolicyEvidence.mockResolvedValueOnce({ requiresSignedCommits: true });
+    await expect(ensureSelectedBaseBranchAvailable(db, selected, recipe)).rejects.toThrow(
+      "requires signed commits",
+    );
+    expect(mockCheckBranch).toHaveBeenCalledOnce();
+    expect(mockPushBranch).not.toHaveBeenCalled();
+  });
+
   it("does not create after an unauthorized lookup", async () => {
     mockCheckBranch.mockRejectedValueOnce(new GitProviderError("token rejected", 401));
     await expect(ensureSelectedBaseBranchAvailable(db, selected, recipe)).rejects.toThrow(
@@ -422,7 +475,7 @@ describe("pinned base branch policy", () => {
   });
 });
 
-it("persists explicit goal consent at setup save, freezes the source, and revokes across A → B → A", async () => {
+it("records a goal's grant for its saved repository, keeps its source, and drops it with the pair", async () => {
   try {
     const { accountId, projectId, userId } = await scaffoldTask(db, {
       withWorker: false,
@@ -450,13 +503,12 @@ it("persists explicit goal consent at setup save, freezes the source, and revoke
       });
       return [a, b] as const;
     });
-    // Consent needs the selected remote's credential to be ready.
     await db.insert(accountIntegrations).values({
       id: crypto.randomUUID(),
       accountId,
       provider: "github_app",
       externalId: "4242",
-      displayName: "Consent installation",
+      displayName: "Installation",
       config: {
         targetLogin: "o",
         targetType: "Organization",
@@ -483,8 +535,8 @@ it("persists explicit goal consent at setup save, freezes the source, and revoke
         projectId,
         kind: "goal",
         number: 2,
-        slug: "consent-goal",
-        title: "Consent goal",
+        slug: "branch-goal",
+        title: "Branch goal",
         content: "",
         createdBy: userId,
         deliveryCode: "required",
@@ -493,7 +545,7 @@ it("persists explicit goal consent at setup save, freezes the source, and revoke
         baseBranch: "topic",
       }),
       ingress: "browser",
-      commandId: "create-consent-goal",
+      commandId: "create-branch-goal",
       receipt: { scope: "project", scopeId: projectId },
     });
     async function read() {
@@ -506,20 +558,11 @@ it("persists explicit goal consent at setup save, freezes the source, and revoke
     const input = { taskId, projectId };
     const before = await read();
     expect(before.recipe).toBeNull();
-    await commitSetupTaskEdit(db, input, {
-      goalBaseProvision: {
-        actor: { userId },
-        request: {
-          kind: "create_if_missing",
-          expectedCardChangeSeq: before.row.cardChangeSeq,
-          branch: "topic",
-          repositoryOwner: before.selected.verifiedOwner,
-          sourceRef: "main",
-        },
-      },
-    });
+    const written = await db.transaction((tx) =>
+      grantGoalBaseProvision(tx, before.row, before.selected, userId),
+    );
     const granted = await read();
-    expect(granted.row.cardChangeSeq).not.toBe(before.row.cardChangeSeq);
+    expect(granted.recipe).toEqual(written);
     expect(granted.recipe).toMatchObject({
       branch: "topic",
       defaultBranch: "main",
@@ -540,18 +583,14 @@ it("persists explicit goal consent at setup save, freezes the source, and revoke
     });
     const moved = await read();
     expect(moved.recipe).toBeNull();
-    await commitSetupTaskEdit(db, {
-      ...input,
-      remoteId: remoteA.id,
-      baseBranch: "topic",
-      expectedCardChangeSeq: moved.row.cardChangeSeq ?? undefined,
-    });
-    expect((await read()).recipe).toBeNull();
+    await expect(
+      assertSelectedBaseProvisionRecipe(db, moved.row, must(written, "recipe")),
+    ).rejects.toBeInstanceOf(SelectedBaseProvisionRecipeChanged);
     const ledger = await db
       .select({ id: events.id })
       .from(events)
       .where(and(eq(events.taskId, taskId), eq(events.eventType, "GoalBaseProvisionIntent")));
-    expect(ledger).toHaveLength(2);
+    expect(ledger).toEqual([{ id: written?.bound?.intentEventId }]);
   } finally {
     vi.unstubAllEnvs();
   }

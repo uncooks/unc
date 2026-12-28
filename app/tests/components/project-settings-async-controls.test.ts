@@ -902,7 +902,14 @@ function pollView() {
         ).props;
       };
     },
-    alert: () => jsxNodes<Node>(view()).find(({ props }) => props.role === "alert")?.props,
+    /** Why an edit was refused, on the control it was made with. */
+    problem: () => {
+      for (const { props } of jsxNodes<Node & { hint?: string | null; error?: string | null }>(
+        view(),
+      ))
+        if (props.hint ?? props.error) return props.hint ?? props.error;
+      return null;
+    },
   };
 }
 
@@ -1002,7 +1009,7 @@ describe("inline poll settings", () => {
     await tick();
     expect(view.mode().value).toBe("off");
     expect(view.modeTrigger()["aria-invalid"]).toBe(true);
-    expect(view.alert()?.children).toContain("Select at least one audience");
+    expect(view.problem()).toContain("Select at least one audience");
     expect(fake.updatePoll).not.toHaveBeenCalled();
 
     worker().onCheckedChange?.(true);
@@ -1019,7 +1026,7 @@ describe("inline poll settings", () => {
     await tick();
     expect(worker().checked).toBe(true);
     expect(worker()["aria-invalid"]).toBe(true);
-    expect(view.alert()?.children).toContain("Select at least one audience");
+    expect(view.problem()).toContain("Select at least one audience");
     expect(fake.updatePoll).toHaveBeenCalledTimes(2);
   });
 
@@ -1042,7 +1049,7 @@ describe("inline poll settings", () => {
     expect(coordinator().checked).toBe(true);
     worker().onCheckedChange?.(false);
     await tick();
-    expect(view.alert()).toBeUndefined();
+    expect(view.problem()).toBeNull();
     expect(worker().checked).toBe(false);
     expect(coordinator().checked).toBe(true);
     const mask = AGENT_AUDIENCE_BITS.worker | AGENT_AUDIENCE_BITS.coordinator;
@@ -1060,7 +1067,7 @@ describe("inline poll settings", () => {
     expect(fake.pollCached?.audienceMask).toBe(AGENT_AUDIENCE_BITS.coordinator);
     expect(worker().checked).toBe(false);
     expect(coordinator().checked).toBe(true);
-    expect(view.alert()).toBeUndefined();
+    expect(view.problem()).toBeNull();
   });
 
   it("queues removal of the last audience behind a pending mode-off selection", async () => {
@@ -1078,7 +1085,7 @@ describe("inline poll settings", () => {
     expect(view.mode().value).toBe("off");
     worker().onCheckedChange?.(false);
     await tick();
-    expect(view.alert()).toBeUndefined();
+    expect(view.problem()).toBeNull();
     expect(worker().checked).toBe(false);
     expect(fake.updatePoll).toHaveBeenCalledExactlyOnceWith(pollPayload(baseline, { mode: "off" }));
     const acknowledged = { ...baseline, revision: baseline.revision + 1, mode: "off" } as const;
@@ -1090,7 +1097,7 @@ describe("inline poll settings", () => {
     ]);
     expect(fake.pollCached).toMatchObject({ mode: "off", audienceMask: 0 });
     expect(worker().checked).toBe(false);
-    expect(view.alert()).toBeUndefined();
+    expect(view.problem()).toBeNull();
   });
 
   it("refuses a queued last-audience removal at dispatch when its prerequisite write fails", async () => {
@@ -1108,7 +1115,7 @@ describe("inline poll settings", () => {
     coordinator().onCheckedChange?.(true);
     worker().onCheckedChange?.(false);
     await tick();
-    expect(view.alert()).toBeUndefined();
+    expect(view.problem()).toBeNull();
     expect(worker().checked).toBe(false);
     held.reject(new Error("Could not add the audience"));
     await tick();
@@ -1121,7 +1128,7 @@ describe("inline poll settings", () => {
     expect(worker().checked).toBe(true);
     expect(coordinator().checked).toBe(false);
     expect(worker()["aria-invalid"]).toBe(true);
-    expect(view.alert()?.children).toContain("Select at least one audience");
+    expect(view.problem()).toContain("Select at least one audience");
   });
 
   it.each([false, true])(
@@ -1869,7 +1876,9 @@ function slackRowControls(view: () => ReactNode) {
         ),
         field,
       ).props,
-    alert: () => jsxNodes<Node>(view()).find(({ props }) => props.role === "alert")?.props.children,
+    /** Why a routing choice was refused, on its picker. */
+    alert: () =>
+      jsxNodes<Node & { hint?: string | null }>(view()).find(({ props }) => props.hint)?.props.hint,
     reenable: () =>
       jsxNodes<Node>(view()).find(
         ({ props }) => props["data-testid"] === "settings-slack-binding-reenable",

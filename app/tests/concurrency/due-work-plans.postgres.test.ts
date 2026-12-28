@@ -42,6 +42,7 @@ import {
   type PlanCase,
 } from "@/server/scheduler/due-work";
 import { PENDING_PLAN_CASES, registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
+import { armTaskDueWork } from "@/server/scheduler/due-work-producers";
 import {
   runtimeHasReservationSql,
   runtimeReservationCountSql,
@@ -2312,6 +2313,74 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
     },
     120_000,
   );
+
+  it("arms a follow-up without reading the payloads of a task's other events", async () => {
+    if (!observer || !pool) throw new Error("missing plan clients");
+    const history = 2_000;
+    const fixture = await scaffoldTask(db, { withWorker: false });
+    const statements: Query[] = [];
+    const recorder = withDispatchCollection(
+      drizzle({
+        client: pool,
+        relations: appRelations,
+        logger: { logQuery: (sql, params) => statements.push({ sql, params }) },
+      }),
+    );
+    try {
+      // Incompressible bodies are stored out of line, so reading one costs extra blocks.
+      await observer.query(
+        `INSERT INTO events (id, task_id, event_type, source, payload)
+         SELECT lpad((30000000 + n)::text, 26, '0'), $1, 'AgentOutput', 'system',
+           jsonb_build_object('type', 'AgentOutput', 'body',
+             (SELECT string_agg(md5(n || ':' || part), '') FROM generate_series(1, 200) part))
+         FROM generate_series(1, $2) n`,
+        [fixture.taskId, history],
+      );
+      const followupId = ulid();
+      await observer.query(
+        `INSERT INTO events (id, task_id, event_type, source, payload)
+         VALUES ($1, $2, 'UserChat', 'user', $3)`,
+        [
+          followupId,
+          fixture.taskId,
+          { type: "UserChat", followupIntent: { kind: "closed_success_followup", cycle: 1 } },
+        ],
+      );
+      await observer.query("ANALYZE events");
+      await armTaskDueWork(recorder, fixture.taskId, { now: AT });
+      const armed = await observer.query<{ id: string }>(
+        "SELECT id FROM events WHERE task_id = $1 AND followup_repair_at IS NOT NULL",
+        [fixture.taskId],
+      );
+      expect(armed.rows).toEqual([{ id: followupId }]);
+
+      const batch = statements.filter(({ sql }) => /due_work_(lock|update)_0/.test(sql));
+      expect(batch).toHaveLength(2);
+      const analyzed = { analyzed: true, defaultPlanner: true };
+      for (const statement of batch) {
+        const root = await explain(observer, statement.sql, {
+          ...analyzed,
+          values: statement.params,
+        });
+        expect(planBlocks(root)).toBeLessThan(history);
+      }
+      // The same rows cost at least one more block each once the payload is read.
+      const control = await explain(
+        observer,
+        `SELECT id FROM events WHERE task_id = $1
+           AND payload->'followupIntent'->>'kind' = 'closed_success_followup'`,
+        { ...analyzed, values: [fixture.taskId] },
+      );
+      expect(control["Actual Rows"]).toBe(1);
+      expect(planBlocks(control)).toBeGreaterThan(2 * history);
+    } finally {
+      await observer.query(
+        "DELETE FROM events WHERE task_id = $1 AND event_type IN ('AgentOutput', 'UserChat')",
+        [fixture.taskId],
+      );
+      await observer.query("VACUUM (ANALYZE) events");
+    }
+  });
 
   it("bounds service removal safety with unrelated and delayed backlogs", async () => {
     if (!observer) throw new Error("missing plan observer");

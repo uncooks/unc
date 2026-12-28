@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { runtimeChoiceLabel, runtimePresentation } from "@/lib/runtime-choice";
-import { NoRuntimeAvailable } from "@/components/settings/no-runtime-available";
+import { NoRuntimeAvailable, NoRuntimeOptions } from "@/components/settings/no-runtime-available";
 import { Children, createElement, isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -296,15 +296,18 @@ describe("project-settings-slack-artifacts", () => {
     );
   });
 
-  it("shares actionable no-runtime guidance across project binding forms", () => {
-    const html = renderToStaticMarkup(
-      createElement(NoRuntimeAvailable, { testId: "empty-runtime" }),
-    );
+  it.each([
+    ["in place of a picker", NoRuntimeAvailable],
+    ["in a picker's open list", NoRuntimeOptions],
+  ])("shares actionable no-runtime guidance across project binding forms (%s)", (_place, view) => {
+    const html = renderToStaticMarkup(createElement(view, { testId: "empty-runtime" }));
     expect(html).toContain("No runtime available");
     expect(html).toContain(
       "Ask an admin to add a Shared runtime or dedicate one to you in this organization.",
     );
     expect(html).toContain('data-testid="empty-runtime"');
+    // Only the open list shows the guidance as text of its own.
+    expect(html.includes("sr-only")).toBe(view === NoRuntimeAvailable);
   });
   describe("Slack settings artifacts", () => {
     it("labels old rate-limit timestamps as historical, never recent", () => {

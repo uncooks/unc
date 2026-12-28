@@ -1053,6 +1053,20 @@ test.describe("Goals B5 — goal UI", () => {
         },
       };
     };
+    /** The Type row, its label, and the end its types are aligned to. */
+    const typeRow = async () => {
+      const types = page.getByTestId("quick-create-deliverable-toggle");
+      const [row, label, offered] = await Promise.all(
+        [types.locator(".."), page.getByText("Type", { exact: true }), types].map((part) =>
+          part.boundingBox(),
+        ),
+      );
+      if (!row || !label || !offered) throw new Error("Expected the Type row");
+      return { row, label, y: offered.y, end: offered.x + offered.width };
+    };
+    const typeRowBefore = await typeRow();
+    const mark = page.locator('[data-slot="control-hint-mark"]');
+    await expect(mark).toBeHidden();
     const blockedRead = await holdProjectReads();
     try {
       await change("second", "3");
@@ -1067,6 +1081,10 @@ test.describe("Goals B5 — goal UI", () => {
     if (!reason) throw new Error("Missing blocked reason");
     await expect(page.getByTestId("quick-create-code-blocked")).toHaveText([reason, reason]);
     await expect(code).toHaveCount(0);
+    await expect(mark).toBeVisible();
+    expect(await typeRow()).toEqual(typeRowBefore);
+    await page.getByRole("group", { name: "Type", exact: true }).hover();
+    await expect(page.locator('[data-slot="tooltip-content"][data-open]')).toHaveText(reason);
     await change("third", "2");
     await expect(code).toHaveAttribute("aria-pressed", "true");
     await expect(create).toBeEnabled();

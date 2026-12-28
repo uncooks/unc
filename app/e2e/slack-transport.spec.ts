@@ -346,9 +346,9 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
     await expect(form.getByRole("combobox").last()).toBeDisabled();
     await form.getByRole("combobox").first().click();
     await page.getByRole("option", { name: target.slug }).click();
-    const empty = form.getByTestId("settings-slack-no-runtime");
-    await expect(empty).toContainText("No runtime available");
-    await expect(empty).toContainText(
+    await expect(form.getByTestId("settings-slack-no-runtime")).toHaveText("No runtime available");
+    const empty = form.getByRole("group", { name: "No runtime available", exact: true });
+    await expect(empty).toHaveAccessibleDescription(
       "Ask an admin to add a Shared runtime or dedicate one to you in this organization.",
     );
     await expect(form.getByRole("button", { name: "Add project" })).toBeDisabled();
