@@ -411,7 +411,8 @@ function headCandidateSql(head: Head, retention: boolean) {
       AND ${witnessSql(head.headSha, participant, retention)})`;
 }
 
-/** Only status is observational. Mutations own account coverage and lock pins and tasks before the aggregate. */
+/** Status takes no locks: display and intake evidence, which a locking reader must prove again before it acts.
+ * Mutations own account coverage and lock pins and tasks before the aggregate. */
 export async function lockedCiOwners(
   tx: Tx,
   scope:
