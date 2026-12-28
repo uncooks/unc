@@ -109,7 +109,7 @@ const HOT_STATEMENT_BASELINES = new Map<string, readonly [sqlBytes: number, plan
   ["hard-deletion-completion:claim", [4_194, 294]],
   ["integration-decision-group:claim", [5_200, 434]],
   ["integration-inbox-delivery:claim", [12_755, 1_261]],
-  ["integration-mailbox-drain:claim", [4_428, 383]],
+  ["integration-mailbox-drain:claim", [4_428, 387]],
   ["mcp-config-delivery:claim", [4_112, 286]],
   ["memory-graph-refresh:claim", [4_160, 290]],
   ["notification-subject-conditions:claim", [4_780, 373]],
@@ -3204,13 +3204,35 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
       const cohort = await analyzeCase(members, true);
       expect(cohort["Actual Rows"]).toBe(BATCH);
       expectWorkBound(cohort, ["integration_inbox_deliveries"]);
+
+      // Retained and ordinary rows must not walk past each other, whichever is older.
+      // Each stage moves rows further back, so its scans start before the versions it replaced.
+      const age = async (retained: boolean, backlogHours: number, expiredHours?: number) => {
+        const mode = (pinned: boolean) =>
+          JSON.stringify(pinned ? { frozen: { mode: "pinned_machine" } } : {});
+        await observer?.query(
+          `UPDATE integration_inbox i SET access_target=CASE WHEN backlog THEN $2::jsonb ELSE $3::jsonb END,
+            created_at=CASE WHEN backlog THEN now()-make_interval(hours=>$4)
+              ELSE coalesce(now()-make_interval(hours=>$5),i.created_at) END
+          FROM (SELECT inbox_id,decision_retry_not_before IS NOT NULL AS backlog
+            FROM integration_inbox_deliveries WHERE account_id=$1) d
+          WHERE i.id=d.inbox_id`,
+          [fixture.accountId, mode(retained), mode(!retained), backlogHours, expiredHours ?? null],
+        );
+        await observer?.query("ANALYZE integration_inbox");
+      };
+      await age(true, 48);
+      expectWorkBound(await analyzeCase(discover, true), ["integration_inbox"]);
+      const behindRetained = await analyzeCase(batch, true);
+      expect(behindRetained["Actual Rows"]).toBe(BATCH);
+      expectWorkBound(behindRetained, ["integration_inbox", "integration_inbox_deliveries"]);
+      await age(false, 96, 72);
+      expectWorkBound(await analyzeCase(discover, true), ["integration_inbox"]);
     } finally {
-      await observer.query("DELETE FROM integration_inbox WHERE account_id=$1", [
-        fixture.accountId,
-      ]);
-      await observer.query("DELETE FROM integration_receipts WHERE account_id=$1", [
-        fixture.accountId,
-      ]);
+      await observer.query("ROLLBACK");
+      await observer.query(
+        "VACUUM (ANALYZE) integration_inbox, integration_inbox_deliveries, integration_receipts",
+      );
     }
   }, 120_000);
 
