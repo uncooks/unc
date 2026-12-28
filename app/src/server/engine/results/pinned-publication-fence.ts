@@ -2,7 +2,7 @@ import { legacyOriginId } from "@/server/git/legacy-authority";
 import { taskVisibleToUserSql } from "@/server/db/task-visibility";
 import { resultMemberMergeCommands, resultAttemptPublications } from "@/server/db/schema";
 import { linkedRequestNumber } from "./linked-request";
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { applicableForgeAutomation } from "@/lib/forge-automation";
 import type { AppDb } from "@/server/db/client";
@@ -12,7 +12,6 @@ import type { ProviderTerminalTaskLock } from "./provider-terminal";
 import {
   agents,
   gitPushRequests,
-  projectBranchRules,
   resultAttempts,
   resultItems,
   taskResults,
@@ -27,6 +26,9 @@ import {
 } from "@/server/db/schema";
 import { effectiveGitRepoUrl } from "@/server/git/repo-url";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { RowLockBusyError } from "@/server/db/row-lock-busy";
+import { holdSigningRules } from "@/server/git/remote-branch-rules";
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
 import {
@@ -171,10 +173,16 @@ export async function preparePinnedFence(
   };
 }
 
+/**
+ * One forge branch at a time, across tasks and projects attached to the same
+ * repository. With `nonWaiting` a held branch raises typed contention, so the
+ * caller may take it in any lock order.
+ */
 export async function lockPinnedBranch(
-  tx: Tx,
+  tx: AppDbOrTx,
   anchor: Pick<RemoteAnchor, "provider" | "repoUrl" | "forgeRepoId">,
   branch: string,
+  options: { nonWaiting?: true } = {},
 ) {
   const key = JSON.stringify([
     anchor.provider,
@@ -182,7 +190,14 @@ export async function lockPinnedBranch(
     anchor.forgeRepoId,
     branch,
   ]);
-  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key},0))`);
+  if (!options.nonWaiting) {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key},0))`);
+    return;
+  }
+  const { rows } = await tx.execute<{ acquired: boolean }>(
+    sql`select pg_try_advisory_xact_lock(hashtextextended(${key},0)) as acquired`,
+  );
+  if (!rows[0]?.acquired) throw new RowLockBusyError("forge.branch");
 }
 
 async function goalMode(
@@ -588,16 +603,15 @@ async function fencePinnedOwner(
       task.codeTargetRemoteHeadSha?.toLowerCase() !== o.headSha)
   )
     return refuse();
-  const signed = await tx
-    .select()
-    .from(projectBranchRules)
-    .where(
-      and(
-        eq(projectBranchRules.remoteId, remote.id),
-        inArray(projectBranchRules.branch, [o.baseBranch, o.headBranch]),
-      ),
-    )
-    .for("share");
+  const signed = await holdSigningRules(tx, {
+    anchor: {
+      projectId: o.projectId,
+      remoteId: remote.id,
+      repoUrl: anchor.repoUrl,
+      provider: anchor.provider,
+    },
+    branches: [o.baseBranch, o.headBranch],
+  });
   if (signed.some((r) => r.gitProvider !== anchor.provider || r.requiresSignedCommits))
     return refuse();
   const review =

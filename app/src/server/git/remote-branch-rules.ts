@@ -5,7 +5,9 @@ import {
 } from "@/lib/connection-label";
 import { normalizeBranchName } from "@/lib/git-ref";
 import type { AppDb } from "@/server/db/client";
-import { projectBranchRules } from "@/server/db/schema";
+import { withLockSite } from "@/server/db/error";
+import { projectBranchRules, type GitProvider } from "@/server/db/schema";
+import { dbNow } from "@/server/db/sql-clock";
 import { assertRuntimeIoOutsideTransaction } from "@/server/db/transaction-scope";
 import { CoverageChangedError } from "./coverage-changed-error";
 import {
@@ -48,6 +50,64 @@ async function branchTarget(db: AppDb, ref: RemoteRef): Promise<RemoteBranchTarg
   const scope = await remoteBranchRuleSelection(db, ref);
   if (!scope.anchor) throw new CoverageChangedError();
   return { ...scope, anchor: scope.anchor };
+}
+
+/**
+ * Hold the signing rules of `branches` until this transaction ends, and return
+ * their rows. Every rule writer inserts or updates the branch's row before it
+ * commits, so a rule cannot start to apply between this check and the send.
+ * A branch without a row is held by an uncommitted one: the inserted and
+ * deleted key still blocks other inserts, and nothing of it is ever stored.
+ * Callers hold coverage of the project and its remote.
+ */
+export async function holdSigningRules(
+  tx: AppDbOrTx,
+  input: {
+    anchor: { projectId: string; remoteId: string; repoUrl: string; provider: GitProvider };
+    branches: readonly string[];
+    nonWaiting?: true;
+  },
+): Promise<(typeof projectBranchRules.$inferSelect)[]> {
+  const { anchor, nonWaiting } = input;
+  const branches = [...new Set(input.branches)].sort();
+  const of = (names: readonly string[]) =>
+    and(
+      eq(projectBranchRules.remoteId, anchor.remoteId),
+      inArray(projectBranchRules.branch, names),
+    );
+  const hold = (names: readonly string[]) =>
+    tx
+      .select()
+      .from(projectBranchRules)
+      .where(of(names))
+      .orderBy(projectBranchRules.branch)
+      .for("share", nonWaiting ? { noWait: true } : undefined);
+  return withLockSite("branch signing rule", async () => {
+    if (!nonWaiting) await limitLockWaits(tx);
+    const rows = await hold(branches);
+    const missing = branches.filter((branch) => !rows.some((row) => row.branch === branch));
+    if (!missing.length) return rows;
+    if (nonWaiting) await limitLockWaits(tx);
+    const placed = (
+      await tx
+        .insert(projectBranchRules)
+        .values(
+          missing.map((branch) => ({
+            remoteId: anchor.remoteId,
+            projectId: anchor.projectId,
+            repoUrl: anchor.repoUrl,
+            gitProvider: anchor.provider,
+            branch,
+            checkedAt: dbNow(),
+          })),
+        )
+        .onConflictDoNothing()
+        .returning()
+    ).map(({ branch }) => branch);
+    if (placed.length) await tx.delete(projectBranchRules).where(of(placed));
+    const committed = missing.filter((branch) => !placed.includes(branch));
+    return committed.length ? [...rows, ...(await hold(committed))] : rows;
+  });
 }
 
 type RuleReadError = typeof GITHUB_APP_ADMINISTRATION_READ_REQUIRED | null;

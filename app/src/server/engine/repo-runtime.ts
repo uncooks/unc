@@ -35,7 +35,6 @@ import {
 } from "@/server/git/user-credential-fence";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import {
-  lockRemoteCoverage,
   lockProjectCoverage,
   finishRemoteFence,
   type RemoteAnchor,
@@ -626,16 +625,7 @@ async function runRepoRuntimeDispatchFence(
         );
       }
       // Owner checks in `lockOwners` read the project; take it before the task.
-      // An affirmative signed rule may be inserted even when there is no rule row to lock.
-      // Its writer takes project SHARE. Take the stronger lock first; never upgrade it.
-      const project = await lockProjectRow(
-        tx,
-        target.projectId,
-        sshPolicyFence || pushAnchor ? "no key update" : "share",
-        {
-          nonWaiting: true,
-        },
-      );
+      const project = await lockProjectRow(tx, target.projectId, "share", { nonWaiting: true });
       const taskPredicate = and(eq(tasks.id, target.taskId), eq(tasks.projectId, target.projectId));
       const [task] = await acquireRowLocks(tx, {
         site: "repository runtime task",
@@ -718,7 +708,7 @@ async function runRepoRuntimeDispatchFence(
     };
     if (pushAnchor) {
       const sent = await db.transaction(async (tx) => {
-        await lockRemoteCoverage(tx, pushAnchor.accountId, {
+        await lockProjectCoverage(tx, pushAnchor.accountId, [target.projectId], {
           nonWaiting: true,
           sessionGate: async () => {
             await authority.assertHeld(tx, { nonWaiting: true });

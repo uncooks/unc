@@ -1327,7 +1327,7 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
       const project = fence.project;
       const inserted = await prepare(() =>
         db.transaction(async (tx) => {
-          await lockProjectRow(tx, project.id, fence.task.remoteId ? "no key update" : "share");
+          await lockProjectRow(tx, project.id, "share");
           await tx
             .select({ id: tasks.id })
             .from(tasks)
