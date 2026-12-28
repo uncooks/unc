@@ -775,6 +775,44 @@ describe.each(["github", "gitlab"] as const)("CI of a %s commit no live task own
       expect(await f.head()).toMatchObject({ generation: 0, observedBranches: ["main"] });
     });
 
+    it("waits for a named pipeline whose webhook is stored but not handed over", async () => {
+      const f = await ciLoopFixture(db, provider);
+      await f.hook({ id: 302, job: true });
+      await f.hook({ id: 302, conclusion: "success", queued: true });
+      await f.read();
+      expect(checks).toHaveBeenCalledOnce();
+      expect(await f.events()).toEqual([]);
+      const waiting = await f.head();
+      expect(waiting.generation).toBe(0);
+      expect(waiting.dueAt).not.toBeNull();
+
+      checks.mockResolvedValue(ciInventory(provider, [{ id: 302, conclusion: "success" }]));
+      await f.drain("facts");
+      await f.read();
+      await f.route();
+      expect(await f.head()).toMatchObject({ generation: 1, inventoryStatus: "passed" });
+      expect(await f.created()).toEqual([]);
+    });
+
+    it("does not wait for a pipeline it already announced once GitLab stops listing it", async () => {
+      const f = await ciLoopFixture(db, provider);
+      await f.hook();
+      await f.read();
+      checks.mockResolvedValue(ciInventory(provider, [{ id: 302, conclusion: "failure" }]));
+      await f.hook({ id: 302 });
+      await f.read();
+      expect(await f.events()).toHaveLength(2);
+      expect((await f.head()).dueAt).toBeNull();
+    });
+
+    it("does not wait for a stored tag webhook", async () => {
+      const f = await ciLoopFixture(db, provider);
+      await f.hook();
+      await f.hook({ id: 302, branch: "v1", tag: true, queued: true });
+      await f.read();
+      expect(await f.events()).toHaveLength(1);
+    });
+
     it("does not wait for a child pipeline, which GitLab never lists", async () => {
       const f = await ciLoopFixture(db, provider);
       await f.hook();

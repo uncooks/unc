@@ -1,4 +1,10 @@
-import { ciHintSchema, pipelineKindSchema, proofOwners, livePhaseSql } from "./ci-gitlab";
+import {
+  ciHintSchema,
+  factPending,
+  pipelineKindSchema,
+  proofOwners,
+  livePhaseSql,
+} from "./ci-gitlab";
 import { recoverRow, restarting } from "@/server/git/forge-recovery";
 import { tagAccess, tagStageSchema, tagStages, type TagStage } from "./tag-stage";
 import { CHANGE, lockTagRepository, atBirth } from "./tag-owner";
@@ -149,12 +155,6 @@ function ownership(ref: RemoteRef) {
     sql`${inbox.accessTarget}#>>'{frozen,target,projectId}' = ${ref.projectId}`,
     sql`${inbox.accessTarget}#>>'{frozen,target,remoteId}' = ${ref.remoteId}`,
   );
-}
-
-// Unknown or malformed completion is not proof of settlement.
-function pending() {
-  return sql`(${inbox.accessTarget}#>>'{frozen,machine,state}') is distinct from 'discarded' and ( (${inbox.accessTarget}#>>'{frozen,completion,kind}') IS NULL
-    OR (${inbox.accessTarget}#>>'{frozen,completion,kind}') NOT IN ('handed_off', 'deletion_cancelled') )`;
 }
 
 function payloadForFact(occurrence: FactOccurrence) {
@@ -350,7 +350,7 @@ export async function hasPendingForgeRepositoryFacts(tx: Tx, ref: RemoteRef): Pr
   const [row] = await tx
     .select({ id: inbox.id })
     .from(inbox)
-    .where(and(or(ownership(ref), destinationTag(ref)), pending()))
+    .where(and(or(ownership(ref), destinationTag(ref)), factPending()))
     .limit(1);
   return !!row;
 }
@@ -410,7 +410,7 @@ export async function handoffStagedForgeRepositoryFact(
     tx
       .select()
       .from(inbox)
-      .where(and(ownership(ref), pending(), eq(inbox.id, factId)));
+      .where(and(ownership(ref), factPending(), eq(inbox.id, factId)));
   // Repository-only sinks do not touch task state. Task-backed sinks take the
   // task lock before the inbox lock, so their effect and settlement are atomic.
   if (options.taskId) {
@@ -511,7 +511,7 @@ export async function cancelStagedForgeRepositoryFactsForDeletion(
   const affected = await tx
     .select()
     .from(inbox)
-    .where(and(tagStages, or(ownership(ref), destinationTag(ref)), pending()))
+    .where(and(tagStages, or(ownership(ref), destinationTag(ref)), factPending()))
     .for("update");
   const claim = { ...ref, claimToken: ref.claimToken ?? "" };
   if (affected.length) {
@@ -534,7 +534,7 @@ export async function cancelStagedForgeRepositoryFactsForDeletion(
     .set({
       accessTarget: sql`jsonb_set(${inbox.accessTarget}, '{frozen,completion}', ${JSON.stringify(terminal)}::jsonb)`,
     })
-    .where(and(ownership(ref), pending()));
+    .where(and(ownership(ref), factPending()));
   if (affected.length) await liveDeletion(tx, claim, !!account.deletionStartedAt);
 }
 
@@ -860,7 +860,7 @@ export async function recoverMachineFacts(db: AppDb, id?: string) {
     .where(
       and(
         eq(inbox.connectionKey, FORGE_STAGED_FACT_CONNECTION_KEY),
-        pending(),
+        factPending(),
         id !== undefined ? eq(inbox.id, id) : undefined,
         sql`${inbox.accessTarget}#>'{frozen,machine}' is not null`,
       ),
@@ -880,7 +880,7 @@ export async function recoverMachineFacts(db: AppDb, id?: string) {
       const [current] = await tx
         .select()
         .from(inbox)
-        .where(and(eq(inbox.id, row.id), pending()))
+        .where(and(eq(inbox.id, row.id), factPending()))
         .for("update", { noWait: true });
       if (!current) return;
       const frozen = frozenSchema.parse(current.accessTarget.frozen);

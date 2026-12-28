@@ -181,14 +181,21 @@ export const pipelineKindSchema = z.enum(["tag", "child"]);
 export type Hint = CiHint & {
   fact: string;
   id: string | null;
-  child: boolean;
+  kind?: z.infer<typeof pipelineKindSchema>;
   mrPipelineRequestId?: string;
   /** The fact is not attached to the head: it only disproves an empty inventory. */
   unattached?: true;
+  /** An unattached fact whose handoff has not run, so it can still be attached. */
+  queued?: boolean;
 };
 export function hintPending(id: SQL) {
   return sql`exists(select 1 from integration_inbox hint where hint.connection_key=${STAGED}
  and hint.access_target#>>'{frozen,machine,ciHint,head}'=${id}::text)`;
+}
+/** Unknown or malformed completion is not proof that a staged fact was handed off. */
+export function factPending() {
+  return sql<boolean>`(${inbox.accessTarget}#>>'{frozen,machine,state}') is distinct from 'discarded' and ( (${inbox.accessTarget}#>>'{frozen,completion,kind}') IS NULL
+    OR (${inbox.accessTarget}#>>'{frozen,completion,kind}') NOT IN ('handed_off', 'deletion_cancelled') )`;
 }
 const machineHintSchema = z.object({
   ciHint: ciHintSchema.optional(),
@@ -211,6 +218,7 @@ export async function signedHints(db: Db, h: Head, commit = false): Promise<Hint
       fact: inbox.id,
       machine: sql<JsonValue>`${inbox.accessTarget}#>'{frozen,machine}'`,
       mr: sql<number | null>`(${inbox.payload}#>>'{ci,mergeRequestIid}')::int`,
+      queued: factPending(),
     })
     .from(inbox)
     .where(
@@ -231,21 +239,32 @@ export async function signedHints(db: Db, h: Head, commit = false): Promise<Hint
           : attached,
       ),
     );
-  const hints = rows.flatMap(({ fact, machine, mr }): Hint[] => {
-    const { ciHint, terminalPipelineId, pipelineKind, gitlabMr } = machineHintSchema.parse(machine);
-    const child = pipelineKind === "child";
+  const hints = rows.flatMap(({ fact, machine, mr, queued }): Hint[] => {
+    const {
+      ciHint,
+      terminalPipelineId,
+      pipelineKind: kind,
+      gitlabMr,
+    } = machineHintSchema.parse(machine);
     if (ciHint?.head === h.id)
       return [
         {
           ...ciHint,
           fact,
           id: terminalPipelineId ?? null,
-          child,
+          kind,
           mrPipelineRequestId: ciHint.mrPipeline ? ciHint.requestId : undefined,
         },
       ];
     if (!terminalPipelineId) return [];
-    const base = { head: h.id, fact, id: terminalPipelineId, child, unattached: true as const };
+    const base = {
+      head: h.id,
+      fact,
+      id: terminalPipelineId,
+      kind,
+      unattached: true as const,
+      queued,
+    };
     if (!mr && !gitlabMr) return [base];
     if (!mr || !gitlabMr?.requestId || gitlabMr.targetProjectId !== h.forgeRepoId) return [];
     const { requestId, pipeline } = gitlabMr;

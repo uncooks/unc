@@ -605,17 +605,18 @@ export async function settlePinnedCi(
       byMr
         .get(a.prNumber ?? 0)
         ?.excludedTagPipelineIds?.includes(String(readCiRun(a.refData)?.pipelineId));
-    // GitLab can announce a finished pipeline before it lists it. A fact that no task
-    // carries to this head only keeps a matching empty scope from settling.
-    const hints = (await signedHints(tx, row, true)).filter(
-      (h) =>
-        !h.unattached ||
-        candidates?.some(
-          (s) =>
-            !s.sample.items.length &&
-            (!h.mr || (h.mr === s.mr && h.requestId === s.verdict.requestId)),
-        ),
-    );
+    const hints = (await signedHints(tx, row, true)).filter((h) => {
+      if (!h.unattached) return true;
+      // The handoff can run after this settlement, too late to stop a loop's event.
+      if (h.queued && !h.mr && h.kind !== "tag" && claim.loopReaders.length) return true;
+      // GitLab can announce a finished pipeline before it lists it. A fact that no task
+      // carries to this head only keeps a matching empty scope from settling.
+      return candidates?.some(
+        (s) =>
+          !s.sample.items.length &&
+          (!h.mr || (h.mr === s.mr && h.requestId === s.verdict.requestId)),
+      );
+    });
     // A signed MR pipeline can advance the artifact clock before any provider read.
     // Both the progress fence and the terminal obligation require the same lane.
     function provesMrPipeline(
@@ -736,7 +737,7 @@ export async function settlePinnedCi(
       const { id, mr, mrPipelineRequestId } = hint;
       if (mr && displaced?.has(mr)) return false;
       // No read can list a child pipeline, so a loop does not wait for one.
-      if (hint.child && claim.loopReaders.length) return !terminal;
+      if (hint.kind === "child" && claim.loopReaders.length) return !terminal;
       if (
         mr &&
         hint.requestId &&

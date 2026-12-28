@@ -228,8 +228,11 @@ export async function ciLoopFixture(
         updated_at=updated_at-${demand ? interval : "0"}::interval
         WHERE account_id=${task.accountId}`),
     expire: () => runTasklessExpiry(db),
-    /** Sign and send one terminal hook, then hand its stored fact over. */
-    async hook(input: CiHookInput = {}, app?: string) {
+    /** Sign and send one terminal hook, then hand its stored fact over unless told not to. */
+    async hook(
+      { queued = false, ...input }: CiHookInput & { queued?: boolean } = {},
+      app?: string,
+    ) {
       const { event, payload } = ciHook(provider, input);
       const hook: Pick<Hook, "event" | "payload" | "deliveryId" | "payloadHash"> = {
         event,
@@ -243,7 +246,7 @@ export async function ciLoopFixture(
         route: app ? "app" : "project",
         fence: app ? { integrationId: app } : null,
       } as Hook);
-      await drain("facts");
+      if (!queued) await drain("facts");
     },
     /** Make the scheduled read due now, then run it through its registered job. */
     async read() {
