@@ -76,6 +76,7 @@ import {
   EXECUTION_REPO_INVALIDATED,
   invalidateLockedAgentExecutionTargets,
   readStoredExecutionMismatch,
+  removedCheckoutSnapshot,
 } from "@/server/engine/agent-execution-repo";
 import { CodeTargetRepositoryMismatchError } from "@/server/engine/code-target-launch";
 import { withNotificationPublicationTransaction } from "@/server/notifications/notifications";
@@ -507,7 +508,10 @@ export async function requestBrowserAgentRespawn(
       );
     }
     if (owner.errorType !== EXECUTION_REPO_INVALIDATED) {
-      const mismatch = await readStoredExecutionMismatch(tx, task, owner);
+      // The start itself saves the restored repository under its exact lease.
+      const mismatch = (await removedCheckoutSnapshot(tx, task, owner))
+        ? null
+        : await readStoredExecutionMismatch(tx, task, owner);
       if (mismatch) {
         if (task.codeTarget && owner.wireName === "coordinator")
           throw new CodeTargetRepositoryMismatchError(

@@ -44,10 +44,13 @@ import {
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
 import { RepoNotReadyError } from "@/server/git/repo-not-ready";
+import { AUTO_START_MAX } from "@/server/engine/auto-start-budget";
+import { ExecutionRepoUnavailableError } from "@/server/engine/agent-execution-repo";
 import { scaffoldTask, seedCoveringUserChat } from "../helpers/fixtures";
 import type { ScaffoldResult } from "../helpers/fixtures";
 import {
   FIXTURE_GIT_ROUTE,
+  removeUnverifiedCheckout,
   scaffoldVerifiedGitTask,
   seedVerifiedGitCoordinator,
 } from "../helpers/verified-git-execution";
@@ -1090,6 +1093,80 @@ describe("reopenConversationalTaskForAgent", () => {
       ),
     ).toEqual([]);
   });
+
+  it.each(["the task's repository", "another repository"] as const)(
+    "reopens a closed conversation whose unverified checkout was removed only with proof: %s",
+    async (saved) => {
+      const matches = saved === "the task's repository";
+      const s = await setupRestedConversation(db);
+      await seedVerifiedGitCoordinator(db, s);
+      await removeUnverifiedCheckout(db, {
+        agentId: s.coordinator.id,
+        projectId: s.projectId,
+        sessionId: "saved-session",
+        repoUrl: matches ? undefined : "https://github.com/o/other",
+      });
+      const coord = await loadCoordinator(db, s.coordinator.id);
+      const reopening = reopenConversationalTaskForAgent(db, s.taskId, coord, {
+        userId: s.userId,
+        source: "user",
+      });
+
+      if (matches) await expect(reopening).resolves.toEqual({ reopened: true, respawned: true });
+      else await expect(reopening).rejects.toThrow(ExecutionRepoUnavailableError);
+      expect(await readTaskStatus(db, s.taskId)).toBe(matches ? "running" : "completed");
+      expect(await runtimeWakeEffects(s.taskId)).toHaveLength(matches ? 1 : 0);
+      expect(await loadCoordinator(db, s.coordinator.id)).toMatchObject({
+        sessionId: "saved-session",
+        executionRepo: matches
+          ? {
+              effectiveRepoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+              verifiedOwner: FIXTURE_GIT_ROUTE.verifiedOwner,
+            }
+          : coord.executionRepo,
+        executionGeneration: matches ? coord.executionGeneration + 1 : coord.executionGeneration,
+      });
+    },
+  );
+
+  it.each([
+    { used: 0, count: 1, errorType: null },
+    { used: AUTO_START_MAX - 1, count: AUTO_START_MAX, errorType: "restart_loop" },
+  ])(
+    "counts a revive's start that fails before the send: $used used",
+    async ({ used, count, errorType }) => {
+      const s = await setupRestedConversation(db, {
+        taskStatus: "running",
+        coordinatorState: "errored",
+      });
+      const coord = await loadCoordinator(db, s.coordinator.id);
+      if (!coord.runtimeId) throw new Error("Missing conversation runtime");
+      await db.update(agents).set({ autoStartCount: used }).where(eq(agents.id, coord.id));
+      await db.insert(pendingAgentInputs).values({
+        id: ulid(),
+        taskId: s.taskId,
+        targetAgentId: coord.id,
+        payload: "Continue the conversation",
+        kind: "review_notice",
+      });
+      vi.mocked(executeSpawnWorker).mockRejectedValueOnce(new Error("preparation failed"));
+
+      await ensureQueuedInputOwner(db, { taskId: s.taskId, agentId: coord.id });
+
+      expect(executeSpawnWorker).toHaveBeenCalledOnce();
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
+      const starts = await db
+        .select()
+        .from(taskEffects)
+        .where(and(eq(taskEffects.taskId, s.taskId), eq(taskEffects.effectKind, "runtime_spawn")));
+      expect(starts).toMatchObject([{ state: "dead", payload: { restartBudget: "charge" } }]);
+      expect(await loadCoordinator(db, coord.id)).toMatchObject({
+        state: "errored",
+        autoStartCount: count,
+        errorType,
+      });
+    },
+  );
 
   it("refuses open target conversation revival on repository mismatch before claiming a process", async () => {
     const s = await setupRestedConversation(db, {

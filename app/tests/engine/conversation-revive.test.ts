@@ -12,6 +12,7 @@ import { and, eq, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import {
   agents,
+  events,
   pendingAgentInputs,
   runtimes,
   taskEffects,
@@ -19,10 +20,17 @@ import {
   tasks,
 } from "@/server/db/schema";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
-import { dbNowMinus } from "@/server/db/sql-clock";
-import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
+import { dbNow, dbNowMinus, dbNowPlus } from "@/server/db/sql-clock";
+import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import {
+  removeUnverifiedCheckout,
+  scaffoldVerifiedGitTask,
+  verifiedGitExecution,
+} from "../helpers/verified-git-execution";
+import { pauseTaskExecution, resumeTaskExecution } from "@/server/engine/task-pause";
+import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { ulid } from "ulid";
 
 const reviewMocks = vi.hoisted(
@@ -99,6 +107,62 @@ async function scaffoldDeadConversation(db: AppDb): Promise<ScaffoldResult> {
   await updateTaskPolicy(db, s.taskId, { kind: "collab" });
   await db.update(agents).set({ pid: null }).where(eq(agents.id, s.coordinator.id));
   return s;
+}
+
+/** Only an unverified removed checkout consults the repair's lease. */
+const UNREAD_LEASE = { id: "unread", leaseToken: "unread" };
+
+/** A dead conversation whose removed checkout names a repository the task cannot prove. */
+async function scaffoldUnprovenConversation(db: AppDb) {
+  const { runtimeId } = await createTestRuntime(db, { accountId: "acct" });
+  const s = await scaffoldVerifiedGitTask(db, {
+    withRuntime: { coordinatorRuntimeId: runtimeId },
+    withWorker: false,
+    taskStatus: "running",
+    coordinatorState: "unknown",
+  });
+  await db.update(runtimes).set({ accountId: s.accountId }).where(eq(runtimes.id, runtimeId));
+  await updateTaskPolicy(db, s.taskId, { kind: "collab" });
+  await db
+    .update(agents)
+    .set({ pid: null, turnIncarnationId: crypto.randomUUID() })
+    .where(eq(agents.id, s.coordinator.id));
+  const saveCheckout = (repoUrl?: string) =>
+    removeUnverifiedCheckout(db, {
+      agentId: s.coordinator.id,
+      projectId: s.projectId,
+      sessionId: "saved-session",
+      repoUrl,
+    });
+  await saveCheckout("https://github.com/o/other");
+  await queueOwedInput(db, s);
+  const effectId = await armConversationReviveRepair(db, {
+    taskId: s.taskId,
+    agent: { id: s.coordinator.id, executionGeneration: 0 },
+  });
+  if (!effectId) throw new Error("revive owner missing");
+  const readAgent = async () => {
+    const [agent] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+    if (!agent) throw new Error("coordinator missing");
+    return agent;
+  };
+  const markers = async () =>
+    db
+      .select({ payload: events.payload })
+      .from(events)
+      .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "AgentStateChanged")));
+  return { s, runtimeId, effectId, saveCheckout, readAgent, markers };
+}
+
+type UnprovenConversation = Awaited<ReturnType<typeof scaffoldUnprovenConversation>>;
+
+/** Commit `change` after the caller's reads and right before its first transaction. */
+function changeBeforeNextTransaction(db: TestDb, change: () => Promise<void>) {
+  const transaction = db.transaction.bind(db);
+  vi.spyOn(db, "transaction").mockImplementationOnce(async (...args) => {
+    await change();
+    return transaction(...args);
+  });
 }
 
 /** The unclaimed input a revive repair exists to deliver. */
@@ -204,6 +268,7 @@ describe("conversational revive repair", () => {
           taskId: s.taskId,
           targetAgentId: coordinator.id,
           repairKey,
+          lease: UNREAD_LEASE,
         }),
       ).resolves.toBe("retryable_not_started");
 
@@ -216,6 +281,7 @@ describe("conversational revive repair", () => {
           taskId: s.taskId,
           targetAgentId: coordinator.id,
           repairKey,
+          lease: UNREAD_LEASE,
         }),
       ).resolves.toBe("revived");
       expect(reviewMocks.reopenConversationalTaskForAgent).toHaveBeenLastCalledWith(
@@ -559,10 +625,175 @@ describe("conversational revive repair", () => {
           taskId: s.taskId,
           targetAgentId: s.coordinator.id,
           repairKey,
+          lease: UNREAD_LEASE,
         }),
       ).resolves.toBe("already_converged");
       expect(reviewMocks.reopenConversationalTaskForAgent).not.toHaveBeenCalled();
     } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each<{
+    label: string;
+    change: (db: AppDb, f: UnprovenConversation) => Promise<void>;
+    revives?: true;
+  }>([
+    {
+      label: "its repository identity was restored",
+      change: async (db, { s }) => {
+        await db
+          .update(agents)
+          .set({ executionRepo: verifiedGitExecution(s.projectId).executionRepo })
+          .where(eq(agents.id, s.coordinator.id));
+      },
+    },
+    {
+      label: "its repository now matches the task",
+      change: async (_db, { saveCheckout }) => {
+        await saveCheckout();
+      },
+      revives: true,
+    },
+    {
+      label: "a newer start was created",
+      change: async (db, { s, runtimeId, readAgent }) => {
+        const { turnIncarnationId } = await readAgent();
+        await db.insert(taskEffects).values({
+          id: ulid(),
+          taskId: s.taskId,
+          effectKind: "runtime_spawn",
+          target: String(s.coordinator.id),
+          agentId: String(s.coordinator.id),
+          runtimeId,
+          executionGeneration: 0,
+          spawnIncarnationId: turnIncarnationId,
+          originCycle: 1,
+          payload: {},
+        });
+      },
+    },
+    {
+      label: "a newer start was accepted",
+      change: async (db, { s }) => {
+        await db
+          .update(agents)
+          .set({ runtimeSpawnAcceptedIncarnationId: sql`${agents.turnIncarnationId}` })
+          .where(eq(agents.id, s.coordinator.id));
+      },
+    },
+    {
+      label: "the task was paused",
+      change: async (db, { s }) => {
+        await pauseTaskExecution(db, { taskId: s.taskId, userId: s.userId, commandId: "pause" });
+      },
+    },
+    {
+      label: "the task closed",
+      change: async (db, { s }) => {
+        await claimTaskCloseTransition(db, s.taskId, {
+          status: "completed",
+          cause: "conversation",
+          commandId: "close",
+          ingress: "browser",
+          eagerDevNotification: false,
+        });
+      },
+    },
+    {
+      label: "the task went dormant",
+      change: async (db, { s }) => {
+        await db
+          .update(taskStates)
+          .set({ phase: "assess", assessMode: "dormant" })
+          .where(eq(taskStates.taskId, s.taskId));
+      },
+    },
+    {
+      label: "the input was withdrawn",
+      change: async (db, { s }) => {
+        await db.delete(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, s.taskId));
+      },
+    },
+    {
+      label: "the repair lost its lease",
+      change: async (db, { effectId }) => {
+        await db
+          .update(taskEffects)
+          .set({ leaseToken: ulid() })
+          .where(eq(taskEffects.id, effectId));
+      },
+    },
+  ])("marks no failure on a stale unproven agent when $label", async ({ change, revives }) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const f = await scaffoldUnprovenConversation(db);
+      const { s, effectId } = f;
+      const leaseToken = ulid();
+      await db
+        .update(taskEffects)
+        .set({ state: "leased", leaseToken, leaseExpiresAt: dbNowPlus(sql`interval '1 minute'`) })
+        .where(eq(taskEffects.id, effectId));
+      if (revives)
+        reviewMocks.reopenConversationalTaskForAgent.mockResolvedValue({
+          reopened: false,
+          respawned: true,
+        });
+      changeBeforeNextTransaction(db, () => change(db, f));
+      await expect(
+        recoverConversationRevive(db, {
+          taskId: s.taskId,
+          targetAgentId: s.coordinator.id,
+          repairKey: `conversation_revive:${String(s.coordinator.id)}:0`,
+          lease: { id: effectId, leaseToken },
+        }),
+      ).resolves.toBe(revives ? "revived" : "retryable_not_started");
+      expect(reviewMocks.reopenConversationalTaskForAgent).toHaveBeenCalledTimes(revives ? 1 : 0);
+      expect(await f.readAgent()).toMatchObject({ errorType: null, lastErrorMessage: null });
+      expect(await f.markers()).toEqual([]);
+    } finally {
+      await flushBackgroundWork();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("holds an unproven agent's input and repair through a pause, then revives once its repository is fixed", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const f = await scaffoldUnprovenConversation(db);
+      const { s, runtimeId, effectId } = f;
+      await connectTestRuntime(db, runtimeId);
+      await pauseTaskExecution(db, { taskId: s.taskId, userId: s.userId, commandId: "pause" });
+      const sweep = async () => {
+        await db
+          .update(taskEffects)
+          .set({ availableAt: dbNow() })
+          .where(eq(taskEffects.id, effectId));
+        await runEffectSweep(db, { effectIds: [effectId] });
+      };
+      await sweep();
+      expect(await reviveRepairs(db, s.taskId)).toMatchObject([{ id: effectId, state: "pending" }]);
+      expect(await db.select().from(pendingAgentInputs)).toMatchObject([
+        { targetAgentId: s.coordinator.id, dispatchClaimedAt: null },
+      ]);
+      expect(await f.readAgent()).toMatchObject({ errorType: null });
+      expect(await f.markers()).toEqual([]);
+
+      await f.saveCheckout();
+      reviewMocks.reopenConversationalTaskForAgent.mockResolvedValue({
+        reopened: false,
+        respawned: true,
+      });
+      await resumeTaskExecution(db, { taskId: s.taskId, userId: s.userId, commandId: "resume" });
+      await flushBackgroundWork();
+      await sweep();
+      expect(await reviveRepairs(db, s.taskId)).toMatchObject([
+        { id: effectId, state: "succeeded" },
+      ]);
+      expect(reviewMocks.reopenConversationalTaskForAgent).toHaveBeenCalled();
+      expect(await f.markers()).toEqual([]);
+    } finally {
+      await flushBackgroundWork();
       await destroyTestDatabase(pglite);
     }
   });

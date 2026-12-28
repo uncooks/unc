@@ -42,8 +42,14 @@ import type { PgUpdateSetSource } from "drizzle-orm/pg-core";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import { withDbRetry } from "@/server/db/retry";
+import { describeDbError } from "@/server/db/error";
+import { LifecyclePolicyBusyError } from "@/server/db/lifecycle-policy-busy";
+import { GitProviderError } from "@/server/git/errors";
+import { effectiveGitRepoUrl, sameRepositoryUrl } from "@/server/git/repo-url";
+import { savedGitRepoUrlSchema } from "@/server/git/verified-repository-owner";
 import {
   agents,
+  projectGitRemotes,
   projectLinks,
   projects,
   roles,
@@ -385,6 +391,125 @@ export async function readStoredExecutionMismatch(
       error instanceof TaskRepositoryUnavailable
     )
       return error;
+    throw error;
+  }
+}
+
+/** A writable checkout saved without the immutable repository identity it was cloned from. */
+export function unverifiedWritableCheckout(snapshot: typeof agents.$inferSelect.executionRepo) {
+  return snapshot?.kind === "git" && !snapshot.readOnly && snapshot.verifiedOwner === undefined
+    ? snapshot
+    : null;
+}
+
+/** Bind an unverified writable checkout to the task's saved repository, or refuse. */
+export async function recoverReopenRepository(
+  db: AppDbOrTx,
+  task: typeof tasks.$inferSelect,
+  agent: typeof agents.$inferSelect,
+  project: ExecutionProject,
+  locked = false,
+): Promise<AgentExecutionTarget> {
+  const original = unverifiedWritableCheckout(agent.executionRepo);
+  if (!original || agent.errorType === EXECUTION_REPO_INVALIDATED)
+    throw new ExecutionRepoUnavailableError("The agent checkout is unavailable or invalidated");
+  if (original.projectId !== task.projectId || agent.executionProjectId !== task.projectId)
+    throw new ExecutionRepoUnavailableError("The agent checkout belongs to a different project");
+  if (!task.remoteId)
+    throw new ExecutionRepoUnavailableError("The task has no recorded repository");
+  const query = db
+    .select()
+    .from(projectGitRemotes)
+    .where(
+      and(
+        eq(projectGitRemotes.accountId, project.accountId),
+        eq(projectGitRemotes.projectId, task.projectId),
+        eq(projectGitRemotes.id, task.remoteId),
+      ),
+    )
+    .limit(1);
+  const [remote] = await (locked ? query.for("share", { noWait: true }) : query).catch(
+    (error: Error) => {
+      if (locked && describeDbError(error)?.code === "55P03") throw new LifecyclePolicyBusyError();
+      throw error;
+    },
+  );
+  if (!remote) throw new ExecutionRepoUnavailableError("The task's recorded repository is missing");
+  if (remote.state !== "attached")
+    throw new ExecutionRepoUnavailableError("The task's recorded repository is not attached");
+  if (remote.repositoryConflictRevision !== null || !remote.forgeRepoId)
+    throw new ExecutionRepoUnavailableError(
+      "The task's recorded repository identity cannot be verified",
+    );
+  if (remote.gitProvider !== original.gitProvider)
+    throw new ExecutionRepoUnavailableError("The agent checkout uses a different Git provider");
+  if (
+    !savedGitRepoUrlSchema.safeParse(original.repoUrl).success ||
+    !savedGitRepoUrlSchema.safeParse(remote.repoUrl).success ||
+    !sameRepositoryUrl(original.repoUrl, remote.repoUrl, remote.gitProvider)
+  )
+    throw new ExecutionRepoUnavailableError(
+      "The agent checkout URL does not match the recorded repository",
+    );
+
+  const { pinnedRepository, effectiveRepoUrl } = (() => {
+    try {
+      return {
+        pinnedRepository: taskRepositoryFromRemote(task, remote),
+        effectiveRepoUrl: effectiveGitRepoUrl(original.repoUrl),
+      };
+    } catch (error) {
+      if (error instanceof TaskRepositoryUnavailable || error instanceof GitProviderError)
+        throw new ExecutionRepoUnavailableError(
+          "The recorded repository or base branch cannot be verified",
+        );
+      throw error;
+    }
+  })();
+  const snapshot = { ...original, effectiveRepoUrl, verifiedOwner: pinnedRepository.verifiedOwner };
+  if (
+    (original.effectiveRepoUrl !== undefined && original.effectiveRepoUrl !== effectiveRepoUrl) ||
+    !pinnedRepositoryMatchesSnapshot(pinnedRepository, snapshot)
+  )
+    throw new ExecutionRepoUnavailableError(
+      "The agent checkout has a conflicting repository route",
+    );
+  return { snapshot, project, pinnedRepository };
+}
+
+/**
+ * A stopped agent whose checkout is gone and whose repository identity was
+ * never saved. Nothing on disk can belong to another repository, so the task's
+ * saved repository is sufficient proof.
+ */
+export function hasUnverifiedRemovedCheckout(
+  agent: Pick<typeof agents.$inferSelect, "worktreePath" | "pid" | "errorType" | "executionRepo">,
+): boolean {
+  return (
+    agent.worktreePath === "" &&
+    agent.pid === null &&
+    agent.errorType !== EXECUTION_REPO_INVALIDATED &&
+    unverifiedWritableCheckout(agent.executionRepo) !== null
+  );
+}
+
+export const REMOVED_CHECKOUT_UNVERIFIED =
+  "The agent cannot start: its repository could not be verified";
+
+/** The restored snapshot of an `hasUnverifiedRemovedCheckout` agent, or undefined without proof. */
+export async function removedCheckoutSnapshot(
+  db: AppDbOrTx,
+  task: typeof tasks.$inferSelect,
+  agent: typeof agents.$inferSelect,
+  locked = false,
+): Promise<AgentExecutionRepo | undefined> {
+  if (!hasUnverifiedRemovedCheckout(agent)) return undefined;
+  const project = await readExecutionProject(db, task.projectId);
+  try {
+    return (await recoverReopenRepository(db, task, agent, project, locked)).snapshot;
+    // oxlint-disable-next-line unc/no-swallowed-tx-catch -- Only a domain refusal after successful reads means no proof; driver errors propagate.
+  } catch (error) {
+    if (error instanceof ExecutionRepoUnavailableError) return undefined;
     throw error;
   }
 }

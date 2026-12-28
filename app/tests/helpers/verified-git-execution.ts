@@ -85,6 +85,34 @@ export function verifiedGitExecution(projectId: string, binding: GitBinding = FI
   };
 }
 
+/** Reproduce a stopped execution saved without its repository identity whose checkout is gone. */
+export async function removeUnverifiedCheckout(
+  db: AppDb,
+  input: { agentId: number; projectId: string; sessionId: string; repoUrl?: string },
+) {
+  const { kind, projectId, repoUrl, gitProvider, defaultBranch, readOnly } = verifiedGitExecution(
+    input.projectId,
+  ).executionRepo;
+  const saved = {
+    kind,
+    projectId,
+    repoUrl: input.repoUrl ?? repoUrl,
+    gitProvider,
+    defaultBranch,
+    readOnly,
+  };
+  await db
+    .update(agents)
+    .set({
+      executionProjectId: input.projectId,
+      executionRepo: saved,
+      worktreePath: "",
+      sessionId: input.sessionId,
+    })
+    .where(eq(agents.id, input.agentId));
+  return saved;
+}
+
 export async function seedVerifiedGitAgents(
   db: AppDb,
   scaffold: Pick<ScaffoldResult, "projectId" | "taskId">,

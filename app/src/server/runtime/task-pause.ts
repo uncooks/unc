@@ -1,4 +1,4 @@
-import { AUTO_START_MAX } from "@/server/engine/auto-start-budget";
+import { AUTO_START_MAX, chargeUnsentStart } from "@/server/engine/auto-start-budget";
 import { isSpawnFailureFence } from "@/lib/agent-error-kind";
 import { fenceRestartLoopInTransaction } from "@/server/engine/restart-loop-fence";
 import { publishInsertedTaskEvent } from "@/server/engine/events";
@@ -324,13 +324,17 @@ export async function runTaskPauseEffectTransaction<T>(
   );
 }
 
-/** A permanently refused launch and its finite hold settle in the same owner commit. */
+/**
+ * A permanently refused launch and its finite hold settle in the same owner commit.
+ * `startFailed` counts an unsent automatic start and stops the agent at the limit.
+ */
 export async function settleTaskResumeStartFailure(
   db: AppDb,
   effect: TaskEffectRow,
   leaseToken: string,
   error: string,
   reason?: "auto_start_cap" | "spawn_fenced",
+  startFailed?: true,
 ): Promise<Awaited<ReturnType<typeof killEffect>>> {
   if (
     effect.runtimeId === null ||
@@ -382,17 +386,24 @@ export async function settleTaskResumeStartFailure(
           : { outcome: "lost_lease" as const };
       }
     }
+    let capped = reason === "auto_start_cap" && exactAbsentOwner && !fenced ? agent : null;
+    if (startFailed && reason === undefined && exactAbsentOwner && !fenced) {
+      const locked = await lockActiveEffectLeaseForCommit(tx, { id: effect.id, leaseToken });
+      if (locked.outcome !== "applied") return { outcome: "lost_lease" as const };
+      const charge = await chargeUnsentStart(tx, { agent, effect: locked.effect });
+      if (charge.kind === "exhausted") capped = charge.agent;
+    }
     const killed = await killEffect(tx, { id: effect.id, leaseToken }, error);
     if (killed.outcome === "applied") {
-      if (reason === "auto_start_cap" && exactAbsentOwner && !fenced) {
+      if (capped) {
         fenceEvents = await fenceRestartLoopInTransaction(tx, {
-          agent,
+          agent: capped,
           limit: "auto_start_cap",
           occurrenceId: effect.id,
         });
       }
       // killEffect releases a bound resume hold and wakes this runtime's slots.
-      if (reason !== undefined) await requestDispatch(tx, identity.runtimeId);
+      if (reason !== undefined || capped) await requestDispatch(tx, identity.runtimeId);
     }
     return killed;
   });

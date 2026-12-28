@@ -89,10 +89,13 @@ import { dbNow } from "@/server/db/sql-clock";
 import {
   assertSpawnGitExecution,
   failSpawnExecutionGeneration,
+  hasUnverifiedRemovedCheckout,
   insertSpawnFailureMarkerEvent,
   spawnFailureMarkerFields,
   parkUnsentSpawnExecutionGeneration,
+  REMOVED_CHECKOUT_UNVERIFIED,
   spawnFailureMarker,
+  unverifiedWritableCheckout,
   type SpawnFailureMarker,
 } from "@/server/engine/agent-execution-repo";
 import {
@@ -119,6 +122,7 @@ import { activeConversationBranchRolloverIdSql } from "@/server/engine/results/c
 import {
   isRuntimeEligibleForTask,
   isRuntimeOfflineError,
+  isRuntimePlacementRefusedError,
   lockRuntimeEligibilityForTask,
   lockRuntimeReachabilityForProject,
   runtimeTaskEligibilitySql,
@@ -1674,7 +1678,7 @@ async function settleRefusedRuntimeStart(
           }
           // A newer/live reservation is not evidence that this older incarnation consumed its inputs.
           if (
-            !refusal?.parked &&
+            (!refusal?.parked || (agent && hasUnverifiedRemovedCheckout(agent))) &&
             (exactUnsent || agent?.turnIncarnationId !== attempt.spawnIncarnationId)
           ) {
             await unclaimPendingInputsForIncarnation(
@@ -1807,8 +1811,9 @@ async function handleRuntimeStartAttempt(
           id: agents.id,
           pid: agents.pid,
           state: agents.state,
-          repo: agents.executionRepo,
-          path: agents.worktreePath,
+          errorType: agents.errorType,
+          executionRepo: agents.executionRepo,
+          worktreePath: agents.worktreePath,
         },
       })
       .from(runtimes)
@@ -1921,14 +1926,15 @@ async function handleRuntimeStartAttempt(
         ? await withReadConnection(db, resolvePreparationRefusal)
         : await resolvePreparationRefusal(db);
     if (preparationRefusal) return preparationRefusal;
+    const checkoutRemoved =
+      processEvidence != null && hasUnverifiedRemovedCheckout(processEvidence);
     if (
-      processEvidence?.path &&
-      processEvidence.repo?.kind === "git" &&
-      !processEvidence.repo.readOnly &&
-      !processEvidence.repo.verifiedOwner
+      checkoutRemoved ||
+      (processEvidence?.worktreePath && unverifiedWritableCheckout(processEvidence.executionRepo))
     ) {
-      const message =
-        "Parked checkout cannot start: its original repository or execution could not be verified";
+      const message = checkoutRemoved
+        ? REMOVED_CHECKOUT_UNVERIFIED
+        : "Parked checkout cannot start: its original repository or execution could not be verified";
       const result = await settleRefusedRuntimeStart(db, effect, attempt, message, {
         parked: true,
         marker: { errorType: "spawn_failed", message },
@@ -2422,6 +2428,9 @@ async function handleRuntimeStartAttempt(
           ? { typedRuntimeFailure: { message: normalized.message, error } }
           : {}),
         marker: spawnFailureMarker(error as Error),
+        ...(typeof error === "object" && error !== null && isRuntimePlacementRefusedError(error)
+          ? {}
+          : { startFailed: true }),
         error: reportPublicFailure(normalized ?? error, "runtime-spawn"),
       };
     }
@@ -2713,6 +2722,7 @@ export async function dispatchArmedRuntimeSpawn(
               leaseToken,
               routed.error,
               routed.reason,
+              routed.startFailed,
             )
           : await (async () => {
               const outcome = await settleRequestSpawnChildFailure(db, {
@@ -2721,6 +2731,7 @@ export async function dispatchArmedRuntimeSpawn(
                 error: routed.error,
                 reason: routed.reason,
                 marker: routed.marker,
+                startFailed: routed.startFailed,
               });
               return {
                 outcome: outcome === "lost_lease" ? "lost_lease" : "applied",

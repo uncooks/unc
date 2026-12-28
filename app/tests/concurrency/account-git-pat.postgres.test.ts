@@ -2495,18 +2495,26 @@ describePostgres("account Git PAT authority races", () => {
     const { db, projectId, remoteId } = f;
     const key = Buffer.alloc(32, 9);
     const url = await installCiHook(f, "whsec_" + key.toString("base64"));
-    return (id: number, head = sha, branchOnly = false) => {
+    return (
+      id: number,
+      head = sha,
+      branchOnly = false,
+      hook: { mr?: number; request?: number; status?: string; source?: string } = {},
+    ) => {
       const delivery = "pipeline-" + id;
       const body = JSON.stringify({
         project_id: 41,
         project: { id: 41, web_url: GITLAB_REPO },
         object_kind: "pipeline",
-        merge_request: branchOnly ? undefined : { iid: 7, id: 501, target_project_id: 41 },
+        merge_request: branchOnly
+          ? undefined
+          : { iid: hook.mr ?? 7, id: hook.request ?? 501, target_project_id: 41 },
         object_attributes: {
           id,
           source: branchOnly ? "push" : "merge_request_event",
-          status: id === 15 ? "failed" : "success",
+          status: hook.status ?? (id === 15 ? "failed" : "success"),
           sha: head,
+          source_sha: hook.source,
           ref: "b1",
         },
       });
@@ -2541,6 +2549,264 @@ describePostgres("account Git PAT authority races", () => {
       settlements: [],
     };
   }
+
+  /** Links the task to the request whose event created it. */
+  async function linkTriggerRequest(
+    db: AppDb,
+    link: {
+      projectId: string;
+      taskId: string;
+      remoteId: string;
+      repoUrl: string;
+      number: number;
+      url: string;
+      branch: string;
+      sha: string;
+    },
+  ) {
+    const { projectId, taskId, remoteId, repoUrl, number, url, branch, sha } = link;
+    const inboxId = randomUUID(),
+      deliveryId = randomUUID(),
+      receivedAt = new Date();
+    const actor = { providerUserId: "7", isBot: false, machine: false };
+    const { prepareForgeRemoteAuthority } =
+      await import("@/server/integrations/forge/remote-authority");
+    const { forgeAuthorityKind, forgeConnectionKey } =
+      await import("@/server/integrations/forge/contracts");
+    const authority = await prepareForgeRemoteAuthority(db, {
+      accountId,
+      projectId,
+      remoteId,
+    });
+    if (!authority) throw new Error("Missing linked inbox authority");
+    const { provider, repository } = authority;
+    await db.insert(integrationInbox).values({
+      id: inboxId,
+      accountId,
+      provider,
+      receivedAt,
+      connectionKey: forgeConnectionKey(provider, authority.config),
+      occurrenceId: randomUUID(),
+      payloadHash: "a".repeat(64),
+      actor,
+      eventClass: "provider_state_fact",
+      eventType: "pr",
+      envelope: {
+        provider,
+        type: "pr",
+        actor,
+        subject: {},
+        receivedAt: receivedAt.toISOString(),
+      },
+      accessTarget: {
+        kind: forgeAuthorityKind(provider),
+        frozen: {
+          mode: "remote_ingress",
+          authority,
+          routing: {
+            semanticId: inboxId,
+            designation: null,
+            destinations: [authority],
+            createProjectId: projectId,
+            projectRefusal: null,
+            ownerRefusal: null,
+            owner: null,
+            candidates: [],
+          },
+        },
+      },
+      payload: {
+        kind: "pr",
+        target: { kind: "pr", number },
+        action: "opened",
+        title: "work",
+        body: "",
+        labels: [],
+        confidential: false,
+        command: null,
+        repository,
+        headRepository: repository,
+        url,
+        headBranch: branch,
+        baseBranch: "main",
+        headSha: sha,
+      },
+    });
+    await db.insert(integrationInboxDeliveries).values({
+      id: deliveryId,
+      inboxId,
+      accountId,
+      taskId,
+      createProjectId: projectId,
+      status: "settled",
+      decision: "created",
+    });
+    const { taskCodeTargetSchema } = await import("@/server/db/json-types");
+    await db
+      .update(tasks)
+      .set({
+        inboxDeliveryId: deliveryId,
+        codeTargetRemoteHeadSha: sha,
+        codeTarget: taskCodeTargetSchema.parse({
+          kind: "trigger_pr_head",
+          repository: { forgeRepoId: "41", provider, repoUrl },
+          branch,
+          baseBranch: "main",
+          initialHeadSha: sha,
+        }),
+      })
+      .where(eq(tasks.id, taskId));
+  }
+
+  /** A terminal Pipeline Hook arrives, then the task's evidence for its commit commits. */
+  async function latePipeline(
+    kind: string,
+    hook: NonNullable<Parameters<Awaited<ReturnType<typeof signedPipeline>>>[3]> = {},
+    branchOnly = kind === "an unfinished push",
+  ) {
+    const { recoverMachineFacts } =
+      await import("@/server/integrations/forge/staged-repository-facts");
+    const { admitEvidence, prelockEvidenceAccount } =
+      await import("@/server/integrations/forge/ci-demand");
+    const push = kind === "an unfinished push";
+    const f = await pinnedFixture("gitlab", { pushOnly: push });
+    const send = await signedPipeline(f);
+    const announce = async () => {
+      expect(
+        (await send(21, push ? sha : "c".repeat(40), branchOnly, { source: sha, ...hook })).status,
+      ).toBe(200);
+    };
+    // The fixture arms its head on creation. Withdraw it with the evidence behind it.
+    await f.db.delete(heads);
+    const evidence = (tx: Pick<Fixture["db"], "update">, headSha: string) =>
+      tx
+        .update(artifacts)
+        .set({ refData: { ...f.data, headSha } })
+        .where(eq(artifacts.id, f.artifactId));
+    if (push) {
+      await f.db.update(gitPushRequests).set({ state: "running", completedAt: null });
+      await announce();
+      await f.db.update(gitPushRequests).set({ state: "succeeded", completedAt: new Date() });
+      expect(await f.demand()).toBe(true);
+    } else if (kind === "a linked publication") {
+      await f.db.delete(artifacts).where(eq(artifacts.taskId, f.taskId));
+      await linkTriggerRequest(f.db, {
+        projectId: f.projectId,
+        taskId: f.taskId,
+        remoteId: f.remoteId,
+        repoUrl: GITLAB_REPO,
+        number: 7,
+        url: GITLAB_REPO + "/-/merge_requests/7",
+        branch: "b1",
+        sha,
+      });
+      const { publish, request } = await f.publishing();
+      await announce();
+      await publish();
+      expect(await request()).toBe(true);
+    } else {
+      await evidence(f.db, "e".repeat(40));
+      if (kind === "a busy owner") {
+        const gate = gateBeforeCommit(holder);
+        const moving = gate.db.transaction(async (tx) => {
+          await prelockEvidenceAccount(tx, f.projectId);
+          await tx.select().from(tasks).where(eq(tasks.id, f.taskId)).for("update");
+          await evidence(tx, sha);
+          expect(await admitEvidence(tx, { taskId: f.taskId, sha, artifactId: f.artifactId })).toBe(
+            true,
+          );
+        });
+        try {
+          await Promise.race([
+            gate.entered,
+            moving.then(() => {
+              throw Error("owner writer was not held");
+            }),
+          ]);
+          await announce();
+        } finally {
+          gate.release();
+          await moving;
+        }
+      } else {
+        await announce();
+        await evidence(f.db, sha);
+        expect(await f.demand()).toBe(true);
+      }
+    }
+    await recoverMachineFacts(f.db);
+    expect(await signedHints(f.db, await f.read())).toEqual([]);
+    return { f, recover: () => recoverMachineFacts(f.db) };
+  }
+
+  it.each(["an unfinished push", "an older MR head", "a linked publication", "a busy owner"])(
+    "pinned CI waits for a pipeline announced before %s recorded its commit",
+    async (kind) => {
+      const { f, recover } = await latePipeline(kind);
+      expect(await signedHints(f.db, await f.read(), true)).toMatchObject([
+        { id: "21", unattached: true },
+      ]);
+      const push = kind === "an unfinished push";
+      f.replies.push(push ? empty : { ...empty, mrPipelineId: null });
+      const held = await f.run();
+      expect(held).toMatchObject({ inventoryStatus: "unknown", generation: 0 });
+      expect(held.dueAt).not.toBeNull();
+      f.replies.push(push ? { ...pipeline(21), mrPipelineId: undefined } : pipeline(21));
+      const settled = await f.run();
+      expect(settled).toMatchObject({ inventoryStatus: "passed", generation: 1, dueAt: null });
+      await recover();
+      expect(await machineTick("ci")).toEqual([]);
+      expect(await f.read()).toEqual(settled);
+    },
+  );
+
+  it.each([
+    ["another MR", { mr: 8, request: 502 }],
+    ["another request", { request: 999 }],
+    ["another commit", { source: later }],
+    ["another repository", {}],
+    ["a running pipeline", { status: "running" }],
+    ["an expired fact", {}],
+    ["a tag pipeline", {}],
+    ["a listed pipeline", {}],
+  ])("pinned CI settles without waiting for %s", async (scenario, hook) => {
+    const { f, recover } = await latePipeline(
+      "an older MR head",
+      hook,
+      scenario === "a tag pipeline",
+    );
+    if (scenario === "another repository")
+      await f.db.execute(
+        sql`update integration_inbox set payload=jsonb_set(payload,'{repository,id}','"42"') where connection_key='forge_staged_fact:v1'`,
+      );
+    if (scenario === "an expired fact")
+      await f.db.execute(
+        sql`update integration_inbox set created_at=created_at-interval '24 hours' where connection_key='forge_staged_fact:v1'`,
+      );
+    const listed = scenario === "a listed pipeline";
+    f.replies.push(
+      listed
+        ? pipeline(20)
+        : scenario === "a tag pipeline"
+          ? { ...empty, mrPipelineId: null, excludedTagPipelineIds: ["21"] }
+          : { ...empty, mrPipelineId: null },
+    );
+    const fact = () =>
+      f.db.execute(
+        sql`select xmin::text,access_target from integration_inbox where connection_key='forge_staged_fact:v1'`,
+      );
+    const stored = (await fact()).rows;
+    expect(stored).toHaveLength(1);
+    const settled = await f.run();
+    expect((await fact()).rows).toEqual(stored);
+    expect(settled).toMatchObject({
+      inventoryStatus: listed ? "passed" : "empty",
+      dueAt: null,
+    });
+    await recover();
+    expect(await machineTick("ci")).toEqual([]);
+    expect(await f.read()).toEqual(settled);
+  });
 
   it("pinned CI shared MR retains both clocks through jobless restart (15 first: true)", async () => {
     const a = await pinnedFixture("gitlab");
@@ -6072,7 +6338,7 @@ describePostgres("account Git PAT authority races", () => {
     if (retainedDevHead) expect(await read()).toEqual(retainedDevHead);
     const { id } = await read();
     const claim = async () => {
-      const { dueAt, retryNotBefore } = await read();
+      const { id, dueAt, retryNotBefore } = await read();
       const deadline = Math.max(Date.now(), dueAt?.getTime() ?? 0, retryNotBefore?.getTime() ?? 0);
       const c = await job.claim(id, new Date(deadline + 1));
       if (!c) throw Error("head not claimed");
@@ -9709,98 +9975,17 @@ describePostgres("account Git PAT authority races", () => {
             await expect(createOnB()).rejects.toThrow("External failure cause is blocked");
           };
           if (ordinary && gh) await deny();
-          if (scenario.startsWith("linked-")) {
-            const inboxId = randomUUID(),
-              deliveryId = randomUUID(),
-              receivedAt = new Date();
-            const actor = { providerUserId: "7", isBot: false, machine: false };
-            const { prepareForgeRemoteAuthority } =
-              await import("@/server/integrations/forge/remote-authority");
-            const { forgeAuthorityKind, forgeConnectionKey } =
-              await import("@/server/integrations/forge/contracts");
-            const authority = await prepareForgeRemoteAuthority(db, {
-              accountId,
+          if (scenario.startsWith("linked-"))
+            await linkTriggerRequest(db, {
               projectId,
-              remoteId: b.id,
-            });
-            if (!authority) throw new Error("Missing linked inbox authority");
-            await db.insert(integrationInbox).values({
-              id: inboxId,
-              accountId,
-              provider,
-              receivedAt,
-              connectionKey: forgeConnectionKey(provider, authority.config),
-              occurrenceId: randomUUID(),
-              payloadHash: "a".repeat(64),
-              actor,
-              eventClass: "provider_state_fact",
-              eventType: "pr",
-              envelope: {
-                provider,
-                type: "pr",
-                actor,
-                subject: {},
-                receivedAt: receivedAt.toISOString(),
-              },
-              accessTarget: {
-                kind: forgeAuthorityKind(provider),
-                frozen: {
-                  mode: "remote_ingress",
-                  authority,
-                  routing: {
-                    semanticId: inboxId,
-                    designation: null,
-                    destinations: [authority],
-                    createProjectId: projectId,
-                    projectRefusal: null,
-                    ownerRefusal: null,
-                    owner: null,
-                    candidates: [],
-                  },
-                },
-              },
-              payload: {
-                kind: "pr",
-                target: { kind: "pr", number: 3 },
-                action: "opened",
-                title: "work",
-                body: "",
-                labels: [],
-                confidential: false,
-                command: null,
-                repository,
-                headRepository: repository,
-                url: status.webUrl,
-                headBranch: "work",
-                baseBranch: "main",
-                headSha: source.headSha,
-              },
-            });
-            await db.insert(integrationInboxDeliveries).values({
-              id: deliveryId,
-              inboxId,
-              accountId,
               taskId,
-              createProjectId: projectId,
-              status: "settled",
-              decision: "created",
+              remoteId: b.id,
+              repoUrl,
+              number: 3,
+              url: status.webUrl,
+              branch: "work",
+              sha: source.headSha,
             });
-            const { taskCodeTargetSchema } = await import("@/server/db/json-types");
-            await db
-              .update(tasks)
-              .set({
-                inboxDeliveryId: deliveryId,
-                codeTargetRemoteHeadSha: source.headSha,
-                codeTarget: taskCodeTargetSchema.parse({
-                  kind: "trigger_pr_head",
-                  repository: { forgeRepoId: "41", provider, repoUrl },
-                  branch: "work",
-                  baseBranch: "main",
-                  initialHeadSha: source.headSha,
-                }),
-              })
-              .where(eq(tasks.id, taskId));
-          }
           const { insertGitPushRequest } = await import("@/server/engine/git-push-requests");
           const { armResultPublicationRequested } =
             await import("@/server/engine/results/publication-request");

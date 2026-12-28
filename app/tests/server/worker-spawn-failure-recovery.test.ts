@@ -1,5 +1,10 @@
 import { RuntimeGitProvider } from "@/server/git/provider";
-import { fixtureGitProbe, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
+import {
+  FIXTURE_GIT_ROUTE,
+  fixtureGitProbe,
+  removeUnverifiedCheckout,
+  seedVerifiedGitTaskAgents,
+} from "../helpers/verified-git-execution";
 import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
@@ -8,6 +13,7 @@ import {
   events,
   pendingAgentInputs,
   accountIntegrations,
+  projectGitRemotes,
   runtimes,
   taskEffects,
   tasks,
@@ -309,6 +315,146 @@ describe("terminal worker spawn failure", () => {
       ),
     ).toEqual({ capability: "queue" });
   });
+});
+
+describe("a worker whose checkout was removed before its repository identity was saved", () => {
+  async function removedCheckoutWorker() {
+    const s = await connectedWorkerTask();
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+    if (!task?.remoteId) throw new Error("Missing task repository");
+    await db
+      .update(agents)
+      .set({ runtimeId: s.runtimeId, turnIncarnationId: crypto.randomUUID() })
+      .where(eq(agents.id, s.workerId));
+    const executionRepo = await removeUnverifiedCheckout(db, {
+      agentId: s.workerId,
+      projectId: s.projectId,
+      sessionId: "saved-session",
+    });
+    const assign = async () => {
+      await mcpAssign(db, buildMcpSession(s, "coordinator"), {
+        agent_id: "worker",
+        content: "Continue the reopened goal",
+      });
+      await flushBackgroundWork();
+    };
+    return { ...s, remoteId: task.remoteId, executionRepo, assign };
+  }
+  const starts = (workerId: number) =>
+    db
+      .select()
+      .from(taskEffects)
+      .where(
+        and(eq(taskEffects.effectKind, "runtime_spawn"), eq(taskEffects.agentId, String(workerId))),
+      );
+  const queued = (workerId: number) =>
+    db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.targetAgentId, workerId));
+
+  it("restores the identity from the task's repository and delivers the waiting input", async () => {
+    const s = await removedCheckoutWorker();
+    await s.assign();
+    expect(workerSpawns(s.workerId).map(([, command]) => command)).toMatchObject([
+      { sessionId: "saved-session", gitConfig: { repoUrl: FIXTURE_GIT_ROUTE.repoUrl } },
+    ]);
+    const started = await agent(s.workerId);
+    expect(started).toMatchObject({
+      errorType: null,
+      executionRepo: {
+        ...s.executionRepo,
+        effectiveRepoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+        verifiedOwner: FIXTURE_GIT_ROUTE.verifiedOwner,
+      },
+    });
+    await handleRuntimeSignal(
+      identifiedRuntimeSignal({
+        type: "AgentSpawned",
+        agentId: String(s.workerId),
+        executionGeneration: started.executionGeneration,
+        spawnIncarnationId: started.turnIncarnationId,
+        pid: 4242,
+      }),
+      testSignalContext({
+        runtimeId: s.runtimeId,
+        connectionId: `test:${s.runtimeId}`,
+        signalId: crypto.randomUUID(),
+        sessionAuthority: sessionAuthority(s.runtimeId, `test:${s.runtimeId}`, 1),
+      }),
+    );
+    await flushBackgroundWork();
+    const sent = vi
+      .mocked(sendRuntimeCommand)
+      .mock.calls.filter(([, command]) => command.type === "SendInput");
+    expect(sent).toHaveLength(1);
+    expect(JSON.stringify(sent)).toContain("Continue the reopened goal");
+    expect(await starts(s.workerId)).toHaveLength(1);
+  });
+
+  it.each(["another repository", "detached", "missing"] as const)(
+    "stops after one failed start when the task's repository is no proof (%s)",
+    async (proof) => {
+      const s = await removedCheckoutWorker();
+      if (proof === "another repository")
+        await db
+          .update(agents)
+          .set({ executionRepo: { ...s.executionRepo, repoUrl: "https://github.com/o/other" } })
+          .where(eq(agents.id, s.workerId));
+      else if (proof === "detached")
+        await db
+          .update(projectGitRemotes)
+          .set({ state: "retiring", isDefault: false })
+          .where(eq(projectGitRemotes.id, s.remoteId));
+      else await db.update(tasks).set({ remoteId: null }).where(eq(tasks.id, s.taskId));
+      await s.assign();
+      const message = "The agent cannot start: its repository could not be verified";
+      const stopped = async () => {
+        expect(workerSpawns(s.workerId)).toHaveLength(0);
+        expect(await starts(s.workerId)).toMatchObject([{ state: "dead" }]);
+        expect(await agent(s.workerId)).toMatchObject({
+          state: "errored",
+          errorType: "spawn_failed",
+          lastErrorMessage: message,
+          sessionId: "saved-session",
+        });
+        expect(await queued(s.workerId)).toMatchObject([{ dispatchClaimedAt: null }]);
+      };
+      await stopped();
+      const transcript = await db
+        .select({ payload: events.payload })
+        .from(events)
+        .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "AgentStateChanged")));
+      expect(transcript.map((row) => row.payload)).toContainEqual(
+        expect.objectContaining({
+          agentId: String(s.workerId),
+          state: { newState: "errored", errorType: "spawn_failed", errorMessage: message },
+        }),
+      );
+      for (let pass = 0; pass < 2; pass += 1)
+        await sweepOwnerlessPendingInputs(db, { runtimeId: s.runtimeId });
+      expect(await tryAutoRespawn(db, s.workerId)).toEqual({ ok: false, refused: "spawn_failed" });
+      await flushBackgroundWork();
+      await stopped();
+
+      await db
+        .update(agents)
+        .set({ executionRepo: s.executionRepo })
+        .where(eq(agents.id, s.workerId));
+      await db
+        .update(projectGitRemotes)
+        .set({ state: "attached" })
+        .where(eq(projectGitRemotes.id, s.remoteId));
+      await db.update(tasks).set({ remoteId: s.remoteId }).where(eq(tasks.id, s.taskId));
+      const { executionGeneration } = await agent(s.workerId);
+      await dispatchManualAgentSpawn(db, {
+        taskId: s.taskId,
+        agentId: s.workerId,
+        executionGeneration,
+      });
+      expect(workerSpawns(s.workerId).map(([, command]) => command)).toMatchObject([
+        { sessionId: "saved-session" },
+      ]);
+      expect((await agent(s.workerId)).errorType).toBeNull();
+    },
+  );
 });
 
 describe("a code project that lost its connection", () => {

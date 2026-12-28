@@ -80,6 +80,7 @@ import {
   PENDING_INPUT_CLAIM_TTL_MS,
   PENDING_INPUT_IDLE_GRACE_MS,
   sweepLostPendingInputDeliveries,
+  sweepOwnerlessPendingInputs,
 } from "@/server/engine/pending-input-outbox";
 import {
   appendAndProjectAgentLifecycle,
@@ -98,6 +99,9 @@ import { runDueWorkJobBatch } from "@/server/scheduler/due-work";
 import { registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
 import { readTaskStatus } from "../helpers/task-lifecycle";
 import {
+  FIXTURE_GIT_ROUTE,
+  mockFixtureGitProbe,
+  removeUnverifiedCheckout,
   scaffoldVerifiedGitTask,
   seedVerifiedGitCoordinator,
 } from "../helpers/verified-git-execution";
@@ -1327,6 +1331,112 @@ describe("sendCoordinatorInput", () => {
       await destroyTestDatabase(pglite);
     }
   });
+
+  it.each(["the task's repository", "another repository"] as const)(
+    "revives an open conversation whose unverified checkout was removed only with proof: %s",
+    async (saved) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const matches = saved === "the task's repository";
+        const s = await scaffoldVerifiedGitTask(db, {
+          withWorker: false,
+          coordinatorState: "unknown",
+        });
+        await updateTaskPolicy(db, s.taskId, { kind: "collab" });
+        await mockFixtureGitProbe();
+        const runtimeId = await pinConnectedRuntime(db, s);
+        const checkout = (repoUrl?: string) =>
+          removeUnverifiedCheckout(db, {
+            agentId: s.coordinator.id,
+            projectId: s.projectId,
+            sessionId: "saved-session",
+            repoUrl,
+          });
+        await checkout(matches ? undefined : "https://github.com/o/other");
+        const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+        const say = async (text: string) => {
+          await caller.sendCoordinatorInput({
+            commandId: ulid(),
+            projectId: s.projectId,
+            taskId: s.taskId,
+            text,
+          });
+          await flushBackgroundWork();
+        };
+        const coordinator = async () => {
+          const [row] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+          if (!row) throw new Error("coordinator missing");
+          return row;
+        };
+        const starts = () =>
+          vi
+            .mocked(sendRuntimeCommand)
+            .mock.calls.flatMap(([, command]) => (command.type === "SpawnAgent" ? [command] : []));
+        const expectStarted = async (texts: string[]) => {
+          expect(starts()).toMatchObject([
+            {
+              agentId: String(s.coordinator.id),
+              sessionId: "saved-session",
+              gitConfig: { repoUrl: FIXTURE_GIT_ROUTE.repoUrl },
+            },
+          ]);
+          const started = await coordinator();
+          expect(started).toMatchObject({
+            errorType: null,
+            executionRepo: { verifiedOwner: FIXTURE_GIT_ROUTE.verifiedOwner },
+          });
+          await projectCoordinatorReady(db, s);
+          await dispatchPendingInputsForAgent(db, s.coordinator.id);
+          const delivered = vi
+            .mocked(sendRuntimeCommand)
+            .mock.calls.flatMap(([, command]) => (command.type === "SendInput" ? [command] : []));
+          for (const text of texts) expect(JSON.stringify(delivered)).toContain(text);
+        };
+
+        await say("keep going");
+        if (matches) {
+          await expectStarted(["keep going"]);
+          return;
+        }
+        const expectStopped = async () => {
+          expect(starts()).toEqual([]);
+          expect(await coordinator()).toMatchObject({
+            state: "errored",
+            errorType: "spawn_failed",
+            lastErrorMessage: "The agent cannot start: its repository could not be verified",
+            sessionId: "saved-session",
+          });
+          expect(
+            await db
+              .select()
+              .from(pendingAgentInputs)
+              .where(eq(pendingAgentInputs.taskId, s.taskId)),
+          ).toMatchObject([{ dispatchClaimedAt: null }]);
+          expect(
+            (await db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId))).filter(
+              ({ state }) => state === "pending" || state === "leased" || state === "ambiguous",
+            ),
+          ).toEqual([]);
+        };
+        await expectStopped();
+        const shown = (await db.select().from(events).where(eq(events.taskId, s.taskId))).filter(
+          ({ eventType }) => eventType === "AgentStateChanged",
+        );
+        expect(shown.at(-1)?.payload).toMatchObject({
+          state: { newState: "errored", errorType: "spawn_failed" },
+        });
+        await sweepOwnerlessPendingInputs(db, { runtimeId });
+        await flushBackgroundWork();
+        await expectStopped();
+
+        await checkout();
+        await say("the repository is fixed");
+        await expectStarted(["keep going", "the repository is fixed"]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("queues when the working coordinator has no runtime, and clears nudge_loop as a user action", async () => {
     const { db, pglite } = await createTestDatabase();
