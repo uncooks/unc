@@ -9894,6 +9894,39 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
+    it("hosted retry never elects a repository attached while a winner was busy", async () => {
+      const routedProjects = async () =>
+        [
+          ...new Set(
+            (await first.db.select().from(integrationInbox)).flatMap(({ accessTarget }) =>
+              forgeRoutingEvidenceSchema
+                .parse(accessTarget.frozen)
+                .routing.destinations.map((d) => d.anchor.projectId),
+            ),
+          ),
+        ].sort();
+      await routedInstallation();
+      await second.query("begin");
+      await second.query("select id from project_git_remotes where id='ra' for update");
+      const busy = useBusyInstallation(async () => {
+        const rb = await remote("b", "rb", "shared");
+        await grantApp(["b"]);
+        return activate(rb);
+      });
+      try {
+        const response = await signedNative("winner", comment(45, 99, "@unc implement"));
+        expect(await response.json()).toEqual({ status: "admitted" });
+        expect(busy.sleep).toHaveBeenCalledOnce();
+      } finally {
+        await busy.free();
+      }
+      expect((await deliveries()).map((d) => d.createProjectId)).toEqual(["a"]);
+      expect(await routedProjects()).toEqual(["a"]);
+      // The new attachment is eligible for the next delivery.
+      expect((await signedNative("next", comment(46, 100, "@unc implement"))).status).toBe(200);
+      expect(await routedProjects()).toEqual(["a", "b"]);
+    });
+
     it("hosted retry refuses a signer rotated while the installation was busy", async () => {
       await routedInstallation();
       vi.unstubAllEnvs();

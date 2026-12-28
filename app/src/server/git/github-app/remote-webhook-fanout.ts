@@ -4,13 +4,13 @@ import type { RemoteHookConsumer, RemoteHookAdmittedDelivery } from "../remote-h
 import { authenticatedWebhookRepository } from "../remote-webhook-receiver";
 import type { VerifiedGithubAppInstallationReceiver } from "./app-webhook";
 
-/** Called once inside the new receipt transaction, with Git definitions held. */
+/** Called inside each attempt's new receipt transaction, with Git definitions held. */
 export function createRemoteGithubAppInstallationReceiver({
   consumer,
 }: {
   consumer: RemoteHookConsumer;
 }): VerifiedGithubAppInstallationReceiver {
-  return async (tx, input, binding) => {
+  return async (tx, input, binding, election) => {
     const repository = authenticatedWebhookRepository("github", input.payload);
     if (!repository) return;
     const { installationId, ...envelope } = input;
@@ -30,8 +30,10 @@ export function createRemoteGithubAppInstallationReceiver({
         anchor.installationId === installationId &&
         anchor.forgeRepoId === repository.id &&
         anchor.repoUrl === row.repoUrl &&
-        anchor.provider === "github",
+        anchor.provider === "github" &&
+        (election.remoteIds?.has(row.remoteId) ?? true),
     );
+    election.remoteIds ??= new Set(winners.map(({ row }) => row.remoteId));
     if (!winners.length) return;
     await lock(winners);
     const deliveries: RemoteHookAdmittedDelivery[] = [];

@@ -45,7 +45,13 @@ export type VerifiedGithubAppInstallationReceiver = (
   tx: import("@/server/task-state/tx").Tx,
   input: VerifiedGithubAppInstallationDelivery,
   binding: InstallationBinding,
+  election: InstallationElection,
 ) => Promise<void>;
+
+/** Remote ids the first attempt elected. A retry can lose one of them, never add another. */
+export interface InstallationElection {
+  remoteIds?: ReadonlySet<string>;
+}
 
 export interface GithubAppWebhookDeps {
   db: AppDb;
@@ -167,8 +173,9 @@ export async function handleGithubAppWebhook(
       const receiveInstallation =
         deps.receiveInstallation ??
         (routed ? getRepositoryRoot(deps.db).machine.installation : undefined);
-      // A retry must not adopt an installation reconnected during the wait.
+      // A retry must not adopt an installation reconnected or a repository attached during the wait.
       let observed: InstallationBinding | null | undefined;
+      const election: InstallationElection = {};
       const admit = () =>
         deps.db.transaction(async (tx) => {
           const id = incoming.installationId;
@@ -206,7 +213,7 @@ export async function handleGithubAppWebhook(
           if (routed && result.kind === "claimed") {
             if (binding) {
               if (!receiveInstallation) throw Error("Installation receiver unavailable");
-              await receiveInstallation(tx, verified, binding);
+              await receiveInstallation(tx, verified, binding, election);
             }
             if (!(await finishWebhookDelivery(tx, result.receiptId, result.claimToken)))
               throw Error("Admission lost receipt");

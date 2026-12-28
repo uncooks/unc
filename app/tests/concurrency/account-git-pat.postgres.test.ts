@@ -2791,7 +2791,14 @@ describePostgres("account Git PAT authority races", () => {
           ? { ...empty, mrPipelineId: null, excludedTagPipelineIds: ["21"] }
           : { ...empty, mrPipelineId: null },
     );
+    const fact = () =>
+      f.db.execute(
+        sql`select xmin::text,access_target from integration_inbox where connection_key='forge_staged_fact:v1'`,
+      );
+    const stored = (await fact()).rows;
+    expect(stored).toHaveLength(1);
     const settled = await f.run();
+    expect((await fact()).rows).toEqual(stored);
     expect(settled).toMatchObject({
       inventoryStatus: listed ? "passed" : "empty",
       dueAt: null,

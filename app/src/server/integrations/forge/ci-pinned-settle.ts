@@ -955,9 +955,10 @@ export async function settlePinnedCi(
           (!branchScope && (lag || status === "pending" || status === "unknown")) ||
           (branchScope && !branchScope.terminal && branchScope.verdict.status !== "empty"));
       if (gitlab) {
+        // An unattached fact is only read: another delivery or head still owns its row.
         await consumeHints(
           tx,
-          hints.filter((h) => !remaining.includes(h)),
+          hints.filter((h) => !h.unattached && !remaining.includes(h)),
         );
         for (const s of scopes ?? []) {
           if (!s.prev || held.has(s.mr)) continue;
