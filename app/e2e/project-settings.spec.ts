@@ -1595,16 +1595,15 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       runtimeId: "machine",
       implementWorkflowId: "retired",
       converseWorkflowId: "chat",
-      runAsUserId: "",
+      runAsUserId: "owner",
     };
-    options.members = [];
-    status.invalidFields = {
-      implementWorkflow: "Code workflow “Retired” is archived.",
-      runAs: "Run as member is no longer in this organization.",
+    status.invalidFields = { implementWorkflow: "Code workflow “Retired” is archived." };
+    const change = async () => {
+      await openSettings(page, project.id, "desktop");
+      const section = await remotesSection(page);
+      await section.getByTestId("forge-automation-change").click();
     };
-    await openSettings(page, project.id, "desktop");
-    const section = await remotesSection(page);
-    await section.getByTestId("forge-automation-change").click();
+    await change();
     const editor = page.getByTestId("forge-automation-form");
     const code = editor.getByTestId("forge-implementWorkflow");
     const conversation = editor.getByTestId("forge-converseWorkflow");
@@ -1612,16 +1611,10 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     const connect = editor.getByRole("button", { name: "Connect", exact: true });
     await expect(code).toHaveAttribute("aria-invalid", "true");
     await expect(conversation).toHaveAttribute("aria-invalid", "false");
+    // Every field has a value: the refused choice alone holds Connect back.
     await expect(connect).toBeDisabled();
     await code.hover();
     await expect(tooltip).toHaveText("Code workflow “Retired” is archived.");
-    // Nobody can be chosen: the text in the picker's place carries the error.
-    const nobody = editor.getByRole("group", { name: "Run as", exact: true });
-    await expect(nobody).toHaveAccessibleDescription(
-      "Run as member is no longer in this organization.",
-    );
-    await nobody.hover();
-    await expect(tooltip).toHaveText("Run as member is no longer in this organization.");
 
     const boxes = () =>
       Promise.all([code, conversation, connect].map((part) => part.boundingBox()));
@@ -1630,7 +1623,20 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     await page.getByRole("option", { name: "Code", exact: true }).click();
     await expect(code).toHaveAttribute("aria-invalid", "false");
     expect(await boxes()).toEqual(refused);
-    // Run as is still refused.
+    await expect(connect).toBeEnabled();
+
+    // Nobody can be chosen: the text in the picker's place carries the error.
+    status.choices.implementWorkflowId = "code";
+    status.choices.runAsUserId = "";
+    status.invalidFields = { runAs: "Run as member is no longer in this organization." };
+    options.members = [];
+    await change();
+    const nobody = editor.getByRole("group", { name: "Run as", exact: true });
+    await expect(nobody).toHaveAccessibleDescription(
+      "Run as member is no longer in this organization.",
+    );
+    await nobody.hover();
+    await expect(tooltip).toHaveText("Run as member is no longer in this organization.");
     await expect(connect).toBeDisabled();
     expect(f.callsTo("projectRemotes.connectForgeAutomation")).toHaveLength(0);
   });

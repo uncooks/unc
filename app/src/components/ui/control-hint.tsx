@@ -36,7 +36,8 @@ export function ControlHint({
   /**
    * For a child that takes no focus: a plain value or a disabled control. With
    * a reason, the wrapper is the focus target under this label and the pointer
-   * target over the child's whole box.
+   * target over the child's whole box. An `alert` marks it `data-invalid`, for
+   * a form that moves focus to its first invalid field.
    */
   focusLabel?: string | undefined;
   /** Draws an attention icon, whose space is kept while there is no reason. */
@@ -57,7 +58,13 @@ export function ControlHint({
           className,
         )}
         {...(stands
-          ? { role: "group", tabIndex: 0, "aria-label": focusLabel, "aria-describedby": id }
+          ? {
+              role: "group",
+              tabIndex: 0,
+              "aria-label": focusLabel,
+              "aria-describedby": id,
+              "data-invalid": role === "alert" ? "" : undefined,
+            }
           : {})}
         onFocus={(event) => {
           // Focus moving inside a popup opened from the control reaches this

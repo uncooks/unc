@@ -1771,7 +1771,7 @@ test.describe("task setup: base branch with several remotes", () => {
         await field.fill(value);
         stub.refuseSetup();
         await client.project.update.mutate({ id: singleProjectId, description: `Held ${value}` });
-        await expect(field).toHaveAttribute("aria-disabled", "true");
+        await expect(field).not.toBeEditable();
         await page.clock.resume();
         await expect(unverified).toHaveText(UNVERIFIED, { timeout: 30_000 });
         await expect(field).toHaveValue(value);
@@ -1784,13 +1784,13 @@ test.describe("task setup: base branch with several remotes", () => {
       const release = stub.holdSetup();
       await page.keyboard.press("Enter");
       await expect(field).toHaveAttribute("data-async", "saving");
-      await expect(field).toHaveAttribute("aria-disabled", "true");
+      await expect(field).not.toBeEditable();
       await expect(field).toHaveValue("develop");
       await expect(field).toBeFocused();
       release();
       await expect(unverified).toHaveCount(0);
       await expect(field).toBeFocused();
-      await expect(field).not.toHaveAttribute("aria-disabled");
+      await expect(field).toBeEditable();
       await nextFrames(page);
       expect(saves.count()).toBe(0);
       // Escape drops the draft held back during recovery, unwritten.
@@ -1799,9 +1799,9 @@ test.describe("task setup: base branch with several remotes", () => {
       await nextFrames(page);
       expect(saves.count()).toBe(0);
 
-      // A second held draft, recovered the same way, saves on the next Enter.
+      // A second held draft, recovered by a press on it, saves on the next Enter.
       await holdDraft("develop");
-      await page.keyboard.press("Enter");
+      await field.click();
       await expect(unverified).toHaveCount(0);
       await expect(field).toBeFocused();
       await nextFrames(page);
@@ -1876,7 +1876,7 @@ test.describe("task setup: base branch with several remotes", () => {
         const unverified = page.getByTestId("task-setup-base-branch-unverified");
         await expect(unverified).toHaveText(UNVERIFIED, { timeout: 30_000 });
         await unchanged();
-        await expect(branch).toHaveAttribute("aria-disabled", "true");
+        await expect(branch).not.toBeEditable();
         await page.keyboard.type("x");
         await expect(branch).toHaveValue("release/next");
         // Leaving the held pair neither closes nor writes it.
@@ -1891,7 +1891,7 @@ test.describe("task setup: base branch with several remotes", () => {
         await page.keyboard.press("Enter");
         await expect(branch).toHaveAttribute("data-async", "saving");
         await expect(unverified).toHaveText(UNVERIFIED);
-        await expect(branch).toHaveAttribute("aria-disabled", "true");
+        await expect(branch).not.toBeEditable();
         await unchanged();
         const heldShot = info.outputPath(`base-pair-held-retry-${viewport.name}.png`);
         await page.screenshot({ path: heldShot, clip: await rowClip(pair) });
@@ -1904,7 +1904,7 @@ test.describe("task setup: base branch with several remotes", () => {
         // The read succeeded: focus goes back to the branch, editable, unwritten.
         await expect(unverified).toHaveCount(0);
         await unchanged();
-        await expect(branch).not.toHaveAttribute("aria-disabled");
+        await expect(branch).toBeEditable();
         await nextFrames(page);
         expect(saves.count()).toBe(0);
         // Tab away without an edit: the group closes on the draft, unwritten.
@@ -1979,6 +1979,77 @@ test.describe("task setup: base branch with several remotes", () => {
       }
     });
   }
+
+  test.describe("by touch", () => {
+    test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
+
+    test("a tap in the open pair reads a failed setup again and keeps the draft", async ({
+      page,
+    }) => {
+      test.setTimeout(120_000);
+      const client = await apiClient(page);
+      const taskId = await createSetupTask(client, { projectId, workflowId, title: "Held by tap" });
+      const runtime = await startableRuntime(client, projectId);
+      const socket = await installUserSocketController(page);
+      const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
+      const saves = countTaskUpdateCalls(page);
+      ready = false;
+      try {
+        await openSetup(page, taskId);
+        const rest = page.getByTestId("task-setup-base-branch");
+        const primary = page.getByTestId("task-setup-primary");
+        await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
+        await expect(primary).toBeDisabled();
+        // The repository's reason takes the first tap; the second opens the pair.
+        await rest.tap();
+        await expect(tooltip(page)).toBeVisible();
+        await rest.tap();
+        const pair = page.getByTestId("task-setup-base-pair");
+        const remote = page.getByTestId("task-setup-base-remote");
+        const branch = pair.getByTestId("task-setup-base-branch");
+        await branch.fill("release/next");
+        stub.refuseSetup();
+        await socket.disconnect();
+        const unverified = page.getByTestId("task-setup-base-branch-unverified");
+        await expect(unverified).toHaveText(UNVERIFIED, { timeout: 30_000 });
+        await expect(branch).not.toBeEditable();
+        await socket.waitForAutoReconnect();
+        await expect(unverified).toHaveText(UNVERIFIED, { timeout: 30_000 });
+
+        /** The first tap shows the reason and reads nothing; the second reads once. */
+        const tapTwice = async (control: Locator) => {
+          const reads = stub.setupReads();
+          await control.tap();
+          await expect(tooltip(page)).toHaveText(UNVERIFIED);
+          await nextFrames(page);
+          expect(stub.setupReads()).toBe(reads);
+          await control.tap();
+          await expect.poll(() => stub.setupReads()).toBe(reads + 1);
+          await expect(pair).toBeVisible();
+          await expect(branch).toHaveValue("release/next");
+        };
+        // The read fails again: the pair stays held, and can be tapped again.
+        await tapTwice(remote);
+        await expect(remote).toHaveAttribute("aria-expanded", "false");
+        await expect(branch).not.toHaveAttribute("data-async", "saving");
+        await expect(unverified).toHaveText(UNVERIFIED);
+        await expect(primary).toBeDisabled();
+
+        ready = true;
+        stub.refuseSetup(false);
+        await tapTwice(branch);
+        await expect(unverified).toHaveCount(0);
+        await expect(branch).toBeEditable();
+        await expect(primary).toBeEnabled();
+        await nextFrames(page);
+        expect(saves.count()).toBe(0);
+      } finally {
+        saves.dispose();
+        await stub.dispose();
+        await runtime.close();
+      }
+    });
+  });
 
   for (const viewport of [
     { name: "desktop", width: 1280, height: 800 },

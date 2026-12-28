@@ -505,7 +505,7 @@ function LoopEditorForm({
     ) {
       requestAnimationFrame(() => {
         const first = formRef.current?.querySelector<HTMLElement>(
-          'select[aria-invalid="true"], button[aria-invalid="true"], input[aria-invalid="true"], textarea[aria-invalid="true"]',
+          'select[aria-invalid="true"], button[aria-invalid="true"], input[aria-invalid="true"], textarea[aria-invalid="true"], [data-invalid][tabindex="0"]',
         );
         if (!first) return;
         first.focus({ preventScroll: true });

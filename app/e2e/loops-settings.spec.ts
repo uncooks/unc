@@ -739,6 +739,22 @@ test.describe("Loops settings", () => {
     await expect(page.getByTestId("loop-editor-error")).toHaveText(
       "Needs a runtime — choose a runtime.",
     );
+    // A new loop misses only its runtime: Save moves to the text in the
+    // picker's place, whose tooltip says what to do.
+    await reopenLoops(page, f);
+    await page.getByTestId("loops-create").click();
+    await chooseOption(page.getByTestId("loop-provider"), "e2e_loop_fixture");
+    await page.getByTestId("task-setup-workflow-trigger").click();
+    await page.getByTestId("task-setup-workflow-option-" + f.workflow.id).click();
+    await page.getByTestId("task-setup-workflow-trigger").click();
+    await page.getByTestId("loop-save").press("Enter");
+    await expect(page.getByTestId("loop-required-summary")).toHaveText("Choose runtime to save");
+    await expect(
+      page.getByRole("group", { name: "No runtime available", exact: true }),
+    ).toBeFocused();
+    const reason = page.locator('[data-slot="tooltip-content"][data-open]');
+    await expect(reason).toContainText("Choose a runtime");
+    await expect(reason).toContainText("Ask an admin to add a Shared runtime");
   });
 
   for (const width of [1280, 900, 390]) {
@@ -1317,6 +1333,15 @@ test.describe("Loops settings", () => {
         ).toContainText("Follow-up overlap requires Repeats");
         await schedule.scrollIntoViewIfNeeded();
         await screenshot(page, "schedule-field-errors-" + String(width));
+        // Coming back to the options by keyboard reaches the reason.
+        const followUp = page.getByTestId("loop-schedule-overlap-follow_up");
+        await followUp.focus();
+        await page.keyboard.press("Tab");
+        await expect(followUp).not.toBeFocused();
+        await page.keyboard.press("Shift+Tab");
+        const option = schedule.locator("button:focus");
+        await expect(option).toHaveAttribute("data-testid", /^loop-schedule-overlap-/);
+        await expect(option).toHaveAccessibleDescription(/Follow-up overlap requires Repeats/);
         await page.getByTestId("loop-repeats-enabled").check();
         await replaceMilkdown(page.getByTestId("loop-repeats-message"), "");
         await page.getByTestId("loop-save").click();

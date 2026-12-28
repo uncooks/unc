@@ -125,7 +125,6 @@ export function LoopScheduleFields({
             <ToggleGroup
               aria-label="Schedule overlap policy"
               aria-invalid={!!overlapError}
-              aria-describedby={describedBy}
               value={[config.overlapPolicy]}
               onValueChange={(values) => {
                 const policy = values[0];
@@ -144,6 +143,8 @@ export function LoopScheduleFields({
                   key={policy}
                   value={policy}
                   disabled={disabled}
+                  // The options take focus, not the group.
+                  aria-describedby={describedBy}
                   data-testid={`loop-schedule-overlap-${policy}`}
                 >
                   {label}

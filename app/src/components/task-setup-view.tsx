@@ -482,8 +482,8 @@ const VALUE_EDGE_END = "has-[>[data-variant=picker]]:translate-x-1.5";
  *
  * With `pair` (one remote of a project with remotes), Enter commits a draft
  * held back during recovery and does nothing while held, and Escape is the
- * parent's cancel. With `onRetry`, a press on the value and Enter in the open
- * input only ask for the setup again.
+ * parent's cancel. With `onRetry`, a press on the value or on the open input,
+ * and Enter in it, only ask for the setup again.
  */
 function BaseBranchField({
   value,
@@ -569,7 +569,7 @@ function BaseBranchField({
       data-testid="task-setup-base-branch"
       disabled={disabled}
       readOnly={held}
-      aria-disabled={held || undefined}
+      aria-disabled={(held && !onRetry) || undefined}
       aria-describedby={describedBy}
       data-async={asyncState}
       value={value}
@@ -577,6 +577,7 @@ function BaseBranchField({
       onChange={(event) => {
         onChange(event.target.value);
       }}
+      onClick={onRetry}
       onBlur={() => {
         setEditing(false);
       }}
@@ -599,7 +600,7 @@ function BaseBranchField({
           event.currentTarget.blur();
         }
       }}
-      className={cn(BRANCH_INPUT, held && HELD_CONTROL)}
+      className={cn(BRANCH_INPUT, held && (onRetry ? RETRY_CONTROL : HELD_CONTROL))}
     />
   );
 }
@@ -613,8 +614,9 @@ function BaseBranchField({
  * portaled but counts as inside. Escape restores the pair the group opened
  * with and writes nothing; inside the popup it only closes the popup. While
  * held, leaving the group and Enter neither commit nor close; Escape still
- * discards. With `onRetry`, a press on the value and Enter in the open group
- * only ask for the setup again. `onCommit` says whether the commit is explicit
+ * discards. With `onRetry`, a press on the value, on either control of the open
+ * group, and Enter in it only ask for the setup again: a phone has no key to
+ * leave a held group with. `onCommit` says whether the commit is explicit
  * (Enter) or the group was left.
  */
 function RepositoryPairField({
@@ -784,7 +786,13 @@ function RepositoryPairField({
           value={value.remoteId}
           disabled={disabled}
           readOnly={held}
-          onOpenChange={(next) => {
+          onOpenChange={(next, details) => {
+            // A read-only select still opens; one that retries must not.
+            if (next && onRetry) {
+              details.cancel();
+              onRetry();
+              return;
+            }
             selectOpen.current = next;
           }}
           onValueChange={(next) => {
@@ -798,8 +806,9 @@ function RepositoryPairField({
             aria-label="Remote"
             data-testid="task-setup-base-remote"
             data-async={asyncState}
-            aria-disabled={held || undefined}
-            className={cn("font-mono text-13", held && HELD_CONTROL)}
+            aria-disabled={(held && !onRetry) || undefined}
+            aria-describedby={describedBy}
+            className={cn("font-mono text-13", held && (onRetry ? RETRY_CONTROL : HELD_CONTROL))}
           >
             <SelectValue className="min-w-0">
               {() =>
@@ -831,15 +840,16 @@ function RepositoryPairField({
           data-testid="task-setup-base-branch"
           disabled={disabled}
           readOnly={held}
-          aria-disabled={held || undefined}
+          aria-disabled={(held && !onRetry) || undefined}
           aria-describedby={describedBy}
           data-async={asyncState}
           value={value.branch}
           placeholder={remote?.defaultBranch ?? "default"}
+          onClick={onRetry}
           onChange={(event) => {
             onChange({ remoteId: value.remoteId, branch: event.target.value });
           }}
-          className={cn(BRANCH_INPUT, held && HELD_CONTROL)}
+          className={cn(BRANCH_INPUT, held && (onRetry ? RETRY_CONTROL : HELD_CONTROL))}
         />
       </div>
       <span
