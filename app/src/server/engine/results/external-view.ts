@@ -102,40 +102,44 @@ const ambiguousWinner = (taskId: string) =>
  * current attempt accepted, and a committed accepting review whose action event
  * is the exact `ResultAccepted` or the applied close of that Result's cycle.
  * Anything else throws rather than falling back to another Result.
+ *
+ * Also returns the closed-success tasks this statement saw: no other task can
+ * have a winner. `OFFSET 0` keeps the event lookup per eligible task. Without
+ * it the planner may read every task's closing facts and join afterwards. The
+ * lookup returns all matching facts so that two of them stay ambiguous.
  */
 async function loadClosingResultWinners(
   db: AppDb | Tx,
   taskIds: readonly string[],
-): Promise<Map<string, WinningAttemptRow>> {
+): Promise<{ closedSuccessTaskIds: Set<string>; winners: Map<string, WinningAttemptRow> }> {
   const closes = await db
     .select({
-      taskId: tasks.id,
-      eventId: events.id,
-      payload: events.payload,
-      createdAt: events.createdAt,
+      taskId: taskStates.taskId,
+      payload: sql<typeof events.$inferSelect.payload | null>`closing.payload`,
+      createdAt: sql<Date | null>`closing.created_at`.mapWith(events.createdAt),
       stateCycle: taskStates.cycle,
       closureCause: taskStates.closureCause,
       finishedAt: taskStates.finishedAt,
     })
-    .from(tasks)
-    .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
-    .innerJoin(
-      events,
-      and(
-        eq(events.taskId, tasks.id),
-        eq(events.eventType, "TaskCompleted"),
-        sql`(${events.payload} -> 'closingResult') IS NOT NULL`,
-      ),
+    .from(taskStates)
+    .leftJoin(
+      sql`LATERAL (SELECT ev.payload, ev.created_at FROM events ev
+        WHERE ev.lifecycle_subject_kind = 'task' AND ev.lifecycle_task_id = ${taskStates.taskId}
+          AND ev.event_type = 'TaskCompleted' AND (ev.payload -> 'closingResult') IS NOT NULL
+        OFFSET 0) closing`,
+      sql`true`,
     )
     .where(
       and(
-        inArray(tasks.id, [...taskIds]),
+        inArray(taskStates.taskId, [...taskIds]),
         eq(taskStates.phase, "closed"),
         eq(taskStates.outcome, "success"),
       ),
     );
+  const closedSuccessTaskIds = new Set(closes.map((close) => close.taskId));
   const pointers = new Map<string, ClosingResult>();
   for (const close of closes) {
+    if (close.createdAt === null) continue;
     const payload = taskLifecycleEventPayloadSchema.safeParse(close.payload);
     if (
       !payload.success ||
@@ -231,7 +235,7 @@ async function loadClosingResultWinners(
       projectSlug: row.projectSlug,
     });
   }
-  return winners;
+  return { closedSuccessTaskIds, winners };
 }
 
 /**
@@ -252,8 +256,11 @@ export async function loadWinningAcceptedResultWitnesses(
   taskIds: readonly string[],
 ): Promise<Map<string, WinningAttemptRow>> {
   if (taskIds.length === 0) return new Map();
-  const named = await loadClosingResultWinners(db, taskIds);
-  const remaining = taskIds.filter((taskId) => !named.has(taskId));
+  const { closedSuccessTaskIds: eligible, winners: named } = await loadClosingResultWinners(
+    db,
+    taskIds,
+  );
+  const remaining = [...eligible].filter((taskId) => !named.has(taskId));
   if (remaining.length === 0) return named;
   const rows = await db
     .select({

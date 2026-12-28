@@ -23,7 +23,8 @@ import { taskVisibleToUserSql } from "@/server/db/task-visibility";
 import { taskParticipantUserIdsSql } from "@/server/task-state/entity-recompute";
 import {
   agentSliceStatusSelect,
-  agentStatusUsageRowsQuery,
+  readAgentStatusUsageRows,
+  withStartOwnerFlag,
   latestContextLengthsSql,
   contextLengthsFromRows,
 } from "@/server/task-state/entity-agent-read";
@@ -346,7 +347,6 @@ export async function resolveAgents(db: AppDb, taskId: string) {
       // terminal outcome: the agent is starting, though its state is `unknown`.
       startPending: agentSliceStatusSelect.startPending,
       slotWait: agentSliceStatusSelect.slotWait,
-      hasStartOwner: agentSliceStatusSelect.hasStartOwner,
       startRequestedAt: agentSliceStatusSelect.startRequestedAt,
       spawnIncarnationId: agentSliceStatusSelect.spawnIncarnationId,
       spawnTerminal: agentSliceStatusSelect.spawnTerminal,
@@ -382,13 +382,14 @@ export async function resolveAgents(db: AppDb, taskId: string) {
     // Stable order: an unordered heap scan reshuffles after every row update,
     // and a reshuffled array defeats React Query's structural sharing.
     .orderBy(asc(agents.id));
-  return withFirstStartGuidance(db, taskId, rows);
+  return withFirstStartGuidance(db, taskId, withStartOwnerFlag(rows));
 }
 
-/** Field names of {@link agentSliceStatusSelect}, in wire order. */
-export const AGENT_SLICE_STATUS_FIELDS = Object.keys(
-  agentSliceStatusSelect,
-) as readonly (keyof typeof agentSliceStatusSelect)[];
+/** Status field names of a `task.agentSlice` row: the select map plus its derived flag. */
+export const AGENT_SLICE_STATUS_FIELDS = [
+  ...Object.keys(agentSliceStatusSelect),
+  "hasStartOwner",
+] as readonly (keyof typeof agentSliceStatusSelect | "hasStartOwner")[];
 
 /** Status fields of every agent on the task, keyed by agent id order. */
 export async function resolveAgentStatusRows(db: AppDb | Tx, taskId: string) {
@@ -397,14 +398,14 @@ export async function resolveAgentStatusRows(db: AppDb | Tx, taskId: string) {
     .from(agents)
     .where(eq(agents.taskId, taskId))
     .orderBy(asc(agents.id));
-  return withFirstStartGuidance(db, taskId, rows);
+  return withFirstStartGuidance(db, taskId, withStartOwnerFlag(rows));
 }
 
 export type AgentSliceStatusRow = Awaited<ReturnType<typeof resolveAgentStatusRows>>[number];
 
 /** {@link resolveAgentStatusRows} with each agent's cumulative token usage, in one read. */
 export async function resolveAgentStatusUsageRows(db: AppDb | Tx, taskId: string) {
-  return withFirstStartGuidance(db, taskId, await agentStatusUsageRowsQuery(db, taskId));
+  return withFirstStartGuidance(db, taskId, await readAgentStatusUsageRows(db, taskId));
 }
 
 /**
@@ -432,7 +433,7 @@ export async function resolveAgentSliceRows(db: AppDb | Tx, taskId: string) {
     .where(eq(agents.taskId, taskId))
     // Stable order: a reshuffled array defeats React Query's structural sharing.
     .orderBy(asc(agents.id));
-  return withFirstStartGuidance(db, taskId, rows);
+  return withFirstStartGuidance(db, taskId, withStartOwnerFlag(rows));
 }
 
 // --- artifacts -------------------------------------------------------------
@@ -1482,16 +1483,9 @@ export async function loadLatestContextLengths(
   return contextLengthsFromRows(result.rows as Record<string, number | string | null>[]);
 }
 
-export async function resolveUsageBundle(db: AppDb | Tx, taskId: string) {
-  // Sequential: `task.agentSlice` passes its repeatable-read transaction here,
-  // and a transaction is one connection (pg@9 refuses overlapping queries).
-  // Query A: main + subagent token usage from the agents JSONB column.
-  const tokenUsageAgentRows = await db
-    .select({ agentId: agents.id, tokenUsage: agents.tokenUsage })
-    .from(agents)
-    .where(and(eq(agents.taskId, taskId), isNotNull(agents.tokenUsage)));
-  // Query B: old per-message SUM, the fallback for agents without cumulative events.
-  const oldSumRows = await db
+/** Per-message usage totals of the given agents, for those without a cumulative total. */
+async function loadMessageUsageSums(db: AppDb | Tx, taskId: string, agentIds: readonly number[]) {
+  return db
     .select({
       agentId: events.agentId,
       inputTokens: sql`coalesce(sum((${events.payload}->'usage'->>'inputTokens')::bigint), 0)`
@@ -1513,15 +1507,33 @@ export async function resolveUsageBundle(db: AppDb | Tx, taskId: string) {
     .where(
       and(
         eq(events.taskId, taskId),
+        inArray(events.agentId, [...agentIds]),
         inArray(events.eventType, ["AgentMessage", "SubagentMessage"]),
         sql`${events.payload}->'usage'->>'inputTokens' is not null`,
       ),
     )
     .groupBy(events.agentId);
+}
+
+export async function resolveUsageBundle(db: AppDb | Tx, taskId: string) {
+  // Sequential: `task.agentSlice` passes its repeatable-read transaction here,
+  // and a transaction is one connection (pg@9 refuses overlapping queries).
+  // Query A: main + subagent token usage from the agents JSONB column.
+  const tokenUsageAgentRows = await db
+    .select({ agentId: agents.id, tokenUsage: agents.tokenUsage })
+    .from(agents)
+    .where(eq(agents.taskId, taskId));
+  const agentIdsWithoutMain = tokenUsageAgentRows
+    .filter((row) => !row.tokenUsage?.main)
+    .map((row) => row.agentId);
+  // Query B: old per-message SUM, the fallback for agents without cumulative events.
+  const oldSumRows =
+    agentIdsWithoutMain.length === 0
+      ? []
+      : await loadMessageUsageSums(db, taskId, agentIdsWithoutMain);
   // Query C: latest ContextLength per agent.
   const contextLength = await loadLatestContextLengths(db, taskId);
 
-  const agentsWithMain = new Set<number>();
   const subagentUsage: {
     agentId: number;
     inputTokens: number;
@@ -1539,7 +1551,6 @@ export async function resolveUsageBundle(db: AppDb | Tx, taskId: string) {
   }[] = [];
   for (const row of tokenUsageAgentRows) {
     if (row.tokenUsage?.main) {
-      agentsWithMain.add(row.agentId);
       tokenUsageFromColumn.push({
         agentId: row.agentId,
         inputTokens: row.tokenUsage.main.inputTokens,
@@ -1559,10 +1570,7 @@ export async function resolveUsageBundle(db: AppDb | Tx, taskId: string) {
       });
     }
   }
-  const tokenUsage = [
-    ...tokenUsageFromColumn,
-    ...oldSumRows.filter((r) => r.agentId != null && !agentsWithMain.has(r.agentId)),
-  ];
+  const tokenUsage = [...tokenUsageFromColumn, ...oldSumRows.filter((r) => r.agentId != null)];
 
   return { tokenUsage, subagentUsage, contextLength };
 }

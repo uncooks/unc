@@ -12,9 +12,16 @@ export interface AgentSlotWait {
   reason: "capacity" | "limit_too_small";
 }
 
-/** Exact active start ownership for the outer agent, including deferred forks. */
+/**
+ * Exact active start ownership for the outer agent, including deferred forks.
+ * Only an agent with waiting evidence reaches the status function, which walks
+ * the pause ancestry and still decides whether a pause takes precedence. `CASE`
+ * fixes that order: the planner costs the function below the evidence probes.
+ */
 export function agentSlotWaitingSql(alias = "agents"): SQL<boolean> {
-  return sql<boolean>`coalesce(${agentExecutionStatusSql(sql`${sql.identifier(alias)}.id`)} = 'slot_waiting', false)`;
+  return sql<boolean>`(CASE WHEN ${agentSlotWaitingEvidenceSql(alias)}
+    THEN coalesce(${agentExecutionStatusSql(sql`${sql.identifier(alias)}.id`)} = 'slot_waiting', false)
+    ELSE false END)`;
 }
 
 /** Exact slot-owner evidence, evaluated after pause applicability in the status function. */

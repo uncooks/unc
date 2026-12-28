@@ -14,6 +14,7 @@ import { documentRefsInputSchema } from "@/server/trpc/input-bounds";
 import { detachTaskChannel } from "@/server/integrations/routing/manual-attachment";
 import { listHumanTaskChannels } from "@/server/integrations/routing/channel-roster";
 import { LOCK_TIMEOUT_CONTENTION_RETRY, withDbRetry } from "@/server/db/retry";
+import { disableTransactionJit, withoutJit } from "@/server/db/jit";
 import { slugFromBrief } from "@/lib/quick-create-brief";
 import { assertTrpcMarkdownDiagrams } from "@/server/trpc/markdown-diagrams";
 import { isChildConfigKey } from "@/lib/child-workflow-keys";
@@ -503,12 +504,14 @@ const taskCrudRouter = router({
       } else if (input.relatedTaskId !== undefined) {
         conditions.push(eq(tasks.relatedTaskId, input.relatedTaskId));
       }
-      const rows = await ctx.db
-        .select(compositeTaskEntitySelect)
-        .from(tasks)
-        .leftJoin(taskStates, eq(taskStates.taskId, tasks.id))
-        .where(and(...conditions))
-        .orderBy(desc(tasks.number));
+      const rows = await withoutJit(ctx.db, (tx) =>
+        tx
+          .select(compositeTaskEntitySelect)
+          .from(tasks)
+          .leftJoin(taskStates, eq(taskStates.taskId, tasks.id))
+          .where(and(...conditions))
+          .orderBy(desc(tasks.number)),
+      );
       return rows.map(materializeSelectedTaskEntity);
     }),
 
@@ -623,7 +626,7 @@ const taskCrudRouter = router({
       }),
     )
     .query(({ ctx, input }) => {
-      const read = async (db: AppDb | Tx, excluded: string[]) => {
+      const readCards = async (db: AppDb | Tx, excluded: string[]) => {
         const visibleKinds = input.kinds;
         const rows = await db
           .select(compositeTaskEntitySelect)
@@ -655,7 +658,11 @@ const taskCrudRouter = router({
           .orderBy(desc(taskStates.finishedAt), desc(tasks.number));
         return rows.map(materializeSelectedTaskEntity);
       };
-      return withDonePaneRead(ctx.db, ctx.session.user.id, input, read);
+      return withDonePaneRead(ctx.db, ctx.session.user.id, input, async (db, excluded) => {
+        if (!input.tasksPaneOnly) return withoutJit(db, (tx) => readCards(tx, excluded));
+        await disableTransactionJit(db);
+        return readCards(db, excluded);
+      });
     }),
 
   entity: protectedProcedure.input(taskGetInputSchema).query(async ({ ctx, input }) => {
