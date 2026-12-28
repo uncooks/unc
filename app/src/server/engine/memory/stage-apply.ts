@@ -4,7 +4,10 @@ import {
 } from "@/server/db/normal-work-authority";
 import { retractObsoleteMemoryConflictNotices } from "./conflict-materialization";
 import { armMemoryRetentionAfterPinRelease } from "@/server/engine/memory/stage-retention";
-import { collectMemoryChangesPublication } from "./stage-publication";
+import {
+  collectMemoryChangesPublication,
+  collectProjectMemoryPublication,
+} from "./stage-publication";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -1261,6 +1264,11 @@ async function publishUnit(
         await recordMemoryGraphChunkRemoval(tx, first.projectId, deleted);
         await tx.delete(memories).where(inArray(memories.id, deleted));
       }
+      if (
+        deleted.length > 0 ||
+        writes.some((p) => p.proposal?.description !== p.current.memory?.description)
+      )
+        collectProjectMemoryPublication(tx, first.projectId);
     }
     for (const p of unit) {
       const body = p.proposal,

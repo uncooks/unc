@@ -13,7 +13,7 @@ import { lockPinnedCiProjection } from "./ci-handoff";
 import type { AppDb } from "@/server/db/client";
 import {
   ciReaderAuthority,
-  ciRepository,
+  readerlessCiAuthority,
   pinnedSource,
   lockedCiTask,
   lockedCiEvidence,
@@ -450,20 +450,10 @@ export async function admitEvidence(tx: Tx, e: Evidence, hint?: Hint) {
   const locked = await lockedCiEvidence(tx, e.taskId, sha);
   const owner = locked?.witness;
   if (!locked || !owner) return false;
-  const { pin } = owner;
   // Accounting only: neither this key nor a saved authority authorizes dispatch.
-  const authority: ForgeFrozenAuthority = locked.owner
+  const authority = locked.owner
     ? ciReaderAuthority(locked.owner.pin)
-    : {
-        provider: pin.provider,
-        accountId: locked.accountId,
-        repository: ciRepository(pin),
-        config: { via: "pat", projectId: pin.projectId },
-        secretId: null,
-        secretUpdatedAt: null,
-        lifecycleRevision: null,
-        accessRevision: null,
-      };
+    : readerlessCiAuthority(locked.accountId, owner.pin);
   return writeDemand(tx, { ...e, sha }, owner, authority, false, {
     readerless: !locked.owner,
     hint,

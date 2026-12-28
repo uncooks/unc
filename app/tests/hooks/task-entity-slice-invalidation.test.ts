@@ -23,7 +23,16 @@ vi.mock("@/hooks/use-task-slice-freshness", () => ({
   useTaskSliceFreshness: resultQueries.freshness,
 }));
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { QueryClient, type InvalidateOptions } from "@tanstack/react-query";
+import {
+  QueryClient,
+  QueryObserver,
+  type InvalidateOptions,
+  type QueryKey,
+} from "@tanstack/react-query";
+import { createTRPCClient } from "@trpc/client";
+import superjson from "superjson";
+import { createAppTrpcLinks } from "@/lib/trpc-links";
+import type { AppRouter } from "@/server/trpc/router";
 import {
   invalidateTaskEntitySliceQueries,
   taskEntitySliceInvalidationTargets,
@@ -343,6 +352,356 @@ describe("task-slice-invalidation-coalescer", () => {
     await queued;
     await vi.advanceTimersByTimeAsync(2000);
     expect(invalidate).not.toHaveBeenCalled();
+  });
+
+  /** A mounted slice whose reads the test answers one by one. */
+  function mountedSlice(name = "agentSlice") {
+    const queryKey: QueryKey = [["task", name], { input: scope, type: "query" }];
+    const starts: number[] = [];
+    let open: PromiseWithResolvers<{ viewVersion?: number }> | undefined;
+    const observer = new QueryObserver(client, {
+      queryKey,
+      staleTime: Infinity,
+      queryFn: () => {
+        starts.push(Date.now());
+        open = Promise.withResolvers();
+        return open.promise;
+      },
+    });
+    const unsubscribe = observer.subscribe(() => undefined);
+    const settle = async (act: (read: PromiseWithResolvers<{ viewVersion?: number }>) => void) => {
+      if (!open) throw new Error(`no open read of ${name}`);
+      const read = open;
+      open = undefined;
+      act(read);
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    return {
+      queryKey,
+      starts,
+      unsubscribe,
+      /** Answers the open read after `duration` ms. */
+      answer: async (viewVersion: number | undefined, duration = 0) => {
+        await vi.advanceTimersByTimeAsync(duration);
+        await settle((read) => {
+          read.resolve(viewVersion === undefined ? {} : { viewVersion });
+        });
+      },
+      fail: async () => {
+        await settle((read) => {
+          read.reject(new Error("read failed"));
+        });
+      },
+      target: (atVersion?: number) => ({
+        key: name,
+        queryKey,
+        ...(atVersion === undefined ? {} : { atVersion }),
+        invalidate: (options: InvalidateOptions) =>
+          client.invalidateQueries({ queryKey, exact: true }, options),
+      }),
+    };
+  }
+
+  describe("version check", () => {
+    it("skips a slice whose last response has the wanted version, and reads one behind it", async () => {
+      const slice = mountedSlice();
+      await slice.answer(5);
+      await coalescerSettles(coalescer.enqueue(slice.target(5)));
+      expect(slice.starts).toHaveLength(1);
+      void coalescer.enqueue(slice.target(6));
+      await vi.advanceTimersByTimeAsync(250);
+      expect(slice.starts).toHaveLength(2);
+    });
+
+    it("accepts an older running read that returns the wanted version", async () => {
+      const slice = mountedSlice();
+      const queued = coalescer.enqueue(slice.target(5));
+      await vi.advanceTimersByTimeAsync(300);
+      await slice.answer(5);
+      await queued;
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(slice.starts).toHaveLength(1);
+    });
+
+    it("sends one follow-up when the older running read returns an earlier version", async () => {
+      const slice = mountedSlice();
+      void coalescer.enqueue(slice.target(5));
+      await vi.advanceTimersByTimeAsync(300);
+      void coalescer.enqueue(slice.target(6));
+      await vi.advanceTimersByTimeAsync(300);
+      await slice.answer(4);
+      expect(slice.starts).toHaveLength(2);
+      await slice.answer(6);
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(slice.starts).toHaveLength(2);
+    });
+
+    it("does not count a version written into the cache", async () => {
+      const slice = mountedSlice();
+      await slice.answer(5);
+      client.setQueryData(slice.queryKey, { viewVersion: 6 });
+      void coalescer.enqueue(slice.target(6));
+      await vi.advanceTimersByTimeAsync(250);
+      expect(slice.starts).toHaveLength(2);
+    });
+
+    it("reads an invalidated slice again even at the wanted version", async () => {
+      const slice = mountedSlice();
+      await slice.answer(5);
+      await client.invalidateQueries({ queryKey: slice.queryKey, refetchType: "none" });
+      void coalescer.enqueue(slice.target(5));
+      await vi.advanceTimersByTimeAsync(250);
+      expect(slice.starts).toHaveLength(2);
+    });
+
+    it.each(["first", "last"])(
+      "drops the version when the %s of two merged targets has none",
+      async (unversioned) => {
+        const slice = mountedSlice();
+        await slice.answer(5);
+        void coalescer.enqueue(slice.target(unversioned === "first" ? undefined : 5));
+        void coalescer.enqueue(slice.target(unversioned === "last" ? undefined : 5));
+        await vi.advanceTimersByTimeAsync(250);
+        expect(slice.starts).toHaveLength(2);
+      },
+    );
+  });
+
+  describe("pause after a slow read", () => {
+    it.each([
+      { duration: 751, pause: 751 },
+      { duration: 3000, pause: 3000 },
+      { duration: 20_000, pause: 5000 },
+    ])("waits $pause ms after a read of $duration ms", async ({ duration, pause }) => {
+      const slice = mountedSlice();
+      await slice.answer(5, duration);
+      void coalescer.enqueue(slice.target(6));
+      await vi.advanceTimersByTimeAsync(pause + 49);
+      expect(slice.starts).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(slice.starts).toHaveLength(2);
+    });
+
+    it("adds no wait after a read of 750 ms", async () => {
+      const slice = mountedSlice();
+      await slice.answer(5, 750);
+      void coalescer.enqueue(slice.target(6));
+      await vi.advanceTimersByTimeAsync(250);
+      expect(slice.starts).toHaveLength(2);
+    });
+
+    it("counts a failed read and ignores a canceled one", async () => {
+      const failed = mountedSlice("planSlice");
+      await vi.advanceTimersByTimeAsync(2000);
+      await failed.fail();
+      void coalescer.enqueue(failed.target(6));
+      const canceled = mountedSlice("todoSlice");
+      await vi.advanceTimersByTimeAsync(2000);
+      await client.cancelQueries({ queryKey: canceled.queryKey });
+      void coalescer.enqueue(canceled.target(6));
+      await vi.advanceTimersByTimeAsync(49);
+      expect(failed.starts).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(failed.starts).toHaveLength(2);
+      expect(canceled.starts).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(canceled.starts).toHaveLength(2);
+    });
+
+    it("merges two updates during one slow read into one follow-up", async () => {
+      const slice = mountedSlice();
+      void coalescer.enqueue(slice.target(6));
+      await vi.advanceTimersByTimeAsync(1000);
+      const second = coalescer.enqueue(slice.target(7));
+      await slice.answer(5, 1000);
+      await vi.advanceTimersByTimeAsync(2049);
+      expect(slice.starts).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(slice.starts).toHaveLength(2);
+      await slice.answer(7);
+      await second;
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(slice.starts).toHaveLength(2);
+    });
+
+    it("skips the pause for a slice nobody shows", async () => {
+      const slice = mountedSlice();
+      await slice.answer(5, 3000);
+      slice.unsubscribe();
+      void coalescer.enqueue(slice.target(6));
+      await vi.advanceTimersByTimeAsync(250);
+      expect(client.getQueryState(slice.queryKey)?.isInvalidated).toBe(true);
+      expect(slice.starts).toHaveLength(1);
+    });
+
+    it.each([
+      { apart: 30, together: true },
+      { apart: 200, together: false },
+    ])(
+      "releases pauses that end $apart ms apart, none early (one tick: $together)",
+      async ({ apart, together }) => {
+        const first = mountedSlice("artifactSlice");
+        const second = mountedSlice("resultSlice");
+        await first.answer(5, 1000);
+        const firstEnd = Date.now() + 1000;
+        await second.answer(5, apart / 2);
+        // Both the read and its pause are `apart / 2` longer.
+        const secondEnd = firstEnd + apart;
+        void coalescer.enqueue(first.target(6));
+        void coalescer.enqueue(second.target(6));
+        await vi.advanceTimersByTimeAsync(3000);
+        const [started, other] = [first.starts[1] ?? 0, second.starts[1] ?? 0];
+        expect(started).toBe(firstEnd + 50);
+        expect(other).toBeGreaterThanOrEqual(secondEnd);
+        expect(other).toBe(together ? started : secondEnd + 50);
+      },
+    );
+
+    it("releases waiters without reading on reset", async () => {
+      const slice = mountedSlice();
+      await slice.answer(5, 3000);
+      const queued = coalescer.enqueue(slice.target(6));
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(coalescer.isQueued(slice.queryKey)).toBe(true);
+      coalescer.reset();
+      await queued;
+      expect(coalescer.isQueued(slice.queryKey)).toBe(false);
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(slice.starts).toHaveLength(1);
+    });
+  });
+
+  it("starts an immediate target at once, together with a queued one of its key", async () => {
+    const slice = mountedSlice();
+    await slice.answer(5);
+    const queued = coalescer.enqueue(slice.target(6));
+    const immediate = coalescer.enqueue(slice.target(7), { immediate: true });
+    expect(slice.starts).toHaveLength(2);
+    await slice.answer(7);
+    await Promise.all([queued, immediate]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(slice.starts).toHaveLength(2);
+  });
+
+  async function coalescerSettles(queued: Promise<void>) {
+    await vi.advanceTimersByTimeAsync(250);
+    await queued;
+  }
+
+  describe("HTTP requests for one artifact and result update", () => {
+    interface HttpRequest {
+      at: number;
+      paths: string[];
+      respond: (viewVersion: number) => Promise<void>;
+    }
+
+    /** Both slices mounted over the real link chain, with every response held. */
+    function transport() {
+      const requests: HttpRequest[] = [];
+      const fetchImpl = ((input: RequestInfo | URL) => {
+        const url = new URL(input instanceof Request ? input.url : input.toString());
+        const paths = url.pathname.split("/trpc/")[1]?.split(",") ?? [];
+        const response = Promise.withResolvers<Response>();
+        requests.push({
+          at: Date.now(),
+          paths,
+          respond: async (viewVersion) => {
+            const body = { result: { data: superjson.serialize({ viewVersion }) } };
+            response.resolve(Response.json(paths.map(() => body)));
+            await turns();
+          },
+        });
+        return response.promise;
+      }) as typeof fetch;
+      const trpc = createTRPCClient<AppRouter>({
+        links: createAppTrpcLinks("http://test.local/api/trpc", fetchImpl, new Map()),
+      });
+      const mount = (name: "artifactSlice" | "resultSlice") => {
+        const queryKey = [["task", name], { input: scope, type: "query" }];
+        new QueryObserver<object>(client, {
+          queryKey,
+          staleTime: Infinity,
+          queryFn: () => trpc.task[name].query(scope),
+        }).subscribe(() => undefined);
+        return {
+          key: name,
+          queryKey,
+          atVersion: 6,
+          invalidate: (options: InvalidateOptions) =>
+            client.invalidateQueries({ queryKey, exact: true }, options),
+        };
+      };
+      const update = (targets: ReturnType<typeof mount>[]) => {
+        for (const target of targets) void coalescer.enqueue(target);
+      };
+      return { requests, mount, update };
+    }
+
+    /** Response parsing settles on the real event loop, which the fake clock leaves alone. */
+    async function turns() {
+      for (let turn = 0; turn < 10; turn += 1)
+        await new Promise<void>((resolve) => {
+          setImmediate(resolve);
+        });
+    }
+    async function advance(ms: number) {
+      await vi.advanceTimersByTimeAsync(ms);
+      await turns();
+    }
+    const both = ["task.artifactSlice", "task.resultSlice"];
+
+    it("sends one request right after the window when nothing holds the slices back", async () => {
+      const { requests, mount, update } = transport();
+      const targets = [mount("artifactSlice"), mount("resultSlice")];
+      await advance(1);
+      await requests[0]?.respond(5);
+      const updatedAt = Date.now();
+      update(targets);
+      await advance(1000);
+      expect(requests).toHaveLength(2);
+      expect(requests[1]?.paths.sort()).toEqual(both);
+      expect(requests[1]?.at).toBeLessThanOrEqual(updatedAt + 251);
+    });
+
+    it("sends one request after the pause when one slow request read both", async () => {
+      const { requests, mount, update } = transport();
+      const targets = [mount("artifactSlice"), mount("resultSlice")];
+      await advance(2000);
+      expect(requests).toHaveLength(1);
+      await requests[0]?.respond(5);
+      const endedAt = Date.now();
+      update(targets);
+      await advance(1990);
+      expect(requests).toHaveLength(1);
+      await advance(2000);
+      expect(requests).toHaveLength(2);
+      expect(requests[1]?.paths.sort()).toEqual(both);
+      expect(requests[1]?.at).toBeGreaterThanOrEqual(endedAt + 1999);
+    });
+
+    it("sends results at once while an older artifact read runs, and artifacts once after it", async () => {
+      const { requests, mount, update } = transport();
+      const result = mount("resultSlice");
+      await advance(1);
+      await requests[0]?.respond(5);
+      const artifacts = mount("artifactSlice");
+      await advance(1);
+      update([artifacts, result]);
+      await advance(300);
+      expect(requests.map((request) => request.paths)).toEqual([
+        ["task.resultSlice"],
+        ["task.artifactSlice"],
+        ["task.resultSlice"],
+      ]);
+      await requests[1]?.respond(5);
+      await advance(6000);
+      expect(requests.map((request) => request.paths)).toEqual([
+        ["task.resultSlice"],
+        ["task.artifactSlice"],
+        ["task.resultSlice"],
+        ["task.artifactSlice"],
+      ]);
+    });
   });
 });
 

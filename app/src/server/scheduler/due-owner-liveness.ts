@@ -1,5 +1,6 @@
 import { adoptedGitlabMrHostSql } from "@/server/engine/results/pinned-pr-key";
 import { liveCiAttemptForOpenTaskSql } from "@/server/integrations/forge/ci-attempt-liveness";
+import { loopHeadSql } from "@/server/integrations/forge/ci-loop-heads";
 import { sql, type SQL } from "drizzle-orm";
 
 /**
@@ -49,13 +50,17 @@ function forgeCiHeadOwnerLinksSql(): SQL {
             WHERE owner_t.id = owner_a.task_id LIMIT 1) = ANY(forge_ci_head_states.project_ids)`;
 }
 
-/** A shared head is closed only when every linked task is; an ownerless head (NULL) is not. */
+/**
+ * A shared head is closed only when every linked task is; an ownerless head (NULL) is not.
+ * A create loop still reads a commit whose tasks all closed, such as a fast-forwarded one.
+ */
 function forgeCiHeadOwnersClosedSql(): SQL<boolean> {
   return sql<boolean>`((SELECT bool_and(owner_ts.phase = 'closed') FROM (
       ${forgeCiHeadOwnerLinksSql()}
     ) owner_links
     CROSS JOIN LATERAL (SELECT ts.phase FROM task_states ts
-      WHERE ts.task_id = owner_links.task_id LIMIT 1) owner_ts) IS TRUE)`;
+      WHERE ts.task_id = owner_links.task_id LIMIT 1) owner_ts) IS TRUE
+    AND NOT ${loopHeadSql(sql`forge_ci_head_states`)})`;
 }
 
 /** Frozen request owners, independent of the current credential or runtime.

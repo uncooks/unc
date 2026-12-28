@@ -329,7 +329,7 @@ export async function admitFrozenForgeOccurrence(
   occurrence: NormalizedOccurrence,
   evidence: ForgeRoutingEvidence,
   liveCandidates: CandidateSnapshot[],
-): Promise<{ duplicate: boolean; conflict: boolean }> {
+): Promise<{ duplicate: boolean; conflict: boolean; deliveryId?: string }> {
   const { authority, routing } = forgeRoutingEvidenceSchema.parse(evidence);
   assertProjectCoverage(tx, occurrence.accountId, authority.anchor.projectId);
   const account = await assertAccountDeletionAuthorityHeld(tx, occurrence.accountId);
@@ -394,19 +394,22 @@ export async function admitFrozenForgeOccurrence(
   assertJsonbSafe(inbox.payload);
   assertJsonbSafe(inbox.envelope);
   await tx.insert(integrationInbox).values(inbox);
-  await tx.insert(integrationInboxDeliveries).values({
-    inboxId: inbox.id,
-    accountId: occurrence.accountId,
-    receiptId: receipt.id,
-    createProjectId: routing.createProjectId,
-    candidates: liveCandidates,
-    subjectKey: inbox.subjectKey,
-    routingTrace: routing.projectRefusal
-      ? [{ step: "project_selection", reason: routing.projectRefusal }]
-      : [],
-    dueAt: dbNow(),
-  });
-  return { duplicate: false, conflict: false };
+  const [delivery] = await tx
+    .insert(integrationInboxDeliveries)
+    .values({
+      inboxId: inbox.id,
+      accountId: occurrence.accountId,
+      receiptId: receipt.id,
+      createProjectId: routing.createProjectId,
+      candidates: liveCandidates,
+      subjectKey: inbox.subjectKey,
+      routingTrace: routing.projectRefusal
+        ? [{ step: "project_selection", reason: routing.projectRefusal }]
+        : [],
+      dueAt: dbNow(),
+    })
+    .returning();
+  return { duplicate: false, conflict: false, deliveryId: delivery?.id };
 }
 
 /** Source-specific delivery attempts and repository-wide semantic winners have different keys. */

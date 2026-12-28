@@ -12561,6 +12561,16 @@ describePostgres("account Git PAT authority races", () => {
           await expect(publish()).resolves.toEqual({ kind: "skip_goal_owner" });
           await expect(result()).resolves.toEqual({ kind: "defer_goal_owner" });
           await writer.query("update task_effects set state='succeeded' where id=$1", [goal]);
+          // A read refused before the send proves nothing: the Result keeps its turn.
+          const beforeBusyRead = frames;
+          await holder.query("begin");
+          try {
+            await holder.query("select id from runtimes where id=$1 for update", [runtimeId]);
+            await expect(result()).rejects.toMatchObject({ name: "UnsentDispatchContentionError" });
+          } finally {
+            await holder.query("rollback");
+          }
+          expect(frames).toBe(beforeBusyRead);
           expect(await result()).toMatchObject({ kind: "ready", operationId: rows[0]?.id });
           expect(await journal()).toEqual(rows);
           expect(posts).toBe(1);

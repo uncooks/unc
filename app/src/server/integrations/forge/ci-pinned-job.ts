@@ -64,8 +64,10 @@ import {
   pinnedMrs,
   pinnedRequests,
   lockedCiOwners,
+  type LoopCiReader,
   type PinnedOwner,
 } from "./ci-pinned-owners";
+import { settledCiHead, terminalCiInventory } from "./ci-loop-heads";
 import { settlePinnedCi, type PinnedCiReceiptWriter } from "./ci-pinned-settle";
 import {
   CI_PENDING_STALL_MS,
@@ -84,6 +86,35 @@ export interface Claim {
   reader: PinnedOwner["pin"];
   fence: CiReadFence;
   owners: PinnedOwner[];
+  /** Readers of a commit no live task owns. Empty whenever a live task owns it. */
+  loopReaders: LoopCiReader[];
+}
+
+type Participants = Pick<Claim, "owners" | "loopReaders"> & {
+  liveWitness: boolean;
+  loopWitness: boolean;
+};
+
+/** A later webhook can be lost, so a covered commit of a live task is read again. */
+const OWNED_SAFETY_READ_MS = 30_000;
+/** GitHub can list a new run after its hook. Reads of a covered commit no live
+ * task owns wait at least this long, then as long as the demand is old. */
+const LOOP_FOLLOW_UP_MIN_MS = 30_000;
+/** The last such read falls within this time of the latest demand. */
+const LOOP_FOLLOW_UP_WINDOW_MS = 10 * 60_000;
+
+function loopFollowUpEnd(row: ForgeCiHeadState): number {
+  return row.updatedAt.getTime() + LOOP_FOLLOW_UP_WINDOW_MS;
+}
+
+/** When to read a covered commit again without a new webhook. */
+function safetyRead({ row, owners }: Claim, scheduled: boolean, now: Date): Date | null {
+  if (owners.length) return scheduled ? new Date(now.getTime() + OWNED_SAFETY_READ_MS) : null;
+  // GitLab demand already waits for the pipeline its signed webhook names.
+  if (row.provider !== "github") return null;
+  const age = now.getTime() - row.updatedAt.getTime();
+  const next = now.getTime() + Math.max(LOOP_FOLLOW_UP_MIN_MS, age);
+  return next <= loopFollowUpEnd(row) ? new Date(next) : null;
 }
 
 export const placementKey = (account: string) => "pinned-ci-placement:" + account;
@@ -117,10 +148,10 @@ export function ciOperations(owners: PinnedOwner[]) {
 export async function readerFor(
   tx: Tx,
   row: ForgeCiHeadState,
-  owners: PinnedOwner[],
+  readers: Pick<PinnedOwner, "pin">[],
   operations: string[],
 ) {
-  const pins = new Map(owners.map((o) => [o.pin.remoteId, o.pin]));
+  const pins = new Map(readers.map((o) => [o.pin.remoteId, o.pin]));
   const preferred = [...pins.values()].sort(
     (a, b) => Number(b.projectId === row.projectIds[0]) - Number(a.projectId === row.projectIds[0]),
   );
@@ -150,13 +181,19 @@ async function preflight(tx: Tx, id: string, mode: Preflight, now?: Date): Promi
   const [sample] = await tx.select().from(heads).where(eq(heads.id, id));
   if (!sample) return null;
   await lockProjectCoverage(tx, sample.accountId, []);
-  const { owners, liveWitness } = await lockedCiOwners(tx, sample);
+  const { owners, liveWitness, loopReaders, loopWitnesses } = await lockedCiOwners(tx, sample);
   const retained =
     sample.provider === "gitlab" && !liveWitness
       ? (await lockedCiOwners(tx, sample, "retain")).liveWitness
       : false;
   const publish = await lockPinnedCiProjection(tx, [sample]);
-  const result = await schedule(tx, sample, owners, liveWitness || retained, mode, now);
+  const participants = {
+    owners,
+    liveWitness: liveWitness || retained,
+    loopReaders: retained ? [] : loopReaders,
+    loopWitness: !retained && loopWitnesses.length > 0,
+  };
+  const result = await schedule(tx, sample, participants, mode, now);
   await publish();
   return result;
 }
@@ -164,11 +201,11 @@ async function preflight(tx: Tx, id: string, mode: Preflight, now?: Date): Promi
 async function schedule(
   tx: Tx,
   sample: ForgeCiHeadState,
-  owners: PinnedOwner[],
-  liveWitness: boolean,
+  { owners, liveWitness, loopReaders, loopWitness }: Participants,
   mode: Preflight,
   now?: Date,
-) {
+): Promise<Claim | null> {
+  const readers = owners.length ? owners : loopReaders;
   const rearmOnly = mode !== "claim" && mode !== "scheduled";
   const { id } = sample;
   const [row] = await tx
@@ -191,11 +228,7 @@ async function schedule(
   // A covered sibling can leave a terminal aggregate while another MR is
   // stalled. No automatic rearm may bypass the stop; fresh demand sets dueAt.
   const obsoleteClock = coveredScalarClock(row);
-  const terminalInventory =
-    row.inventoryStatus === "passed" ||
-    row.inventoryStatus === "failed" ||
-    row.inventoryStatus === "cancelled" ||
-    row.inventoryStatus === "empty";
+  const terminalInventory = terminalCiInventory(row.inventoryStatus);
   const stopped =
     row.pendingFingerprint === "missing_commit" ||
     (!obsoleteClock &&
@@ -219,6 +252,8 @@ async function schedule(
     !blocked &&
     !row.retryGaveUpAt &&
     !stopped &&
+    // A settled commit no live task owns waits for its next webhook.
+    (liveWitness || !settledCiHead(row)) &&
     (row.demandRevision !== row.coveredDemandRevision || row.inventoryStatus !== null);
   const outstanding =
     restored ||
@@ -256,13 +291,11 @@ async function schedule(
       ));
   if (!row.dueAt && !row.claimToken && !blocked && !row.runtimeUnplaceableSince && !outstanding)
     return null;
-  if (!owners.length && liveWitness) {
-    if (!row.claimToken && (mode === "access" || (row.runtimeUnplaceableSince && row.dueAt)))
-      await update(tx, id, { dueAt: null, eligibleCheckedAt: null });
-    else if (row.eligibleCheckedAt) await update(tx, id, { eligibleCheckedAt: null });
-    return null;
-  }
-  if (!liveWitness) {
+  // A follow-up read can wait for a sleeping runtime longer than it is useful.
+  // One that failed is still finished.
+  const lapsed =
+    settledCiHead(row) && !row.retryFirstFailedAt && at.getTime() > loopFollowUpEnd(row);
+  if (!liveWitness && (!loopWitness || lapsed)) {
     if (restarting() && mode !== "scheduled" && mode !== "offline") return null;
     await update(tx, id, {
       dueAt: null,
@@ -271,6 +304,12 @@ async function schedule(
       claimUntil: null,
       claimToken: null,
     });
+    return null;
+  }
+  if (!readers.length && (liveWitness || loopWitness)) {
+    if (!row.claimToken && (mode === "access" || (row.runtimeUnplaceableSince && row.dueAt)))
+      await update(tx, id, { dueAt: null, eligibleCheckedAt: null });
+    else if (row.eligibleCheckedAt) await update(tx, id, { eligibleCheckedAt: null });
     return null;
   }
   const pending = await tx
@@ -286,7 +325,7 @@ async function schedule(
     .limit(1);
   if (pending.length) return null;
   const operations = ciOperations(owners);
-  const selected = await readerFor(tx, row, owners, operations);
+  const selected = await readerFor(tx, row, readers, operations);
   if (!selected) return null;
   const reader = selected.pin;
   const authority = ciReaderAuthority(reader);
@@ -372,7 +411,14 @@ async function schedule(
     extraPredicate: eq(heads.id, id),
   });
   return claimed
-    ? { row: claimed, due: row.dueAt ?? at, reader, owners, fence: ciReadFence(claimed, owners) }
+    ? {
+        row: claimed,
+        due: row.dueAt ?? at,
+        reader,
+        owners,
+        loopReaders,
+        fence: ciReadFence(claimed, owners, loopReaders),
+      }
     : null;
 }
 
@@ -396,7 +442,12 @@ async function waitForRuntime(db: AppDb, claim: Claim): Promise<DueWorkOutcome> 
 // A null deadline alone doesn't distinguish a committed verdict from a stopped safety poll.
 const coveredReads = new WeakMap<DueWorkOutcome, Claim>();
 
-function bindCiClaim({ row, owners, fence }: Claim, phase: "reader" | "resume") {
+function readerProjects({ owners, loopReaders }: Claim) {
+  return [...owners, ...loopReaders].map((o) => o.pin.projectId);
+}
+
+function bindCiClaim(claim: Claim, phase: "reader" | "resume") {
+  const { row, fence } = claim;
   bindClaim(async (tx) => {
     const [live] = await tx
       .select({ id: heads.id })
@@ -413,11 +464,7 @@ function bindCiClaim({ row, owners, fence }: Claim, phase: "reader" | "resume") 
     if (!live) throw new RetiredOwner();
     // Resumed completion locks projects during release or participant validation.
     // A surviving reader can own fresh demand after another project retires.
-    await lockLiveProjects(
-      tx,
-      row.accountId,
-      phase === "reader" ? owners.map((o) => o.pin.projectId) : [],
-    );
+    await lockLiveProjects(tx, row.accountId, phase === "reader" ? readerProjects(claim) : []);
   });
 }
 
@@ -451,16 +498,16 @@ async function run(
           const result = await settlePinnedCi(db, claim, read, client, write);
           read.retry?.();
           settlement.covered = result.covered;
-          // A covered poll still needs the safety read when a later webhook is lost.
           if (
-            scheduled &&
             result.covered &&
             !("retryable" in result.next) &&
             result.next.next === null &&
             read.inventory.status === "ok"
-          ) {
-            return { ...result.next, next: new Date(+(await dueWorkTime(db)) + 30000) };
-          }
+          )
+            return {
+              ...result.next,
+              next: safetyRead(claim, scheduled, await dueWorkTime(db)),
+            };
           return result.next;
         } catch (error) {
           if (error instanceof Error && isRuntimeAbsentError(error))
@@ -487,7 +534,7 @@ async function run(
 }
 
 async function releaseCoveredRead(tx: Tx, claim: Claim, outcome: DueWorkOutcome) {
-  const { row, fence, owners } = claim;
+  const { row, fence } = claim;
   if (
     coveredReads.get(outcome) !== claim ||
     "retryable" in outcome ||
@@ -505,11 +552,7 @@ async function releaseCoveredRead(tx: Tx, claim: Claim, outcome: DueWorkOutcome)
     return false;
 
   try {
-    await lockLiveProjects(
-      tx,
-      row.accountId,
-      owners.map((o) => o.pin.projectId),
-    );
+    await lockLiveProjects(tx, row.accountId, readerProjects(claim));
     // oxlint-disable-next-line unc/no-swallowed-tx-catch -- RetiredOwner signals a missing live project after a successful query. All SQL errors propagate.
   } catch (error) {
     if (!(error instanceof RetiredOwner)) throw error;
@@ -558,11 +601,11 @@ async function releaseUnsettled(
   const sampled = current.demandRevision === participants.sample.demandRevision;
   let dueAt: Date | null | undefined;
   if (sampled) {
-    if (!participants.owners.length) dueAt = null;
+    if (!participants.readers.length) dueAt = null;
     else if (!current.dueAt && !current.runtimeUnplaceableSince) dueAt = due;
   }
   await update(tx, current.id, { claimToken: null, claimUntil: null, dueAt });
-  if (sampled && participants.owners.length) await finishPark(tx, current);
+  if (sampled && participants.readers.length) await finishPark(tx, current);
 }
 
 async function complete(
@@ -578,7 +621,7 @@ async function complete(
   // outcome. On authority loss, discard accounting and keep committed inventory and verdicts.
   const participants = await lockCiReadParticipants(tx, reader, fence, phase);
   if (!participants) return false;
-  const readerless = !participants.owners.length;
+  const readerless = !participants.readers.length;
   if (!participants.reader)
     outcome = { next: readerless ? null : await dueWorkTime(tx), preserveRetry: true };
   const publish = await lockPinnedCiProjection(tx, [participants.sample]);

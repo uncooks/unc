@@ -9,8 +9,9 @@ import {
 } from "@/lib/task-slice-freshness";
 import { resetClientCacheGeneration } from "@/lib/client-cache/generation";
 import {
-  TaskSliceInvalidationCoalescer,
+  SLICE_INVALIDATION_DEBOUNCE_MS,
   getTaskSliceInvalidationCoalescer,
+  sliceTargetKey,
 } from "@/lib/task-slice-invalidation-coalescer";
 import { healTaskEntity, reconcileTaskEntityFrame } from "@/lib/task-entity-frame-reconcile";
 import {
@@ -23,6 +24,14 @@ import { taskEntityFixture as entity, taskSnapshotEnvelope } from "../helpers/ta
 const scope = { projectId: "p-1", taskId: "task" };
 const listKey = [["task", "list"], { input: { projectId: "p-1" }, type: "query" }];
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+/** Fakes the clock the refetch coalescer runs on; `flush` stays real. */
+const fakeClock = () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+};
+const advance = async (ms: number) => {
+  await vi.advanceTimersByTimeAsync(ms);
+  await flush();
+};
 let client: QueryClient;
 let cache: TaskEntityCache;
 let controller: TaskSliceFreshnessController;
@@ -55,8 +64,10 @@ beforeEach(() => {
   controller = getTaskSliceFreshness(client, cache, { fetchEntity });
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   controller.stop();
+  getTaskSliceInvalidationCoalescer(client).stop();
   for (const stop of cleanups.reverse()) stop();
   client.clear();
 });
@@ -129,7 +140,8 @@ describe("task slice freshness", () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
-  it("revokes and refetches cached v1 plans when boot list reconciliation installs v2 after snapshot confirms v1", async () => {
+  it("revokes cached v1 plans at once and refetches them after the window when boot list reconciliation installs v2", async () => {
+    fakeClock();
     const plan = mount("task.planSlice", 1, 2);
     const snapshot = mount("task.snapshot");
     await flush();
@@ -141,6 +153,8 @@ describe("task slice freshness", () => {
     controller.confirmProject(scope.projectId);
     expect(controller.isConfirmed(scope, "task.planSlice")).toBe(false);
     await flush();
+    expect(plan).not.toHaveBeenCalled();
+    await advance(SLICE_INVALIDATION_DEBOUNCE_MS);
     expect(plan).toHaveBeenCalledTimes(1);
     expect(client.getQueryData(taskDetailQueryKey(scope, "task.planSlice"))).toEqual({
       viewVersion: 2,
@@ -149,6 +163,7 @@ describe("task slice freshness", () => {
   });
 
   it("keeps the entity-materialized snapshot confirmed through an entity advance without a frame", async () => {
+    fakeClock();
     const plan = mount("task.planSlice", 1, 2);
     const snapshot = mount("task.snapshot");
     await flush();
@@ -156,17 +171,17 @@ describe("task slice freshness", () => {
     cache.hydrateQuery(listKey, [entity("task", { version: 2 })]);
     controller.confirmProject(scope.projectId);
     await flush();
-    await flush();
+    await advance(SLICE_INVALIDATION_DEBOUNCE_MS);
     expect(plan).toHaveBeenCalledTimes(1);
     expect(snapshot).toHaveBeenCalledTimes(1);
     expect(controller.isConfirmed(scope, "task.snapshot")).toBe(true);
     expect(controller.isConfirmed(scope, "task.planSlice")).toBe(true);
   });
 
-  it("lets a heal's behind-slice refetch satisfy its coalesced slice invalidation", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
-    const coalescer = new TaskSliceInvalidationCoalescer(client);
-    try {
+  it("reads a slice once for a heal and the version advance that heal installs", async () => {
+    fakeClock();
+    const coalescer = getTaskSliceInvalidationCoalescer(client);
+    {
       const queryKey = taskDetailQueryKey(scope, "task.planSlice");
       client.setQueryData(queryKey, data("task.planSlice", 1));
       let release: (() => void) | undefined;
@@ -200,7 +215,11 @@ describe("task slice freshness", () => {
           invalidateActions: () => undefined,
           invalidateSlice: (_scope, slice) =>
             slice === "plans"
-              ? coalescer.enqueue({ key: "plans", queryKey, invalidate: invalidations })
+              ? coalescer.enqueue({
+                  key: sliceTargetKey("task.planSlice", scope),
+                  queryKey,
+                  invalidate: invalidations,
+                })
               : undefined,
           invalidateChildren: () => undefined,
           invalidateDoneReads: () => undefined,
@@ -216,21 +235,155 @@ describe("task slice freshness", () => {
         },
       );
       await heal;
-      await flush();
-      // The entity read advanced the version before the debounce: the
-      // controller's behind refetch is the one request.
+      await advance(SLICE_INVALIDATION_DEBOUNCE_MS);
       expect(plan).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(300);
-      expect(invalidations).not.toHaveBeenCalled();
       release?.();
-      await flush();
-      await vi.advanceTimersByTimeAsync(1000);
-      expect(invalidations).not.toHaveBeenCalled();
+      await advance(1000);
       expect(plan).toHaveBeenCalledTimes(1);
-    } finally {
-      coalescer.stop();
-      vi.useRealTimers();
+      expect(controller.isConfirmed(scope, "task.planSlice")).toBe(true);
     }
+  });
+
+  /** A mounted plan slice whose reads the test answers one by one. */
+  function heldPlan() {
+    const opens: ((version: number) => void)[] = [];
+    const read = vi.fn(
+      () =>
+        new Promise<{ viewVersion: number }>((resolve) => {
+          opens.push((viewVersion) => {
+            resolve({ viewVersion });
+          });
+        }),
+    );
+    cleanups.push(
+      new QueryObserver(client, {
+        queryKey: taskDetailQueryKey(scope, "task.planSlice"),
+        queryFn: read,
+        staleTime: Infinity,
+      }).subscribe(vi.fn()),
+    );
+    controller.watch(scope, ["task.planSlice"]);
+    const answer = async (version: number) => {
+      opens.shift()?.(version);
+      await flush();
+    };
+    return { read, answer };
+  }
+  const moveCard = (version: number) => {
+    cache.hydrateEntity(scope.taskId, entity("task", { version }));
+  };
+
+  it("sends one follow-up for several card updates during one read", async () => {
+    fakeClock();
+    const plan = heldPlan();
+    await advance(0);
+    controller.confirmTask(scope);
+    await plan.answer(1);
+    moveCard(2);
+    await advance(SLICE_INVALIDATION_DEBOUNCE_MS);
+    expect(plan.read).toHaveBeenCalledTimes(2);
+    for (const version of [3, 4, 5]) {
+      moveCard(version);
+      await advance(100);
+    }
+    await advance(200);
+    expect(plan.read).toHaveBeenCalledTimes(2);
+    await plan.answer(2);
+    expect(plan.read).toHaveBeenCalledTimes(3);
+    await plan.answer(5);
+    await advance(6000);
+    expect(plan.read).toHaveBeenCalledTimes(3);
+    expect(controller.isConfirmed(scope, "task.planSlice")).toBe(true);
+  });
+
+  it("spaces the retries of a slow cold read that keeps returning behind, three at most", async () => {
+    fakeClock();
+    cache.hydrateQuery(listKey, [entity("task", { version: 5 })]);
+    const plan = heldPlan();
+    controller.confirmTask(scope);
+    for (let reads = 1; reads <= 4; reads += 1) {
+      expect(plan.read).toHaveBeenCalledTimes(reads);
+      await advance(1000);
+      await plan.answer(1);
+      await advance(1049);
+      expect(plan.read).toHaveBeenCalledTimes(reads);
+      await advance(1);
+    }
+    expect(plan.read).toHaveBeenCalledTimes(4);
+  });
+
+  it("retries a fast cold read that returns behind without waiting", async () => {
+    fakeClock();
+    cache.hydrateQuery(listKey, [entity("task", { version: 5 })]);
+    const plan = heldPlan();
+    controller.confirmTask(scope);
+    await flush();
+    await plan.answer(1);
+    expect(plan.read).toHaveBeenCalledTimes(2);
+    await plan.answer(5);
+    expect(controller.isConfirmed(scope, "task.planSlice")).toBe(true);
+  });
+
+  describe("a socket replay's task version", () => {
+    it.each([
+      ["above", 2, 1],
+      ["equal to", 1, 0],
+      ["below", 0, 0],
+    ])("heals only when it is above the confirmed entity: %s", (_name, version, heals) => {
+      controller.confirmTask(scope);
+      const heal = vi.fn();
+      controller.reachVersion(scope, version, heal);
+      expect(heal).toHaveBeenCalledTimes(heals);
+      controller.confirmTask(scope);
+      expect(heal).toHaveBeenCalledTimes(heals);
+    });
+
+    it.each([
+      ["not loaded", "new enough", 2, 0],
+      ["not loaded", "older", 1, 1],
+      ["restored from the browser cache", "new enough", 2, 0],
+      ["restored from the browser cache", "older", 1, 1],
+    ])(
+      "is compared with the first read while the entity is %s: %s",
+      async (entityState, _answer, read, heals) => {
+        if (entityState === "not loaded") {
+          client.removeQueries({ queryKey: listKey, exact: true });
+          cache.hydrateEntity(scope.taskId, null);
+        }
+        const answer = Promise.withResolvers<ReturnType<typeof data>>();
+        cleanups.push(
+          new QueryObserver(client, {
+            queryKey: taskDetailQueryKey(scope, "task.snapshot"),
+            queryFn: () => answer.promise,
+            staleTime: Infinity,
+          }).subscribe(vi.fn()),
+        );
+        controller.watch(scope, ["task.snapshot"]);
+        const heal = vi.fn();
+        controller.reachVersion(scope, 2, heal);
+        await flush();
+        expect(heal).not.toHaveBeenCalled();
+        answer.resolve(data("task.snapshot", read));
+        await flush();
+        expect(controller.isEntityConfirmed(scope)).toBe(true);
+        expect(heal).toHaveBeenCalledTimes(heals);
+      },
+    );
+
+    it("waits for a heal already requested for the task", async () => {
+      controller.confirmTask(scope);
+      const first = Promise.withResolvers<undefined>();
+      void controller.trackHeal(scope, first.promise.then());
+      const read = controller.trackHealRead(scope, Promise.resolve(entity("task", { version: 2 })));
+      const heal = vi.fn();
+      controller.reachVersion(scope, 2, heal);
+      cache.hydrateEntity(scope.taskId, await read);
+      controller.confirmTask(scope);
+      controller.healApplied(scope);
+      first.resolve(undefined);
+      await flush();
+      expect(heal).not.toHaveBeenCalled();
+    });
   });
 
   it("keeps plan/todo/action latches and send inputs confirmed through a usage-only frame", async () => {

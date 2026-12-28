@@ -25,6 +25,7 @@ vi.mock("@/components/providers", async (importOriginal) => {
       },
       search: actual.trpc.search,
       project: { managerHome: actual.trpc.project.managerHome, get: { useQuery: projectQuery } },
+      memory: { descriptionsBySeqs: actual.trpc.memory.descriptionsBySeqs },
       member: { list: { useQuery: memberQuery } },
     },
   };

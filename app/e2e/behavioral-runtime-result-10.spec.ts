@@ -298,6 +298,10 @@ test("RES-10 CI fails on a parked review", async ({ page }, info) => {
           expect((await state.results()).currentResult?.attempts[0]?.state).toBe(
             "changes_requested",
           );
+          // The server commits the end of the handoff before its frame reaches the page.
+          await expect(
+            page.getByTestId("pr-row").getByTestId("pr-ci-dot").getByRole("img"),
+          ).not.toHaveAccessibleName(HANDOFF, { timeout: 20_000 });
           const frames = await recordedDots(page);
           const handingOff = (frame: DotFrame) =>
             frame.prLabel !== null && HANDOFF.test(frame.prLabel);
