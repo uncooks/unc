@@ -1,9 +1,9 @@
 {
   "version": "8",
   "dialect": "postgres",
-  "id": "f87f7419-8a0d-42b6-945d-4cc4edce0fef",
+  "id": "e19781c9-d2d4-413c-8737-dbf2f7a92fb2",
   "prevIds": [
-    "6f965752-d901-4b6d-9047-ea79d74576b7"
+    "dbf8b2d1-fe79-44be-8e32-5862ae5f53f2"
   ],
   "ddl": [
     {
@@ -50583,11 +50583,39 @@
         }
       ],
       "isUnique": false,
-      "where": "\"task_id\" IS NULL",
+      "where": "\"task_id\" IS NULL AND (\"access_target\"#>>'{frozen,mode}') IS DISTINCT FROM 'pinned_machine'",
       "with": "",
       "method": "btree",
       "concurrently": false,
-      "name": "integration_inbox_taskless_expiry_idx",
+      "name": "integration_inbox_expirable_idx",
+      "entityType": "indexes",
+      "schema": "public",
+      "table": "integration_inbox"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        {
+          "value": "created_at",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        },
+        {
+          "value": "id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": false,
+      "where": "\"task_id\" IS NULL AND \"access_target\"#>>'{frozen,mode}' = 'pinned_machine'",
+      "with": "",
+      "method": "btree",
+      "concurrently": false,
+      "name": "integration_inbox_retained_idx",
       "entityType": "indexes",
       "schema": "public",
       "table": "integration_inbox"
