@@ -16,6 +16,7 @@ import {
   projectHookReconciles,
   users,
 } from "@/server/db/schema";
+import { RowLockBusyError } from "@/server/db/row-lock-busy";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { GitProviderError, GitProviderRateLimitedError } from "@/server/git/errors";
 import { readProjectRemote } from "@/server/git/project-remotes";
@@ -910,6 +911,54 @@ describe("remote hook registration", () => {
     expect(send.mock.calls.every(([call]) => call.operation.type === "registerWebhook")).toBe(true);
     expect(await installed(first)).toMatchObject({ webhookId: "10" });
   });
+
+  it.each([
+    { provider: "github", cause: undefined },
+    { provider: "gitlab", cause: undefined },
+    { provider: "github", cause: new RowLockBusyError("projects") },
+    { provider: "gitlab", cause: new RowLockBusyError("projects") },
+  ] as const)(
+    "never repeats a $provider create without a confirmed answer (cause: $cause.name)",
+    async ({ provider, cause }) => {
+      const first = repo("one", provider);
+      await attach(first);
+      vi.mocked(requireRemoteSelection).mockResolvedValue({
+        anchor: must(prepared.get(first.remoteId)).anchor,
+        candidate: null,
+        envelope: null,
+        nowMs: Date.now(),
+      });
+      const reconcile = createRemoteHookReconcileJob(db, {
+        registration,
+        cleanup: remoteHookCleanup,
+      });
+      send.mockRejectedValueOnce(
+        new GitProviderError("Outcome is unconfirmed", null, "ambiguous", { cause }),
+      );
+      await db.transaction((tx) => armRemoteHookReconcile(tx, first));
+      const item = must((await reconcile.claim(db, { limit: 1 }))[0]);
+      const outcome = await reconcile.run(item);
+      // Only a GitLab marker can find the hook later. A lost GitHub create waits for a person.
+      expect(outcome).toEqual(
+        provider === "gitlab" ? { retryable: "remote_hook_reconcile_failed" } : { next: null },
+      );
+      await reconcile.complete(item, outcome);
+      expect(await db.select().from(projectWebhookRegistrations)).toMatchObject([
+        { state: "unknown", webhookId: null },
+      ]);
+      const [demand] = await db.select().from(projectHookReconciles);
+      expect(demand).toMatchObject(
+        provider === "gitlab"
+          ? {
+              claimToken: null,
+              retryAttempts: 1,
+              retryLastError: "remote_hook_reconcile_failed",
+            }
+          : { claimToken: null, dueAt: null, retryAttempts: 0 },
+      );
+      expect(send).toHaveBeenCalledOnce();
+    },
+  );
 
   it("recovers only an owned GitLab marker before allowing another create", async () => {
     const first = repo("one", "gitlab");

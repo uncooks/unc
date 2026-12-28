@@ -8498,7 +8498,7 @@ describe("forge seed loops and PAT catalog exposure", () => {
       attempted: 1,
       failed: 0,
     });
-    expect(observed.queries).toHaveLength(271);
+    expect(observed.queries).toHaveLength(272);
     expect(
       observed.queries.filter(
         (q) => q.sql.includes("for no key update nowait") && q.sql.includes('from "project_loops"'),

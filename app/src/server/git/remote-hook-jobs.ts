@@ -5,7 +5,6 @@ import { hookEndpoint } from "./legacy-authority";
 import { and, asc, eq, gt, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
-import { describeDbError } from "@/server/db/error";
 import { effectiveDueAtSql } from "@/server/db/effective-due";
 import { withoutJit } from "@/server/db/jit";
 import {
@@ -19,6 +18,7 @@ import {
 } from "@/server/db/schema";
 import { timestamptzArg } from "@/server/db/clock-arg";
 import { dbNow } from "@/server/db/sql-clock";
+import { limitLockWaits } from "@/server/runtime/authority-gate";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { Tx } from "@/server/task-state/tx";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
@@ -49,7 +49,7 @@ import {
 } from "./remote-hook-cleanup";
 import { CoverageChangedError } from "./coverage-changed-error";
 import { isRuntimeAbsentError, RuntimeRequiredError } from "./runtime-required";
-import { lockRemoteCoverage, requireRemoteSelection, type RemoteRef } from "./remote-connection";
+import { lockProjectCoverage, requireRemoteSelection, type RemoteRef } from "./remote-connection";
 import type {
   RemoteHookCleanupApi,
   RemoteHookCleanupTarget,
@@ -59,6 +59,8 @@ import type {
 } from "./remote-hook-contracts";
 import {
   gateRemoteHookFailure,
+  isHookContention,
+  type HookWorkOutcome,
   remoteHookFailureBlocked,
   remoteHookFailureScope,
   settleRemoteHookFailure,
@@ -125,7 +127,12 @@ function refPredicate(ref: RemoteRef) {
   );
 }
 
-async function liveRemote(tx: Tx, ref: RemoteRef, lock: "share" | "no key update" = "share") {
+/** Deliveries share the project with this work. Hook and identity changes exclude it on the remote. */
+async function liveRemote(
+  tx: Tx,
+  ref: RemoteRef,
+  lock: "share" | "no key update" = "no key update",
+) {
   // Retirement/default writers take the project before the remote.
   const [project] = await tx
     .select({ id: projects.id })
@@ -137,9 +144,9 @@ async function liveRemote(tx: Tx, ref: RemoteRef, lock: "share" | "no key update
         isNull(projects.canvasDeletionStartedAt),
       ),
     )
-    .for(lock);
+    .for("share");
   if (!project) return null;
-  const [remote] = await tx.select().from(remotes).where(refPredicate(ref)).for("no key update");
+  const [remote] = await tx.select().from(remotes).where(refPredicate(ref)).for(lock);
   return remote ?? null;
 }
 
@@ -801,12 +808,13 @@ async function prepareReconcile(
     );
   if (!snapshot) return null;
   return db.transaction(async (tx) => {
-    await lockRemoteCoverage(tx, snapshot.accountId);
-    const remote = await liveRemote(
-      tx,
-      { ...snapshot, projectId: row.projectId, remoteId: row.remoteId },
-      "no key update",
-    );
+    await limitLockWaits(tx);
+    await lockProjectCoverage(tx, snapshot.accountId, [row.projectId]);
+    const remote = await liveRemote(tx, {
+      ...snapshot,
+      projectId: row.projectId,
+      remoteId: row.remoteId,
+    });
     const target = remote && targetOf(remote);
     if (!remote || !target) return null;
     const [current] = await tx
@@ -843,12 +851,14 @@ async function prepareReconcile(
   });
 }
 
-function wait(now: Date, notBefore: Date | null = null): DueWorkOutcome {
+function wait(now: Date, notBefore: Date | null = null) {
   return {
     next: new Date(Math.max(now.getTime() + WAIT_MS, notBefore?.getTime() ?? 0)),
     preserveRetry: true,
   };
 }
+
+const contentionWait = (now: Date) => ({ ...wait(now), contention: true as const });
 
 function isPending(error: Error): error is Error & { notBefore: Date | null } {
   return (
@@ -888,9 +898,10 @@ async function failureOutcome(
   db: AppDb,
   item: ClaimItem<Reconcile>,
   error: Error,
-): Promise<DueWorkOutcome> {
+): Promise<HookWorkOutcome> {
   const { row, now } = item;
   if (isPending(error)) return wait(now, error.notBefore);
+  if (isHookContention(error)) return contentionWait(now);
   if (isRuntimeAbsentError(error)) {
     const external = externalFailureFromError(error);
     if (!external) return wait(now);
@@ -920,7 +931,7 @@ async function runReconcile(
   item: ClaimItem<Reconcile>,
   registration: RemoteHookJobsRegistration,
   cleanup: RemoteHookCleanupApi,
-): Promise<DueWorkOutcome> {
+): Promise<HookWorkOutcome> {
   const { row, now, expired } = item;
   if (expired) return { retryable: "lease_expired" };
   if (
@@ -960,12 +971,38 @@ async function runReconcile(
   }
 }
 
-async function completeReconcile(
+async function completeReconcile(db: AppDb, item: ClaimItem<Reconcile>, outcome: HookWorkOutcome) {
+  if (!outcome.contention) {
+    try {
+      await settleReconcile(db, item, outcome);
+      return;
+    } catch (error) {
+      if (!(error instanceof Error) || !isHookContention(error)) throw error;
+    }
+  }
+  // Repeating the pass is safe: a registered hook leaves it nothing to do.
+  const { row, now } = item;
+  const { next } = contentionWait(now);
+  await db
+    .update(reconciles)
+    .set({
+      claimToken: null,
+      claimUntil: null,
+      // A demand that arrived during the pass already set its own due time.
+      dueAt: sql`CASE WHEN ${reconciles.demandGeneration} = ${row.demandGeneration}
+        THEN ${next}::timestamptz ELSE ${reconciles.dueAt} END`,
+      updatedAt: dbNow(),
+    })
+    .where(liveClaim(row, now));
+}
+
+async function settleReconcile(
   db: AppDb,
   { row, now }: ClaimItem<Reconcile>,
   outcome: DueWorkOutcome,
 ) {
   await db.transaction(async (tx) => {
+    await limitLockWaits(tx);
     const [snapshot] = await tx
       .select({ accountId: remotes.accountId })
       .from(remotes)
@@ -977,7 +1014,11 @@ async function completeReconcile(
       .where(and(eq(accounts.id, snapshot.accountId), isNull(accounts.deletionStartedAt)))
       .for("share");
     const remote = account
-      ? await liveRemote(tx, { ...snapshot, projectId: row.projectId, remoteId: row.remoteId })
+      ? await liveRemote(
+          tx,
+          { ...snapshot, projectId: row.projectId, remoteId: row.remoteId },
+          "share",
+        )
       : null;
     const target = remote && targetOf(remote);
     const [current] = await tx.select().from(reconciles).where(liveClaim(row, now)).for("update");
@@ -1117,6 +1158,7 @@ function cleanupTarget(row: Cleanup): RemoteHookTarget | null {
 
 async function retainBeforeCleanup(db: AppDb, row: Cleanup) {
   if (
+    row.outcome === "deleted" ||
     row.provider !== "github" ||
     row.credentialWitness?.kind !== "git_pat" ||
     !row.installedGeneration ||
@@ -1129,8 +1171,9 @@ async function retainBeforeCleanup(db: AppDb, row: Cleanup) {
   const target = cleanupTarget(row);
   if (!target) return false;
   return db.transaction(async (tx) => {
-    await lockRemoteCoverage(tx, row.accountId);
-    const remote = await liveRemote(tx, target, "no key update");
+    await limitLockWaits(tx);
+    await lockProjectCoverage(tx, row.accountId, [target.projectId]);
+    const remote = await liveRemote(tx, target);
     if (
       !remote?.webhookCutoverIntegrationId ||
       remote.gitProvider !== target.provider ||
@@ -1190,11 +1233,8 @@ export function createRemoteHookCleanupJob(
       try {
         if (await retainBeforeCleanup(db, row)) return { next: null };
       } catch (error) {
-        if (
-          error instanceof CoverageChangedError ||
-          error instanceof AccountDeletionStartedError ||
-          describeDbError(error)?.code === "55P03"
-        )
+        if (error instanceof Error && isHookContention(error)) return contentionWait(now);
+        if (error instanceof CoverageChangedError || error instanceof AccountDeletionStartedError)
           return wait(now);
         throw error;
       }
@@ -1248,6 +1288,8 @@ export async function remoteHookRuntimeDemand(
     eq(cleanups.accountId, ref.accountId),
     eq(cleanups.projectId, ref.projectId),
     eq(cleanups.remoteId, ref.remoteId),
+    // The forge already confirmed this deletion; only local bookkeeping is left.
+    isNull(cleanups.outcome),
     deletionRequestId === undefined
       ? isNull(cleanups.deletionRequestId)
       : eq(cleanups.deletionRequestId, deletionRequestId),

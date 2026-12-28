@@ -3134,7 +3134,7 @@ describePostgres("product SQL budgets", () => {
         if (merging) assertBudgets(m, { teardown: true });
         const split = assertRemovalServiceCost(m);
         expect(sqlCounts(total.queries, total.checkouts)).toMatchObject({
-          statements: (merging ? (cold ? 1251 : 1244) : cold ? 783 : 776) + 8 * split,
+          statements: (merging ? (cold ? 1257 : 1250) : cold ? 783 : 776) + 8 * split,
           transactions: merging ? (cold ? 103 : 102) : cold ? 67 : 66,
           checkouts: (merging ? (cold ? 298 : 296) : cold ? 206 : 204) + split,
           savepoints: merging ? 8 : 7,

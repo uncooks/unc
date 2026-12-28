@@ -31,7 +31,7 @@ import {
   ExternalAdmissionSupersededError,
   withExternalCause,
 } from "@/server/external-failure";
-import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
+import { limitLockWaits, lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
 import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
 import { authorityForRuntime } from "@/server/runtime/connection";
 import {
@@ -169,11 +169,13 @@ async function lockHookAdmission(
       : undefined,
     deletionOwned,
   };
-  // An events upgrade runs inside a delivery, so it leaves other work of the account running.
-  const account =
-    fence.kind === "registration" && fence.expectedEventsVersion !== undefined
-      ? await lockProjectCoverage(tx, target.accountId, [target.projectId], coverage)
-      : await lockRemoteCoverage(tx, target.accountId, coverage);
+  // Background work and an events upgrade leave the other work of the account running.
+  const exclusive =
+    deletionOwned || (fence.kind === "registration" && fence.settings !== undefined);
+  if (!exclusive) await limitLockWaits(tx);
+  const account = exclusive
+    ? await lockRemoteCoverage(tx, target.accountId, coverage)
+    : await lockProjectCoverage(tx, target.accountId, [target.projectId], coverage);
   if (fence.kind === "registration" && fence.settings) {
     try {
       await checkHookActor(tx, target, fence.settings, true);

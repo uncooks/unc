@@ -413,7 +413,7 @@ export async function prepareOutboxAccountAuthority(
   if (await prelockOutboundNoticeRoot(tx, op, noticeEvidence)) {
     await assertAccountDeletionAuthorityHeld(tx, op.accountId);
   } else {
-    await lockAccountDeletionAuthority(tx, op.accountId, stagedOperation(op) ? "update" : "share");
+    await lockAccountDeletionAuthority(tx, op.accountId);
   }
 }
 

@@ -30,7 +30,8 @@ import * as providerDispatch from "@/server/git/provider";
 import * as accountDeletion from "@/server/db/account-deletion-authority";
 import { describeDbError } from "@/server/db/error";
 import { SHARED_CONTENTION_RETRY } from "@/server/db/retry";
-import { useFakeContentionClock } from "../helpers/contention-clock";
+import { useFakeContentionClock, withSpentContentionBudget } from "../helpers/contention-clock";
+import { heldDelivery, holdLocks } from "../helpers/postgres-lock-probes";
 import {
   projectRepositoryMetadata,
   defaultRepositoryConnections,
@@ -207,6 +208,7 @@ import { must } from "../helpers/assert";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { signalEnvelope } from "../helpers/runtime-signal";
 import WebSocket from "../helpers/runtime-test-websocket";
+import type { RawData } from "ws";
 import { socketCheckpoint, startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 
 import * as remoteCredentials from "@/server/git/remote-credentials";
@@ -1080,6 +1082,8 @@ describePostgres("project remote storage", () => {
       integrationId: string;
       runtimeId: string;
       frames: string[];
+      /** Runs after the runtime received a command and before it answers. */
+      onFrame: { current?: (type: string) => Promise<void> };
     }) => Promise<void>,
   ) {
     vi.stubEnv("UNC_PUBLIC_URL", "https://control.test");
@@ -1154,7 +1158,8 @@ describePostgres("project remote storage", () => {
       const session = must(authorityForRuntime(runtimeId), "hook socket");
       markRuntimeReady(runtimeId, session.connectionId, session.activeConnectionSeq);
       const frames: string[] = [];
-      ws.on("message", (raw) => {
+      const onFrame: { current?: (type: string) => Promise<void> } = {};
+      const answer = async (raw: RawData) => {
         const bytes = Buffer.isBuffer(raw)
           ? raw
           : Array.isArray(raw)
@@ -1170,6 +1175,7 @@ describePostgres("project remote storage", () => {
           ws.terminate();
           return;
         }
+        await onFrame.current?.(op.type);
         ws.send(
           JSON.stringify({
             v: RUNTIME_PROTOCOL_VERSION,
@@ -1188,8 +1194,9 @@ describePostgres("project remote storage", () => {
             },
           }),
         );
-      });
-      await run({ api, input, integrationId: pat.id, runtimeId, frames });
+      };
+      ws.on("message", (raw) => void answer(raw));
+      await run({ api, input, integrationId: pat.id, runtimeId, frames, onFrame });
     } finally {
       await server.close();
       setTestDb(null);
@@ -1426,6 +1433,281 @@ describePostgres("project remote storage", () => {
           }
         },
       );
+    },
+  );
+
+  type HookHold = "delivery" | "remote" | "account";
+  type HookSocketRun = Parameters<Parameters<typeof withHookSetupSocket>[2]>[0];
+
+  /** The scheduler's hook jobs over the real dispatcher, and one row holder beside them. */
+  async function withHookJobs(
+    provider: "github" | "gitlab",
+    run: (
+      fixture: HookSocketRun & {
+        reconcile: () => Promise<void>;
+        cleanup: () => Promise<void>;
+        /** Hold until `release`, also when the test fails. */
+        hold: (kind: HookHold, remoteId?: string) => Promise<void>;
+        release: () => Promise<void>;
+        /** Hold in the dispatch fence, after the reservation and before the send. */
+        holdBeforeSend: (kind: HookHold) => void;
+        /** End the reservation of every earlier provider call. */
+        expireDispatchLeases: () => Promise<void>;
+        /** Hold when the journal is reserved, before the dispatcher prepares its call. */
+        holdBeforePreparation: (kind: HookHold) => void;
+        demand: () => Promise<typeof projectHookReconciles.$inferSelect>;
+        attempts: () => Promise<{ state: string; webhook_id: string | null }[]>;
+        cleanups: () => Promise<(typeof projectHookCleanups.$inferSelect)[]>;
+      },
+    ) => Promise<void>,
+  ) {
+    const jobs = await import("@/server/git/remote-hook-jobs");
+    const { remoteLifecycle } = await import("@/server/git/remote-lifecycle");
+    const holder = await env.session("hook row holder");
+    await withHookSetupSocket(provider, false, async (fixture) => {
+      const { db } = first;
+      const { remoteId } = fixture.input;
+      const lifecycle = remoteLifecycle();
+      let held: ReturnType<typeof holdLocks> | undefined;
+      const release = async () => {
+        await held?.end();
+        held = undefined;
+      };
+      const hold = async (kind: HookHold, id = remoteId) => {
+        held =
+          kind === "delivery"
+            ? heldDelivery(holder, { ...owner, remoteId: id })
+            : holdLocks(holder, async (tx) => {
+                if (kind === "account")
+                  await accountDeletion.lockAccountDeletionAuthority(tx, owner.accountId, "update");
+                else
+                  await tx.execute(
+                    sql`select id from project_git_remotes where id = ${id} for update`,
+                  );
+              });
+        await held.ready;
+      };
+      const spies: { mockRestore: () => void }[] = [];
+      const reconcileJob = jobs.createRemoteHookReconcileJob(db, lifecycle);
+      const cleanupJob = jobs.createRemoteHookCleanupJob(db, lifecycle.cleanup.worker);
+      try {
+        await db.transaction((tx) => jobs.armRemoteHookReconcile(tx, { ...owner, remoteId }));
+        await run({
+          ...fixture,
+          hold,
+          release,
+          holdBeforeSend: (kind) => {
+            const assertRuntime = providerDispatch.assertProviderRuntime;
+            const spy = vi
+              .spyOn(providerDispatch, "assertProviderRuntime")
+              .mockImplementationOnce(async (...args) => {
+                await hold(kind);
+                return assertRuntime(...args);
+              });
+            spies.push(spy);
+          },
+          holdBeforePreparation: (kind) => {
+            const send = remoteHookDispatch.send.bind(remoteHookDispatch);
+            const spy = vi
+              .spyOn(remoteHookDispatch, "send")
+              .mockImplementationOnce(async (...args) => {
+                await hold(kind);
+                return send(...args);
+              });
+            spies.push(spy);
+          },
+          expireDispatchLeases: async () => {
+            for (const table of ["project_webhook_registrations", "project_hook_cleanups"])
+              await first.query(
+                `update ${table} set provider_dispatch_lease_until=now()-interval '1 minute'
+                 where provider_dispatch_lease_until is not null`,
+              );
+          },
+          reconcile: async () => {
+            await first.query(
+              "update project_hook_reconciles set due_at=now()-interval '1 minute' where due_at is not null",
+            );
+            const item = must((await reconcileJob.claim(db, { limit: 1 }))[0], "due reconcile");
+            const outcome = await withSpentContentionBudget(() => reconcileJob.run(item));
+            await reconcileJob.complete(item, outcome);
+          },
+          cleanup: async () => {
+            await first.query(
+              "update project_hook_cleanups set due_at=now()-interval '1 minute' where due_at is not null",
+            );
+            const item = must((await cleanupJob.claim(db, { limit: 1 }))[0], "due cleanup");
+            await cleanupJob.complete(item, await cleanupJob.run(item));
+          },
+          demand: async () =>
+            must(
+              (
+                await db
+                  .select()
+                  .from(projectHookReconciles)
+                  .where(eq(projectHookReconciles.remoteId, remoteId))
+              )[0],
+              "hook demand",
+            ),
+          attempts: () =>
+            first.query(
+              "select state, webhook_id from project_webhook_registrations where remote_id=$1 order by created_at",
+              [remoteId],
+            ),
+          cleanups: () =>
+            db.select().from(projectHookCleanups).where(eq(projectHookCleanups.remoteId, remoteId)),
+        });
+      } finally {
+        await release();
+        for (const spy of spies) spy.mockRestore();
+      }
+    });
+  }
+
+  const uncharged = {
+    claimToken: null,
+    claimUntil: null,
+    dueAt: expect.any(Date) as Date,
+    retryAttempts: 0,
+    retryFirstFailedAt: null,
+    retryLastError: null,
+    retryGaveUpAt: null,
+  };
+  const installedHook = async (remoteId: string) =>
+    (
+      await first.query<{ webhook_id: string | null }>(
+        "select webhook_id from project_git_remotes where id=$1",
+        [remoteId],
+      )
+    )[0]?.webhook_id;
+
+  it("reconciles a hook while deliveries of another repository hold the project", async () => {
+    await withHookJobs("gitlab", async (f) => {
+      const sibling = await first.db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          ...owner,
+          ...repositoryCoordinates("https://gitlab.example/team/sibling"),
+          forgeRepoId: "43",
+          name: "sibling",
+          defaultBranch: "main",
+          state: "attached",
+        }),
+      );
+      await f.hold("delivery", sibling.id);
+      await f.reconcile();
+      expect(f.frames).toEqual(["registerWebhook", "disable", "enable"]);
+      expect(await installedHook(f.input.remoteId)).toBe("17");
+      expect(await f.demand()).toMatchObject({ claimToken: null, dueAt: null, retryAttempts: 0 });
+    });
+  });
+
+  it.each(["delivery", "remote", "account"] as const)(
+    "leaves a hook reconcile due and uncharged while its repository is held by %s",
+    async (kind) => {
+      await withHookJobs("gitlab", async (f) => {
+        await f.hold(kind);
+        await f.reconcile();
+        expect(await f.demand()).toMatchObject(uncharged);
+        expect(f.frames).toEqual([]);
+        await f.release();
+        await f.reconcile();
+        expect(await installedHook(f.input.remoteId)).toBe("17");
+        expect(await f.demand()).toMatchObject({ claimToken: null, dueAt: null });
+      });
+    },
+  );
+
+  it("completes a hook reconcile while a delivery of its own repository is running", async () => {
+    await withHookJobs("gitlab", async (f) => {
+      await f.reconcile();
+      expect(await installedHook(f.input.remoteId)).toBe("17");
+      const { armRemoteHookReconcile, createRemoteHookReconcileJob } =
+        await import("@/server/git/remote-hook-jobs");
+      await first.db.transaction((tx) => armRemoteHookReconcile(tx, f.input));
+      const { remoteLifecycle } = await import("@/server/git/remote-lifecycle");
+      const job = createRemoteHookReconcileJob(first.db, remoteLifecycle());
+      const item = must((await job.claim(first.db, { limit: 1 }))[0], "due reconcile");
+      const outcome = await job.run(item);
+      await f.hold("delivery");
+      await job.complete(item, outcome);
+      expect(await f.demand()).toMatchObject({ claimToken: null, dueAt: null, retryAttempts: 0 });
+      expect(f.frames).toEqual(["registerWebhook", "disable", "enable"]);
+    });
+  });
+
+  it.each(
+    (["github", "gitlab"] as const).flatMap((provider) =>
+      (["preparation", "send"] as const).map((point) => ({ provider, point })),
+    ),
+  )(
+    "retires an unsent $provider hook CREATE refused before its $point",
+    async ({ provider, point }) => {
+      await withHookJobs(provider, async (f) => {
+        if (point === "send") f.holdBeforeSend("remote");
+        else f.holdBeforePreparation("remote");
+        await f.reconcile();
+        expect(f.frames).toEqual([]);
+        expect(await f.attempts()).toEqual([{ state: "retired", webhook_id: null }]);
+        expect(await f.demand()).toMatchObject(uncharged);
+        await f.release();
+        await f.reconcile();
+        expect(f.frames.filter((type) => type === "registerWebhook")).toHaveLength(1);
+        expect(await installedHook(f.input.remoteId)).toBe("17");
+        expect(await f.demand()).toMatchObject({ claimToken: null, dueAt: null });
+      });
+    },
+  );
+
+  it.each(["github", "gitlab"] as const)(
+    "keeps the ID of a created %s hook while its repository is held, then cleans the hook up",
+    async (provider) => {
+      await withHookJobs(provider, async (f) => {
+        f.onFrame.current = async (type) => {
+          if (type === "registerWebhook") await f.hold("remote");
+        };
+        await f.reconcile();
+        expect(f.frames).toEqual(["registerWebhook"]);
+        expect(await f.attempts()).toEqual([{ state: "ready", webhook_id: "17" }]);
+        expect(await f.demand()).toMatchObject(uncharged);
+        expect(await f.cleanups()).toEqual([]);
+        await f.release();
+        f.onFrame.current = undefined;
+        await f.expireDispatchLeases();
+        await f.reconcile();
+        expect(await f.cleanups()).toMatchObject([{ hookId: "17", completedAt: null }]);
+        await f.cleanup();
+        expect(f.frames).toEqual(["registerWebhook", "deleteWebhook"]);
+        expect(await f.cleanups()).toMatchObject([{ outcome: "deleted", dueAt: null }]);
+      });
+    },
+  );
+
+  it.each([
+    { point: "preparation", kind: "account" },
+    { point: "send", kind: "remote" },
+  ] as const)(
+    "leaves an unsent hook DELETE due and uncharged when the $kind is held before its $point",
+    async ({ point, kind }) => {
+      await withHookJobs("gitlab", async (f) => {
+        await f.reconcile();
+        await f.expireDispatchLeases();
+        const { version } = await f.api.get(owner);
+        expect(await f.api.remove({ ...f.input, version })).toMatchObject({
+          retirement: { kind: "pending" },
+        });
+        f.frames.length = 0;
+        if (point === "send") f.holdBeforeSend(kind);
+        else f.holdBeforePreparation(kind);
+        await f.cleanup();
+        expect(f.frames).toEqual([]);
+        expect(await f.cleanups()).toMatchObject([
+          { ...uncharged, hookId: "17", outcome: null, completedAt: null },
+        ]);
+        await f.release();
+        await f.expireDispatchLeases();
+        await f.cleanup();
+        expect(f.frames).toEqual(["deleteWebhook"]);
+        expect(await f.cleanups()).toMatchObject([{ outcome: "deleted", dueAt: null }]);
+      });
     },
   );
 

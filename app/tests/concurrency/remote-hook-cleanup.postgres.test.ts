@@ -16,6 +16,8 @@ import {
   runtimes,
   webhookDeliveries,
 } from "@/server/db/schema";
+import { RowLockBusyError } from "@/server/db/row-lock-busy";
+import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import { GitProviderError, GitProviderRateLimitedError } from "@/server/git/errors";
 import { createRemoteDeletion } from "@/server/engine/remote-deletion";
 import * as canvas from "@/server/integrations/slack/canvas-mirror";
@@ -51,6 +53,7 @@ import {
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
+import { heldDelivery, holdLocks } from "../helpers/postgres-lock-probes";
 
 describePostgres("remote hook cleanup and retirement", () => {
   let env: PostgresTestEnv;
@@ -261,6 +264,183 @@ describePostgres("remote hook cleanup and retirement", () => {
     await seedHook(b);
   }, 180_000);
   afterEach(async () => env.destroy());
+
+  type Holder = "delivery" | "remote" | "account";
+  const hold: Record<Holder, () => ReturnType<typeof holdLocks>> = {
+    delivery: () => heldDelivery(actor, a.target),
+    remote: () =>
+      holdLocks(actor, (tx) =>
+        tx.select().from(projectGitRemotes).where(eq(projectGitRemotes.id, "a")).for("update"),
+      ),
+    account: () => holdLocks(actor, (tx) => lockAccountDeletionAuthority(tx, accountId, "update")),
+  };
+
+  /** One claimed DELETE of the installed hook. The answer sees the reservation of the dispatcher. */
+  async function claimInstalledDelete(answer: () => Promise<null>) {
+    await owner.db.delete(projectGitRemotes).where(eq(projectGitRemotes.id, "b"));
+    await owner.db.transaction(async (tx) => {
+      await lockAccountDeletionAuthority(tx, accountId);
+      await service.recordTarget(tx, a);
+    });
+    const job = createRemoteHookCleanupJob(owner.db, service.worker);
+    const send = vi.spyOn(dispatch, "send").mockImplementationOnce(async () => {
+      await owner.db
+        .update(projectHookCleanups)
+        .set({ providerDispatchStartedAt: new Date(1), providerDispatchLeaseUntil: new Date(2) });
+      return answer();
+    });
+    const claim = async () => {
+      await owner.db
+        .update(projectHookCleanups)
+        .set({ dueAt: new Date(1), retryNotBefore: null })
+        .where(isNull(projectHookCleanups.completedAt));
+      const [item] = await job.claim(owner.db, { limit: 1 });
+      if (!item) throw new Error("Missing due cleanup");
+      return item;
+    };
+    return { job, send, claim, item: await claim() };
+  }
+
+  it.each(
+    (["delivery", "remote"] as const).flatMap((holder) =>
+      [false, true].map((takeover) => ({ holder, takeover })),
+    ),
+  )(
+    "keeps a confirmed deletion while its repository is held by $holder (project deletion takes over: $takeover)",
+    async ({ holder, takeover }) => {
+      const held: ReturnType<typeof holdLocks>[] = [];
+      const { job, send, claim, item } = await claimInstalledDelete(async () => {
+        const blocker = hold[holder]();
+        held.push(blocker);
+        await blocker.ready;
+        return null;
+      });
+      try {
+        await job.complete(item, await job.run(item));
+        expect(await readCleanupForA()).toMatchObject({
+          outcome: "deleted",
+          completedAt: null,
+          claimToken: null,
+          dueAt: expect.any(Date) as Date,
+          retryAttempts: 0,
+          retryLastError: null,
+        });
+      } finally {
+        await held[0]?.end();
+      }
+      if (takeover) await service.teardownForDeletion(owner.db, await seedHardDeletion());
+      else {
+        const again = await claim();
+        await job.complete(again, await job.run(again));
+      }
+      expect(await readCleanupForA()).toMatchObject({
+        outcome: "deleted",
+        completedAt: expect.any(Date) as Date,
+        dueAt: null,
+        retryAttempts: 0,
+      });
+      const [remote] = await owner.db.select().from(projectGitRemotes);
+      expect(remote).toMatchObject({ id: "a", webhookId: null });
+      expect(await owner.db.select().from(projectHookReconciles)).toHaveLength(takeover ? 0 : 1);
+      expect(send).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([false, true])(
+    "retries a DELETE that was refused before its send after the claim expired (swept: %s)",
+    async (swept) => {
+      const { job, send, claim, item } = await claimInstalledDelete(async () => {
+        await owner.db.update(projectHookCleanups).set({ claimUntil: new Date(3) });
+        if (swept) expect(await job.claim(actor.db, { limit: 1 })).toEqual([]);
+        expect((await readCleanupForA())?.retryLastError).toBe(
+          swept ? "deletion_dispatch_unknown" : null,
+        );
+        throw Object.assign(new UnsentDispatchContentionError("remote hook dispatch", "55P03"), {
+          mutationUnsent: true,
+        });
+      });
+      const refused = await job.run(item);
+      expect(refused).toMatchObject({ contention: true, preserveRetry: true });
+      await job.complete(item, refused);
+      expect(await readCleanupForA()).toMatchObject({
+        completedAt: null,
+        claimToken: null,
+        claimUntil: null,
+        dueAt: expect.any(Date) as Date,
+        retryAttempts: 0,
+        retryLastError: null,
+      });
+      const again = await claim();
+      await job.complete(again, await job.run(again));
+      expect(await readCleanupForA()).toMatchObject({ outcome: "deleted", dueAt: null });
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(attempts).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    { cause: undefined, holder: null },
+    { cause: new RowLockBusyError("projects"), holder: null },
+    { cause: new RowLockBusyError("projects"), holder: "remote" as const },
+  ])(
+    "never repeats a DELETE without a confirmed answer (cause: $cause.name, held: $holder)",
+    async ({ cause, holder }) => {
+      const held: ReturnType<typeof holdLocks>[] = [];
+      const { job, send, item } = await claimInstalledDelete(async () => {
+        if (holder) {
+          const blocker = hold[holder]();
+          held.push(blocker);
+          await blocker.ready;
+        }
+        throw new GitProviderError("Outcome is unconfirmed", null, "ambiguous", { cause });
+      });
+      try {
+        await job.complete(item, await job.run(item));
+      } finally {
+        await held[0]?.end();
+      }
+      expect(await readCleanupForA()).toMatchObject({
+        outcome: null,
+        completedAt: null,
+        claimToken: null,
+        dueAt: null,
+        retryLastError: "deletion_dispatch_unknown",
+      });
+      expect(await job.claim(owner.db, { limit: 1 })).toEqual([]);
+      expect(send).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("charges a DELETE that the forge refused while the account is held", async () => {
+    const held: ReturnType<typeof holdLocks>[] = [];
+    const { job, claim, item } = await claimInstalledDelete(async () => {
+      const blocker = hold.account();
+      held.push(blocker);
+      await blocker.ready;
+      throw new GitProviderError("Too many requests", 429, "rate_limited", {
+        wireProvider: "gitlab",
+        wireDetail: { httpStatus: 429, providerClass: "rate_limited" },
+      });
+    });
+    try {
+      await job.complete(item, await job.run(item));
+    } finally {
+      await held[0]?.end();
+    }
+    const refused = await readCleanupForA();
+    expect(refused).toMatchObject({
+      outcome: null,
+      completedAt: null,
+      claimToken: null,
+      retryAttempts: 1,
+      retryLastError: "hook_rate_limited",
+      retryNotBefore: expect.any(Date) as Date,
+    });
+    expect(refused?.dueAt).toEqual(refused?.retryNotBefore);
+    const again = await claim();
+    await job.complete(again, await job.run(again));
+    expect(await readCleanupForA()).toMatchObject({ outcome: "deleted", dueAt: null });
+  });
 
   it.each(["live", "expired", "retiring", "project", "account"])(
     "settles compensation and rearms only live attachments: %s",

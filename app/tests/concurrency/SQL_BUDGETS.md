@@ -18,13 +18,13 @@ These are observed driver costs (S/T/C) on the real PostgreSQL fixtures. The con
 | ------------------------------------------------------------ | --------- | --------- | ------ |
 | `AgentExited` at ACK                                         | 42/1/3    | 40/1/2    | 7/1/1  |
 | `AgentExited` settled socket lane                            | 54/3/5    | 52/3/4    | 7/1/1  |
-| First start, request to settled                              | 329/24/68 | 322/23/66 | 8/0/7  |
-| First start, closed total                                    | 411/36/96 | 404/35/94 | 8/0/7  |
-| First start with unrelated-owner scaling, request to settled | —         | 323/23/66 | —      |
+| First start, request to settled                              | 312/22/64 | 305/21/62 | 8/0/7  |
+| First start, closed total                                    | 394/34/92 | 387/33/90 | 8/0/7  |
+| First start with unrelated-owner scaling, request to settled | —         | 301/21/61 | —      |
 
 An exact `AgentExited` receipt scans for dispatched stop effects under the journal's existing owner locks. Receipt replay does not run the scan. The separate `effectRuntimeAgentExit` background repair costs **18/1/4** for its claimed batch and **19/1/5** through the empty poll; this fixture measures after the exit receipt commits.
 
-First start extends its effect lease before sending `SpawnAgent`. The warm scaling sample costs 323/23/66 with either assignment claimant and with 0 or 100 unrelated owners. These totals count all SQL; the regression ceilings charge verified lock-control and admission statements separately.
+First start extends its effect lease before sending `SpawnAgent`. The warm scaling sample costs 301/21/61 with either assignment claimant and with 0 or 100 unrelated owners. These totals count all SQL; the regression ceilings charge verified lock-control and admission statements separately.
 
 ### Durable removal in closed product flows
 
@@ -34,7 +34,7 @@ The terminal writer commits one batched removal request for the task's agents. T
 | --------------------------------------------------- | --------------------- | --------------------- | ---------- | --------------------- |
 | Accept without a round                              | 246/21/52             | 239/20/50             | 51/9/18    | 75/7/22               |
 | Accept with a round, either validator recycle order | 783–791/67/206–207    | 776–784/66/204–205    | 263/30/74  | 288–296/25/101–102    |
-| Accept+Merge, either validator recycle order        | 1251–1259/103/298–299 | 1244–1252/102/296–297 | 472/47/103 | 293–301/25/106–107    |
+| Accept+Merge, either validator recycle order        | 1257–1265/103/298–299 | 1250–1258/102/296–297 | 472/47/103 | 293–301/25/106–107    |
 | Accept with three validator sets                    | —                     | 1041–1049/86/267–268  | 265/30/76  | 397–405/33/124–125    |
 | Goalie Accept with exit-first freeze                | 716/57/148            | 716/57/148            | 205/20/50  | 71/7/18               |
 | Cancel with one coordinator                         | —                     | 250/24/71             | 82/11/27   | 70/7/17               |

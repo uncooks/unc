@@ -55,6 +55,7 @@ import {
   type RemoteHookStatus,
   type RemoteHookTarget,
 } from "./remote-hook-contracts";
+import { hookMutationUnsent, isHookContention } from "./remote-hook-failure";
 import { retainPatHook } from "./remote-hook-jobs";
 import {
   UPGRADE_RETRY_MS,
@@ -177,29 +178,29 @@ async function readRemote(db: AppDbOrTx, ref: RemoteRef) {
 }
 
 /**
- * All writers lock account, project, remote, then demand/attempt/cleanup.
- * An events upgrade runs inside a delivery: it shares the project with starts and other
- * deliveries, and excludes other upgrades on the remote. Registration locks the project
- * exclusively, so the two still exclude each other.
+ * All writers lock account, project, remote, then demand/attempt/cleanup. Only a dispatch
+ * settlement that touches nothing but its attempt takes that row alone, and then no parent.
+ * Background registration and an events upgrade share the project with starts and deliveries.
+ * Every writer of hook state excludes the others on the remote.
  */
 async function lockRemote(
   tx: Tx,
   ref: RemoteRef,
-  options: { allowDeleting?: true; upgrade?: true | "skip_busy" } = {},
+  options: { allowDeleting?: true; shared?: true | "skip_busy" } = {},
 ) {
   const [project] = await tx
     .select({ deletion: projects.canvasDeletionStartedAt })
     .from(projects)
     .where(and(eq(projects.id, ref.projectId), eq(projects.accountId, ref.accountId)))
-    .for(options.upgrade ? "share" : "no key update");
+    .for(options.shared ? "share" : "no key update");
   if (!project || (!options.allowDeleting && project.deletion)) return null;
   const [row] = await tx
     .select()
     .from(remotes)
     .where(owner(ref))
     .for(
-      options.upgrade ? "no key update" : "update",
-      options.upgrade === "skip_busy" ? { skipLocked: true } : undefined,
+      options.shared ? "no key update" : "update",
+      options.shared === "skip_busy" ? { skipLocked: true } : undefined,
     );
   return row ?? null;
 }
@@ -374,7 +375,7 @@ function rateLimited(error: GitProviderError) {
 
 function definitelyNotCreated(error: Error) {
   return (
-    ("mutationUnsent" in error && error.mutationUnsent === true) ||
+    hookMutationUnsent(error) ||
     (error instanceof GitProviderError &&
       [401, 403, 404, 422, 429].some((status) => status === error.statusCode) &&
       !["ambiguous", "deadline", "transient"].some((kind) => kind === error.errorClass))
@@ -432,15 +433,27 @@ function deniedDisabledCandidate(
   );
 }
 
-async function currentPrepared(tx: Tx, prepared: PreparedRemoteHookAdmin, restore?: Restore) {
-  await lockRemoteCoverage(tx, prepared.target.accountId);
-  return checkPrepared(tx, prepared, await lockRemote(tx, prepared.target), restore);
+/** A person waits for a registration from settings. Background work gives way to a busy account. */
+async function lockForRegistration(tx: Tx, ref: RemoteRef, settings?: Settings) {
+  if (!settings) return lockShared(tx, ref);
+  await lockRemoteCoverage(tx, ref.accountId);
+  return lockRemote(tx, ref);
 }
 
-async function lockUpgrade(tx: Tx, { target }: PreparedRemoteHookAdmin, skipBusy?: "skip_busy") {
+async function currentPrepared(
+  tx: Tx,
+  prepared: PreparedRemoteHookAdmin,
+  restore?: Restore,
+  settings?: Settings,
+) {
+  const row = await lockForRegistration(tx, prepared.target, settings);
+  return checkPrepared(tx, prepared, row, restore);
+}
+
+async function lockShared(tx: Tx, ref: RemoteRef, skipBusy?: "skip_busy") {
   await limitLockWaits(tx);
-  await lockProjectCoverage(tx, target.accountId, [target.projectId]);
-  return lockRemote(tx, target, { upgrade: skipBusy ?? true });
+  await lockProjectCoverage(tx, ref.accountId, [ref.projectId]);
+  return lockRemote(tx, ref, { shared: skipBusy ?? true });
 }
 
 /** Check the locked row and its current credential against what was prepared. */
@@ -518,23 +531,27 @@ export async function registrationState(db: AppDbOrTx, ref: RemoteRef) {
   return cleanup ? "pending" : null;
 }
 
+interface CaptureScope {
+  restore?: Restore;
+  settings?: Settings;
+  prepared?: PreparedRemoteHookAdmin;
+}
+
 async function captureFailure(
   db: AppDb,
   ref: RemoteRef,
   captured: Remote,
   at: string,
   error: Error | "no_public_origin" | "bot_denied",
-  restore?: Restore,
-  prepared?: PreparedRemoteHookAdmin,
+  { restore, settings, prepared }: CaptureScope,
 ) {
   const code = classifyWebhookSetupFailure(error);
   if (!code) return;
   await db.transaction(async (tx) => {
     const row = prepared
-      ? await currentPrepared(tx, prepared, restore)
+      ? await currentPrepared(tx, prepared, restore, settings)
       : await (async () => {
-          await lockRemoteCoverage(tx, ref.accountId);
-          const locked = await lockRemote(tx, ref);
+          const locked = await lockForRegistration(tx, ref, settings);
           if (locked) await assertRestore(tx, locked, restore);
           return locked;
         })();
@@ -601,7 +618,7 @@ export function createRemoteHookRegistration(
         await lockRemoteCoverage(tx, ref.accountId);
         await checkHookActor(tx, ref, settings);
       }
-      const row = await currentPrepared(tx, prepared, restore);
+      const row = await currentPrepared(tx, prepared, restore, settings);
       if (await appDelivery(tx, ref)) return { kind: "skip", outcome: "app_delivery" };
       const at = new Date(await databaseTime(tx));
       if (row.webhookId && !row.webhookCredentialWitness)
@@ -832,8 +849,12 @@ export function createRemoteHookRegistration(
       if (!(error instanceof Error) || !callbackChanged(error)) throw error;
     }
     const recovered = await db.transaction(async (tx) => {
+      if (!settings) await limitLockWaits(tx);
       await lockAccountDeletionAuthority(tx, fence.target.accountId);
-      const live = await lockRemote(tx, fence.target, { allowDeleting: true });
+      const live = await lockRemote(tx, fence.target, {
+        allowDeleting: true,
+        shared: settings ? undefined : true,
+      });
       const current = await lockAttempt(tx, fence.target, journal.id);
       if (
         !live ||
@@ -880,17 +901,23 @@ export function createRemoteHookRegistration(
     restore: Restore,
   ) {
     const ref = prepared.target;
-    return db.transaction(async (tx) => {
+    const denied = async (tx: Tx) => {
       const account = await lockAccountDeletionAuthority(tx, ref.accountId);
       const live = await lockRemote(tx, ref);
-      const denialCurrent =
+      return (
         !account.deletionStartedAt &&
         live?.state === "attached" &&
         sameTarget(live, ref) &&
         matchingInstallation(live, journal) &&
         live.webhookCutoverIntegrationId === row.webhookCutoverIntegrationId &&
         botDenied(error, prepared) &&
-        (await holdsRestore(tx, live, restore));
+        (await holdsRestore(tx, live, restore))
+      );
+    };
+    return db.transaction(async (tx) => {
+      // The parents decide only a denial, which needs an answer from the forge. A request that
+      // never left settles on its attempt alone, also while the work that refused it holds them.
+      const denialCurrent = !hookMutationUnsent(error) && (await denied(tx));
       const current = await lockAttempt(tx, ref, journal.id);
       if (current?.attempt.state !== "creating") return null;
       // Runtime waits can repeat indefinitely. Only the untouched reservation
@@ -1075,6 +1102,7 @@ export function createRemoteHookRegistration(
     const tokenSecret = randomBytes(32).toString("hex");
     const signingSecret = `whsec_${randomBytes(32).toString("base64")}`;
     let hookId: string | null = null;
+    let saved = false;
     let activating = false;
     try {
       const created = await dispatch.send(db, {
@@ -1093,9 +1121,8 @@ export function createRemoteHookRegistration(
       const secret = created.signed ? signingSecret : tokenSecret;
       const ownedId = hookId;
       await db.transaction(async (tx) => {
-        // Preserve the returned ID even if the current credential or install changed.
-        await lockAccountDeletionAuthority(tx, ref.accountId);
-        await lockRemote(tx, ref, { allowDeleting: true });
+        // Preserve the returned ID even if the current credential or install changed, and
+        // while other work holds the account or the repository.
         const current = await lockAttempt(tx, ref, journal.id);
         if (current?.attempt.state !== "creating" || current.attempt.webhookId)
           throw new WebhookRegistrationChangedError();
@@ -1108,6 +1135,7 @@ export function createRemoteHookRegistration(
           })
           .where(remoteAttempt(ref, journal.id));
       });
+      saved = true;
       if (ref.provider === "gitlab" && created.pendingActivation) {
         for (const disabled of [true, false]) {
           activating = true;
@@ -1125,7 +1153,7 @@ export function createRemoteHookRegistration(
           activating = false;
           if (disabled) {
             const checkpoint = async (tx: Tx) => {
-              const live = await currentPrepared(tx, prepared, restore);
+              const live = await currentPrepared(tx, prepared, restore, settings);
               const current = await lockAttempt(tx, ref, journal.id);
               if (
                 !matchingInstallation(live, journal) ||
@@ -1144,7 +1172,7 @@ export function createRemoteHookRegistration(
         }
       }
       const install = async (tx: Tx) => {
-        const live = await currentPrepared(tx, prepared, restore);
+        const live = await currentPrepared(tx, prepared, restore, settings);
         const current = await lockAttempt(tx, ref, journal.id);
         if (
           !matchingInstallation(live, journal) ||
@@ -1177,6 +1205,8 @@ export function createRemoteHookRegistration(
       return "registered" as const;
     } catch (error) {
       if (!(error instanceof Error)) throw error;
+      // The attempt owns the saved hook. Its next owner hands it to cleanup after the lease.
+      if (saved && !settings && isHookContention(error)) throw error;
       if (hookId !== null) {
         // Deferred creation acknowledges disabled events. A definitive refusal
         // of either update (including its callback read) cannot enable them.
@@ -1211,7 +1241,7 @@ export function createRemoteHookRegistration(
     const at = await databaseTime(db);
     const origin = resolveExternalPublicOrigin();
     if (!origin) {
-      await captureFailure(db, ref, captured, at, "no_public_origin", restore);
+      await captureFailure(db, ref, captured, at, "no_public_origin", { restore, settings });
       return "no_public_origin" as const;
     }
     const url = new URL(path(ref, "remote"), origin).toString();
@@ -1232,18 +1262,23 @@ export function createRemoteHookRegistration(
         }
         fallback = true;
       } catch (error) {
+        if (!settings && error instanceof Error && isHookContention(error)) throw error;
         if (
           fallback &&
           (error instanceof CoverageChangedError ||
             (error instanceof Error && error.name === "WebhookAdminUnavailableError"))
         ) {
-          await captureFailure(db, ref, captured, at, "bot_denied", restore).catch(() => undefined);
+          await captureFailure(db, ref, captured, at, "bot_denied", { restore, settings }).catch(
+            () => undefined,
+          );
           return "bot_denied" as const;
         }
         if (error instanceof Error && !(error instanceof RemoteHookRegistrationPendingError))
-          await captureFailure(db, ref, captured, at, error, restore, prepared).catch(
-            () => undefined,
-          );
+          await captureFailure(db, ref, captured, at, error, {
+            restore,
+            settings,
+            prepared,
+          }).catch(() => undefined);
         throw error;
       }
     }
@@ -1293,7 +1328,7 @@ export function createRemoteHookRegistration(
     const prepared = await dispatch.prepare(db, ref);
     const reservation = await db.transaction(async (tx) => {
       // Deliveries and other upgrades keep the remote busy; a later delivery upgrades the hook.
-      const free = await lockUpgrade(tx, prepared, "skip_busy");
+      const free = await lockShared(tx, prepared.target, "skip_busy");
       if (!free) return null;
       const row = await checkPrepared(tx, prepared, free);
       if (
@@ -1339,7 +1374,7 @@ export function createRemoteHookRegistration(
         },
       });
       await db.transaction(async (tx) => {
-        const live = await checkPrepared(tx, prepared, await lockUpgrade(tx, prepared));
+        const live = await checkPrepared(tx, prepared, await lockShared(tx, prepared.target));
         const current = await lockAttempt(tx, ref, journal.id);
         if (
           !matches(live) ||
@@ -1359,7 +1394,7 @@ export function createRemoteHookRegistration(
       await db.transaction(async (tx) => {
         await limitLockWaits(tx);
         await lockAccountDeletionAuthority(tx, ref.accountId, "share");
-        await lockRemote(tx, ref, { allowDeleting: true, upgrade: true });
+        await lockRemote(tx, ref, { allowDeleting: true, shared: true });
         const current = await lockAttempt(tx, ref, journal.id);
         if (current?.attempt.state !== "ready") return;
         const mismatch = callbackChanged(error);

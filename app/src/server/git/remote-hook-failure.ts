@@ -18,8 +18,12 @@ import {
   type ExternalFailureReport,
   type ExternalWorkOwner,
 } from "@/server/external-failure";
+import { ExternalCauseBusyError } from "@/server/external-failure/mutation-busy";
 import type { RetryState } from "@/server/retry-policy";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import type { DueWorkOutcome } from "@/server/scheduler/due-work";
+import { isLockContention } from "@/server/task-state/effects/lock-contention";
+import { GitProviderError } from "./errors";
 import type {
   RemoteHookCredentialWitness,
   RemoteHookOperation,
@@ -27,6 +31,21 @@ import type {
 } from "./remote-hook-contracts";
 
 export type RemoteHookFailureOperation = RemoteHookOperation["type"];
+
+/** `contention` marks an uncharged wait for a busy lock: its settlement needs no parent locks. */
+export type HookWorkOutcome = DueWorkOutcome & { contention?: true };
+
+/** A busy local lock. An unconfirmed provider answer is never one, whatever caused it. */
+export function isHookContention(error: Error): boolean {
+  return (
+    !(error instanceof GitProviderError) &&
+    (error instanceof ExternalCauseBusyError || isLockContention(error))
+  );
+}
+
+export function hookMutationUnsent(error: Error): boolean {
+  return "mutationUnsent" in error && error.mutationUnsent === true;
+}
 
 /** Remote scope stays distinct even when two projects attach the same repository. */
 export function remoteHookFailureScope(target: RemoteHookTarget) {
