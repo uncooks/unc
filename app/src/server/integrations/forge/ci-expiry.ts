@@ -4,10 +4,11 @@ import {
   TASKLESS_EXPIRY_CUTOFF,
   type TasklessExpiryCandidate,
   type TasklessExpiryGuards,
+  type TasklessExpiryOutcome,
 } from "@/server/scheduler/taskless-expiry";
 import { lockProjectCoverage } from "@/server/git/remote-connection";
 import { lockedCiOwners } from "./ci-pinned-owners";
-import { eq, sql } from "drizzle-orm";
+import { eq, sql, type SQL } from "drizzle-orm";
 import { forgeCiHeadStates } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
 import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
@@ -22,48 +23,72 @@ export async function expireForgeCiHead(
   candidate: TasklessExpiryCandidate,
   guards: TasklessExpiryGuards,
   _pinned?: true,
-): Promise<boolean> {
+): Promise<TasklessExpiryOutcome> {
   try {
     return await tx.transaction((child) => expire(child, candidate, guards));
   } catch (error) {
-    if (busy(error) || retired(error)) return false;
+    if (busy(error) || retired(error)) return observeRefusal(tx, candidate, guards);
     throw error;
   }
 }
 
-async function expire(tx: Tx, candidate: TasklessExpiryCandidate, guards: TasklessExpiryGuards) {
+async function retainedHead(
+  tx: Tx,
+  head: typeof forgeCiHeadStates.$inferSelect,
+  mode: "retain" | "retain-status",
+  now: SQL,
+) {
+  const { liveWitness, retentionIds, loopWitnesses } = await lockedCiOwners(tx, head, mode);
+  if (liveWitness || retentionIds.length) return true;
+  if (!loopWitnesses.length || settledCiHead(head)) return false;
+  // Unfinished work for a create loop has no task to hold it. Only new demand
+  // moves `updatedAt`, so retries cannot extend the wait.
+  const { rows } = await tx.execute(sql`SELECT 1 FROM ${forgeCiHeadStates}
+    WHERE ${forgeCiHeadStates.id}=${head.id}
+      AND ${forgeCiHeadStates.updatedAt} > ${now} - ${TASKLESS_EXPIRY_CUTOFF}`);
+  return rows.length > 0;
+}
+
+/** A held owner or head hides why the head stays. Read the same evidence without locks. */
+async function observeRefusal(
+  tx: Tx,
+  candidate: TasklessExpiryCandidate,
+  { now }: TasklessExpiryGuards,
+): Promise<TasklessExpiryOutcome> {
+  const [id] = candidate.keys;
+  if (!id) return false;
+  const [head] = await tx.select().from(forgeCiHeadStates).where(eq(forgeCiHeadStates.id, id));
+  if (!head) return "gone";
+  if (await retainedHead(tx, head, "retain-status", now)) return "retained";
+  const attempts = await filterLiveCiAttempts(tx, head.pendingAttempts, head.headSha);
+  return attempts.length ? "retained" : false;
+}
+
+async function expire(
+  tx: Tx,
+  candidate: TasklessExpiryCandidate,
+  guards: TasklessExpiryGuards,
+): Promise<TasklessExpiryOutcome> {
   const [id] = candidate.keys;
   if (!id) return false;
   const [snapshot] = await tx.select().from(forgeCiHeadStates).where(eq(forgeCiHeadStates.id, id));
-  if (!snapshot) return false;
+  if (!snapshot) return "gone";
   {
     await lockProjectCoverage(tx, snapshot.accountId, [], { nonWaiting: true });
-    const { liveWitness, retentionIds, loopWitnesses } = await lockedCiOwners(
-      tx,
-      snapshot,
-      "retain",
-    );
-    if (liveWitness || retentionIds.length) return false;
-    // Unfinished work for a create loop has no task to hold it. Only new demand
-    // moves `updatedAt`, so retries cannot extend the wait.
-    if (loopWitnesses.length && !settledCiHead(snapshot)) {
-      const { rows } = await tx.execute(sql`SELECT 1 FROM ${forgeCiHeadStates}
-        WHERE ${forgeCiHeadStates.id}=${id}
-          AND ${forgeCiHeadStates.updatedAt} > ${guards.now} - ${TASKLESS_EXPIRY_CUTOFF}`);
-      if (rows.length) return false;
-    }
+    if (await retainedHead(tx, snapshot, "retain", guards.now)) return "retained";
   }
   await lockCiHeadIdentity(tx, snapshot, true);
-  if (!(await guards.lock())) return false;
+  if (!(await guards.lock())) return observeRefusal(tx, candidate, guards);
   const [head] = await tx.select().from(forgeCiHeadStates).where(eq(forgeCiHeadStates.id, id));
-  if (!head || !isDeepStrictEqual(head, snapshot)) return false;
+  if (!head || !isDeepStrictEqual(head, snapshot)) return observeRefusal(tx, candidate, guards);
   const pendingAttempts = await filterLiveCiAttempts(tx, head.pendingAttempts, head.headSha);
+  if (pendingAttempts.length) return "retained";
   {
     const pending =
       await tx.execute(sql`SELECT 1 FROM integration_inbox i JOIN integration_inbox_deliveries d ON d.inbox_id=i.id
       WHERE i.account_id=${snapshot.accountId} AND i.access_target#>>'{frozen,mode}'='pinned_machine' AND i.access_target#>>'{frozen,head}'=${id}
       AND d.status<>'settled' LIMIT 1`);
-    if (pending.rows.length || pendingAttempts.length) return false;
+    if (pending.rows.length) return false;
   }
   const repaint = await ciHandoffTaskIds(tx, head);
   if (!(await guards.delete())) return false;

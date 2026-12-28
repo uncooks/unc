@@ -37,7 +37,9 @@ import { runRuntimePass } from "@/server/scheduler/runtime-pass";
 import { claimDueWakeups, requestDispatch } from "@/server/scheduler/wakeups";
 import { withSpan } from "@/server/tracing";
 import { withDbRetry } from "@/server/db/retry";
+import { createTasklessExpiryJob } from "@/server/scheduler/taskless-expiry";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
+import { scaffoldTask } from "../helpers/fixtures";
 import { NOW, seedSchedulerRuntime } from "../helpers/scheduler-foundation";
 
 const exporter = new InMemorySpanExporter();
@@ -109,6 +111,125 @@ describe("scheduler tracing", () => {
       expect(query?.parentSpanContext?.spanId).toBe(claim?.spanContext().spanId);
     } finally {
       remove();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("reports CI head ages from handler outcomes once per scheduled poll", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const { accountId } = await scaffoldTask(db, { withWorker: false });
+      const now = new Date();
+      // Two pages, each with a retained head first and failing heads after it. Ages fall with n.
+      await db.execute(sql`INSERT INTO forge_ci_head_states
+          (account_id, provider, host, forge_repo_id, head_sha, authority, project_ids, created_at)
+        SELECT ${accountId}, 'github', 'github.com', '1', n::text, '{}', '{}',
+          ${now}::timestamptz - CASE n WHEN 0 THEN interval '50 hours' WHEN 1 THEN interval '49 hours'
+            ELSE interval '48 hours' END
+        FROM generate_series(0, 501) n`);
+      let failing = false;
+      let inspected = 0;
+      const job = createTasklessExpiryJob(db, { includePlanCatalog: true }, () => {
+        if (failing) return Promise.reject(new Error("expiry failed"));
+        return Promise.resolve([0, 500].includes(inspected++ % 502) ? "retained" : false);
+      });
+      const runPage = async () => {
+        exporter.reset();
+        warn.mockClear();
+        await withSpan("test.expiry.page", {}, async () => {
+          const [item] = await job.claim(db, { limit: 1, now });
+          if (!item) throw new Error("missing CI head page");
+          await job.run(item, new AbortController().signal).catch(() => undefined);
+        });
+        const span = exporter.getFinishedSpans().find((s) => s.name === "test.expiry.page");
+        return {
+          retained: span?.attributes["expiry.retained_age_seconds.forge_ci_head_states"],
+          overdue: warn.mock.calls
+            .filter(([event]) => event === "taskless_expiry_overdue")
+            .map(([, detail]) => detail as object),
+        };
+      };
+      const overdue = (hours: number) => [
+        { table: "forge_ci_head_states", oldestAgeSeconds: hours * 3600 },
+      ];
+      const reported = { retained: 50 * 3600, overdue: overdue(49) };
+
+      job.onScheduledPoll?.();
+      expect(await runPage()).toEqual(reported);
+      expect(await runPage()).toEqual({ retained: undefined, overdue: [] });
+      expect(inspected).toBe(502);
+
+      job.onScheduledPoll?.();
+      expect(await runPage()).toEqual(reported);
+      expect(await runPage()).toEqual({ retained: undefined, overdue: [] });
+
+      failing = true;
+      job.onScheduledPoll?.();
+      expect(await runPage()).toEqual({ retained: undefined, overdue: overdue(50) });
+    } finally {
+      warn.mockRestore();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each([
+    { name: "only retained rows", ordinary: 0 },
+    { name: "a page of ordinary rows behind them", ordinary: 501 },
+  ])("reports the retained inbox age once per scheduled poll with $name", async ({ ordinary }) => {
+    const { db, pglite } = await createTestDatabase();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const { accountId } = await scaffoldTask(db, { withWorker: false });
+      const now = new Date();
+      await db.execute(sql`INSERT INTO integration_inbox
+          (account_id, provider, connection_key, occurrence_id, payload_hash, event_class, event_type,
+            actor, envelope, payload, access_target, received_at, created_at)
+        SELECT ${accountId}, 'fixture', 'retained-age', n::text, repeat('a', 64), 'fresh', 'message',
+          '{}', '{}', '{}',
+          CASE WHEN n = 0 THEN '{"frozen":{"mode":"pinned_machine"}}'::jsonb ELSE '{}'::jsonb END,
+          ${now}::timestamptz,
+          ${now}::timestamptz - CASE WHEN n = 0 THEN interval '48 hours' ELSE interval '30 hours' END
+        FROM generate_series(0, ${ordinary}::int) n`);
+      const job = createTasklessExpiryJob(db, { includePlanCatalog: true });
+      const claim = async () => {
+        exporter.reset();
+        warn.mockClear();
+        const [item] = await withSpan("test.expiry.claim", {}, () =>
+          Promise.resolve(job.claim(db, { limit: 1, now })),
+        );
+        const span = exporter.getFinishedSpans().find((s) => s.name === "test.expiry.claim");
+        return {
+          item,
+          retained: span?.attributes["expiry.retained_age_seconds.integration_inbox"],
+          overdue: warn.mock.calls
+            .filter(([event]) => event === "taskless_expiry_overdue")
+            .map(([, detail]) => detail as object),
+        };
+      };
+      const reported = {
+        retained: 48 * 3600,
+        overdue: ordinary ? [{ table: "integration_inbox", oldestAgeSeconds: 30 * 3600 }] : [],
+      };
+
+      job.onScheduledPoll?.();
+      const first = await claim();
+      expect(first).toMatchObject(reported);
+      if (first.item) await job.run(first.item, new AbortController().signal);
+
+      // Leave the refill's page unrun so the next poll starts from the same cursor.
+      const refill = await claim();
+      expect(refill).toMatchObject({ retained: undefined, overdue: [] });
+
+      job.onScheduledPoll?.();
+      const next = await claim();
+      expect(next).toMatchObject(reported);
+      expect([first, refill, next].map(({ item }) => Boolean(item))).toEqual(
+        Array(3).fill(ordinary > 0),
+      );
+      expect(Boolean(next.item?.page.after)).toBe(ordinary > 0);
+    } finally {
+      warn.mockRestore();
       await destroyTestDatabase(pglite);
     }
   });
