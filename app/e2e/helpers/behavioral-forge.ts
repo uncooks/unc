@@ -21,6 +21,7 @@ import { once } from "node:events";
 import { z } from "zod";
 import type { JsonObject, JsonValue } from "@/lib/json-value";
 import {
+  PINNED_GITLAB_CI,
   readCommitChecksValueSchema,
   providerOpResultSchemas,
   type ProviderOpResult,
@@ -826,7 +827,10 @@ export function forgeRuntimeResults(rest: ForgeRest): FakeProviderOpResults {
     },
     readCommitChecks: async ({ op }) => {
       if (!(await identity(op.expectedRepositoryId))) return mismatch;
-      return { ok: true, value: rest.getInventory(op.sha) };
+      const value = rest.getInventory(op.sha);
+      // A scoped merge request read names its head pipeline, or proves that it has none.
+      const scoped = value.status === "ok" && value.commonPipelineIds && op.pullRequestNumber;
+      return { ok: true, value: scoped ? { mrPipelineId: null, ...value } : value };
     },
     readFailedJobDetails: async ({ op }) => {
       if (!(await identity(op.expectedRepositoryId))) return mismatch;
@@ -917,7 +921,11 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
     (!input.separateProviderRuntime ? input.executionRuntime : undefined) ??
     (ownedRuntime = await connectFakeRuntime(client, origin, {
       ackCommands: true,
-      capabilities: ["repository-bound-reads-v1", "repository-bound-branches-v1"],
+      capabilities: [
+        "repository-bound-reads-v1",
+        "repository-bound-branches-v1",
+        ...PINNED_GITLAB_CI,
+      ],
       results: {
         ProviderOp: forgeRuntimeResults(rest),
         InspectGitMergeability: (command) => ({

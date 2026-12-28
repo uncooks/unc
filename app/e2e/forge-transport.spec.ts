@@ -1,5 +1,6 @@
 import type { RuntimeCommandBody } from "@/server/runtime/protocol";
 import { isJsonObject } from "@/lib/json-value";
+import { parseForgeRemoteConnectionKey } from "@/server/integrations/forge/contracts";
 import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { expect, test, type Page } from "@playwright/test";
@@ -549,40 +550,60 @@ test.describe("Forge signed running-app journeys", () => {
     return sent;
   }
 
+  type Provider = "github" | "gitlab";
+
+  /** A settled commit waits for its next hook. GitHub can list a run late, so its
+   * reads go on for up to ten minutes. */
+  function awaitsHook(provider: Provider, dueAt: Date | null) {
+    if (!dueAt) return true;
+    return provider === "github" && dueAt.getTime() - Date.now() <= 10 * 60_000;
+  }
+
+  /** The inventory of the run, or the GitLab pipeline and its job, that the hook `id` names. */
   function checks(
+    provider: Provider,
     forge: Awaited<ReturnType<typeof setup>>["forge"],
     outcome: "failure" | "success",
     revision: number,
-    item: { id: string; kind: "job" | "run"; attempt: number | null } = {
-      id: "201",
-      kind: "run",
+    { id, attempt }: { id: string; attempt: number } = {
+      id: String(200 + revision),
       attempt: revision,
     },
   ) {
+    const gitlab = provider === "gitlab";
+    const settled = { name: "tests", status: "completed", conclusion: outcome } as const;
     forge.rest.setChecks({
       status: "ok",
-      items: [
-        {
-          ...item,
-          name: "tests",
-          status: "completed",
-          conclusion: outcome,
-        },
-      ],
+      ...(gitlab && { commonPipelineIds: [id], excludedTagPipelineIds: [] }),
+      items: gitlab
+        ? (["pipeline", "job"] as const).map((kind) => ({
+            ...settled,
+            kind,
+            id,
+            pipelineId: id,
+            attempt: null,
+          }))
+        : [{ ...settled, kind: "run", id, attempt }],
       settlements: [
         {
           kind: "completed",
           failed: outcome === "failure" ? ["tests"] : [],
           succeeded: outcome === "success" ? ["tests"] : [],
-          failedJobs: outcome === "failure" ? [{ name: "tests", id: item.id }] : [],
+          failedJobs: outcome === "failure" ? [{ name: "tests", id }] : [],
           cleared: [],
           statusRevision: revision,
+          ...(gitlab && {
+            progress: {
+              pipelineId: Number(id),
+              jobs: [{ key: "tests", id: Number(id), name: "tests", status: outcome, final: true }],
+            },
+          }),
         },
       ],
       failedJobs:
-        outcome === "failure" ? [{ checkName: "tests", jobId: item.id, name: "unit tests" }] : [],
+        outcome === "failure" ? [{ checkName: "tests", jobId: id, name: "unit tests" }] : [],
     });
-    forge.rest.setJobLog(item.id, "FAIL expected green\nAssertionError: fixture failure excerpt\n");
+    forge.rest.setJobLog(id, "FAIL expected green\nAssertionError: fixture failure excerpt\n");
   }
 
   for (const provider of ["github", "gitlab"] as const) {
@@ -902,8 +923,7 @@ test.describe("Forge signed running-app journeys", () => {
               provider,
               eventTypes: [`${provider}.ci`],
               authorityConfig: {
-                via: "pat",
-                projectId,
+                ...parseForgeRemoteConnectionKey(provider, forge.automationInput.connectionKey),
                 repository: {
                   host: forge.automationInput.host,
                   id: forge.automationInput.repositoryId,
@@ -924,12 +944,8 @@ test.describe("Forge signed running-app journeys", () => {
           });
           const job = scenario.startsWith("job-");
           const lateBranch = scenario === "job-late-branch";
-          const item =
-            provider === "gitlab"
-              ? ({ kind: "job", attempt: null } as const)
-              : ({ kind: "run", attempt: 1 } as const);
           const retryJobId = 202;
-          checks(forge, "failure", 1, lateBranch ? { ...item, id: "201" } : undefined);
+          checks(provider, forge, "failure", 1);
           const event = job
             ? provider === "github"
               ? "workflow_job"
@@ -956,9 +972,10 @@ test.describe("Forge signed running-app journeys", () => {
             await expect
               .poll(async () => {
                 await forge.route();
-                return (await forge.inspect()).ci[0];
+                const head = (await forge.inspect()).ci[0];
+                return head && { ...head, awaitsHook: awaitsHook(provider, head.dueAt) };
               })
-              .toMatchObject({ generation: 1, inventoryStatus: "failed", dueAt: null });
+              .toMatchObject({ generation: 1, inventoryStatus: "failed", awaitsHook: true });
             if (!lateBranch)
               await expect
                 .poll(async () => {
@@ -1001,7 +1018,7 @@ test.describe("Forge signed running-app journeys", () => {
                       advanced: current.demandRevision > head.demandRevision,
                       covered: current.coveredDemandRevision === current.demandRevision,
                       inventoryStatus: current.inventoryStatus,
-                      dueAt: current.dueAt,
+                      awaitsHook: awaitsHook(provider, current.dueAt),
                       retryLastError: current.retryLastError,
                     }
                   );
@@ -1011,7 +1028,7 @@ test.describe("Forge signed running-app journeys", () => {
                   advanced: true,
                   covered: true,
                   inventoryStatus: "failed",
-                  dueAt: null,
+                  awaitsHook: true,
                   retryLastError: null,
                 });
               const unchanged = await forge.inspect();
@@ -1021,7 +1038,7 @@ test.describe("Forge signed running-app journeys", () => {
               );
               expect(unchanged.tasks).toHaveLength(0);
 
-              checks(forge, "failure", 2, { ...item, id: String(retryJobId) });
+              checks(provider, forge, "failure", 2, { id: String(retryJobId), attempt: 1 });
               const retry = forge.pipeline({
                 kind: "workflow_run",
                 id: retryJobId,
@@ -1067,11 +1084,13 @@ test.describe("Forge signed running-app journeys", () => {
               status: "settled",
             }),
           );
-          expect(state.ci).toContainEqual(
+          expect(
+            state.ci.map((head) => ({ ...head, awaitsHook: awaitsHook(provider, head.dueAt) })),
+          ).toContainEqual(
             expect.objectContaining({
               generation: lateBranch ? 2 : 1,
               retryLastError: null,
-              dueAt: null,
+              awaitsHook: true,
             }),
           );
           expect(state.inbox.filter((row) => row.eventType === `${provider}.ci`)).toMatchObject([
@@ -1128,7 +1147,7 @@ test.describe("Forge signed running-app journeys", () => {
             runtimeId: forge.runtime.runtimeId,
           });
         }
-        checks(forge, "failure", 1);
+        checks(provider, forge, "failure", 1);
         const event = provider === "github" ? "workflow_run" : "Pipeline Hook";
         const payload = forge.pipeline({ kind: "workflow_run", conclusion: "failure" });
         const deliveryId = randomUUID();
@@ -1177,7 +1196,7 @@ test.describe("Forge signed running-app journeys", () => {
       try {
         const { task, publish } = await publicationTask(fixture);
         await publish("result");
-        checks(forge, "failure", 1);
+        checks(provider, forge, "failure", 1);
         const event = provider === "github" ? "check_run" : "Pipeline Hook";
         const payload = forge.pipeline({ conclusion: "failure" });
         const deliveryId = randomUUID();
@@ -1239,7 +1258,7 @@ test.describe("Forge signed running-app journeys", () => {
           (await forge.inspect()).inbox.filter((row) => row.eventType === `${provider}.ci`),
         ).toHaveLength(1);
         expect(await deliveredCi(forge, task.id)).toHaveLength(1);
-        checks(forge, "failure", 2);
+        checks(provider, forge, "failure", 2);
         await forge.deliver(event, forge.pipeline({ conclusion: "failure", id: 202 }));
         await expect
           .poll(async () => {
@@ -1250,7 +1269,7 @@ test.describe("Forge signed running-app journeys", () => {
         expect(
           (await forge.inspect()).reviews.filter((row) => row.taskId === task.id),
         ).toHaveLength(1);
-        checks(forge, "success", 3);
+        checks(provider, forge, "success", 3);
         await forge.deliver(event, forge.pipeline({ conclusion: "success", id: 203 }));
         await expect
           .poll(async () => {
@@ -1264,7 +1283,7 @@ test.describe("Forge signed running-app journeys", () => {
         expect((await forge.inspect()).tasks.find((row) => row.id === task.id)?.phase).toBe(
           "execute",
         );
-        checks(forge, "failure", 4);
+        checks(provider, forge, "failure", 4);
         await forge.deliver(event, forge.pipeline({ conclusion: "failure", id: 204 }));
         await expect
           .poll(async () => {
@@ -1465,7 +1484,7 @@ test.describe("Forge signed running-app journeys", () => {
         const beforeCi = await forge.inspect();
         const beforeCiMessages = messages(beforeCi).length;
         const previousDeliveries = new Set(beforeCi.deliveries.map((row) => row.id));
-        checks(forge, "failure", 1);
+        checks(provider, forge, "failure", 1);
         await forge.deliver(
           provider === "github" ? "check_run" : "Pipeline Hook",
           forge.pipeline({ conclusion: "failure", sha: "d".repeat(40) }),
@@ -1594,8 +1613,7 @@ test.describe("Forge signed running-app journeys", () => {
             provider,
             eventTypes: [`${provider}.push`],
             authorityConfig: {
-              via: "pat",
-              projectId,
+              ...parseForgeRemoteConnectionKey(provider, forge.automationInput.connectionKey),
               repository: {
                 host: forge.automationInput.host,
                 id: forge.automationInput.repositoryId,
@@ -1762,7 +1780,7 @@ test.describe("Forge signed running-app journeys", () => {
       try {
         const { publish } = await publicationTask(fixture);
         await publish("push");
-        checks(forge, "success", 1);
+        checks("github", forge, "success", 1);
         expect((await forge.deliver(kind, forge.pipeline({ kind }))).status).toBe(200);
         await expect
           .poll(async () => {
