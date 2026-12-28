@@ -258,6 +258,32 @@ describePostgres("runtime pass and safety plans with terminal agent history", ()
       );
       expect(await ready()).toBe(true);
       expect(await safety()).toHaveLength(1);
+
+      // The reviewer is busy: each repair queued behind the running pass finds
+      // that pass without reading the reviewer's finished ones.
+      const repairs = 100;
+      await session.query(
+        `INSERT INTO validations (id, project_id, number, task_id, kind, status, purpose, validator_agent_id)
+         SELECT 'busy-pass-' || n, $1, 200000 + n, $2, 'result',
+           CASE WHEN n = 0 THEN 'running' ELSE 'completed' END, 'fresh', $3
+         FROM generate_series(0, 500) n`,
+        [host.project_id, host.task_id, retryAgentId],
+      );
+      await session.query(
+        `INSERT INTO validations (id, project_id, number, task_id, kind, status, purpose, validator_agent_id, plan_id, round_id)
+         SELECT 'busy-repair-' || n, $1, 300000 + n, $2, 'plan', 'queued', 'repair-' || n, $3, 'ready-plan', 'ready-round'
+         FROM generate_series(2, $4) n`,
+        [host.project_id, host.task_id, retryAgentId, repairs],
+      );
+      await session.query("ANALYZE validations");
+      expect(await ready()).toBe(false);
+      expect(await safety()).toEqual([]);
+      const busy = lookups(await explain(query)).filter((node) => node["Actual Loops"] === repairs);
+      expect(busy).toHaveLength(1);
+      expect(busy[0]?.["Index Name"]).toBe("validations_validator_agent_id_idx");
+      // One older repair, then the running pass.
+      expect(busy[0]?.["Actual Rows"]).toBeLessThanOrEqual(2);
+      expect(busy[0]?.["Rows Removed by Filter"] ?? 0).toBe(0);
     } finally {
       await session.query("ROLLBACK");
     }

@@ -5,11 +5,15 @@ import { agentExecutionPausedSql } from "@/server/task-state/pause-policy";
  * A `queued` pass that `promoteDeferredValidationPasses` can move now. It leaves
  * out what the promoter would keep waiting on: a paused task, a validator with
  * an unconfirmed recycle stop, an armed retry marker or another running pass.
+ * A pass that waits for a runtime or goal slot still counts, because only the
+ * promoter's locked admission can tell.
  * The sweep and the runtime safety check share it, so the check never wakes a
  * runtime for a pass the sweep would skip.
  *
  * Every read is one lookup by the pass's own keys, so its cost follows the
  * queued passes and never the agents or the running passes of other validators.
+ * The running-pass read stops at its first match; its `OFFSET 0` keeps the
+ * planner off the index of every running pass.
  * The pause read is the validator's: it covers its own task and the task of
  * every pass queued for it, this one included.
  */
@@ -20,8 +24,9 @@ export function deferredValidationReadySql(pass: SQL): SQL {
       OR host.validator_recycle_stop_confirmed_at IS NOT NULL)
       FROM agents host WHERE host.id = ${validatorId})
     AND (SELECT own.status = 'running' FROM validation_rounds own WHERE own.id = ${pass}.round_id)
-    AND NOT (SELECT bool_or(peer.status = 'running') FROM validations peer
-      WHERE peer.validator_agent_id = ${validatorId})
+    AND (SELECT true FROM (SELECT v.status FROM validations v
+      WHERE v.validator_agent_id = ${validatorId} OFFSET 0) peer
+      WHERE peer.status = 'running' LIMIT 1) IS NULL
     AND NOT ${agentExecutionPausedSql(validatorId)})`;
 }
 

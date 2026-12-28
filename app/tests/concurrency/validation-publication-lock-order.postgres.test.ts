@@ -329,7 +329,7 @@ describePostgres("validation completion on a shared runtime", () => {
     const running = must(opened.validations[0], "running pass");
     expect(running).toMatchObject({ status: "running", validatorAgentId: reviewer.agent.id });
     const notification = await raiseTestNotification(seed.db, child);
-    // Its condition was already checked, so the completion has to arm it again.
+    // Clear the notification deadline so the completion must rearm it.
     await seed.db
       .update(userNotifications)
       .set({ conditionCheckAt: null })
@@ -653,7 +653,10 @@ describePostgres("validation completion on a shared runtime", () => {
       expect(await env.readCommitted("SELECT id FROM runtimes WHERE id = $1", [doomed])).toEqual(
         [],
       );
-      expect(await wokenRuntimes(f)).not.toContain(doomed);
+      // The completion wakes all three; only the deleted runtime misses out.
+      expect(await wokenRuntimes(f)).toEqual(
+        [f.a.runtimeId, f.b.runtimeId, f.c.runtimeId].filter((id) => id !== doomed).sort(),
+      );
     },
     120_000,
   );
