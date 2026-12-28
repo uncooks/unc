@@ -1,6 +1,7 @@
 import { normalizeValidatorRoleSlug } from "@/server/engine/validator-selection";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { eq } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import type { JsonValue } from "@/lib/json-value";
@@ -387,10 +388,12 @@ describePostgres("validation completion on a shared runtime", () => {
     await seed.query("DELETE FROM scheduler_wakeups WHERE runtime_id = ANY($1)", [
       [a.runtimeId, b.runtimeId, c.runtimeId],
     ]);
+    // The reviewer reports from a live process, so its completion recycles it.
     const [reviewerRow] = await seed.db
-      .select()
-      .from(agents)
-      .where(eq(agents.id, reviewer.agent.id));
+      .update(agents)
+      .set({ pid: 4242, turnIncarnationId: randomUUID() })
+      .where(eq(agents.id, reviewer.agent.id))
+      .returning();
     return {
       goal,
       child,
@@ -448,21 +451,32 @@ describePostgres("validation completion on a shared runtime", () => {
   }
 
   /**
-   * Run `during` while the completion waits in its due-work write. By then it
+   * Run `during` while the completion waits: in the write that finishes its
+   * pass, in its due-work write, or at its commit. By the due-work write it
    * holds every owner and due-work lock it takes before the project card.
    */
   async function whileParked(
     completer: PostgresSession,
     f: Review,
     during: (completion: Promise<object>) => Promise<void>,
+    at: "pass" | "due work" | "commit" = "due work",
   ) {
-    const keeper = await env.session("due-work gate");
-    const gate = await installTriggerGate(
-      keeper,
-      "user_notifications",
-      "UPDATE",
-      `NEW.id = '${f.notificationId}' AND NEW.condition_check_at IS DISTINCT FROM OLD.condition_check_at`,
-    );
+    const keeper = await env.session("completion gate");
+    const gate =
+      at === "due work"
+        ? await installTriggerGate(
+            keeper,
+            "user_notifications",
+            "UPDATE",
+            `NEW.id = '${f.notificationId}' AND NEW.condition_check_at IS DISTINCT FROM OLD.condition_check_at`,
+          )
+        : await installTriggerGate(
+            keeper,
+            "validations",
+            "UPDATE",
+            `NEW.id = '${f.running.validationId}' AND NEW.status = 'completed' AND OLD.status <> 'completed'`,
+            at === "commit" ? "COMMIT" : "BEFORE",
+          );
     await gate.close();
     const completion = complete(completer, f);
     const settled = Promise.allSettled([completion]);
@@ -632,20 +646,25 @@ describePostgres("validation completion on a shared runtime", () => {
       ).toHaveLength(1);
   }, 120_000);
 
-  it.each(["a", "b", "c"] as const)(
-    "does not deadlock with deletion of runtime %s behind a parked completion",
-    async (target) => {
+  it.each(
+    (["pass", "due work"] as const).flatMap((at) =>
+      (["a", "b", "c"] as const).map((target) => ({ at, target })),
+    ),
+  )(
+    "does not deadlock with deletion of runtime $target behind a completion parked in its $at write",
+    async ({ at, target }) => {
       const f = await review();
       const doomed = f[target].runtimeId;
       const completer = await env.session("completion");
       const deleter = await env.session("deletion");
       const before = await deadlockCount(env, [completer, deleter]);
       let deletion: Promise<void> | undefined;
-      await whileParked(completer, f, async () => {
+      const duringPark = async () => {
         deletion = deleteRuntime(deleter, f, doomed);
         void deletion.catch(() => undefined);
         await env.waitUntilBlockedBy([deleter], completer);
-      });
+      };
+      await whileParked(completer, f, duringPark, at);
       await deletion;
       await flushBackgroundWork();
       expect(await deadlockCount(env, [completer, deleter])).toBe(before);
@@ -657,6 +676,49 @@ describePostgres("validation completion on a shared runtime", () => {
       expect(await wokenRuntimes(f)).toEqual(
         [f.a.runtimeId, f.b.runtimeId, f.c.runtimeId].filter((id) => id !== doomed).sort(),
       );
+    },
+    120_000,
+  );
+
+  it.each([{ own: false }, { own: true }])(
+    "holds the gate of every runtime it locks (%o)",
+    async (options) => {
+      const f = await review(options);
+      const extra = await runtime(f.goal.accountId, "child coordinator runtime");
+      await seed.db
+        .update(tasks)
+        .set({ runtimeId: f.c.runtimeId })
+        .where(eq(tasks.id, f.goal.taskId));
+      await seed.db
+        .update(agents)
+        .set({ runtimeId: extra.runtimeId })
+        .where(and(eq(agents.id, f.child.coordinator.id), isNull(agents.runtimeId)));
+      await seed.db
+        .update(agents)
+        .set({ pid: 4243, turnIncarnationId: randomUUID(), state: "idle" })
+        .where(and(inArray(agents.taskId, [f.goal.taskId, f.child.taskId]), isNull(agents.pid)));
+      const completer = await env.session("completion");
+      const probe = await env.session("probe");
+      const state = (table: string, column: string, id: string) =>
+        nowaitProbe(probe, `SELECT 1 FROM ${table} WHERE ${column} = $1 FOR UPDATE NOWAIT`, [id]);
+      const locked: string[] = [];
+      const ungated: string[] = [];
+      await whileParked(
+        completer,
+        f,
+        async () => {
+          for (const { runtimeId } of [f.a, f.b, f.c, extra]) {
+            if ((await state("runtimes", "id", runtimeId)) !== "locked") continue;
+            locked.push(runtimeId);
+            if ((await state("runtime_authority_gates", "runtime_id", runtimeId)) !== "locked")
+              ungated.push(runtimeId);
+          }
+        },
+        "commit",
+      );
+      // The recycle of the live reviewer always reaches its runtime.
+      expect(locked).toContain(f.a.runtimeId);
+      expect(ungated).toEqual([]);
     },
     120_000,
   );

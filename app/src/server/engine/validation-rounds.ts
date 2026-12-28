@@ -168,7 +168,7 @@ import {
   terminallyRemovePendingInputs,
 } from "@/server/engine/pending-input-outbox";
 import { armResultPublicationRequested } from "@/server/engine/results/publication-request";
-import { deferredValidationReadySql } from "@/server/engine/deferred-validation-sql";
+import { queuedPassOpenSql, validatorTakesPassSql } from "@/server/engine/deferred-validation-sql";
 import { refuseManualResultValidationWhileDeferred } from "@/server/engine/results/deferred-round-state";
 import { freezeDocumentAwareInput } from "@/server/engine/document-manifest";
 import { getCoordinatorAgentForTask } from "@/server/engine/coordinator";
@@ -3080,18 +3080,23 @@ export async function sweepDeferredValidationAdmissions(
   const limit = opts.runtimeId === undefined ? (opts.limit ?? 20) : 500;
   let cursor = 0;
   for (;;) {
-    const rows = await db
+    // Distinct first, so each validator's readiness is read once.
+    const waiting = db
       .selectDistinct({ validatorAgentId: validations.validatorAgentId })
       .from(validations)
-      .innerJoin(agents, eq(agents.id, validations.validatorAgentId))
+      .where(and(queuedPassOpenSql(sql`validations`), gt(validations.validatorAgentId, cursor)))
+      .as("waiting");
+    const rows = await db
+      .select({ validatorAgentId: waiting.validatorAgentId })
+      .from(waiting)
+      .innerJoin(agents, eq(agents.id, waiting.validatorAgentId))
       .where(
         and(
           opts.runtimeId === undefined ? undefined : eq(agents.runtimeId, opts.runtimeId),
-          gt(validations.validatorAgentId, cursor),
-          deferredValidationReadySql(sql`validations`),
+          validatorTakesPassSql(sql`${waiting.validatorAgentId}`),
         ),
       )
-      .orderBy(validations.validatorAgentId)
+      .orderBy(waiting.validatorAgentId)
       .limit(limit);
     for (const row of rows) {
       if (row.validatorAgentId === null) continue;
@@ -3453,27 +3458,34 @@ export async function lockValidationTaskForPass(tx: Tx, validationId: string): P
 }
 
 /**
- * Fence gates for a validator completing its running pass: the runtimes its
- * reviewed task and that task's goal are pinned to. The completion updates those
- * task rows more than once, and PostgreSQL re-checks a row's foreign keys when
- * its own transaction updates it again. That check locks the pinned runtime,
+ * Fence gates for a validator completing its pass: its own runtime, and the
+ * runtimes the reviewed task and that task's goal are pinned to. The completion
+ * updates those task rows more than once, and the recycle of a live validator
+ * updates the validator's row twice. PostgreSQL re-checks a row's foreign keys
+ * when its own transaction updates it again. That check locks the runtime,
  * which deletion holds while it waits for the tasks. The gate makes deletion
  * wait before it takes the runtime row.
  */
-export async function readCompletionPinnedRuntimeIds(
+export async function readCompletionRuntimeIds(
   db: AppDb | Tx,
   validatorAgentId: number,
 ): Promise<string[]> {
   const goal = alias(tasks, "goal_task");
-  const pins = await db
-    .select({ own: tasks.runtimeId, goal: goal.runtimeId })
-    .from(validations)
-    .innerJoin(tasks, eq(tasks.id, validations.taskId))
+  const rows = await db
+    .select({
+      validator: agents.runtimeId,
+      reviewed: tasks.runtimeId,
+      goal: goal.runtimeId,
+    })
+    .from(agents)
+    .leftJoin(
+      validations,
+      and(eq(validations.validatorAgentId, agents.id), eq(validations.status, "running")),
+    )
+    .leftJoin(tasks, eq(tasks.id, validations.taskId))
     .leftJoin(goal, eq(goal.id, tasks.goalTaskId))
-    .where(
-      and(eq(validations.validatorAgentId, validatorAgentId), eq(validations.status, "running")),
-    );
-  return pins.flatMap((pin) => [pin.own, pin.goal]).filter((id) => id !== null);
+    .where(eq(agents.id, validatorAgentId));
+  return rows.flatMap((row) => [row.validator, row.reviewed, row.goal]).filter((id) => id !== null);
 }
 
 /** `inTransaction` for a pass terminal writer: a root transaction retries a stale owner prelock. */

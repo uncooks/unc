@@ -6,7 +6,7 @@ import { projects, validationFindings, validations } from "@/server/db/schema";
 import { McpToolError } from "@/server/engine/delivery";
 import { reportFinding, updateFinding } from "@/server/engine/findings";
 import { completeValidationPass } from "@/server/engine/validation";
-import { readCompletionPinnedRuntimeIds } from "@/server/engine/validation-rounds";
+import { readCompletionRuntimeIds } from "@/server/engine/validation-rounds";
 import { publishPostCommitTaskMutation } from "@/server/engine/user-signals";
 import { mcpToolCommandId } from "@/server/mcp/command-id";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
@@ -254,8 +254,7 @@ export function registerValidatorTools(
         },
         {
           prelock: {
-            runtimeGates: (discoveryDb) =>
-              readCompletionPinnedRuntimeIds(discoveryDb, session.agentId),
+            runtimeGates: (discoveryDb) => readCompletionRuntimeIds(discoveryDb, session.agentId),
           },
         },
       ),
