@@ -1462,6 +1462,40 @@ describe("connection edge during visibility catch-up", () => {
       expect(linked.read).toHaveBeenCalledTimes(1);
     });
 
+    it.each(["taskChanges", "taskChangeSummaries"] as const)(
+      "follows a slow memory.%s read once for the writes that arrive during it",
+      async (name) => {
+        const f = providerHarness();
+        await opened(f);
+        const [own, other] = [scope, { ...scope, taskId: "other" }].map((input) =>
+          mounted(f, getQueryKey(trpc.memory[name], input, "query")),
+        );
+        await must(own, "own").respond({ entries: [] });
+        await must(other, "other").respond({ entries: [] });
+        const write = () => {
+          f.send({ type: "memoryChanged", projectId: scope.projectId, taskId: scope.taskId });
+        };
+        write();
+        await flush();
+        const { read, aborts, respond, state } = must(own, "own");
+        expect(read).toHaveBeenCalledTimes(2);
+        write();
+        await vi.advanceTimersByTimeAsync(1000);
+        write();
+        await respond({ entries: ["older"] }, 1000);
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(read).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(300);
+        expect(read).toHaveBeenCalledTimes(3);
+        await respond({ entries: ["newest"] });
+        await vi.advanceTimersByTimeAsync(6000);
+        expect(state()?.data).toEqual({ entries: ["newest"] });
+        expect(read).toHaveBeenCalledTimes(3);
+        expect(aborts).not.toHaveBeenCalled();
+        expect(must(other, "other").read).toHaveBeenCalledTimes(1);
+      },
+    );
+
     it.each([
       ["a memory change", { type: "projectMemoryChanged", projectId: "p1" }],
       ["the socket's registration", registered],

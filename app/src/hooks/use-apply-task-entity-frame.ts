@@ -160,22 +160,31 @@ export function isRefreshedSliceQuery(queryKey: QueryKey): boolean {
 }
 
 /**
- * Refreshes the cached task slices a change outside their task made stale: a
- * reconnect, or a role, runtime or project signal. All of them are marked stale
- * at once, which revokes their confirmation. The mounted ones are then refetched
- * through the shared coalescer. No task version covers such a change, so only a
- * read started after it counts.
+ * Refreshes the cached task slices made stale by a change no task version
+ * covers: a reconnect, or a memory, role, runtime or project signal. All of
+ * them are marked stale at once, which revokes their confirmation. The mounted
+ * ones are then refetched through the shared coalescer, where only a read
+ * started after the change counts.
  */
 export function refreshTaskSliceQueries(
   queryClient: QueryClient,
-  { paths, projectId }: { paths?: readonly RefreshedQueryPath[]; projectId?: string } = {},
+  {
+    paths,
+    projectId,
+    taskId,
+  }: { paths?: readonly RefreshedQueryPath[]; projectId?: string; taskId?: string } = {},
 ): Promise<void> {
   const wanted: ReadonlySet<string> = paths ? new Set(paths) : REFRESHED_QUERY_PATHS;
   const targets = new Map<string, SliceInvalidationTarget>();
   const stale = queryClient.getQueryCache().findAll({
-    predicate: ({ queryKey }) =>
-      wanted.has(queryPath(queryKey) ?? "") &&
-      (projectId === undefined || querySliceScope(queryKey).projectId === projectId),
+    predicate: ({ queryKey }) => {
+      const scope = querySliceScope(queryKey);
+      return (
+        wanted.has(queryPath(queryKey) ?? "") &&
+        (projectId === undefined || scope.projectId === projectId) &&
+        (taskId === undefined || scope.taskId === taskId)
+      );
+    },
   });
   const matched = new Set(stale);
   void queryClient
@@ -184,11 +193,11 @@ export function refreshTaskSliceQueries(
   for (const query of stale) {
     if (!query.isActive()) continue;
     const path = queryPath(query.queryKey) as RefreshedQueryPath;
-    const { projectId: queryProjectId = "", taskId = "" } = querySliceScope(query.queryKey);
+    const input = querySliceScope(query.queryKey);
     // A family without a scope spans projects, so each of its queries is a target.
     const family = UNSCOPED_SLICE_QUERY_PATHS.has(path as SliceQueryPath)
       ? { key: `${path}:${query.queryHash}`, queryKey: query.queryKey }
-      : sliceQueryFamily(path, { projectId: queryProjectId, taskId });
+      : sliceQueryFamily(path, { projectId: input.projectId ?? "", taskId: input.taskId ?? "" });
     targets.set(family.key, {
       ...family,
       invalidate: (options) =>

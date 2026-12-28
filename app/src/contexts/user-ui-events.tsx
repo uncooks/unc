@@ -1203,11 +1203,8 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
           break;
 
         case "memoryChanged":
-          void utils.memory.taskChanges.invalidate({
-            projectId: signal.projectId,
-            taskId: signal.taskId,
-          });
-          void utils.memory.taskChangeSummaries.invalidate({
+          void refreshTaskSliceQueries(queryClient, {
+            paths: ["memory.taskChanges", "memory.taskChangeSummaries"],
             projectId: signal.projectId,
             taskId: signal.taskId,
           });

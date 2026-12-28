@@ -1,6 +1,14 @@
 "use client";
 
-import { createContext, useCallback, useMemo, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { trpc } from "@/components/providers";
 
 /**
@@ -36,6 +44,15 @@ export interface DescriptionBatch {
 export interface DescriptionBatchResult {
   rows: readonly { seq: number; description: string }[] | undefined;
   failed: boolean;
+  refetch: () => Promise<object>;
+}
+
+export function descriptionBatchResult(query: {
+  data: DescriptionBatchResult["rows"];
+  isError: boolean;
+  refetch: DescriptionBatchResult["refetch"];
+}): DescriptionBatchResult {
+  return { rows: query.data, failed: query.isError && !query.data, refetch: query.refetch };
 }
 
 /**
@@ -70,6 +87,25 @@ export function nextDescriptionBatches(
   }
   if (added.length === 0) return batches;
   return [...batches.filter((batch) => !dropped.has(batch)), ...added];
+}
+
+/**
+ * Sends the request of each batch that is new to `asked` and whose query has
+ * already failed. Such a batch holds the same numbers as a failed one, for
+ * example a full batch, so it has the same query, which does not fetch again
+ * on its own.
+ */
+export function retryRepeatedBatches(
+  batches: readonly DescriptionBatch[],
+  results: readonly DescriptionBatchResult[],
+  asked: WeakSet<DescriptionBatch>,
+): void {
+  for (const [index, batch] of batches.entries()) {
+    if (asked.has(batch)) continue;
+    asked.add(batch);
+    const result = results[index];
+    if (result?.failed) void result.refetch();
+  }
 }
 
 const key = (projectId: string, seq: number) => `${projectId}:${String(seq)}`;
@@ -125,16 +161,18 @@ export function MemoryDescriptionsProvider({
       batches.map((batch) =>
         t.memory.descriptionsBySeqs({ projectId: batch.projectId, seqs: [...batch.seqs] }),
       ),
-    {
-      combine: (answers) =>
-        answers.map(({ data, isError }) => ({ rows: data, failed: isError && !data })),
-    },
+    { combine: (answers) => answers.map(descriptionBatchResult) },
   );
 
   // Rows register after their commit, in one update, so rows mounted together
   // are all in `requested` here and share one batch.
   const next = nextDescriptionBatches(requested, batches, results);
   if (next !== batches) setBatches(next);
+
+  const asked = useRef(new WeakSet<DescriptionBatch>());
+  useEffect(() => {
+    retryRepeatedBatches(batches, results, asked.current);
+  }, [batches, results]);
 
   const descriptions = useMemo(() => batchDescriptions(batches, results), [batches, results]);
 

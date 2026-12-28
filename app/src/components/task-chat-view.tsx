@@ -844,8 +844,7 @@ export const TaskChatView = memo(function TaskChatView({
   const conversationPending = !visitReplayDone || !caughtUp;
   const syncParts = taskSyncParts({ conversationPending, pendingPaths });
   // Latched per mount: once the visit synced, only the conversation falling
-  // behind again shows Syncing; a frame's slice refresh does not. The latch
-  // effect is declared after the replay-driven invalidations below.
+  // behind again shows Syncing; a frame's slice refresh does not.
   const [synced, setSynced] = useState(false);
   const syncSettled = syncParts.length === 0;
   // Until the latch arms, the line stays up even across a pass with nothing
