@@ -565,45 +565,46 @@ test.describe("Forge signed running-app journeys", () => {
     forge: Awaited<ReturnType<typeof setup>>["forge"],
     outcome: "failure" | "success",
     revision: number,
-    { id, attempt }: { id: string; attempt: number } = {
-      id: String(200 + revision),
-      attempt: revision,
-    },
+    ...listed: { id: string; attempt: number }[]
   ) {
     const gitlab = provider === "gitlab";
     const settled = { name: "tests", status: "completed", conclusion: outcome } as const;
+    const runs = listed.length ? listed : [{ id: String(200 + revision), attempt: revision }];
     forge.rest.setChecks({
       status: "ok",
-      ...(gitlab && { commonPipelineIds: [id], excludedTagPipelineIds: [] }),
+      ...(gitlab && { commonPipelineIds: runs.map(({ id }) => id), excludedTagPipelineIds: [] }),
       items: gitlab
-        ? (["pipeline", "job"] as const).map((kind) => ({
-            ...settled,
-            kind,
-            id,
-            pipelineId: id,
-            attempt: null,
-          }))
-        : [{ ...settled, kind: "run", id, attempt }],
-      settlements: [
-        {
-          kind: "completed",
-          failed: outcome === "failure" ? ["tests"] : [],
-          succeeded: outcome === "success" ? ["tests"] : [],
-          failedJobs: outcome === "failure" ? [{ name: "tests", id }] : [],
-          cleared: [],
-          statusRevision: revision,
-          ...(gitlab && {
-            progress: {
-              pipelineId: Number(id),
-              jobs: [{ key: "tests", id: Number(id), name: "tests", status: outcome, final: true }],
-            },
-          }),
-        },
-      ],
+        ? runs.flatMap(({ id }) =>
+            (["pipeline", "job"] as const).map((kind) => ({
+              ...settled,
+              kind,
+              id,
+              pipelineId: id,
+              attempt: null,
+            })),
+          )
+        : runs.map(({ id, attempt }) => ({ ...settled, kind: "run", id, attempt })),
+      settlements: runs.map(({ id }) => ({
+        kind: "completed",
+        failed: outcome === "failure" ? ["tests"] : [],
+        succeeded: outcome === "success" ? ["tests"] : [],
+        failedJobs: outcome === "failure" ? [{ name: "tests", id }] : [],
+        cleared: [],
+        statusRevision: revision,
+        ...(gitlab && {
+          progress: {
+            pipelineId: Number(id),
+            jobs: [{ key: "tests", id: Number(id), name: "tests", status: outcome, final: true }],
+          },
+        }),
+      })),
       failedJobs:
-        outcome === "failure" ? [{ checkName: "tests", jobId: id, name: "unit tests" }] : [],
+        outcome === "failure"
+          ? runs.map(({ id }) => ({ checkName: "tests", jobId: id, name: "unit tests" }))
+          : [],
     });
-    forge.rest.setJobLog(id, "FAIL expected green\nAssertionError: fixture failure excerpt\n");
+    for (const { id } of runs)
+      forge.rest.setJobLog(id, "FAIL expected green\nAssertionError: fixture failure excerpt\n");
   }
 
   for (const provider of ["github", "gitlab"] as const) {
@@ -945,7 +946,15 @@ test.describe("Forge signed running-app journeys", () => {
           const job = scenario.startsWith("job-");
           const lateBranch = scenario === "job-late-branch";
           const retryJobId = 202;
-          checks(provider, forge, "failure", 1);
+          // The provider lists the newest run of each branch.
+          checks(
+            provider,
+            forge,
+            "failure",
+            1,
+            { id: "201", attempt: 1 },
+            ...(conflict ? [{ id: "202", attempt: 1 }] : []),
+          );
           const event = job
             ? provider === "github"
               ? "workflow_job"
