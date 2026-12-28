@@ -44,6 +44,7 @@ import {
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
 import { RepoNotReadyError } from "@/server/git/repo-not-ready";
+import { AUTO_START_MAX } from "@/server/engine/auto-start-budget";
 import { ExecutionRepoUnavailableError } from "@/server/engine/agent-execution-repo";
 import { scaffoldTask, seedCoveringUserChat } from "../helpers/fixtures";
 import type { ScaffoldResult } from "../helpers/fixtures";
@@ -1124,6 +1125,45 @@ describe("reopenConversationalTaskForAgent", () => {
             }
           : coord.executionRepo,
         executionGeneration: matches ? coord.executionGeneration + 1 : coord.executionGeneration,
+      });
+    },
+  );
+
+  it.each([
+    { used: 0, count: 1, errorType: null },
+    { used: AUTO_START_MAX - 1, count: AUTO_START_MAX, errorType: "restart_loop" },
+  ])(
+    "counts a revive's start that fails before the send: $used used",
+    async ({ used, count, errorType }) => {
+      const s = await setupRestedConversation(db, {
+        taskStatus: "running",
+        coordinatorState: "errored",
+      });
+      const coord = await loadCoordinator(db, s.coordinator.id);
+      if (!coord.runtimeId) throw new Error("Missing conversation runtime");
+      await db.update(agents).set({ autoStartCount: used }).where(eq(agents.id, coord.id));
+      await db.insert(pendingAgentInputs).values({
+        id: ulid(),
+        taskId: s.taskId,
+        targetAgentId: coord.id,
+        payload: "Continue the conversation",
+        kind: "review_notice",
+      });
+      vi.mocked(executeSpawnWorker).mockRejectedValueOnce(new Error("preparation failed"));
+
+      await ensureQueuedInputOwner(db, { taskId: s.taskId, agentId: coord.id });
+
+      expect(executeSpawnWorker).toHaveBeenCalledOnce();
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
+      const starts = await db
+        .select()
+        .from(taskEffects)
+        .where(and(eq(taskEffects.taskId, s.taskId), eq(taskEffects.effectKind, "runtime_spawn")));
+      expect(starts).toMatchObject([{ state: "dead", payload: { restartBudget: "charge" } }]);
+      expect(await loadCoordinator(db, coord.id)).toMatchObject({
+        state: "errored",
+        autoStartCount: count,
+        errorType,
       });
     },
   );

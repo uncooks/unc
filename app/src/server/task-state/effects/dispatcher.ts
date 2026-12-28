@@ -142,15 +142,17 @@ async function settleRequestCreatedSpawnFailure(
   effect: TaskEffectRow,
   leaseToken: string,
   error: string,
-  marker: SpawnFailureMarker | null = null,
-  reason?: "auto_start_cap" | "spawn_fenced",
+  options: {
+    marker?: SpawnFailureMarker | null;
+    reason?: "auto_start_cap" | "spawn_fenced";
+    startFailed?: true;
+  } = {},
 ): Promise<"applied" | "lost_lease"> {
   const outcome = await settleRequestSpawnChildFailure(db, {
     effect,
     leaseToken,
     error,
-    reason,
-    marker,
+    ...options,
   });
   return outcome === "lost_lease" ? "lost_lease" : "applied";
 }
@@ -547,8 +549,7 @@ export async function runEffectSweep(
             settlementEffect,
             claimed.leaseToken,
             routed.error,
-            routed.marker ?? null,
-            routed.reason,
+            { marker: routed.marker, reason: routed.reason, startFailed: routed.startFailed },
           );
           if (killed === "applied") await refreshSettledEffectEntity(db, settlementEffect);
         } else if (claimed.effectKind === "runtime_input") {
@@ -576,6 +577,7 @@ export async function runEffectSweep(
             claimed.leaseToken,
             routed.error,
             routed.reason,
+            routed.startFailed,
           );
         } else {
           killed = await settleEffectOwnerMutation(db, routedEffect, (tx) =>
@@ -658,6 +660,7 @@ export async function runEffectSweep(
           routedEffect,
           claimed.leaseToken,
           message,
+          { startFailed: true },
         );
         if (settled === "applied") {
           await refreshSettledEffectEntity(db, routedEffect);

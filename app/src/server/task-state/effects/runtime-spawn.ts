@@ -122,6 +122,7 @@ import { activeConversationBranchRolloverIdSql } from "@/server/engine/results/c
 import {
   isRuntimeEligibleForTask,
   isRuntimeOfflineError,
+  isRuntimePlacementRefusedError,
   lockRuntimeEligibilityForTask,
   lockRuntimeReachabilityForProject,
   runtimeTaskEligibilitySql,
@@ -2427,6 +2428,9 @@ async function handleRuntimeStartAttempt(
           ? { typedRuntimeFailure: { message: normalized.message, error } }
           : {}),
         marker: spawnFailureMarker(error as Error),
+        ...(typeof error === "object" && error !== null && isRuntimePlacementRefusedError(error)
+          ? {}
+          : { startFailed: true }),
         error: reportPublicFailure(normalized ?? error, "runtime-spawn"),
       };
     }
@@ -2718,6 +2722,7 @@ export async function dispatchArmedRuntimeSpawn(
               leaseToken,
               routed.error,
               routed.reason,
+              routed.startFailed,
             )
           : await (async () => {
               const outcome = await settleRequestSpawnChildFailure(db, {
@@ -2726,6 +2731,7 @@ export async function dispatchArmedRuntimeSpawn(
                 error: routed.error,
                 reason: routed.reason,
                 marker: routed.marker,
+                startFailed: routed.startFailed,
               });
               return {
                 outcome: outcome === "lost_lease" ? "lost_lease" : "applied",

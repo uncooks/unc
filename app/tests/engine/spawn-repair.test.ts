@@ -14,7 +14,7 @@ import { sealTestSecret } from "../helpers/secrets";
 import { insertProjectRemote } from "@/server/git/project-remotes";
 import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
-import { AUTO_START_MAX } from "@/server/engine/auto-start-budget";
+import { AUTO_START_MAX, clearAutoStartCharges } from "@/server/engine/auto-start-budget";
 import { claimEffects } from "@/server/task-state/effects/claim";
 import { EFFECT_HANDLERS } from "@/server/task-state/effects/routing";
 import { agentSpawnRepairKey } from "@/server/task-state/effects/agent-spawn-identity";
@@ -59,6 +59,7 @@ import {
   artifacts,
   roles,
   accountIntegrations,
+  events,
   spawnCredentialWitnesses,
   gitPushRequests,
   pendingAgentInputs,
@@ -69,6 +70,7 @@ import {
   taskEffects,
   taskStates,
   tasks,
+  users,
 } from "@/server/db/schema";
 import { dbNow } from "@/server/db/sql-clock";
 import { ensureTaskPlanCycleClaimTx } from "@/server/engine/plan-serial";
@@ -114,6 +116,7 @@ import {
   recoverAgentSpawn,
   settleRequestSpawnChildFailure,
 } from "@/server/engine/spawn-repair";
+import * as lifecycle from "@/server/engine/lifecycle";
 import { respawnAgent, tryAutoRespawn } from "@/server/engine/lifecycle";
 import { DEAD_SPAWN_STATES } from "@/server/db/lifecycle";
 import { transitionAgentToLive } from "@/server/task-state/runtime-capacity";
@@ -435,6 +438,17 @@ async function pendingWorkerChild(db: AppDb) {
   const child = (await spawnChildren(db, s.taskId)).find((row) => row.state === "pending");
   if (!child) throw new Error("missing pending child");
   return { s, workerId, child };
+}
+
+/** Run one start that cannot succeed through the request's own path or the sweep. */
+async function failStart(db: AppDb, effectId: string, via: "inline" | "sweep") {
+  if (via === "inline")
+    expect(await dispatchRuntimeSpawnEffectById(db, effectId)).toBe("compensated");
+  else
+    await runEffectSweep(db, {
+      effectIds: [effectId],
+      now: await effectRetryClock(db, { effectIds: [effectId] }),
+    });
 }
 
 /** A task whose worker was pre-created and has never spawned. */
@@ -2792,6 +2806,165 @@ describe("delivery-owned agent spawn claim", () => {
         executionRepo: { verifiedOwner: FIXTURE_GIT_ROUTE.verifiedOwner },
       });
     } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each([
+    { used: 0, via: "inline" },
+    { used: AUTO_START_MAX - 1, via: "inline" },
+    { used: AUTO_START_MAX - 1, via: "sweep" },
+    { used: AUTO_START_MAX, via: "sweep" },
+  ] as const)(
+    "counts a start that fails before the send and stops at the limit: $used used, $via",
+    async ({ used, via }) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { s, workerId, child } = await pendingWorkerChild(db);
+        await db.update(agents).set({ autoStartCount: used }).where(eq(agents.id, workerId));
+        await db.update(runtimes).set({ availableAdapters: [] });
+
+        await failStart(db, child.id, via);
+
+        const stopped = used >= AUTO_START_MAX - 1;
+        expect(sendRuntimeCommand).not.toHaveBeenCalled();
+        expect(await spawnChildren(db, s.taskId)).toMatchObject([{ state: "dead" }]);
+        const [agent] = await db.select().from(agents).where(eq(agents.id, workerId));
+        expect(agent).toMatchObject({
+          state: "errored",
+          autoStartCount: Math.min(used + 1, AUTO_START_MAX),
+          errorType: stopped ? "restart_loop" : null,
+        });
+        expect((await claims(db, s.taskId)).filter((row) => row.state === "pending")).toHaveLength(
+          stopped ? 0 : 1,
+        );
+        const refusals = (await db.select().from(events).where(eq(events.taskId, s.taskId))).filter(
+          ({ eventType }) => eventType === "AutoRespawnRefused",
+        );
+        expect(refusals.map(({ payload }) => payload)).toMatchObject(
+          stopped ? [{ limit: "auto_start_cap", attempts: AUTO_START_MAX }] : [],
+        );
+        const queued = () =>
+          db
+            .select()
+            .from(pendingAgentInputs)
+            .where(eq(pendingAgentInputs.targetAgentId, workerId));
+        expect(await queued()).toMatchObject([{ dispatchClaimedAt: null }]);
+        if (!stopped) return;
+
+        await ensureQueuedInputOwner(db, { taskId: s.taskId, agentId: workerId });
+        expect((await claims(db, s.taskId)).filter((row) => row.state === "pending")).toEqual([]);
+        expect(await queued()).toHaveLength(1);
+      } finally {
+        await flushBackgroundWork();
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each([
+    { label: "runtime refused by the first check", used: AUTO_START_MAX - 1 },
+    { label: "runtime refused by the preparation", used: AUTO_START_MAX - 1 },
+    { label: "runtime refused by the preparation", used: AUTO_START_MAX },
+    { label: "rejected fence", used: AUTO_START_MAX },
+    { label: "manual start", used: AUTO_START_MAX },
+  ] as const)(
+    "never counts a start for another reason than its own failure: $label, $used used",
+    async ({ label, used }) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { s, workerId, child } = await pendingWorkerChild(db);
+        await db.update(agents).set({ autoStartCount: used }).where(eq(agents.id, workerId));
+        const revoke = async () => {
+          const [other] = await db
+            .insert(users)
+            .values({ id: ulid(), name: "Other", email: "other@example.com" })
+            .returning({ id: users.id });
+          await db.update(runtimes).set({ assigneeUserId: other?.id });
+        };
+        const respawn = lifecycle.respawnAgent;
+        let error: RegExp;
+        switch (label) {
+          case "runtime refused by the first check":
+            await revoke();
+            error = /no longer reachable/;
+            break;
+          case "runtime refused by the preparation":
+            await db
+              .update(tasks)
+              .set({ runtimeId: child.runtimeId })
+              .where(eq(tasks.id, s.taskId));
+            vi.spyOn(lifecycle, "respawnAgent").mockImplementationOnce(async (...args) => {
+              await revoke();
+              return respawn(...args);
+            });
+            error = /cannot start this task/;
+            break;
+          case "rejected fence":
+            await db
+              .update(taskEffects)
+              .set({ originCycle: child.originCycle + 1 })
+              .where(eq(taskEffects.id, child.id));
+            error = /fence rejected/;
+            break;
+          case "manual start":
+            await db
+              .update(taskEffects)
+              .set({
+                payload: sql`${taskEffects.payload} || '{"restartBudget":"manual_reset"}'::jsonb`,
+              })
+              .where(eq(taskEffects.id, child.id));
+            await db.update(runtimes).set({ availableAdapters: [] });
+            error = /./;
+            break;
+        }
+        await failStart(db, child.id, "sweep");
+        expect(sendRuntimeCommand).not.toHaveBeenCalled();
+        const [dead] = await spawnChildren(db, s.taskId);
+        expect(dead?.state).toBe("dead");
+        expect(dead?.lastError).toMatch(error);
+        const [agent] = await db.select().from(agents).where(eq(agents.id, workerId));
+        expect(agent).toMatchObject({ autoStartCount: used, errorType: null });
+      } finally {
+        await flushBackgroundWork();
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each([
+    { label: "the send used the last automatic start", reset: false },
+    { label: "a user reset the count after the send", reset: true },
+  ])("never counts a rejected send again: $label", async ({ reset }) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { s, workerId, child } = await pendingWorkerChild(db);
+      await db
+        .update(agents)
+        .set({ autoStartCount: AUTO_START_MAX - 1 })
+        .where(eq(agents.id, workerId));
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        await runSendBoundary(args);
+        if (reset)
+          await db.transaction(async (tx) => {
+            await tx.update(agents).set({ autoStartCount: 0 }).where(eq(agents.id, workerId));
+            await clearAutoStartCharges(tx, { id: workerId, taskId: s.taskId });
+          });
+        throw new CommandAckRejectedError(String(args[4]), "preparation failed");
+      });
+
+      await failStart(db, child.id, "inline");
+
+      expect(sendRuntimeCommand).toHaveBeenCalledOnce();
+      const [agent] = await db.select().from(agents).where(eq(agents.id, workerId));
+      expect(agent).toMatchObject({
+        state: "errored",
+        errorType: null,
+        autoStartCount: reset ? 0 : AUTO_START_MAX,
+      });
+      expect((await claims(db, s.taskId)).filter((row) => row.state === "pending")).toHaveLength(1);
+    } finally {
+      await flushBackgroundWork();
       await destroyTestDatabase(pglite);
     }
   });

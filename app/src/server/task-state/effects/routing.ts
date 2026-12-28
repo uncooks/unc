@@ -213,6 +213,8 @@ export type EffectHandlerResult =
       chatFailure?: ChatFailureNotice;
       reason?: "auto_start_cap" | "spawn_fenced";
       autoStartCount?: number;
+      /** The start itself failed; its settlement counts it unless it was sent. */
+      startFailed?: true;
       /** A spawn preparation failure that waits for the user. */
       marker?: SpawnFailureMarker | null;
       /** In-process diagnostic; only its safe message is persisted in the spawn result. */
