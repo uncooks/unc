@@ -66,7 +66,11 @@ import { RuntimeUsageContext } from "@/contexts/runtime-usage";
 import { useNotificationCardsSink } from "@/contexts/notification-cards";
 import { useNoticesSink } from "@/contexts/notices";
 import { useTaskEntityCache } from "@/contexts/task-entity-cache";
-import { useApplyTaskEntityFrame } from "@/hooks/use-apply-task-entity-frame";
+import {
+  isRefreshedSliceQuery,
+  refreshTaskSliceQueries,
+  useApplyTaskEntityFrame,
+} from "@/hooks/use-apply-task-entity-frame";
 import { existingTaskSliceFreshness, getTaskSliceFreshness } from "@/lib/task-slice-freshness";
 import { taskEntitySchema } from "@/lib/task-state/entity";
 import {
@@ -167,6 +171,7 @@ export async function reconcileLoopSignal(
 const TASK_LIST_QUERY_PATH_HEAD = getQueryKey(trpc.task.list); // [["task","list"]]
 const MANAGER_HOME_QUERY_PATH_HEAD = getQueryKey(trpc.project.managerHome);
 const SEARCH_EVERYTHING_QUERY_PATH_HEAD = getQueryKey(trpc.search.everything);
+const MEMORY_DESCRIPTIONS_QUERY_PATH_HEAD = getQueryKey(trpc.memory.descriptionsBySeqs);
 
 /** True for any `task.list` query key (any input) — used to EXCLUDE it from
  *  the broad `/ws/user` reconnect catch-up, since a mounted one gets its own
@@ -323,14 +328,40 @@ function cancelArtifactReads(queryClient: QueryClient, projectId?: string) {
  * this project refetches.
  */
 export function invalidateProjectSlugRefViews(queryClient: QueryClient, projectId: string) {
+  return refreshTaskSliceQueries(queryClient, {
+    paths: [
+      "project.getResultView",
+      "task.resultSlice",
+      "task.validationSlice",
+      "task.documentsSlice",
+    ],
+    projectId,
+  });
+}
+
+/**
+ * Re-reads the memory descriptions held for one project, or for all. Each query
+ * queues on its own: a read that is still running may carry the old answer, so
+ * it finishes first and one follow-up replaces it. Queries of closed
+ * transcripts send no request and are read again when shown.
+ */
+function refreshMemoryDescriptions(queryClient: QueryClient, projectId?: string): Promise<void> {
+  const coalescer = getTaskSliceInvalidationCoalescer(queryClient);
+  const queries = queryClient.getQueryCache().findAll({
+    queryKey:
+      projectId === undefined
+        ? MEMORY_DESCRIPTIONS_QUERY_PATH_HEAD
+        : [...MEMORY_DESCRIPTIONS_QUERY_PATH_HEAD, { input: { projectId } }],
+  });
   return Promise.all(
-    [
-      getQueryKey(trpc.project.getResultView, { projectId }),
-      getQueryKey(trpc.task.resultSlice, { projectId }),
-      getQueryKey(trpc.task.validationSlice, { projectId }),
-      getQueryKey(trpc.task.documentsSlice, { projectId }),
-    ].map((queryKey) => queryClient.invalidateQueries({ queryKey })),
-  );
+    queries.map(({ queryHash, queryKey }) =>
+      coalescer.enqueue({
+        key: `memory.descriptionsBySeqs:${queryHash}`,
+        queryKey,
+        invalidate: (options) => queryClient.invalidateQueries({ queryKey, exact: true }, options),
+      }),
+    ),
+  ).then(() => undefined);
 }
 
 let projectPasses = new WeakMap<QueryClient, Map<string, Promise<void>>>();
@@ -1005,7 +1036,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       add(utils.runtime.listDedicatedToMe.invalidate());
       add(utils.runtime.listAgents.invalidate());
       add(utils.runtime.slotUsage.invalidate());
-      add(utils.task.runtimeSlice.invalidate());
+      add(refreshTaskSliceQueries(queryClient, { paths: ["task.runtimeSlice"] }));
       // Slack routing projections join the runtime name.
       add(utils.directory.listProjectIntegrations.invalidate());
       add(utils.directory.getAccountIntegration.invalidate());
@@ -1060,11 +1091,18 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
         add(utils.workflow.matrix.invalidate({ projectId }));
         add(utils.workflow.get.invalidate({ projectId }));
         add(utils.workflow.childConfigs.invalidate({ projectId }, replaceColdRead));
-        add(utils.task.projectSetupSlice.invalidate({ projectId }));
-        add(utils.task.validationSlice.invalidate({ projectId }));
-        add(utils.task.taskMetaSlice.invalidate({ projectId }));
-        add(utils.task.agentSlice.invalidate({ projectId }));
-        add(utils.task.joinableRolesSlice.invalidate({ projectId }));
+        add(
+          refreshTaskSliceQueries(queryClient, {
+            paths: [
+              "task.projectSetupSlice",
+              "task.validationSlice",
+              "task.taskMetaSlice",
+              "task.agentSlice",
+              "task.joinableRolesSlice",
+            ],
+            projectId,
+          }),
+        );
         add(utils.project.managerHome.invalidate({ projectId }));
       }
     }
@@ -1088,9 +1126,12 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
         add(utils.projectRemotes.hookStatus.invalidate({ projectId }, replaceColdRead));
         add(utils.projectRemotes.forgeAutomation.invalidate({ projectId }, replaceColdRead));
         add(utils.loop.list.invalidate({ projectId }));
-        add(utils.task.agentSlice.invalidate({ projectId }));
-        add(utils.task.joinableRolesSlice.invalidate({ projectId }));
-        add(utils.task.getValidationTarget.invalidate({ projectId }));
+        add(
+          refreshTaskSliceQueries(queryClient, {
+            paths: ["task.agentSlice", "task.joinableRolesSlice", "task.getValidationTarget"],
+            projectId,
+          }),
+        );
         add(utils.project.managerHome.invalidate({ projectId }));
         // Memory edits and deletes in project settings publish this signal
         // rather than memoryChanged; an open memory header asks this read
@@ -1175,6 +1216,10 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
           void utils.memory.getStage.invalidate({ projectId: signal.projectId });
           void utils.memory.list.invalidate({ projectId: signal.projectId });
           void utils.project.managerHome.invalidate({ projectId: signal.projectId });
+          break;
+
+        case "projectMemoryChanged":
+          void refreshMemoryDescriptions(queryClient, signal.projectId);
           break;
 
         case "documentChanged":
@@ -1291,7 +1336,10 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
         case "projectChanged":
           void trackResourceRead(
             observeClientWork(
-              utils.task.taskMetaSlice.invalidate({ projectId: signal.projectId }, replaceColdRead),
+              refreshTaskSliceQueries(queryClient, {
+                paths: ["task.taskMetaSlice"],
+                projectId: signal.projectId,
+              }),
             ),
           );
           invalidateUploadLinks(signal.projectId);
@@ -1312,10 +1360,11 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
                     { projectId: signal.projectId },
                     replaceColdRead,
                   ),
-                  utils.task.artifactSlice.invalidate(
-                    { projectId: signal.projectId },
-                    replaceColdRead,
-                  ),
+                  cancelArtifactReads(queryClient, signal.projectId),
+                  refreshTaskSliceQueries(queryClient, {
+                    paths: ["task.artifactSlice"],
+                    projectId: signal.projectId,
+                  }),
                 ]).then(() => undefined),
               ),
             );
@@ -1330,7 +1379,10 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
                 refreshProjectDefault(utils, signal.projectId),
                 refreshRetirements(queryClient, signal.projectId),
                 cancelArtifactReads(queryClient, signal.projectId),
-                utils.task.artifactSlice.invalidate({ projectId: signal.projectId }),
+                refreshTaskSliceQueries(queryClient, {
+                  paths: ["task.artifactSlice"],
+                  projectId: signal.projectId,
+                }),
               ]).then(() => undefined),
             ),
           );
@@ -1395,6 +1447,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
   const onSubscribed = useCallback(async () => {
     await Promise.allSettled([
       observeClientWork(refreshRetirements(queryClient)),
+      observeClientWork(refreshMemoryDescriptions(queryClient)),
       observeClientWork(
         queryClient.invalidateQueries({
           predicate: (query) =>
@@ -1412,14 +1465,19 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       observeClientWork(reconcileTaskLists(queryClient, utils)),
       // A missed retirement changes commit eligibility without a task update.
       observeClientWork(cancelArtifactReads(queryClient)),
+      observeClientWork(refreshTaskSliceQueries(queryClient)),
       observeClientWork(
         utils.invalidate(undefined, {
           predicate: (query) => {
             if (accountCredentialKey(query.queryKey, credentialReads)) return false;
+            // A change committed before registration sends no signal, so these
+            // are read in `onSubscribed`.
+            if (partialMatchKey(query.queryKey, MEMORY_DESCRIPTIONS_QUERY_PATH_HEAD)) return false;
             // Reconnect also consumes deferred task-list notices.
             if (partialMatchKey(query.queryKey, MANAGER_HOME_QUERY_PATH_HEAD))
               return replaceColdRead.predicate(query);
             return (
+              !isRefreshedSliceQuery(query.queryKey) &&
               !isTaskListQuery(query.queryKey) &&
               !isProjectMembershipGatedQuery(query.queryKey) &&
               !repositoryReadPath(query.queryKey)

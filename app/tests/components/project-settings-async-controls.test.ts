@@ -230,7 +230,7 @@ vi.mock("@/components/providers", () => {
         },
         taskLabel: { list: query },
         document: { kinds: query },
-        memory: { kinds: query, list: query, graph: query, descriptionsBySeqs: query },
+        memory: { kinds: query, list: query, graph: query },
         rules: {
           listProjectModels: query,
           getPollSettings: {
@@ -329,6 +329,7 @@ vi.mock("@/components/providers", () => {
         create: { useMutation: () => ({ mutateAsync: fake.createGitlab }) },
       },
       memory: {
+        descriptionsBySeqs: { _def: () => ({ path: ["memory", "descriptionsBySeqs"] }) },
         kinds: { useQuery: () => ({ data: [{ id: "kind-1", name: "component" }] }) },
         list: { useQuery: () => ({ data: { items: [], total: 0 } }) },
         graph: { useQuery: () => ({ data: undefined }) },

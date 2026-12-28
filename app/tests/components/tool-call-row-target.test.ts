@@ -1,7 +1,12 @@
 import { createElement, isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  DescriptionBatch,
+  DescriptionBatchResult,
+} from "@/components/chat/memory-descriptions";
 import type { ChatTranscriptEvent } from "@/lib/chat-transcript-events";
+import { must } from "../helpers/assert";
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
 vi.mock("@/contexts/project-slugs", () => ({
@@ -119,7 +124,6 @@ vi.mock("@/components/providers", () => ({
           return { data: { memories: searches.memories }, isLoading: false };
         },
       },
-      descriptionsBySeqs: { useQuery: () => ({ data: undefined }) },
       getBySeq: {
         useQuery: readWhenEnabled("getBySeq", {
           id: "m-2",
@@ -170,6 +174,8 @@ vi.mock("@/contexts/route-entities", () => ({
 
 const { ToolCallRow, toolTarget, memorySearchState, toolEntityScope } =
   await import("@/components/chat/tool-rows");
+const { batchDescriptions, nextDescriptionBatches } =
+  await import("@/components/chat/memory-descriptions");
 const { UncoverTitlesContext } = await import("@/components/uncover/uncover-transcript-row");
 
 type ToolEvent = Extract<ChatTranscriptEvent, { kind: "tool" }>;
@@ -546,39 +552,116 @@ describe("ToolCallRow linked-project scope", () => {
 });
 
 describe("linked memory descriptions and recorded search hits", () => {
-  it("batches descriptions per project at the API's seq limit", async () => {
-    const { descriptionBatches } = await import("@/components/chat/memory-descriptions");
-    const many = Array.from({ length: 501 }, (_, index) => index + 1);
-    expect(
-      descriptionBatches(
-        new Map([
-          ["p1", [1, 4]],
-          ["p2", many],
-        ]),
-      ),
-    ).toEqual([
-      { key: "p1:0", projectId: "p1", seqs: [1, 4] },
-      { key: "p2:0", projectId: "p2", seqs: many.slice(0, 500) },
-      { key: "p2:1", projectId: "p2", seqs: [501] },
+  /** A transcript's description batches, with every request answered by the test. */
+  function descriptionBatches() {
+    const shown = new Map<string, number[]>();
+    let batches: readonly DescriptionBatch[] = [];
+    const results = new Map<DescriptionBatch, DescriptionBatchResult>();
+    const waiting: DescriptionBatchResult = { rows: undefined, failed: false };
+    const current = () => batches.map((batch) => results.get(batch) ?? waiting);
+    const next = () => {
+      batches = nextDescriptionBatches(shown, batches, current());
+      return batches.map(({ projectId, seqs }) => [projectId, ...seqs]);
+    };
+    const settle = (index: number, result: DescriptionBatchResult) => {
+      results.set(must(batches[index], "batch"), result);
+      return next();
+    };
+    return {
+      /** Rows of one commit; returns the batches held after it. */
+      show: (projectId: string, ...seqs: number[]) => {
+        shown.set(projectId, [...(shown.get(projectId) ?? []), ...seqs]);
+        return next();
+      },
+      answer: (index: number, ...rows: [number, string][]) =>
+        settle(index, {
+          rows: rows.map(([seq, description]) => ({ seq, description })),
+          failed: false,
+        }),
+      fail: (index: number) => settle(index, { rows: undefined, failed: true }),
+      batches: () => batches,
+      descriptions: () => Object.fromEntries(batchDescriptions(batches, current())),
+    };
+  }
+
+  it("asks once for rows shown together, and once for all rows added while that request runs", () => {
+    const transcript = descriptionBatches();
+    expect(transcript.show("p1", 4, 1)).toEqual([["p1", 1, 4]]);
+    const [first] = transcript.batches();
+    transcript.show("p1", 9);
+    expect(transcript.show("p1", 7)).toEqual([["p1", 1, 4]]);
+    expect(transcript.answer(0, [1, "one"], [4, "four"])).toEqual([
+      ["p1", 1, 4],
+      ["p1", 7, 9],
+    ]);
+    expect(transcript.batches()[0]).toBe(first);
+    transcript.answer(1, [7, "seven"]);
+    const settled = transcript.batches();
+    transcript.show("p1");
+    expect(transcript.batches()).toBe(settled);
+    expect(transcript.descriptions()).toEqual({
+      "p1:1": "one",
+      "p1:4": "four",
+      "p1:7": "seven",
+    });
+  });
+
+  it("asks again for a failed first request together with the next new row", () => {
+    const transcript = descriptionBatches();
+    transcript.show("p1", 1);
+    transcript.answer(0, [1, "one"]);
+    transcript.show("p1", 5, 6);
+    expect(transcript.fail(1)).toEqual([
+      ["p1", 1],
+      ["p1", 5, 6],
+    ]);
+    expect(transcript.show("p1", 2)).toEqual([
+      ["p1", 1],
+      ["p1", 2, 5, 6],
+    ]);
+    // Rows that waited for the failed request are new rows once it has failed.
+    transcript.show("p1", 3);
+    expect(transcript.fail(1)).toEqual([
+      ["p1", 1],
+      ["p1", 2, 3, 5, 6],
     ]);
   });
 
-  it("drops a memory a refreshed batch no longer returns", async () => {
-    const { replaceBatchDescriptions } = await import("@/components/chat/memory-descriptions");
-    const first = replaceBatchDescriptions(new Map(), "p1:0", "p1", [
-      { seq: 1, description: "kept" },
-      { seq: 2, description: "deleted later" },
+  it("keeps an answered batch, without a deleted memory, when a later refresh fails", () => {
+    const transcript = descriptionBatches();
+    transcript.show("p1", 1, 2);
+    transcript.answer(0, [1, "kept"], [2, "deleted later"]);
+    // A failed refresh leaves the rows of the last answer in place.
+    transcript.answer(0, [1, "kept"]);
+    expect(transcript.show("p1", 3)).toEqual([
+      ["p1", 1, 2],
+      ["p1", 3],
     ]);
-    const linked = replaceBatchDescriptions(first, "p2:0", "p2", [
-      { seq: 2, description: "linked" },
+    transcript.answer(1, [3, "three"]);
+    expect(transcript.descriptions()).toEqual({ "p1:1": "kept", "p1:3": "three" });
+  });
+
+  it("splits at the API's limit and keeps projects apart", () => {
+    const transcript = descriptionBatches();
+    const many = Array.from({ length: 501 }, (_, index) => index + 1);
+    transcript.show("p1", 1, 4);
+    expect(transcript.show("p2", ...many)).toEqual([
+      ["p1", 1, 4],
+      ["p2", ...many.slice(0, 500)],
+      ["p2", 501],
     ]);
-    const refreshed = replaceBatchDescriptions(linked, "p1:0", "p1", [
-      { seq: 1, description: "kept" },
+    transcript.show("p1", 5);
+    // Another project's answer does not end this project's wait.
+    transcript.answer(1, [1, "linked"]);
+    transcript.show("p2", 502);
+    expect(transcript.answer(0, [1, "own"])).toEqual([
+      ["p1", 1, 4],
+      ["p2", ...many.slice(0, 500)],
+      ["p2", 501],
+      ["p1", 5],
     ]);
-    expect([...refreshed.values()].flatMap((rows) => [...rows])).toEqual([
-      ["p1:1", "kept"],
-      ["p2:2", "linked"],
-    ]);
+    expect(transcript.descriptions()).toEqual({ "p1:1": "own", "p2:1": "linked" });
+    expect(transcript.answer(2)).toHaveLength(5);
   });
 
   it("replays an unrecorded search in the transcript's project, not the route's", async () => {

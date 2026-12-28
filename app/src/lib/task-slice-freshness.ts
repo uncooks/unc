@@ -1,4 +1,3 @@
-import { z } from "zod";
 import { hashKey, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import {
   RESOURCE_JOINED_TASK_SLICE_PATHS,
@@ -21,7 +20,11 @@ import type {
   TaskCacheValue,
 } from "@/lib/task-entity-cache";
 import type { TaskEntityChangeFrame } from "@/lib/task-entity-frame";
-import { getTaskSliceInvalidationCoalescer } from "@/lib/task-slice-invalidation-coalescer";
+import {
+  getTaskSliceInvalidationCoalescer,
+  sliceTargetKey,
+} from "@/lib/task-slice-invalidation-coalescer";
+import { responseViewVersion } from "@/lib/task-view-version";
 import { subscribeWhileAlive } from "@/lib/owned-subscription";
 
 export interface TaskFreshnessScope {
@@ -58,6 +61,8 @@ interface TaskState extends TaskFreshnessScope {
   healGeneration: number;
   /** The newest heal generation a fulfilled entity read covers; applying it settles that heal. */
   healAnswered: number;
+  /** A socket replay's version, kept until a settled entity can be compared with it. */
+  replayed?: { version: number; heal: () => void };
   slices: Map<TaskDetailQueryPath, SliceState>;
 }
 /**
@@ -81,11 +86,6 @@ function entityMaterialized(path: TaskDetailQueryPath): boolean {
 }
 export function taskDetailQueryKey(scope: TaskFreshnessScope, path: TaskDetailQueryPath): QueryKey {
   return [path.split("."), { input: scope, type: "query" }];
-}
-const versionSchema = z.object({ viewVersion: z.number().int().nonnegative() });
-function responseVersion(data: TaskCacheValue): number | undefined {
-  const parsed = versionSchema.safeParse(data);
-  return parsed.success ? parsed.data.viewVersion : undefined;
 }
 
 /**
@@ -149,7 +149,7 @@ export class TaskSliceFreshnessController {
           slice.fetched = true;
           slice.bootRequested = true;
           if (path === "task.snapshot") this.confirmEntity(task);
-          const version = responseVersion(this.sliceData(slice));
+          const version = responseViewVersion(this.sliceData(slice));
           this.setConfirmed(
             slice,
             version !== undefined && (entityMaterialized(path) || version >= (task.version ?? 0)),
@@ -413,8 +413,28 @@ export class TaskSliceFreshnessController {
     const task = this.task(scope);
     if (task.healRequested && task.healAnswered === task.healGeneration) {
       task.healRequested = false;
+      this.compareReplayed(task);
       this.schedule();
     }
+  }
+  /**
+   * A task socket's replay covers every write up to `version`. The frames of
+   * those writes may have been sent before that socket was registered, so
+   * `heal` runs when the page's entity turns out to be older. While the entity
+   * is loading, only restored from the browser cache or healing, the
+   * comparison waits for the read that confirms it.
+   */
+  reachVersion(scope: TaskFreshnessScope, version: number, heal: () => void): void {
+    if (!scope.projectId || !scope.taskId || !this.live()) return;
+    const task = this.task(scope);
+    task.replayed = { version: Math.max(version, task.replayed?.version ?? 0), heal };
+    this.compareReplayed(task);
+  }
+  private compareReplayed(task: TaskState): void {
+    const { replayed } = task;
+    if (!replayed || !task.confirmed || task.healRequested) return;
+    task.replayed = undefined;
+    if ((task.version ?? 0) < replayed.version) replayed.heal();
   }
   /**
    * Observes an entity heal for `scope`: pending from the request until the
@@ -489,25 +509,41 @@ export class TaskSliceFreshnessController {
           !backgroundPaths.has(slice.path) &&
           query &&
           !query.state.isInvalidated &&
-          responseVersion(query.state.data as TaskCacheValue | undefined) === version
+          responseViewVersion(query.state.data as TaskCacheValue | undefined) === version
         )
           this.setConfirmed(slice, true);
       }
+    this.compareReplayed(task);
     this.emit();
     this.schedule();
   }
   private revokeBehind(task: TaskState): void {
     for (const slice of task.slices.values()) {
-      const version = responseVersion(this.sliceData(slice));
+      const version = responseViewVersion(this.sliceData(slice));
       if (version === undefined || entityMaterialized(slice.path) || version >= (task.version ?? 0))
         continue;
       slice.confirmed = false;
-      // The invalidation event revokes the latch before active observers refetch.
-      void this.queryClient
-        .invalidateQueries({ queryKey: slice.queryKey, exact: true }, { cancelRefetch: false })
-        .catch(() => undefined);
+      if (this.sliceQuery(slice)?.isActive()) this.enqueueRefetch(task, slice);
+      // Nobody shows it: marking it stale sends no request.
+      else
+        void this.queryClient
+          .invalidateQueries({ queryKey: slice.queryKey, exact: true })
+          .catch(() => undefined);
     }
     this.emit();
+  }
+  /** Asks the shared coalescer for a read of `slice` at the task's current version. */
+  private enqueueRefetch(task: TaskState, slice: SliceState, immediate = false): void {
+    void getTaskSliceInvalidationCoalescer(this.queryClient).enqueue(
+      {
+        key: sliceTargetKey(slice.path, { projectId: task.projectId, taskId: task.taskId }),
+        queryKey: slice.queryKey,
+        atVersion: task.version,
+        invalidate: (options) =>
+          this.queryClient.invalidateQueries({ queryKey: slice.queryKey, exact: true }, options),
+      },
+      { immediate },
+    );
   }
   /** Frame metadata names changed slices, so unrelated latches survive its version advance. */
   applyFrame(frame: TaskEntityChangeFrame): TaskEntityFrameResult {
@@ -564,7 +600,7 @@ export class TaskSliceFreshnessController {
             break;
           case "retry":
             slice.behindRetries += 1;
-            this.refetch(slice);
+            this.enqueueRefetch(task, slice, true);
             break;
           case "skip":
           case "none":
@@ -647,12 +683,17 @@ export class TaskSliceFreshnessController {
       return "none";
     if (backgroundPaths.has(slice.path) && !slice.bootRequested) return "boot";
     if (!task.confirmed || slice.confirmed) return "none";
-    const version = responseVersion(query.state.data as TaskCacheValue | undefined);
+    const version = responseViewVersion(query.state.data as TaskCacheValue | undefined);
     if (version === undefined) return "none";
     if (entityMaterialized(slice.path)) return "confirm";
     if (!backgroundPaths.has(slice.path) && !slice.fetched && version === task.version)
       return "confirm";
-    if (version < (task.version ?? 0) && slice.behindRetries < 3) return "retry";
+    if (
+      version < (task.version ?? 0) &&
+      slice.behindRetries < 3 &&
+      !getTaskSliceInvalidationCoalescer(this.queryClient).isQueued(slice.queryKey)
+    )
+      return "retry";
     return "none";
   }
   stop(): void {

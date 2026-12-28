@@ -99,6 +99,7 @@ import {
 } from "@/server/engine/memory/references";
 import { rankMemoriesByRrf, searchMemoriesForRole } from "@/server/engine/memory/search";
 import { stageDisclosureVisibility } from "@/server/engine/memory/conflict-access";
+import { collectProjectMemoryPublication } from "@/server/engine/memory/stage-publication";
 import { UNC_KIND_NAME } from "@/server/engine/prompts/unc";
 import {
   ARCHIVED_RULE_SOURCE_DELETE_ERROR,
@@ -1174,6 +1175,7 @@ export const memoryRouter = router({
       await mapReferenceWriteError(() =>
         withDbRetry(() =>
           ctx.db.transaction(async (tx) => {
+            let priorDescription: string | undefined = row.description;
             if (content !== undefined) {
               const [sync] = await writeAndSyncConnections(
                 tx,
@@ -1226,11 +1228,19 @@ export const memoryRouter = router({
                 });
               }
             } else {
+              const [locked] = await tx
+                .select({ description: memories.description })
+                .from(memories)
+                .where(eq(memories.id, input.id))
+                .for("update");
+              priorDescription = locked?.description;
               await tx
                 .update(memories)
                 .set({ ...patch, version: sql`${memories.version} + 1` })
                 .where(eq(memories.id, input.id));
             }
+            if (input.description !== undefined && input.description !== priorDescription)
+              collectProjectMemoryPublication(tx, input.projectId);
             if (index) {
               await applyMemoryIndex(tx, input.id, index);
             }
@@ -1343,6 +1353,7 @@ export const memoryRouter = router({
 
         await recordMemoryGraphChunkRemoval(tx, input.projectId, [input.id]);
         await tx.delete(memories).where(eq(memories.id, input.id));
+        collectProjectMemoryPublication(tx, input.projectId);
       });
       await armMemoryGraphWork(ctx.db, input.projectId);
       await publishProjectChanged(ctx.db, input.projectId);

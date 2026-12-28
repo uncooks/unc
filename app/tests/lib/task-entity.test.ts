@@ -10,7 +10,6 @@ import { mergeTaskListDelta, taskMatchesListInput } from "@/lib/task-card-patch"
 import { TaskEntityCache } from "@/lib/task-entity-cache";
 import { type TaskStateCardProjection } from "@/lib/task-state/dto";
 import { taskCardWireSchema, type TaskCardWire } from "@/lib/user-event-wire";
-import { selectTaskArtifactInvalidation } from "@/lib/task-artifact-invalidation";
 import { taskLinkStatusPresentation } from "@/lib/task-link-status";
 import { taskEntityPreset } from "../helpers/task-entity";
 
@@ -342,62 +341,6 @@ describe("task-card-patch", () => {
         {},
       );
       expect(result).toEqual({ needsRefetch: true });
-    });
-  });
-});
-
-describe("task-artifact-invalidation", () => {
-  const event = (id: string, type: string) => ({ id, payload: { type } });
-  const select = (
-    events: ReturnType<typeof event>[],
-    maxJournalEventId: string | null = "B",
-    seenEventIds = new Set<string>(),
-    journalHydrated = true,
-  ) => selectTaskArtifactInvalidation({ events, journalHydrated, maxJournalEventId, seenEventIds });
-  describe("artifact invalidation event selection", () => {
-    it("waits for journal hydration before treating socket catch-up as live", () => {
-      const result = select([event("C", "ArtifactCreated")], null, new Set(), false);
-      expect(result.invalidateArtifacts).toBe(false);
-      expect([...result.observedEventIds]).toEqual([]);
-    });
-    it("ignores journal history and catch-up ids at or below the persisted cursor", () => {
-      const result = select([event("A", "ArtifactCreated"), event("B", "WebhookCheckCompleted")]);
-      expect(result.invalidateArtifacts).toBe(false);
-      expect([...result.observedEventIds]).toEqual([]);
-    });
-    it.each([
-      "ArtifactCreated",
-      "WebhookCheckCompleted",
-      "WebhookMergeConflict",
-      "WebhookMergeabilityChanged",
-    ])("invalidates for a new live %s event", (type) => {
-      const result = select([event("C", type)]);
-      expect(result.invalidateArtifacts).toBe(true);
-      expect([...result.observedEventIds]).toEqual(["C"]);
-    });
-    it("dedupes seen and same-batch ids without mutating the caller's set", () => {
-      const seen = new Set(["C"]);
-      const result = select(
-        [
-          event("C", "ArtifactCreated"),
-          event("D", "WebhookCheckCompleted"),
-          event("D", "WebhookCheckCompleted"),
-        ],
-        "B",
-        seen,
-      );
-      expect(result.invalidateArtifacts).toBe(true);
-      expect([...result.observedEventIds]).toEqual(["D"]);
-      expect([...seen]).toEqual(["C"]);
-      expect(select([event("C", "ArtifactCreated")], "B", seen).invalidateArtifacts).toBe(false);
-    });
-    it("observes unrelated live events without invalidating artifacts", () => {
-      const result = select([event("C", "AgentMessage")]);
-      expect(result.invalidateArtifacts).toBe(false);
-      expect([...result.observedEventIds]).toEqual(["C"]);
-    });
-    it("treats new events as live when the hydrated journal has no cursor", () => {
-      expect(select([event("A", "ArtifactCreated")], null).invalidateArtifacts).toBe(true);
     });
   });
 });

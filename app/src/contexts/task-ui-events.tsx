@@ -30,8 +30,6 @@ interface TaskUiEventsContextValue {
   spawnProgress: ReturnType<typeof useTaskUiEvents>["spawnProgress"];
   reconcileSpawnProgressAgents: ReturnType<typeof useTaskUiEvents>["reconcileSpawnProgressAgents"];
   events: UiEventWire[];
-  journalHydrated: boolean;
-  maxJournalEventId: string | null;
   /** Newest event id received raw or covered by a replay marker's `head`. */
   receivedHeadId: string | null;
   /** `/ws/ui` connection state — used to detect a dead socket so the chat's
@@ -103,7 +101,7 @@ export function TaskUiEventsProvider({ children }: { children: ReactNode }) {
     { projectId: projectId ?? "", taskId: taskId ?? "" },
     { enabled: Boolean(projectId && taskId && snapshot.data) && !shutdown },
   );
-  const { events, journalHydrated, maxJournalEventId } = useTaskEventJournal({
+  const events = useTaskEventJournal({
     taskId,
     mode: chatVerbose ? "verbose" : "concise",
     liveEvents: value.events,
@@ -112,8 +110,8 @@ export function TaskUiEventsProvider({ children }: { children: ReactNode }) {
     floor: meta.data?.task.eventsVisibleAfterId,
     enabled: !shutdown,
   });
-  const { setOnTaskEntityFrame, setOnResync } = value;
-  const { applyTaskEntityFrame, healTaskEntity } = useApplyTaskEntityFrame();
+  const { setOnTaskEntityFrame, setOnResync, setOnReplayVersion } = value;
+  const { applyTaskEntityFrame, healTaskEntity, reachTaskVersion } = useApplyTaskEntityFrame();
 
   // `task.snapshot` carries `latestEventId`, which the server resolves under
   // the viewer's verbosity — a stale one is what the chat's catch-up check
@@ -127,7 +125,8 @@ export function TaskUiEventsProvider({ children }: { children: ReactNode }) {
     void utils.task.snapshot.invalidate();
   }, [chatVerbose, utils]);
 
-  // Apply `/ws/ui` entity frames into the cache, and heal once on reconnect.
+  // Apply `/ws/ui` entity frames into the cache, and heal once on reconnect or
+  // when a replay covers a newer task version than the page holds.
   useEffect(() => {
     setOnTaskEntityFrame(applyTaskEntityFrame);
     setOnResync(
@@ -135,23 +134,33 @@ export function TaskUiEventsProvider({ children }: { children: ReactNode }) {
         ? (scope) => healTaskEntity(scope ?? { projectId, taskId })
         : null,
     );
+    setOnReplayVersion(
+      projectId && taskId && !shutdown
+        ? (version, heal) => {
+            reachTaskVersion({ projectId, taskId }, version, heal);
+          }
+        : null,
+    );
     return () => {
       setOnTaskEntityFrame(null);
       setOnResync(null);
+      setOnReplayVersion(null);
     };
   }, [
     setOnTaskEntityFrame,
     setOnResync,
+    setOnReplayVersion,
     applyTaskEntityFrame,
     healTaskEntity,
+    reachTaskVersion,
     projectId,
     taskId,
     shutdown,
   ]);
 
   const ctxValue = useMemo<TaskUiEventsContextValue>(
-    () => ({ ...value, events, journalHydrated, maxJournalEventId, registerActiveTask }),
-    [value, events, journalHydrated, maxJournalEventId, registerActiveTask],
+    () => ({ ...value, events, registerActiveTask }),
+    [value, events, registerActiveTask],
   );
 
   return <TaskUiEventsContext.Provider value={ctxValue}>{children}</TaskUiEventsContext.Provider>;

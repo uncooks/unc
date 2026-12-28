@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useMemo, useState, type ReactNode } from "react";
 import { trpc } from "@/components/providers";
 
 /**
@@ -26,74 +26,76 @@ export const MemoryDescriptionsContext = createContext<MemoryDescriptionsContext
 /** `memory.descriptionsBySeqs` accepts at most this many seqs per call. */
 const DESCRIPTION_BATCH_LIMIT = 500;
 
-/** One `descriptionsBySeqs` query per project, split at the API's seq limit. */
-export function descriptionBatches(
+/** One `descriptionsBySeqs` query. Its numbers never change, so its key never does. */
+export interface DescriptionBatch {
+  projectId: string;
+  seqs: readonly number[];
+}
+
+/** What a batch's query holds: rows after its first answer, `failed` if that request failed. */
+export interface DescriptionBatchResult {
+  rows: readonly { seq: number; description: string }[] | undefined;
+  failed: boolean;
+}
+
+/**
+ * The batches to hold for the numbers the transcript shows. A project gets new
+ * batches once it shows a number no batch has asked for and all its batches
+ * have finished their first request; numbers of failed batches move into them.
+ * A batch that has answered stays, also when a later refresh of it fails.
+ * Returns `batches` itself when nothing is new.
+ */
+export function nextDescriptionBatches(
   requested: ReadonlyMap<string, readonly number[]>,
-): { key: string; projectId: string; seqs: number[] }[] {
-  return [...requested].flatMap(([projectId, seqs]) => {
-    const out: { key: string; projectId: string; seqs: number[] }[] = [];
-    for (let start = 0; start < seqs.length; start += DESCRIPTION_BATCH_LIMIT) {
-      out.push({
-        key: `${projectId}:${String(start / DESCRIPTION_BATCH_LIMIT)}`,
-        projectId,
-        seqs: seqs.slice(start, start + DESCRIPTION_BATCH_LIMIT),
-      });
-    }
-    return out;
-  });
+  batches: readonly DescriptionBatch[],
+  results: readonly DescriptionBatchResult[],
+): readonly DescriptionBatch[] {
+  const failed = new Set(batches.filter((_batch, index) => results[index]?.failed === true));
+  const dropped = new Set<DescriptionBatch>();
+  const added: DescriptionBatch[] = [];
+  for (const [projectId, shown] of requested) {
+    const own = batches.filter((batch) => batch.projectId === projectId);
+    const asked = new Set(own.flatMap((batch) => batch.seqs));
+    const unasked = shown.filter((seq) => !asked.has(seq));
+    const waiting = batches.some(
+      (batch, index) =>
+        batch.projectId === projectId && !results[index]?.rows && !failed.has(batch),
+    );
+    if (unasked.length === 0 || waiting) continue;
+    const retried = own.filter((batch) => failed.has(batch));
+    for (const batch of retried) dropped.add(batch);
+    const seqs = [...retried.flatMap((batch) => batch.seqs), ...unasked].sort((a, b) => a - b);
+    for (let start = 0; start < seqs.length; start += DESCRIPTION_BATCH_LIMIT)
+      added.push({ projectId, seqs: seqs.slice(start, start + DESCRIPTION_BATCH_LIMIT) });
+  }
+  if (added.length === 0) return batches;
+  return [...batches.filter((batch) => !dropped.has(batch)), ...added];
 }
 
 const key = (projectId: string, seq: number) => `${projectId}:${String(seq)}`;
 
-/** Descriptions per batch, keyed by `key(projectId, seq)`. */
-export type BatchDescriptions = ReadonlyMap<string, ReadonlyMap<string, string>>;
-
-/**
- * A batch's answer replaces whatever the batch held, so a memory the refreshed
- * read no longer returns (deleted, or hidden) stops being described.
- */
-export function replaceBatchDescriptions(
-  prev: BatchDescriptions,
-  batchKey: string,
-  projectId: string,
-  rows: readonly { seq: number; description: string }[],
-): BatchDescriptions {
-  const next = new Map(prev);
-  next.set(batchKey, new Map(rows.map((row) => [key(projectId, row.seq), row.description])));
-  return next;
-}
-
-/** One project's batch of seqs; reports its rows up to the provider. */
-function DescriptionBatch({
-  batchKey,
-  projectId,
-  seqs,
-  onRows,
-}: {
-  batchKey: string;
-  projectId: string;
-  seqs: number[];
-  onRows: (
-    batchKey: string,
-    projectId: string,
-    rows: readonly { seq: number; description: string }[],
-  ) => void;
-}) {
-  const { data } = trpc.memory.descriptionsBySeqs.useQuery({ projectId, seqs });
-  useEffect(() => {
-    if (data) onRows(batchKey, projectId, data);
-  }, [batchKey, data, onRows, projectId]);
-  return null;
+/** Descriptions by `key(projectId, seq)`, from the latest answer of each batch. */
+export function batchDescriptions(
+  batches: readonly DescriptionBatch[],
+  results: readonly DescriptionBatchResult[],
+): ReadonlyMap<string, string> {
+  return new Map(
+    batches.flatMap(({ projectId }, index) =>
+      (results[index]?.rows ?? []).map((row) => [key(projectId, row.seq), row.description]),
+    ),
+  );
 }
 
 /**
- * Holds a cumulative, de-duplicated set of memory (project, seq) pairs that
- * have actually been rendered in the transcript and lazily fetches their
- * descriptions, one query per project and batch. Nothing is requested until
- * the first `register` call, so collapsed tool groups (the default) never
+ * Collects the memory (project, number) pairs rendered in the transcript and
+ * fetches their descriptions in batches, each number once. Nothing is requested
+ * until the first `register` call, so collapsed tool groups (the default) never
  * trigger a request. The set only grows, so re-expanding a previously viewed
- * row reuses the cached result. A linked project's memories batch under that
- * project, so its own `{ projectId }` invalidation refreshes them.
+ * row reuses its answer. A linked project's memories batch under that project,
+ * so a `projectMemoryChanged` signal of that project refreshes them.
+ *
+ * Mounted above the views that replace the transcript, so opening and closing
+ * one of them keeps the batches.
  */
 export function MemoryDescriptionsProvider({
   projectId,
@@ -103,36 +105,38 @@ export function MemoryDescriptionsProvider({
   children: ReactNode;
 }) {
   const [requested, setRequested] = useState<ReadonlyMap<string, readonly number[]>>(new Map());
-  const [batches, setBatches] = useState<BatchDescriptions>(new Map());
+  const [batches, setBatches] = useState<readonly DescriptionBatch[]>([]);
 
   const register = useCallback(
     (seq: number, memoryProjectId?: string) => {
       const owner = memoryProjectId ?? projectId;
       setRequested((prev) => {
         const seqs = prev.get(owner) ?? [];
-        if (seqs.includes(seq)) return prev;
-        const next = new Map(prev);
-        next.set(
-          owner,
-          [...seqs, seq].sort((a, b) => a - b),
-        );
-        return next;
+        return seqs.includes(seq) ? prev : new Map(prev).set(owner, [...seqs, seq]);
       });
     },
     [projectId],
   );
 
-  const onRows = useCallback(
-    (batchKey: string, owner: string, rows: readonly { seq: number; description: string }[]) => {
-      setBatches((prev) => replaceBatchDescriptions(prev, batchKey, owner, rows));
+  // `combine` output is structurally shared, so it keeps one reference while no
+  // answer changes.
+  const results: readonly DescriptionBatchResult[] = trpc.useQueries(
+    (t) =>
+      batches.map((batch) =>
+        t.memory.descriptionsBySeqs({ projectId: batch.projectId, seqs: [...batch.seqs] }),
+      ),
+    {
+      combine: (answers) =>
+        answers.map(({ data, isError }) => ({ rows: data, failed: isError && !data })),
     },
-    [],
   );
 
-  const descriptions = useMemo(
-    () => new Map([...batches.values()].flatMap((rows) => [...rows])),
-    [batches],
-  );
+  // Rows register after their commit, in one update, so rows mounted together
+  // are all in `requested` here and share one batch.
+  const next = nextDescriptionBatches(requested, batches, results);
+  if (next !== batches) setBatches(next);
+
+  const descriptions = useMemo(() => batchDescriptions(batches, results), [batches, results]);
 
   const describe = useCallback(
     (seq: number, memoryProjectId?: string) =>
@@ -144,15 +148,6 @@ export function MemoryDescriptionsProvider({
 
   return (
     <MemoryDescriptionsContext.Provider value={value}>
-      {descriptionBatches(requested).map((batch) => (
-        <DescriptionBatch
-          key={batch.key}
-          batchKey={batch.key}
-          projectId={batch.projectId}
-          seqs={batch.seqs}
-          onRows={onRows}
-        />
-      ))}
       {children}
     </MemoryDescriptionsContext.Provider>
   );

@@ -8,9 +8,12 @@ import {
   useQueryClient,
   type InvalidateOptions,
   type QueryClient,
+  type QueryKey,
 } from "@tanstack/react-query";
+import { queryPath } from "@/lib/client-cache/policy";
 import {
   getTaskSliceInvalidationCoalescer,
+  sliceTargetKey,
   type SliceInvalidationTarget,
 } from "@/lib/task-slice-invalidation-coalescer";
 import { getTaskSliceFreshness, taskDetailQueryKey } from "@/lib/task-slice-freshness";
@@ -109,6 +112,99 @@ const TASK_ENTITY_SLICE_QUERY_PATHS: Record<TaskEntityLazySlice, readonly SliceQ
   children: ["task.childrenSlice"],
 };
 
+const ACTIONS_PATH = "task.actions";
+type RefreshedQueryPath = SliceQueryPath | typeof ACTIONS_PATH;
+
+const REFRESHED_QUERY_PATHS: ReadonlySet<string> = new Set<RefreshedQueryPath>([
+  ACTIONS_PATH,
+  ...Object.values(TASK_ENTITY_SLICE_QUERY_PATHS).flat(),
+]);
+
+/**
+ * Queries whose response carries the task version it was read at. The rest
+ * depend on rows another task or a viewer owns, so no version of this task
+ * proves them current.
+ */
+const VERSIONED_QUERY_PATHS: ReadonlySet<string> = new Set<RefreshedQueryPath>([
+  ACTIONS_PATH,
+  "task.planSlice",
+  "task.todoSlice",
+  "task.resultSlice",
+  "task.artifactSlice",
+  "task.agentSlice",
+  "task.validationSlice",
+  "task.taskMetaSlice",
+  "task.runtimeSlice",
+  "task.goalSlice",
+  "task.documentsSlice",
+  "task.uncoverSlice",
+  "task.projectSetupSlice",
+  "task.joinableRolesSlice",
+]);
+
+/** Identity of the query family `path` has for a task; one key for every source of refetches. */
+function sliceQueryFamily(
+  path: RefreshedQueryPath,
+  { projectId, taskId }: TaskEntityFrameScope,
+): Pick<SliceInvalidationTarget, "key" | "queryKey"> {
+  if (UNSCOPED_SLICE_QUERY_PATHS.has(path as SliceQueryPath))
+    return { key: path, queryKey: [path.split(".")] };
+  const input = path === CHANNEL_ROSTER_PATH ? { taskId } : { projectId, taskId };
+  return { key: sliceTargetKey(path, input), queryKey: [path.split("."), { input }] };
+}
+
+/** True for a query `refreshTaskSliceQueries` covers. */
+export function isRefreshedSliceQuery(queryKey: QueryKey): boolean {
+  const path = queryPath(queryKey);
+  return path !== null && REFRESHED_QUERY_PATHS.has(path);
+}
+
+/**
+ * Refreshes the cached task slices a change outside their task made stale: a
+ * reconnect, or a role, runtime or project signal. All of them are marked stale
+ * at once, which revokes their confirmation. The mounted ones are then refetched
+ * through the shared coalescer. No task version covers such a change, so only a
+ * read started after it counts.
+ */
+export function refreshTaskSliceQueries(
+  queryClient: QueryClient,
+  { paths, projectId }: { paths?: readonly RefreshedQueryPath[]; projectId?: string } = {},
+): Promise<void> {
+  const wanted: ReadonlySet<string> = paths ? new Set(paths) : REFRESHED_QUERY_PATHS;
+  const targets = new Map<string, SliceInvalidationTarget>();
+  const stale = queryClient.getQueryCache().findAll({
+    predicate: ({ queryKey }) =>
+      wanted.has(queryPath(queryKey) ?? "") &&
+      (projectId === undefined || querySliceScope(queryKey).projectId === projectId),
+  });
+  const matched = new Set(stale);
+  void queryClient
+    .invalidateQueries({ predicate: (query) => matched.has(query), refetchType: "none" })
+    .catch(() => undefined);
+  for (const query of stale) {
+    if (!query.isActive()) continue;
+    const path = queryPath(query.queryKey) as RefreshedQueryPath;
+    const { projectId: queryProjectId = "", taskId = "" } = querySliceScope(query.queryKey);
+    // A family without a scope spans projects, so each of its queries is a target.
+    const family = UNSCOPED_SLICE_QUERY_PATHS.has(path as SliceQueryPath)
+      ? { key: `${path}:${query.queryHash}`, queryKey: query.queryKey }
+      : sliceQueryFamily(path, { projectId: queryProjectId, taskId });
+    targets.set(family.key, {
+      ...family,
+      invalidate: (options) =>
+        queryClient.invalidateQueries({ queryKey: family.queryKey }, options),
+    });
+  }
+  const coalescer = getTaskSliceInvalidationCoalescer(queryClient);
+  return Promise.all([...targets.values()].map((target) => coalescer.enqueue(target))).then(
+    () => undefined,
+  );
+}
+
+function querySliceScope(queryKey: QueryKey): Partial<TaskEntityFrameScope> {
+  return (queryKey[1] as { input?: Partial<TaskEntityFrameScope> } | undefined)?.input ?? {};
+}
+
 function invalidateSliceQuery(
   utils: TaskEntitySliceQueryInvalidators,
   path: SliceQueryPath,
@@ -140,17 +236,40 @@ export function taskEntitySliceInvalidationTargets(
   utils: TaskEntitySliceQueryInvalidators,
   { projectId, taskId }: TaskEntityFrameScope,
   slice: TaskEntityLazySlice,
+  atVersion?: number,
 ): SliceInvalidationTarget[] {
   const input = { projectId, taskId };
-  return TASK_ENTITY_SLICE_QUERY_PATHS[slice].map((path) => {
-    const unscoped = UNSCOPED_SLICE_QUERY_PATHS.has(path);
-    const queryInput = path === CHANNEL_ROSTER_PATH ? { taskId } : input;
-    return {
-      key: unscoped ? path : `${path}:${hashKey([queryInput])}`,
-      queryKey: unscoped ? [path.split(".")] : [path.split("."), { input: queryInput }],
-      invalidate: (options) => invalidateSliceQuery(utils, path, input, options),
-    };
-  });
+  return TASK_ENTITY_SLICE_QUERY_PATHS[slice].map((path) => ({
+    ...sliceQueryFamily(path, input),
+    ...(VERSIONED_QUERY_PATHS.has(path) ? { atVersion } : {}),
+    invalidate: (options) => invalidateSliceQuery(utils, path, input, options),
+  }));
+}
+
+/**
+ * Refetches every cached child list without the debounce window. Each list is
+ * its own target, so a slow list of one goal cannot cause a second read of
+ * another's.
+ */
+export function refreshChildLists(queryClient: QueryClient): Promise<void> {
+  const coalescer = getTaskSliceInvalidationCoalescer(queryClient);
+  return Promise.all(
+    queryClient
+      .getQueryCache()
+      .findAll({ queryKey: [["task", "childrenSlice"]] })
+      .map(({ queryKey }) => {
+        const { projectId = "", taskId = "" } = querySliceScope(queryKey);
+        const family = sliceQueryFamily("task.childrenSlice", { projectId, taskId });
+        return coalescer.enqueue(
+          {
+            ...family,
+            invalidate: (options) =>
+              queryClient.invalidateQueries({ queryKey: family.queryKey }, options),
+          },
+          { immediate: true },
+        );
+      }),
+  ).then(() => undefined);
 }
 
 export function invalidateTaskEntitySliceQueries(
@@ -238,21 +357,26 @@ export function useApplyTaskEntityFrame() {
           },
           frame,
         ),
-      invalidateActions: ({ projectId, taskId }: TaskEntityFrameScope) => {
+      invalidateActions: ({ projectId, taskId }: TaskEntityFrameScope, atVersion?: number) => {
         const input = { projectId, taskId };
         return coalescer.enqueue({
-          key: `task.actions:${hashKey([input])}`,
-          queryKey: [["task", "actions"], { input }],
+          ...sliceQueryFamily(ACTIONS_PATH, input),
+          atVersion,
           invalidate: (options) => utils.task.actions.invalidate(input, undefined, options),
         });
       },
-      invalidateSlice: (scope: TaskEntityFrameScope, slice: TaskEntityLazySlice) =>
+      invalidateSlice: (
+        scope: TaskEntityFrameScope,
+        slice: TaskEntityLazySlice,
+        _targets?: Set<string>,
+        atVersion?: number,
+      ) =>
         Promise.all(
-          taskEntitySliceInvalidationTargets(utils, scope, slice).map((target) =>
+          taskEntitySliceInvalidationTargets(utils, scope, slice, atVersion).map((target) =>
             coalescer.enqueue(target),
           ),
         ).then(() => undefined),
-      invalidateChildren: () => utils.task.childrenSlice.invalidate(),
+      invalidateChildren: () => refreshChildLists(queryClient),
       whenSlicesIdle: () => coalescer.whenIdle(),
       invalidateDoneReads: () => invalidateListedProjectDoneReads(queryClient),
     }),
@@ -272,5 +396,11 @@ export function useApplyTaskEntityFrame() {
     (scope: TaskEntityFrameScope) => freshness.trackHeal(scope, queue.heal(scope)),
     [freshness, queue],
   );
-  return { applyTaskEntityFrame, healTaskEntity: heal };
+  const reachTaskVersion = useCallback(
+    (scope: TaskEntityFrameScope, version: number, onBehind: () => void) => {
+      freshness.reachVersion(scope, version, onBehind);
+    },
+    [freshness],
+  );
+  return { applyTaskEntityFrame, healTaskEntity: heal, reachTaskVersion };
 }
