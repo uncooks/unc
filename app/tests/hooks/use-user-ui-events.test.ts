@@ -37,7 +37,11 @@ import { catchUpRepositoryReads, UserUiEventsProvider } from "@/contexts/user-ui
 import { startHistoricalBranchOpen } from "@/lib/historical-branch-open";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
 import { readRepositorySignal } from "@/lib/repository-signal-generation";
-import { uploadLinkCurrent, uploadRevision } from "@/lib/upload-link-authority";
+import {
+  uploadLinkCurrent,
+  uploadRevision,
+  uploadViewerKeyHash,
+} from "@/lib/upload-link-authority";
 import { RepositoryTreeBudget } from "@/lib/repository-tree-budget";
 import { getSyncStatus, registerSyncSource } from "@/lib/sync-status";
 import { ConnectionEdge } from "@/components/connection-edge";
@@ -1969,6 +1973,28 @@ describe("connection edge during visibility catch-up", () => {
     } finally {
       task.dispose();
     }
+  });
+});
+
+describe("upload viewer cache identity", () => {
+  it("answers only its own key and keeps openings of one upload apart", () => {
+    const queryClient = new QueryClient();
+    const cache = queryClient.getQueryCache();
+    const viewerKey = getQueryKey(trpc.upload.viewer, { id: "" }, "query");
+    const viewer = (opening: number | null, issued: number) =>
+      cache.build(queryClient, {
+        queryKey: viewerKey,
+        queryKeyHashFn: uploadViewerKeyHash(opening, issued),
+      });
+    const closed = viewer(null, 0);
+    const workflowKey = getQueryKey(trpc.workflow.list, { projectId: "project" }, "query");
+    expect(cache.find({ queryKey: workflowKey })).toBeUndefined();
+    queryClient.setQueryData(workflowKey, []);
+    expect(cache.find({ queryKey: workflowKey })?.queryKey).toEqual(workflowKey);
+    expect(cache.find({ queryKey: viewerKey })).toBe(closed);
+    expect(new Set([closed, viewer(1, 0), viewer(2, 0), viewer(1, 1)]).size).toBe(4);
+    expect(viewer(1, 0)).toBe(viewer(1, 0));
+    queryClient.clear();
   });
 });
 
