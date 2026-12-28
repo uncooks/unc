@@ -90,12 +90,17 @@ export async function removeUnverifiedCheckout(
   db: AppDb,
   input: { agentId: number; projectId: string; sessionId: string; repoUrl?: string },
 ) {
-  const {
-    effectiveRepoUrl: _url,
-    verifiedOwner: _owner,
-    ...executionRepo
-  } = verifiedGitExecution(input.projectId).executionRepo;
-  const saved = { ...executionRepo, repoUrl: input.repoUrl ?? executionRepo.repoUrl };
+  const { kind, projectId, repoUrl, gitProvider, defaultBranch, readOnly } = verifiedGitExecution(
+    input.projectId,
+  ).executionRepo;
+  const saved = {
+    kind,
+    projectId,
+    repoUrl: input.repoUrl ?? repoUrl,
+    gitProvider,
+    defaultBranch,
+    readOnly,
+  };
   await db
     .update(agents)
     .set({
