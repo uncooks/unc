@@ -1585,10 +1585,16 @@ async function memberConflictEvidence(
     .from(artifacts)
     .where(eq(artifacts.id, snapshot.id))
     .for("update");
+  // Publication stores no episode; the first status read of the head starts one. A poll
+  // can do that during the merge, and the refusal settles that round while it is open.
+  const firstRound =
+    definitive &&
+    !mergeabilityEpisode(snapshot.refData) &&
+    current?.refData.merge_conflict === "checking";
   if (
     !current ||
     !authorizesPrArtifactRepository(current, source, status) ||
-    !sameMergeabilityEpisode(current.refData, snapshot.refData) ||
+    !(firstRound || sameMergeabilityEpisode(current.refData, snapshot.refData)) ||
     !sameHead(current.refData.headSha, status.headSha) ||
     current.refData.providerId !== status.id ||
     current.prNumber !== status.number
