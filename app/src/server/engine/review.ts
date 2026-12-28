@@ -38,8 +38,7 @@ import type { CommandIngress } from "@/lib/task-state/commands";
 import { canonicalizeAttention } from "@/lib/task-state/sets";
 import type { TerminalMemoryRepairAuthority } from "./memory/terminal-repair-contract";
 import type { AppDb } from "@/server/db/client";
-import { describeDbError, isRetryableDbError } from "@/server/db/error";
-import { LifecyclePolicyBusyError } from "@/server/db/lifecycle-policy-busy";
+import { isRetryableDbError } from "@/server/db/error";
 import type { RuntimeAdapterEntry } from "@/server/db/json-types";
 import {
   CLEARED_INTENTIONAL_STOP,
@@ -60,7 +59,6 @@ import {
   gitPushRequests,
   pendingAgentInputs,
   plans,
-  projectGitRemotes,
   projectLinks,
   projects,
   resultAttempts,
@@ -81,15 +79,15 @@ import {
 } from "@/server/db/schema";
 import {
   buildExecutionSpawnGitConfig,
-  EXECUTION_REPO_INVALIDATED,
   ExecutionRepoSupersededError,
-  ExecutionRepoUnavailableError,
+  recoverReopenRepository,
   resolveStoredAgentExecutionTarget,
   resolveAgentSnapshotTarget,
   snapshotsMatch,
   type AgentExecutionTarget,
   spawnFailureMarker,
   spawnFailureMarkerFields,
+  unverifiedWritableCheckout,
   verifySpawnExecutionGeneration,
 } from "@/server/engine/agent-execution-repo";
 import { planAssessResumeWake } from "@/server/engine/assess-resume-wake";
@@ -129,14 +127,6 @@ import {
   type PendingInputTranscript,
 } from "@/server/engine/pending-input-insert";
 import { readTaskBinding, matchesTaskPr } from "@/server/git/task-repository-metadata";
-import { GitProviderError } from "@/server/git/errors";
-import { effectiveGitRepoUrl, sameRepositoryUrl } from "@/server/git/repo-url";
-import {
-  pinnedRepositoryMatchesSnapshot,
-  taskRepositoryFromRemote,
-  TaskRepositoryUnavailable,
-} from "@/server/git/task-repository";
-import { savedGitRepoUrlSchema } from "@/server/git/verified-repository-owner";
 import {
   loadResultAssessmentSafetyFacts,
   resultAssessmentSafetyBlocker,
@@ -1563,86 +1553,6 @@ async function lockReopenProjects(tx: Tx, hostId: string, target: AgentExecution
         "The checkout project link changed before reopen",
       );
   }
-}
-
-function unverifiedWritableCheckout(snapshot: typeof agents.$inferSelect.executionRepo) {
-  return snapshot?.kind === "git" && !snapshot.readOnly && snapshot.verifiedOwner === undefined
-    ? snapshot
-    : null;
-}
-
-async function recoverReopenRepository(
-  db: AppDb | Tx,
-  task: typeof tasks.$inferSelect,
-  agent: typeof agents.$inferSelect,
-  project: AgentExecutionTarget["project"],
-  locked = false,
-): Promise<AgentExecutionTarget> {
-  const original = unverifiedWritableCheckout(agent.executionRepo);
-  if (!original || agent.errorType === EXECUTION_REPO_INVALIDATED)
-    throw new ExecutionRepoUnavailableError("The agent checkout is unavailable or invalidated");
-  if (original.projectId !== task.projectId || agent.executionProjectId !== task.projectId)
-    throw new ExecutionRepoUnavailableError("The agent checkout belongs to a different project");
-  if (!task.remoteId)
-    throw new ExecutionRepoUnavailableError("The task has no recorded repository");
-  const query = db
-    .select()
-    .from(projectGitRemotes)
-    .where(
-      and(
-        eq(projectGitRemotes.accountId, project.accountId),
-        eq(projectGitRemotes.projectId, task.projectId),
-        eq(projectGitRemotes.id, task.remoteId),
-      ),
-    )
-    .limit(1);
-  const [remote] = await (locked ? query.for("share", { noWait: true }) : query).catch(
-    (error: Error) => {
-      if (locked && describeDbError(error)?.code === "55P03") throw new LifecyclePolicyBusyError();
-      throw error;
-    },
-  );
-  if (!remote) throw new ExecutionRepoUnavailableError("The task's recorded repository is missing");
-  if (remote.state !== "attached")
-    throw new ExecutionRepoUnavailableError("The task's recorded repository is not attached");
-  if (remote.repositoryConflictRevision !== null || !remote.forgeRepoId)
-    throw new ExecutionRepoUnavailableError(
-      "The task's recorded repository identity cannot be verified",
-    );
-  if (remote.gitProvider !== original.gitProvider)
-    throw new ExecutionRepoUnavailableError("The agent checkout uses a different Git provider");
-  if (
-    !savedGitRepoUrlSchema.safeParse(original.repoUrl).success ||
-    !savedGitRepoUrlSchema.safeParse(remote.repoUrl).success ||
-    !sameRepositoryUrl(original.repoUrl, remote.repoUrl, remote.gitProvider)
-  )
-    throw new ExecutionRepoUnavailableError(
-      "The agent checkout URL does not match the recorded repository",
-    );
-
-  const { pinnedRepository, effectiveRepoUrl } = (() => {
-    try {
-      return {
-        pinnedRepository: taskRepositoryFromRemote(task, remote),
-        effectiveRepoUrl: effectiveGitRepoUrl(original.repoUrl),
-      };
-    } catch (error) {
-      if (error instanceof TaskRepositoryUnavailable || error instanceof GitProviderError)
-        throw new ExecutionRepoUnavailableError(
-          "The recorded repository or base branch cannot be verified",
-        );
-      throw error;
-    }
-  })();
-  const snapshot = { ...original, effectiveRepoUrl, verifiedOwner: pinnedRepository.verifiedOwner };
-  if (
-    (original.effectiveRepoUrl !== undefined && original.effectiveRepoUrl !== effectiveRepoUrl) ||
-    !pinnedRepositoryMatchesSnapshot(pinnedRepository, snapshot)
-  )
-    throw new ExecutionRepoUnavailableError(
-      "The agent checkout has a conflicting repository route",
-    );
-  return { snapshot, project, pinnedRepository };
 }
 
 async function assertLockedReopenRepository(

@@ -74,7 +74,12 @@ import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { releaseApprovedPlan } from "@/server/engine/plan";
 import { agentInputCapability } from "@/server/engine/agent-input-capability";
 import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
-import { FIXTURE_GIT_ROUTE, scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
+import {
+  FIXTURE_GIT_ROUTE,
+  removeUnverifiedCheckout,
+  scaffoldVerifiedGitTask,
+} from "../helpers/verified-git-execution";
+import { sweepOwnerlessPendingInputs } from "@/server/engine/pending-input-outbox";
 
 let db: TestDb;
 let restoreForgeProbe: () => void;
@@ -927,6 +932,70 @@ describe("runtime_wake SpawnAgent dispatch", () => {
     expect(settled).toMatchObject({ state: "dead" });
     expect(settled?.lastError).toMatch(/task_phase fence/);
   });
+
+  it.each(["the task's repository", "another repository"] as const)(
+    "wakes a coordinator whose unverified checkout was removed only with proof: %s",
+    async (saved) => {
+      const fixture = await insertWakeEffect();
+      const matches = saved === "the task's repository";
+      await removeUnverifiedCheckout(db, {
+        agentId: fixture.agentId,
+        projectId: fixture.scope.projectId,
+        sessionId: "saved-session",
+        ...(matches ? {} : { repoUrl: "https://github.com/o/other" }),
+      });
+      const inputId = ulid();
+      await db.insert(pendingAgentInputs).values({
+        id: inputId,
+        taskId: fixture.taskId,
+        targetAgentId: fixture.agentId,
+        payload: "Continue the reopened work",
+        kind: "user",
+      });
+      const sends = countSends();
+      await runEffectSweep(db, { effectIds: [fixture.effect.id] });
+      const current = async () => {
+        const [row] = await db.select().from(agents).where(eq(agents.id, fixture.agentId));
+        return row;
+      };
+      if (matches) {
+        expect(sends()).toBe(1);
+        expect(runtimeMocks.sendCommandWithAck.mock.calls[0]?.[1].command).toMatchObject({
+          type: "SpawnAgent",
+          sessionId: "saved-session",
+          gitConfig: { repoUrl: FIXTURE_GIT_ROUTE.repoUrl },
+        });
+        expect(await current()).toMatchObject({
+          errorType: null,
+          executionRepo: { verifiedOwner: FIXTURE_GIT_ROUTE.verifiedOwner },
+        });
+        return;
+      }
+      await sweepOwnerlessPendingInputs(db, { runtimeId: fixture.runtimeId });
+      await runEffectSweep(db, { taskId: fixture.taskId });
+      expect(sends()).toBe(0);
+      expect(await current()).toMatchObject({
+        state: "errored",
+        errorType: "spawn_failed",
+        lastErrorMessage: "The agent cannot start: its repository could not be verified",
+        sessionId: "saved-session",
+      });
+      expect(
+        await db
+          .select({ kind: taskEffects.effectKind, state: taskEffects.state })
+          .from(taskEffects)
+          .where(
+            and(
+              eq(taskEffects.taskId, fixture.taskId),
+              eq(taskEffects.agentId, String(fixture.agentId)),
+            ),
+          ),
+      ).toEqual([{ kind: "runtime_wake", state: "dead" }]);
+      expect(
+        await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, inputId)),
+      ).toMatchObject([{ dispatchClaimedAt: null }]);
+    },
+  );
 
   it("dispatches the approved-plan wake for a coordinator rested on idle TTL after a completed turn", async () => {
     const scaffold = await scaffoldVerifiedGitTask(db, {

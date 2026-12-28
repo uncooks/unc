@@ -41,7 +41,11 @@ import { SessionSupersededError, type AppDbOrTx } from "@/server/runtime/session
 import { gitOwnersMatch } from "./repo";
 import { isRuntimeEligibleForTask } from "./runtime-pinning";
 import { freezeCodeTargetLaunch } from "./code-target-launch";
-import { EXECUTION_REPO_INVALIDATED } from "./agent-execution-repo";
+import {
+  EXECUTION_REPO_INVALIDATED,
+  hasUnverifiedRemovedCheckout,
+  removedCheckoutSnapshot,
+} from "./agent-execution-repo";
 import { runningReviewHeadShaForValidator } from "./validation-review-checkout";
 
 type Agent = typeof agents.$inferSelect;
@@ -683,15 +687,17 @@ export async function preparePendingPark(
   commandId: string,
   frozen?: ReturnType<typeof freezeCodeTargetLaunch>,
 ) {
+  const checkoutRemoved = hasUnverifiedRemovedCheckout(agent);
   if (
     !agent.turnIncarnationId ||
     !effect.runtimeId ||
-    !agent.worktreePath ||
-    agent.executionRepo?.kind !== "git" ||
-    agent.executionRepo.readOnly ||
-    agent.executionRepo.verifiedOwner ||
-    agent.workspaceCleanedAt ||
-    agent.workspaceCleanClaimId
+    (!checkoutRemoved &&
+      (!agent.worktreePath ||
+        agent.executionRepo?.kind !== "git" ||
+        agent.executionRepo.readOnly ||
+        agent.executionRepo.verifiedOwner ||
+        agent.workspaceCleanedAt ||
+        agent.workspaceCleanClaimId))
   )
     return "lost";
   if (
@@ -721,15 +727,19 @@ export async function preparePendingPark(
     )
     .limit(1);
   if (receipt) return "uncertain";
-  if (
-    effect.effectKind !== "runtime_wake" ||
-    !task.remoteId ||
-    (task.codeTarget && (!frozen || !preservesPark(task, frozen.branch, frozen)))
-  )
-    return "missing";
-  const prior = await pendingPredecessor(tx, agent, effect);
-  if (!prior) return "missing";
-  const snapshot = await legacyParkedResume(tx, task, prior, effect.runtimeId, true);
+  let snapshot;
+  if (checkoutRemoved) snapshot = await removedCheckoutSnapshot(tx, task, agent, true);
+  else {
+    if (
+      effect.effectKind !== "runtime_wake" ||
+      !task.remoteId ||
+      (task.codeTarget && (!frozen || !preservesPark(task, frozen.branch, frozen)))
+    )
+      return "missing";
+    const prior = await pendingPredecessor(tx, agent, effect);
+    if (!prior) return "missing";
+    snapshot = await legacyParkedResume(tx, task, prior, effect.runtimeId, true);
+  }
   if (!snapshot) return "missing";
   // History replay can outlast the lease even while we hold its row lock.
   if (
@@ -747,7 +757,7 @@ export async function preparePendingPark(
     ).outcome !== "applied"
   )
     return "lost";
-  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Locked task, exact stopped successor and unsent wake lease.
+  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Locked task, exact stopped successor and unsent start lease.
   await tx.update(agents).set({ executionRepo: snapshot }).where(eq(agents.id, agent.id));
   return "prepared";
 }

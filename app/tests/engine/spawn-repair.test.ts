@@ -2,7 +2,12 @@ import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial
 import { restoreRuntimeRelayError } from "@/server/replica/runtime";
 import { CommandAckLostError } from "@/server/runtime/command-errors";
 import { parkOrdinary, queuedWake } from "../helpers/parked-execution";
-import { seedVerifiedGitTaskAgents, FIXTURE_GIT_ROUTE } from "../helpers/verified-git-execution";
+import {
+  FIXTURE_GIT_ROUTE,
+  mockFixtureGitProbe,
+  removeUnverifiedCheckout,
+  seedVerifiedGitTaskAgents,
+} from "../helpers/verified-git-execution";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { fullGitShaSchema } from "@/server/db/json-types";
 import { sealTestSecret } from "../helpers/secrets";
@@ -414,6 +419,23 @@ beforeEach(() => {
   vi.mocked(sendRuntimeCommand).mockReset();
   vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
 });
+
+/** A crashed worker whose queued input already converted to an unsent start. */
+async function pendingWorkerChild(db: AppDb) {
+  const s = await scaffoldNeverSpawnedWorker(db);
+  const workerId = s.worker?.id ?? 0;
+  await markCrashed(db, workerId);
+  await db.update(runtimes).set({ connectionLeaseAt: new Date(0) });
+  vi.mocked(isRuntimeConnected).mockReturnValue(false);
+  await deliverAssignment(db, s, "continue the work");
+  await db.update(runtimes).set({ connectionLeaseAt: new Date() });
+  vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  await makeClaimsAvailable(db, s.taskId);
+  await sweepClaims(db);
+  const child = (await spawnChildren(db, s.taskId)).find((row) => row.state === "pending");
+  if (!child) throw new Error("missing pending child");
+  return { s, workerId, child };
+}
 
 /** A task whose worker was pre-created and has never spawned. */
 async function scaffoldNeverSpawnedWorker(db: AppDb, repository?: false): Promise<ScaffoldResult> {
@@ -2740,6 +2762,35 @@ describe("delivery-owned agent spawn claim", () => {
       expect(after).toMatchObject({ id: pending.id, payload: { restartBudget: "charge" } });
       const [agent] = await db.select().from(agents).where(eq(agents.id, workerId));
       expect(agent).toMatchObject({ autoStartCount: 0 });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("starts a pending child whose agent lost its checkout before its repository identity was saved", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      await mockFixtureGitProbe();
+      const { s, workerId, child } = await pendingWorkerChild(db);
+      await seedVerifiedGitTaskAgents(db, s);
+      await removeUnverifiedCheckout(db, {
+        agentId: workerId,
+        projectId: s.projectId,
+        sessionId: "saved-session",
+      });
+      expect(await dispatchRuntimeSpawnEffectById(db, child.id)).toBe("accepted_unsettled");
+      expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command)).toMatchObject([
+        {
+          type: "SpawnAgent",
+          sessionId: "saved-session",
+          gitConfig: { repoUrl: FIXTURE_GIT_ROUTE.repoUrl },
+        },
+      ]);
+      const [agent] = await db.select().from(agents).where(eq(agents.id, workerId));
+      expect(agent).toMatchObject({
+        errorType: null,
+        executionRepo: { verifiedOwner: FIXTURE_GIT_ROUTE.verifiedOwner },
+      });
     } finally {
       await destroyTestDatabase(pglite);
     }

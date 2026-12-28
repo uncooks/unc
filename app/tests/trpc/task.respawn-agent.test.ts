@@ -11,6 +11,7 @@ import { RuntimeGitProvider } from "@/server/git/provider";
 import {
   fixtureGitProbe,
   FIXTURE_GIT_ROUTE,
+  removeUnverifiedCheckout,
   verifiedGitExecution,
 } from "../helpers/verified-git-execution";
 import { installTestCodeTarget } from "../helpers/code-target";
@@ -2116,6 +2117,60 @@ describe("task.respawnAgent", () => {
         expect(command?.type === "SpawnAgent" && command.sessionId).toBeUndefined();
         await expect(f.start()).resolves.toMatchObject({ commandOutcome: { replayed: true } });
         expect(sendRuntimeCommand).toHaveBeenCalledOnce();
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each([
+    ["the task's repository", false],
+    ["the task's repository with a pending start", true],
+    ["another repository", false],
+  ] as const)(
+    "starts an agent whose unverified checkout was removed: %s",
+    async (saved, pendingStart) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const f = await setupUnverifiedRestart(db, "missing");
+        const matches = saved !== "another repository";
+        await removeUnverifiedCheckout(db, {
+          agentId: f.agent.id,
+          projectId: f.remote.projectId,
+          sessionId: "old-session",
+          ...(matches ? {} : { repoUrl: "https://github.com/o/replaced" }),
+        });
+        if (pendingStart)
+          await armAgentSpawnRepairInTransaction(db, {
+            taskId: f.taskId,
+            agentId: f.agent.id,
+            executionGeneration: f.agent.executionGeneration,
+          });
+        if (!matches) {
+          await expect(f.start()).rejects.toMatchObject({
+            code: "BAD_REQUEST",
+            message: "Agent data removal is pending; try again",
+          });
+          expect(await f.current()).toMatchObject({ errorType: "execution_repo_invalidated" });
+          expect(await f.removals()).toHaveLength(1);
+          expect(sendRuntimeCommand).not.toHaveBeenCalled();
+          return;
+        }
+        await expect(f.start()).resolves.toMatchObject({ ok: true });
+        await flushBackgroundWork();
+        expect(await f.removals()).toEqual([]);
+        expect(await f.current()).toMatchObject({
+          errorType: null,
+          sessionId: "old-session",
+          executionRepo: { verifiedOwner: FIXTURE_GIT_ROUTE.verifiedOwner },
+        });
+        expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, body]) => body)).toMatchObject([
+          {
+            type: "SpawnAgent",
+            sessionId: "old-session",
+            gitConfig: { repoUrl: FIXTURE_GIT_ROUTE.repoUrl },
+          },
+        ]);
       } finally {
         await destroyTestDatabase(pglite);
       }
