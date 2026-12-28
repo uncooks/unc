@@ -818,7 +818,7 @@ describePostgres("mergeability freshness versus committed head writers", () => {
             writer.db.transaction((tx) =>
               armMergeabilityProbe(tx, project, current, episode, "main"),
             ),
-          ).resolves.toBe(probe.id);
+          ).resolves.toMatchObject({ probeId: probe.id });
           // An actually different semantic intent must still fail the same origin check.
           await expect(
             writer.db.transaction((tx) =>

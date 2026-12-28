@@ -1,5 +1,6 @@
 import { effectLeaseRemainingMs, shortenEffectLease } from "../helpers/effect-retry-clock";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -30,7 +31,11 @@ import {
   applyMergeabilityStatus,
   updateWebhookArtifactInTransaction,
 } from "../helpers/forge-state";
-import { mergeabilityEpisode, withMergeabilityHead } from "@/server/engine/mergeability-state";
+import {
+  MERGEABILITY_PROBE_INTERVAL_MS,
+  mergeabilityEpisode,
+  withMergeabilityHead,
+} from "@/server/engine/mergeability-state";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
 import { ExternalAdmissionSupersededError } from "@/server/external-failure/types";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
@@ -42,6 +47,7 @@ import { pullRequestStatusSchema } from "@/server/git/schemas";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
+import { ingestAndDrainForgeFacts } from "../helpers/forge-routing";
 import { sealTestSecret, seedProjectGitToken } from "../helpers/secrets";
 import { createFakeGithubApp } from "../helpers/fake-github-app";
 import { createFakeGithubProvider } from "../helpers/fake-github-provider";
@@ -490,6 +496,40 @@ describe.each(["github", "gitlab"] as const)(
         await executeDueWorkItem(job, must(claim));
         expect((await work()).retryAttempts).toBe(0);
       };
+      const probes = () =>
+        db
+          .select()
+          .from(taskEffects)
+          .where(eq(taskEffects.effectKind, "repository_mergeability_probe"));
+      const endProbeInterval = async () => {
+        const { refData } = await current();
+        const episode = must(mergeabilityEpisode(refData));
+        const probedAt = new Date(
+          Date.parse(must(episode.probedAt)) - MERGEABILITY_PROBE_INTERVAL_MS,
+        ).toISOString();
+        await db
+          .update(artifacts)
+          .set({ refData: { ...refData, mergeabilityEpisode: { ...episode, probedAt } } })
+          .where(eq(artifacts.id, artifact.id));
+      };
+      const pushTarget = async () => {
+        const payload = {
+          object_kind: "push",
+          ref: "refs/heads/main",
+          before: "b".repeat(40),
+          after: must(live.branchHead("main")),
+        };
+        expect(
+          await ingestAndDrainForgeFacts(db, {
+            project,
+            route: "project",
+            event: forge === "github" ? "push" : "Push Hook",
+            payload,
+            deliveryId: ulid(),
+            payloadHash: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
+          }),
+        ).toMatchObject({ outcome: "done" });
+      };
       return {
         db,
         seeded,
@@ -507,8 +547,80 @@ describe.each(["github", "gitlab"] as const)(
         poll,
         work,
         readStatus,
+        probes,
+        endProbeInterval,
+        pushTarget,
       };
     }
+
+    it.each([
+      { conflicting: false, release: "interval" },
+      { conflicting: false, release: "target push" },
+      { conflicting: true, release: "interval" },
+      { conflicting: true, release: "target push" },
+    ] as const)(
+      "asks Git once while the forge repeats itself, then again after $release (conflicting=$conflicting)",
+      async ({ conflicting, release }) => {
+        const f = await fixture(conflicting);
+        await f.arm(false);
+        await f.poll();
+        const settled = (await f.current()).refData;
+        expect(settled.merge_conflict).toBe(conflicting ? "true" : "false");
+        const recorded = await f.db.select().from(events);
+
+        await f.poll();
+        f.set(null, "unknown");
+        await f.poll();
+        f.set(false);
+        await f.poll();
+        await f.poll();
+        expect((await f.current()).refData).toEqual(settled);
+        expect(await f.db.select().from(events)).toEqual(recorded);
+        expect(await f.probes()).toHaveLength(1);
+
+        if (release === "interval") await f.endProbeInterval();
+        else await f.pushTarget();
+        await f.poll();
+        expect(await f.probes()).toHaveLength(2);
+        expect((await f.current()).refData.merge_conflict).toBe(conflicting ? "true" : "false");
+        await f.poll();
+        expect(await f.probes()).toHaveLength(2);
+        expect(
+          await f.db.select().from(events).where(eq(events.eventType, "WebhookMergeConflict")),
+        ).toHaveLength(conflicting ? 1 : 0);
+      },
+    );
+
+    it("asks Git again when the target moved during an inspection", async () => {
+      const f = await fixture();
+      await f.arm(false);
+      const inspect = must(runtime.send.getMockImplementation());
+      runtime.send.mockImplementationOnce(async (...args) => {
+        const ack = await inspect(...args);
+        await live.advanceMain({
+          path: "README.md",
+          content: "base change\n",
+          message: "base drift",
+        });
+        await f.pushTarget();
+        await f.observe();
+        expect(await f.probes()).toHaveLength(1);
+        return ack;
+      });
+      await f.poll();
+      expect(await f.probes()).toEqual([
+        expect.objectContaining({
+          state: "succeeded",
+          result: expect.objectContaining({ mergeable: true }) as object,
+        }),
+      ]);
+      await f.poll();
+      expect(await f.probes()).toHaveLength(2);
+      expect((await f.current()).refData.merge_conflict).toBe("true");
+      expect(
+        await f.db.select().from(events).where(eq(events.eventType, "WebhookMergeConflict")),
+      ).toHaveLength(1);
+    });
 
     it("keeps polling an exact checking request and can confirm the same-head conflict", async () => {
       const f = await fixture(true);
@@ -559,6 +671,10 @@ describe.each(["github", "gitlab"] as const)(
       });
       expect(runtime.send).not.toHaveBeenCalled();
       expect((await f.current()).refData.merge_conflict).toBe("checking");
+      await f.poll();
+      await f.endProbeInterval();
+      await f.poll();
+      expect(await f.probes()).toHaveLength(1);
       expect(
         await f.db
           .select()

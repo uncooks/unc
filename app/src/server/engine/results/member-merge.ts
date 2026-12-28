@@ -80,6 +80,7 @@ import {
   mergeabilityEpisode,
   newMergeabilityEpisode,
   sameHead,
+  recentlyProbed,
   sameMergeabilityEpisode,
 } from "../mergeability-state";
 import { armMergeabilityProbe, type MergeabilityRepository } from "../mergeability-probe";
@@ -1601,6 +1602,7 @@ async function memberConflictEvidence(
   }
   if (!episode) throw new Error("Missing mergeability episode");
   const resolved = status.state !== "open" || status.mergeable === true;
+  let verifiedClean = false;
   if (resolved) {
     data = newMergeabilityEpisode(data, status.targetBranch);
     episode = mergeabilityEpisode(data);
@@ -1614,6 +1616,7 @@ async function memberConflictEvidence(
       status.mergeabilityState === "settled"
     )
       return { artifact: current, evidence: "provider" as const };
+    const now = await dueWorkTime(tx);
     if (episode.probeId) {
       const [probe] = await tx
         .select()
@@ -1632,22 +1635,32 @@ async function memberConflictEvidence(
           payload.observation === episode.observation &&
           sameHead(probe.result.headSha, status.headSha)
         ) {
-          if (!probe.result.mergeable) return { artifact: current, evidence: "git" as const };
-          // Clean verification is not permanent evidence for later base drift.
+          // Neither verdict is permanent evidence for later base drift.
+          const probedAt = recentlyProbed(episode, now) ? episode.probedAt : undefined;
+          if (probedAt && !probe.result.mergeable)
+            return { artifact: current, evidence: "git" as const };
           data = newMergeabilityEpisode(data, status.targetBranch);
           episode = mergeabilityEpisode(data);
-          if (!episode) throw new Error("Missing clean mergeability episode");
+          if (!episode) throw new Error("Missing verified mergeability episode");
+          if (probedAt) {
+            episode.probedAt = probedAt;
+            verifiedClean = true;
+          }
         }
       }
     }
-    episode.probeId = await armMergeabilityProbe(
-      tx,
-      project,
-      current,
-      episode,
-      status.targetBranch,
-      parent.id,
-    );
+    if (!recentlyProbed(episode, now))
+      episode = {
+        ...episode,
+        ...(await armMergeabilityProbe(
+          tx,
+          project,
+          current,
+          episode,
+          status.targetBranch,
+          parent.id,
+        )),
+      };
   }
   await updateWebhookArtifactInTransaction(
     tx,
@@ -1656,7 +1669,7 @@ async function memberConflictEvidence(
     () => ({
       ...data,
       mergeabilityEpisode: { ...episode },
-      ...(resolved ? { merge_conflict: "false" } : {}),
+      ...(resolved || verifiedClean ? { merge_conflict: "false" } : {}),
     }),
     undefined,
     undefined,

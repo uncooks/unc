@@ -18,6 +18,7 @@ import {
 import { productionTaskEntityMutationBoundary } from "./user-signals";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { dbNow } from "@/server/db/sql-clock";
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import type { Tx } from "@/server/task-state/tx";
 import {
   armOriginKeyEffects,
@@ -61,6 +62,7 @@ export interface MergeabilityRepository {
   forgeRepoId: string;
 }
 
+/** Returns the episode fields to store. Joining a live probe keeps its queue time. */
 export async function armMergeabilityProbe(
   tx: Tx,
   project: MergeabilityRepository,
@@ -68,7 +70,7 @@ export async function armMergeabilityProbe(
   episode: MergeabilityEpisode,
   targetBranch: string,
   parentEffectId?: string,
-): Promise<string> {
+): Promise<{ probeId: string; probedAt?: string }> {
   if (episode.probeId) {
     const [pending] = await tx
       .select()
@@ -82,7 +84,7 @@ export async function armMergeabilityProbe(
         EFFECT_INTENT_SPECS.repository_mergeability_probe.payloadSchema.parse(pending.payload)
           .parentEffectId === parentEffectId)
     )
-      return pending.id;
+      return { probeId: pending.id };
   }
   const coordinator = await getCoordinatorAgentForTask(tx, artifact.taskId);
   const state = await readTaskLifecycleState(tx, artifact.taskId);
@@ -128,7 +130,7 @@ export async function armMergeabilityProbe(
   if (!effect) throw new Error("Mergeability probe not armed");
   if (effect.state === "dead")
     await rearmEffect(tx, effect.id, { reset: true, predicate: eq(taskEffects.state, "dead") });
-  return effect.id;
+  return { probeId: effect.id, probedAt: (await dueWorkTime(tx)).toISOString() };
 }
 
 const MERGEABILITY_INSPECT_TIMEOUT_MS = 10_000;

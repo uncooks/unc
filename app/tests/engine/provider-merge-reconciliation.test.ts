@@ -31,7 +31,12 @@ import {
   resolveDocumentGoalContext,
   stageProposalsAtGoalInTransaction,
 } from "@/server/engine/goal-document-staging";
-import { mergeabilityEpisode, withMergeabilityHead } from "@/server/engine/mergeability-state";
+import {
+  MERGEABILITY_PROBE_INTERVAL_MS,
+  mergeabilityEpisode,
+  withMergeabilityHead,
+  withoutProbeLimit,
+} from "@/server/engine/mergeability-state";
 import {
   effectLeaseRemainingMs,
   effectRetryClock,
@@ -9223,7 +9228,7 @@ describe("member merge effect admission and recovery", () => {
           ),
         ).rejects.toThrow("inside an open database transaction");
         const { armMergeabilityProbe } = await import("@/server/engine/mergeability-probe");
-        const probeId = await withExternalEffect(db, parent, () =>
+        const { probeId } = await withExternalEffect(db, parent, () =>
           db.transaction((tx) =>
             armMergeabilityProbe(tx, f.project, artifact, episode, "main", parent.id),
           ),
@@ -9404,7 +9409,7 @@ describe("member merge effect admission and recovery", () => {
               if (!artifact) throw new Error("missing probe owner");
               const episode = mergeabilityEpisode(artifact.refData);
               if (!episode) throw new Error("missing probe episode");
-              evidenceProbeId = await db.transaction((tx) =>
+              ({ probeId: evidenceProbeId } = await db.transaction((tx) =>
                 armMergeabilityProbe(
                   tx,
                   project,
@@ -9412,7 +9417,7 @@ describe("member merge effect admission and recovery", () => {
                   { ...episode, probeId: undefined },
                   "main",
                 ),
-              );
+              ));
               await db
                 .update(artifacts)
                 .set({
@@ -9567,6 +9572,159 @@ describe("member merge effect admission and recovery", () => {
               reason: message,
             },
           ]);
+        } finally {
+          await destroyTestDatabase(pglite);
+        }
+      },
+    );
+
+    it.each([
+      { mergeable: true, evidence: "recent" },
+      { mergeable: false, evidence: "recent" },
+      { mergeable: false, evidence: "old" },
+      { mergeable: false, evidence: "before a target push" },
+    ] as const)(
+      "an ambiguous merge asks Git once per interval (mergeable=$mergeable, evidence=$evidence)",
+      async ({ mergeable, evidence }) => {
+        const { db, pglite } = await createTestDatabase();
+        try {
+          const f = await seedPublishedResult(db, 114);
+          await db
+            .update(projects)
+            .set({ nudgeOnMergeConflict: true })
+            .where(eq(projects.id, f.seeded.projectId));
+          await db.insert(artifacts).values({
+            ...(await allocateProjectArtifactSerial(db, f.seeded.taskId)),
+            id: ulid(),
+            taskId: f.seeded.taskId,
+            agentId: f.seeded.coordinator.id,
+            type: "pr",
+            title: "Published PR",
+            prNumber: 5214,
+            prUrl: "https://github.com/o/r/pull/5214",
+            refData: withMergeabilityHead(
+              {},
+              {
+                repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
+                headSha: f.submittedHeadSha,
+                headBranch: f.branch,
+                providerId: f.providerPullRequestId,
+              },
+              "main",
+            ),
+          });
+          const currentPr = async () => {
+            const [artifact] = await db
+              .select()
+              .from(artifacts)
+              .where(and(eq(artifacts.taskId, f.seeded.taskId), eq(artifacts.type, "pr")));
+            if (!artifact) throw new Error("missing PR");
+            return artifact;
+          };
+          const probes = () =>
+            db
+              .select()
+              .from(taskEffects)
+              .where(
+                and(
+                  eq(taskEffects.taskId, f.seeded.taskId),
+                  eq(taskEffects.effectKind, "repository_mergeability_probe"),
+                ),
+              );
+          const endInterval = async () => {
+            const { id, refData } = await currentPr();
+            const episode = mergeabilityEpisode(refData);
+            if (!episode?.probedAt) throw new Error("missing probe time");
+            const probedAt = new Date(
+              Date.parse(episode.probedAt) - MERGEABILITY_PROBE_INTERVAL_MS,
+            ).toISOString();
+            await db
+              .update(artifacts)
+              .set({ refData: { ...refData, mergeabilityEpisode: { ...episode, probedAt } } })
+              .where(eq(artifacts.id, id));
+          };
+          const { applyMergeabilityStatus } = await import("../helpers/forge-state");
+          const poll = async () =>
+            applyMergeabilityStatus(
+              db,
+              { ...f.project, nudgeOnMergeConflict: true },
+              await currentPr(),
+              "conflict",
+              {
+                prNumber: 5214,
+                targetBranch: "main",
+                headSha: f.submittedHeadSha,
+                evidence: "provider",
+                mergeabilityState: "settled",
+              },
+            );
+          const mergePullRequest = vi.fn().mockRejectedValue(new Error("socket hang up"));
+          const getPullRequestStatus = vi.fn().mockResolvedValue({
+            ...statusFor(f, "open"),
+            mergeable: true,
+            mergeabilityState: "settled",
+          });
+          vi.mocked(pinnedProvider).mockReturnValue({
+            getPullRequestStatus,
+            mergePullRequest,
+          } as never);
+          const merge = () => acceptAndMergeResult(db, memberMergeInput(f, "stuck-merge"));
+          await expect(merge()).rejects.toThrow("provider_merge_unresolved");
+          getPullRequestStatus.mockResolvedValue({
+            ...statusFor(f, "open"),
+            mergeable: false,
+            mergeabilityState: "settled",
+          });
+          await expect(merge()).rejects.toThrow("provider_merge_unresolved");
+          await db
+            .update(resultMemberMergeCommands)
+            .set({ providerMutationAmbiguousAt: new Date(Date.now() - 11 * 60_000) })
+            .where(eq(resultMemberMergeCommands.attemptId, f.attempt.attemptId));
+          const [probe, ...others] = await probes();
+          if (!probe) throw new Error("missing Git probe");
+          expect(others).toEqual([]);
+          await db
+            .update(taskEffects)
+            .set({
+              state: "succeeded",
+              result: { headSha: f.submittedHeadSha, baseSha: "a".repeat(40), mergeable },
+            })
+            .where(eq(taskEffects.id, probe.id));
+
+          expect(await poll()).toBe("skipped");
+          if (evidence === "old") await endInterval();
+          if (evidence === "before a target push") {
+            const { id, refData } = await currentPr();
+            const pushed = withoutProbeLimit(refData);
+            if (!pushed) throw new Error("missing probe time");
+            await db.update(artifacts).set({ refData: pushed }).where(eq(artifacts.id, id));
+          }
+
+          if (!mergeable && evidence === "recent") {
+            await expect(merge()).rejects.toThrow("has conflicts with `main`");
+            expect(await memberCommand(db, f.attempt.attemptId)).toMatchObject({
+              state: "rejected",
+            });
+            expect((await currentPr()).refData.merge_conflict).toBe("true");
+            expect(await probes()).toHaveLength(1);
+          } else if (!mergeable) {
+            await expect(merge()).rejects.toThrow("provider_merge_unresolved");
+            expect(await memberCommand(db, f.attempt.attemptId)).toMatchObject({
+              state: "pending",
+            });
+            expect(await probes()).toHaveLength(2);
+          } else {
+            for (let read = 0; read < 3; read += 1) {
+              await expect(merge()).rejects.toThrow("provider_merge_unresolved");
+              expect(await poll()).toBe("skipped");
+            }
+            expect((await currentPr()).refData.merge_conflict).toBe("false");
+            expect(await probes()).toHaveLength(1);
+            await endInterval();
+            await expect(merge()).rejects.toThrow("provider_merge_unresolved");
+            expect(await probes()).toHaveLength(2);
+          }
+          expect(mergePullRequest).toHaveBeenCalledTimes(1);
         } finally {
           await destroyTestDatabase(pglite);
         }
