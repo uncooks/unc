@@ -7,34 +7,44 @@ interface SpawnOwnerIdentityQuery {
   taskId?: string | SQL;
 }
 
+/**
+ * The absence check names the three event types in one plain list, the
+ * predicate of `events_agent_process_absence_idx`, so one scan by agent and
+ * time can answer it. The lifecycle key implies the fact's agent and task;
+ * naming those too only invites scans of wider indexes. `OFFSET 0` keeps the
+ * check correlated, which lets the wake's time bound that scan.
+ */
 function succeededWakeInputOwnerSql<T>(
   select: SQL<T>,
   identity: SpawnOwnerIdentityQuery,
   notificationId?: string,
 ): SQL<T | null> {
   return sql`(SELECT ${select} FROM (
-    SELECT e.id, e.task_id, e.created_at, e.spawn_incarnation_id, a.state FROM task_effects e
+    SELECT e.id, e.created_at, e.spawn_incarnation_id, a.state FROM task_effects e
     JOIN agents a ON a.id = ${identity.agentId} AND a.task_id = e.task_id
       AND a.runtime_id = e.runtime_id AND a.execution_generation = e.execution_generation
       AND a.turn_incarnation_id = e.spawn_incarnation_id AND a.pid IS NULL
     JOIN pending_agent_inputs i ON i.target_agent_id = a.id AND i.dispatch_claimed_at IS NULL
       ${notificationId === undefined ? sql`` : sql`AND i.notification_id = ${notificationId}`}
     WHERE e.effect_kind = 'runtime_wake' AND e.state = 'succeeded'
-      AND e.agent_id = (${identity.agentId})::text
+      AND e.agent_id = (${identity.agentId})::text AND e.target = (${identity.agentId})::text
       AND e.execution_generation = ${identity.executionGeneration}
       ${identity.taskId === undefined ? sql`` : sql`AND e.task_id = ${identity.taskId}`}
     ORDER BY e.created_at DESC, e.id DESC LIMIT 1
   ) owner WHERE NOT EXISTS (
-    SELECT 1 FROM events ev WHERE ev.task_id = owner.task_id AND ev.agent_id = ${identity.agentId}
-      AND (ev.event_type IN ('AgentLifecycleExited', 'AgentLifecycleSpawnFailed')
-        OR (ev.event_type = 'AgentLifecycleReconciled' AND ev.payload->>'pid' IS NULL
-          AND ev.payload->>'runtimeObservedState' = 'unknown'))
+    SELECT 1 FROM events ev WHERE ev.lifecycle_agent_id = ${identity.agentId}
+      AND ev.event_type IN ('AgentLifecycleExited', 'AgentLifecycleSpawnFailed', 'AgentLifecycleReconciled')
       AND ev.created_at >= owner.created_at
       AND ev.payload->>'spawnIncarnationId' = owner.spawn_incarnation_id
       AND ev.payload->>'executionGeneration' = (${identity.executionGeneration})::text
-      AND CASE WHEN ev.event_type = 'AgentLifecycleExited'
+      AND CASE ev.event_type
+        WHEN 'AgentLifecycleExited'
         THEN ${exitEvidenceSql(sql`ev.payload`, sql`owner.state = 'unknown'`)}
+        WHEN 'AgentLifecycleReconciled'
+        THEN ev.payload->>'streamObsoleteReason' IS NULL AND ev.payload->>'pid' IS NULL
+          AND ev.payload->>'runtimeObservedState' = 'unknown'
         ELSE ev.payload->>'streamObsoleteReason' IS NULL END
+    OFFSET 0
   ))`;
 }
 
@@ -116,6 +126,8 @@ export function agentStartOwnerCreatedAtSql(): SQL<Date | null> {
   });
   // LEAST skips nulls so either owner can supply the timestamp. Each lookup
   // keeps its own indexed predicates instead of joining the wake back by id.
+  // Only an unclaimed input keeps a succeeded wake's ownership, so agents
+  // without one skip the wake and lifecycle history.
   return sql<Date | null>`CASE WHEN agents.pid IS NULL THEN least(
     (SELECT min(e.created_at) FROM task_effects e
       WHERE e.task_id = agents.task_id AND e.state IN ('pending', 'leased', 'ambiguous') AND (
@@ -129,6 +141,9 @@ export function agentStartOwnerCreatedAtSql(): SQL<Date | null> {
           AND e.agent_id = agents.id::text AND e.execution_generation = agents.execution_generation
           AND e.runtime_id = agents.runtime_id AND e.spawn_incarnation_id = agents.turn_incarnation_id
           AND agents.runtime_spawn_terminal_incarnation_id IS DISTINCT FROM agents.turn_incarnation_id)
-      )), ${succeededWake}
+      )),
+    CASE WHEN EXISTS (SELECT 1 FROM pending_agent_inputs unclaimed
+      WHERE unclaimed.target_agent_id = agents.id AND unclaimed.dispatch_claimed_at IS NULL)
+      THEN ${succeededWake} END
   ) END`;
 }

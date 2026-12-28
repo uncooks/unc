@@ -19,7 +19,7 @@ import { settleEffectOwnerMutation } from "@/server/task-state/effects/settlemen
 import * as entityPublication from "@/server/task-state/entity-publication";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { TestDb } from "../helpers/db";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { handleConversationBranchRollover } from "@/server/engine/results/conversation-branch-rollover";
@@ -33,20 +33,24 @@ import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import {
   agents,
   events,
+  members,
   pendingAgentInputs,
   projectGitRemotes,
-  members,
   runtimes,
-  taskEffects,
-  taskStates,
-  tasks,
-  users,
   taskChannels,
+  taskEffects,
+  tasks,
+  taskStates,
+  users,
 } from "@/server/db/schema";
 import { listJoinableRoles } from "@/server/engine/task-colleagues";
 import { taskHeavySlicesRouter } from "@/server/trpc/routers/task-heavy-slices";
 import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
 import { ulid } from "ulid";
+import { competingSpawnOwnerIdSql } from "@/server/engine/spawn-owner-query";
+import { readSucceededWakeInputOwner } from "@/server/engine/spawn-repair";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import { pinTaskRuntime } from "@/server/engine/runtime-pinning";
 
 function ctxFor(db: TestDb, userId: string, accountId: string) {
@@ -756,8 +760,9 @@ describe("versioned task heavy slices", () => {
       const read = async () =>
         (await caller.agentSlice({ projectId: f.projectId, taskId: f.taskId })).agents[0];
       const createdAt = new Date("2026-01-01T00:00:00Z");
+      const wakeId = ulid();
       await db.insert(taskEffects).values({
-        id: ulid(),
+        id: wakeId,
         taskId: f.taskId,
         effectKind: "runtime_wake",
         target: String(f.coordinator.id),
@@ -825,24 +830,101 @@ describe("versioned task heavy slices", () => {
       } finally {
         publish.mockRestore();
       }
-      await db.insert(events).values({
-        id: ulid(),
-        taskId: f.taskId,
+      const identity = {
         agentId: f.coordinator.id,
-        eventType: "AgentLifecycleExited",
-        source: "runtime",
-        createdAt: new Date(createdAt.getTime() + 1000),
-        payload: {
-          type: "AgentLifecycleExited",
-          agentId: f.coordinator.id,
-          runtimeId,
-          exitCode: 1,
-          signal: null,
-          reason: "error",
-          executionGeneration: 3,
-          spawnIncarnationId: incarnation,
-        },
+        taskId: f.taskId,
+        executionGeneration: 3,
+        runtimeId,
+        spawnIncarnationId: incarnation,
+      };
+      const owners = async () => {
+        const [row] = await db
+          .select({ competing: competingSpawnOwnerIdSql(identity) })
+          .from(sql`(SELECT 1) AS owner_lookup`);
+        return {
+          wakeInput: await readSucceededWakeInputOwner(db, identity),
+          competing: row?.competing ?? null,
+        };
+      };
+      const appendExit = async (
+        dedupeKey: string,
+        ended: { executionGeneration: number; spawnIncarnationId: string },
+      ) => {
+        const [head] = await db
+          .select({ id: agents.lastLifecycleEventId })
+          .from(agents)
+          .where(eq(agents.id, f.coordinator.id));
+        if (!head?.id) throw new Error("agent lifecycle baseline missing");
+        const previousLifecycleEventId = head.id;
+        return db.transaction((tx) =>
+          appendAndProjectAgentLifecycle(tx, {
+            taskId: f.taskId,
+            agentId: f.coordinator.id,
+            dedupeKey,
+            previousLifecycleEventId,
+            source: "runtime",
+            payload: {
+              type: "AgentLifecycleExited",
+              agentId: f.coordinator.id,
+              runtimeId,
+              exitCode: 1,
+              signal: null,
+              reason: "error",
+              ...ended,
+            },
+          }),
+        );
+      };
+      const owned = { wakeInput: wakeId, competing: wakeId };
+      await seedAgentLifecycleProjection(db, f.coordinator.id);
+      expect(await owners()).toEqual(owned);
+
+      // Exits of another incarnation or generation leave this wake's ownership alone.
+      await appendExit("exit:other-incarnation", {
+        executionGeneration: 3,
+        spawnIncarnationId: crypto.randomUUID(),
       });
+      await appendExit("exit:other-generation", {
+        executionGeneration: 2,
+        spawnIncarnationId: incarnation,
+      });
+      expect(await owners()).toEqual(owned);
+      expect(await read()).toMatchObject({ hasStartOwner: true, startRequestedAt: createdAt });
+
+      // Only a current failed start, or a snapshot that saw no process, is absence.
+      const reconciled = { pid: null, runtimeObservedState: "unknown" };
+      const obsolete = { streamObsoleteReason: "sequence_superseded" };
+      for (const [type, payload, ends, at] of [
+        ["AgentLifecycleSpawnFailed", {}, true],
+        ["AgentLifecycleSpawnFailed", {}, false, "2025-12-31Z"],
+        ["AgentLifecycleSpawnFailed", obsolete, false],
+        ["AgentLifecycleReconciled", reconciled, true],
+        ["AgentLifecycleReconciled", { ...reconciled, pid: 42 }, false],
+        ["AgentLifecycleReconciled", { ...reconciled, runtimeObservedState: "idle" }, false],
+        ["AgentLifecycleReconciled", { pid: null }, false],
+        ["AgentLifecycleReconciled", { ...reconciled, ...obsolete }, false],
+        ["AgentLifecycleStateChanged", {}, false],
+      ] as const) {
+        const id = ulid();
+        const fact = { type, executionGeneration: 3, spawnIncarnationId: incarnation, ...payload };
+        await db.execute(sql`INSERT INTO events (id, task_id, agent_id, event_type, source, payload,
+            lifecycle_subject_kind, lifecycle_task_id, lifecycle_agent_id, previous_lifecycle_event_id, created_at)
+          SELECT ${id}, task_id, id, ${type}, 'runtime', ${JSON.stringify(fact)}::jsonb, 'agent', task_id, id,
+            last_lifecycle_event_id, ${at ?? "2026-01-02Z"}::timestamptz
+          FROM agents WHERE id = ${f.coordinator.id}`);
+        const expected = ends ? { wakeInput: null, competing: null } : owned;
+        expect(await owners(), JSON.stringify([fact, at])).toEqual(expected);
+        await db.delete(events).where(eq(events.id, id));
+      }
+
+      await appendExit("exit:exact", { executionGeneration: 3, spawnIncarnationId: incarnation });
+      // The exit keeps the process identity, so only the event ends the ownership.
+      const [exited] = await db
+        .select({ incarnation: agents.turnIncarnationId, generation: agents.executionGeneration })
+        .from(agents)
+        .where(eq(agents.id, f.coordinator.id));
+      expect(exited).toEqual({ incarnation, generation: 3 });
+      expect(await owners()).toEqual({ wakeInput: null, competing: null });
       expect(await read()).toMatchObject({ hasStartOwner: false, startRequestedAt: null });
     } finally {
       await destroyTestDatabase(pglite);

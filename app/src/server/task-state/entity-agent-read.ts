@@ -24,7 +24,7 @@ export const agentSliceStatusSelect = {
     AND ${agents.runtimeId} IS NOT NULL
     AND ${agents.turnIncarnationId} IS NOT NULL
     AND ${agents.runtimeSpawnTerminalIncarnationId} IS DISTINCT FROM ${agents.turnIncarnationId})`,
-  hasStartOwner: sql<boolean>`(${agentStartOwnerCreatedAtSql()} IS NOT NULL)`,
+  // `withStartOwnerFlag` derives `hasStartOwner` from this one lookup.
   startRequestedAt: agentStartOwnerCreatedAtSql().mapWith(agents.createdAt),
   spawnIncarnationId: agents.turnIncarnationId,
   spawnTerminal: sql<boolean>`(agents.turn_incarnation_id IS NOT NULL
@@ -53,61 +53,72 @@ export const agentSliceStatusSelect = {
   executionGeneration: agents.executionGeneration,
 } as const;
 
-/** Indexed task-scoped status/usage read shared by the standalone and composed projections. */
-export function agentStatusUsageRowsQuery(db: AppDb | Tx, taskId: string) {
-  return db
-    .select({ id: agents.id, tokenUsage: agents.tokenUsage, ...agentSliceStatusSelect })
-    .from(agents)
-    .where(eq(agents.taskId, taskId))
-    .orderBy(asc(agents.id));
+/** Adds the wire flag for a start owner; its timestamp is non-null exactly when one exists. */
+export function withStartOwnerFlag<T extends { startRequestedAt: Date | null }>(
+  rows: readonly T[],
+): (T & { hasStartOwner: boolean })[] {
+  return rows.map((row) => ({ ...row, hasStartOwner: row.startRequestedAt !== null }));
 }
 
-type AgentStatusUsageRow = Awaited<ReturnType<typeof agentStatusUsageRowsQuery>>[number];
+/** Indexed task-scoped status/usage read shared by the standalone and composed projections. */
+export async function readAgentStatusUsageRows(db: AppDb | Tx, taskId: string) {
+  return withStartOwnerFlag(
+    await db
+      .select({ id: agents.id, tokenUsage: agents.tokenUsage, ...agentSliceStatusSelect })
+      .from(agents)
+      .where(eq(agents.taskId, taskId))
+      .orderBy(asc(agents.id)),
+  );
+}
+
+type AgentStatusUsageRow = Awaited<ReturnType<typeof readAgentStatusUsageRows>>[number];
 export interface TaskEntityAgentReadRows {
   agents: AgentStatusUsageRow[];
   contexts: ReturnType<typeof contextLengthsFromRows>;
 }
 
-/** Query body shared by standalone usage reads and a commit's composed agent snapshot. */
+/**
+ * Query body shared by standalone usage reads and a commit's composed agent snapshot.
+ * Both probes walk one agent's context frames newest first and stop at a match,
+ * so the task's other events cost nothing. `sized` also visits every windowless
+ * frame newer than the last sized one, and an agent with no frame after the
+ * reset walks its earlier frames, as index entries only.
+ */
 export function latestContextLengthsSql(taskId: string | SQL) {
+  const newestFrame = (columns: SQL, extra: SQL) => sql`
+        SELECT ${columns}
+        FROM events frame
+        WHERE frame.task_id = ${taskId}
+          AND frame.agent_id = context_agent.id
+          AND frame.event_type = 'ContextLength'
+          AND frame.payload->>'tokensUsed' IS NOT NULL
+          AND frame.id >= (SELECT id FROM reset)${extra}
+        ORDER BY frame.created_at DESC, frame.id DESC
+        LIMIT 1`;
   return sql`
       WITH reset AS (
         SELECT coalesce(max(${events.id}), '') AS id
         FROM ${events}
         WHERE ${events.taskId} = ${taskId}
           AND ${events.eventType} = 'ConversationReset'
-      ),
-      newest AS (
-        SELECT DISTINCT ON (${events.agentId})
-          ${events.agentId}                                AS agent_id,
-          (${events.payload}->>'compactions')::bigint      AS compactions
-        FROM ${events}
-        WHERE ${events.taskId} = ${taskId}
-          AND ${events.eventType} = 'ContextLength'
-          AND ${events.payload}->>'tokensUsed' IS NOT NULL
-          AND ${events.id} >= (SELECT id FROM reset)
-        ORDER BY ${events.agentId}, ${events.createdAt} DESC, ${events.id} DESC
-      ),
-      sized AS (
-        SELECT DISTINCT ON (${events.agentId})
-          ${events.agentId}                                AS agent_id,
-          (${events.payload}->>'tokensUsed')::bigint       AS tokens_used,
-          (${events.payload}->>'tokensMax')::bigint        AS tokens_max
-        FROM ${events}
-        WHERE ${events.taskId} = ${taskId}
-          AND ${events.eventType} = 'ContextLength'
-          AND ${events.payload}->>'tokensUsed' IS NOT NULL
-          AND (${events.payload}->>'tokensMax')::bigint > 0
-          AND ${events.id} >= (SELECT id FROM reset)
-        ORDER BY ${events.agentId}, ${events.createdAt} DESC, ${events.id} DESC
       )
       SELECT
-        newest.agent_id   AS agent_id,
-        sized.tokens_used AS tokens_used,
-        sized.tokens_max  AS tokens_max,
+        context_agent.id   AS agent_id,
+        sized.tokens_used  AS tokens_used,
+        sized.tokens_max   AS tokens_max,
         newest.compactions AS compactions
-      FROM newest
-      LEFT JOIN sized ON sized.agent_id = newest.agent_id
+      FROM agents context_agent
+      CROSS JOIN LATERAL (${newestFrame(sql`(frame.payload->>'compactions')::bigint AS compactions`, sql``)}
+      ) newest
+      LEFT JOIN LATERAL (${newestFrame(
+        sql`(frame.payload->>'tokensUsed')::bigint AS tokens_used,
+          (frame.payload->>'tokensMax')::bigint AS tokens_max`,
+        sql`
+          AND (frame.payload->>'tokensMax')::bigint > 0`,
+      )}
+      ) sized ON true
+      WHERE context_agent.task_id = ${taskId}
+      ORDER BY context_agent.id
     `;
 }
 
@@ -141,13 +152,14 @@ interface JsonAgentReadRows {
 
 export function decodeTaskEntityAgentReadRows(value: JsonAgentReadRows): TaskEntityAgentReadRows {
   return {
-    agents: value.agents.map((row) => ({
-      ...row,
-      hasStartOwner: row.startRequestedAt !== null,
-      startRequestedAt: row.startRequestedAt === null ? null : new Date(row.startRequestedAt),
-      retryNotBefore: row.retryNotBefore === null ? null : new Date(row.retryNotBefore),
-      runningSince: row.runningSince === null ? null : new Date(row.runningSince),
-    })),
+    agents: withStartOwnerFlag(
+      value.agents.map((row) => ({
+        ...row,
+        startRequestedAt: row.startRequestedAt === null ? null : new Date(row.startRequestedAt),
+        retryNotBefore: row.retryNotBefore === null ? null : new Date(row.retryNotBefore),
+        runningSince: row.runningSince === null ? null : new Date(row.runningSince),
+      })),
+    ),
     contexts: contextLengthsFromRows(value.contexts),
   };
 }
@@ -155,10 +167,10 @@ export function decodeTaskEntityAgentReadRows(value: JsonAgentReadRows): TaskEnt
 /** Same-statement post-mutation rows; dates are decoded to match standalone Drizzle reads. */
 export function taskEntityAgentReadRowsSql(taskId: string | SQL) {
   const fields = { id: agents.id, tokenUsage: agents.tokenUsage, ...agentSliceStatusSelect };
-  // The JSON row carries the owner timestamp once; the decoder derives the flag.
-  const entries = Object.entries(fields)
-    .filter(([name]) => name !== "hasStartOwner")
-    .flatMap(([name, field]) => [sql`${name}::text`, sql`${field}`]);
+  const entries = Object.entries(fields).flatMap(([name, field]) => [
+    sql`${name}::text`,
+    sql`${field}`,
+  ]);
   return sql<{
     agents: JsonAgentRow[];
     contexts: Record<string, number | string | null>[];

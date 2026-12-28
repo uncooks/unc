@@ -101,7 +101,7 @@ const HOT_STATEMENT_BASELINES = new Map<string, readonly [sqlBytes: number, plan
   ["conversation-retention:claim", [4_381, 531]],
   ["email-outbox:claim", [6_578, 646]],
   ["file-storage-maintenance:claim", [3_972, 268]],
-  ["followup-recovery:claim", [4_000, 402]],
+  ["followup-recovery:claim", [4_000, 440]],
   ["fork-slot-admission:claim", [15_068, 4_510]],
   ["fork-spawn-reissue:claim", [15_068, 4_510]],
   ["github-app-installation-reconcile:claim", [8_672, 847]],
