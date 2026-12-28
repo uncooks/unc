@@ -94,6 +94,7 @@ export function LoopSelect({
   disabled,
   className,
   align = "start",
+  describedBy,
 }: {
   value: string;
   options: readonly { value: string; label: string; disabled?: boolean }[];
@@ -105,6 +106,8 @@ export function LoopSelect({
   disabled?: boolean;
   className?: string;
   align?: "start" | "center" | "end";
+  /** The id of the reason `ControlHint` shows on this control. */
+  describedBy?: string | undefined;
 }) {
   const selected = options.find((option) => option.value === value);
   const asyncState = useContext(LoopEditorFlushContext)?.asyncState;
@@ -120,6 +123,7 @@ export function LoopSelect({
         data-async={asyncState}
         aria-label={ariaLabel}
         aria-invalid={invalid ?? false}
+        aria-describedby={describedBy}
         data-testid={testId}
         data-value={value}
         className={cn("min-w-0 max-w-full", className)}
@@ -153,6 +157,7 @@ export function ConditionPathPicker({
   testId,
   invalid,
   disabled,
+  describedBy,
 }: {
   value: string;
   options: readonly TemplatePathOption[];
@@ -161,6 +166,8 @@ export function ConditionPathPicker({
   testId: string;
   invalid?: boolean;
   disabled?: boolean;
+  /** The id of the reason `ControlHint` shows on this control. */
+  describedBy?: string | undefined;
 }) {
   const byPath = new Map(options.map((option) => [option.path, option]));
   return (
@@ -179,6 +186,7 @@ export function ConditionPathPicker({
       <ComboboxTrigger
         aria-label={ariaLabel}
         aria-invalid={invalid ?? false}
+        aria-describedby={describedBy}
         data-testid={testId}
         data-value={value}
         className="w-full min-w-0 rounded-[8px] border-[var(--line)] bg-[var(--content)] py-0 pl-3 text-14 aria-invalid:border-destructive dark:bg-[var(--content)]"

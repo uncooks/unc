@@ -1,6 +1,7 @@
-import { createElement } from "react";
+import { createElement, type ComponentProps } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { ControlHint } from "@/components/ui/control-hint";
 import { validationChipLabel, validationDotState } from "@/lib/validation-dot";
 
 const { StatusChipButton } = await import("@/components/status-chip-button");
@@ -66,5 +67,73 @@ describe("StatusChipButton", () => {
     } as const;
     expect(render(v, true)).toContain("ring-1");
     expect(render(v, false)).not.toContain("ring-1");
+  });
+});
+
+/** Pointer, focus and touch behaviour are covered in `e2e/task-setup-base-branch.spec.ts`. */
+describe("ControlHint", () => {
+  function hint(props: Partial<ComponentProps<typeof ControlHint>>): {
+    html: string;
+    wrapper: string;
+  } {
+    const hintProps: ComponentProps<typeof ControlHint> = {
+      hint: null,
+      testId: "reason",
+      children: (describedBy) =>
+        createElement("button", { type: "button", "aria-describedby": describedBy }, "Runner"),
+      ...props,
+    };
+    const html = renderToStaticMarkup(createElement(ControlHint, hintProps));
+    return { html, wrapper: /^<span\b[^>]*>/.exec(html)?.[0] ?? "" };
+  }
+  /** The reason's own node: its attributes and text. */
+  const reason = (html: string) => /<span id="([^"]+)"([^>]*)>([^<]*)<\/span>/.exec(html);
+
+  it("adds nothing but the wrapper while there is no reason", () => {
+    const { html, wrapper } = hint({ focusLabel: "Runtime" });
+    expect(reason(html)).toBeNull();
+    expect(html).not.toContain("reason");
+    expect(html).not.toContain("aria-describedby");
+    expect(wrapper).not.toContain("tabindex");
+    expect(html.replace(/<[^>]*>/g, "")).toBe("Runner");
+  });
+
+  it("describes the control with the reason and draws no visible text", () => {
+    const { html, wrapper } = hint({ hint: "Runtime offline", role: "alert" });
+    const [, id, attributes, text] = reason(html) ?? [];
+    expect(text).toBe("Runtime offline");
+    expect(attributes).toContain('class="sr-only"');
+    expect(attributes).toContain('role="alert"');
+    expect(attributes).toContain('data-testid="reason"');
+    expect(html).toContain(`<button type="button" aria-describedby="${String(id)}">`);
+    // The control itself takes focus: the wrapper adds no second stop.
+    expect(wrapper).not.toContain("tabindex");
+    expect(wrapper).not.toContain("pointer-events-none");
+  });
+
+  it("stands in for a plain value or a disabled control, which stays disabled", () => {
+    const { html, wrapper } = hint({
+      hint: "Repository not ready",
+      focusLabel: "Start task",
+      children: () => createElement("button", { type: "button", disabled: true }, "Go"),
+    });
+    const [, id] = reason(html) ?? [];
+    expect(wrapper).toContain('role="group"');
+    expect(wrapper).toContain('tabindex="0"');
+    expect(wrapper).toContain('aria-label="Start task"');
+    expect(wrapper).toContain(`aria-describedby="${String(id)}"`);
+    expect(wrapper).toContain("*:pointer-events-none");
+    expect(html).toContain('<button type="button" disabled="">Go</button>');
+  });
+
+  it("keeps the mark's space with and without a reason", () => {
+    const mark = (html: string) => /<svg\b[^>]*data-slot="control-hint-mark"[^>]*>/.exec(html)?.[0];
+    const without = mark(hint({ mark: true }).html);
+    const withReason = mark(hint({ mark: true, hint: "Repository not ready" }).html);
+    expect(without).toContain("invisible");
+    expect(without).toContain("size-3.5");
+    expect(withReason).toContain("size-3.5");
+    expect(withReason).not.toContain("invisible");
+    expect(mark(hint({ hint: "Repository not ready" }).html)).toBeUndefined();
   });
 });

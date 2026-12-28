@@ -207,6 +207,7 @@ export function WorkflowSelect({
   overrides,
   onOverridesChange,
   className,
+  describedBy,
 }: {
   workflowList: WorkflowOption[];
   selectedWorkflowId: string | null;
@@ -233,6 +234,8 @@ export function WorkflowSelect({
   onOverridesChange: (next: Record<string, AgentConfig>, role: WorkerRoleEdit) => void;
   /** Placement on the caller's row, e.g. `PICKER_EDGE_END`. */
   className?: string;
+  /** The id of the reason `ControlHint` shows on this control. */
+  describedBy?: string | undefined;
 }) {
   const [open, setOpen] = useState(false);
 
@@ -270,6 +273,7 @@ export function WorkflowSelect({
             }
             disabled={disabled || selectPending}
             aria-invalid={invalid}
+            aria-describedby={describedBy}
           />
         }
         data-testid="task-setup-workflow-trigger"
