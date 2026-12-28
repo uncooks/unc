@@ -2124,9 +2124,10 @@ describe("task.respawnAgent", () => {
   );
 
   it.each([
-    ["the task's repository", false],
-    ["the task's repository with a pending start", true],
-    ["another repository", false],
+    ["the task's repository", null],
+    ["the task's repository with a pending request", "agent_spawn_request"],
+    ["the task's repository with a pending spawn", "runtime_spawn"],
+    ["another repository", null],
   ] as const)(
     "starts an agent whose unverified checkout was removed: %s",
     async (saved, pendingStart) => {
@@ -2140,12 +2141,32 @@ describe("task.respawnAgent", () => {
           sessionId: "old-session",
           ...(matches ? {} : { repoUrl: "https://github.com/o/replaced" }),
         });
-        if (pendingStart)
+        const starts = (kind: "agent_spawn_request" | "runtime_spawn") =>
+          db
+            .select()
+            .from(taskEffects)
+            .where(and(eq(taskEffects.taskId, f.taskId), eq(taskEffects.effectKind, kind)));
+        if (pendingStart) {
+          await db.insert(pendingAgentInputs).values({
+            id: ulid(),
+            taskId: f.taskId,
+            targetAgentId: f.agent.id,
+            kind: "review_notice",
+            payload: "Continue the task.",
+          });
           await armAgentSpawnRepairInTransaction(db, {
             taskId: f.taskId,
             agentId: f.agent.id,
             executionGeneration: f.agent.executionGeneration,
           });
+        }
+        if (pendingStart === "runtime_spawn")
+          await runEffectSweep(db, { kinds: ["agent_spawn_request"], limit: 1 });
+        const pending = pendingStart ? await starts(pendingStart) : [];
+        expect(pending).toMatchObject(
+          pendingStart ? [{ state: "pending", dispatchedAt: null }] : [],
+        );
+        expect(sendRuntimeCommand).not.toHaveBeenCalled();
         if (!matches) {
           await expect(f.start()).rejects.toMatchObject({
             code: "BAD_REQUEST",
@@ -2171,6 +2192,14 @@ describe("task.respawnAgent", () => {
             gitConfig: { repoUrl: FIXTURE_GIT_ROUTE.repoUrl },
           },
         ]);
+        const children = await starts("runtime_spawn");
+        expect(children).toMatchObject([{ attemptState: "dispatched" }]);
+        if (pendingStart === "runtime_spawn")
+          expect(children[0]).toMatchObject({
+            id: pending[0]?.id,
+            spawnIncarnationId: pending[0]?.spawnIncarnationId,
+            payload: { restartBudget: "manual_reset" },
+          });
       } finally {
         await destroyTestDatabase(pglite);
       }
