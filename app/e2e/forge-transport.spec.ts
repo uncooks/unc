@@ -429,7 +429,7 @@ test.describe("Forge signed running-app journeys", () => {
       slug: `publication-${randomUUID().slice(0, 8)}`,
       title: "Publish repository work",
       content: "Implement repository work",
-      deliverable: "answer",
+      deliverable: "code",
       requirePlanApproval: false,
     });
     await client.e2e.setTaskStatePreset.mutate({ projectId, taskId: task.id, preset: "executing" });
