@@ -778,7 +778,7 @@ for (const kind of new Set([
             if (
               !ciOperations(current.owners).includes(op) ||
               !sameKey(forgeAuthorityFailureKey(current.head.authority, kind, op), cause) ||
-              !current.owners.some((o) =>
+              !current.readers.some((o) =>
                 sameKey(forgeAuthorityFailureKey(ciReaderAuthority(o.pin), kind, op), cause),
               )
             )

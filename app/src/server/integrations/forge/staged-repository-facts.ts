@@ -7,7 +7,12 @@ import { lockPinnedCiProjection } from "./ci-handoff";
 import type { AppDb } from "@/server/db/client";
 
 import { mergeCiHeadDemand } from "./ci-demand";
-import { ciReaderAuthority, lockedCiOwners, type PinnedOwner } from "./ci-pinned-owners";
+import {
+  ciReaderAuthority,
+  lockedCiOwners,
+  readerlessCiAuthority,
+  type PinnedOwner,
+} from "./ci-pinned-owners";
 import { requestsFor } from "./request-fence";
 import { requestSchema } from "./request-schema";
 import { armRequest } from "./request-work";
@@ -82,6 +87,7 @@ const frozenSchema = z.strictObject({
       // A source flag alone carries no target identity.
       terminalMrPipeline: z.literal(true).optional(),
       gitlabMr: gitlabMrSchema.optional(),
+      tagPipeline: z.literal(true).optional(),
       recipients: z.array(
         z.strictObject({
           taskId: z.string(),
@@ -127,6 +133,7 @@ interface RepositoryFactInput {
   reservation?: {
     pipelineId?: string;
     gitlabMr?: GitlabMr;
+    tagPipeline?: boolean;
   } & ({ binding: string; phase: "reserve" | "consume" } | { phase: "admit" });
 }
 
@@ -277,6 +284,7 @@ export async function stageForgeRepositoryFact(
       state: phase === "admit" ? "admitted" : "reserved",
       copies: phase === "admit" ? [] : [machine.binding],
       gitlabMr: machine.gitlabMr,
+      ...(machine.tagPipeline && { tagPipeline: true as const }),
       recipients: await freezeRecipients(tx, target, payload, machine.pipelineId, machine.gitlabMr),
     };
   }
@@ -778,6 +786,59 @@ async function freezeRecipients(
   return recipients;
 }
 
+type MachineFact = NonNullable<FrozenFact["machine"]>;
+
+/**
+ * Demand for a branch commit no live task owns, read for the create loops of
+ * the fact's own attachment. A merge request pipeline or a tag has no branch.
+ */
+async function loopDemand(
+  tx: Tx,
+  ref: RemoteHookTarget,
+  m: MachineFact,
+  payload: z.infer<typeof forgePayloadSchema>,
+) {
+  const ci = payload.kind === "state" ? payload.ci : undefined;
+  if (!ci?.headSha || m.tagPipeline || m.gitlabMr || ci.mergeRequestIid) return null;
+  // A later batch of the same fact settles it. Only that one adds demand.
+  if (m.recipients.length > machineBatchSize) return null;
+  const head = {
+    accountId: ref.accountId,
+    provider: ref.provider,
+    host: new URL(ref.origin).host,
+    forgeRepoId: ref.forgeRepoId,
+    headSha: ci.headSha.toLowerCase(),
+  };
+  const { loopWitnesses, loopReaders } = await lockedCiOwners(
+    tx,
+    { ...head, projectIds: [ref.projectId] },
+    "retain",
+  );
+  const witness = loopWitnesses.find((w) => w.remoteId === ref.remoteId);
+  if (!witness) return null;
+  const reader = loopReaders.find((r) => r.pin.remoteId === ref.remoteId);
+  return {
+    head,
+    merge: (signedFact: MachineFact | undefined) =>
+      mergeCiHeadDemand(tx, {
+        authority: reader
+          ? ciReaderAuthority(reader.pin)
+          : readerlessCiAuthority(ref.accountId, witness),
+        readerless: !reader,
+        projectIds: [ref.projectId],
+        sha: head.headSha,
+        branch: ci.branch,
+        ...(ci.terminal && {
+          terminal: true,
+          signedFact,
+          terminalPipelineId: m.terminalPipelineId,
+        }),
+        observation: true,
+        settled: true,
+      }),
+  };
+}
+
 export async function recoverMachineFacts(db: AppDb, id?: string) {
   const rows = await db
     .select({ id: inbox.id, access: inbox.accessTarget })
@@ -848,9 +909,12 @@ export async function recoverMachineFacts(db: AppDb, id?: string) {
         }
         if (owner?.pin.remoteId === ref.remoteId && !owner.displaced) ready.push({ r, owner });
       }
+      const loops = await loopDemand(tx, ref, m, forgePayloadSchema.parse(current.payload));
+      const shas = new Set(ready.map(({ r }) => r.sha));
+      if (loops) shas.add(loops.head.headSha);
       const publish = await lockPinnedCiProjection(
         tx,
-        [...new Set(ready.map(({ r }) => r.sha))].map((headSha) => ({
+        [...shas].map((headSha) => ({
           accountId: ref.accountId,
           provider: ref.provider,
           host: new URL(ref.origin).host,
@@ -934,6 +998,7 @@ export async function recoverMachineFacts(db: AppDb, id?: string) {
                 settled: true,
               });
           }
+          await loops?.merge(handed.machine);
         },
         { machineBatch: true },
       );

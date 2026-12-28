@@ -48,14 +48,17 @@ export async function pinnedHead(tx: AppDbOrTx, id: string, projection = false) 
       await lockProjectCoverage(child, sample.accountId, [], { nonWaiting: true });
       // Coverage holds the account. A disappearing project invalidates the
       // candidate set. Witnesses on surviving sibling projects remain valid.
-      const { owners, liveWitness } = await lockedCiOwners(child, sample, "retain").catch(
-        (error: Error) => {
-          if (retired(error)) throw new RowLockBusyError("CI participants changed");
-          throw error;
-        },
-      );
+      const { owners, liveWitness, loopReaders, loopWitnesses } = await lockedCiOwners(
+        child,
+        sample,
+        "retain",
+      ).catch((error: Error) => {
+        if (retired(error)) throw new RowLockBusyError("CI participants changed");
+        throw error;
+      });
+      const witnessed = liveWitness || loopWitnesses.length > 0;
       const publish =
-        projection && liveWitness ? await lockPinnedCiProjection(tx, [sample]) : undefined;
+        projection && witnessed ? await lockPinnedCiProjection(tx, [sample]) : undefined;
       const [head] = await child
         .select()
         .from(heads)
@@ -63,8 +66,8 @@ export async function pinnedHead(tx: AppDbOrTx, id: string, projection = false) 
         .for("update", { noWait: true });
       if (!head) return null;
       if (!isDeepStrictEqual(sample, head)) throw new RowLockBusyError("CI owner changed");
-      if (!liveWitness) return null;
-      return { head, owners, publish };
+      if (!witnessed) return null;
+      return { head, owners, readers: owners.length ? owners : loopReaders, publish };
     });
   } catch (error) {
     if (busy(error)) return "busy" as const;
@@ -103,7 +106,7 @@ export async function pinnedProjectCauses(tx: Tx, account: string, project: stri
     const current = await lockedCiOwners(tx, head, "status");
     if (
       ciOperations(current.owners).some((op) => cause.workKind === "forge_ci_read:" + op) &&
-      current.owners.some(
+      [...current.owners, ...current.loopReaders].some(
         (o) => o.pin.projectId === project && matches(ciReaderAuthority(o.pin), cause),
       )
     )
@@ -117,7 +120,7 @@ export async function resumePinned(tx: AppDbOrTx, link: BlockedExternalWork) {
   const current = await pinnedHead(tx, link.workId, true);
   if (!current) return;
   if (current === "busy") return markUnblockPending(tx, [link]);
-  const { head, owners, publish } = current;
+  const { head, owners, readers, publish } = current;
   const [cause] = await tx.select().from(causes).where(eq(causes.id, link.causeId));
   if (!cause || cause.blockedAt || !matches(head.authority, cause)) return;
   const now = await dueWorkTime(tx);
@@ -133,7 +136,7 @@ export async function resumePinned(tx: AppDbOrTx, link: BlockedExternalWork) {
   )
     return;
   const ops = ciOperations(owners);
-  const selected = await readerFor(tx, head, owners, ops);
+  const selected = await readerFor(tx, head, readers, ops);
   if (!selected) return markUnblockPending(tx, [link]);
   const pin = selected.pin;
   const authority = ciReaderAuthority(pin);

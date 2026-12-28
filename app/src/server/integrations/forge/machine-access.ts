@@ -4,6 +4,7 @@ import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { repositoryRuntimeWaitableSql } from "@/server/runtime/repository-reach";
 import { PINNED_GITLAB_CI } from "@/server/runtime/protocol";
 import { remoteCandidateJoins } from "@/server/git/remote-automation-winner";
+import { loopWitnessSql, remoteOnHeadSql, settledCiHeadSql } from "./ci-loop-heads";
 import { participantWitnessSql } from "./ci-pinned-owners";
 import { parkedForAccount } from "./machine-discovery";
 import { recheckCiAccess, placementKey } from "./ci-pinned-job";
@@ -70,14 +71,16 @@ async function refresh(
      with affected as (${affected})
      select h.id from forge_ci_head_states h where h.account_id=${account} and h.claim_token is null
        ${repo ? sql`and h.provider=${repo.provider} and h.host=${repo.host} and h.forge_repo_id=${repo.forgeRepoId}` : sql.empty()}
-       and exists (select from affected t
+       and (exists (select from affected t
          join project_git_remotes r on r.id=t.remote_id and r.project_id=t.project_id
          join tasks on tasks.project_id=r.project_id and tasks.remote_id=r.id
          join task_states ts on ts.task_id=tasks.id and ts.phase<>'closed'
          where t.project_id=any(h.project_ids) and (t.sha is null or t.sha=h.head_sha)
-           and r.account_id=h.account_id and r.state='attached' and r.git_provider=h.provider
-           and split_part(r.origin,'://',2)=h.host and r.forge_repo_id=h.forge_repo_id
-           and ${participantWitnessSql(sql`h.head_sha`)})
+           and ${remoteOnHeadSql(sql`h`)} and ${participantWitnessSql(sql`h.head_sha`)})
+         or (not ${settledCiHeadSql(sql`h`)} and exists (select from affected t
+           join project_git_remotes r on r.id=t.remote_id and r.project_id=t.project_id
+           where t.project_id=any(h.project_ids) and (t.sha is null or t.sha=h.head_sha)
+             and ${remoteOnHeadSql(sql`h`)} and ${loopWitnessSql()})))
        and (retry_gave_up_at is null or retry_last_error='external_cause_blocked')
        ${after ? sql`and id>${after}` : sql.empty()} order by id limit 32`)
     ).rows;

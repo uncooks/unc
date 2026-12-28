@@ -197,6 +197,12 @@ export function gitlabCiRequest(event: string, raw: JsonObject) {
   return { requestId: id(mr.id), targetProjectId: id(mr.target_project_id), pipeline };
 }
 
+/** GitLab puts a tag's name in `ref`, so only this flag tells it from a branch. */
+export function gitlabTagPipeline(event: string, raw: JsonObject): boolean {
+  if (event === "Pipeline Hook") return object(raw.object_attributes).tag === true;
+  return (event === "Job Hook" || event === "Build Hook") && raw.tag === true;
+}
+
 /** Source verification owns repository identity; staged facts carry no automation credential. */
 export function normalizeCredentiallessForgeFacts(
   event: string,
