@@ -397,8 +397,8 @@ const DEFERRED_SOURCE_SQL_HASHES = [
   "e6f07d43b5c21db0fbb9a31feac2dc599787763393dd5acbfad80e247eb02ad5",
   "108a476321a8126925f1077f1724a039be15736593394c7ecf3b0ca2a6ebbb87",
   "108a476321a8126925f1077f1724a039be15736593394c7ecf3b0ca2a6ebbb87",
-  "3bc69bc6de7d94fd04df5972cfcaad0bf5cc523461a441a354e9bdc69d2b2d85",
-  "9a70ab964c5c0e5fd9bb42f61d0c803bc070a2501f20986348c1a2b4bcd92d2c",
+  "e0071c5eceb05dc0fc5023bf7497e9ee482fb8c7ba2202015dad689912c6ff81",
+  "0bf9b0490faa71e0af9c4b2593b4196c6edb1874c9ef1b97cff07d46659d0abc",
   "42fa957d6b4de4fb40ac3fdeeea7f61edca91e6780f677392c33d797c2f33e22",
   "165745be5e572a2ce41d9b55309d2c01c1e658fac6a6bf82709cdd45a54314a4",
   "07df3061b3189a011c27223927668647ee46e72415b29829f0dcca39c707b0d1",
@@ -408,7 +408,7 @@ const DEFERRED_SOURCE_SQL_HASHES = [
 ];
 // A deferred gap reads the pending field without the incremental agent projection.
 const DEFERRED_GAP_PENDING_SQL_HASH =
-  "112e5ad8c373ea1b9b735cb7d077cf67305561023497a01d872c98903f0c6262";
+  "da934349be494cc48319869d336f835ec28e5fd83bf05f6ebc00cf8eadb3241d";
 const exactSqlHash = (sql: string) => createHash("sha256").update(compactSql(sql)).digest("hex");
 /** Six source-owned additions and its unique DELETE; no roots, checkouts or lookup allowance. */
 export function deferredSourceCredits(
