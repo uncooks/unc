@@ -126,6 +126,7 @@ import {
   type NormalizedOccurrence,
 } from "@/server/integrations/routing/registry";
 import { ensureRoutingProviders } from "@/server/integrations/routing/providers";
+import { CI_KEY, insertMachineWork } from "@/server/integrations/forge/machine-inbox";
 import { installationAuthority } from "@/server/integrations/routing/authority/installation";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask, updateTaskPolicy, type ScaffoldResult } from "../helpers/fixtures";
@@ -2833,6 +2834,64 @@ describe("taskless ledger retention", () => {
     expect(await remaining()).toEqual(["receipt-fresh", "receipt-owned"]);
     await db.delete(tasks).where(eq(tasks.id, s.taskId));
     expect(await remaining()).toEqual(["receipt-fresh"]);
+  });
+
+  it.each([
+    { name: "only pinned CI records are old", ordinary: null, warnedHours: [], survivors: 1 },
+    {
+      name: "a younger ordinary row is overdue",
+      ordinary: "idle",
+      warnedHours: [25],
+      survivors: 1,
+    },
+    { name: "the overdue ordinary row is busy", ordinary: "busy", warnedHours: [25], survivors: 2 },
+  ])("reports inbox rows past expiry when $name", async ({ ordinary, warnedHours, survivors }) => {
+    const now = new Date();
+    const age = (inboxId: string, hours: number) =>
+      db
+        .update(integrationInbox)
+        .set({ createdAt: new Date(now.getTime() - hours * 3600_000) })
+        .where(eq(integrationInbox.id, inboxId));
+    const { delivery: pinned } = await db.transaction((tx) =>
+      insertMachineWork(tx, {
+        accountId: s.accountId,
+        provider: "github",
+        connectionKey: CI_KEY,
+        occurrenceId: "settled-ci",
+        payload: {},
+        evidence: {},
+      }),
+    );
+    await db
+      .update(integrationInboxDeliveries)
+      .set({ status: "settled", settledAt: now, dueAt: null })
+      .where(eq(integrationInboxDeliveries.id, pinned.id));
+    await age(pinned.inboxId, 48);
+    if (ordinary) {
+      const admitted = await admit(occurrence());
+      await age(must(admitted.inboxId, "ordinary inbox"), 25);
+      if (ordinary === "busy")
+        await db
+          .update(integrationInboxDeliveries)
+          .set({ claimToken: "live", claimUntil: new Date(now.getTime() + 60_000) })
+          .where(eq(integrationInboxDeliveries.id, must(admitted.deliveryId, "delivery")));
+    }
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await runTasklessExpiry(db, { now, tables: ["integration_inbox"] });
+      expect(warn.mock.calls.filter(([event]) => event === "taskless_expiry_overdue")).toEqual(
+        warnedHours.map((hours) => [
+          "taskless_expiry_overdue",
+          { table: "integration_inbox", oldestAgeSeconds: hours * 3600 },
+        ]),
+      );
+    } finally {
+      warn.mockRestore();
+    }
+    const remaining = await db.select({ id: integrationInbox.id }).from(integrationInbox);
+    expect(remaining).toHaveLength(survivors);
+    expect(remaining).toContainEqual({ id: pinned.inboxId });
   });
 
   it("deletes expired sessions and keeps live ones", async () => {

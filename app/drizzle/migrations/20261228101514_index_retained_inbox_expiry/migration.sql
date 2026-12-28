@@ -1,0 +1,3 @@
+DROP INDEX "integration_inbox_taskless_expiry_idx";--> statement-breakpoint
+CREATE INDEX "integration_inbox_expirable_idx" ON "integration_inbox" ("created_at","id") WHERE "task_id" IS NULL AND ("access_target"#>>'{frozen,mode}') IS DISTINCT FROM 'pinned_machine';--> statement-breakpoint
+CREATE INDEX "integration_inbox_retained_idx" ON "integration_inbox" ("created_at","id") WHERE "task_id" IS NULL AND "access_target"#>>'{frozen,mode}' = 'pinned_machine';
