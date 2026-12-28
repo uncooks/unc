@@ -1687,7 +1687,10 @@ export const projectWebhookRegistrations = pgTable(
     }),
     /** `update` only: the events version this upgrade installs. */
     targetEventsVersion: integer("target_events_version"),
-    /** `update` only: set when the upgrade failed; a recent failure gates retries of the same target. */
+    /**
+     * `update`: when the upgrade failed; a recent failure gates retries of the same target.
+     * `register`: when GitLab refused to enable the new hook, so it stayed disabled.
+     */
     failedAt: timestamp("failed_at", { mode: "date", withTimezone: true }),
     createdAt: timestamp("created_at", { mode: "date", withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { mode: "date", withTimezone: true }).notNull().defaultNow(),

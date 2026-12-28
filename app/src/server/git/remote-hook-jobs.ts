@@ -979,6 +979,7 @@ async function completeReconcile(db: AppDb, item: ClaimItem<Reconcile>, outcome:
     } catch (error) {
       if (!(error instanceof Error) || !isHookContention(error)) throw error;
     }
+    if (await chargeDemand(db, item, outcome)) return;
   }
   // Repeating the pass is safe: a registered hook leaves it nothing to do.
   const { row, now } = item;
@@ -994,6 +995,58 @@ async function completeReconcile(db: AppDb, item: ClaimItem<Reconcile>, outcome:
       updatedAt: dbNow(),
     })
     .where(liveClaim(row, now));
+}
+
+/** The retry state a failure builds on. A wait for a compatible runtime ends with any other outcome. */
+function demandRetry(current: typeof reconciles.$inferSelect, outcome: DueWorkOutcome) {
+  const leaveRuntimeWait =
+    runtimeOnly(current) &&
+    (!("retryable" in outcome) ||
+      (outcome.retryable !== NO_COMPATIBLE_RUNTIME && outcome.retryable !== "retry_exhausted_24h"));
+  return {
+    leaveRuntimeWait,
+    state: {
+      attempts: current.retryAttempts,
+      firstFailedAt: leaveRuntimeWait ? null : current.retryFirstFailedAt,
+    },
+  };
+}
+
+/**
+ * Charge a failure on the demand alone while other work holds the repository. The shared cause
+ * and giving up need the repository, so the next pass decides them.
+ */
+async function chargeDemand(
+  db: AppDb,
+  { row, now }: ClaimItem<Reconcile>,
+  outcome: HookWorkOutcome,
+) {
+  if (!("retryable" in outcome) || outcome.external?.failure.disposition === "wait") return false;
+  return db.transaction(async (tx) => {
+    const [current] = await tx
+      .select()
+      .from(reconciles)
+      .where(and(liveClaim(row, now), eq(reconciles.demandGeneration, row.demandGeneration)))
+      .for("update");
+    if (!current) return false;
+    const at = await dueWorkTime(tx);
+    const charge = retryAfterFailure(demandRetry(current, outcome).state, at);
+    if (charge.gaveUpAt) return false;
+    await tx
+      .update(reconciles)
+      .set({
+        claimToken: null,
+        claimUntil: null,
+        dueAt: charge.notBefore,
+        retryAttempts: charge.attempts,
+        retryFirstFailedAt: charge.firstFailedAt,
+        retryNotBefore: charge.notBefore,
+        retryLastError: outcome.retryable,
+        updatedAt: at,
+      })
+      .where(eq(reconciles.remoteId, row.remoteId));
+    return true;
+  });
 }
 
 async function settleReconcile(
@@ -1032,15 +1085,7 @@ async function settleReconcile(
     }
     const at = await dueWorkTime(tx);
     const failed = "retryable" in outcome;
-    const leaveRuntimeWait =
-      runtimeOnly(current) &&
-      (!failed ||
-        (outcome.retryable !== NO_COMPATIBLE_RUNTIME &&
-          outcome.retryable !== "retry_exhausted_24h"));
-    const state = {
-      attempts: current.retryAttempts,
-      firstFailedAt: leaveRuntimeWait ? null : current.retryFirstFailedAt,
-    };
+    const { state, leaveRuntimeWait } = demandRetry(current, outcome);
     const external = failed ? outcome.external : undefined;
     const next = failed
       ? external &&

@@ -30,6 +30,7 @@ import {
   type RemoteRef,
 } from "./remote-connection";
 import {
+  applyRefusedActivation,
   definitiveGitlabHookDenial,
   wakeDeletion,
   legacyRegistrationGate,
@@ -309,6 +310,16 @@ async function retireAttempt(tx: Tx, ref: RemoteRef, id: string, disabledCandida
       ...(disabledCandidate ? { failedAt: sql`clock_timestamp()` } : {}),
     })
     .where(remoteAttempt(ref, id));
+}
+
+/** The hook stayed disabled. The next owner of the attempt records what that means for the bot. */
+async function keepRefusedActivation(db: AppDb, ref: RemoteRef, id: string, hookId: string) {
+  await db
+    .update(attempts)
+    .set({ failedAt: sql`clock_timestamp()`, updatedAt: sql`clock_timestamp()` })
+    .where(
+      and(remoteAttempt(ref, id), eq(attempts.state, "ready"), eq(attempts.webhookId, hookId)),
+    );
 }
 
 async function createAttempt(
@@ -675,6 +686,7 @@ export function createRemoteHookRegistration(
             credentialWitness: original.credentialWitness,
             installedGeneration: null,
             hookId: incomplete.webhookId,
+            ...(await applyRefusedActivation(tx, row, incomplete)),
           });
           await retireAttempt(tx, ref, incomplete.id);
           // Settle the prior returned hook before considering a replacement.
@@ -1254,8 +1266,9 @@ export function createRemoteHookRegistration(
             settings,
           );
         } catch (busy) {
-          // The attempt still owns the saved hook. A failure that changes nothing else is
-          // charged as the forge answered it; an unrecorded denial is asked again.
+          // The attempt still owns the saved hook and hands it to cleanup after the lease, with a
+          // proven refusal. A failure that changes nothing else is charged as the forge answered it.
+          if (provenDisabled) await keepRefusedActivation(db, ref, journal.id, hookId);
           if (settings || refused || !(busy instanceof Error) || !isHookContention(busy))
             throw busy;
         }

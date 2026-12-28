@@ -1089,6 +1089,8 @@ describePostgres("project remote storage", () => {
         current?: (type: string) => Promise<void>;
         /** Refuse the command, or close the socket without an answer. */
         fail?: Partial<Record<string, z.input<typeof providerOpErrorSchema> | "lost">>;
+        /** The ID of the next created hook. */
+        hookId?: string;
       };
     }) => Promise<void>,
   ) {
@@ -1196,7 +1198,7 @@ describePostgres("project remote storage", () => {
                   value:
                     op.type === "registerWebhook"
                       ? {
-                          id: "17",
+                          id: onFrame.hookId ?? "17",
                           ...(provider === "gitlab"
                             ? { signed: true, pendingActivation: true }
                             : {}),
@@ -1574,6 +1576,7 @@ describePostgres("project remote storage", () => {
     });
   }
 
+  type HookJobsRun = Parameters<Parameters<typeof withHookJobs>[1]>[0];
   const uncharged = {
     claimToken: null,
     claimUntil: null,
@@ -1692,66 +1695,165 @@ describePostgres("project remote storage", () => {
     },
   );
 
-  it.each(["github", "gitlab"] as const)(
-    "records a %s hook CREATE that lost its answer while a delivery runs",
-    async (provider) => {
+  it.each(
+    (["github", "gitlab"] as const).flatMap((provider) =>
+      (["delivery", "remote", "account"] as const).map((kind) => ({ provider, kind })),
+    ),
+  )(
+    "records a $provider hook CREATE that lost its answer while its repository is held by $kind",
+    async ({ provider, kind }) => {
       await withHookJobs(provider, async (f) => {
-        f.onFrame.current = () => f.hold("delivery");
+        f.onFrame.current = () => f.hold(kind);
         f.onFrame.fail = { registerWebhook: "lost" };
-        // The delivery outlives the pass: the outcome is saved without its repository.
+        // The holder outlives the pass and its completion.
         await f.reconcile();
         expect(f.frames).toEqual(["registerWebhook"]);
         expect(await f.attempts()).toEqual([{ state: "unknown", webhook_id: null }]);
-        // GitLab can look the hook up by its registration. GitHub cannot, so a person decides.
-        expect(await f.demand()).toMatchObject({
-          claimToken: null,
-          dueAt: provider === "gitlab" ? (expect.any(Date) as Date) : null,
-          retryAttempts: provider === "gitlab" ? 1 : 0,
-          retryLastError: provider === "gitlab" ? "ambiguous" : null,
-        });
+        // GitLab can look the hook up by its registration, so the failure is charged.
+        if (provider === "gitlab") {
+          expect(await f.demand()).toMatchObject({
+            claimToken: null,
+            dueAt: expect.any(Date) as Date,
+            retryAttempts: 1,
+            retryFirstFailedAt: expect.any(Date) as Date,
+            retryNotBefore: expect.any(Date) as Date,
+            retryLastError: "ambiguous",
+          });
+          return;
+        }
+        // GitHub cannot, so a person decides once a pass can settle the demand.
+        await f.release();
+        if (kind !== "delivery") {
+          expect(await f.demand()).toMatchObject(uncharged);
+          await f.reconcile();
+        }
+        expect(f.frames).toEqual(["registerWebhook"]);
+        expect(await f.demand()).toMatchObject({ ...uncharged, dueAt: null });
       });
     },
   );
 
+  it("does not charge a newer demand for a hook failure observed before it", async () => {
+    await withHookJobs("gitlab", async (f) => {
+      f.onFrame.fail = { registerWebhook: "lost" };
+      f.onFrame.current = async () => {
+        await first.query(
+          `update project_hook_reconciles
+           set demand_generation=demand_generation+1, due_at='2020-01-01T00:00:00Z'`,
+        );
+        await f.hold("remote");
+      };
+      await f.reconcile();
+      expect(await f.attempts()).toEqual([{ state: "unknown", webhook_id: null }]);
+      expect(await f.demand()).toMatchObject({
+        ...uncharged,
+        dueAt: new Date("2020-01-01T00:00:00Z"),
+      });
+    });
+  });
+
+  const withRefusingBot = (run: (f: HookJobsRun, bot: string) => Promise<void>) =>
+    withHookJobs("gitlab", async (f) => {
+      const bot = await seedGitlabBot(first.db, {
+        accountId: owner.accountId,
+        memberships: [{ kind: "group", path: "team", accessLevel: 40, membershipExpiresAt: null }],
+      });
+      await proveBotWriteAccess(first.db, bot);
+      await run(f, bot);
+    });
+  const forbidden = { class: "forbidden", message: "Forbidden", httpStatus: 403 } as const;
+  const registrar = (remoteId: string) =>
+    first.query(
+      `select webhook_id, webhook_integration_id, webhook_bot_denied
+       from project_git_remotes where id=$1`,
+      [remoteId],
+    );
+
+  it("asks a bot again after a delivery held its repository during a refused CREATE", async () => {
+    await withRefusingBot(async (f, bot) => {
+      f.onFrame.fail = { registerWebhook: forbidden };
+      f.onFrame.current = () => f.hold("delivery");
+      await f.reconcile();
+      expect(f.frames).toEqual(["registerWebhook"]);
+      expect(await f.attempts()).toEqual([{ state: "retired", webhook_id: null }]);
+      expect(await f.demand()).toMatchObject(uncharged);
+      await f.release();
+      f.onFrame.current = f.onFrame.fail = undefined;
+      await f.expireDispatchLeases();
+      await f.reconcile();
+      expect(await registrar(f.input.remoteId)).toEqual([
+        { webhook_id: "17", webhook_integration_id: bot, webhook_bot_denied: null },
+      ]);
+    });
+  });
+
   it.each([
-    { step: "registerWebhook", state: "retired", hook: null, next: "17" },
-    { step: "enable", state: "ready", hook: "17", next: null },
+    { starter: "job", finder: "next pass" },
+    { starter: "job", finder: "journal sweep" },
+    { starter: "job", finder: "registration" },
+    { starter: "person", finder: "next pass" },
   ])(
-    "asks a denied bot again after a delivery held its repository at $step",
-    async ({ step, state, hook, next }) => {
-      await withHookJobs("gitlab", async (f) => {
-        const bot = await seedGitlabBot(first.db, {
-          accountId: owner.accountId,
-          memberships: [
-            { kind: "group", path: "team", accessLevel: 40, membershipExpiresAt: null },
-          ],
-        });
-        await proveBotWriteAccess(first.db, bot);
-        f.onFrame.fail = {
-          [step]: { class: "forbidden", message: "Forbidden", httpStatus: 403 },
-        };
+    "registers with a PAT after the $finder found the hook a bot could not enable for a $starter, nor delete",
+    async ({ starter, finder }) => {
+      await withRefusingBot(async (f, bot) => {
+        f.onFrame.fail = { enable: forbidden, deleteWebhook: forbidden };
         f.onFrame.current = async () => {
-          if (f.frames.at(-1) === step) await f.hold("delivery");
+          if (f.frames.at(-1) !== "enable") return;
+          await f.hold("delivery");
+          // A person waits for the delivery until the statement ends.
+          if (starter === "person") await first.query("set statement_timeout='2s'");
         };
-        await f.reconcile();
-        expect(f.frames.at(-1)).toBe(step);
-        expect(await f.attempts()).toEqual([{ state, webhook_id: hook }]);
+        if (starter === "person") {
+          const { version } = await f.api.get(owner);
+          try {
+            await expect(f.api.registerHook({ ...f.input, version })).rejects.toThrow(
+              "Hook setup could not finish",
+            );
+          } finally {
+            await first.query("reset statement_timeout");
+          }
+        } else await f.reconcile();
+        expect(f.frames).toEqual(["registerWebhook", "disable", "enable"]);
+        expect(await f.attempts()).toEqual([{ state: "ready", webhook_id: "17" }]);
         expect(await f.demand()).toMatchObject(uncharged);
+        expect(await f.cleanups()).toEqual([]);
         await f.release();
-        f.onFrame.current = f.onFrame.fail = undefined;
-        await f.expireDispatchLeases();
-        await f.reconcile();
-        // Without a recorded denial the bot stays the registrar, and a saved hook is cleaned up.
-        expect(
-          await first.query(
-            `select webhook_id, webhook_integration_id, webhook_bot_denied
-             from project_git_remotes where id=$1`,
-            [f.input.remoteId],
-          ),
-        ).toEqual([
-          { webhook_id: next, webhook_integration_id: next && bot, webhook_bot_denied: null },
+        f.onFrame.current = undefined;
+
+        if (finder === "registration") {
+          // The reservation of the refused attempt ends after the pass has looked for it.
+          const prepare = remoteHookDispatch.prepare.bind(remoteHookDispatch);
+          const spy = vi
+            .spyOn(remoteHookDispatch, "prepare")
+            .mockImplementationOnce(async (...args) => {
+              spy.mockRestore();
+              await f.expireDispatchLeases();
+              return prepare(...args);
+            });
+        } else await f.expireDispatchLeases();
+        if (finder === "journal sweep") {
+          const { recoverHookJournals } = await import("@/server/git/remote-hook-cleanup");
+          expect(await recoverHookJournals(first.db, 10)).toBe(true);
+        } else await f.reconcile();
+        const denied = { integrationId: bot, lifecycleRevision: expect.any(Number) as number };
+        expect(await registrar(f.input.remoteId)).toEqual([
+          { webhook_id: null, webhook_integration_id: null, webhook_bot_denied: denied },
         ]);
-        expect(await f.cleanups()).toMatchObject(hook ? [{ hookId: hook, completedAt: null }] : []);
+        expect(await f.demand()).toMatchObject(uncharged);
+
+        await f.cleanup();
+        expect(f.frames.at(-1)).toBe("deleteWebhook");
+        expect(await f.cleanups()).toMatchObject([
+          { hookId: "17", completedAt: null, retryLastError: "hook_admin_denied" },
+        ]);
+        await f.expireDispatchLeases();
+        f.onFrame.fail = undefined;
+        f.onFrame.hookId = "18";
+        await f.reconcile();
+        expect(await registrar(f.input.remoteId)).toEqual([
+          { webhook_id: "18", webhook_integration_id: f.integrationId, webhook_bot_denied: denied },
+        ]);
+        expect(await f.demand()).toMatchObject({ claimToken: null, dueAt: null });
       });
     },
   );

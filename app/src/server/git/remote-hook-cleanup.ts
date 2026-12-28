@@ -1965,6 +1965,31 @@ const expiredAttempt = and(
   sql`coalesce(${registrations.providerDispatchLeaseUntil},${registrations.createdAt}+interval '180 seconds') <= clock_timestamp()`,
 );
 
+/**
+ * The forge refused to enable a new hook while other work held the repository, so its attempt kept
+ * the refusal. With the owners locked, record it for the bot. The result ties the cleanup to the
+ * attempt as proof that the hook stayed disabled.
+ */
+export async function applyRefusedActivation(tx: Tx, remote: Remote, attempt: Registration) {
+  const witness = attempt.credentialWitness;
+  if (
+    !attempt.failedAt ||
+    attempt.state !== "ready" ||
+    remote.state !== "attached" ||
+    remote.webhookId !== attempt.expectedWebhookId ||
+    remote.webhookInstalledGeneration !== attempt.expectedInstalledGeneration ||
+    !witness ||
+    (witness.restore && remote.webhookCutoverIntegrationId !== witness.restore.marker)
+  )
+    return null;
+  const { integrationId, lifecycleRevision } = witness;
+  await tx
+    .update(remotes)
+    .set({ webhookBotDenied: { integrationId, lifecycleRevision } })
+    .where(remoteOwner(refOf(remote)));
+  return { disabledCandidateAttemptId: attempt.id };
+}
+
 /** Owner and coverage are locked. Recovery only transfers custody, never creates a hook. */
 export async function recoverHookAttempt(tx: Tx, remote: Remote, attemptId?: string) {
   const ref = refOf(remote);
@@ -2001,8 +2026,11 @@ export async function recoverHookAttempt(tx: Tx, remote: Remote, attemptId?: str
   );
   const witness = selection && remoteHookWitness(selection.anchor);
   if (!isDeepStrictEqual(witness, frozen.credentialWitness)) return false;
-  await recordRemoteHookCleanupTarget(tx, frozen);
+  const refused = await applyRefusedActivation(tx, remote, attempt);
+  await recordRemoteHookCleanupTarget(tx, { ...frozen, ...refused });
   await retireAttempt(tx, ref, attempt);
+  // Another credential can register once the bot's hook cannot be deleted.
+  if (refused) await armRemoteHookReconcile(tx, ref);
   return true;
 }
 
