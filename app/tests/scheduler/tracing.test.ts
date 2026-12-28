@@ -121,7 +121,7 @@ describe("scheduler tracing", () => {
     try {
       const { accountId } = await scaffoldTask(db, { withWorker: false });
       const now = new Date();
-      // Two pages. Heads 0 and 1 are the oldest; the rest are one hour younger.
+      // Two pages, each with a retained head first and failing heads after it. Ages fall with n.
       await db.execute(sql`INSERT INTO forge_ci_head_states
           (account_id, provider, host, forge_repo_id, head_sha, authority, project_ids, created_at)
         SELECT ${accountId}, 'github', 'github.com', '1', n::text, '{}', '{}',
@@ -132,7 +132,7 @@ describe("scheduler tracing", () => {
       let inspected = 0;
       const job = createTasklessExpiryJob(db, { includePlanCatalog: true }, () => {
         if (failing) return Promise.reject(new Error("expiry failed"));
-        return Promise.resolve(inspected++ % 502 === 0 ? "retained" : false);
+        return Promise.resolve([0, 500].includes(inspected++ % 502) ? "retained" : false);
       });
       const runPage = async () => {
         exporter.reset();

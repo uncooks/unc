@@ -317,59 +317,91 @@ describePostgres("CI outcome handoff commits", () => {
     ).toBe(Number(kept) + Number(stuck));
   });
 
+  /** Submits an open Result whose snapshot is at the fixture's head. */
+  async function submitLiveAttempt({ taskId, projectId }: { taskId: string; projectId: string }) {
+    const owner = { taskId, projectId };
+    const attemptId = crypto.randomUUID();
+    const resultId = crypto.randomUUID();
+    await seeder.db.transaction(async (tx) => {
+      await tx.insert(taskResults).values({ ...owner, id: resultId, cycle: 1, number: 1 });
+      await tx.insert(resultAttempts).values({
+        ...owner,
+        id: attemptId,
+        resultId,
+        cycle: 1,
+        attemptNumber: 1,
+        commandId: attemptId,
+        summary: "Head to retain",
+        requestHash: "0".repeat(64),
+        validationRequired: false,
+      });
+      await tx.insert(resultItems).values({
+        id: crypto.randomUUID(),
+        projectId,
+        attemptId,
+        position: 0,
+        registeredType: "repository_snapshot",
+        role: "primary",
+        title: "Snapshot",
+        snapshotSourceTaskId: taskId,
+        displayMetadata: {},
+        snapshotHeadSha: headSha,
+        snapshotProvider: "github",
+        snapshotBranch: "b1",
+      });
+      await tx
+        .update(taskResults)
+        .set({ currentAttemptId: attemptId })
+        .where(eq(taskResults.id, resultId));
+    });
+    return { attemptId, ...owner };
+  }
+
+  it.each([
+    { name: "stays quiet for a live attempt", live: true },
+    { name: "warns when nothing uses it", live: false },
+  ])("expiry of a CI head whose row another session holds $name", async ({ live }) => {
+    const fixture = await seedPreparing();
+    const now = new Date();
+    const attempt = live ? await submitLiveAttempt(fixture) : null;
+    await seeder.db.delete(artifacts).where(eq(artifacts.id, `handoff-${fixture.taskId}`));
+    const heads = eq(forgeCiHeadStates.accountId, fixture.accountId);
+    await seeder.db
+      .update(forgeCiHeadStates)
+      .set({
+        createdAt: new Date(now.getTime() - 48 * 3600_000),
+        pendingAttempts: attempt ? [attempt] : [],
+      })
+      .where(heads);
+    await holdOpen(
+      async (tx) => {
+        await tx.select().from(forgeCiHeadStates).where(heads).for("update");
+      },
+      async () => {
+        expect(await expireHeads(reader, fixture.accountId, now)).toEqual({
+          deleted: 0,
+          overdueHours: live ? [] : [48],
+        });
+      },
+    );
+    expect(await expireHeads(reader, fixture.accountId, now)).toEqual({
+      deleted: live ? 0 : 1,
+      overdueHours: [],
+    });
+  });
+
   it.each([false, true])(
     "serializes CI demand behind expiry or retains a live attempt (pending attempt: %s)",
     async (withPendingAttempt) => {
       const fixture = await seedPreparing();
       const now = new Date();
-      const attempt = {
-        attemptId: crypto.randomUUID(),
-        taskId: fixture.taskId,
-        projectId: fixture.projectId,
-      };
-      if (withPendingAttempt) {
-        // Exercise an actual live attempt on the replacement path.
-        const resultId = crypto.randomUUID();
-        const owner = { taskId: fixture.taskId, projectId: fixture.projectId };
-        await seeder.db.transaction(async (tx) => {
-          await tx.insert(taskResults).values({ ...owner, id: resultId, cycle: 1, number: 1 });
-          await tx.insert(resultAttempts).values({
-            ...owner,
-            id: attempt.attemptId,
-            resultId,
-            cycle: 1,
-            attemptNumber: 1,
-            commandId: attempt.attemptId,
-            summary: "Head to retain",
-            requestHash: "0".repeat(64),
-            validationRequired: false,
-          });
-          await tx.insert(resultItems).values({
-            id: crypto.randomUUID(),
-            projectId: fixture.projectId,
-            attemptId: attempt.attemptId,
-            position: 0,
-            registeredType: "repository_snapshot",
-            role: "primary",
-            title: "Snapshot",
-            snapshotSourceTaskId: fixture.taskId,
-            displayMetadata: {},
-            snapshotHeadSha: headSha,
-            snapshotProvider: "github",
-            snapshotBranch: "b1",
-          });
-          await tx
-            .update(taskResults)
-            .set({ currentAttemptId: attempt.attemptId })
-            .where(eq(taskResults.id, resultId));
-        });
-      }
+      const attempt = withPendingAttempt ? await submitLiveAttempt(fixture) : null;
       await seeder.db.delete(artifacts).where(eq(artifacts.id, `handoff-${fixture.taskId}`));
       const [head] = await seeder.db
         .update(forgeCiHeadStates)
         .set({
           createdAt: new Date(now.getTime() - 24 * 3600_000),
-          pendingAttempts: withPendingAttempt ? [attempt] : [],
+          pendingAttempts: attempt ? [attempt] : [],
         })
         .where(eq(forgeCiHeadStates.accountId, fixture.accountId))
         .returning();
@@ -427,7 +459,7 @@ describePostgres("CI outcome handoff commits", () => {
       expect(recreated).toMatchObject({
         generation: 0,
         observationRevision: 1,
-        pendingAttempts: withPendingAttempt ? [attempt] : [],
+        pendingAttempts: attempt ? [attempt] : [],
       });
       expect(recreated?.dueAt).toBeInstanceOf(Date);
     },

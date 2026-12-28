@@ -29,7 +29,7 @@ export async function expireForgeCiHead(
   }
 }
 
-/** A busy owner hides why the head stays. Read the same evidence without its locks. */
+/** A held owner or head hides why the head stays. Read the same evidence without locks. */
 async function observeRefusal(
   tx: Tx,
   candidate: TasklessExpiryCandidate,
@@ -59,9 +59,9 @@ async function expire(
     if (liveWitness || retentionIds.length) return "retained";
   }
   await lockCiHeadIdentity(tx, snapshot, true);
-  if (!(await guards.lock())) return false;
+  if (!(await guards.lock())) return observeRefusal(tx, candidate);
   const [head] = await tx.select().from(forgeCiHeadStates).where(eq(forgeCiHeadStates.id, id));
-  if (!head || !isDeepStrictEqual(head, snapshot)) return false;
+  if (!head || !isDeepStrictEqual(head, snapshot)) return observeRefusal(tx, candidate);
   const pendingAttempts = await filterLiveCiAttempts(tx, head.pendingAttempts, head.headSha);
   if (pendingAttempts.length) return "retained";
   {
