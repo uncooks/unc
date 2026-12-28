@@ -11,6 +11,8 @@ import { ciReaderAuthority, lockedCiOwners, type PinnedOwner } from "./ci-pinned
 import { requestsFor } from "./request-fence";
 import { requestSchema } from "./request-schema";
 import { armRequest } from "./request-work";
+import { updateWebhookArtifactInTransaction } from "./artifact-state";
+import { withoutProbeLimit } from "@/server/engine/mergeability-state";
 import { and, eq, isNull, or, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -864,6 +866,11 @@ export async function recoverMachineFacts(db: AppDb, id?: string) {
         row.id,
         async ({ payload, frozen: handed }) => {
           const ci = payload.kind === "state" && ref.provider === "gitlab" ? payload.ci : undefined;
+          const pushed = new Set(
+            payload.kind === "state"
+              ? payload.cores.flatMap((c) => (c.kind === "push" ? [c.payload.branch] : []))
+              : [],
+          );
           for (const { r, owner } of ready) {
             let live =
               !ci?.mergeRequestIid && !m.gitlabMr && !!r.pushId && r.pushId === owner.pushId;
@@ -889,7 +896,19 @@ export async function recoverMachineFacts(db: AppDb, id?: string) {
                 ref.forgeRepoId,
                 corroborated(request),
               );
-            for (const poll of r.requests) if (matches(poll)) await armRequest(tx, poll, true);
+            for (const poll of r.requests) {
+              if (!matches(poll)) continue;
+              await armRequest(tx, poll, true);
+              const artifact =
+                pushed.has(poll.base) && owner.prs.find((a) => a.id === poll.artifactId);
+              if (artifact)
+                await updateWebhookArtifactInTransaction(
+                  tx,
+                  artifact,
+                  `target-push:${row.id}`,
+                  withoutProbeLimit,
+                );
+            }
             // lockedCiOwners already proves repository and head. Recheck only
             // the frozen artifact or linked designation, not polling's target base.
             for (const request of [...r.requests, ...(r.ciArtifacts ?? [])]) {

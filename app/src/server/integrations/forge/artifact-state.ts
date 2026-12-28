@@ -17,6 +17,7 @@ import {
   hasPriorMergeabilityChecking,
   mergeabilityEpisode,
   newMergeabilityEpisode,
+  recentlyProbed,
   sameHead,
   sameMergeabilityEpisode,
   withTaskMergeabilityHead,
@@ -762,6 +763,15 @@ export async function applyMergeabilityStatusInTransaction(
         payload.mergeabilityState === "settled" &&
         hasPriorMergeabilityChecking(initial.refData, artifact.refData) &&
         !roundStarted);
+    if (
+      payload.evidence === "provider" &&
+      (status === "conflict"
+        ? !confirmed
+        : status === "checking" && payload.mergeabilityState !== "checking") &&
+      nextEpisode &&
+      recentlyProbed(nextEpisode, await dueWorkTime(ownerTx))
+    )
+      return { value: result, sources: [] };
     if (status === "conflict" && !confirmed) {
       status = "checking";
       if (
@@ -777,8 +787,8 @@ export async function applyMergeabilityStatusInTransaction(
           nextEpisode,
           payload.targetBranch,
         );
-        nextEpisode = { ...nextEpisode, probeId: probe };
-        result.effectIds.push(probe);
+        nextEpisode = { ...nextEpisode, ...probe };
+        result.effectIds.push(probe.probeId);
       }
     }
     if (status !== "checking" && nextEpisode) {
