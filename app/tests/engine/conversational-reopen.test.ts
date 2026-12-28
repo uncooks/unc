@@ -44,10 +44,12 @@ import {
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
 import { RepoNotReadyError } from "@/server/git/repo-not-ready";
+import { ExecutionRepoUnavailableError } from "@/server/engine/agent-execution-repo";
 import { scaffoldTask, seedCoveringUserChat } from "../helpers/fixtures";
 import type { ScaffoldResult } from "../helpers/fixtures";
 import {
   FIXTURE_GIT_ROUTE,
+  removeUnverifiedCheckout,
   scaffoldVerifiedGitTask,
   seedVerifiedGitCoordinator,
 } from "../helpers/verified-git-execution";
@@ -1090,6 +1092,41 @@ describe("reopenConversationalTaskForAgent", () => {
       ),
     ).toEqual([]);
   });
+
+  it.each(["the task's repository", "another repository"] as const)(
+    "reopens a closed conversation whose unverified checkout was removed only with proof: %s",
+    async (saved) => {
+      const matches = saved === "the task's repository";
+      const s = await setupRestedConversation(db);
+      await seedVerifiedGitCoordinator(db, s);
+      await removeUnverifiedCheckout(db, {
+        agentId: s.coordinator.id,
+        projectId: s.projectId,
+        sessionId: "saved-session",
+        repoUrl: matches ? undefined : "https://github.com/o/other",
+      });
+      const coord = await loadCoordinator(db, s.coordinator.id);
+      const reopening = reopenConversationalTaskForAgent(db, s.taskId, coord, {
+        userId: s.userId,
+        source: "user",
+      });
+
+      if (matches) await expect(reopening).resolves.toEqual({ reopened: true, respawned: true });
+      else await expect(reopening).rejects.toThrow(ExecutionRepoUnavailableError);
+      expect(await readTaskStatus(db, s.taskId)).toBe(matches ? "running" : "completed");
+      expect(await runtimeWakeEffects(s.taskId)).toHaveLength(matches ? 1 : 0);
+      expect(await loadCoordinator(db, s.coordinator.id)).toMatchObject({
+        sessionId: "saved-session",
+        executionRepo: matches
+          ? {
+              effectiveRepoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+              verifiedOwner: FIXTURE_GIT_ROUTE.verifiedOwner,
+            }
+          : coord.executionRepo,
+        executionGeneration: matches ? coord.executionGeneration + 1 : coord.executionGeneration,
+      });
+    },
+  );
 
   it("refuses open target conversation revival on repository mismatch before claiming a process", async () => {
     const s = await setupRestedConversation(db, {

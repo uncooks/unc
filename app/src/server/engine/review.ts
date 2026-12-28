@@ -80,6 +80,7 @@ import {
 import {
   buildExecutionSpawnGitConfig,
   ExecutionRepoSupersededError,
+  hasUnverifiedRemovedCheckout,
   recoverReopenRepository,
   resolveStoredAgentExecutionTarget,
   resolveAgentSnapshotTarget,
@@ -2473,6 +2474,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
     .select({
       id: projects.id,
       accountId: projects.accountId,
+      slug: projects.slug,
       branchNameTemplate: projects.branchNameTemplate,
       autoResumeOnQuota: projects.autoResumeOnQuota,
     })
@@ -2483,7 +2485,11 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
   if (!project) return { reopened: false, respawned: false };
   const codeTargetLaunch =
     agent.wireName === "coordinator" ? freezeCodeTargetLaunch(task) : undefined;
-  const resolveExecutionTarget = () => resolveStoredAgentExecutionTarget(db, agent);
+  const originalSnapshot = hasUnverifiedRemovedCheckout(agent) ? agent.executionRepo : null;
+  const resolveExecutionTarget = () =>
+    originalSnapshot
+      ? recoverReopenRepository(db, task, agent, project)
+      : resolveStoredAgentExecutionTarget(db, agent);
   const executionTarget = await (
     codeTargetLaunch
       ? resolveCodeTargetExecutionTarget(task, resolveExecutionTarget)
@@ -2595,7 +2601,14 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
             (await removalPending(tx, lockedAgent.runtimeId, lockedAgent.id))
           )
             throw new AgentDataRemovalPendingError(null);
-          await assertLockedReopenRepository(tx, task, lockedAgent, executionTarget, lockedTask);
+          await assertLockedReopenRepository(
+            tx,
+            task,
+            lockedAgent,
+            executionTarget,
+            lockedTask,
+            originalSnapshot,
+          );
         },
         taskId,
         terminalEventId: closedWitness.eventId,
@@ -2867,7 +2880,14 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
           return declineAgentLiveTransition(FOLLOWUP_REMOVAL_PENDING);
         }
       }
-      await assertLockedReopenRepository(tx, task, snapshot, executionTarget);
+      await assertLockedReopenRepository(
+        tx,
+        task,
+        snapshot,
+        executionTarget,
+        undefined,
+        originalSnapshot,
+      );
       let lockedAgent: typeof agents.$inferSelect | undefined = snapshot;
       if (opts.source === "user" && opts.userId !== "") {
         await resetCounterForUserActionInTransaction(tx, lockedAgent, {
@@ -3096,6 +3116,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
         .update(agents)
         .set({
           ...conversationLiveValues,
+          ...(originalSnapshot ? { executionRepo: executionTarget.snapshot } : {}),
           ...clearResourceUsageOnProcessChange(conversationLiveValues),
           ...(initialState.phase !== "closed" && restartBudget === "none"
             ? { restartAttempts: lockedAgent.restartAttempts }

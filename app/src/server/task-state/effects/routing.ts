@@ -625,6 +625,7 @@ async function handleDbRepair(
         error: "conversation revive repair has an invalid agent",
       };
     }
+    if (effect.leaseToken === null) return { outcome: "lost_lease" };
     try {
       const [routing] = await context.db
         .select({ runtimeId: effectRoutingSql("db_repair") })
@@ -636,6 +637,7 @@ async function handleDbRepair(
         targetAgentId,
         repairKey,
         routingRuntimeId: routing?.runtimeId ?? undefined,
+        lease: { id: effect.id, leaseToken: effect.leaseToken },
       });
       switch (revived) {
         case "retryable_not_started":
