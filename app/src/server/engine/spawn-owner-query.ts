@@ -8,10 +8,11 @@ interface SpawnOwnerIdentityQuery {
 }
 
 /**
- * The absence check reads `events_agent_process_absence_idx` from the wake on.
- * `OFFSET 0` keeps it a correlated probe: as an anti join it drops the time
- * bound from the index condition, or leaves that index, and then reads every
- * lifecycle fact of the agent.
+ * The absence check names the three event types in one plain list, the
+ * predicate of `events_agent_process_absence_idx`, so one scan by agent and
+ * time can answer it. The lifecycle key implies the fact's agent and task;
+ * naming those too only invites scans of wider indexes. `OFFSET 0` keeps the
+ * check correlated, which lets the wake's time bound that scan.
  */
 function succeededWakeInputOwnerSql<T>(
   select: SQL<T>,
@@ -19,7 +20,7 @@ function succeededWakeInputOwnerSql<T>(
   notificationId?: string,
 ): SQL<T | null> {
   return sql`(SELECT ${select} FROM (
-    SELECT e.id, e.task_id, e.created_at, e.spawn_incarnation_id, a.state FROM task_effects e
+    SELECT e.id, e.created_at, e.spawn_incarnation_id, a.state FROM task_effects e
     JOIN agents a ON a.id = ${identity.agentId} AND a.task_id = e.task_id
       AND a.runtime_id = e.runtime_id AND a.execution_generation = e.execution_generation
       AND a.turn_incarnation_id = e.spawn_incarnation_id AND a.pid IS NULL
@@ -31,16 +32,17 @@ function succeededWakeInputOwnerSql<T>(
       ${identity.taskId === undefined ? sql`` : sql`AND e.task_id = ${identity.taskId}`}
     ORDER BY e.created_at DESC, e.id DESC LIMIT 1
   ) owner WHERE NOT EXISTS (
-    SELECT 1 FROM events ev WHERE ev.task_id = owner.task_id AND ev.agent_id = ${identity.agentId}
-      AND ev.lifecycle_agent_id = ${identity.agentId}
-      AND (ev.event_type IN ('AgentLifecycleExited', 'AgentLifecycleSpawnFailed')
-        OR (ev.event_type = 'AgentLifecycleReconciled' AND ev.payload->>'pid' IS NULL
-          AND ev.payload->>'runtimeObservedState' = 'unknown'))
+    SELECT 1 FROM events ev WHERE ev.lifecycle_agent_id = ${identity.agentId}
+      AND ev.event_type IN ('AgentLifecycleExited', 'AgentLifecycleSpawnFailed', 'AgentLifecycleReconciled')
       AND ev.created_at >= owner.created_at
       AND ev.payload->>'spawnIncarnationId' = owner.spawn_incarnation_id
       AND ev.payload->>'executionGeneration' = (${identity.executionGeneration})::text
-      AND CASE WHEN ev.event_type = 'AgentLifecycleExited'
+      AND CASE ev.event_type
+        WHEN 'AgentLifecycleExited'
         THEN ${exitEvidenceSql(sql`ev.payload`, sql`owner.state = 'unknown'`)}
+        WHEN 'AgentLifecycleReconciled'
+        THEN ev.payload->>'streamObsoleteReason' IS NULL AND ev.payload->>'pid' IS NULL
+          AND ev.payload->>'runtimeObservedState' = 'unknown'
         ELSE ev.payload->>'streamObsoleteReason' IS NULL END
     OFFSET 0
   ))`;

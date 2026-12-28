@@ -293,7 +293,18 @@ describePostgres("large task and list reads cost what they return", () => {
       expect(byName.get("running")?.map((a) => a.hasProcess)).toEqual(Array(20).fill(true));
       expect(byName.get("waking")?.map((a) => a.hasStartOwner)).toEqual(Array(20).fill(true));
       expect(byName.get("stopped")?.map((a) => a.hasStartOwner)).toEqual(Array(80).fill(false));
-      return buffers(run.only(/auto_resume_on_quota/));
+      const projection = run.only(/auto_resume_on_quota/);
+      const absence = nodes(projection.Plan).filter(({ Alias }) => Alias === "ev");
+      expect(absence.length).toBeGreaterThan(0);
+      for (const check of absence) {
+        const scans = nodes(check).filter((node) => node["Index Name"] !== undefined);
+        expect(scans.map((node) => node["Index Name"])).toEqual([
+          "events_agent_process_absence_idx",
+        ]);
+        expect(scans[0]?.["Index Cond"]).toMatch(/lifecycle_agent_id.*created_at/);
+        expect(check["Rows Removed by Filter"] ?? 0).toBe(0);
+      }
+      return buffers(projection);
     };
     const history = (name: string, count: number) =>
       seedEvents({ ...goal, agentId: goal.agent(name), type: "AgentStateChanged", count });
@@ -314,6 +325,15 @@ describePostgres("large task and list reads cost what they return", () => {
       await seedEvents({ ...fact, type: "AgentLifecycleStateChanged", count: 250 });
     }
     const afterLifecycle = await read();
+    // Many other tasks make this task and its agents look rare, so indexes
+    // without the check's event types and time look as cheap as its own.
+    await seeder.query(
+      `INSERT INTO events (id, task_id, event_type, source, payload, created_at)
+       SELECT '01' || lpad(nextval('seed_event_id')::text, 24, '0'), 'other-' || n / 200,
+         'AgentMessage', 'agent', '{}', timestamptz '2025-12-15Z' + n * interval '40 seconds'
+       FROM generate_series(1, 100000) n`,
+    );
+    const afterOthers = await read();
     await seeder.query(
       `INSERT INTO task_effects (id, task_id, effect_kind, target, state, runtime_id, agent_id,
          execution_generation, spawn_incarnation_id, origin_cycle)
@@ -325,8 +345,9 @@ describePostgres("large task and list reads cost what they return", () => {
     const afterWakes = await read();
     expect(afterEvents - before).toBeLessThanOrEqual(goal.agentCount);
     expect(afterLifecycle - before).toBeLessThanOrEqual(goal.agentCount);
+    expect(afterOthers - before).toBeLessThanOrEqual(goal.agentCount);
     expect(
-      Math.max(before, afterEvents, afterLifecycle, afterWakes) / goal.agentCount,
+      Math.max(before, afterEvents, afterLifecycle, afterOthers, afterWakes) / goal.agentCount,
     ).toBeLessThan(25);
   }, 60_000);
 

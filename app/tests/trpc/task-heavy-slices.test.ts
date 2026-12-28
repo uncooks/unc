@@ -32,15 +32,16 @@ import {
 import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import {
   agents,
+  events,
+  members,
   pendingAgentInputs,
   projectGitRemotes,
-  members,
   runtimes,
-  taskEffects,
-  taskStates,
-  tasks,
-  users,
   taskChannels,
+  taskEffects,
+  tasks,
+  taskStates,
+  users,
 } from "@/server/db/schema";
 import { listJoinableRoles } from "@/server/engine/task-colleagues";
 import { taskHeavySlicesRouter } from "@/server/trpc/routers/task-heavy-slices";
@@ -889,6 +890,32 @@ describe("versioned task heavy slices", () => {
       });
       expect(await owners()).toEqual(owned);
       expect(await read()).toMatchObject({ hasStartOwner: true, startRequestedAt: createdAt });
+
+      // Only a current failed start, or a snapshot that saw no process, is absence.
+      const reconciled = { pid: null, runtimeObservedState: "unknown" };
+      const obsolete = { streamObsoleteReason: "sequence_superseded" };
+      for (const [type, payload, ends, at] of [
+        ["AgentLifecycleSpawnFailed", {}, true],
+        ["AgentLifecycleSpawnFailed", {}, false, "2025-12-31Z"],
+        ["AgentLifecycleSpawnFailed", obsolete, false],
+        ["AgentLifecycleReconciled", reconciled, true],
+        ["AgentLifecycleReconciled", { ...reconciled, pid: 42 }, false],
+        ["AgentLifecycleReconciled", { ...reconciled, runtimeObservedState: "idle" }, false],
+        ["AgentLifecycleReconciled", { pid: null }, false],
+        ["AgentLifecycleReconciled", { ...reconciled, ...obsolete }, false],
+        ["AgentLifecycleStateChanged", {}, false],
+      ] as const) {
+        const id = ulid();
+        const fact = { type, executionGeneration: 3, spawnIncarnationId: incarnation, ...payload };
+        await db.execute(sql`INSERT INTO events (id, task_id, agent_id, event_type, source, payload,
+            lifecycle_subject_kind, lifecycle_task_id, lifecycle_agent_id, previous_lifecycle_event_id, created_at)
+          SELECT ${id}, task_id, id, ${type}, 'runtime', ${JSON.stringify(fact)}::jsonb, 'agent', task_id, id,
+            last_lifecycle_event_id, ${at ?? "2026-01-02Z"}::timestamptz
+          FROM agents WHERE id = ${f.coordinator.id}`);
+        const expected = ends ? { wakeInput: null, competing: null } : owned;
+        expect(await owners(), JSON.stringify([fact, at])).toEqual(expected);
+        await db.delete(events).where(eq(events.id, id));
+      }
 
       await appendExit("exit:exact", { executionGeneration: 3, spawnIncarnationId: incarnation });
       // The exit keeps the process identity, so only the event ends the ownership.
