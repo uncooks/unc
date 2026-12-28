@@ -48,9 +48,10 @@ export type VerifiedGithubAppInstallationReceiver = (
   election: InstallationElection,
 ) => Promise<void>;
 
-/** Remote ids the first attempt elected. A retry can lose one of them, never add another. */
+/** Remote ids the first attempt elected. A retry that elects others is refused: a larger or
+ * smaller set can route the event differently, such as making an ambiguous project unique. */
 export interface InstallationElection {
-  remoteIds?: ReadonlySet<string>;
+  remoteIds?: string[];
 }
 
 export interface GithubAppWebhookDeps {
@@ -173,7 +174,7 @@ export async function handleGithubAppWebhook(
       const receiveInstallation =
         deps.receiveInstallation ??
         (routed ? getRepositoryRoot(deps.db).machine.installation : undefined);
-      // A retry must not adopt an installation reconnected or a repository attached during the wait.
+      // A retry must not adopt an installation or attachments that changed during the wait.
       let observed: InstallationBinding | null | undefined;
       const election: InstallationElection = {};
       const admit = () =>

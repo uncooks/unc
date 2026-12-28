@@ -38,8 +38,8 @@ These cases are not deployment gates. The [clean-stop migration runbook](../../.
   repository ID. Resolve winners before taking project gates: a PAT-only
   attachment of the same repository is not an App recipient. Lock the selected
   grants and owners and recheck those exact winners before writing. A retry after
-  a busy row keeps the first observed binding and the attachments elected first; it
-  can lose an attachment but never add one. For an
+  a busy row must observe the same binding and elect the same attachments as the
+  first attempt. Otherwise it records nothing and a redelivery elects again. For an
   explicit designation, check the case-folded slug across the whole account
   first. Refuse ambiguous matches even if only one is eligible. A unique match
   must be an eligible repository participant. Keep the final reconcile

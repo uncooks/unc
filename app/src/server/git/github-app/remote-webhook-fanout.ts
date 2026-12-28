@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { CoverageChangedError } from "../coverage-changed-error";
 import { hookWinners } from "../remote-hook-winners";
 import { retainAccessRevision } from "../remote-connection";
 import type { RemoteHookConsumer, RemoteHookAdmittedDelivery } from "../remote-hook-contracts";
@@ -30,10 +32,11 @@ export function createRemoteGithubAppInstallationReceiver({
         anchor.installationId === installationId &&
         anchor.forgeRepoId === repository.id &&
         anchor.repoUrl === row.repoUrl &&
-        anchor.provider === "github" &&
-        (election.remoteIds?.has(row.remoteId) ?? true),
+        anchor.provider === "github",
     );
-    election.remoteIds ??= new Set(winners.map(({ row }) => row.remoteId));
+    const remoteIds = winners.map(({ row }) => row.remoteId);
+    election.remoteIds ??= remoteIds;
+    if (!isDeepStrictEqual(election.remoteIds, remoteIds)) throw new CoverageChangedError();
     if (!winners.length) return;
     await lock(winners);
     const deliveries: RemoteHookAdmittedDelivery[] = [];

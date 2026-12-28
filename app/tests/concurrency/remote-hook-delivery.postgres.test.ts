@@ -9894,38 +9894,44 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
-    it("hosted retry never elects a repository attached while a winner was busy", async () => {
-      const routedProjects = async () =>
-        [
-          ...new Set(
-            (await first.db.select().from(integrationInbox)).flatMap(({ accessTarget }) =>
-              forgeRoutingEvidenceSchema
-                .parse(accessTarget.frozen)
-                .routing.destinations.map((d) => d.anchor.projectId),
-            ),
-          ),
-        ].sort();
-      await routedInstallation();
-      await second.query("begin");
-      await second.query("select id from project_git_remotes where id='ra' for update");
-      const busy = useBusyInstallation(async () => {
-        const rb = await remote("b", "rb", "shared");
-        await grantApp(["b"]);
-        return activate(rb);
-      });
-      try {
-        const response = await signedNative("winner", comment(45, 99, "@unc implement"));
-        expect(await response.json()).toEqual({ status: "admitted" });
-        expect(busy.sleep).toHaveBeenCalledOnce();
-      } finally {
-        await busy.free();
-      }
-      expect((await deliveries()).map((d) => d.createProjectId)).toEqual(["a"]);
-      expect(await routedProjects()).toEqual(["a"]);
-      // The new attachment is eligible for the next delivery.
-      expect((await signedNative("next", comment(46, 100, "@unc implement"))).status).toBe(200);
-      expect(await routedProjects()).toEqual(["a", "b"]);
-    });
+    it.each(["gained", "lost"])(
+      "hosted retry refuses an election that %s an attachment while a winner was busy",
+      async (change) => {
+        const grant = () => grantApp(["b"]);
+        const revoke = () =>
+          first.db
+            .delete(accountIntegrationProjects)
+            .where(eq(accountIntegrationProjects.projectId, "b"));
+        await routedInstallation();
+        const other = await remote("b", "rb", "shared");
+        await grant();
+        await activate(other);
+        if (change === "gained") await revoke();
+        const before = await admitted();
+        await second.query("begin");
+        await second.query("select id from project_git_remotes where id='ra' for update");
+        const busy = useBusyInstallation(async () => {
+          await (change === "gained" ? grant() : revoke());
+          return [];
+        });
+        const send = () => signedNative("elected", comment(45, 99, "@unc implement"));
+        try {
+          const response = await send();
+          expect(response.status).toBe(500);
+          expect(await response.json()).toEqual({ status: "failed" });
+          expect(busy.sleep).toHaveBeenCalledOnce();
+        } finally {
+          await busy.free();
+        }
+        expect(await admitted()).toEqual(before);
+        // Nothing was recorded, so a redelivery elects from the current attachments.
+        // Without a designation or default, two eligible projects have no creation target.
+        expect(await (await send()).json()).toEqual({ status: "admitted" });
+        expect([...new Set((await deliveries()).map((d) => d.createProjectId))]).toEqual([
+          change === "gained" ? null : "a",
+        ]);
+      },
+    );
 
     it("hosted retry refuses a signer rotated while the installation was busy", async () => {
       await routedInstallation();
