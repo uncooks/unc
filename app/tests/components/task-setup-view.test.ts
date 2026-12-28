@@ -13,7 +13,7 @@ import type { AgentConfig } from "@/server/db/json-types";
 import type { TaskSetupFieldUpdate } from "@/lib/task-setup-edits";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
 import { taskEntityFixture, taskSnapshotEnvelope } from "../helpers/task-entity";
-import { callChild, jsxNodes, jsxText } from "../helpers/shallow-component";
+import { callChild, jsxNodes } from "../helpers/shallow-component";
 
 const harness = await vi.hoisted(async () => {
   const { shallowHooks } = await import("../helpers/shallow-hooks");
@@ -296,7 +296,7 @@ import {
   WorkflowPanelConfig,
   WorkflowSelect,
 } from "@/components/workflow-select";
-import { TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { TooltipTrigger } from "@/components/ui/tooltip";
 import { StatusMarkDot } from "@/components/status-mark-dot";
 import { ValidationEffortControl } from "@/components/validation-effort-control";
 import { useTaskWorkerOverrides } from "@/hooks/use-task-worker-overrides";
@@ -479,7 +479,6 @@ const scratchSetup: RepositorySetup = {
   local: false,
   fixed: false,
   remotes: [],
-  baseProvision: null,
 };
 const convertedSetup: RepositorySetup = {
   identity: { ...taskIdentity(), deliveryCode: "required" },
@@ -489,7 +488,6 @@ const convertedSetup: RepositorySetup = {
   local: false,
   fixed: false,
   remotes: [originRemote, anotherRemote],
-  baseProvision: null,
 };
 /** The task's repository setup as the server has it and as the query cache shows it. */
 const repo = {
@@ -697,8 +695,12 @@ interface ElementProps {
   };
 }
 
-/** The element the setup line's Retry renders as, and a press hands its handler. */
-const retryButton: HTMLElement = { focus: vi.fn() } as never;
+/** `ControlHint`'s reason, on it or on the control that renders it. */
+interface HintProps {
+  hint?: string | null;
+  testId?: string;
+  hintTestId?: string;
+}
 
 function mountedSetup(withRemote = false) {
   if (withRemote) {
@@ -714,30 +716,7 @@ function mountedSetup(withRemote = false) {
     });
   }
   const frame = harness.mount();
-  // Retry mounts and unmounts with its line: its effect hands focus on as the
-  // line goes.
-  let retry: ReturnType<typeof harness.mount> | null = null;
-  const syncRetry = (tree: ReactNode) => {
-    const node = jsxNodes<ElementProps>(tree).find(
-      ({ type }) => typeof type === "function" && type.name === "BaseBranchRetry",
-    );
-    if (!node) {
-      retry?.unmount();
-      retry = null;
-      return;
-    }
-    retry ??= harness.mount();
-    retry(() => {
-      const button = callChild(node) as ReactElement<{ ref?: { current: object | null } }>;
-      if (button.props.ref) button.props.ref.current = retryButton;
-      return button;
-    });
-  };
-  const view = () => {
-    const tree = frame(() => callChild(TaskSetupView(scope)));
-    syncRetry(tree);
-    return tree;
-  };
+  const view = () => frame(() => callChild(TaskSetupView(scope)));
   let root = view();
   const find = (match: (node: ReactElement<ElementProps>) => boolean) => {
     const node = jsxNodes<ElementProps>(root).find(match);
@@ -745,6 +724,13 @@ function mountedSetup(withRemote = false) {
     return node;
   };
   const pick = (testId: string) => find(({ props }) => props["data-testid"] === testId).props;
+  /** The reason a control's tooltip shows, by the test id of its text, or null. */
+  const hint = (testId: string): string | null => {
+    for (const { props } of jsxNodes<ElementProps & HintProps>(root)) {
+      if (props.testId === testId || props.hintTestId === testId) return props.hint ?? null;
+    }
+    return null;
+  };
   const workflow = () => find(({ type }) => type === WorkflowSelect).props;
   const brief = () => find(({ props }) => props.ariaLabel === "Brief").props;
   const branchField = () =>
@@ -765,6 +751,7 @@ function mountedSetup(withRemote = false) {
     advance,
     find,
     pick,
+    hint,
     workflow,
     brief,
     branch: () => branchField().props,
@@ -1394,20 +1381,20 @@ describe("Execution pickers", () => {
     task = { ...task, runtimeId: "elsewhere" };
     const ui = mountedSetup();
     expect(ui.pick("task-setup-primary").disabled).toBe(true);
-    expect(ui.pick("task-setup-runtime-notice").children).toBe(
-      "Pinned to a runtime you can't use. A member assigned to that runtime must start this task.",
-    );
+    for (const control of ["task-setup-runtime-notice", "task-setup-primary-notice"])
+      expect(ui.hint(control)).toBe(
+        "Pinned to a runtime you can't use. A member assigned to that runtime must start this task.",
+      );
   });
 
-  it("shows no runtime line for a connected runtime or while the list loads", () => {
-    const line = (ui: ReturnType<typeof mountedSetup>) =>
-      jsxNodes<ElementProps>(ui.find(() => true)).find(
-        ({ props }) => props["data-testid"] === "task-setup-runtime-notice",
-      );
-    expect(line(mountedSetup())).toBeUndefined();
-    harness.dispose();
-    runtimes = undefined;
-    expect(line(mountedSetup())).toBeUndefined();
+  it("gives no runtime reason for a connected runtime or while the list loads", () => {
+    for (const list of [runtimes, undefined]) {
+      runtimes = list;
+      const ui = mountedSetup();
+      expect(ui.hint("task-setup-runtime-notice")).toBeNull();
+      expect(ui.hint("task-setup-primary-notice")).toBeNull();
+      harness.dispose();
+    }
   });
 
   it.each([
@@ -1416,21 +1403,18 @@ describe("Execution pickers", () => {
     ["disconnected", "Runtime offline. Connect the selected runtime to run this task.", false],
     [null, "No runtime available. Connect a runtime to run this task.", false],
   ] as const)(
-    "says beside the picker and on Go why it waits or cannot run (runtime: %s)",
+    "says on the runtime and on Go why it waits or cannot run (runtime: %s)",
     async (status, text, starts) => {
       runtimes = status ? [{ ...runtime, socketConnected: false, status }] : [];
       task = { ...task, deliveryCode: "required", baseBranch: "main" };
       const ui = mountedSetup(true);
       await ui.advance();
-      const line = ui.pick("task-setup-runtime-notice");
-      expect(line.children).toBe(text);
-      expect(line.className).toContain(starts ? "text-t3" : "text-[var(--tone-error)]");
-      expect(ui.find(({ type }) => type === TooltipContent).props.children).toBe(text);
-      expect(
-        jsxNodes<ElementProps>(ui.find(() => true)).some(
-          ({ type }) => typeof type === "function" && type.name === "BaseBranchRetry",
-        ),
-      ).toBe(false);
+      expect(ui.hint("task-setup-runtime-notice")).toBe(text);
+      expect(ui.hint("task-setup-primary-notice")).toBe(text);
+      expect(ui.find(({ type }) => type === RuntimeSelect).props).toMatchObject({
+        hintRole: starts ? "status" : "alert",
+      });
+      expect(ui.hint("task-setup-base-branch-unverified")).toBeNull();
       expect(ui.pick("task-setup-primary").disabled).toBe(!starts);
       if (!starts) return;
       ui.go();
@@ -1666,10 +1650,6 @@ describe("repository pair in a project with remotes", () => {
     onCommit: (explicit: boolean) => void;
     onCancel: () => void;
   }
-  interface RetryProps {
-    pending: boolean;
-    onRetry: (button: HTMLElement) => Promise<void>;
-  }
   interface EditorProps {
     repoUrl?: string;
     repoFiles?: {
@@ -1691,12 +1671,10 @@ describe("repository pair in a project with remotes", () => {
       const props: PairFieldProps = node.props as never;
       return props;
     };
-    const message = () => {
-      const line = jsxNodes<ElementProps>(ui.find(() => true)).find(
-        ({ props }) => props["data-testid"] === "task-setup-base-branch-error",
-      );
-      return line ? jsxText(line) : null;
-    };
+    /** Why the pair does not work: its repository's problem, or a change elsewhere. */
+    const message = () => ui.hint("task-setup-base-branch-error");
+    /** Why the pair cannot be trusted: the setup was not read. */
+    const unverified = () => ui.hint("task-setup-base-branch-unverified");
     const editor = () => ui.brief() as ElementProps & EditorProps;
     const settle = async () => {
       await ui.advance();
@@ -1719,21 +1697,30 @@ describe("repository pair in a project with remotes", () => {
       await settle();
     };
     const goDisabled = () => ui.pick("task-setup-primary").disabled === true;
-    const retry = () => {
-      const node = jsxNodes<ElementProps>(ui.find(() => true)).find(
-        ({ type }) => typeof type === "function" && type.name === "BaseBranchRetry",
-      );
-      return node ? (node.props as never as RetryProps) : null;
+    const fieldNode = () =>
+      ui.find(
+        ({ type }) =>
+          typeof type === "function" &&
+          (type.name === "RepositoryPairField" || type.name === "BaseBranchField"),
+      ) as ReactElement<ElementProps & { onRetry?: () => void; held: boolean }>;
+    const field = () => fieldNode().props;
+    /** Whether a press on the branch value reads the setup again now; null when none is due. */
+    const retrying = () => (field().onRetry ? field().asyncState === "saving" : null);
+    /** Press the branch value at rest, as it renders. */
+    const press = () => {
+      const button = harness.mount()(() => callChild(fieldNode())) as ReactElement<
+        ElementProps & { "aria-disabled"?: boolean }
+      >;
+      if (!button.props.disabled) button.props.onClick?.();
+      return button.props;
     };
-    /** Press the setup line's Retry; resolves once its read settled. */
-    const pressRetry = () => {
-      const control = retry();
-      if (!control) throw new Error("Expected Retry");
-      return control.onRetry(retryButton);
-    };
-    // Where focus is, for a Retry handing it back; and what the Base branch
+    // Where focus is as the setup is read again, and what the Base branch
     // control receives.
-    const focus = { activeElement: null as object | null, baseBranch: { focus: vi.fn() } };
+    const focus = {
+      body: {},
+      activeElement: null as object | null,
+      baseBranch: { focus: vi.fn() },
+    };
     vi.stubGlobal("document", focus);
     const baseRow = () => {
       const { ref }: { ref: { current: object | null } } = ui.find(
@@ -1746,14 +1733,16 @@ describe("repository pair in a project with remotes", () => {
       pairNodes,
       pair,
       message,
+      unverified,
+      field,
       editor,
       settle,
       choose,
       commit,
       leave,
       goDisabled,
-      retry,
-      pressRetry,
+      retrying,
+      press,
       focus,
       baseRow,
     };
@@ -2752,13 +2741,9 @@ describe("repository pair in a project with remotes", () => {
     serveRepository({ ...convertedSetup, remoteId: null, baseBranch: null });
     const ui = pairUi();
     await ui.settle();
-    const line = () =>
-      jsxNodes<ElementProps>(ui.find(() => true)).find(
-        ({ props }) => props["data-testid"] === "task-setup-code-unavailable",
-      ) ?? null;
     // The project's scalar connection is not ready; origin is, in the setup.
     expect(ui.pick("task-setup-deliverable-code")).toMatchObject({ disabled: false });
-    expect(line()).toBeNull();
+    expect(ui.hint("task-setup-code-unavailable")).toBeNull();
     ui.type().onValueChange?.(["code"]);
     await ui.settle();
     expect(fakes.setTaskKind.mock.calls).toEqual([
@@ -2784,17 +2769,8 @@ describe("repository pair in a project with remotes", () => {
     });
     const ui = pairUi();
     await ui.settle();
-    const line = () =>
-      jsxNodes<ElementProps & { id?: string }>(ui.find(() => true)).find(
-        ({ props }) => props["data-testid"] === "task-setup-code-unavailable",
-      ) ?? null;
-    const code = ui.pick("task-setup-deliverable-code") as ElementProps & {
-      disabled?: boolean;
-      "aria-describedby"?: string;
-    };
-    expect(code.disabled).toBe(true);
-    expect(line()?.props.children).toBe(`Code needs origin: ${problem}`);
-    expect(code["aria-describedby"]).toBe(line()?.props.id);
+    expect(ui.pick("task-setup-deliverable-code")).toMatchObject({ disabled: true });
+    expect(ui.hint("task-setup-code-unavailable")).toBe(`Code needs origin: ${problem}`);
     ui.type().onValueChange?.(["code"]);
     await ui.settle();
     expect(fakes.setTaskKind).not.toHaveBeenCalled();
@@ -2810,7 +2786,7 @@ describe("repository pair in a project with remotes", () => {
     });
     await ui.settle();
     expect(ui.pick("task-setup-deliverable-code")).toMatchObject({ disabled: false });
-    expect(line()).toBeNull();
+    expect(ui.hint("task-setup-code-unavailable")).toBeNull();
   });
 
   it("keeps Code on a task pinned to a ready remote while the default is not ready, and Go follows the pin", async () => {
@@ -2826,11 +2802,7 @@ describe("repository pair in a project with remotes", () => {
     const ui = pairUi();
     await ui.settle();
     expect(ui.pick("task-setup-deliverable-code")).toMatchObject({ disabled: false });
-    expect(
-      jsxNodes<ElementProps>(ui.find(() => true)).some(
-        ({ props }) => props["data-testid"] === "task-setup-code-unavailable",
-      ),
-    ).toBe(false);
+    expect(ui.hint("task-setup-code-unavailable")).toBeNull();
     expect(ui.message()).toBeNull();
     ui.go();
     await ui.settle();
@@ -2886,7 +2858,7 @@ describe("repository pair in a project with remotes", () => {
     expectStart(basic);
   });
 
-  it("keeps the last pair locked with a retry when a reset read fails", async () => {
+  it("keeps the last pair held when a reset read fails, until a press reads it again", async () => {
     serveRepository({ ...convertedSetup, remoteId: "r-another", baseBranch: "release/next" });
     const ui = pairUi();
     await ui.settle();
@@ -2902,7 +2874,7 @@ describe("repository pair in a project with remotes", () => {
     expect(ui.editor()).toMatchObject({ repoFiles: null, fileLinks: "inert" });
     const reads = fakes.fetchSetup.mock.calls.length;
     repo.failed = false;
-    void ui.pressRetry();
+    ui.press();
     await ui.settle();
     expect(fakes.fetchSetup.mock.calls.length).toBe(reads + 1);
     expect(ui.pair()).toMatchObject({
@@ -2912,13 +2884,13 @@ describe("repository pair in a project with remotes", () => {
     });
   });
 
-  it("keeps the unverified line and hold through a setup Retry canceled by Go whose read fails", async () => {
+  it("stays unverified and held through a press whose read is canceled by Go, and Go's read fails", async () => {
     serveRepository(convertedSetup);
     const ui = pairUi();
     await ui.settle();
     failSetupRead();
     await ui.settle();
-    expect(ui.retry()).toMatchObject({ pending: false });
+    expect(ui.retrying()).toBe(false);
     const retryRead = Promise.withResolvers<undefined>();
     const goRead = Promise.withResolvers<undefined>();
     fakes.fetchSetup
@@ -2930,27 +2902,26 @@ describe("repository pair in a project with remotes", () => {
         await goRead.promise;
         throw rpcError("INTERNAL_SERVER_ERROR");
       });
-    const retrying = ui.pressRetry();
+    ui.press();
     await ui.advance();
-    // Go's read cancels the Retry's, which resolves with the cached setup:
-    // no answer, so the Retry joins Go's read instead.
+    // Go's read cancels the press's, which resolves with the cached setup: no
+    // answer, so the press joins Go's read instead.
     ui.go();
     await ui.advance();
     retryRead.resolve(undefined);
     await ui.advance();
-    expect(ui.retry()).toMatchObject({ pending: true });
+    expect(ui.retrying()).toBe(true);
     expect(ui.pair()).toMatchObject({ held: true });
     expect(fakes.enqueue).not.toHaveBeenCalled();
     goRead.resolve(undefined);
-    await retrying;
     await ui.settle();
-    expect(ui.retry()).toMatchObject({ pending: false });
+    expect(ui.retrying()).toBe(false);
     expect(ui.pair()).toMatchObject({ held: true });
     expect(fakes.update).not.toHaveBeenCalled();
     expect(fakes.enqueue).not.toHaveBeenCalled();
   });
 
-  it("holds the pair through a kept setup whose Retry is pending, and writes nothing", async () => {
+  it("holds an open draft while a press reads the setup again, and writes nothing", async () => {
     serveRepository(convertedSetup);
     const ui = pairUi();
     await ui.settle();
@@ -2965,18 +2936,17 @@ describe("repository pair in a project with remotes", () => {
       await held.promise;
       return serveSetup();
     });
-    const retrying = ui.pressRetry();
+    ui.press();
     await ui.settle();
-    expect(ui.retry()).toMatchObject({ pending: true });
+    expect(ui.retrying()).toBe(true);
     expect(ui.pair()).toMatchObject({ value: draft, held: true });
     // Enter and leaving the group write nothing while held.
     await ui.commit();
     await ui.leave();
     expect(fakes.update).not.toHaveBeenCalled();
     held.resolve(undefined);
-    await retrying;
     await ui.settle();
-    expect(ui.retry()).toBeNull();
+    expect(ui.retrying()).toBeNull();
     expect(ui.pair()).toMatchObject({ value: draft, held: false });
     expect(fakes.update).not.toHaveBeenCalled();
     // Recovered, the draft still waits for an explicit commit: Tab away
@@ -3009,7 +2979,7 @@ describe("repository pair in a project with remotes", () => {
     failSetupRead();
     await ui.settle();
     expect(ui.pair()).toMatchObject({ value: draft, held: true });
-    await ui.pressRetry();
+    ui.press();
     await ui.settle();
     expect(ui.pair()).toMatchObject({ value: draft, held: false });
     // Left unwritten, reopened, then Escape: the saved pair is back.
@@ -3047,7 +3017,7 @@ describe("repository pair in a project with remotes", () => {
       await ui.settle();
       expect(ui.branch()).toMatchObject({ value: "develop", held: true });
       expect(fakes.update).not.toHaveBeenCalled();
-      await ui.pressRetry();
+      ui.press();
       await ui.settle();
       expect(ui.branch()).toMatchObject({ value: "develop", held: false });
       await ui.settle();
@@ -3196,215 +3166,153 @@ describe("repository pair in a project with remotes", () => {
     });
 
     it.each([
-      ["hands focus to the Base branch control as a focused Retry's line goes", true],
-      ["does not hand focus to the Base branch control once focus moved on", false],
-    ])("%s", async (_title, stays) => {
+      ["gives the focus of a replaced branch value to the one in its place", "replaced", 1],
+      ["leaves focus on a branch value that stays", "kept", 0],
+      ["leaves focus where it moved during the read", "moved", 0],
+    ] as const)("%s", async (_title, outcome, focused) => {
       const ui = pairUi();
       await ui.settle();
       failSetupRead();
       await ui.settle();
       ui.baseRow();
+      const value = { isConnected: true };
+      ui.focus.activeElement = value;
       const held = Promise.withResolvers<undefined>();
       fakes.fetchSetup.mockImplementationOnce(async () => {
         await held.promise;
         return serveSetup();
       });
-      ui.focus.activeElement = retryButton;
-      const retrying = ui.pressRetry();
+      ui.press();
       await ui.advance();
-      if (!stays) ui.focus.activeElement = { other: true };
+      if (outcome !== "kept") value.isConnected = false;
+      if (outcome === "replaced") ui.focus.activeElement = ui.focus.body;
+      if (outcome === "moved") ui.focus.activeElement = { isConnected: true };
       held.resolve(undefined);
-      await retrying;
       await ui.settle();
-      expect(ui.retry()).toBeNull();
-      expect(ui.focus.baseBranch.focus).toHaveBeenCalledTimes(stays ? 1 : 0);
+      expect(ui.retrying()).toBeNull();
+      expect(ui.focus.baseBranch.focus).toHaveBeenCalledTimes(focused);
     });
   });
 
-  describe("goal base creation consent", () => {
-    type SetupUi = ReturnType<typeof pairUi>;
-    const grant = { remoteId: "r-another", branch: "feat/x-y", sourceRef: "trunk" };
-    const grantLine = "If missing, it will be created from trunk when the goal starts.";
-    const consentWrite = [{ ...scope, expectedCardChangeSeq: 5, goalBaseProvision: grant }];
+  it("starts a goal on a branch its repository may not have, saving nothing first", async () => {
+    task = { ...task, kind: "goal", workflowId: "goal", baseBranch: "feat/x-y" };
+    serveRepository({ ...convertedSetup, remoteId: "r-another", baseBranch: "feat/x-y" });
+    const ui = pairUi();
+    await ui.settle();
+    expect(ui.message()).toBeNull();
+    ui.go();
+    await ui.settle();
+    expect(fakes.update).not.toHaveBeenCalled();
+    expectStart(alternative);
+  });
 
-    /** The server's consent: a grant at the card revision, from the remote's default now. */
-    const serveConsent = () => {
-      const pairWrites = fakes.update.getMockImplementation();
-      fakes.update.mockImplementation(
-        (input: {
-          expectedCardChangeSeq?: number;
-          goalBaseProvision?: RepositorySetup["baseProvision"];
-        }) => {
-          const consent = input.goalBaseProvision;
-          if (!consent) return pairWrites?.(input) as Promise<void>;
-          const server = repo.server;
-          if (input.expectedCardChangeSeq !== server.cardChangeSeq)
-            return Promise.reject(rpcError("CONFLICT", "Repository selection changed"));
-          repo.server = {
-            ...server,
-            cardChangeSeq: server.cardChangeSeq + 1,
-            baseProvision: consent,
-          };
-          return Promise.resolve();
-        },
-      );
-    };
-    const createButton = (ui: SetupUi) =>
-      jsxNodes<ElementProps & { "aria-disabled"?: boolean }>(ui.find(() => true)).find(
-        ({ props }) => props["data-testid"] === "task-setup-base-branch-create",
-      ) ?? null;
-    /** A standalone goal saved on another's `feat/x-y`, at revision 5. */
-    const savedGoal = async (
-      setup: Partial<RepositorySetup> = {},
-      override: Partial<typeof task> = {},
-    ) => {
-      task = { ...task, kind: "goal", workflowId: "goal", baseBranch: "feat/x-y", ...override };
-      serveRepository({
-        ...convertedSetup,
-        remoteId: "r-another",
-        baseBranch: "feat/x-y",
-        ...setup,
-      });
-      serveConsent();
+  describe("after a failed setup read", () => {
+    const unread = `${REPOSITORY_UNVERIFIED}. Press to check again.`;
+    /** Fails the next read of the setup on screen. */
+    const failedOn = async (setup: Partial<RepositorySetup>) => {
+      serveRepository({ ...convertedSetup, ...setup });
       const ui = pairUi();
       await ui.settle();
+      failSetupRead();
+      await ui.settle();
+      expect(ui.unverified()).toBe(unread);
+      expect(ui.message()).toBeNull();
       return ui;
     };
+    /** One press reads the setup again; nothing is saved. */
+    const pressReads = async (ui: ReturnType<typeof pairUi>) => {
+      const reads = fakes.fetchSetup.mock.calls.length;
+      repo.failed = false;
+      const pressed = ui.press();
+      expect(pressed.disabled).toBe(false);
+      expect(pressed["aria-disabled"]).toBeUndefined();
+      await ui.settle();
+      expect(fakes.fetchSetup).toHaveBeenCalledTimes(reads + 1);
+      expect(fakes.update).not.toHaveBeenCalled();
+      expect(ui.unverified()).toBeNull();
+    };
 
-    it("offers to create a goal's saved base, says so once consented, and starts", async () => {
-      const ui = await savedGoal();
-      expect(jsxText(createButton(ui))).toBe("Create from trunk if missing");
-      expect(ui.message()).toBeNull();
-      // The start needs no consent: the branch may exist.
+    it("starts from the last known pair without a press", async () => {
+      const ui = await failedOn({ remoteId: "r-another", baseBranch: "release/next" });
       expect(ui.goDisabled()).toBe(false);
-      createButton(ui)?.props.onClick?.();
-      await ui.settle();
-      expect(fakes.update.mock.calls).toEqual([consentWrite]);
-      expect(createButton(ui)).toBeNull();
-      expect(ui.message()).toBe(grantLine);
-      ui.go();
-      await ui.settle();
-      expectStart(alternative);
-    });
-
-    it("starts a goal without the consent, sending none", async () => {
-      const ui = await savedGoal();
       ui.go();
       await ui.settle();
       expect(fakes.update).not.toHaveBeenCalled();
-      expectStart(alternative);
+      expectStart(basic);
     });
 
-    it("starts with a consent still saving as Go is pressed", async () => {
-      const ui = await savedGoal();
-      const held = Promise.withResolvers<undefined>();
-      const save = fakes.update.getMockImplementation();
-      fakes.update.mockImplementationOnce(async (input: object) => {
-        await held.promise;
-        await save?.(input);
+    it("keeps Go blocked on a repository that was not ready until a press reads it ready", async () => {
+      const ui = await failedOn({
+        remoteId: "r-another",
+        remotes: [originRemote, { ...anotherRemote, ready: false }],
       });
-      createButton(ui)?.props.onClick?.();
-      await ui.advance();
-      expect(createButton(ui)?.props["aria-disabled"]).toBe(true);
-      ui.go();
-      await ui.settle();
-      expect(fakes.enqueue).not.toHaveBeenCalled();
-      held.resolve(undefined);
-      await ui.settle();
-      expect(fakes.update.mock.calls).toEqual([consentWrite]);
-      expect(repo.server).toMatchObject({ cardChangeSeq: 6, baseProvision: grant });
-      expectStart(alternative);
+      expect(ui.goDisabled()).toBe(true);
+      expect(ui.hint("task-setup-primary-notice")).toBe(REPOSITORY_NOT_READY);
+      repo.server = { ...repo.server, remotes: [originRemote, anotherRemote] };
+      await pressReads(ui);
+      expect(ui.goDisabled()).toBe(false);
+      expect(ui.hint("task-setup-primary-notice")).toBeNull();
     });
 
-    it("sends no start when the consent Go waits for fails, and offers it again", async () => {
-      const ui = await savedGoal();
-      const held = Promise.withResolvers<undefined>();
-      fakes.update.mockImplementationOnce(async () => {
-        await held.promise;
-        throw rpcError("CONFLICT", "Repository selection changed");
-      });
-      createButton(ui)?.props.onClick?.();
-      await ui.advance();
-      ui.go();
-      await ui.settle();
-      held.resolve(undefined);
-      await ui.settle();
-      expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith("Repository selection changed");
-      expect(fakes.enqueue).not.toHaveBeenCalled();
-      expect(createButton(ui)).not.toBeNull();
-      ui.go();
-      await ui.settle();
-      expectStart(alternative);
+    it("reads again where no remote is left to pick, and takes no edits after the answer", async () => {
+      const ui = await failedOn({ remoteId: "r-gone", remotes: [] });
+      expect(ui.goDisabled()).toBe(true);
+      expect(ui.field()).toMatchObject({ disabled: false, held: true });
+      await pressReads(ui);
+      expect(ui.goDisabled()).toBe(true);
+      expect(ui.field()).toMatchObject({ disabled: true, held: false });
+      expect(ui.field().onRetry).toBeUndefined();
+      expect(ui.message()).toBe(REPOSITORY_UNAVAILABLE);
     });
 
-    it("sends no consent for a source that changed since the offer", async () => {
-      const ui = await savedGoal();
-      repo.server = {
-        ...repo.server,
-        remotes: [originRemote, { ...anotherRemote, defaultBranch: "develop" }],
-      };
-      createButton(ui)?.props.onClick?.();
-      await ui.settle();
-      expect(fakes.update).not.toHaveBeenCalled();
-      expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith(REPOSITORY_CHANGED);
-      expect(jsxText(createButton(ui))).toBe("Create from develop if missing");
+    it("reads again on a goal child's inherited branch, which stays read-only", async () => {
+      task = { ...task, goalTaskId: "goal", parentTaskId: "goal", baseBranch: "goal-branch" };
+      const ui = await failedOn({ baseBranch: "goal-branch", fixed: true, local: true });
+      expect(ui.field()).toMatchObject({ disabled: false, held: true });
+      await pressReads(ui);
+      expect(ui.field()).toMatchObject({ disabled: true, held: false });
     });
 
-    it("takes no consent while a start is being prepared", async () => {
-      const ui = await savedGoal();
+    it("asks nothing more while a read runs", async () => {
+      const ui = await failedOn({});
       const held = Promise.withResolvers<undefined>();
       fakes.fetchSetup.mockImplementationOnce(async () => {
         await held.promise;
         return serveSetup();
       });
-      ui.go();
+      const reads = fakes.fetchSetup.mock.calls.length;
+      ui.press();
       await ui.advance();
-      expect(createButton(ui)?.props["aria-disabled"]).toBe(true);
-      createButton(ui)?.props.onClick?.();
+      expect(ui.retrying()).toBe(true);
+      ui.press();
+      await ui.advance();
+      expect(fakes.fetchSetup).toHaveBeenCalledTimes(reads + 1);
       held.resolve(undefined);
       await ui.settle();
-      expect(fakes.update).not.toHaveBeenCalled();
-      expectStart(alternative);
-    });
-
-    it.each<[string, () => Promise<SetupUi>]>([
-      ["the remote's default branch", () => savedGoal({ baseBranch: "trunk" })],
-      ["a regular task", () => savedGoal({}, { kind: "regular", workflowId: "A" })],
-      ["a goal under another task", () => savedGoal({}, { parentTaskId: "parent" })],
-      ["a fixed pair", () => savedGoal({ fixed: true })],
-      ["a creation already granted", () => savedGoal({ baseProvision: grant })],
-      [
-        "a remote that is not ready",
-        () => savedGoal({ remotes: [originRemote, { ...anotherRemote, ready: false }] }),
-      ],
-      [
-        "a locked task",
-        () => {
-          access.canEditSettings = false;
-          return savedGoal();
-        },
-      ],
-      [
-        "a branch being edited",
-        async () => {
-          const ui = await savedGoal();
-          await ui.choose({ remoteId: "r-another", branch: "feat/other" });
-          return ui;
-        },
-      ],
-      [
-        "an unverified setup",
-        async () => {
-          const ui = await savedGoal();
-          failSetupRead();
-          await ui.settle();
-          return ui;
-        },
-      ],
-    ])("offers no creation for %s", async (_case, run) => {
-      expect(createButton(await run())).toBeNull();
+      expect(ui.unverified()).toBeNull();
     });
   });
+
+  it.each(["idle", "queued", "disconnected"] as const)(
+    "names on Go what blocks it, not that the start will wait (runtime: %s)",
+    async (status) => {
+      runtimes = [{ ...runtime, socketConnected: false, status }];
+      serveRepository({
+        ...convertedSetup,
+        remotes: [{ ...originRemote, ready: false }, anotherRemote],
+      });
+      const ui = pairUi();
+      await ui.settle();
+      expect(ui.goDisabled()).toBe(true);
+      const offline = "Runtime offline. Connect the selected runtime to run this task.";
+      expect(ui.hint("task-setup-primary-notice")).toBe(
+        status === "disconnected" ? `${offline} ${REPOSITORY_NOT_READY}` : REPOSITORY_NOT_READY,
+      );
+      expect(ui.message()).toBe(REPOSITORY_NOT_READY);
+      if (status !== "disconnected")
+        expect(ui.hint("task-setup-runtime-notice")).toMatch(/^Runtime is (idle|queued)\./);
+    },
+  );
 
   describe("goal sidebar on the task's repository", () => {
     interface InputProps {
@@ -3728,18 +3636,20 @@ describe("repository pair in a project with remotes", () => {
     expect(fakes.update.mock.calls).toEqual([pairWrite("release/next", 5, "r-another")]);
   });
 
-  it("shows the row disabled with a retry when the first setup read fails and the project summary is no-url", async () => {
+  it("reads the first setup again on a press, with no project repository URL either", async () => {
     projectSummary = "no-url";
     serveRepository(convertedSetup);
     repo.cached = undefined;
     repo.failed = true;
     const ui = pairUi();
     await ui.settle();
-    expect(ui.branch()).toMatchObject({ disabled: true });
-    expect(ui.pick("task-setup-base-branch-unverified")).toBeDefined();
+    expect(ui.branch()).toMatchObject({ disabled: false, held: true });
+    expect(ui.unverified()).toBe(`${REPOSITORY_UNVERIFIED}. Press to check again.`);
     repo.failed = false;
-    await serveSetup();
+    ui.press();
     await ui.settle();
+    expect(fakes.update).not.toHaveBeenCalled();
+    expect(ui.unverified()).toBeNull();
     expect(ui.pair()).toMatchObject({ value: { remoteId: "r-origin", branch: "main" } });
   });
 
