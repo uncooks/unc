@@ -16,6 +16,7 @@ import {
   script,
 } from "./helpers/agent-script";
 import {
+  expectConversationDeleted,
   expectRemovedPaths,
   runDormancyPass,
   sendBehavioralChat,
@@ -485,7 +486,8 @@ test("DORM-04 Retained web conversation", async ({ page }, testInfo) => {
         await fixture.restartRuntime();
         await settleAgentDataRemovals(fixture);
         await settleTaskEffects(fixture, ["task_data_purge"]);
-        await expectRemovedPaths([...scratch, conversation]);
+        await expectRemovedPaths(scratch);
+        await expectConversationDeleted(conversation);
         expect((await agent()).sessionId).toBeNull();
         expect(await count(REVIEW)).toBe(2);
         await expectOneIdleReminder();
