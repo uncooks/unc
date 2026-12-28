@@ -5,6 +5,7 @@ import { ProjectRepositoryMismatchError } from "@/server/git/errors";
 import { withExternalEffect, effectExternalFailure } from "@/server/task-state/effects/external";
 import { authorizesPrArtifactRepository } from "./pr-artifact-repository";
 import { and, eq, inArray, lte, or } from "drizzle-orm";
+import { ulid } from "ulid";
 import { z } from "zod";
 import type { ForgeSource } from "@/server/git/source-authority";
 import type { AppDb } from "@/server/db/client";
@@ -18,6 +19,7 @@ import {
 import { productionTaskEntityMutationBoundary } from "./user-signals";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { dbNow } from "@/server/db/sql-clock";
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import type { Tx } from "@/server/task-state/tx";
 import {
   armOriginKeyEffects,
@@ -61,6 +63,7 @@ export interface MergeabilityRepository {
   forgeRepoId: string;
 }
 
+/** Returns the episode fields to store. Joining a live probe keeps its queue time. */
 export async function armMergeabilityProbe(
   tx: Tx,
   project: MergeabilityRepository,
@@ -68,21 +71,19 @@ export async function armMergeabilityProbe(
   episode: MergeabilityEpisode,
   targetBranch: string,
   parentEffectId?: string,
-): Promise<string> {
+): Promise<{ probeId: string; observation?: string; probedAt?: string }> {
+  let { observation } = episode;
   if (episode.probeId) {
-    const [pending] = await tx
-      .select()
-      .from(taskEffects)
-      .where(
-        and(eq(taskEffects.id, episode.probeId), inArray(taskEffects.state, ["pending", "leased"])),
-      );
+    const [probe] = await tx.select().from(taskEffects).where(eq(taskEffects.id, episode.probeId));
     if (
-      pending &&
+      (probe?.state === "pending" || probe?.state === "leased") &&
       (parentEffectId === undefined ||
-        EFFECT_INTENT_SPECS.repository_mergeability_probe.payloadSchema.parse(pending.payload)
+        EFFECT_INTENT_SPECS.repository_mergeability_probe.payloadSchema.parse(probe.payload)
           .parentEffectId === parentEffectId)
     )
-      return pending.id;
+      return { probeId: probe.id };
+    // The origin key would return the finished probe, whose verdict can predate a target push.
+    if (probe?.state === "succeeded") observation = ulid();
   }
   const coordinator = await getCoordinatorAgentForTask(tx, artifact.taskId);
   const state = await readTaskLifecycleState(tx, artifact.taskId);
@@ -97,7 +98,7 @@ export async function armMergeabilityProbe(
   }
   const originKey = stableTaskEffectOriginKey(
     "repository_mergeability_probe",
-    `${artifact.id}:${episode.generation}:${episode.observation}:${parentEffectId ?? "notice"}`,
+    `${artifact.id}:${episode.generation}:${observation}:${parentEffectId ?? "notice"}`,
   );
   const rows = await armOriginKeyEffects(
     tx,
@@ -110,7 +111,7 @@ export async function armMergeabilityProbe(
           projectId: project.id,
           artifactId: artifact.id,
           generation: episode.generation,
-          observation: episode.observation,
+          observation,
           repoUrl: project.repoUrl,
           provider: project.gitProvider,
           repoId: project.forgeRepoId,
@@ -128,7 +129,7 @@ export async function armMergeabilityProbe(
   if (!effect) throw new Error("Mergeability probe not armed");
   if (effect.state === "dead")
     await rearmEffect(tx, effect.id, { reset: true, predicate: eq(taskEffects.state, "dead") });
-  return effect.id;
+  return { probeId: effect.id, observation, probedAt: (await dueWorkTime(tx)).toISOString() };
 }
 
 const MERGEABILITY_INSPECT_TIMEOUT_MS = 10_000;

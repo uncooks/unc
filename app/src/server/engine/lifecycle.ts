@@ -293,6 +293,7 @@ import { runningResultValidationRoundId } from "@/server/engine/result-validatio
 import { resultAssessmentSafetyBlocker } from "@/server/engine/results/assessment-safety";
 import {
   RuntimeOfflineError,
+  RuntimePlacementRefusedError,
   assertRuntimeLive,
   isRuntimeEligibleForTask,
   isRuntimeOfflineError,
@@ -5375,7 +5376,9 @@ export async function respawnAgent(
         .where(eq(runtimes.id, validationReservation.runtimeId))
         .limit(1);
       if (!reservedRuntime || !(await isRuntimeEligibleForTask(db, reservedRuntime.id, task.id))) {
-        throw new McpToolError("reserved validation runtime is unavailable for this task");
+        throw new RuntimePlacementRefusedError(
+          "reserved validation runtime is unavailable for this task",
+        );
       }
       assertRuntimeLive(reservedRuntime);
       if (
@@ -5389,7 +5392,8 @@ export async function respawnAgent(
       // Advisory pinned placement is read with the task. Dispatch still takes
       // fresh runtime/membership locks and the exact socket/session fence.
       const pinned = snapshot.pinnedRuntime;
-      if (!snapshot.pinnedEligible) throw new McpToolError("Pinned runtime cannot start this task");
+      if (!snapshot.pinnedEligible)
+        throw new RuntimePlacementRefusedError("Pinned runtime cannot start this task");
       if (!snapshot.pinnedConnected)
         throw new RuntimeOfflineError(
           `Task is pinned to runtime "${pinned.name}" which is currently disconnected`,

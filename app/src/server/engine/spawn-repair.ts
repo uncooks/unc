@@ -4,7 +4,11 @@ import { bestEffortInSavepoint } from "@/server/db/best-effort-savepoint";
 import { TaskRepositoryUnavailable } from "@/server/git/task-repository";
 import { agentBranchName } from "@/server/engine/branch-names";
 import { rearmCatalogRefusedFirstStart } from "@/server/task-state/effects/first-start-finalization";
-import { AUTO_START_MAX, clearAutoStartCharges } from "@/server/engine/auto-start-budget";
+import {
+  AUTO_START_MAX,
+  chargeUnsentStart,
+  clearAutoStartCharges,
+} from "@/server/engine/auto-start-budget";
 import { releaseDeadTaskResumeLaunchInTransaction } from "@/server/engine/task-pause-terminal";
 import {
   lockLifecycleTaskPrefix,
@@ -2723,6 +2727,8 @@ export async function recoverAgentSpawn(
  * child CAS, null-PID compensation, and replacement request share one commit.
  * A spawn failure marker (a repository without a usable connection) waits for
  * the user: the agent keeps the marker and no replacement request is armed.
+ * `startFailed` counts an unsent automatic start; the one that uses up the
+ * limit stops the agent instead of arming a replacement.
  */
 export async function settleRequestSpawnChildFailure(
   db: AppDb,
@@ -2732,9 +2738,11 @@ export async function settleRequestSpawnChildFailure(
     error: string;
     reason?: "auto_start_cap" | "spawn_fenced";
     marker?: SpawnFailureMarker | null;
+    startFailed?: true;
   },
 ): Promise<"applied" | "lost_lease" | "settled_from_evidence"> {
   const marker = input.marker ?? null;
+  let reason = input.reason;
   let markerEvent: Awaited<ReturnType<typeof insertSpawnFailureMarkerEvent>>;
   let fenceEvents: Awaited<ReturnType<typeof fenceRestartLoopInTransaction>> = [];
   const runtimeId = input.effect.runtimeId;
@@ -2789,7 +2797,7 @@ export async function settleRequestSpawnChildFailure(
         .where(eq(taskStates.taskId, input.effect.taskId))
         .for("update")
         .limit(1);
-      const [snapshot] = await tx
+      let [snapshot] = await tx
         .select()
         .from(agents)
         .where(and(eq(agents.id, agentId), eq(agents.taskId, input.effect.taskId)))
@@ -2824,9 +2832,7 @@ export async function settleRequestSpawnChildFailure(
             leaseToken: null,
             leaseExpiresAt: null,
             lastError:
-              input.reason === "auto_start_cap"
-                ? `AutoRespawnRefused: ${input.error}`
-                : input.error,
+              reason === "auto_start_cap" ? `AutoRespawnRefused: ${input.error}` : input.error,
             updatedAt: dbNow(),
           })
           .where(exactEffect)
@@ -2905,18 +2911,30 @@ export async function settleRequestSpawnChildFailure(
         !Array.isArray(reconnectParent.payload) &&
         "purpose" in reconnectParent.payload &&
         reconnectParent.payload.purpose === "runtime_reconnect";
+      const shouldCompensate =
+        taskState.phase !== "closed" && !isSpawnFailureFence(snapshot.errorType);
+      if (input.startFailed && shouldCompensate && marker === null && reason === undefined) {
+        const lease = await lockActiveEffectLeaseForCommit(tx, {
+          id: input.effect.id,
+          leaseToken: input.leaseToken,
+        });
+        if (lease.outcome !== "applied") throw new SpawnRequestLeaseLostError();
+        const charge = await chargeUnsentStart(tx, { agent: snapshot, effect: lease.effect });
+        if (charge.kind === "exhausted") {
+          snapshot = charge.agent;
+          reason = "auto_start_cap";
+        }
+      }
       const shouldRecover =
         marker === null &&
-        input.reason === undefined &&
+        reason === undefined &&
         !isSpawnFailureFence(snapshot.errorType) &&
         (waiting.length > 0 || reconnectRecovery) &&
         taskState.phase !== "closed" &&
         // Dormant recovery belongs to the conversational wake; an active
         // assessment can hand a failed start back to ordinary delivery.
         !(taskState.phase === "assess" && taskState.assessMode === "dormant");
-      const shouldCompensate =
-        taskState.phase !== "closed" && !isSpawnFailureFence(snapshot.errorType);
-      if (input.reason !== undefined) {
+      if (reason !== undefined) {
         const lease = await lockActiveEffectLeaseForCommit(tx, {
           id: input.effect.id,
           leaseToken: input.leaseToken,
@@ -2924,7 +2942,7 @@ export async function settleRequestSpawnChildFailure(
         if (lease.outcome !== "applied") throw new SpawnRequestLeaseLostError();
         if (
           shouldCompensate &&
-          (input.reason === "spawn_fenced" || snapshot.autoStartCount < AUTO_START_MAX)
+          (reason === "spawn_fenced" || snapshot.autoStartCount < AUTO_START_MAX)
         ) {
           const rearmed = await rearmEffect(tx, input.effect.id, {
             reset: true,
@@ -2936,8 +2954,8 @@ export async function settleRequestSpawnChildFailure(
         }
       }
       await markDead();
-      if (input.reason !== undefined) {
-        if (input.reason === "auto_start_cap" && shouldCompensate) {
+      if (reason !== undefined) {
+        if (reason === "auto_start_cap" && shouldCompensate) {
           fenceEvents = await fenceRestartLoopInTransaction(tx, {
             agent: snapshot,
             limit: "auto_start_cap",

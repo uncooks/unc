@@ -13,12 +13,30 @@ const episodeSchema = z.object({
   checkingObserved: z.boolean(),
   observation: z.string(),
   probeId: z.string().optional(),
+  /** Database time the latest Git probe was queued; a push to the target branch removes it. */
+  probedAt: z.iso.datetime().optional(),
   verifiedConflict: z.boolean().optional(),
 });
 export type MergeabilityEpisode = z.infer<typeof episodeSchema>;
 export function mergeabilityEpisode(data: ArtifactRefData): MergeabilityEpisode | null {
   const result = episodeSchema.safeParse(data.mergeabilityEpisode);
   return result.success ? result.data : null;
+}
+/** A forge that keeps repeating its answer asks Git again only this often. */
+export const MERGEABILITY_PROBE_INTERVAL_MS = 15 * 60_000;
+export function recentlyProbed(episode: MergeabilityEpisode, now: Date): boolean {
+  return (
+    episode.probedAt !== undefined &&
+    now.getTime() - Date.parse(episode.probedAt) < MERGEABILITY_PROBE_INTERVAL_MS
+  );
+}
+/** A target push can change the verdict, so the next read may probe again. */
+export function withoutProbeLimit(data: ArtifactRefData): ArtifactRefData | null {
+  const episode = mergeabilityEpisode(data);
+  if (!episode?.probedAt) return null;
+  const next = { ...episode };
+  delete next.probedAt;
+  return { ...data, mergeabilityEpisode: next };
 }
 export function sameHead(a: JsonValue | undefined, b: JsonValue | undefined): boolean {
   return typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();

@@ -2608,6 +2608,8 @@ const DOMAIN_REFUSAL_ERRORS = new Map([
   ["@/server/db/normal-work-authority", new Set(["ProjectDeletionStartedError"])],
   // Coverage fences compare a successful read against the caller's witness.
   ["@/server/git/coverage-changed-error", new Set(["CoverageChangedError"])],
+  // Ingress compares the observed installation binding after successful reads.
+  ["@/server/git/github-app/installation-binding", new Set(["InstallationBindingChangedError"])],
   // Admission compares the key, owner, and generation from successful SQL.
   ["@/server/external-failure/types", new Set(["ExternalAdmissionSupersededError"])],
   // Routing refusals carry an eligibility decision.

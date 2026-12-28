@@ -37,8 +37,21 @@ export function sameBinding(a: InstallationBinding | null, b: InstallationBindin
   );
 }
 
-export async function lockIngressBinding(tx: Tx, id: string, routed = false) {
-  const original = await currentBinding(tx, id);
+export class InstallationBindingChangedError extends Error {
+  constructor() {
+    super("Installation binding changed");
+    this.name = "InstallationBindingChangedError";
+  }
+}
+
+/** `expected` carries the binding an earlier attempt observed, null for an unbound installation. */
+export async function lockIngressBinding(
+  tx: Tx,
+  id: string,
+  routed = false,
+  expected?: InstallationBinding | null,
+) {
+  const original = expected === undefined ? await currentBinding(tx, id) : expected;
   if (original) {
     if (routed) await lockProjectCoverage(tx, original.accountId, []);
     else {
@@ -54,7 +67,7 @@ export async function lockIngressBinding(tx: Tx, id: string, routed = false) {
     await tx.execute(sql`select ${installationLockSql(Number(id))}`);
   }
   if (!sameBinding(original, await currentBinding(tx, id)))
-    throw Error("Installation binding changed");
+    throw new InstallationBindingChangedError();
   return original;
 }
 

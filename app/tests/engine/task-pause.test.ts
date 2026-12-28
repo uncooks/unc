@@ -63,8 +63,19 @@ import {
 } from "@/server/task-state/pause-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
+import {
+  FIXTURE_GIT_ROUTE,
+  mockFixtureGitProbe,
+  removeUnverifiedCheckout,
+  seedVerifiedGitCoordinator,
+} from "../helpers/verified-git-execution";
+import * as commands from "@/server/runtime/commands";
+import { dispatchRuntimeSpawnEffectById } from "@/server/task-state/effects/runtime-spawn";
+import { sweepOwnerlessPendingInputs } from "@/server/engine/pending-input-outbox";
 import { newWireCommandId } from "@/server/runtime/command-id";
+import { AUTO_START_MAX } from "@/server/engine/auto-start-budget";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import {
   runtimeCommittedAgentIdsSql,
@@ -72,6 +83,7 @@ import {
 } from "@/server/task-state/runtime-occupancy-sql";
 import { browserCommandContext } from "@/server/task-state/browser-command-context";
 
+vi.mock("@/server/runtime/commands", { spy: true });
 vi.mock("@/server/task-state/effects/dispatcher", () => ({
   runEffectSweep: vi.fn(() =>
     Promise.resolve({
@@ -124,6 +136,22 @@ async function makeDormant(f: Awaited<ReturnType<typeof setup>>) {
       payload: { type: "TaskBecameDormant", cycle: state.cycle, phase: "execute" },
     }),
   );
+}
+
+/** Pause and resume a running coordinator up to its replacement start. */
+async function resumeLaunch(f: Awaited<ReturnType<typeof setup>>) {
+  await pauseTaskExecution(f.db, { taskId: f.taskId, userId: f.userId, commandId: "pause" });
+  const ownerId = await proveStop(f.db, f.coordinator.id);
+  await resumeTaskExecution(f.db, { taskId: f.taskId, userId: f.userId, commandId: "resume" });
+  expect(await reconcileAdmittedTaskResumeOwner(f.db, ownerId)).toEqual({ outcome: "succeeded" });
+  const launches = () =>
+    f.db
+      .select()
+      .from(taskEffects)
+      .where(and(eq(taskEffects.taskId, f.taskId), eq(taskEffects.effectKind, "runtime_spawn")));
+  const [launch] = await launches();
+  if (!launch) throw new Error("Resume created no start");
+  return { launch, launches };
 }
 
 describe("execution pause command ownership", () => {
@@ -264,6 +292,94 @@ describe("execution pause command ownership", () => {
       expect(after.turnIncarnationId).not.toEqual(stopped.turnIncarnationId);
     },
   );
+
+  it.each(["the task's repository", "another repository"] as const)(
+    "resumes an agent whose unverified checkout was removed only with proof: %s",
+    async (saved) => {
+      const f = await setup();
+      const id = f.coordinator.id;
+      const matches = saved === "the task's repository";
+      await seedVerifiedGitCoordinator(f.db, f);
+      await mockFixtureGitProbe();
+      await connectTestRuntime(f.db, f.runtimeId);
+      const send = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(
+        acceptRuntimeCommand,
+      );
+      await removeUnverifiedCheckout(f.db, {
+        agentId: id,
+        projectId: f.projectId,
+        sessionId: "saved-session",
+        ...(matches ? {} : { repoUrl: "https://github.com/o/other" }),
+      });
+      const { launch, launches } = await resumeLaunch(f);
+      await dispatchRuntimeSpawnEffectById(f.db, launch.id);
+      const starts = send.mock.calls
+        .map(([, command]) => command)
+        .filter((command) => command.type === "SpawnAgent");
+      if (matches) {
+        expect(starts).toMatchObject([
+          { sessionId: "saved-session", gitConfig: { repoUrl: FIXTURE_GIT_ROUTE.repoUrl } },
+        ]);
+        expect(await readPauseAgent(f.db, id)).toMatchObject({
+          errorType: null,
+          executionRepo: { verifiedOwner: FIXTURE_GIT_ROUTE.verifiedOwner },
+        });
+        return;
+      }
+      await sweepOwnerlessPendingInputs(f.db, { runtimeId: f.runtimeId });
+      expect(starts).toEqual([]);
+      expect(await readPauseAgent(f.db, id)).toMatchObject({
+        state: "errored",
+        errorType: "spawn_failed",
+        lastErrorMessage: "The agent cannot start: its repository could not be verified",
+        sessionId: "saved-session",
+      });
+      expect(await launches()).toMatchObject([{ id: launch.id, state: "dead" }]);
+      expect(
+        await f.db
+          .select()
+          .from(taskEffects)
+          .where(
+            and(
+              eq(taskEffects.taskId, f.taskId),
+              eq(taskEffects.effectKind, "agent_spawn_request"),
+            ),
+          ),
+      ).toEqual([]);
+      expect(
+        await f.db
+          .select()
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.targetAgentId, id)),
+      ).toMatchObject([{ payload: RESUME_CONTINUE_NUDGE, dispatchClaimedAt: null }]);
+    },
+  );
+
+  it.each([
+    { used: 0, count: 1, errorType: null },
+    { used: AUTO_START_MAX - 1, count: AUTO_START_MAX, errorType: "restart_loop" },
+  ])("counts a Resume that fails before the send: $used used", async ({ used, ...expected }) => {
+    const f = await setup();
+    await seedVerifiedGitCoordinator(f.db, f);
+    await mockFixtureGitProbe();
+    await connectTestRuntime(f.db, f.runtimeId);
+    const send = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(
+      acceptRuntimeCommand,
+    );
+    const { launch, launches } = await resumeLaunch(f);
+    await f.db.update(agents).set({ autoStartCount: used }).where(eq(agents.id, f.coordinator.id));
+    await f.db.update(runtimes).set({ availableAdapters: [] }).where(eq(runtimes.id, f.runtimeId));
+
+    expect(await dispatchRuntimeSpawnEffectById(f.db, launch.id)).toBe("compensated");
+
+    expect(send).not.toHaveBeenCalled();
+    expect(await launches()).toMatchObject([{ id: launch.id, state: "dead" }]);
+    expect(await readPauseAgent(f.db, f.coordinator.id)).toMatchObject({
+      state: "errored",
+      autoStartCount: expected.count,
+      errorType: expected.errorType,
+    });
+  });
 
   it("preserves the paused predecessor through Plan approval and resumes with owned Continue plus the approval notice", async () => {
     const f = await setup(false, true, "planning");

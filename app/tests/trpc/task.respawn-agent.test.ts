@@ -11,6 +11,7 @@ import { RuntimeGitProvider } from "@/server/git/provider";
 import {
   fixtureGitProbe,
   FIXTURE_GIT_ROUTE,
+  removeUnverifiedCheckout,
   verifiedGitExecution,
 } from "../helpers/verified-git-execution";
 import { installTestCodeTarget } from "../helpers/code-target";
@@ -436,6 +437,39 @@ async function acknowledgeInvalidation(db: TestDb, runtimeId: string, agentId: n
   await settleAgentDataRemoval(db, row, { done: true });
 }
 
+/** Report the started process as spawned and idle, then deliver its queued inputs. */
+async function reportReadyProcess(
+  db: TestDb,
+  input: { runtimeId: string; agentId: number; checkedOutHeadSha?: string },
+) {
+  const { runtimeId, agentId, ...spawned } = input;
+  const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+  const { executionGeneration, turnIncarnationId } = must(agent, "started agent");
+  const authority = must(authorityForRuntime(runtimeId), "test authority missing");
+  await setRuntimeStateStream(db, runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
+  for (const event of [
+    { type: "AgentSpawned" as const, pid: 5151, ...spawned },
+    { type: "AgentStateChanged" as const, state: { newState: "idle" as const } },
+  ]) {
+    await handleRuntimeSignal(
+      identifiedRuntimeSignal({
+        ...event,
+        agentId: String(agentId),
+        executionGeneration,
+        spawnIncarnationId: must(turnIncarnationId, "started incarnation"),
+      }),
+      testSignalContext({
+        runtimeId,
+        connectionId: authority.connectionId,
+        sessionAuthority: authority,
+        signalId: crypto.randomUUID(),
+      }),
+    );
+    await flushBackgroundWork();
+  }
+  await dispatchPendingInputsForAgent(db, agentId);
+}
+
 async function setupUnverifiedRestart(db: TestDb, stored: "missing" | "mismatch") {
   const { caller, accountId } = await adminCaller(db);
   const { project, role, task, remote } = await setupVerifiedProject(db, caller, accountId);
@@ -709,36 +743,13 @@ describe("task.respawnAgent", () => {
               : {}),
           },
         ]);
-        const [replacement] = await db.select().from(agents).where(eq(agents.id, f.agent.id));
-        const incarnation = must(replacement?.turnIncarnationId, "replacement incarnation");
-        await setRuntimeStateStream(db, f.runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
-        for (const event of [
-          {
-            type: "AgentSpawned" as const,
-            pid: 5151,
-            ...(f.codeTargetLaunch?.mode === "initial"
-              ? { checkedOutHeadSha: f.codeTargetLaunch.expectedRemoteHeadSha }
-              : {}),
-          },
-          { type: "AgentStateChanged" as const, state: { newState: "idle" as const } },
-        ]) {
-          await handleRuntimeSignal(
-            identifiedRuntimeSignal({
-              ...event,
-              agentId: String(f.agent.id),
-              executionGeneration: must(replacement, "replacement agent").executionGeneration,
-              spawnIncarnationId: incarnation,
-            }),
-            testSignalContext({
-              runtimeId: f.runtimeId,
-              connectionId: f.authority.connectionId,
-              sessionAuthority: f.authority,
-              signalId: crypto.randomUUID(),
-            }),
-          );
-          await flushBackgroundWork();
-        }
-        await dispatchPendingInputsForAgent(db, f.agent.id);
+        await reportReadyProcess(db, {
+          runtimeId: f.runtimeId,
+          agentId: f.agent.id,
+          ...(f.codeTargetLaunch?.mode === "initial"
+            ? { checkedOutHeadSha: f.codeTargetLaunch.expectedRemoteHeadSha }
+            : {}),
+        });
         expect(
           f.writes
             .filter((write) => write.type === "SendInput")
@@ -1582,29 +1593,7 @@ describe("task.respawnAgent", () => {
       expect(pending).toMatchObject([{ kind: "user_chat" }]);
       expect(pending[0]?.payload).toContain(text);
 
-      const authority = must(authorityForRuntime(runtimeId), "test authority missing");
-      await setRuntimeStateStream(db, runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
-      for (const event of [
-        { type: "AgentSpawned" as const, pid: 5151 },
-        { type: "AgentStateChanged" as const, state: { newState: "idle" as const } },
-      ]) {
-        await handleRuntimeSignal(
-          identifiedRuntimeSignal({
-            ...event,
-            agentId: String(agent.id),
-            executionGeneration: replacement?.executionGeneration,
-            spawnIncarnationId: incarnation,
-          }),
-          testSignalContext({
-            runtimeId,
-            connectionId: authority.connectionId,
-            sessionAuthority: authority,
-            signalId: crypto.randomUUID(),
-          }),
-        );
-        await flushBackgroundWork();
-      }
-      await dispatchPendingInputsForAgent(db, agent.id);
+      await reportReadyProcess(db, { runtimeId, agentId: agent.id });
       const deliveries = writes.filter((command) => command.type === "SendInput");
       expect(deliveries).toMatchObject([{ expectedSpawnIncarnationId: incarnation }]);
       expect(deliveries[0]?.text).toContain(text);
@@ -2116,6 +2105,96 @@ describe("task.respawnAgent", () => {
         expect(command?.type === "SpawnAgent" && command.sessionId).toBeUndefined();
         await expect(f.start()).resolves.toMatchObject({ commandOutcome: { replayed: true } });
         expect(sendRuntimeCommand).toHaveBeenCalledOnce();
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each([
+    ["the task's repository", null],
+    ["the task's repository with a pending request", "agent_spawn_request"],
+    ["the task's repository with a pending spawn", "runtime_spawn"],
+    ["another repository", null],
+  ] as const)(
+    "starts an agent whose unverified checkout was removed: %s",
+    async (saved, pendingStart) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const f = await setupUnverifiedRestart(db, "missing");
+        const matches = saved !== "another repository";
+        await removeUnverifiedCheckout(db, {
+          agentId: f.agent.id,
+          projectId: f.remote.projectId,
+          sessionId: "old-session",
+          ...(matches ? {} : { repoUrl: "https://github.com/o/replaced" }),
+        });
+        const starts = (kind: "agent_spawn_request" | "runtime_spawn") =>
+          db
+            .select()
+            .from(taskEffects)
+            .where(and(eq(taskEffects.taskId, f.taskId), eq(taskEffects.effectKind, kind)));
+        if (pendingStart) {
+          await db.insert(pendingAgentInputs).values({
+            id: ulid(),
+            taskId: f.taskId,
+            targetAgentId: f.agent.id,
+            kind: "review_notice",
+            payload: "Continue the task.",
+          });
+          await armAgentSpawnRepairInTransaction(db, {
+            taskId: f.taskId,
+            agentId: f.agent.id,
+            executionGeneration: f.agent.executionGeneration,
+          });
+        }
+        if (pendingStart === "runtime_spawn")
+          await runEffectSweep(db, { kinds: ["agent_spawn_request"], limit: 1 });
+        const pending = pendingStart ? await starts(pendingStart) : [];
+        expect(pending).toMatchObject(
+          pendingStart ? [{ state: "pending", dispatchedAt: null }] : [],
+        );
+        expect(sendRuntimeCommand).not.toHaveBeenCalled();
+        if (!matches) {
+          await expect(f.start()).rejects.toMatchObject({
+            code: "BAD_REQUEST",
+            message: "Agent data removal is pending; try again",
+          });
+          expect(await f.current()).toMatchObject({ errorType: "execution_repo_invalidated" });
+          expect(await f.removals()).toHaveLength(1);
+          expect(sendRuntimeCommand).not.toHaveBeenCalled();
+          return;
+        }
+        await expect(f.start()).resolves.toMatchObject({ ok: true });
+        await flushBackgroundWork();
+        expect(await f.removals()).toEqual([]);
+        expect(await f.current()).toMatchObject({
+          errorType: null,
+          sessionId: "old-session",
+          executionRepo: { verifiedOwner: FIXTURE_GIT_ROUTE.verifiedOwner },
+        });
+        expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, body]) => body)).toMatchObject([
+          {
+            type: "SpawnAgent",
+            sessionId: "old-session",
+            gitConfig: { repoUrl: FIXTURE_GIT_ROUTE.repoUrl },
+          },
+        ]);
+        const children = await starts("runtime_spawn");
+        expect(children).toMatchObject([{ attemptState: "dispatched" }]);
+        if (pendingStart === "runtime_spawn")
+          expect(children[0]).toMatchObject({
+            id: pending[0]?.id,
+            spawnIncarnationId: pending[0]?.spawnIncarnationId,
+            payload: { restartBudget: "manual_reset" },
+          });
+        await reportReadyProcess(db, { runtimeId: f.runtimeId, agentId: f.agent.id });
+        const delivered = vi
+          .mocked(sendRuntimeCommand)
+          .mock.calls.flatMap(([, body]) => (body.type === "SendInput" ? [body.text] : []));
+        expect(delivered).toEqual(
+          pendingStart ? [expect.stringContaining("Continue the task.")] : [],
+        );
       } finally {
         await destroyTestDatabase(pglite);
       }

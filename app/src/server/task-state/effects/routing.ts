@@ -213,6 +213,8 @@ export type EffectHandlerResult =
       chatFailure?: ChatFailureNotice;
       reason?: "auto_start_cap" | "spawn_fenced";
       autoStartCount?: number;
+      /** The start itself failed; its settlement counts it unless it was sent. */
+      startFailed?: true;
       /** A spawn preparation failure that waits for the user. */
       marker?: SpawnFailureMarker | null;
       /** In-process diagnostic; only its safe message is persisted in the spawn result. */
@@ -625,6 +627,7 @@ async function handleDbRepair(
         error: "conversation revive repair has an invalid agent",
       };
     }
+    if (effect.leaseToken === null) return { outcome: "lost_lease" };
     try {
       const [routing] = await context.db
         .select({ runtimeId: effectRoutingSql("db_repair") })
@@ -636,6 +639,7 @@ async function handleDbRepair(
         targetAgentId,
         repairKey,
         routingRuntimeId: routing?.runtimeId ?? undefined,
+        lease: { id: effect.id, leaseToken: effect.leaseToken },
       });
       switch (revived) {
         case "retryable_not_started":
