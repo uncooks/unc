@@ -298,6 +298,15 @@ function LoopEditorForm({
   const providerTypes = (
     catalog.providers.find((p) => p.id === state.provider)?.types ?? []
   ).filter((type) => state.action === "create" || type.followUpSupported);
+  const authorityKind = types[0]?.authorityKind ?? providerTypes[0]?.authorityKind ?? "";
+  const hasConnections = providerTypes.some(
+    (type) => type.authorityKind === authorityKind && type.hasConnections,
+  );
+  const connections = trpc.loop.listConnections.useQuery(
+    { projectId, authorityKind },
+    { enabled: hasConnections },
+  );
+  const connectionOptions = loopConnectionOptions(state.provider, connections.data ?? []);
   // Why the selected event is wrong or unavailable; an option's own label says
   // the same of the others.
   const selectedEventHint =
@@ -312,15 +321,6 @@ function LoopEditorForm({
         ];
       }),
     ].join(" ") || null;
-  const authorityKind = types[0]?.authorityKind ?? providerTypes[0]?.authorityKind ?? "";
-  const hasConnections = providerTypes.some(
-    (type) => type.authorityKind === authorityKind && type.hasConnections,
-  );
-  const connections = trpc.loop.listConnections.useQuery(
-    { projectId, authorityKind },
-    { enabled: hasConnections },
-  );
-  const connectionOptions = loopConnectionOptions(state.provider, connections.data ?? []);
   const connectionKinds = [
     ...new Set(
       catalog.providers.flatMap((p) =>
