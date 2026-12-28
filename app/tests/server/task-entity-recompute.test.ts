@@ -56,6 +56,8 @@ import {
   readLifecycleOwnerIds,
   readLifecycleOwnerIdsBatch,
 } from "@/server/engine/task-owner-state";
+import { agentExecutionStatusSql } from "@/server/task-state/agent-execution-status";
+import { agentSlotWaitingSql } from "@/server/task-state/agent-slot-wait";
 import { registerTaskCardUpsert } from "@/server/task-state/card-cursor";
 import { resolveTaskCard } from "@/server/engine/task-views";
 import {
@@ -570,6 +572,113 @@ describe("task recompute derivation contracts", () => {
         expect(resumed?.entity.agentWorking).toBe(true);
         expect(resumed?.entity.agentSlotWaiting).toBe(true);
       });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("agrees with the status function on slot waiting for every owner row shape", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const fixture = await scaffoldTask(db, { taskStatus: "running" });
+      const { taskId } = fixture;
+      const { runtimeId } = await createTestRuntime(db, { accountId: fixture.accountId });
+      const shapes = [null, 4242].flatMap((pid) =>
+        [null, runtimeId].flatMap((ownerRuntimeId) =>
+          [null, "current"].flatMap((incarnation) =>
+            [null, "current", "earlier"].flatMap((terminal) =>
+              [null, new Date()].flatMap((stoppedAt) =>
+                (["start", "fork"] as const).map((evidence) => ({
+                  evidence,
+                  agent: {
+                    pid,
+                    runtimeId: ownerRuntimeId,
+                    turnIncarnationId: incarnation,
+                    runtimeSpawnTerminalIncarnationId: terminal,
+                    intentionalStopAt: stoppedAt,
+                  },
+                })),
+              ),
+            ),
+          ),
+        ),
+      );
+      const rows = await db
+        .insert(agents)
+        .values(
+          shapes.map(({ agent }, index) => ({
+            taskId,
+            roleId: fixture.coordinatorRoleId,
+            state: "unknown" as const,
+            agentConfig: { type: "claude" as const, model: "sonnet" },
+            worktreePath: "/w",
+            branchName: "b",
+            wireName: `shape-${String(index)}`,
+            ...agent,
+          })),
+        )
+        .returning({ id: agents.id, wireName: agents.wireName });
+      const owners = rows.map((row) => {
+        const shape = shapes[Number(row.wireName.slice("shape-".length))];
+        if (!shape) throw new Error(`no shape for ${row.wireName}`);
+        return { ...shape, id: row.id };
+      });
+      await db.insert(taskEffects).values(
+        owners
+          .filter(({ evidence }) => evidence === "start")
+          .map(({ id, agent }) => ({
+            id: ulid(),
+            taskId,
+            effectKind: "runtime_spawn" as const,
+            target: String(id),
+            state: "pending" as const,
+            originCycle: 1,
+            runtimeId,
+            agentId: String(id),
+            executionGeneration: 0,
+            spawnIncarnationId: agent.turnIncarnationId,
+            capacityWaitingSince: new Date(),
+          })),
+      );
+      await db.insert(forkSpawnAttempts).values(
+        owners
+          .filter(({ evidence }) => evidence === "fork")
+          .map(({ id }) => {
+            const attemptId = crypto.randomUUID();
+            return {
+              attemptId,
+              rootAttemptId: attemptId,
+              runtimeCommandId: attemptId,
+              taskId,
+              runtimeId,
+              agentId: id,
+              generation: 0,
+              incarnation: "current",
+              sourceAgentId: fixture.coordinator.id,
+              sourceSessionId: "capture-source",
+              repoExpiries: [],
+              state: "waiting_slot" as const,
+            };
+          }),
+      );
+      const read = await db
+        .select({
+          id: agents.id,
+          projected: agentSlotWaitingSql(),
+          status: agentExecutionStatusSql(sql`${agents.id}`),
+        })
+        .from(agents)
+        .where(eq(agents.taskId, taskId));
+      for (const row of read)
+        expect(row.projected, JSON.stringify(owners.find(({ id }) => id === row.id))).toBe(
+          row.status === "slot_waiting",
+        );
+      const waiting = new Set(read.filter((row) => row.projected).map((row) => row.id));
+      const count = (evidence: string) =>
+        owners.filter((owner) => owner.evidence === evidence && waiting.has(owner.id)).length;
+      // Starts: no process, on the runtime, incarnation not ended, either stop value.
+      // Forks: no process, on the runtime, current incarnation, no intentional stop.
+      expect({ start: count("start"), fork: count("fork") }).toEqual({ start: 8, fork: 3 });
     } finally {
       await destroyTestDatabase(pglite);
     }

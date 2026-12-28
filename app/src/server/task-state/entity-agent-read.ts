@@ -79,8 +79,10 @@ export interface TaskEntityAgentReadRows {
 
 /**
  * Query body shared by standalone usage reads and a commit's composed agent snapshot.
- * Each agent's newest frames come from two one-row index reads, so the cost does
- * not follow the length of the task's journal.
+ * Both probes walk one agent's context frames newest first and stop at a match,
+ * so the task's other events cost nothing. `sized` also visits every windowless
+ * frame newer than the last sized one, and an agent with no frame after the
+ * reset walks its earlier frames, as index entries only.
  */
 export function latestContextLengthsSql(taskId: string | SQL) {
   const newestFrame = (columns: SQL, extra: SQL) => sql`
