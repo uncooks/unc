@@ -617,7 +617,7 @@ async function wireUiSocket(ws: WebSocket, req: IncomingMessage, url: URL): Prom
           },
         ]);
       };
-      const { collapsedDropped, horizon, head } = await readUiCatchUpEvents(
+      const { collapsedDropped, horizon, head, version } = await readUiCatchUpEvents(
         db,
         { taskId, after, verbosity, viewerUserId: socketIdentity.userId },
         deliver,
@@ -634,6 +634,7 @@ async function wireUiSocket(ws: WebSocket, req: IncomingMessage, url: URL): Prom
             ...UI_REPLAY_COMPLETE,
             horizon,
             head,
+            version,
             capabilities: uiWireCapabilityNames(capabilities),
             ...(resync ? { resync: true } : {}),
           }),

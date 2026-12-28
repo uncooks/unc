@@ -25,7 +25,19 @@ import type { EventPayloadJson } from "@/server/db/json-types";
 import { setResumeHorizonReaderForTests } from "@/server/ui/catch-up";
 import type { RuntimeSignal } from "@/server/runtime/protocol";
 import { getDb } from "@/server/db/client";
-import { agents, events, members, pendingAgentInputs, roles, runtimes } from "@/server/db/schema";
+import {
+  agents,
+  events,
+  members,
+  pendingAgentInputs,
+  roles,
+  runtimes,
+  tasks,
+} from "@/server/db/schema";
+import {
+  productionTaskEntityMutationBoundary,
+  publishCommittedTaskMutationWithoutPreImage,
+} from "@/server/engine/user-signals";
 import { uiEventWireFromRowOrNull, uiEventWireSchema } from "@/server/ui/event-wire";
 import { latestWorkingActivityFromUiEvents } from "@/lib/working-activity-from-ui-events";
 import { stripSupersededDeltasFromWireEvents } from "@/lib/ui-event-wire-dedupe";
@@ -3595,6 +3607,94 @@ describe("held replay on /ws/ui", () => {
       }
     },
   );
+
+  /** Commits an owner write that advances the task version and publishes its frame. */
+  async function moveTask(taskId: string): Promise<number> {
+    const boundary = productionTaskEntityMutationBoundary(getDb());
+    await boundary.settle(
+      getDb().transaction((tx) =>
+        boundary.mutateInTransaction(tx, taskId, () =>
+          Promise.resolve({ value: null, sources: ["artifacts" as const] }),
+        ),
+      ),
+      [taskId],
+    );
+    const [row] = await getDb()
+      .select({ version: tasks.cardChangeSeq })
+      .from(tasks)
+      .where(eq(tasks.id, taskId));
+    return must(row?.version, "task version");
+  }
+
+  it("states the version of a write before registration, and asks for a resync after a later one", async () => {
+    const { pglite } = await createTestDatabase();
+    const { port, close } = await startUiWsTestServer();
+    try {
+      const fx = await seedCatchUpFixture(port, "marker-version");
+      const first = await moveTask(fx.taskId);
+      const before = await moveTask(fx.taskId);
+      expect(before).toBeGreaterThan(first);
+      const socket = await openSocket(fx);
+      expect(await socket.marker()).toMatchObject({ version: before, resync: false });
+      socket.ws.close();
+
+      let during = 0;
+      setAfterUiReplayReadForTests(async () => {
+        setAfterUiReplayReadForTests(null);
+        during = await moveTask(fx.taskId);
+      });
+      const next = await openSocket(fx);
+      expect(await next.marker()).toMatchObject({ version: before, resync: true });
+      expect(during).toBeGreaterThan(before);
+      next.ws.close();
+    } finally {
+      await close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("asks open pages to read the task again when an artifact change cannot be captured", async () => {
+    const { pglite } = await createTestDatabase();
+    const { port, close } = await startUiWsTestServer();
+    try {
+      const fx = await seedCatchUpFixture(port, "capture-fails");
+      const db = getDb();
+      const socket = await openSocket(fx);
+      await socket.marker();
+      const requests = () =>
+        socket.raw
+          .map((frame) => JSON.parse(frame) as JsonObject)
+          .filter((frame) => frame.type === "TaskEntityChanged");
+      const publish = () =>
+        publishCommittedTaskMutationWithoutPreImage(db, {
+          taskId: fx.taskId,
+          signals: [{ tag: "taskChanged" }],
+          entitySources: ["artifacts", "artifacts.detail"],
+        });
+      const failure = new Error("connection lost");
+      const boundary = productionTaskEntityMutationBoundary(db);
+      // Before any row of the task was read, then after its parents were looked up.
+      const failures = [
+        () => vi.spyOn(db, "transaction").mockRejectedValueOnce(failure),
+        () =>
+          vi.spyOn(boundary, "captureCommittedBatchInTransaction").mockRejectedValueOnce(failure),
+      ];
+      for (const [index, fail] of failures.entries()) {
+        const spy = fail();
+        try {
+          await expect(publish()).rejects.toBe(failure);
+        } finally {
+          spy.mockRestore();
+        }
+        await waitFor(() => requests().length === index + 1);
+        expect(requests()[index]).toEqual({ type: "TaskEntityChanged", taskId: fx.taskId });
+      }
+      socket.ws.close();
+    } finally {
+      await close();
+      await destroyTestDatabase(pglite);
+    }
+  });
 
   it("bounds the drain rounds and fences publications behind the final drain, keeping a held reset ahead of a newer row", async () => {
     const { pglite } = await createTestDatabase();

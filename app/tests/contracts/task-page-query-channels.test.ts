@@ -195,7 +195,10 @@ const QUERY_CHANNELS = {
     "results lazy slice (memory effects)",
   ),
   "memory.concepts": resource("The memory graph owns this query."),
-  "memory.descriptionsBySeqs": resource("Transcript memory chips fetch these descriptions."),
+  "memory.descriptionsBySeqs": live(
+    "projectMemoryChanged",
+    "/ws/user registration refresh on first connect and reconnect",
+  ),
   "memory.embeddingStats": resource("Memory calibration owns this report query."),
   "memory.embeddingStatus": resource("Memory calibration owns this report query."),
   "memory.get": resource("Memory settings fetch this on demand."),
@@ -416,9 +419,20 @@ function inspectSource(sourceText: string, file: string): QueryUse[] {
     file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
   );
   const uses: QueryUse[] = [];
+  /** Names `trpc.useQueries` callbacks give the client they build their queries from. */
+  const builders = new Set<string>();
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) {
-      const key = queryKey(node);
+      const chain = propertyChain(node.expression);
+      const [build] = node.arguments;
+      if (chain.join(".") === "trpc.useQueries" && build && ts.isArrowFunction(build)) {
+        const name = build.parameters[0]?.name.getText(source) ?? "";
+        builders.add(name);
+        ts.forEachChild(node, visit);
+        builders.delete(name);
+        return;
+      }
+      const key = builders.has(chain[0] ?? "") ? chain.slice(1).join(".") : queryKey(node);
       if (key !== undefined) {
         uses.push({
           key,
@@ -482,6 +496,16 @@ describe("task-page query consistency channels", () => {
   it("rejects an unclassified imperative client query in any namespace", () => {
     const uses = inspectSource(
       "const value = await utils.client.arbitrary.unmapped.query({});",
+      "fixture.ts",
+    );
+    expect(unclassified(uses)).toEqual([
+      { key: "arbitrary.unmapped", file: "fixture.ts", line: 1 },
+    ]);
+  });
+
+  it("rejects an unclassified query built for useQueries", () => {
+    const uses = inspectSource(
+      "trpc.useQueries((t) => ids.map((id) => t.arbitrary.unmapped({ id })));",
       "fixture.ts",
     );
     expect(unclassified(uses)).toEqual([

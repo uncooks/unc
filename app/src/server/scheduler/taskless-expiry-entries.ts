@@ -103,6 +103,7 @@ export const REMAINING_TASKLESS_EXPIRY_ENTRIES: readonly TasklessExpiryEntry[] =
     createdColumn: forgeCiHeadStates.createdAt,
     ownerFree: all,
     leaseColumns: [forgeCiHeadStates.claimUntil],
+    agedByHandler: true,
     handler: (tx, row, guards) => expireForgeCiHead(tx, row, guards, true),
   },
   {

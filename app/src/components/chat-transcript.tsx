@@ -83,7 +83,6 @@ import type { AgentAvatarIdentity } from "@/lib/role-avatar";
 import { useViewer } from "@/contexts/viewer";
 import { UncoverTitlesContext } from "@/components/uncover/uncover-transcript-row";
 import { uncoverTitleIndex } from "@/lib/uncover-copy";
-import { MemoryDescriptionsProvider } from "@/components/chat/memory-descriptions";
 import { TranscriptTime } from "@/components/chat/transcript-time";
 import { ChatTranscriptEventRow } from "@/components/chat/transcript-event-row";
 import { ActivityCluster } from "@/components/chat/activity-cluster";
@@ -113,15 +112,6 @@ function recordInteractionProbeRender(): void {
   const probe = typeof window === "undefined" ? undefined : window.__uncInteractionPerf;
   if (probe) probe.chatTranscriptRenders += 1;
 }
-
-/**
- * Lazy memory `seq` → description lookup so memory tool-call rows can render
- * `#<id> <description>` instead of a generic "Open memory" link. Rows call
- * `register(seq)` when they mount — which only happens once their tool-call
- * group is expanded — and read the resolved description from `descriptions`.
- * Nothing is fetched until at least one seq is registered, and only viewed
- * seqs are requested. See `MemoryDescriptionsProvider`.
- */
 
 export const ChatTranscript = memo(function ChatTranscript({
   projectId,
@@ -941,97 +931,95 @@ export const ChatTranscript = memo(function ChatTranscript({
   };
 
   const content = (
-    <MemoryDescriptionsProvider projectId={projectId}>
-      {/* Above every row, loaded session history included: each Slack row
-        registers the mention ids it draws. */}
-      <SlackUserNamesProvider projectId={projectId} taskId={taskId}>
-        <div className="text-t3 flex min-h-0 flex-1 flex-col overflow-hidden">
-          {/* `@container/transcript`: the minimap only shows when the pane has
+    // Above every row, loaded session history included: each Slack row
+    // registers the mention ids it draws.
+    <SlackUserNamesProvider projectId={projectId} taskId={taskId}>
+      <div className="text-t3 flex min-h-0 flex-1 flex-col overflow-hidden">
+        {/* `@container/transcript`: the minimap only shows when the pane has
             room for it beside the centred `max-w-4xl` column on both sides
             (56rem + 2 × 2.5rem), which also keeps it off phones. */}
-          <div className="@container/transcript relative h-0 min-h-0 flex-1 overflow-hidden">
-            {historyLoaded ? (
-              <TranscriptMinimap
-                marks={marks}
-                markOffset={windowed ? markOffset : undefined}
-                viewportOf={viewportOf}
-                contentRef={contentRef}
-                onJumpMark={scrollToMark}
-                onJumpTop={scrollToTop}
-                onJumpBottom={scrollToBottomSmooth}
-                className="absolute top-1/2 left-4 z-10 hidden -translate-y-1/2 @min-[61rem]/transcript:flex"
-              />
-            ) : null}
-            <TranscriptScrollArea native={nativeScroll} className="h-full">
-              <div
-                ref={contentRef}
-                // Sets chat body size for everything inheriting from it: `text-15`,
-                // one step above the 14px rest of the UI. `gap-3` matches the 12px
-                // between paragraphs — an item boundary is an artifact of how events
-                // arrived, not a break in the reading, so it gets no more space.
-                // Deliberately NOT `overflow-x-clip`: a pending user message hangs
-                // its Cancel/Interrupt actions OUTSIDE the bubble (`right-full
-                // mr-2`, `chat-message-bubbles.tsx`), and a full-width bubble puts
-                // them past this column's content box — clipping here removes them
-                // from hit-testing, so the only way to retract a queued message
-                // goes with them. Sideways panning is stopped one level up instead,
-                // on the scroller (`.chat-transcript-scroll`), which is the box
-                // that actually is the screen. What keeps the column itself from
-                // needing either is that its content wraps (`overflow-wrap:
-                // anywhere` on the markdown, and a scroller of its own on every
-                // code block and table).
-                // `@container`: metadata rows cap their label against the reading
-                // column (`max-w-[60cqi]`, `transcript-meta-row.tsx`). Each row is
-                // `width: fit-content`, so a percentage cap resolved against the
-                // row itself and truncated labels that had room to spare. Inline-
-                // size only — the column's width comes from the parent, nothing
-                // inside it measures the column back.
-                // Left padding: below `lg` the mobile bar's sidebar toggle draws
-                // its glyph 16px from the edge, so the avatar column starts on
-                // that line (`pl-4`). The instance badge overhangs the avatar by
-                // 6px and still fits. Without avatars the prose keeps `pl-6`,
-                // the composer's text line.
-                className={cn(
-                  "@container mx-auto flex min-h-full w-full max-w-4xl flex-col gap-3 text-15 pt-4 pr-12",
-                  showSender ? "pl-4 lg:pl-6" : "pl-6",
-                  bottomInsetPx === 0 && "pb-1",
-                )}
-                style={bottomInsetPx > 0 ? { paddingBottom: bottomInsetPx } : undefined}
-              >
-                {taskHeader}
-                {sorted.length === 0 &&
-                localCommands.length === 0 &&
-                (emptyTitle || emptyDescription) ? (
-                  <div className="flex flex-col gap-3 font-sans">
-                    {/* 16/600, the app's section-header pair — `text-lg font-bold`
+        <div className="@container/transcript relative h-0 min-h-0 flex-1 overflow-hidden">
+          {historyLoaded ? (
+            <TranscriptMinimap
+              marks={marks}
+              markOffset={windowed ? markOffset : undefined}
+              viewportOf={viewportOf}
+              contentRef={contentRef}
+              onJumpMark={scrollToMark}
+              onJumpTop={scrollToTop}
+              onJumpBottom={scrollToBottomSmooth}
+              className="absolute top-1/2 left-4 z-10 hidden -translate-y-1/2 @min-[61rem]/transcript:flex"
+            />
+          ) : null}
+          <TranscriptScrollArea native={nativeScroll} className="h-full">
+            <div
+              ref={contentRef}
+              // Sets chat body size for everything inheriting from it: `text-15`,
+              // one step above the 14px rest of the UI. `gap-3` matches the 12px
+              // between paragraphs — an item boundary is an artifact of how events
+              // arrived, not a break in the reading, so it gets no more space.
+              // Deliberately NOT `overflow-x-clip`: a pending user message hangs
+              // its Cancel/Interrupt actions OUTSIDE the bubble (`right-full
+              // mr-2`, `chat-message-bubbles.tsx`), and a full-width bubble puts
+              // them past this column's content box — clipping here removes them
+              // from hit-testing, so the only way to retract a queued message
+              // goes with them. Sideways panning is stopped one level up instead,
+              // on the scroller (`.chat-transcript-scroll`), which is the box
+              // that actually is the screen. What keeps the column itself from
+              // needing either is that its content wraps (`overflow-wrap:
+              // anywhere` on the markdown, and a scroller of its own on every
+              // code block and table).
+              // `@container`: metadata rows cap their label against the reading
+              // column (`max-w-[60cqi]`, `transcript-meta-row.tsx`). Each row is
+              // `width: fit-content`, so a percentage cap resolved against the
+              // row itself and truncated labels that had room to spare. Inline-
+              // size only — the column's width comes from the parent, nothing
+              // inside it measures the column back.
+              // Left padding: below `lg` the mobile bar's sidebar toggle draws
+              // its glyph 16px from the edge, so the avatar column starts on
+              // that line (`pl-4`). The instance badge overhangs the avatar by
+              // 6px and still fits. Without avatars the prose keeps `pl-6`,
+              // the composer's text line.
+              className={cn(
+                "@container mx-auto flex min-h-full w-full max-w-4xl flex-col gap-3 text-15 pt-4 pr-12",
+                showSender ? "pl-4 lg:pl-6" : "pl-6",
+                bottomInsetPx === 0 && "pb-1",
+              )}
+              style={bottomInsetPx > 0 ? { paddingBottom: bottomInsetPx } : undefined}
+            >
+              {taskHeader}
+              {sorted.length === 0 &&
+              localCommands.length === 0 &&
+              (emptyTitle || emptyDescription) ? (
+                <div className="flex flex-col gap-3 font-sans">
+                  {/* 16/600, the app's section-header pair — `text-lg font-bold`
                   was off the token scale entirely. */}
-                    {emptyTitle && <h2 className="text-16 font-semibold text-t1">{emptyTitle}</h2>}
-                    {/* No type set here: the description owns its own sizing, and
+                  {emptyTitle && <h2 className="text-16 font-semibold text-t1">{emptyTitle}</h2>}
+                  {/* No type set here: the description owns its own sizing, and
                   an outer `text-xs` silently shrank anything it passed. */}
-                    {emptyDescription && <div>{emptyDescription}</div>}
-                  </div>
-                ) : null}
-                {windowed ? (
-                  <WindowedTranscript
-                    key={`${taskId ?? projectId}:${filterAgentId ?? "all"}:${String(chatVerbose)}`}
-                    ref={windowRef}
-                    items={windowItems}
-                    renderItem={renderItem}
-                    viewportOf={viewportOf}
-                    following={stuckRef}
-                    autoScroll={autoScroll}
-                  />
-                ) : (
-                  displayItems.map((_item, index) => renderItem(index))
-                )}
-                {statusLine ? <div className="mt-auto">{statusLine}</div> : null}
-                <div ref={scrollRef} />
-              </div>
-            </TranscriptScrollArea>
-          </div>
+                  {emptyDescription && <div>{emptyDescription}</div>}
+                </div>
+              ) : null}
+              {windowed ? (
+                <WindowedTranscript
+                  key={`${taskId ?? projectId}:${filterAgentId ?? "all"}:${String(chatVerbose)}`}
+                  ref={windowRef}
+                  items={windowItems}
+                  renderItem={renderItem}
+                  viewportOf={viewportOf}
+                  following={stuckRef}
+                  autoScroll={autoScroll}
+                />
+              ) : (
+                displayItems.map((_item, index) => renderItem(index))
+              )}
+              {statusLine ? <div className="mt-auto">{statusLine}</div> : null}
+              <div ref={scrollRef} />
+            </div>
+          </TranscriptScrollArea>
         </div>
-      </SlackUserNamesProvider>
-    </MemoryDescriptionsProvider>
+      </div>
+    </SlackUserNamesProvider>
   );
   return transcriptUncoverTitles ? (
     <UncoverTitlesContext value={transcriptUncoverTitles}>{content}</UncoverTitlesContext>

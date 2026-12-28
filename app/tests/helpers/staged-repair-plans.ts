@@ -438,9 +438,10 @@ export async function measureRepair<T>(
       } else if (lease.test(sql) || item.memory !== undefined) {
         if (item.memory !== undefined && scope !== "delivery") {
           // The ad hoc per-task claim uses the unregistered statement limits.
+          // Hot limits are the integration-mailbox-drain:claim budget in due-work-plans.postgres.test.ts.
           const hot = lease.test(sql) && !label.includes("per-task");
           expect(Buffer.byteLength(sql)).toBeLessThanOrEqual(hot ? 5093 : 143471);
-          expect(item.memory).toBeLessThanOrEqual(hot ? 441 : 32768);
+          expect(item.memory).toBeLessThanOrEqual(hot ? 446 : 32768);
         }
       } else if (
         /ctid=\(SELECT CASE WHEN id=|UPDATE task_input_mailbox m SET due_at|"identity_hold_id" (?:=|>=)|identity_expires_at.*clock_timestamp/i.test(

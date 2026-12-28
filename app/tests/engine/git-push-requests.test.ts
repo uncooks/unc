@@ -1458,6 +1458,58 @@ describe("git push requests", () => {
     }
   });
 
+  it("acknowledges a report at commit and publishes it after its postcommit run is lost", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await setup(db);
+      await pushCoordinatorIfDirty(db, s.taskId);
+      const row = await onlyRow(db);
+      const parked = await ownerEffect(db, row.ownerEffectId);
+      expect(row.state).toBe("running");
+      expect(parked.state).toBe("pending");
+      const commandsBefore = vi.mocked(sendRuntimeCommand).mock.calls.length;
+      const signalId = crypto.randomUUID();
+      const report = () =>
+        handleRuntimeSignal(
+          { type: "GitPushFinished", pushId: row.id, branch: "b1", headSha: HEAD },
+          testSignalContext({ runtimeId: s.runtimeId, signalId, deferReceiptEffects: true }),
+        );
+
+      // The returned effects are never run, as when the process stops after the ACK.
+      expect(await report()).toMatchObject({ ack: "completed", ackAt: "commit" });
+      expect(await onlyRow(db)).toMatchObject({ state: "succeeded", headSha: HEAD });
+      expect(vi.mocked(sendRuntimeCommand).mock.calls).toHaveLength(commandsBefore);
+      expect(await branchPushed(db, s.taskId)).toEqual([]);
+
+      const owner = await ownerEffect(db, row.ownerEffectId);
+      expect(owner.state).toBe("pending");
+      expect(owner.availableAt.getTime()).toBeLessThanOrEqual(
+        Math.max(parked.availableAt.getTime(), Date.now()),
+      );
+      const published = async () => {
+        expect(await ownerEffect(db, row.ownerEffectId)).toMatchObject({ state: "succeeded" });
+        expect(await branchPushed(db, s.taskId)).toHaveLength(1);
+        expect(await prArtifacts(db, s.taskId)).toHaveLength(1);
+        expect(mockCreatePullRequest).toHaveBeenCalledOnce();
+      };
+      // The due time has microseconds that a Date drops.
+      const due = new Date(owner.availableAt.getTime() + 1);
+      expect(
+        await runEffectSweep(db, { kinds: ["git_push"], effectIds: [owner.id], now: due }),
+      ).toMatchObject({ claimed: 1, completed: 1 });
+      await published();
+
+      expect(await report()).toMatchObject({ ack: "replayed", ackAt: "commit" });
+      await flushBackgroundWork();
+      await published();
+      expect(await db.select().from(runtimeSignalReceipts)).toMatchObject([
+        { signalType: "GitPushFinished", result: "completed" },
+      ]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("records the hook start and a reported success once", async () => {
     const { db, pglite } = await createTestDatabase();
     try {

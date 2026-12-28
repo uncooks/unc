@@ -5750,7 +5750,11 @@ describePostgres("project remote storage", () => {
                 },
                 [],
               ),
-            ).toEqual({ duplicate: false, conflict: false });
+            ).toEqual({
+              duplicate: false,
+              conflict: false,
+              deliveryId: expect.any(String) as string,
+            });
           });
           expect(
             await createIntegrationDeliveryJob(db).claim(db, { limit: 10, now: new Date() }),

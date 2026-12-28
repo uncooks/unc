@@ -179,7 +179,7 @@ import {
   remoteHookDelivery,
 } from "@/server/git/remote-hook-delivery";
 import { createRemoteProvider } from "@/server/git/remote-credentials";
-import { useFakeContentionClock } from "../helpers/contention-clock";
+import { SHARED_POLICY_ATTEMPTS, useFakeContentionClock } from "../helpers/contention-clock";
 import { digest, legacyOriginId } from "@/server/git/legacy-authority";
 import { remoteLifecycle } from "@/server/git/remote-lifecycle";
 import type {
@@ -5236,6 +5236,159 @@ describePostgres("remote webhook transport", () => {
 
       return { row, add };
     }
+    const machineFacts = () =>
+      first.query<{ recipients: { taskId: string; sha: string }[]; done: string | null }>(
+        "select access_target#>'{frozen,machine,recipients}' recipients,access_target#>>'{frozen,completion,kind}' done from integration_inbox where connection_key='forge_staged_fact:v1'",
+      );
+    const machineWork = async () => ({
+      heads: await first.query(
+        "select head_sha,demand_revision,project_ids from forge_ci_head_states order by head_sha",
+      ),
+      requests: await first.query(
+        "select i.task_id,i.payload->>'sha' sha,d.xmin::text from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id where i.connection_key='forge_machine:request:v1' order by 1,2",
+      ),
+    });
+
+    it.each(["direct", "installation"])(
+      "machine signed %s delivery commits its recipients under a busy owner and arms it once",
+      async (route) => {
+        const { row, add } = await signedReviewOwners();
+        const owner = await add(1);
+        consumer = createForgeRemoteIngress({
+          stageVerified: (_, d) => Promise.resolve(d.binding),
+        });
+        const { githubWebhookPayload } = await import("../helpers/fake-forge-webhooks");
+        const raw = {
+          ...githubWebhookPayload("check_run", { headSha }),
+          repository: itemRepo,
+          sender: actor,
+        };
+        const app = () => signedNative("app-busy", raw, 42, "check_run");
+        const direct = () => signedDirect(row, "direct-busy", raw, "check_run");
+        const [send, other] = route === "direct" ? [direct, app] : [app, direct];
+        const idle = { heads: [], requests: [] };
+        const contention = useFakeContentionClock();
+        await second.query("begin");
+        try {
+          await second.query("select id from tasks where id=$1 for update", [owner]);
+          await second.query("select task_id from task_states where task_id=$1 for update", [
+            owner,
+          ]);
+          await second.query("select id from artifacts where task_id=$1 for update", [owner]);
+          expect((await send()).status).toBe(200);
+          expect(contention.sleep).not.toHaveBeenCalled();
+          expect(await first.db.select().from(webhookDeliveries)).toMatchObject([
+            { status: "done" },
+          ]);
+          expect(await machineFacts()).toMatchObject([
+            { recipients: [{ taskId: owner, sha: headSha }], done: null },
+          ]);
+          await add(2);
+          await recoverMachineFacts(first.db);
+          expect(await machineFacts()).toMatchObject([{ done: null }]);
+          expect(await machineWork()).toEqual(idle);
+        } finally {
+          contention.restore();
+          await second.query("rollback");
+        }
+        await recoverMachineFacts(first.db);
+        expect(await machineFacts()).toMatchObject([
+          { recipients: [{ taskId: owner }], done: "handed_off" },
+        ]);
+        const armed = await machineWork();
+        expect(armed).toMatchObject({
+          heads: [{ head_sha: headSha }],
+          requests: [{ task_id: owner, sha: headSha }],
+        });
+        for (const copy of [send, other]) {
+          expect((await copy()).status).toBe(200);
+          await recoverMachineFacts(first.db);
+          await recoverMachineFacts(second.db);
+        }
+        expect(await machineFacts()).toHaveLength(1);
+        expect(await machineWork()).toEqual(armed);
+      },
+    );
+
+    it.each(["moves", "closes"])(
+      "machine signed base push arms nothing for an owner that %s while it is busy",
+      async (change) => {
+        const { add } = await signedReviewOwners();
+        const owner = await add(1);
+        consumer = createForgeRemoteIngress({
+          stageVerified: (_, d) => Promise.resolve(d.binding),
+        });
+        const { admitEvidence, prelockEvidenceAccount } =
+          await import("@/server/integrations/forge/ci-demand");
+        const { gateBeforeCommit } = await import("../helpers/postgres");
+        const next = "d".repeat(40);
+        const gate = gateBeforeCommit(second);
+        const writing = gate.db.transaction(async (tx) => {
+          await prelockEvidenceAccount(tx, "a");
+          await tx.select().from(tasks).where(eq(tasks.id, owner)).for("update");
+          if (change === "closes")
+            await tx
+              .update(taskStates)
+              .set({
+                phase: "closed",
+                outcome: "abandoned",
+                closureCause: "user",
+                finishedAt: now(),
+              })
+              .where(eq(taskStates.taskId, owner));
+          else {
+            const [artifact] = await tx
+              .update(artifacts)
+              .set({
+                refData: sql`jsonb_set(${artifacts.refData},'{headSha}',${JSON.stringify(next)}::jsonb)`,
+              })
+              .where(eq(artifacts.taskId, owner))
+              .returning({ id: artifacts.id });
+            expect(
+              await admitEvidence(tx, {
+                taskId: owner,
+                sha: next,
+                artifactId: must(artifact, "moved request").id,
+              }),
+            ).toBe(true);
+          }
+        });
+        try {
+          await Promise.race([
+            gate.entered,
+            writing.then(() => {
+              throw Error("owner writer was not held");
+            }),
+          ]);
+          const response = await signedNative(
+            "busy-owner",
+            {
+              repository: itemRepo,
+              sender: actor,
+              ref: "refs/heads/" + baseBranch,
+              after: "c".repeat(40),
+              before: "1".repeat(40),
+            },
+            42,
+            "push",
+          );
+          expect(response.status).toBe(200);
+          expect(await machineFacts()).toMatchObject([
+            { recipients: [{ taskId: owner, sha: headSha }], done: null },
+          ]);
+        } finally {
+          gate.release();
+          await writing;
+        }
+        const own = await machineWork();
+        expect(own.heads).toMatchObject(change === "moves" ? [{ head_sha: next }] : []);
+        await recoverMachineFacts(first.db);
+        await recoverMachineFacts(first.db);
+        expect(await machineFacts()).toMatchObject([{ done: "handed_off" }]);
+        expect(await machineWork()).toEqual(own);
+      },
+    );
+
     it("machine signed base push commits 128 urgent requests then resumes the original suffix", async () => {
       const { add } = await signedReviewOwners();
       const owners: string[] = [];
@@ -9168,6 +9321,7 @@ describePostgres("remote webhook transport", () => {
       await second.query("select 1");
       const gate = gateBeforeCommit(second);
       const operation = access({ db: gate.db }, "a", 0, false, "installation");
+      const contention = useFakeContentionClock();
       try {
         await Promise.race([
           gate.entered,
@@ -9179,6 +9333,7 @@ describePostgres("remote webhook transport", () => {
         expect(await deliveries()).toHaveLength(0);
         expect(await first.db.$count(webhookDeliveries)).toBe(0);
       } finally {
+        contention.restore();
         gate.release();
       }
       await operation;
@@ -9657,6 +9812,198 @@ describePostgres("remote webhook transport", () => {
       expect(await first.db.$count(webhookDeliveries)).toBe(1);
       expect(operations).toEqual([]);
     });
+
+    async function routedInstallation() {
+      const row = await remote("a", "ra", "shared");
+      await installApp(["a"]);
+      await activate(row);
+    }
+    const holdInstallation = async () => {
+      await second.query("begin");
+      await second.query("select id from account_integrations where id='installation' for update");
+    };
+    /** Frees the held installation at the first backoff and applies `change`; without it, never. */
+    function useBusyInstallation(change?: () => Promise<object>) {
+      const contention = useFakeContentionClock();
+      if (change)
+        contention.sleep.mockImplementationOnce(async () => {
+          await second.query("rollback");
+          await change();
+        });
+      return {
+        sleep: contention.sleep,
+        async free() {
+          contention.restore();
+          await second.query("rollback");
+        },
+      };
+    }
+    const nextEpoch = () =>
+      second.query(
+        `insert into external_failure_credential_epochs(account_id,credential_key,epoch) values($1,'app:installation',1)
+         on conflict (account_id,credential_key) do update set epoch=external_failure_credential_epochs.epoch+1`,
+        [accountId],
+      );
+    const admitted = async () => ({
+      receipts: await first.db.$count(webhookDeliveries),
+      deliveries: await first.db.$count(integrationInboxDeliveries),
+      inbox: await first.db.$count(integrationInbox),
+      reconciles: (await first.query("select * from github_app_installation_reconciles")).length,
+    });
+
+    it("hosted intake admits once when a busy installation frees within the budget", async () => {
+      await routedInstallation();
+      await holdInstallation();
+      const busy = useBusyInstallation(() => Promise.resolve([]));
+      const send = () => signedNative("brief", comment(45, 99, "@unc implement"));
+      try {
+        const response = await send();
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({ status: "admitted" });
+        expect(busy.sleep).toHaveBeenCalledOnce();
+      } finally {
+        await busy.free();
+      }
+      const once = await admitted();
+      expect(once).toMatchObject({ receipts: 1, deliveries: 1 });
+      expect(await (await send()).json()).toEqual({ status: "duplicate" });
+      expect(await admitted()).toEqual(once);
+    });
+
+    it("hosted intake records nothing when a busy installation outlasts the budget", async () => {
+      await routedInstallation();
+      const before = await admitted();
+      expect(before).toEqual({ receipts: 0, deliveries: 0, inbox: 0, reconciles: 0 });
+      await holdInstallation();
+      const busy = useBusyInstallation();
+      const send = () => signedNative("outlasted", comment(45, 99, "@unc implement"));
+      try {
+        expect((await send()).status).toBe(500);
+        expect(busy.sleep).toHaveBeenCalledTimes(SHARED_POLICY_ATTEMPTS);
+        expect(await admitted()).toEqual(before);
+      } finally {
+        await busy.free();
+      }
+      expect(await (await send()).json()).toEqual({ status: "admitted" });
+      const once = await admitted();
+      expect(once).toMatchObject({ receipts: 1, deliveries: 1 });
+      expect(await (await send()).json()).toEqual({ status: "duplicate" });
+      expect(await admitted()).toEqual(once);
+    });
+
+    it.each(["fresh", "completed"])(
+      "hosted retry keeps the binding it first observed for a %s delivery",
+      async (kind) => {
+        const send = () => signedNative("rebound", comment(45, 99, "@unc implement"));
+        await routedInstallation();
+        if (kind === "completed") expect((await send()).status).toBe(200);
+        const before = await admitted();
+        await holdInstallation();
+        const busy = useBusyInstallation(nextEpoch);
+        try {
+          const response = await send();
+          expect(response.status).toBe(kind === "completed" ? 200 : 500);
+          expect(await response.json()).toEqual({
+            status: kind === "completed" ? "duplicate" : "failed",
+          });
+          expect(busy.sleep).toHaveBeenCalledOnce();
+        } finally {
+          await busy.free();
+        }
+        expect(await admitted()).toEqual(before);
+      },
+    );
+
+    it("hosted intake decides its routing once when a winner is busy", async () => {
+      await routedInstallation();
+      const before = await admitted();
+      await second.query("begin");
+      await second.query("select id from project_git_remotes where id='ra' for update");
+      const busy = useBusyInstallation();
+      const send = () => signedNative("winner", comment(45, 99, "@unc implement"));
+      try {
+        const response = await send();
+        expect(response.status).toBe(500);
+        expect(await response.json()).toEqual({ status: "failed" });
+        // A second attempt could route by settings that changed during the wait.
+        expect(busy.sleep).not.toHaveBeenCalled();
+        expect(await admitted()).toEqual(before);
+      } finally {
+        await busy.free();
+      }
+      expect(await (await send()).json()).toEqual({ status: "admitted" });
+      const once = await admitted();
+      expect(once).toMatchObject({ receipts: 1, deliveries: 1 });
+      expect(await (await send()).json()).toEqual({ status: "duplicate" });
+      expect(await admitted()).toEqual(once);
+    });
+
+    it("hosted retry refuses a signer rotated while the installation was busy", async () => {
+      await routedInstallation();
+      vi.unstubAllEnvs();
+      const app = FAKE_GITHUB_APP_CREDENTIALS;
+      const secret = must(app.webhookSecret, "webhook");
+      const signer = (webhook: string) => ({
+        ...fakeStoredGithubApp(userId),
+        clientSecretCiphertext: encryptGithubAppSecret("clientSecret", app.clientSecret),
+        privateKeyCiphertext: encryptGithubAppSecret("privateKey", app.privateKey),
+        webhookSecretCiphertext: encryptGithubAppSecret("webhookSecret", webhook),
+      });
+      const store = async (db: AppDb, webhook: string) => {
+        await db.delete(instanceSettings).where(eq(instanceSettings.key, "github_app"));
+        return db.insert(instanceSettings).values({ key: "github_app", value: signer(webhook) });
+      };
+      const send = (id: string) =>
+        handleGithubAppWebhook(
+          signed("https://unc.example/api/webhooks/github-app", secret, id, "issue_comment", {
+            ...comment(32, 45, "@unc implement"),
+            installation: { id: 42 },
+          }),
+          {
+            db: first.db,
+            receiveInstallation: createRemoteGithubAppInstallationReceiver({ consumer }),
+          },
+        );
+      await store(first.db, secret);
+      expect((await send("done")).status).toBe(200);
+      const before = await admitted();
+      for (const [id, status] of [
+        ["fresh", 401],
+        ["done", 200],
+      ] as const) {
+        await store(first.db, secret);
+        await holdInstallation();
+        const busy = useBusyInstallation(() => store(second.db, "changed"));
+        try {
+          expect((await send(id)).status).toBe(status);
+          expect(busy.sleep).toHaveBeenCalledOnce();
+        } finally {
+          await busy.free();
+        }
+        expect(await admitted()).toEqual(before);
+      }
+    });
+
+    it.each(["fresh", "completed"])(
+      "hosted scalar %s delivery fails when its binding changes under the lock",
+      async (kind) => {
+        await remote("a", "ra", "shared");
+        await installApp(["a"]);
+        const send = () => signedNative("scalar", { action: "edited" }, 42, "repository");
+        if (kind === "completed") expect((await send()).status).toBe(200);
+        const before = await admitted();
+        await holdInstallation();
+        const response = send();
+        try {
+          await env.waitUntilBlocked(first, { operation: response });
+          await nextEpoch();
+        } finally {
+          await second.query("commit");
+        }
+        expect((await response).status).toBe(500);
+        expect(await admitted()).toEqual(before);
+      },
+    );
 
     it("commits once under concurrent redelivery and never elects later attachments", async () => {
       const ra = await remote("a", "ra", "shared");

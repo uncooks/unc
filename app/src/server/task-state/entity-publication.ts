@@ -101,6 +101,27 @@ async function accountIdForProject(db: AppDb, projectId: string): Promise<string
   return project.accountId;
 }
 
+/**
+ * Tells the open pages of `taskIds` to read their entity again, because a frame
+ * for a committed change could not be sent. It names no project, so it works
+ * without a database read of the task. A failure is logged: the version gap in
+ * the next frame starts the same read.
+ */
+export async function publishTaskEntityReread(
+  db: AppDb,
+  taskIds: readonly string[],
+): Promise<void> {
+  await Promise.all(
+    taskIds.map((taskId) =>
+      publishUiTaskRaw(db, taskId, JSON.stringify({ type: "TaskEntityChanged", taskId })).catch(
+        (error: Error) => {
+          console.error(`[task-entity] reread request failed for ${taskId}:`, error);
+        },
+      ),
+    ),
+  );
+}
+
 /** Serialize once and independently attempt both authorized websocket sends. */
 export async function publishTaskEntityMutationFrame(
   db: AppDb,

@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { and, arrayContains, asc, eq, inArray, isNull } from "drizzle-orm";
 import {
   accountIntegrations,
+  integrationReceipts,
   projectGitRemotes,
   projectLoops,
   projectRoutingKeys,
@@ -46,7 +47,11 @@ import {
   forgeRepositorySchema,
   type ForgeRemoteAuthority,
 } from "./contracts";
-import { gitlabCiRequest, normalizeCredentiallessForgeFacts } from "./core-facts";
+import {
+  gitlabCiRequest,
+  gitlabPipelineKind,
+  normalizeCredentiallessForgeFacts,
+} from "./core-facts";
 import { normalizeGithub } from "./github/normalize";
 import { normalizeGitlab } from "./gitlab/normalize";
 import { forgeObservedRepository, id, object } from "./normalize";
@@ -65,6 +70,7 @@ import {
   type ForgeRoutingSnapshot,
 } from "./remote-ingress-contracts";
 import {
+  forgeRoutingRepositoryKey,
   lockForgeCanonicalRouting,
   readForgeCanonicalOwner,
   sameForgeRoutingRepository as sameRepository,
@@ -428,6 +434,75 @@ export async function previewRemoteRouting(
   return { mode: "remote_ingress", authority, routing } satisfies ForgeRoutingEvidence;
 }
 
+/**
+ * An occurrence the server derives has the same id on every attempt. It is
+ * announced while its own receipt lives on this connection, or while the task
+ * it made exists, whichever connection made it.
+ */
+export async function derivedOccurrenceAnnounced(
+  tx: Tx,
+  source: ForgeRemoteAuthority,
+  occurrenceId: string,
+): Promise<boolean> {
+  const { accountId, provider, connectionKey } = connectionOf(source);
+  const rows = await tx
+    .select({ id: integrationReceipts.id })
+    .from(integrationReceipts)
+    .where(
+      and(
+        eq(integrationReceipts.accountId, accountId),
+        eq(integrationReceipts.provider, provider),
+        inArray(integrationReceipts.connectionKey, [
+          connectionKey,
+          forgeRoutingRepositoryKey(source),
+        ]),
+        eq(integrationReceipts.occurrenceId, occurrenceId),
+      ),
+    )
+    .limit(1);
+  return rows.length > 0;
+}
+
+/**
+ * Admit an occurrence the server derives, such as a settled CI verdict, through
+ * the connection that observed it. Destinations are discovered by the caller,
+ * before it locks anything below the project prefix. Returns the new delivery,
+ * or null when the occurrence is already announced.
+ */
+export async function admitDerivedOccurrence(
+  tx: Tx,
+  source: ForgeRemoteAuthority,
+  discovery: Awaited<ReturnType<typeof discoverDestinations>>,
+  occurrence: NormalizedOccurrence,
+): Promise<string | null> {
+  const routing = await freezeRouting(tx, occurrence, source, discovery);
+  // The canonical routing lock is held, so no other attempt can announce it now.
+  if (await derivedOccurrenceAnnounced(tx, source, occurrence.occurrenceId)) return null;
+  const { deliveryId } = await admitFrozenForgeOccurrence(
+    tx,
+    occurrence,
+    {
+      mode: "remote_ingress",
+      authority: source,
+      routing: {
+        ...routing,
+        semanticHash: forgeSemanticContentHash({
+          payload: forgePayloadSchema.parse(occurrence.payload),
+          actor: occurrence.envelope.actor,
+          eventType: occurrence.envelope.type,
+        }),
+      },
+    },
+    routing.candidates,
+  );
+  if (!deliveryId) throw new Error("Derived occurrence was not admitted");
+  await assertAccessRevisions(tx, [
+    source.anchor,
+    ...routing.destinations.map((destination) => destination.anchor),
+  ]);
+  return deliveryId;
+}
+
 async function firstBind(
   tx: Tx,
   { input, automation }: RemoteHookAdmittedDelivery,
@@ -593,6 +668,10 @@ async function stageFacts(
           pipelineId,
           gitlabMr:
             target.provider === "gitlab" ? gitlabCiRequest(input.event, input.payload) : undefined,
+          pipelineKind:
+            target.provider === "gitlab"
+              ? gitlabPipelineKind(input.event, input.payload)
+              : undefined,
         },
         signedGitlabId: input.signedGitlabMessage ? input.deliveryId : undefined,
       })) === "admitted"

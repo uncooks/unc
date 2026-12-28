@@ -12267,9 +12267,14 @@ export const integrationInbox = pgTable(
     index("integration_inbox_task_idx")
       .on(t.taskId)
       .where(sql`${t.taskId} IS NOT NULL`),
-    index("integration_inbox_taskless_expiry_idx")
+    index("integration_inbox_expirable_idx")
       .on(t.createdAt, t.id)
-      .where(sql`${t.taskId} IS NULL`),
+      .where(
+        sql`${t.taskId} IS NULL AND (${t.accessTarget}#>>'{frozen,mode}') IS DISTINCT FROM 'pinned_machine'`,
+      ),
+    index("integration_inbox_retained_idx")
+      .on(t.createdAt, t.id)
+      .where(sql`${t.taskId} IS NULL AND ${t.accessTarget}#>>'{frozen,mode}' = 'pinned_machine'`),
   ],
 );
 
