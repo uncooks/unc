@@ -55,6 +55,21 @@ export function isRuntimeOfflineError(error: object): boolean {
   );
 }
 
+/** The runtime a start is bound to may not run its task; another attempt cannot change that. */
+export class RuntimePlacementRefusedError extends McpToolError {
+  constructor(message: string) {
+    super(message);
+    this.name = "RuntimePlacementRefusedError";
+  }
+}
+
+export function isRuntimePlacementRefusedError(error: object): boolean {
+  return (
+    error instanceof RuntimePlacementRefusedError ||
+    ("name" in error && error.name === "RuntimePlacementRefusedError")
+  );
+}
+
 /**
  * Placement presence. `placeable` admits an asleep (idle or queued) runtime,
  * whose durable demand waits for its next handshake; `live` is for callers that

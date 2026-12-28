@@ -1,7 +1,17 @@
 import { agentDataLaunchDecision } from "./agent-data-removal";
 import { agentDataResetValues } from "./agent-data-removal-state";
 import { legacyParkedResume, wakeIncarnation } from "./legacy-park";
-import { EXECUTION_REPO_INVALIDATED } from "./agent-execution-repo";
+import {
+  EXECUTION_REPO_INVALIDATED,
+  hasUnverifiedRemovedCheckout,
+  insertSpawnFailureMarkerEvent,
+  REMOVED_CHECKOUT_UNVERIFIED,
+  removedCheckoutSnapshot,
+  spawnFailureMarkerFields,
+} from "./agent-execution-repo";
+import { publishInsertedTaskEvent } from "./events";
+import { agentStartInProgressSql } from "./spawn-owner-query";
+import { withLifecyclePolicyRetry } from "@/server/db/retry";
 import { isSpawnFailureFence } from "@/lib/agent-error-kind";
 import { goalChildInputIsCurrent } from "./goal-child-inputs";
 import { draftNoticeIsCurrent } from "./draft-notice";
@@ -51,6 +61,8 @@ import {
   automaticRecoveryRefusal,
   CLEARED_INTENTIONAL_STOP,
   CLEARED_RETRY_MARKER,
+  runningTimeFor,
+  stoppedAtFor,
 } from "@/server/db/lifecycle";
 import { dbNow } from "@/server/db/sql-clock";
 import {
@@ -76,7 +88,10 @@ import {
   resolveTaskRuntimeCandidates,
   taskBaseBranch,
 } from "@/server/engine/runtime-pinning";
-import { recordTaskCardUpsert } from "@/server/task-state/card-publication";
+import {
+  commitOptionalTaskCardMutation,
+  recordTaskCardUpsert,
+} from "@/server/task-state/card-publication";
 import {
   armLifecycleEffects,
   armOriginKeyEffects,
@@ -97,6 +112,7 @@ import {
 import {
   hasPendingStartDemand,
   dispatchAgentSpawnRepair,
+  readLiveSpawnOwner,
   checkInvalidatedCoordinator,
 } from "@/server/engine/spawn-repair";
 import { reopenConversationalTaskForAgent } from "@/server/engine/review";
@@ -278,16 +294,121 @@ export async function armConversationReviveRepair(
   });
 }
 
+/** Whether an open conversation's stopped agent still owes queued input a start. */
+async function conversationReviveOwed(
+  db: AppDb | Tx,
+  agent: typeof agents.$inferSelect,
+): Promise<boolean> {
+  const state = await readTaskLifecycleState(db, agent.taskId);
+  if (state === null || state.phase === "closed" || state.assessMode === "dormant") return false;
+  if (
+    automaticRecoveryRefusal(agent, new Date(), await quotaAutoResumeForAgent(db, agent)) !== null
+  )
+    return false;
+  // The repair exists to deliver owed input. Without any, the agent stays at rest.
+  // Claims a stopped incarnation still holds are owed too: only the start re-arms them.
+  return hasPendingStartDemand(db, agent.id);
+}
+
+/**
+ * Prove the repository of an agent whose checkout is gone before reviving it,
+ * or stop the agent with an error that waits for the user. The proof, the
+ * revive's admission and the marker share one transaction under the exact
+ * repair lease, so a repair that lost its work marks nothing.
+ */
+async function checkUnverifiedRevive(
+  db: AppDb,
+  input: { agent: typeof agents.$inferSelect; lease: EffectLeaseRef },
+): Promise<"proven" | "changed" | "refused"> {
+  const { id: agentId, taskId } = input.agent;
+  let markerEvent: Awaited<ReturnType<typeof insertSpawnFailureMarkerEvent>>;
+  const { value } = await withLifecyclePolicyRetry(db, () =>
+    commitOptionalTaskCardMutation<"proven" | "changed" | "refused">(
+      db,
+      {
+        taskId,
+        writerKind: "agent",
+        entitySources: ["agents"],
+        signals: [{ tag: "agentChanged" }, { tag: "taskChanged" }],
+      },
+      async (tx) => {
+        const changed = { changed: false, value: "changed" } as const;
+        const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId)).for(TASK_ROW_LOCK);
+        await tx
+          .select({ id: taskStates.taskId })
+          .from(taskStates)
+          .where(eq(taskStates.taskId, taskId))
+          .for("update");
+        const [agent] = await tx
+          .select()
+          .from(agents)
+          .where(and(eq(agents.id, agentId), eq(agents.taskId, taskId)))
+          .for("update");
+        if (
+          !task ||
+          !agent ||
+          agent.executionGeneration !== input.agent.executionGeneration ||
+          agent.turnIncarnationId !== input.agent.turnIncarnationId ||
+          !hasUnverifiedRemovedCheckout(agent) ||
+          (await lockActiveEffectLeaseForCommit(tx, input.lease)).outcome === "lost_lease"
+        )
+          return changed;
+        const [start] = await tx
+          .select({ inProgress: agentStartInProgressSql() })
+          .from(agents)
+          .where(eq(agents.id, agentId));
+        if (
+          start?.inProgress ||
+          (await readLiveSpawnOwner(tx, {
+            taskId,
+            agentId,
+            executionGeneration: agent.executionGeneration,
+          })) !== null ||
+          (await readTaskExecutionPaused(tx, { taskId, agentId })) ||
+          !(await conversationReviveOwed(tx, agent))
+        )
+          return changed;
+        if (await removedCheckoutSnapshot(tx, task, agent, true))
+          return { changed: false, value: "proven" };
+        const marker = {
+          errorType: "spawn_failed",
+          message: REMOVED_CHECKOUT_UNVERIFIED,
+        } as const;
+        await tx
+          .update(agents)
+          .set({
+            state: "errored",
+            ...stoppedAtFor("errored"),
+            ...runningTimeFor("errored"),
+            ...spawnFailureMarkerFields(marker),
+          })
+          .where(eq(agents.id, agentId));
+        markerEvent = await insertSpawnFailureMarkerEvent(tx, agent, marker);
+        return { changed: true, value: "refused" };
+      },
+    ),
+  );
+  if (value === "refused" && markerEvent) await publishInsertedTaskEvent(db, markerEvent);
+  return value;
+}
+
 /**
  * Run one revive repair. `already_converged` covers every shape that needs no
  * process from this owner: a generation that moved on, a live process, a task
- * that closed or went dormant, an agent automatic recovery must leave alone, or
- * an agent with no pending start demand. `retryable_not_started` keeps the
- * owner waiting when a paused task or a declined reopen started no process.
+ * that closed or went dormant, an agent automatic recovery must leave alone or
+ * whose repository cannot be proven, or an agent with no pending start demand.
+ * `retryable_not_started` keeps the owner waiting when a paused task, a changed
+ * agent or a declined reopen started no process.
  */
 export async function recoverConversationRevive(
   db: AppDb,
-  input: { taskId: string; targetAgentId: number; repairKey: string; routingRuntimeId?: string },
+  input: {
+    taskId: string;
+    targetAgentId: number;
+    repairKey: string;
+    routingRuntimeId?: string;
+    lease: EffectLeaseRef;
+  },
 ): Promise<"revived" | "already_converged" | "retryable_not_started"> {
   if (await readTaskExecutionPaused(db, { taskId: input.taskId, agentId: input.targetAgentId }))
     return "retryable_not_started";
@@ -308,23 +429,17 @@ export async function recoverConversationRevive(
   ) {
     return "already_converged";
   }
-  const state = await readTaskLifecycleState(db, input.taskId);
-  if (state === null || state.phase === "closed" || state.assessMode === "dormant") {
-    return "already_converged";
-  }
   const { agent } = snapshot;
   const live =
     agent.pid !== null &&
     agent.runtimeId !== null &&
     (await isRuntimeConnectedDb(db, agent.runtimeId));
-  if (
-    live ||
-    automaticRecoveryRefusal(agent, new Date(), await quotaAutoResumeForAgent(db, agent)) !== null
-  )
-    return "already_converged";
-  // The repair exists to deliver owed input. Without any, the agent stays at rest.
-  // Claims a stopped incarnation still holds are owed too: only the start re-arms them.
-  if (!(await hasPendingStartDemand(db, agent.id))) return "already_converged";
+  if (live || !(await conversationReviveOwed(db, agent))) return "already_converged";
+  if (hasUnverifiedRemovedCheckout(agent)) {
+    const check = await checkUnverifiedRevive(db, { agent, lease: input.lease });
+    if (check === "refused") return "already_converged";
+    if (check === "changed") return "retryable_not_started";
+  }
 
   const outcome = await reopenConversationalTaskForAgent(db, input.taskId, agent, {
     userId: "",
