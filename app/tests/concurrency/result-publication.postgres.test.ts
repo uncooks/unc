@@ -7,7 +7,20 @@ import {
   contentionAccounting,
   contentionRetryTime,
 } from "../helpers/postgres-task-state";
-import { waitFor } from "../helpers/assert";
+import { must, waitFor } from "../helpers/assert";
+import { heldDelivery, holdLocks } from "../helpers/postgres-lock-probes";
+import {
+  fixturePublicationStatus,
+  publicationCommandKind,
+  publicationForge,
+} from "../helpers/publication-forge";
+import { sealTestSecret } from "../helpers/secrets";
+import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
+import { lockProjectCoverage, requireRemoteSelection } from "@/server/git/remote-connection";
+import { prepareRemoteCredential } from "@/server/git/remote-credentials";
+import { assertSelectedRemoteBranchRules } from "@/server/git/remote-branch-rules";
+import { SignedCommitsRequiredError } from "@/server/git/errors";
+import { replaceVerifiedPatSlot, setGitPatAccess } from "@/server/git/pat-lifecycle";
 import { CommandAckLostError } from "@/server/runtime/command-errors";
 import {
   PublicationStartPending,
@@ -74,9 +87,13 @@ import { ulid } from "ulid";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import {
   agents,
+  credentialAccounts,
   documents,
   events,
   forgeSelfOperations,
+  gitReviewRequests,
+  projectBranchRules,
+  projectGitRemotes,
   resultMemberMergeCommands,
   documentProposals,
   documentRevisions,
@@ -114,6 +131,8 @@ import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { sweepExpiredLeases } from "@/server/task-state/effects/recovery";
 import { recomputeTaskEntityFields } from "@/server/task-state/entity-recompute";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
+import { useFakeContentionClock } from "../helpers/contention-clock";
+import type { AppDb } from "@/server/db/client";
 import { scaffoldTask } from "../helpers/fixtures";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import {
@@ -165,40 +184,32 @@ describePostgres("exact Result publication under real concurrency", () => {
   });
 
   const busyPublicationCases = ["retry", "supersede", "retire remote", "released hold"] as const;
-  function fixturePublicationStatus(headSha: string, branch: string) {
-    return {
-      id: "provider-91",
-      number: 91,
-      state: "open" as const,
-      webUrl: "https://github.com/o/r/pull/91",
-      sourceRepositoryId: "123",
-      targetRepositoryId: "123",
-      mergeable: null,
-      headBranch: branch,
-      targetBranch: "main",
-      headSha,
-      mergeCommitSha: null,
-      mergedAt: null,
-    };
-  }
   const runtimeCapabilities = ["pinned-publication-v1", "repository-bound-reads-v1"] as const;
-  it.each(busyPublicationCases)("handles busy publication %s", async (next) => {
-    const s = await scaffoldTask(seeder.db, { withWorker: false, coordinatorState: "working" });
+
+  /** A task whose connected coordinator is ready to submit a Result from its own branch. */
+  async function publishable(
+    options: { accountId?: string; userId?: string; branch?: string } = {},
+  ) {
+    const { branch: named, ...owner } = options;
+    const s = await scaffoldTask(seeder.db, {
+      withWorker: false,
+      coordinatorState: "working",
+      ...owner,
+    });
     await seedVerifiedGitCoordinator(seeder.db, s);
-    const branch = `publication-${s.taskId.toLowerCase()}`;
+    const branch = named ?? `publication-${s.taskId.toLowerCase()}`;
     const [pinnedTask] = await seeder.db
       .select({ remoteId: tasks.remoteId })
       .from(tasks)
       .where(eq(tasks.id, s.taskId));
     if (!pinnedTask?.remoteId) throw new Error("Missing pinned repository");
     const remote = { accountId: s.accountId, projectId: s.projectId, id: pinnedTask.remoteId };
-    let headSha = "a".repeat(40);
     await updateTaskPolicy(seeder.db, s.taskId, {
       deliveryCode: "required",
       resultRequirement: "required",
       validationEffort: "off",
     });
-    const recordHead = async () =>
+    const recordHead = async (headSha: string) =>
       seeder.db.insert(artifacts).values({
         ...(await allocateProjectArtifactSerial(seeder.db, s.taskId)),
         id: ulid(),
@@ -208,7 +219,8 @@ describePostgres("exact Result publication under real concurrency", () => {
         title: "Frozen push head",
         refData: { sha: headSha, branch, message: "Frozen push head" },
       });
-    await recordHead();
+    const headSha = "a".repeat(40);
+    await recordHead(headSha);
     const { runtimeId } = await createTestRuntime(seeder.db, {
       accountId: s.accountId,
     });
@@ -222,6 +234,40 @@ describePostgres("exact Result publication under real concurrency", () => {
       .update(agents)
       .set({ runtimeId, branchName: branch, turnIncarnationId: crypto.randomUUID() })
       .where(eq(agents.id, s.coordinator.id));
+    const submit = (summary: string) =>
+      deferredPostCommitWork.run([], () =>
+        submitResult(
+          seeder.db,
+          {
+            taskId: s.taskId,
+            projectId: s.projectId,
+            coordinatorAgentId: s.coordinator.id,
+            executionGeneration: 0,
+          },
+          { commandId: ulid(), summary, include: [] },
+        ),
+      );
+    const publicationFor = async (attemptId: string) => {
+      const [effect] = await seeder.db
+        .select()
+        .from(taskEffects)
+        .where(
+          and(
+            eq(taskEffects.taskId, s.taskId),
+            eq(taskEffects.effectKind, "result_publish"),
+            eq(taskEffects.target, attemptId),
+          ),
+        );
+      if (!effect) throw new Error("missing publication");
+      return effect;
+    };
+    return { ...s, branch, headSha, remote, runtimeId, recordHead, submit, publicationFor };
+  }
+
+  it.each(busyPublicationCases)("handles busy publication %s", async (next) => {
+    const s = await publishable();
+    const { remote, submit, publicationFor } = s;
+    const forge = publicationForge(s);
     const holder = await env.session("publication push holder");
     const worker = await env.session("publication push worker");
     const observed = instrumentPostgresPool(worker.db.$client);
@@ -277,89 +323,13 @@ describePostgres("exact Result publication under real concurrency", () => {
             pushId: args[1].pushId,
             runtimeId: args[0],
             authenticatedReport: { branch: args[1].branch },
-            outcome: { state: "succeeded", headSha },
+            outcome: { state: "succeeded", headSha: s.headSha },
           }),
         ).resolves.toMatchObject({ settled: true });
       }
-      if (args[1].type === "ProviderOp") {
-        const pr = fixturePublicationStatus(headSha, branch);
-        let value: object;
-        switch (args[1].op.type) {
-          case "findPullRequests":
-            value = [];
-            break;
-          case "createPullRequest":
-            value = {
-              id: pr.id,
-              number: pr.number,
-              webUrl: pr.webUrl,
-              headSha: pr.headSha,
-              sourceRepositoryId: pr.sourceRepositoryId,
-              targetRepositoryId: pr.targetRepositoryId,
-            };
-            break;
-          case "getPullRequest":
-            value = pr;
-            break;
-          default:
-            throw new Error(`Unexpected provider command: ${args[1].op.type}`);
-        }
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: args[4] ?? "provider",
-          accepted: true,
-          result: { ok: true, value },
-        };
-      }
-      return {
-        v: RUNTIME_PROTOCOL_VERSION,
-        kind: "commandAck",
-        commandId: args[4] ?? "push",
-        accepted: true,
-        result:
-          args[1].type === "WorktreeStatus"
-            ? {
-                gitBacked: true,
-                head: headSha,
-                branch,
-                dirty: false,
-                assignedBranch: branch,
-                assignedBranchHead: headSha,
-              }
-            : args[1].type === "GitPush"
-              ? { pushId: args[4], started: true }
-              : { branch, headSha },
-      };
+      return forge(args);
     });
     let sweep: ReturnType<typeof runEffectSweep> | undefined;
-    const submit = (summary: string) =>
-      deferredPostCommitWork.run([], () =>
-        submitResult(
-          seeder.db,
-          {
-            taskId: s.taskId,
-            projectId: s.projectId,
-            coordinatorAgentId: s.coordinator.id,
-            executionGeneration: 0,
-          },
-          { commandId: ulid(), summary, include: [] },
-        ),
-      );
-    const publicationFor = async (attemptId: string) => {
-      const [effect] = await seeder.db
-        .select()
-        .from(taskEffects)
-        .where(
-          and(
-            eq(taskEffects.taskId, s.taskId),
-            eq(taskEffects.effectKind, "result_publish"),
-            eq(taskEffects.target, attemptId),
-          ),
-        );
-      if (!effect) throw new Error("missing publication");
-      return effect;
-    };
     try {
       const first = await submit("Unsent push contention");
       const effect = await publicationFor(first.attemptId);
@@ -449,8 +419,8 @@ describePostgres("exact Result publication under real concurrency", () => {
           },
           { feedback: "none" },
         );
-        headSha = "b".repeat(40);
-        await recordHead();
+        s.headSha = "b".repeat(40);
+        await s.recordHead(s.headSha);
         const replacement = await submit("Revised Result");
         expect(replacement.attemptId).not.toBe(first.attemptId);
         replacementEffect = await publicationFor(replacement.attemptId);
@@ -512,7 +482,11 @@ describePostgres("exact Result publication under real concurrency", () => {
           .select()
           .from(gitPushRequests)
           .where(eq(gitPushRequests.ownerEffectId, replacementEffect.id));
-        expect(replacementPush).toMatchObject({ state: "succeeded", sendAttempts: 1, headSha });
+        expect(replacementPush).toMatchObject({
+          state: "succeeded",
+          sendAttempts: 1,
+          headSha: s.headSha,
+        });
         expect(sentIds).toEqual([replacementPush?.id]);
       } else {
         expect(done?.state).toBe("succeeded");
@@ -534,6 +508,435 @@ describePostgres("exact Result publication under real concurrency", () => {
       await audit.drop();
       await Promise.all([worker.end(), holder.end()]);
     }
+  });
+
+  type Publishable = Awaited<ReturnType<typeof publishable>>;
+  /**
+   * Run the real send fences and accept every publication command. `sent` lists what left a fence;
+   * `around` wraps a send; `inFence` runs as the frame goes out, with the fence still open.
+   */
+  function acceptPublication(
+    p: Publishable,
+    {
+      around = (_kind, send) => send(),
+      inFence,
+    }: {
+      around?: (kind: string, send: () => Promise<void>) => Promise<void>;
+      inFence?: (kind: string) => void;
+    } = {},
+  ) {
+    const sent: string[] = [];
+    const forge = publicationForge(p);
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      const [runtimeId, command] = args;
+      const kind = publicationCommandKind(args);
+      await around(kind, () =>
+        runSendBoundary(args, () => {
+          sent.push(kind);
+          inFence?.(kind);
+        }),
+      );
+      if (command.type === "GitPush")
+        await settleGitPush(seeder.db, {
+          pushId: command.pushId,
+          runtimeId,
+          authenticatedReport: { branch: command.branch },
+          outcome: { state: "succeeded", headSha: p.headSha },
+        });
+      return forge(args);
+    });
+    return sent;
+  }
+  const publishOnce = ["GitPush", "findPullRequests", "createPullRequest", "getPullRequest"];
+  const publicationSends = (sent: string[]) => sent.filter((kind) => publishOnce.includes(kind));
+  const coverageOf = ({ remote }: Publishable) => ({
+    accountId: remote.accountId,
+    projectId: remote.projectId,
+    remoteId: remote.id,
+  });
+  const heldAccount = (session: PostgresSession, accountId: string) =>
+    holdLocks(session, (tx) => lockAccountDeletionAuthority(tx, accountId, "update"));
+  async function publicationFailures(p: Publishable) {
+    return seeder.db
+      .select({ payload: events.payload })
+      .from(events)
+      .where(and(eq(events.taskId, p.taskId), eq(events.eventType, "ResultPublicationFailed")));
+  }
+
+  it("publishes a push and its pull request while deliveries and a forge job hold the account", async () => {
+    const p = await publishable();
+    const sent = acceptPublication(p);
+    const { attemptId } = await p.submit("Published under webhook load");
+    const effect = await p.publicationFor(attemptId);
+    const [one, two, job, worker] = await Promise.all([
+      env.session("delivery one"),
+      env.session("delivery two"),
+      env.session("forge job"),
+      env.session("loaded publisher"),
+    ]);
+    const observed = instrumentPostgresPool(worker.db.$client);
+    const holders = [
+      heldDelivery(one, coverageOf(p)),
+      heldDelivery(two, coverageOf(p)),
+      holdLocks(job, (tx) => lockProjectCoverage(tx, p.accountId, [p.projectId])),
+    ];
+    try {
+      await Promise.all(holders.map((holder) => holder.ready));
+      observed.start();
+      expect(await runEffectSweep(worker.db, { effectIds: [effect.id] })).toMatchObject({
+        claimed: 1,
+        completed: 1,
+      });
+      expect(observed.queries.filter((q) => q.errorCode !== undefined)).toEqual([]);
+      expect(publicationSends(sent)).toEqual(publishOnce);
+      expect(await p.publicationFor(attemptId)).toMatchObject({
+        state: "succeeded",
+        lastError: null,
+      });
+    } finally {
+      await Promise.all(holders.map((holder) => holder.end()));
+      observed.restore();
+      await Promise.all([one, two, job, worker].map((session) => session.end()));
+    }
+  });
+
+  /**
+   * A handle that stops around a transaction the test points at: `inFence` keeps the one that
+   * sends `kind` open, `betweenFences` waits after the next commit.
+   */
+  function stoppable(session: PostgresSession, kind: string) {
+    const reached = barrier();
+    const release = barrier();
+    let stopAt: "open" | "committed" | undefined;
+    const stop = async (at: typeof stopAt) => {
+      if (stopAt !== at) return;
+      stopAt = undefined;
+      reached.release();
+      await release.wait;
+    };
+    const db = new Proxy(session.db, {
+      get(source, property, receiver): AppDb[keyof AppDb] {
+        if (property !== "transaction")
+          return Reflect.get(source, property, receiver) as AppDb[keyof AppDb];
+        return async <T>(body: (tx: never) => Promise<T>): Promise<T> => {
+          const result = await session.db.transaction(async (tx) => {
+            const value = await body(tx as never);
+            await stop("open");
+            return value;
+          });
+          await stop("committed");
+          return result;
+        };
+      },
+    }) as AppDb;
+    return {
+      db,
+      inFence: (sent: string) => {
+        if (sent === kind) stopAt = "open";
+      },
+      betweenFences: () => {
+        stopAt = "committed";
+      },
+      reached: reached.wait,
+      release: () => {
+        release.release();
+      },
+    };
+  }
+
+  it.each([
+    "the push",
+    "the pull request lookup",
+    "the pull request reservation",
+    "the send of a reserved pull request",
+  ] as const)(
+    "waits uncharged while the account is held from %s on, then publishes one pull request",
+    async (from) => {
+      const kind = {
+        "the push": "GitPush",
+        "the pull request lookup": "findPullRequests",
+        "the pull request reservation": "createPullRequest",
+        "the send of a reserved pull request": "createPullRequest",
+      }[from];
+      const p = await publishable();
+      const holder = await env.session("exclusive account holder");
+      const worker = await env.session("bounded publisher");
+      const stop = stoppable(worker, kind);
+      let held: ReturnType<typeof holdLocks> | undefined;
+      const hold = () => (held ??= heldAccount(holder, p.accountId)).ready;
+      const sent = acceptPublication(p, {
+        around: async (sending, send) => {
+          if (sending !== kind || held) return send();
+          if (from !== "the send of a reserved pull request") {
+            await hold();
+            return send();
+          }
+          stop.betweenFences();
+          const reserved = stop.reached.then(hold).finally(stop.release);
+          await Promise.all([send(), reserved]);
+        },
+      });
+      const { attemptId } = await p.submit("Busy account");
+      const effect = await p.publicationFor(attemptId);
+      const observed = instrumentPostgresPool(worker.db.$client);
+      const audit = await installAgentErrorAudit(seeder, p.taskId, p.coordinator.id);
+      const clock = useFakeContentionClock();
+      const baseline = await contentionAccounting(seeder, effect.id, p.coordinator.id);
+      try {
+        observed.start();
+        // The holder outlives the whole run: only a bounded wait lets it return.
+        expect(await runEffectSweep(stop.db, { effectIds: [effect.id] })).toMatchObject({
+          claimed: 1,
+          failed: 0,
+          ambiguous: 0,
+        });
+        expect(held).toBeDefined();
+        expect(sent).not.toContain(kind);
+        // A push does not wait at all, everything after it gives up after one limited wait.
+        expect(observed.queries.flatMap((q) => q.errorCode ?? [])).toEqual(["55P03"]);
+        expect(await p.publicationFor(attemptId)).toMatchObject({
+          state: "pending",
+          lastError: null,
+        });
+        expect(await contentionAccounting(seeder, effect.id, p.coordinator.id)).toEqual(baseline);
+        expect(await publicationFailures(p)).toEqual([]);
+        await held?.end();
+
+        await runEffectSweep(worker.db, {
+          effectIds: [effect.id],
+          now: await contentionRetryTime(seeder, effect.id),
+        });
+        expect(await p.publicationFor(attemptId)).toMatchObject({
+          state: "succeeded",
+          lastError: null,
+        });
+        expect(sent.filter((command) => command === "GitPush")).toHaveLength(1);
+        expect(sent.filter((command) => command === "createPullRequest")).toHaveLength(1);
+        await audit.assertClean(env);
+      } finally {
+        await held?.end();
+        clock.restore();
+        observed.restore();
+        await audit.drop();
+        await Promise.all([holder.end(), worker.end()]);
+      }
+    },
+  );
+
+  it("publishes although the account stays busy through the optional reviewer request", async () => {
+    const p = await publishable();
+    const { anchor } = await requireRemoteSelection(seeder.db, coverageOf(p));
+    await seeder.db.insert(credentialAccounts).values({
+      id: ulid(),
+      userId: p.userId,
+      providerId: "github",
+      accountId: "123",
+      forgeLogin: "reviewer",
+    });
+    await seeder.db
+      .update(projectGitRemotes)
+      .set({
+        forgeAutomation: {
+          provider: "github",
+          host: "github.com",
+          repositoryId: must(anchor.forgeRepoId, "fixture repository"),
+          connectionKey: `${anchor.kind}:${anchor.integrationId}`,
+          runtimeId: p.runtimeId,
+          runAsUserId: p.userId,
+          implementWorkflowId: "implement",
+          converseWorkflowId: "converse",
+        },
+      })
+      .where(eq(projectGitRemotes.id, p.remote.id));
+    const holder = await env.session("reviewer account holder");
+    const refused: string[] = [];
+    const sent = acceptPublication(p, {
+      around: async (kind, send) => {
+        if (kind !== "request_reviewers") return send();
+        const held = heldAccount(holder, p.accountId);
+        try {
+          await held.ready;
+          await send();
+        } catch (error) {
+          refused.push(error instanceof Error ? error.name : "unknown");
+          throw error;
+        } finally {
+          await held.end();
+        }
+      },
+    });
+    const { attemptId } = await p.submit("Reviewer request under contention");
+    const effect = await p.publicationFor(attemptId);
+    const worker = await env.session("reviewer publisher");
+    const observed = instrumentPostgresPool(worker.db.$client);
+    try {
+      observed.start();
+      expect(await runEffectSweep(worker.db, { effectIds: [effect.id] })).toMatchObject({
+        completed: 1,
+      });
+      expect(refused).toEqual(["UnsentDispatchContentionError"]);
+      expect(observed.queries.flatMap((q) => q.errorCode ?? [])).toEqual(["55P03"]);
+      expect(sent).not.toContain("request_reviewers");
+      expect(sent.filter((kind) => kind === "createPullRequest")).toHaveLength(1);
+      expect(await p.publicationFor(attemptId)).toMatchObject({
+        state: "succeeded",
+        lastError: null,
+      });
+      expect(
+        await seeder.db
+          .select()
+          .from(gitReviewRequests)
+          .where(eq(gitReviewRequests.projectId, p.projectId)),
+      ).toHaveLength(1);
+    } finally {
+      observed.restore();
+      await Promise.all([holder.end(), worker.end()]);
+    }
+  });
+
+  it.each([
+    "account deletion",
+    "credential replacement",
+    "access change",
+    "a new signing rule",
+    "a changed signing rule",
+  ] as const)("%s waits for an in-flight pull request", async (writer) => {
+    const p = await publishable();
+    const coverage = coverageOf(p);
+    const { anchor } = await requireRemoteSelection(seeder.db, coverage);
+    const { integrationId, lifecycleRevision, accessRevision, repoUrl } = anchor;
+    const { credential } = await prepareRemoteCredential(seeder.db, coverage, "push");
+    const replacement = await sealTestSecret(
+      seeder.db,
+      p.accountId,
+      "replaced-token",
+      credential.envelope.bind,
+    );
+    if (writer === "a changed signing rule")
+      await seeder.db.insert(projectBranchRules).values({
+        projectId: p.projectId,
+        remoteId: p.remote.id,
+        repoUrl,
+        gitProvider: "github",
+        branch: "main",
+        requiresSignedCommits: false,
+        checkedAt: new Date(),
+      });
+    const worker = await env.session("fenced publisher");
+    const writing = await env.session("excluded writer");
+    const stop = stoppable(worker, "createPullRequest");
+    const sent = acceptPublication(p, { inFence: stop.inFence });
+    const { attemptId } = await p.submit("Fenced pull request");
+    const effect = await p.publicationFor(attemptId);
+    const write = async () => {
+      switch (writer) {
+        case "account deletion":
+          await writing.db.transaction((tx) =>
+            lockAccountDeletionAuthority(tx, p.accountId, "update"),
+          );
+          return;
+        case "credential replacement":
+          return writing.db.transaction(async (tx) => {
+            await replaceVerifiedPatSlot(tx, p.accountId, integrationId, replacement);
+          });
+        case "access change":
+          await setGitPatAccess(writing.db, {
+            accountId: p.accountId,
+            actorUserId: p.userId,
+            integrationId,
+            lifecycleRevision,
+            accessRevision,
+            access: { mode: "all_projects" },
+          });
+          return;
+        default:
+          await expect(
+            assertSelectedRemoteBranchRules(
+              writing.db,
+              {
+                anchor,
+                provider: { branchRules: () => Promise.resolve({ requiresSignedCommits: true }) },
+              } as never,
+              "main",
+            ),
+          ).rejects.toBeInstanceOf(SignedCommitsRequiredError);
+      }
+    };
+    const sweep = runEffectSweep(stop.db, { effectIds: [effect.id] });
+    const swept = Promise.allSettled([sweep]);
+    let written: Promise<PromiseSettledResult<void>[]> | undefined;
+    try {
+      await Promise.race([
+        stop.reached,
+        sweep.then(() => {
+          throw new Error("publication ended before its pull request was sent");
+        }),
+      ]);
+      const operation = write();
+      written = Promise.allSettled([operation]);
+      await env.waitUntilBlocked(writing, { operation });
+      stop.release();
+      await operation;
+      await sweep;
+    } finally {
+      stop.release();
+      await swept;
+      await written;
+      await Promise.all([worker.end(), writing.end()]);
+    }
+    expect(sent.filter((kind) => kind === "createPullRequest")).toHaveLength(1);
+  });
+
+  it("two publications of one branch open one pull request", async () => {
+    const one = await publishable();
+    const two = await publishable({
+      accountId: one.accountId,
+      userId: one.userId,
+      branch: one.branch,
+    });
+    expect(two.projectId).not.toBe(one.projectId);
+    const winner = await env.session("winning publisher");
+    const loser = await env.session("losing publisher");
+    const stop = stoppable(winner, "createPullRequest");
+    const looked = barrier();
+    const reserve = barrier();
+    let lookups = 0;
+    const sent = acceptPublication(one, {
+      inFence: stop.inFence,
+      around: async (kind, send) => {
+        await send();
+        // The second publication has pushed and looked before the first one opens its request.
+        if (kind !== "findPullRequests" || lookups++ > 0) return;
+        looked.release();
+        await reserve.wait;
+      },
+    });
+    const publicationOf = async (p: Publishable, summary: string) =>
+      p.publicationFor((await p.submit(summary)).attemptId);
+    const first = await publicationOf(one, "First of the branch");
+    const second = await publicationOf(two, "Second of the branch");
+    const losing = runEffectSweep(loser.db, { effectIds: [second.id] });
+    const lost = Promise.allSettled([losing]);
+    let winning: ReturnType<typeof runEffectSweep> | undefined;
+    try {
+      await Promise.race([looked.wait, losing]);
+      winning = runEffectSweep(stop.db, { effectIds: [first.id] });
+      await Promise.race([stop.reached, winning]);
+      reserve.release();
+      await env.waitUntilBlocked(loser, { operation: losing });
+      stop.release();
+      expect(await winning).toMatchObject({ completed: 1 });
+      await losing;
+    } finally {
+      reserve.release();
+      stop.release();
+      await lost;
+      await Promise.allSettled([winning]);
+      await Promise.all([winner.end(), loser.end()]);
+    }
+    expect(sent.filter((kind) => kind === "createPullRequest")).toHaveLength(1);
+    expect(await one.publicationFor(first.target)).toMatchObject({ state: "succeeded" });
+    expect((await two.publicationFor(second.target)).state).not.toBe("succeeded");
   });
 
   it("does not reserve a push for a coordinator whose start commits during the reservation", async () => {

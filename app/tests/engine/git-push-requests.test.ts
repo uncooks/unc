@@ -1,3 +1,5 @@
+import { hasLimitedLockWaits } from "@/server/runtime/authority-gate";
+import { withoutSchedulerAdmission } from "@/server/scheduler/admission-context";
 import { ulid } from "ulid";
 import { claimEffects } from "@/server/task-state/effects/claim";
 import { sshKeyBinding } from "@/lib/sealed-secret";
@@ -1440,7 +1442,8 @@ describe("git push requests", () => {
       const call = hook.mock.calls[0];
       if (!call) throw new Error("Missing exact PR hook call");
       const [hookDb, fence, operationId, number] = call;
-      expect(hookDb).toBe(db);
+      expect(withoutSchedulerAdmission(hookDb)).toBe(db);
+      expect(hasLimitedLockWaits(hookDb)).toBe(true);
       expect(fence).toMatchObject({
         owner: { taskId: s.taskId, projectId: s.projectId },
         repository: { forgeRepoId: "7" },

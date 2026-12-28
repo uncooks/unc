@@ -2,7 +2,9 @@ import { PROVIDER_COMMAND_ACK_SLACK_MS } from "@/server/runtime/command-timeouts
 import { requestFenceSchema, type RequestFence } from "@/server/integrations/forge/request-schema";
 import { isDeepStrictEqual } from "node:util";
 import { restarting, boundWait } from "@/server/git/forge-recovery";
+import { withoutSchedulerAdmission } from "@/server/scheduler/admission-context";
 import {
+  lockPublicationCoverage,
   pinnedCallSchema,
   validatePinnedCall,
   type PinnedCall,
@@ -1748,11 +1750,13 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     if (deletion && op.type !== "findCommentByMarker" && op.type !== "getCommentTarget")
       throw new CoverageChangedError();
     checkRemoteOperation(anchor, op, setupActor, ciRead, !!replyAttempt, confidentialChannel);
-    const repeatedPermissionRead =
+    const repeatedRead =
       nonWaiting === true &&
-      (op.type === "getCollaboratorPermission" || op.type === "getMemberAccessLevel");
+      (op.type === "getCollaboratorPermission" ||
+        op.type === "getMemberAccessLevel" ||
+        op.type === "branch_rules");
     // A socket on another replica runs this policy with that replica's own, unlimited handle.
-    const limitWaits = repeatedPermissionRead && !hasLimitedLockWaits(db);
+    const limitWaits = repeatedRead && !hasLimitedLockWaits(db);
     if (runtime.id !== authority.runtimeId || (anchor.slot && anchor.slot.kid !== kid))
       throw new CoverageChangedError();
     const forgeCommand =
@@ -1935,7 +1939,8 @@ const remoteDispatchPolicy = defineDispatchPolicy(
 );
 
 async function releasePossible(db: AppDb, id: string) {
-  await db.transaction((tx) => releasePinnedAttempt(tx, id, "possible"));
+  // A certified unsent create must be on record, or the next attempt would search for it.
+  await withoutSchedulerAdmission(db).transaction((tx) => releasePinnedAttempt(tx, id, "possible"));
 }
 
 const pinnedPolicy = defineDispatchPolicy(
@@ -1981,7 +1986,8 @@ const pinnedPolicy = defineDispatchPolicy(
     const run = (promote: boolean, send?: () => void) =>
       withLockSite("pinned publication dispatch", () =>
         db.transaction(async (tx) => {
-          await lockRemoteCoverage(tx, anchor.accountId, {
+          if (call.owner.producer.kind !== "archive") await limitLockWaits(tx);
+          await lockPublicationCoverage(tx, anchor, call.owner, {
             sessionGate: async () => {
               await lockRuntimeAuthorityGates(tx, [runtime.id], "share", { noWait: true });
               await authority.assertHeld(tx);

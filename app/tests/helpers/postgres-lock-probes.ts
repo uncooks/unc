@@ -1,5 +1,11 @@
 import { ulid } from "ulid";
+import { eq } from "drizzle-orm";
+import { expect } from "vitest";
+import { projectGitRemotes, projects } from "@/server/db/schema";
+import { lockLiveRemoteCoverage } from "@/server/git/remote-connection";
+import type { Tx } from "@/server/task-state/tx";
 import {
+  barrier,
   pgErrorInfo,
   type PostgresSession,
   type PostgresTestEnv,
@@ -289,4 +295,40 @@ export function expectProjectLockBeforeTaskLock(statements: readonly string[]): 
         .join("\n")}`,
     );
   }
+}
+
+/** Take locks in a transaction of this session and keep them until `end`. */
+export function holdLocks<T>(session: PostgresSession, lock: (tx: Tx) => Promise<T>) {
+  const held = barrier();
+  const release = barrier();
+  const holding = session.db.transaction(async (tx) => {
+    await lock(tx);
+    held.release();
+    await release.wait;
+  });
+  const drained = Promise.allSettled([holding]);
+  return {
+    ready: Promise.race([held.wait, holding]),
+    end: async () => {
+      release.release();
+      await drained;
+      await holding;
+    },
+  };
+}
+
+/** Hold what an overlapping webhook delivery of this repository holds. */
+export function heldDelivery(
+  session: PostgresSession,
+  f: { projectId: string; accountId: string; remoteId: string },
+) {
+  return holdLocks(session, async (tx) => {
+    expect(await lockLiveRemoteCoverage(tx, f.accountId, f.projectId)).toBe(true);
+    await tx.select().from(projects).where(eq(projects.id, f.projectId)).for("share");
+    await tx
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.id, f.remoteId))
+      .for("share");
+  });
 }

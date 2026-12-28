@@ -35,6 +35,7 @@ import { idleClaimProbe, readIdleCandidate } from "@/server/scheduler/idle-claim
 import { publicationConnectionChangedReason } from "@/server/engine/results/publication-fence";
 import { lockAccountKeyGenerations } from "@/server/kbs/account-custody";
 import { describeLockContention } from "@/server/db/error";
+import { withLimitedLockWaits } from "@/server/runtime/authority-gate";
 import { LOCK_TIMEOUT_CONTENTION_RETRY, withDbRetry } from "@/server/db/retry";
 import {
   createSendWitness,
@@ -3621,14 +3622,36 @@ async function releaseConvertedClaim(
 }
 
 /**
+ * A busy lock is not a failed push attempt: the effect waits uncharged and runs
+ * again. The push row and the pull request journal keep what was already sent.
+ * The dispatcher itself defers contention that certifies an unsent call.
+ */
+async function deferBusyPush(
+  run: () => Promise<EffectHandlerResult>,
+): Promise<EffectHandlerResult> {
+  try {
+    return await run();
+  } catch (error) {
+    if (
+      !(error instanceof Error) ||
+      error instanceof UnsentDispatchContentionError ||
+      !isLockContention(error)
+    )
+      throw error;
+    return { outcome: "contention_waiting", site: describeLockContention(error, "git push") };
+  }
+}
+
+/**
  * The `git_push` effect: drive the row, wait for its outcome, run the
  * follow-ups. An auto push that failed with a transient error is retried by
  * the same effect, see {@link admitAutoPushRetry}.
  */
-export async function handleGitPushEffect(
-  db: AppDb,
-  effect: TaskEffectRow,
-): Promise<EffectHandlerResult> {
+export function handleGitPushEffect(db: AppDb, effect: TaskEffectRow) {
+  return deferBusyPush(() => runGitPush(db, effect));
+}
+
+async function runGitPush(db: AppDb, effect: TaskEffectRow): Promise<EffectHandlerResult> {
   const payload = (effect.payload ?? {}) as GitPushEffectPayload;
   const { pushId } = payload;
   if (typeof pushId !== "string") {
@@ -4165,7 +4188,7 @@ async function readGoalSigningRules(
   const head = row?.branch ?? (await getCoordinatorAgentForTask(db, goalTaskId))?.branchName;
   const base = row?.defaultBranch ?? task.baseBranch;
   return recheckRecordedSigningRules(
-    db,
+    withLimitedLockWaits(db),
     { accountId: task.accountId, projectId: task.projectId, remoteId: task.remoteId },
     [base, head].flatMap((branch) => branch ?? []),
   );
@@ -4208,7 +4231,11 @@ async function refuseGoalSigning(
  * is retried with a fresh push and an uncertain start re-sends the same one.
  * Redaction registry admission refusal terminates the owner.
  */
-export async function runGoalPush(
+export function runGoalPush(db: AppDb, effect: TaskEffectRow, goalTaskId: string) {
+  return deferBusyPush(() => driveGoalPush(db, effect, goalTaskId));
+}
+
+async function driveGoalPush(
   db: AppDb,
   effect: TaskEffectRow,
   goalTaskId: string,

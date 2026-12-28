@@ -148,7 +148,8 @@ async function lockPinnedArchiveProject(
     repository.host !== new URL(pin.verifiedOwner.forgeOrigin).host
   )
     throw new McpToolError("provider terminal archive repository changed; retry");
-  if (pollId) await lockProjectCoverage(tx, pin.ref.accountId, [pin.ref.projectId]);
+  if (pollId || memberCommandId)
+    await lockProjectCoverage(tx, pin.ref.accountId, [pin.ref.projectId]);
   else await lockRemoteCoverage(tx, pin.ref.accountId);
   const project = await lockProjectRow(tx, input.projectId, "no key update");
   if (!project || project.accountId !== pin.ref.accountId)

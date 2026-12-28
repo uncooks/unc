@@ -34,8 +34,8 @@ import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-erro
 import {
   currentRemoteSelection,
   finishRemoteFence,
-  hasRemoteCoverageHeld,
   lockMemberPublicationRemote,
+  lockProjectCoverage,
   lockRemoteCoverage,
   lockRemoteFenceTarget,
   requireRemoteSelection,
@@ -631,15 +631,27 @@ async function fencePinnedOwner(
   };
 }
 
+/**
+ * A browser archive closes its task under the exclusive account lock, so its other fences
+ * take that lock too. Every other publication owner acts on one project.
+ */
+export async function lockPublicationCoverage(
+  tx: Tx,
+  anchor: RemoteAnchor,
+  owner: PinnedOwner,
+  options?: Parameters<typeof lockProjectCoverage>[3],
+) {
+  if (owner.producer.kind === "archive") await lockRemoteCoverage(tx, anchor.accountId, options);
+  else await lockProjectCoverage(tx, anchor.accountId, [owner.projectId], options);
+}
+
 export async function lockPinnedPublication(
   tx: Tx,
   f: PinnedFence,
   options: NonNullable<Parameters<typeof fencePinnedOwner>[3]> = {},
 ) {
   const member = "terminal" in f.owner && f.owner.producer.kind === "member";
-  // A member status may settle inside terminal ingress, which already owns full coverage.
-  if (!member || !hasRemoteCoverageHeld(tx, f.anchor.accountId))
-    await lockRemoteCoverage(tx, f.anchor.accountId);
+  await lockPublicationCoverage(tx, f.anchor, f.owner);
   const live = await fencePinnedOwner(tx, f.anchor, f.owner, options);
   if (member) {
     // The exact project and remote remain share-locked; the credential winner is still fresh.

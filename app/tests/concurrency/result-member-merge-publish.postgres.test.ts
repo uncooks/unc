@@ -75,7 +75,8 @@ import {
   connectTestRuntime,
   createTestRuntime,
 } from "../helpers/runtime-fixtures";
-import { nowaitProbe } from "../helpers/postgres-lock-probes";
+import { holdLocks, nowaitProbe } from "../helpers/postgres-lock-probes";
+import { lockProjectCoverage } from "@/server/git/remote-connection";
 import {
   recordResultDocumentProposalConflict,
   ResultDocumentProposalConflictError,
@@ -1287,11 +1288,8 @@ describePostgres("member merge publish races", () => {
     expect(mergePullRequest).not.toHaveBeenCalled();
   }, 30_000);
 
-  it("a concurrent original-dispatch retry cannot send a second merge PUT", async () => {
-    const f = await publishedResult();
-    const claimed = barrier(),
-      release = barrier();
-    const mergedStatus = {
+  function mergedStatusOf(f: Fixture) {
+    return {
       id: f.merged.eventPayload.providerPullRequestId,
       number: f.merged.eventPayload.number,
       state: "merged",
@@ -1305,6 +1303,35 @@ describePostgres("member merge publish races", () => {
       mergedAt: f.merged.eventPayload.occurredAt,
       mergeable: true,
     };
+  }
+
+  it("settles a merge while other work of the account keeps its shared lock", async () => {
+    const f = await publishedResult();
+    const mergedStatus = mergedStatusOf(f);
+    const mergePullRequest = vi.fn().mockResolvedValue(mergedStatus);
+    vi.mocked(pinnedProvider).mockReturnValue({
+      getPullRequestStatus: vi
+        .fn()
+        .mockResolvedValue({ ...mergedStatus, state: "open", mergeCommitSha: null }),
+      mergePullRequest,
+    } as never);
+    const other = holdLocks(holder, (tx) => lockProjectCoverage(tx, f.seeded.accountId, []));
+    try {
+      await other.ready;
+      await acceptAndMergeResult(first.db, f.input);
+      await settleDocumentApplication(f);
+      expect(await commandRow(f)).toEqual([expect.objectContaining({ state: "committed" })]);
+      expect(mergePullRequest).toHaveBeenCalledOnce();
+    } finally {
+      await other.end();
+    }
+  }, 30_000);
+
+  it("a concurrent original-dispatch retry cannot send a second merge PUT", async () => {
+    const f = await publishedResult();
+    const claimed = barrier(),
+      release = barrier();
+    const mergedStatus = mergedStatusOf(f);
     const getPullRequestStatus = vi
       .fn()
       .mockResolvedValue({ ...mergedStatus, state: "open", mergeCommitSha: null });

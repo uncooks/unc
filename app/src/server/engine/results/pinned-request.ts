@@ -10,6 +10,7 @@ import { pullRequestBelongsToRepository } from "@/server/git/repo-url";
 import type { AppDb } from "@/server/db/client";
 import { LOCK_TIMEOUT_CONTENTION_RETRY, retryWhileBusy, withDbRetry } from "@/server/db/retry";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
+import { withoutSchedulerAdmission } from "@/server/scheduler/admission-context";
 import { withUnsentDispatchContention } from "@/server/task-state/effects/lock-contention";
 import type { PullRequestStatus, CreatePullRequestResult } from "@/server/git/schemas";
 import {
@@ -51,8 +52,10 @@ export async function pinnedAction<T>(
   run: (provider: ReturnType<typeof pinnedProvider>) => Promise<T>,
 ) {
   const a = f.anchor;
+  // A handle that limits its lock waits turns off the retry of a busy cause.
+  const causes = withoutSchedulerAdmission(db);
   const admission = await externalCauseGate(
-    db,
+    causes,
     {
       ...pinnedPrCauseCoordinates(a),
       workKind:
@@ -86,7 +89,7 @@ export async function pinnedAction<T>(
           })
         : invoke(),
     );
-    if (admission.observedFailure) await clearExternalFailureCause(db, admission);
+    if (admission.observedFailure) await clearExternalFailureCause(causes, admission);
     return result;
   } catch (error) {
     if (archive && error instanceof UnsentDispatchContentionError) throw error;
@@ -110,7 +113,7 @@ export async function pinnedAction<T>(
           if (report) await recordExternalFailure(tx, report);
         }),
       );
-    } else if (report) await recordExternalFailure(db, report);
+    } else if (report) await recordExternalFailure(causes, report);
     throw error;
   }
 }

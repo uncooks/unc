@@ -1,5 +1,5 @@
 import { PROVIDER_COMMAND_ACK_SLACK_MS } from "@/server/runtime/command-timeouts";
-import { lockRemoteCoverage } from "@/server/git/remote-connection";
+import { lockProjectCoverage } from "@/server/git/remote-connection";
 import {
   providerMergeReceiptSelection,
   providerReviewHasExactBinding,
@@ -1857,10 +1857,10 @@ async function settleMemberMergeFromProviderStatus(
       writerKind: "result",
       signals: [],
       entitySources: [],
-      // Child acceptance takes account coverage before the goal task. The
+      // Child acceptance takes project coverage before the goal task. The
       // settlement fence reuses this transaction's coverage after the task lock.
       beforeTaskLock: async (tx) => {
-        await lockRemoteCoverage(tx, pin.fence.anchor.accountId);
+        await lockProjectCoverage(tx, pin.fence.anchor.accountId, [command.projectId]);
       },
     },
     async (tx) => {

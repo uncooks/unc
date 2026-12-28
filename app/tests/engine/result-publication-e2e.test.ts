@@ -1505,8 +1505,13 @@ describe("exact Result publication outbox", () => {
         forcedCommitFailure = true;
         throw Object.assign(new Error("lock timeout after CREATE socket write"), { code: "55P03" });
       });
-      expect(await runPublication(rolledBack, seeded.taskId)).toEqual({
-        outcome: "retry_scheduled",
+      expect(await runPublication(rolledBack, seeded.taskId)).toMatchObject({
+        outcome: "contention_deferred",
+      });
+      expect(await effect(db, seeded.taskId)).toMatchObject({
+        state: "pending",
+        retryAttempts: 0,
+        lastError: null,
       });
       expect(forcedCommitFailure).toBe(true);
       expect(socketCreates()).toHaveLength(1);

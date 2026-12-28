@@ -20,8 +20,12 @@ import {
   providerErrorCause,
   pushFailureReason,
 } from "@/server/engine/chat-failure-copy";
-import { withUnsentDispatchContention } from "@/server/task-state/effects/lock-contention";
-import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
+import {
+  isLockContention,
+  withUnsentDispatchContention,
+} from "@/server/task-state/effects/lock-contention";
+import { withLimitedLockWaits } from "@/server/runtime/authority-gate";
+import { withoutSchedulerAdmission } from "@/server/scheduler/admission-context";
 import { describeLockContention } from "@/server/db/error";
 import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
 import {
@@ -865,6 +869,8 @@ async function settlePublicationFailure(
       chatEvent: chatEvent?.row ?? null,
     };
   });
+  // Committed: no later attempt repeats what follows, so it does not limit its lock waits.
+  db = withoutSchedulerAdmission(db);
   // The Results frame goes first: the chat event's own task frame installs the
   // same card version without the `results` slice.
   if (committed.changed) {
@@ -1058,6 +1064,8 @@ async function settlePublicationSuccess(
     return staleOutcome === "lost_lease" ? "lost_lease" : "settled";
   }
   if (committed.outcome === "lost_lease") return "lost_lease";
+  // Committed: no later attempt repeats what follows, so it does not limit its lock waits.
+  db = withoutSchedulerAdmission(db);
   await boundary.settle(Promise.resolve(committed.publication), [payload.taskId]);
   if (postcommit.length) await flushFrozenResultInvalidationPostcommit(db, postcommit);
   if (committed.event) await publishInsertedTaskEvent(db, committed.event);
@@ -1179,7 +1187,10 @@ async function finishPinnedPublication(
   );
 }
 
-async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow) {
+async function handleResultPublishEffectInner(root: AppDb, claimed: TaskEffectRow) {
+  // A busy account, project or task ends this attempt after 2 s, and the effect runs again.
+  // Settling the attempt and recording a sent push wait on the root handle.
+  const db = withLimitedLockWaits(root);
   const payload = parsePayload(claimed);
   let ambiguousRetry = hasCreateEvidence(claimed);
   let effect = claimed;
@@ -1392,7 +1403,7 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
     if (row?.state === "dispatching") {
       const leased = effect;
       try {
-        row = await driveGitPush(db, pushId, {
+        row = await driveGitPush(root, pushId, {
           credential: { kind: "token" },
           nonWaiting: true,
           lockOwners: publicationOwnerPolicy.bind({
@@ -1595,7 +1606,7 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
         admission.failureRevision === pin.episode.failureRevision &&
         admission.credentialEpoch === pin.episode.credentialEpoch
       )
-        await clearExternalFailureCause(db, admission);
+        await clearExternalFailureCause(root, admission);
       const refused = await signingRefusal(fence, null);
       if (refused) return refused;
       return await finishPinnedPublication(db, effect, payload, fence.task, landed.id, false);
@@ -1603,9 +1614,9 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
     throw new PublicationOwnerStaleError("Missing pinned landing");
   } catch (error) {
     if (error instanceof PublicationLeaseLostError) return { outcome: "lost_lease" as const };
-    if (error instanceof UnsentDispatchContentionError) {
+    if (error instanceof Error && isLockContention(error)) {
       const site = describeLockContention(error, "publication");
-      const deferred = await deferEffectForContention(db, effect, {
+      const deferred = await deferEffectForContention(root, effect, {
         site,
       });
       return deferred.outcome === "applied"
@@ -1614,7 +1625,7 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
     }
     if (error instanceof PublicationWait)
       return {
-        outcome: await waitForPublication(db, effect, payload, error),
+        outcome: await waitForPublication(root, effect, payload, error),
       } as const;
     if (error instanceof PublicationOwnerStaleError) {
       console.warn("[publication] stale owner", {
@@ -1623,7 +1634,7 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
       });
       return {
         outcome: await settlePublicationFailure(
-          db,
+          root,
           effect,
           payload,
           error.message,
@@ -1641,7 +1652,7 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
       });
       return {
         outcome: await settlePublicationFailure(
-          db,
+          root,
           effect,
           payload,
           connectionReason,
@@ -1667,11 +1678,11 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
       error instanceof RepoRuntimeTargetError ||
       (error instanceof Error && isRuntimeRequiredError(error))
     ) {
-      return { outcome: await deferPublication(db, effect, reason) } as const;
+      return { outcome: await deferPublication(root, effect, reason) } as const;
     }
     return {
       outcome: await settlePublicationFailure(
-        db,
+        root,
         effect,
         payload,
         reason,
@@ -1727,6 +1738,7 @@ async function requestConflictChanges(
       commandId: `push-conflict:${row.id}`,
     });
   } catch (error) {
+    if (error instanceof Error && isLockContention(error)) throw error;
     console.warn(
       `[publication] request changes for push conflict on task ${payload.taskId}:`,
       error,

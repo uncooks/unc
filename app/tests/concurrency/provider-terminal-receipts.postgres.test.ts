@@ -18,6 +18,7 @@ import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { TaskTerminalLeaseBusyError } from "@/server/task-state/terminal-lease";
 import {
   ingestInTransaction,
+  ingestProviderTerminalEvent,
   publishProviderTerminalResult,
   type ProviderTerminalIngressInput,
 } from "@/server/engine/results/provider-terminal";
@@ -31,6 +32,9 @@ import {
   type PostgresTestEnv,
 } from "../helpers/postgres";
 import { scaffoldTask } from "../helpers/fixtures";
+import { must } from "../helpers/assert";
+import { holdLocks } from "../helpers/postgres-lock-probes";
+import { lockProjectCoverage } from "@/server/git/remote-connection";
 
 describePostgres("provider terminal receipt ordering", () => {
   let env: PostgresTestEnv;
@@ -391,6 +395,36 @@ describePostgres("provider terminal receipt ordering", () => {
         forgeRepoId: "7",
         commitSha: "d".repeat(40),
       });
+  });
+
+  it("closes a merged task from the browser only after other work releases its shared account lock", async () => {
+    const fixture = await seedTerminalTask(6107);
+    const { taskId, accountId, userId } = fixture.task;
+    const polled = fixture.poll.forInput(
+      terminal(fixture, "merged", "browser-close", "2026-09-06T05:00:00.000Z"),
+    );
+    const { repository, assertRequestEvidence } = must(polled.options.pollTaskPin, "poll evidence");
+    const other = holdLocks(second, (tx) => lockProjectCoverage(tx, accountId, []));
+    let closing: Promise<{ applied: boolean }> | undefined;
+    let settled: Promise<PromiseSettledResult<{ applied: boolean }>[]> | undefined;
+    try {
+      await other.ready;
+      closing = ingestProviderTerminalEvent(
+        first.db,
+        {
+          ...polled.input,
+          deliveryId: `provider-status:archive:${taskId}:browser-close`,
+          participantUserId: userId,
+        },
+        { archiveTaskPin: { repository, assertRequestEvidence } },
+      );
+      settled = Promise.allSettled([closing]);
+      expect(await env.waitUntilBlocked(first, { operation: closing })).toEqual([second.pid]);
+    } finally {
+      await other.end();
+      await settled;
+    }
+    expect(await closing).toMatchObject({ applied: true });
   });
 
   it.each(["closed", "stale", "unmatched", "unknown repository"] as const)(
