@@ -6170,8 +6170,8 @@ export const events = pgTable(
     index("events_task_nudge_cooldown_idx").on(t.taskId, sql`(${t.payload}->>'kind')`, t.id.desc())
       .where(sql`${t.eventType} = 'SystemInput'
         AND ${t.payload}->>'kind' IN ('long_idle_workers_nudge', 'stale_blocker_nudge')`),
-    // Task-scoped MCP tool-call scans (`task-uncover-view`, `dream-metrics`,
-    // `agent-guards`). Partial so it covers only McpToolCall rows.
+    // Task-scoped MCP tool-call scans (`dream-metrics`, `agent-guards`). Partial
+    // so it covers only McpToolCall rows.
     index("events_mcp_tool_call_idx")
       .on(t.taskId, t.createdAt)
       .where(sql`${t.eventType} = 'McpToolCall'`),
@@ -6181,6 +6181,37 @@ export const events = pgTable(
     index("events_mcp_tool_call_tool_idx")
       .on(sql`(${t.payload}->>'tool')`, t.taskId)
       .where(sql`${t.eventType} = 'McpToolCall'`),
+    // A task's calls that carry an Uncover record (`task-uncover-view`).
+    index("events_uncover_record_idx")
+      .on(t.taskId, t.id)
+      .where(
+        sql`${t.eventType} = 'McpToolCall' AND ${t.source} = 'agent' AND jsonb_typeof(${t.payload}->'uncover') = 'object'`,
+      ),
+    // Newest context frame per agent (`latestContextLengthsSql`). NULLS FIRST is
+    // what a plain `ORDER BY ... DESC` asks for.
+    index("events_context_length_latest_idx")
+      .on(t.taskId, t.agentId, t.createdAt.desc().nullsFirst(), t.id.desc().nullsFirst())
+      .where(sql`${t.eventType} = 'ContextLength'`),
+    // Per-message usage of agents without a cumulative total (`resolveUsageBundle`).
+    index("events_message_usage_idx")
+      .on(t.taskId, t.agentId)
+      .where(
+        sql`${t.eventType} IN ('AgentMessage', 'SubagentMessage') AND ${t.payload}->'usage'->>'inputTokens' IS NOT NULL`,
+      ),
+    // Rare facts that task detail reads look up in a journal of any length:
+    // the conversation floor, Uncover retractions and Result validation history.
+    index("events_sparse_task_facts_idx")
+      .on(t.taskId, t.eventType, t.id)
+      .where(
+        sql`${t.eventType} IN ('ConversationReset', 'UncoverRetracted', 'ValidationUnavailable', 'ResultValidationStarted', 'ResultValidationCompleted', 'ResultValidationErrored', 'ResultValidationCancelled')`,
+      ),
+    // Facts that can prove an agent's process is gone, from a wake on
+    // (`succeededWakeInputOwnerSql`).
+    index("events_agent_process_absence_idx")
+      .on(t.lifecycleAgentId, t.createdAt)
+      .where(
+        sql`${t.eventType} IN ('AgentLifecycleExited', 'AgentLifecycleSpawnFailed', 'AgentLifecycleReconciled')`,
+      ),
     // Per-project dream count (`countProjectDreams`) for memory-health quiescence.
     index("events_agent_dreaming_started_idx")
       .on(t.taskId, t.createdAt)

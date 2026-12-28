@@ -12,9 +12,22 @@ export interface AgentSlotWait {
   reason: "capacity" | "limit_too_small";
 }
 
-/** Exact active start ownership for the outer agent, including deferred forks. */
+/**
+ * Exact active start ownership for the outer agent, including deferred forks.
+ * The status function decides, because a pause takes precedence, but it walks
+ * the pause ancestry. `CASE` keeps it from running for an agent whose own row
+ * already rules out both arms of `agentSlotWaitingEvidenceSql`: neither holds
+ * with a process or without a runtime, a start needs an incarnation that has
+ * not ended, and a waiting fork needs no intentional stop. The gate reads only
+ * columns, since a probe here would be planned again in every projected field.
+ */
 export function agentSlotWaitingSql(alias = "agents"): SQL<boolean> {
-  return sql<boolean>`coalesce(${agentExecutionStatusSql(sql`${sql.identifier(alias)}.id`)} = 'slot_waiting', false)`;
+  const a = sql`${sql.identifier(alias)}`;
+  return sql<boolean>`(CASE WHEN ${a}.pid IS NULL AND ${a}.runtime_id IS NOT NULL
+      AND (${a}.runtime_spawn_terminal_incarnation_id IS DISTINCT FROM ${a}.turn_incarnation_id
+        OR ${a}.intentional_stop_at IS NULL)
+    THEN coalesce(${agentExecutionStatusSql(sql`${a}.id`)} = 'slot_waiting', false)
+    ELSE false END)`;
 }
 
 /** Exact slot-owner evidence, evaluated after pause applicability in the status function. */

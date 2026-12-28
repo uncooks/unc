@@ -8,6 +8,7 @@ import type { Tx } from "@/server/task-state/tx";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { historicalCommitCandidates } from "@/server/git/source-authority";
 import { withDbRetry } from "@/server/db/retry";
+import { disableTransactionJit } from "@/server/db/jit";
 import { taskVisibleToUserSql } from "@/server/db/task-visibility";
 import { TRPCError } from "@trpc/server";
 import { and, eq, getColumns } from "drizzle-orm";
@@ -336,6 +337,7 @@ export const taskHeavySlicesRouter = router({
   childrenSlice: protectedProcedure.input(inputSchema).query(async ({ ctx, input }) =>
     withDbRetry(() =>
       withTaskSnapshot(ctx, input, async (tx, task) => {
+        await disableTransactionJit(tx);
         const children = await resolveTaskChildren(tx, task, ctx.session.user.id);
         return { viewVersion: task.cardChangeSeq, ...children };
       }),

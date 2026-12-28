@@ -3069,6 +3069,19 @@ function describeRuntimeRefusal(error: unknown): string {
 const STRANDED_SPAWN_FAILED_AMBIGUITY = "spawn_ack_without_evidence";
 
 export function strandedSpawnFailedCandidatesQuery(db: AppDb, limit: number) {
+  // The limit keeps this a lookup by id. Without it the event type below joins
+  // the lookup, and a partial index on that type can answer it by reading every
+  // such event.
+  const lastFact = db
+    .select({
+      eventType: events.eventType,
+      payload: events.payload,
+      createdAt: events.createdAt,
+    })
+    .from(events)
+    .where(eq(events.id, agents.lastLifecycleEventId))
+    .limit(1)
+    .as("last_fact");
   return db
     .select({
       effectId: taskEffects.id,
@@ -3089,7 +3102,7 @@ export function strandedSpawnFailedCandidatesQuery(db: AppDb, limit: number) {
         isNull(agents.pid),
       ),
     )
-    .innerJoin(events, eq(events.id, agents.lastLifecycleEventId))
+    .innerJoinLateral(lastFact, sql`true`)
     .where(
       and(
         sql`${taskEffects.effectKind} IN ('runtime_spawn', 'runtime_wake')`,
@@ -3098,10 +3111,10 @@ export function strandedSpawnFailedCandidatesQuery(db: AppDb, limit: number) {
         sql`${taskEffects.ambiguityDetail}->>'kind' = ${STRANDED_SPAWN_FAILED_AMBIGUITY}`,
         sql`(${taskEffects.payload}->>'firstStart') IS DISTINCT FROM 'true'`,
         sql`${taskStates.phase} <> 'closed'`,
-        eq(events.eventType, "AgentLifecycleSpawnFailed"),
-        sql`${events.payload}->>'executionGeneration' = ${taskEffects.executionGeneration}::text`,
-        sql`${events.payload}->>'spawnIncarnationId' = ${taskEffects.spawnIncarnationId}`,
-        sql`${events.createdAt} > ${taskEffects.createdAt}`,
+        eq(lastFact.eventType, "AgentLifecycleSpawnFailed"),
+        sql`${lastFact.payload}->>'executionGeneration' = ${taskEffects.executionGeneration}::text`,
+        sql`${lastFact.payload}->>'spawnIncarnationId' = ${taskEffects.spawnIncarnationId}`,
+        sql`${lastFact.createdAt} > ${taskEffects.createdAt}`,
       ),
     )
     .orderBy(asc(taskEffects.createdAt), asc(taskEffects.id))

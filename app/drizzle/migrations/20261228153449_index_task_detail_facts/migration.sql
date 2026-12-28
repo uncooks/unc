@@ -1,0 +1,5 @@
+CREATE INDEX "events_uncover_record_idx" ON "events" ("task_id","id") WHERE "event_type" = 'McpToolCall' AND "source" = 'agent' AND jsonb_typeof("payload"->'uncover') = 'object';--> statement-breakpoint
+CREATE INDEX "events_context_length_latest_idx" ON "events" ("task_id","agent_id","created_at" DESC,"id" DESC) WHERE "event_type" = 'ContextLength';--> statement-breakpoint
+CREATE INDEX "events_message_usage_idx" ON "events" ("task_id","agent_id") WHERE "event_type" IN ('AgentMessage', 'SubagentMessage') AND "payload"->'usage'->>'inputTokens' IS NOT NULL;--> statement-breakpoint
+CREATE INDEX "events_sparse_task_facts_idx" ON "events" ("task_id","event_type","id") WHERE "event_type" IN ('ConversationReset', 'UncoverRetracted', 'ValidationUnavailable', 'ResultValidationStarted', 'ResultValidationCompleted', 'ResultValidationErrored', 'ResultValidationCancelled');--> statement-breakpoint
+CREATE INDEX "events_agent_process_absence_idx" ON "events" ("lifecycle_agent_id","created_at") WHERE "event_type" IN ('AgentLifecycleExited', 'AgentLifecycleSpawnFailed', 'AgentLifecycleReconciled');
