@@ -65,12 +65,12 @@ The goalie's single-removal service pass breaks down as follows. Its independent
 
 Warm; frame and settled are cumulative from request entry. Mention frame/recipient delivery can overlap spawn recovery and remain report-only; its exact claim/fence and combined/total limits remain binding.
 
-| flow    | C1a frame                 | final frame S/T/C | C1a settled               | final settled S/T/C | C1a total                 | final total S/T/C |
-| ------- | ------------------------- | ----------------- | ------------------------- | ------------------- | ------------------------- | ----------------- |
-| plain   | 134 / 11 · 39             | 40/3/10           | 139 / 12 · 42             | 52/5/14             | 167 / 18 · 51             | 80/11/23          |
-| doc     | 221–249 / 20–22 · 65–76   | 66/3/10           | 289–305 / 27–28 · 85–91   | 104/8/19            | 317–333 / 33–34 · 94–100  | 132/14/28         |
-| assess  | 287 / 24 · 74             | 42/3/10           | 292 / 25 · 77             | 54/5/14             | 329 / 32 · 88             | 79/10/22          |
-| mention | 635–654 / 45–48 · 230–238 | 435/35/125        | 867–881 / 73–75 · 303–306 | 479/38/135          | 951–965 / 85–87 · 341–344 | 548/50/158        |
+| flow    | C1a frame                 | final frame S/T/C  | C1a settled               | final settled S/T/C | C1a total                 | final total S/T/C  |
+| ------- | ------------------------- | ------------------ | ------------------------- | ------------------- | ------------------------- | ------------------ |
+| plain   | 134 / 11 · 39             | 40/3/10            | 139 / 12 · 42             | 52/5/14             | 167 / 18 · 51             | 80/11/23           |
+| doc     | 221–249 / 20–22 · 65–76   | 66/3/10            | 289–305 / 27–28 · 85–91   | 104/8/19            | 317–333 / 33–34 · 94–100  | 132/14/28          |
+| assess  | 287 / 24 · 74             | 42/3/10            | 292 / 25 · 77             | 54/5/14             | 329 / 32 · 88             | 79/10/22           |
+| mention | 635–654 / 45–48 · 230–238 | 493–501/35/130–131 | 867–881 / 73–75 · 303–306 | 550–558/40/139–140  | 951–965 / 85–87 · 341–344 | 627–635/51/163–164 |
 
 All four final warm flows have zero rollbacks and zero lazy publication groups. The assess chat keeps the Result review, so it carries no resume commit. Mention pre-frame publications remain separately charged; do not infer zero pre-frame publication from plain/doc/assess. Replay is 7/0/7 and emits no duplicate input. Auth is 4/0/0 in the in-process chat trace; HTTP auth is separately exercised.
 

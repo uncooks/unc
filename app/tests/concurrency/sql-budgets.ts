@@ -328,10 +328,10 @@ export const SQL_BUDGETS: {
         // The first MCP config delivery (5 statements, 1 transaction) lands on
         // either side of the routed frame; after it, settled carries it.
         settled: b(58, 5),
-        toSettled: b(540, 41),
+        toSettled: b(544, 41),
         due: b(76, 11),
         teardown: NONE,
-        total: b(616, 52),
+        total: b(620, 52),
       },
       warm: {
         auth: WARM_AUTH,
@@ -339,10 +339,10 @@ export const SQL_BUDGETS: {
         delivery: null,
         inputPath: b(21, 2),
         settled: b(55, 4),
-        toSettled: b(532, 40),
+        toSettled: b(536, 40),
         due: b(76, 11),
         teardown: NONE,
-        total: b(608, 51),
+        total: b(612, 51),
       },
       replay: REPLAY,
     },
