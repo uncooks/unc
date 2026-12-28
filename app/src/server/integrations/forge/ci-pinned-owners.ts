@@ -44,8 +44,8 @@ import {
 import {
   isForgeRemoteActivated,
   matchesForgeRemoteSubscription,
-  prepareForgeRemoteAuthority,
   readForgeRemote,
+  snapshotForgeRemote,
 } from "./remote-authority";
 import { loopSubscriptionOnRemote } from "./ci-loop-heads";
 import { exactDesignationCurrent } from "@/server/engine/results/publication";
@@ -470,24 +470,19 @@ async function loopCandidates(tx: Tx, head: Head, excludingProjects: string[]) {
 /** One reader per attachment. Its authority must still be the one the loop subscribed with. */
 async function selectLoopReaders(
   tx: Tx,
-  accountId: string,
   candidates: Awaited<ReturnType<typeof loopCandidates>>,
+  pins: ReadonlyMap<string, { reader: Pin | null }>,
 ) {
-  const refs = [...new Map(candidates.map((c) => [c.remoteId, c])).values()].map(
-    ({ projectId, remoteId }) => ({ accountId, projectId, remoteId }),
-  );
   const readers: LoopCiReader[] = [];
-  if (!refs.length) return readers;
-  const pins = await selectedPins(tx, refs);
-  for (const ref of refs) {
-    const pin = pins.get(ref.remoteId);
-    const authority = pin && (await prepareForgeRemoteAuthority(tx, ref, pin));
-    const remote = authority && (await readForgeRemote(tx, ref));
-    if (!pin || !remote || !isForgeRemoteActivated(remote, authority)) continue;
+  for (const remoteId of new Set(candidates.map((c) => c.remoteId))) {
+    const pin = pins.get(remoteId)?.reader;
+    const row = pin && (await readForgeRemote(tx, pin));
+    const authority = row && (await snapshotForgeRemote(tx, pin, pin, { row }));
+    if (!authority || !isForgeRemoteActivated(row, authority)) continue;
     const subscribed = candidates.some((c) => {
       const config = forgeRemoteSubscriptionConfigSchema.safeParse(c.config);
       return (
-        c.remoteId === ref.remoteId &&
+        c.remoteId === remoteId &&
         config.success &&
         matchesForgeRemoteSubscription(authority, config.data)
       );
@@ -614,7 +609,7 @@ export async function lockedCiOwners(
       loopWitnesses: [...pins].flatMap(([remoteId, { coordinates }]) =>
         attached.some((l) => l.remoteId === remoteId) ? [{ ...coordinates, remoteId }] : [],
       ),
-      loopReaders: await selectLoopReaders(tx, scope.accountId, attached),
+      loopReaders: await selectLoopReaders(tx, attached, pins),
     };
   };
   if (!pins.size)

@@ -262,6 +262,7 @@ export async function stageForgeRepositoryFact(
     if (m.terminalPipelineId && m.terminalPipelineId !== terminalPipelineId)
       throw Error("Signed pipeline changed");
     m.terminalPipelineId = terminalPipelineId;
+    if (copy.tagPipeline) m.tagPipeline = true;
     if (phase !== "reserve") {
       m.state = "admitted";
     } else {

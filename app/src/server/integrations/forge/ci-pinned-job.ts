@@ -67,7 +67,7 @@ import {
   type LoopCiReader,
   type PinnedOwner,
 } from "./ci-pinned-owners";
-import { settledCiHead, terminalCiInventory } from "./ci-loop-heads";
+import { loopFollowUpEnd, settledCiHead, terminalCiInventory } from "./ci-loop-heads";
 import { settlePinnedCi, type PinnedCiReceiptWriter } from "./ci-pinned-settle";
 import {
   CI_PENDING_STALL_MS,
@@ -100,17 +100,15 @@ const OWNED_SAFETY_READ_MS = 30_000;
 /** GitHub can list a new run after its hook. Reads of a covered commit no live
  * task owns wait at least this long, then as long as the demand is old. */
 const LOOP_FOLLOW_UP_MIN_MS = 30_000;
-/** The last such read falls within this time of the latest demand. */
-const LOOP_FOLLOW_UP_WINDOW_MS = 10 * 60_000;
 
 /** When to read a covered commit again without a new webhook. */
 function safetyRead({ row, owners }: Claim, scheduled: boolean, now: Date): Date | null {
   if (owners.length) return scheduled ? new Date(now.getTime() + OWNED_SAFETY_READ_MS) : null;
   // GitLab demand already waits for the pipeline its signed webhook names.
   if (row.provider !== "github") return null;
-  const demanded = row.updatedAt.getTime();
-  const next = now.getTime() + Math.max(LOOP_FOLLOW_UP_MIN_MS, now.getTime() - demanded);
-  return next - demanded <= LOOP_FOLLOW_UP_WINDOW_MS ? new Date(next) : null;
+  const age = now.getTime() - row.updatedAt.getTime();
+  const next = now.getTime() + Math.max(LOOP_FOLLOW_UP_MIN_MS, age);
+  return next <= loopFollowUpEnd(row) ? new Date(next) : null;
 }
 
 export const placementKey = (account: string) => "pinned-ci-placement:" + account;
@@ -287,13 +285,11 @@ async function schedule(
       ));
   if (!row.dueAt && !row.claimToken && !blocked && !row.runtimeUnplaceableSince && !outstanding)
     return null;
-  if (!readers.length && (liveWitness || loopWitness)) {
-    if (!row.claimToken && (mode === "access" || (row.runtimeUnplaceableSince && row.dueAt)))
-      await update(tx, id, { dueAt: null, eligibleCheckedAt: null });
-    else if (row.eligibleCheckedAt) await update(tx, id, { eligibleCheckedAt: null });
-    return null;
-  }
-  if (!liveWitness && !loopWitness) {
+  // A follow-up read can wait for a sleeping runtime longer than it is useful.
+  // A failure episode still finishes, so a Retry reaches the provider.
+  const lapsed =
+    settledCiHead(row) && !row.retryFirstFailedAt && at.getTime() > loopFollowUpEnd(row);
+  if (!liveWitness && (!loopWitness || lapsed)) {
     if (restarting() && mode !== "scheduled" && mode !== "offline") return null;
     await update(tx, id, {
       dueAt: null,
@@ -302,6 +298,12 @@ async function schedule(
       claimUntil: null,
       claimToken: null,
     });
+    return null;
+  }
+  if (!readers.length && (liveWitness || loopWitness)) {
+    if (!row.claimToken && (mode === "access" || (row.runtimeUnplaceableSince && row.dueAt)))
+      await update(tx, id, { dueAt: null, eligibleCheckedAt: null });
+    else if (row.eligibleCheckedAt) await update(tx, id, { eligibleCheckedAt: null });
     return null;
   }
   const pending = await tx

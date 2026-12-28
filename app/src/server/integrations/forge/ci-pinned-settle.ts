@@ -51,6 +51,7 @@ import { applyRecoveredCiSettlements } from "./ci-apply";
 import { cancelledCiNames, formatCiUploadRefs, scopedGitlabFailures } from "./ci-diagnostics";
 import { ciOutcomeOccurrenceId, pinnedEpisodeStart } from "./ci-outcome-occurrence";
 import { admitCiVerdict, ciVerdictAnnounced, ciVerdictDestinations } from "./ci-loop-event";
+import { loopFollowUpEnd } from "./ci-loop-heads";
 import { assertCiRead } from "./ci-pinned-fence";
 import type { Claim } from "./ci-pinned-job";
 import { ciArtifactSource, pinnedRequests } from "./ci-pinned-owners";
@@ -532,6 +533,12 @@ export async function settlePinnedCi(
     (await settledGeneration(db, { ...row, pendingAttempts: [] }, terminal, read)) !==
       row.generation;
   const generation = row.generation + 1;
+  // Create loops hear a verdict once, so it waits for the pipeline a webhook
+  // named. The wait ends because GitLab never lists some, such as child pipelines.
+  const loopsAwaitPipeline =
+    row.provider === "gitlab" &&
+    claim.loopReaders.length > 0 &&
+    (await dueWorkTime(db)).getTime() < loopFollowUpEnd(row);
   async function evaluate(tx: Tx, locked: Awaited<ReturnType<typeof assertCiRead>>) {
     const prior = await episodes(tx, row);
     const proofs = await proofOwners(tx, row);
@@ -763,7 +770,9 @@ export async function settlePinnedCi(
     });
     // An equal predecessor watermark is not proof of the signed pipeline.
     for (const hint of remaining) {
-      if (hint.mr && read.status === "ok") held.add(hint.mr);
+      if (read.status !== "ok") break;
+      if (hint.mr) held.add(hint.mr);
+      else if (hint.id && terminal && loopsAwaitPipeline) held.add(0);
     }
     const deliveryScopes = candidates?.filter((s) => s.mr || s.recipients.length || s.loops);
     const single = deliveryScopes?.length === 1 ? deliveryScopes[0] : undefined;

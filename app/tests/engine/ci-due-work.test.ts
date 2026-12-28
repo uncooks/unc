@@ -684,17 +684,80 @@ describe.each(["github", "gitlab"] as const)("CI of a %s commit no live task own
       expect(await f.created()).toHaveLength(1);
       expect(details).toHaveBeenCalledOnce();
     });
-  } else
-    it("ignores a tag on the commit", async () => {
+
+    it("drops a follow-up read that waited too long", async () => {
       const f = await ciLoopFixture(db, provider);
-      await f.hook({ branch: "v1", tag: true });
-      expect(await f.heads()).toEqual([]);
-      await f.hook({ id: 302 });
-      await f.hook({ id: 303, branch: "v2", tag: true });
-      checks.mockResolvedValue(failure(302));
+      await f.hook();
       await f.read();
-      expect(await f.events()).toMatchObject([{ payload: { branch: "main" } }]);
+      expect((await f.head()).dueAt).not.toBeNull();
+      const unread = "b".repeat(40);
+      await f.hook({ sha: unread });
+      await f.age("11 minutes");
+      checks.mockClear();
+      await f.drain("ci");
+      expect(checks.mock.calls.map(([input]) => input.sha)).toEqual([unread]);
+      expect(await f.head()).toMatchObject({ dueAt: null, inventoryStatus: "failed" });
+
+      await f.hook({ id: 302 });
+      await f.read();
+      expect(checks).toHaveBeenCalledTimes(2);
     });
+  } else {
+    it("waits for the pipeline its hook names", async () => {
+      const f = await ciLoopFixture(db, provider);
+      await f.hook({ id: 302, conclusion: "success" });
+      await f.read();
+      expect(await f.head()).toMatchObject({ generation: 0, inventoryStatus: "unknown" });
+      expect(await f.events()).toEqual([]);
+      expect(details).not.toHaveBeenCalled();
+      checks.mockResolvedValue(ciInventory(provider, [{ id: 302, conclusion: "success" }]));
+      await f.read();
+      await f.route();
+      expect(await f.head()).toMatchObject({ generation: 1, inventoryStatus: "passed" });
+      expect(await f.created()).toEqual([]);
+    });
+
+    it("announces the listed failure when the named pipeline never appears", async () => {
+      const f = await ciLoopFixture(db, provider);
+      await f.hook({ id: 302 });
+      await f.read();
+      expect(await f.events()).toEqual([]);
+      expect((await f.head()).dueAt).not.toBeNull();
+      await f.age("11 minutes");
+      await f.drain("ci");
+      await f.route();
+      const task = required(await f.created());
+      expect(await db.select().from(uploads).where(eq(uploads.taskId, task.id))).toHaveLength(1);
+      await f.read();
+      expect(await f.events()).toHaveLength(1);
+    });
+
+    it.each(["with", "without"])(
+      "ignores a tag on the commit, reserved %s its tag flag",
+      async (flag) => {
+        const unflagged = new Proxy(db, {
+          get(source, property, receiver): TestDb[keyof TestDb] {
+            if (property !== "transaction")
+              return Reflect.get(source, property, receiver) as TestDb[keyof TestDb];
+            return async <T>(body: (tx: never) => Promise<T>): Promise<T> => {
+              await source.execute(sql`UPDATE integration_inbox
+                SET access_target=access_target #- '{frozen,machine,tagPipeline}'
+                WHERE access_target#>>'{frozen,machine,state}'='reserved'`);
+              return source.transaction((tx) => body(tx as never));
+            };
+          },
+        });
+        const f = await ciLoopFixture(flag === "with" ? db : unflagged, provider);
+        await f.hook({ branch: "v1", tag: true });
+        expect(await f.heads()).toEqual([]);
+        await f.hook({ id: 302 });
+        await f.hook({ id: 303, branch: "v2", tag: true });
+        checks.mockResolvedValue(failure(302));
+        await f.read();
+        expect(await f.events()).toMatchObject([{ payload: { branch: "main" } }]);
+      },
+    );
+  }
 });
 
 describe("CI artifact upload endpoint", () => {
