@@ -560,6 +560,27 @@ describe.each(["github", "gitlab"] as const)("CI of a %s commit no live task own
     expect(details).toHaveBeenCalledOnce();
   });
 
+  it("names no branch while a second branch's webhook is stored but not handed over", async () => {
+    const f = await ciLoopFixture(db, provider);
+    checks.mockResolvedValue(
+      ciInventory(provider, [
+        { id: 301, conclusion: "success" },
+        { id: 302, conclusion: "failure" },
+      ]),
+    );
+    await f.hook({ conclusion: "success" });
+    await f.hook({ id: 302, branch: "release", queued: true });
+    await f.read();
+    const announced = async () => (await f.events()).map(({ payload }) => payload);
+    const verdict = expect.objectContaining({ branch: null, outcome: "failed" }) as object;
+    expect(await announced()).toEqual([verdict]);
+
+    await f.drain("facts");
+    expect(await f.head()).toMatchObject({ observedBranches: ["main", "release"] });
+    await f.read();
+    expect(await announced()).toEqual([verdict]);
+  });
+
   it("shows a blocked read in the loop's project and finishes it on Retry", async () => {
     const f = await ciLoopFixture(db, provider);
     checks.mockRejectedValueOnce(new GitProviderError("denied", 403));
@@ -805,12 +826,17 @@ describe.each(["github", "gitlab"] as const)("CI of a %s commit no live task own
       expect((await f.head()).dueAt).toBeNull();
     });
 
-    it("does not wait for a stored tag webhook", async () => {
+    it.each([
+      { name: "tag", hook: { branch: "v1", tag: true } },
+      { name: "merge request", hook: { branch: "feature", mr: true } },
+    ])("neither waits for a stored $name webhook nor takes its branch", async ({ hook }) => {
       const f = await ciLoopFixture(db, provider);
       await f.hook();
-      await f.hook({ id: 302, branch: "v1", tag: true, queued: true });
+      await f.hook({ ...hook, id: 302, queued: true });
       await f.read();
-      expect(await f.events()).toHaveLength(1);
+      expect((await f.events()).map(({ payload }) => payload)).toEqual([
+        expect.objectContaining({ branch: "main", outcome: "failed" }),
+      ]);
     });
 
     it("does not wait for a child pipeline, which GitLab never lists", async () => {

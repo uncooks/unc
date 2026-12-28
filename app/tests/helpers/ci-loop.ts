@@ -46,6 +46,8 @@ interface CiHookInput {
   job?: boolean;
   /** A GitLab pipeline another pipeline of the project started. */
   child?: boolean;
+  /** A GitLab merge request pipeline. */
+  mr?: boolean;
   conclusion?: Conclusion;
 }
 type Hook = Parameters<typeof ingestForgeFixture>[1];
@@ -298,6 +300,7 @@ function ciHook(
     tag = false,
     job = false,
     child = false,
+    mr = false,
     conclusion = "failure",
   }: CiHookInput,
 ): { event: string; payload: JsonObject } {
@@ -340,9 +343,10 @@ function ciHook(
             status,
             sha,
             tag,
-            source: child ? "parent_pipeline" : "push",
+            source: mr ? "merge_request_event" : child ? "parent_pipeline" : "push",
             ...ref,
           },
+          ...(mr && { merge_request: { id: 9001, iid: 7, target_project_id: 123 } }),
           builds: [],
         },
       };

@@ -7,6 +7,7 @@ import {
   saveProof,
   devWitnesses,
   consumeHints,
+  queuedBranches,
   signedHints,
   updateEpisode,
   type MrProof,
@@ -119,6 +120,9 @@ async function receipt(
   // No webhook is required for a branch-filtered follow-up. Conflicting
   // witnesses must not select an arbitrary branch on a shared commit.
   const branches = new Set(scope && !claim.loopReaders.length ? [] : row.observedBranches);
+  // A loop hears a verdict once, so a branch learned at a later handoff is too late.
+  if (claim.loopReaders.length)
+    for (const name of await queuedBranches(tx, row)) branches.add(name);
   for (const o of owners) {
     for (const name of [
       ...(!scope?.mr ? [o.pushBranch, ...o.branches.map((a) => a.refData.branch)] : []),

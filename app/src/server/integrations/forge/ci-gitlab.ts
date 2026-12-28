@@ -197,6 +197,34 @@ export function factPending() {
   return sql<boolean>`(${inbox.accessTarget}#>>'{frozen,machine,state}') is distinct from 'discarded' and ( (${inbox.accessTarget}#>>'{frozen,completion,kind}') IS NULL
     OR (${inbox.accessTarget}#>>'{frozen,completion,kind}') NOT IN ('handed_off', 'deletion_cancelled') )`;
 }
+/** A retained CI fact of the head's commit, whether or not it is attached to the head. */
+function factNamesCommit(h: Head) {
+  return sql`(${inbox.payload}#>>'{ci,headSha}'=${h.headSha}
+    and ${inbox.payload}#>>'{repository,host}'=${h.host}
+    and ${inbox.payload}#>>'{repository,id}'=${h.forgeRepoId}
+    and ${inbox.accessTarget}#>>'{frozen,machine,state}'<>'discarded'
+    and ${inbox.createdAt}>${dbNow()}-${FORGE_STAGED_FACT_RETAINED_MS}*interval '1 millisecond')`;
+}
+/** Branches that stored webhooks name for this commit and no handoff has added to the head yet. */
+export async function queuedBranches(db: Db, h: Head): Promise<string[]> {
+  const rows = await db
+    .selectDistinct({ branch: sql<string>`${inbox.payload}#>>'{ci,branch}'` })
+    .from(inbox)
+    .where(
+      and(
+        eq(inbox.accountId, h.accountId),
+        eq(inbox.provider, h.provider),
+        eq(inbox.connectionKey, STAGED),
+        factNamesCommit(h),
+        factPending(),
+        sql`${inbox.payload}#>>'{ci,branch}' is not null
+          and ${inbox.payload}#>>'{ci,mergeRequestIid}' is null
+          and ${inbox.accessTarget}#>'{frozen,machine,gitlabMr}' is null
+          and ${inbox.accessTarget}#>>'{frozen,machine,pipelineKind}' is distinct from 'tag'`,
+      ),
+    );
+  return rows.map(({ branch }) => branch);
+}
 const machineHintSchema = z.object({
   ciHint: ciHintSchema.optional(),
   terminalPipelineId: z.string().optional(),
@@ -227,15 +255,7 @@ export async function signedHints(db: Db, h: Head, commit = false): Promise<Hint
         eq(inbox.provider, "gitlab"),
         eq(inbox.connectionKey, STAGED),
         commit
-          ? or(
-              attached,
-              sql`(${inbox.payload}#>>'{ci,headSha}'=${h.headSha}
-                and ${inbox.payload}#>>'{ci,terminal}'='true'
-                and ${inbox.payload}#>>'{repository,host}'=${h.host}
-                and ${inbox.payload}#>>'{repository,id}'=${h.forgeRepoId}
-                and ${inbox.accessTarget}#>>'{frozen,machine,state}'<>'discarded'
-                and ${inbox.createdAt}>${dbNow()}-${FORGE_STAGED_FACT_RETAINED_MS}*interval '1 millisecond')`,
-            )
+          ? or(attached, and(factNamesCommit(h), sql`${inbox.payload}#>>'{ci,terminal}'='true'`))
           : attached,
       ),
     );
