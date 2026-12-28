@@ -35,6 +35,7 @@ import {
   ComboboxList,
   ComboboxTrigger,
 } from "@/components/ui/combobox";
+import { ControlHint } from "@/components/ui/control-hint";
 import { SettingsRow } from "@/components/ui/settings";
 import { Input } from "@/components/ui/input";
 import type { TemplatePathOption } from "@/lib/milkdown-placeholder";
@@ -322,34 +323,49 @@ export function LoopRuntimePicker({
   value,
   runtimes,
   pending,
-  invalid,
+  error,
   disabled,
   onChange,
 }: {
   value: string;
   runtimes: readonly RuntimeChoice[];
   pending: boolean;
-  invalid: boolean;
+  error: string | null;
   disabled: boolean;
   onChange: (value: string) => void;
 }) {
-  if (!pending && runtimes.length === 0) return <NoRuntimeAvailable testId="loop-no-runtime" />;
+  if (!pending && runtimes.length === 0)
+    return <NoRuntimeAvailable testId="loop-no-runtime" error={error} />;
+  const locked = disabled || pending;
   return (
-    <LoopSelect
-      align="end"
-      ariaLabel="Runtime"
-      testId="loop-runtime"
-      placeholder={pending ? "Loading runtimes…" : "Choose runtime"}
-      invalid={invalid}
-      value={value}
-      disabled={disabled || pending}
-      options={[
-        ...(value && !runtimes.some((runtime) => runtime.id === value)
-          ? [{ value, label: "Unavailable runtime", disabled: true }]
-          : []),
-        ...runtimes.map((runtime) => ({ value: runtime.id, label: runtimeChoiceLabel(runtime) })),
-      ]}
-      onChange={onChange}
-    />
+    <ControlHint
+      hint={error}
+      role="alert"
+      focusLabel={locked ? "Runtime" : undefined}
+      className="justify-end"
+    >
+      {(describedBy) => (
+        <LoopSelect
+          align="end"
+          ariaLabel="Runtime"
+          testId="loop-runtime"
+          placeholder={pending ? "Loading runtimes…" : "Choose runtime"}
+          invalid={error !== null}
+          describedBy={describedBy}
+          value={value}
+          disabled={locked}
+          options={[
+            ...(value && !runtimes.some((runtime) => runtime.id === value)
+              ? [{ value, label: "Unavailable runtime", disabled: true }]
+              : []),
+            ...runtimes.map((runtime) => ({
+              value: runtime.id,
+              label: runtimeChoiceLabel(runtime),
+            })),
+          ]}
+          onChange={onChange}
+        />
+      )}
+    </ControlHint>
   );
 }

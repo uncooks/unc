@@ -40,6 +40,7 @@ import { Input } from "@/components/ui/input";
 import { ChevronRight, Play, X } from "lucide-react";
 import { toast } from "sonner";
 import { PendingIcon } from "@/components/ui/pending-icon";
+import { ControlHint } from "@/components/ui/control-hint";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import {
@@ -283,6 +284,9 @@ function LoopEditorForm({
         types.some((type) => type.machineAuthenticated),
       )
     : {};
+  const workflowError = requiredErrors.workflowId ?? fieldError(/workflow/i);
+  const labelError = fieldError(/label/i);
+  const repeatsOverlapError = fieldError(/overlap.*Repeats|Repeats.*overlap/i);
   const missingFields = [
     requiredErrors.runAsUserId ? "a Run as member" : null,
     requiredErrors.workflowId ? "workflow" : null,
@@ -294,6 +298,20 @@ function LoopEditorForm({
   const providerTypes = (
     catalog.providers.find((p) => p.id === state.provider)?.types ?? []
   ).filter((type) => state.action === "create" || type.followUpSupported);
+  // Why the selected event is wrong or unavailable; an option's own label says
+  // the same of the others.
+  const selectedEventHint =
+    [
+      ...(state.eventTypes.length > 1 ? ["This loop fires on several events. Choose one."] : []),
+      ...providerTypes.flatMap((type) => {
+        if (!state.eventTypes.includes(type.type)) return [];
+        const availability = loopEventAvailability(type, state.authorityConfig, connectionOptions);
+        if (!availability || availability.state === "available") return [];
+        return [
+          availability.message ?? humanizeLoopCode(availability.reasonCode ?? availability.state),
+        ];
+      }),
+    ].join(" ") || null;
   const authorityKind = types[0]?.authorityKind ?? providerTypes[0]?.authorityKind ?? "";
   const hasConnections = providerTypes.some(
     (type) => type.authorityKind === authorityKind && type.hasConnections,
@@ -742,29 +760,32 @@ function LoopEditorForm({
           : "Principal authorizing machine-triggered follow-ups. Defaults to the loop author."
       }
     >
-      <div className="flex min-w-0 flex-col items-end gap-1">
-        <LoopSelect
-          align="end"
-          ariaLabel="Run as"
-          testId="loop-run-as"
-          placeholder="Choose member"
-          invalid={!!requiredErrors.runAsUserId}
-          value={state.runAsUserId}
-          disabled={disabled}
-          options={[
-            { value: "", label: "Choose member" },
-            ...(members.data ?? []).map((m) => ({ value: m.userId, label: m.name || m.email })),
-          ]}
-          onChange={(value) => {
-            updateField("runAsUserId", value);
-          }}
-        />
-        {requiredErrors.runAsUserId ? (
-          <p role="alert" className="text-xs text-destructive">
-            {requiredErrors.runAsUserId}
-          </p>
-        ) : null}
-      </div>
+      <ControlHint
+        hint={requiredErrors.runAsUserId}
+        role="alert"
+        focusLabel={disabled ? "Run as" : undefined}
+        className="justify-end"
+      >
+        {(describedBy) => (
+          <LoopSelect
+            align="end"
+            ariaLabel="Run as"
+            testId="loop-run-as"
+            placeholder="Choose member"
+            invalid={!!requiredErrors.runAsUserId}
+            describedBy={describedBy}
+            value={state.runAsUserId}
+            disabled={disabled}
+            options={[
+              { value: "", label: "Choose member" },
+              ...(members.data ?? []).map((m) => ({ value: m.userId, label: m.name || m.email })),
+            ]}
+            onChange={(value) => {
+              updateField("runAsUserId", value);
+            }}
+          />
+        )}
+      </ControlHint>
     </SettingsRow>
   );
   const editor = (
@@ -880,99 +901,91 @@ function LoopEditorForm({
                 label="Connection"
                 description="The installation or repository to listen on."
               >
-                <div className="flex min-w-0 flex-col items-end gap-1">
-                  <LoopSelect
-                    align="end"
-                    ariaLabel="Connection"
-                    testId="loop-connection"
-                    placeholder="Choose connection"
-                    value={connectionOptionKey(state.authorityConfig, connectionOptions)}
-                    disabled={disabled || connections.isFetching}
-                    options={connectionOptions.map((o) => ({
-                      value: connectionOptionValue(o),
-                      label: o.label,
-                    }))}
-                    onChange={(value) => {
-                      const option = connectionOptions.find(
-                        (o) => connectionOptionValue(o) === value,
-                      );
-                      if (option && isJsonObject(option.authorityConfig))
-                        updateField("authorityConfig", option.authorityConfig);
-                    }}
-                  />
-                  {connections.error && (
-                    <p role="alert" className="text-xs text-destructive">
-                      {loopReasonLabel(connections.error.message)}
-                    </p>
+                <ControlHint
+                  hint={connections.error && loopReasonLabel(connections.error.message)}
+                  role="alert"
+                  focusLabel={disabled || connections.isFetching ? "Connection" : undefined}
+                  className="justify-end"
+                >
+                  {(describedBy) => (
+                    <LoopSelect
+                      align="end"
+                      ariaLabel="Connection"
+                      testId="loop-connection"
+                      invalid={connections.error !== null}
+                      describedBy={describedBy}
+                      placeholder="Choose connection"
+                      value={connectionOptionKey(state.authorityConfig, connectionOptions)}
+                      disabled={disabled || connections.isFetching}
+                      options={connectionOptions.map((o) => ({
+                        value: connectionOptionValue(o),
+                        label: o.label,
+                      }))}
+                      onChange={(value) => {
+                        const option = connectionOptions.find(
+                          (o) => connectionOptionValue(o) === value,
+                        );
+                        if (option && isJsonObject(option.authorityConfig))
+                          updateField("authorityConfig", option.authorityConfig);
+                      }}
+                    />
                   )}
-                </div>
+                </ControlHint>
               </SettingsRow>
             )}
             {providerTypes.length > 0 && (
               <SettingsRow label="Event" description="The event that fires this loop.">
-                <div className="flex min-w-0 flex-col items-end gap-1">
-                  <LoopSelect
-                    align="end"
-                    ariaLabel="Event"
-                    testId="loop-event-type"
-                    placeholder="Choose event"
-                    value={state.eventTypes[0] ?? ""}
-                    disabled={disabled}
-                    invalid={state.eventTypes.length > 1}
-                    options={providerTypes.map((type) => {
-                      const availability = loopEventAvailability(
-                        type,
-                        state.authorityConfig,
-                        connectionOptions,
-                      );
-                      const reason =
-                        !state.eventTypes.includes(type.type) &&
-                        availability &&
-                        availability.state !== "available"
-                          ? (availability.message ??
-                            humanizeLoopCode(availability.reasonCode ?? availability.state))
-                          : null;
-                      const unavailable = reason !== null;
-                      return {
-                        value: type.type,
-                        // A disabled option says why; the selected event's reason renders below.
-                        label: reason ? `${type.label} — ${reason}` : type.label,
-                        disabled:
-                          unavailable ||
-                          (!state.eventTypes.includes(type.type) &&
-                            type.hasConnections &&
-                            connections.isFetching),
-                      };
-                    })}
-                    onChange={(value) => {
-                      setState((s) => withLoopEventTypes(s, [value], catalog));
-                    }}
-                  />
-                  {state.eventTypes.length > 1 && (
-                    <p role="alert" className="text-xs text-destructive">
-                      This loop fires on several events. Choose one.
-                    </p>
+                {/* The icon sits left of the picker, whose right edge lines up
+                    with the rows around it. */}
+                <ControlHint
+                  hint={selectedEventHint}
+                  {...(state.eventTypes.length > 1 ? { role: "alert" as const } : {})}
+                  testId={`loop-event-availability-${state.eventTypes[0] ?? ""}`}
+                  focusLabel={disabled ? "Event" : undefined}
+                  mark
+                  className="flex-row-reverse"
+                >
+                  {(describedBy) => (
+                    <LoopSelect
+                      align="end"
+                      ariaLabel="Event"
+                      testId="loop-event-type"
+                      describedBy={describedBy}
+                      placeholder="Choose event"
+                      value={state.eventTypes[0] ?? ""}
+                      disabled={disabled}
+                      invalid={state.eventTypes.length > 1}
+                      options={providerTypes.map((type) => {
+                        const availability = loopEventAvailability(
+                          type,
+                          state.authorityConfig,
+                          connectionOptions,
+                        );
+                        const reason =
+                          !state.eventTypes.includes(type.type) &&
+                          availability &&
+                          availability.state !== "available"
+                            ? (availability.message ??
+                              humanizeLoopCode(availability.reasonCode ?? availability.state))
+                            : null;
+                        const unavailable = reason !== null;
+                        return {
+                          value: type.type,
+                          // A disabled option says why; the selected event's is the picker's tooltip.
+                          label: reason ? `${type.label} — ${reason}` : type.label,
+                          disabled:
+                            unavailable ||
+                            (!state.eventTypes.includes(type.type) &&
+                              type.hasConnections &&
+                              connections.isFetching),
+                        };
+                      })}
+                      onChange={(value) => {
+                        setState((s) => withLoopEventTypes(s, [value], catalog));
+                      }}
+                    />
                   )}
-                  {providerTypes.map((type) => {
-                    if (!state.eventTypes.includes(type.type)) return null;
-                    const availability = loopEventAvailability(
-                      type,
-                      state.authorityConfig,
-                      connectionOptions,
-                    );
-                    if (!availability || availability.state === "available") return null;
-                    return (
-                      <p
-                        key={type.type}
-                        className="text-xs text-t3"
-                        data-testid={`loop-event-availability-${type.type}`}
-                      >
-                        {availability.message ??
-                          humanizeLoopCode(availability.reasonCode ?? availability.state)}
-                      </p>
-                    );
-                  })}
-                </div>
+                </ControlHint>
               </SettingsRow>
             )}
             {state.provider === "schedule" && (
@@ -1138,8 +1151,12 @@ function LoopEditorForm({
                       const pathType = pathOptions.find((option) => option.path === path)?.type;
                       const ops = conditionOpsForType(pathType);
                       const pathInvalid = /^task(?:[.\[]|$)/.test(path) && pathType === undefined;
-                      const invalid =
-                        pathInvalid || (error?.startsWith(`Condition ${path}:`) ?? false);
+                      // An unavailable field is the path picker's error, any
+                      // other the value's.
+                      const valueError =
+                        !pathInvalid && error?.startsWith(`Condition ${path}:`) ? error : null;
+                      const pickedValue =
+                        row.op === "exists" || (pathType === "boolean" && row.op !== "in");
                       const patch = (change: Partial<ConditionDraft>) => {
                         setState((s) => ({
                           ...s,
@@ -1154,24 +1171,38 @@ function LoopEditorForm({
                           className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 sm:grid-cols-[minmax(0,1fr)_9rem_minmax(0,1fr)_auto]"
                           data-testid="loop-condition"
                         >
-                          <ConditionPathPicker
-                            ariaLabel={`Condition ${String(index + 1)} field`}
-                            testId={`loop-condition-path-${String(index)}`}
-                            value={path}
-                            options={pathOptions}
-                            disabled={disabled}
-                            invalid={invalid}
-                            onChange={(next) => {
-                              const nextOps = conditionOpsForType(
-                                pathOptions.find((option) => option.path === next)?.type,
-                              );
-                              patch({
-                                path: next,
-                                storedValue: undefined,
-                                op: nextOps.includes(row.op) ? row.op : (nextOps[0] ?? "exists"),
-                              });
-                            }}
-                          />
+                          <ControlHint
+                            hint={pathInvalid ? "Destination fields are unavailable here" : null}
+                            role="alert"
+                            focusLabel={
+                              disabled ? `Condition ${String(index + 1)} field` : undefined
+                            }
+                            className="w-full"
+                          >
+                            {(describedBy) => (
+                              <ConditionPathPicker
+                                ariaLabel={`Condition ${String(index + 1)} field`}
+                                describedBy={describedBy}
+                                testId={`loop-condition-path-${String(index)}`}
+                                value={path}
+                                options={pathOptions}
+                                disabled={disabled}
+                                invalid={pathInvalid}
+                                onChange={(next) => {
+                                  const nextOps = conditionOpsForType(
+                                    pathOptions.find((option) => option.path === next)?.type,
+                                  );
+                                  patch({
+                                    path: next,
+                                    storedValue: undefined,
+                                    op: nextOps.includes(row.op)
+                                      ? row.op
+                                      : (nextOps[0] ?? "exists"),
+                                  });
+                                }}
+                              />
+                            )}
+                          </ControlHint>
                           <LoopSelect
                             ariaLabel={`Condition ${String(index + 1)} operator`}
                             testId={`loop-condition-op-${String(index)}`}
@@ -1190,32 +1221,44 @@ function LoopEditorForm({
                                 });
                             }}
                           />
-                          {row.op === "exists" || (pathType === "boolean" && row.op !== "in") ? (
-                            <LoopSelect
-                              ariaLabel={`Condition ${String(index + 1)} value`}
-                              testId={`loop-condition-value-${String(index)}`}
-                              className="w-full"
-                              placeholder="Choose"
-                              value={
-                                row.op === "exists" ? String(row.value !== "false") : row.value
+                          {pickedValue ? (
+                            <ControlHint
+                              hint={valueError}
+                              role="alert"
+                              focusLabel={
+                                disabled ? `Condition ${String(index + 1)} value` : undefined
                               }
-                              invalid={invalid}
-                              disabled={disabled}
-                              options={[
-                                { value: "true", label: "Yes" },
-                                { value: "false", label: "No" },
-                              ]}
-                              onChange={(value) => {
-                                patch({ value });
-                              }}
-                            />
+                              className="w-full"
+                            >
+                              {(describedBy) => (
+                                <LoopSelect
+                                  describedBy={describedBy}
+                                  ariaLabel={`Condition ${String(index + 1)} value`}
+                                  testId={`loop-condition-value-${String(index)}`}
+                                  className="w-full"
+                                  placeholder="Choose"
+                                  value={
+                                    row.op === "exists" ? String(row.value !== "false") : row.value
+                                  }
+                                  invalid={valueError !== null}
+                                  disabled={disabled}
+                                  options={[
+                                    { value: "true", label: "Yes" },
+                                    { value: "false", label: "No" },
+                                  ]}
+                                  onChange={(value) => {
+                                    patch({ value });
+                                  }}
+                                />
+                              )}
+                            </ControlHint>
                           ) : (
                             <Input
                               {...submission.asyncProps}
                               className="min-w-0"
                               aria-label={`Condition ${String(index + 1)} value`}
                               data-testid={`loop-condition-value-${String(index)}`}
-                              aria-invalid={invalid}
+                              aria-invalid={valueError !== null}
                               disabled={disabled}
                               placeholder={row.op === "in" ? "Comma-separated values" : "Value"}
                               value={row.value}
@@ -1238,9 +1281,9 @@ function LoopEditorForm({
                           >
                             <X width={14} height={14} />
                           </button>
-                          {invalid && (
+                          {!pickedValue && valueError && (
                             <p role="alert" className="col-span-full text-xs text-destructive">
-                              {pathInvalid ? "Destination fields are unavailable here" : error}
+                              {valueError}
                             </p>
                           )}
                         </div>
@@ -1565,100 +1608,98 @@ function LoopEditorForm({
                   label="Workflow"
                   description="Per-role model overrides live in the picker."
                 >
-                  <div className="min-w-0">
-                    <WorkflowSelect
-                      invalid={!!requiredErrors.workflowId || !!fieldError(/workflow/i)}
-                      workflowList={workflowOptions}
-                      selectedWorkflowId={state.workflowId || null}
-                      onSelectWorkflow={(id) => {
-                        setState((s) => ({
-                          ...s,
-                          workflowId: id,
-                          coordinatorAgentOverride: null,
-                          workerAgentOverrides: {},
-                          validationEffort: workflowOptions.find((w) => w.id === id)
-                            ?.defaultValidatorRoleId
-                            ? s.validationEffort
-                            : "off",
-                        }));
-                      }}
-                      selectPending={false}
-                      disabled={disabled}
-                      coordinatorConfig={coordinator}
-                      coordinatorRole={workflow.data?.coordinatorRole ?? null}
-                      onCoordinatorConfigChange={(next) => {
-                        updateField(
-                          "coordinatorAgentOverride",
-                          workflow.data?.coordinatorAgent &&
-                            sameConfig(next, workflow.data.coordinatorAgent)
-                            ? null
-                            : next,
-                        );
-                      }}
-                      workerRoles={workflow.data?.workerRoles ?? []}
-                      selectedRuntime={selectedRuntime}
-                      overrides={state.workerAgentOverrides}
-                      onOverridesChange={(next) => {
-                        updateField("workerAgentOverrides", next);
-                      }}
-                    />
-                    {(requiredErrors.workflowId ?? fieldError(/workflow/i)) && (
-                      <p role="alert" className="mt-1 text-xs text-destructive">
-                        {requiredErrors.workflowId ?? fieldError(/workflow/i)}
-                      </p>
+                  <ControlHint
+                    hint={workflowError}
+                    role="alert"
+                    focusLabel={disabled ? "Workflow" : undefined}
+                  >
+                    {(describedBy) => (
+                      <WorkflowSelect
+                        invalid={workflowError !== null}
+                        describedBy={describedBy}
+                        workflowList={workflowOptions}
+                        selectedWorkflowId={state.workflowId || null}
+                        onSelectWorkflow={(id) => {
+                          setState((s) => ({
+                            ...s,
+                            workflowId: id,
+                            coordinatorAgentOverride: null,
+                            workerAgentOverrides: {},
+                            validationEffort: workflowOptions.find((w) => w.id === id)
+                              ?.defaultValidatorRoleId
+                              ? s.validationEffort
+                              : "off",
+                          }));
+                        }}
+                        selectPending={false}
+                        disabled={disabled}
+                        coordinatorConfig={coordinator}
+                        coordinatorRole={workflow.data?.coordinatorRole ?? null}
+                        onCoordinatorConfigChange={(next) => {
+                          updateField(
+                            "coordinatorAgentOverride",
+                            workflow.data?.coordinatorAgent &&
+                              sameConfig(next, workflow.data.coordinatorAgent)
+                              ? null
+                              : next,
+                          );
+                        }}
+                        workerRoles={workflow.data?.workerRoles ?? []}
+                        selectedRuntime={selectedRuntime}
+                        overrides={state.workerAgentOverrides}
+                        onOverridesChange={(next) => {
+                          updateField("workerAgentOverrides", next);
+                        }}
+                      />
                     )}
-                  </div>
+                  </ControlHint>
                 </SettingsRow>
                 {state.runtimeRouting === "runtime" && (
                   <SettingsRow
                     label="Runtime"
                     description="The machine that runs tasks created by this loop."
                   >
-                    <div className="flex min-w-0 flex-col items-end gap-1">
-                      <LoopRuntimePicker
-                        value={state.runtimeId}
-                        runtimes={runtimes.data ?? []}
-                        pending={runtimes.isPending}
-                        invalid={!!requiredErrors.runtimeId || !!fieldError(/runtime/i)}
-                        disabled={disabled}
-                        onChange={(value) => {
-                          updateField("runtimeId", value);
-                        }}
-                      />
-                      {(requiredErrors.runtimeId ?? fieldError(/runtime/i)) && (
-                        <p role="alert" className="text-xs text-destructive">
-                          {requiredErrors.runtimeId ?? fieldError(/runtime/i)}
-                        </p>
-                      )}
-                    </div>
+                    <LoopRuntimePicker
+                      value={state.runtimeId}
+                      runtimes={runtimes.data ?? []}
+                      pending={runtimes.isPending}
+                      error={requiredErrors.runtimeId ?? fieldError(/runtime/i)}
+                      disabled={disabled}
+                      onChange={(value) => {
+                        updateField("runtimeId", value);
+                      }}
+                    />
                   </SettingsRow>
                 )}
                 <SettingsRow label="Label" description="Files the task in its Tasks pane group.">
-                  <div className="flex min-w-0 flex-col items-end gap-1">
-                    <LoopSelect
-                      align="end"
-                      ariaLabel="Label"
-                      testId="loop-label"
-                      invalid={!!fieldError(/label/i)}
-                      value={state.labelId ?? ""}
-                      disabled={disabled}
-                      options={[
-                        { value: "", label: "No label" },
-                        ...(labels.data ?? []).map((label) => ({
-                          value: label.id,
-                          label: label.name,
-                        })),
-                      ]}
-                      onChange={(value) => {
-                        updateField("labelId", value || null);
-                      }}
-                    />
-                    {fieldError(/label/i) && (
-                      <p role="alert" className="text-xs text-destructive">
-                        {error}
-                      </p>
+                  <ControlHint
+                    hint={labelError}
+                    role="alert"
+                    focusLabel={disabled ? "Label" : undefined}
+                    className="justify-end"
+                  >
+                    {(describedBy) => (
+                      <LoopSelect
+                        align="end"
+                        ariaLabel="Label"
+                        testId="loop-label"
+                        invalid={labelError !== null}
+                        describedBy={describedBy}
+                        value={state.labelId ?? ""}
+                        disabled={disabled}
+                        options={[
+                          { value: "", label: "No label" },
+                          ...(labels.data ?? []).map((label) => ({
+                            value: label.id,
+                            label: label.name,
+                          })),
+                        ]}
+                        onChange={(value) => {
+                          updateField("labelId", value || null);
+                        }}
+                      />
                     )}
-                  </div>
+                  </ControlHint>
                 </SettingsRow>
                 {state.product === "code" && state.workOn === "new_branch" && (
                   <SettingsRow
@@ -1707,81 +1748,94 @@ function LoopEditorForm({
                 title="Follow-ups"
                 description="What the open task receives. Any unc user continues the task; others are context only."
               >
-                {(["repeats", "replies"] as const).map((key) => (
-                  <div key={key} className="flex flex-col">
-                    <SettingsRow
-                      label={key === "repeats" ? "Repeats" : "Replies in task channels"}
-                      description={
-                        key === "repeats"
-                          ? state.dedupeKey.trim()
-                            ? "A new match with the same dedupe key."
-                            : "Set a dedupe key first."
-                          : "A reply arriving through one of the task's channels."
-                      }
-                    >
-                      <div className="flex items-center gap-2">
-                        {key === "repeats" && (
-                          // Keep the input mounted to preserve incomplete numeric text.
-                          <Input
-                            className={cn(
-                              "w-16 text-center tabular-nums",
-                              !state.repeats.enabled && "hidden",
+                {(["repeats", "replies"] as const).map((key) => {
+                  const overlapError = key === "repeats" ? repeatsOverlapError : null;
+                  const switchLabel = key === "repeats" ? "Repeats" : "Replies in task channels";
+                  const switchDisabled = disabled || (key === "repeats" && !state.dedupeKey.trim());
+                  return (
+                    <div key={key} className="flex flex-col">
+                      <SettingsRow
+                        label={switchLabel}
+                        description={
+                          key === "repeats"
+                            ? state.dedupeKey.trim()
+                              ? "A new match with the same dedupe key."
+                              : "Set a dedupe key first."
+                            : "A reply arriving through one of the task's channels."
+                        }
+                      >
+                        <div className="flex items-center gap-2">
+                          {key === "repeats" && (
+                            // Keep the input mounted to preserve incomplete numeric text.
+                            <Input
+                              className={cn(
+                                "w-16 text-center tabular-nums",
+                                !state.repeats.enabled && "hidden",
+                              )}
+                              type="number"
+                              inputMode="numeric"
+                              min={1}
+                              placeholder="∞"
+                              aria-label="Max repeats"
+                              title="Max repeats per task; empty = unlimited"
+                              aria-invalid={error === MAX_REPEATS_ERROR ? true : undefined}
+                              data-testid="loop-repeats-max"
+                              disabled={disabled}
+                              value={
+                                state.repeats.max === null || Number.isNaN(state.repeats.max)
+                                  ? ""
+                                  : state.repeats.max
+                              }
+                              onChange={readRepeatsMax}
+                              onInput={readRepeatsMax}
+                            />
+                          )}
+                          <ControlHint
+                            hint={overlapError}
+                            role="alert"
+                            focusLabel={switchDisabled ? switchLabel : undefined}
+                          >
+                            {(describedBy) => (
+                              <Switch
+                                {...submission.asyncProps}
+                                checked={state[key].enabled}
+                                aria-label={switchLabel}
+                                aria-invalid={overlapError !== null}
+                                aria-describedby={describedBy}
+                                disabled={switchDisabled}
+                                data-testid={`loop-${key}-enabled`}
+                                onCheckedChange={(checked) => {
+                                  setState((s) => ({
+                                    ...s,
+                                    [key]: { ...s[key], enabled: checked },
+                                  }));
+                                }}
+                              />
                             )}
-                            type="number"
-                            inputMode="numeric"
-                            min={1}
-                            placeholder="∞"
-                            aria-label="Max repeats"
-                            title="Max repeats per task; empty = unlimited"
-                            aria-invalid={error === MAX_REPEATS_ERROR ? true : undefined}
-                            data-testid="loop-repeats-max"
-                            disabled={disabled}
-                            value={
-                              state.repeats.max === null || Number.isNaN(state.repeats.max)
-                                ? ""
-                                : state.repeats.max
-                            }
-                            onChange={readRepeatsMax}
-                            onInput={readRepeatsMax}
-                          />
-                        )}
-                        <Switch
-                          {...submission.asyncProps}
-                          checked={state[key].enabled}
-                          aria-label={key === "repeats" ? "Repeats" : "Replies in task channels"}
-                          disabled={disabled || (key === "repeats" && !state.dedupeKey.trim())}
-                          data-testid={`loop-${key}-enabled`}
-                          onCheckedChange={(checked) => {
-                            setState((s) => ({ ...s, [key]: { ...s[key], enabled: checked } }));
+                          </ControlHint>
+                        </div>
+                      </SettingsRow>
+                      {key === "repeats" && error === MAX_REPEATS_ERROR && (
+                        <p role="alert" className="text-xs text-destructive">
+                          {error}
+                        </p>
+                      )}
+                      {state[key].enabled && (
+                        <LoopTextField
+                          disabled={disabled}
+                          value={state[key].message}
+                          schema={schema}
+                          taskSchema={TASK_SNAPSHOT_SCHEMA}
+                          placeholder={`${key === "repeats" ? "Repeats" : "Replies"} message`}
+                          testId={`loop-${key}-message`}
+                          onChange={(value) => {
+                            setState((s) => ({ ...s, [key]: { ...s[key], message: value } }));
                           }}
                         />
-                      </div>
-                    </SettingsRow>
-                    {key === "repeats" && error === MAX_REPEATS_ERROR && (
-                      <p role="alert" className="text-xs text-destructive">
-                        {error}
-                      </p>
-                    )}
-                    {key === "repeats" && fieldError(/overlap.*Repeats|Repeats.*overlap/i) && (
-                      <p role="alert" className="text-xs text-destructive">
-                        {error}
-                      </p>
-                    )}
-                    {state[key].enabled && (
-                      <LoopTextField
-                        disabled={disabled}
-                        value={state[key].message}
-                        schema={schema}
-                        taskSchema={TASK_SNAPSHOT_SCHEMA}
-                        placeholder={`${key === "repeats" ? "Repeats" : "Replies"} message`}
-                        testId={`loop-${key}-message`}
-                        onChange={(value) => {
-                          setState((s) => ({ ...s, [key]: { ...s[key], message: value } }));
-                        }}
-                      />
-                    )}
-                  </div>
-                ))}
+                      )}
+                    </div>
+                  );
+                })}
                 <LoopAfterClose state={state} setState={setState} disabled={disabled} />
               </SettingsSection>
               <SettingsSection
