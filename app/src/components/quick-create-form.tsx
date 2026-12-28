@@ -797,9 +797,7 @@ export function QuickCreateForm({
                   <PendingIcon pending={isPending && !openingCreatedTask} icon={Plus} />
                   Create
                 </Button>
-                {/* "open", not "Go": on the task setup view Go STARTS the task.
-                    This only navigates to it, and reusing the verb made one word
-                    mean two things about the same object. */}
+                {/* Creates the task and opens its setup, where Go starts it. */}
                 <Button
                   className={`shrink-0 ${CONCENTRIC}`}
                   disabled={createDisabled}

@@ -3271,6 +3271,41 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       await expect(tooltip(page)).toHaveCount(0);
     });
 
+    test("a reason that clears and comes back waits for a tap of its own", async ({ page }) => {
+      test.setTimeout(120_000);
+      const gate = await gateCommandProcedure(page, "task.startTask");
+      try {
+        const control = await openRuntimeTask(page, { second: false });
+        const { primary } = ui(page);
+        const state = (name: string) => {
+          const found = LOOKS.find((entry) => entry.name === name);
+          if (!found) throw new Error(`Missing runtime state ${name}`);
+          return found;
+        };
+        await control.show(state("idle").look);
+        await expect(primary).toHaveAccessibleDescription(state("idle").reason);
+        await primary.tap();
+        await expect(tooltip(page)).toHaveText(state("idle").reason);
+
+        await control.show(LIVE);
+        await expect(page.getByTestId("task-setup-primary-notice")).toHaveCount(0);
+        await expect(tooltip(page)).toHaveCount(0);
+        await control.show(state("queued").look);
+        await expect(primary).toHaveAccessibleDescription(state("queued").reason);
+        await nextFrame(page);
+        await expect(tooltip(page)).toHaveCount(0);
+
+        await primary.tap();
+        await expect(tooltip(page)).toHaveText(state("queued").reason);
+        await nextFrame(page);
+        expect(gate.calls).toHaveLength(0);
+        await primary.tap();
+        await expect.poll(() => gate.calls.length).toBe(1);
+      } finally {
+        await gate.dispose();
+      }
+    });
+
     test("a tap anywhere on a disabled picker or Go only shows the reason", async ({ page }) => {
       test.setTimeout(120_000);
       const gate = await gateCommandProcedure(page, "task.startTask");

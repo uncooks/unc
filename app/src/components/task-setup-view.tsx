@@ -2102,12 +2102,18 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
           ?.focus();
     } else if (!retrying) retryFocus.current = null;
   });
-  const repositoryBlocksStart = showCodeSetup && repositoryProblem !== null;
+  // With no setup ever read, a start has no repository to compare with.
+  const setupNeverRead = setupUnverified && !converted;
+  const repositoryBlocksStart = showCodeSetup && (setupNeverRead || repositoryProblem !== null);
   // What stops Go comes first, both causes together. A notice that only says
   // the start will wait shows once nothing stops it.
   const startBlockers = [
     runtimeNotice?.error ? runtimeNotice.text : null,
-    repositoryBlocksStart ? repositoryMessage : null,
+    repositoryBlocksStart
+      ? setupNeverRead
+        ? `${REPOSITORY_UNVERIFIED}. Press the base branch to check again.`
+        : repositoryMessage
+      : null,
   ].filter((text) => text !== null);
   const startHint = startBlockers.join(" ") || (runtimeNotice?.text ?? null);
   // Locked targets, a goal child's inherited base, a pin with no remote left,

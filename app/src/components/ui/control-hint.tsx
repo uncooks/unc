@@ -67,8 +67,8 @@ export function ControlHint({
             }
           : {})}
         onFocus={(event) => {
-          // Focus moving inside a popup opened from the control reaches this
-          // handler through React; it is not focus on the control.
+          // Ignore focus from portaled popup content, which bubbles here
+          // through React.
           if (!event.currentTarget.contains(event.target)) event.preventBaseUIHandler();
         }}
       >

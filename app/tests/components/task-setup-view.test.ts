@@ -3638,6 +3638,7 @@ describe("repository pair in a project with remotes", () => {
 
   it("reads the first setup again on a press, with no project repository URL either", async () => {
     projectSummary = "no-url";
+    runtimes = [{ ...runtime, socketConnected: false, status: "idle" }];
     serveRepository(convertedSetup);
     repo.cached = undefined;
     repo.failed = true;
@@ -3645,12 +3646,19 @@ describe("repository pair in a project with remotes", () => {
     await ui.settle();
     expect(ui.branch()).toMatchObject({ disabled: false, held: true });
     expect(ui.unverified()).toBe(`${REPOSITORY_UNVERIFIED}. Press to check again.`);
+    // Go names the repository ahead of the runtime it would only wait for.
+    expect(ui.goDisabled()).toBe(true);
+    expect(ui.hint("task-setup-primary-notice")).toBe(
+      `${REPOSITORY_UNVERIFIED}. Press the base branch to check again.`,
+    );
     repo.failed = false;
     ui.press();
     await ui.settle();
     expect(fakes.update).not.toHaveBeenCalled();
     expect(ui.unverified()).toBeNull();
     expect(ui.pair()).toMatchObject({ value: { remoteId: "r-origin", branch: "main" } });
+    expect(ui.goDisabled()).toBe(false);
+    expect(ui.hint("task-setup-primary-notice")).toMatch(/^Runtime is idle\./);
   });
 
   it("opens file references on the saved, confirmed pair only", async () => {
