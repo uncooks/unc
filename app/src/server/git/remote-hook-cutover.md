@@ -37,7 +37,10 @@ These cases are not deployment gates. The [clean-stop migration runbook](../../.
   transaction. Discover attached remotes by account, provider, origin and immutable
   repository ID. Resolve winners before taking project gates: a PAT-only
   attachment of the same repository is not an App recipient. Lock the selected
-  grants and owners and recheck those exact winners before writing. For an
+  grants and owners and recheck those exact winners before writing. Admission
+  retries a busy row only before it resolves winners, and only under the binding it
+  first observed. After that a busy row fails the delivery with nothing recorded, so
+  winners and routing are decided once and a redelivery decides again. For an
   explicit designation, check the case-folded slug across the whole account
   first. Refuse ambiguous matches even if only one is eligible. A unique match
   must be an eligible repository participant. Keep the final reconcile

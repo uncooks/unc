@@ -131,29 +131,23 @@ test.describe("Forge real-runtime producer fences", () => {
               }
             } else {
               await producer.push();
-              if (mode === "PR repository versus Result head") {
-                // A provider PR alone cannot route the unaddressed publication comment.
-                await expect
-                  .poll(
-                    async () => ({
-                      numbers: forge.rest.getPullRequests(),
-                      local: (await prArtifact())?.refData,
-                    }),
-                    { timeout: 90000 },
-                  )
-                  .toMatchObject({
-                    numbers: [1],
-                    local: {
-                      headBranch: branch,
-                      headSha: observed.sha,
-                      repository: { provider: "github", forgeRepoId: "7" },
-                    },
-                  });
-              } else {
-                await expect
-                  .poll(() => forge.rest.getPullRequests().length, { timeout: 90000 })
-                  .toBe(1);
-              }
+              // A provider PR alone cannot route an unaddressed comment to the task.
+              await expect
+                .poll(
+                  async () => ({
+                    numbers: forge.rest.getPullRequests(),
+                    local: (await prArtifact())?.refData,
+                  }),
+                  { timeout: 90000 },
+                )
+                .toMatchObject({
+                  numbers: [1],
+                  local: {
+                    headBranch: branch,
+                    headSha: observed.sha,
+                    repository: { provider: "github", forgeRepoId: "7" },
+                  },
+                });
               expect((await forge.inspect()).pushes).toContainEqual(
                 expect.objectContaining({
                   taskId: task.id,

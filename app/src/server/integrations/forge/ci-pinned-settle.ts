@@ -597,7 +597,17 @@ export async function settlePinnedCi(
       byMr
         .get(a.prNumber ?? 0)
         ?.excludedTagPipelineIds?.includes(String(readCiRun(a.refData)?.pipelineId));
-    const hints = await signedHints(tx, row);
+    // GitLab can announce a finished pipeline before it lists it. A fact that no task
+    // carries to this head only keeps a matching empty scope from settling.
+    const hints = (await signedHints(tx, row, true)).filter(
+      (h) =>
+        !h.unattached ||
+        candidates?.some(
+          (s) =>
+            !s.sample.items.length &&
+            (!h.mr || (h.mr === s.mr && h.requestId === s.verdict.requestId)),
+        ),
+    );
     // A signed MR pipeline can advance the artifact clock before any provider read.
     // Both the progress fence and the terminal obligation require the same lane.
     function provesMrPipeline(
@@ -945,9 +955,10 @@ export async function settlePinnedCi(
           (!branchScope && (lag || status === "pending" || status === "unknown")) ||
           (branchScope && !branchScope.terminal && branchScope.verdict.status !== "empty"));
       if (gitlab) {
+        // An unattached fact is only read: another delivery or head still owns its row.
         await consumeHints(
           tx,
-          hints.filter((h) => !remaining.includes(h)),
+          hints.filter((h) => !h.unattached && !remaining.includes(h)),
         );
         for (const s of scopes ?? []) {
           if (!s.prev || held.has(s.mr)) continue;
