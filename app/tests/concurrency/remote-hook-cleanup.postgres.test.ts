@@ -275,12 +275,12 @@ describePostgres("remote hook cleanup and retirement", () => {
     account: () => holdLocks(actor, (tx) => lockAccountDeletionAuthority(tx, accountId, "update")),
   };
 
-  /** One claimed DELETE of the installed hook. The answer sees the reservation of the dispatcher. */
-  async function claimInstalledDelete(answer: () => Promise<null>) {
+  /** One claimed cleanup, by default of the installed hook. The answer sees its reservation. */
+  async function claimInstalledDelete(answer: () => Promise<null>, target = a) {
     await owner.db.delete(projectGitRemotes).where(eq(projectGitRemotes.id, "b"));
     await owner.db.transaction(async (tx) => {
       await lockAccountDeletionAuthority(tx, accountId);
-      await service.recordTarget(tx, a);
+      await service.recordTarget(tx, target);
     });
     const job = createRemoteHookCleanupJob(owner.db, service.worker);
     const send = vi.spyOn(dispatch, "send").mockImplementationOnce(async () => {
@@ -411,36 +411,68 @@ describePostgres("remote hook cleanup and retirement", () => {
     },
   );
 
-  it("charges a DELETE that the forge refused while the account is held", async () => {
-    const held: ReturnType<typeof holdLocks>[] = [];
-    const { job, claim, item } = await claimInstalledDelete(async () => {
-      const blocker = hold.account();
-      held.push(blocker);
-      await blocker.ready;
-      throw new GitProviderError("Too many requests", 429, "rate_limited", {
-        wireProvider: "gitlab",
-        wireDetail: { httpStatus: 429, providerClass: "rate_limited" },
+  it.each([
+    { request: "DELETE", status: 429, code: "rate_limited", reason: "hook_rate_limited" },
+    { request: "read before the DELETE", status: 404, code: "not_found" },
+    { request: "registration lookup", status: 404, code: "not_found" },
+  ] as const)(
+    "charges a $request that the forge answered with $status while the account is held",
+    async ({ request, status, code, ...expected }) => {
+      const lookup = request === "registration lookup";
+      const registrationId = lookup ? await seedUnknownGitlabAttempt(a) : undefined;
+      const held: ReturnType<typeof holdLocks>[] = [];
+      const { job, claim, item } = await claimInstalledDelete(
+        async () => {
+          const blocker = hold.account();
+          held.push(blocker);
+          await blocker.ready;
+          throw new GitProviderError("Refused", status, code, {
+            wireProvider: "gitlab",
+            wireDetail: { httpStatus: status, providerClass: code },
+            ...(request === "read before the DELETE" ? { mutationUnsent: true } : {}),
+          });
+        },
+        registrationId
+          ? {
+              ...a,
+              hookId: `registration:${registrationId}`,
+              registrationId,
+              installedGeneration: null,
+            }
+          : a,
+      );
+      const read = async () => {
+        const [row] = await owner.db
+          .select()
+          .from(projectHookCleanups)
+          .where(eq(projectHookCleanups.id, item.row.id));
+        return row;
+      };
+      try {
+        await job.complete(item, await job.run(item));
+      } finally {
+        await held[0]?.end();
+      }
+      const refused = await read();
+      expect(refused).toMatchObject({
+        outcome: null,
+        completedAt: null,
+        claimToken: null,
+        retryAttempts: 1,
+        retryFirstFailedAt: expect.any(Date) as Date,
+        retryLastError: "reason" in expected ? expected.reason : "hook_cleanup_unconfirmed",
+        retryNotBefore: expect.any(Date) as Date,
       });
-    });
-    try {
-      await job.complete(item, await job.run(item));
-    } finally {
-      await held[0]?.end();
-    }
-    const refused = await readCleanupForA();
-    expect(refused).toMatchObject({
-      outcome: null,
-      completedAt: null,
-      claimToken: null,
-      retryAttempts: 1,
-      retryLastError: "hook_rate_limited",
-      retryNotBefore: expect.any(Date) as Date,
-    });
-    expect(refused?.dueAt).toEqual(refused?.retryNotBefore);
-    const again = await claim();
-    await job.complete(again, await job.run(again));
-    expect(await readCleanupForA()).toMatchObject({ outcome: "deleted", dueAt: null });
-  });
+      expect(refused?.dueAt).toEqual(refused?.retryNotBefore);
+      recovered = "18";
+      const again = await claim();
+      await job.complete(again, await job.run(again));
+      expect(await read()).toMatchObject({
+        outcome: lookup ? "cancelled" : "deleted",
+        dueAt: null,
+      });
+    },
+  );
 
   it.each(["live", "expired", "retiring", "project", "account"])(
     "settles compensation and rearms only live attachments: %s",

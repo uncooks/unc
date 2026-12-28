@@ -1147,6 +1147,14 @@ function refusedDelete(error: Error | undefined, row: RemoteHookCleanupRow) {
   );
 }
 
+function answeredFailure(error: Error | undefined, row: RemoteHookCleanupRow) {
+  return (
+    error instanceof GitProviderError &&
+    error.wireProvider === row.provider &&
+    error.wireDetail?.httpStatus !== undefined
+  );
+}
+
 function accessError(error: Error) {
   return (
     error instanceof GitProviderError &&
@@ -1194,11 +1202,14 @@ function failureOf(error: Error, row: RemoteHookCleanupRow) {
   return { reason: "hook_cleanup_unconfirmed", manual: null } as const;
 }
 
-/** What the answer of the forge proves about an exact DELETE. */
+/** What the answer of the forge proves about an exact DELETE or the lookup of its hook. */
 function evidenceOf(row: RemoteHookCleanupRow, outcome: CleanupOutcome) {
-  const refused = refusedDelete("retryable" in outcome ? outcome.error : undefined, row);
+  const error = "retryable" in outcome ? outcome.error : undefined;
+  const refused = refusedDelete(error, row);
+  const read = row.registrationId !== null || outcome.deleteUnsent === true;
   return {
-    refused,
+    // Any failed answer to a read counts. A sent DELETE needs a clear refusal.
+    answered: refused || (read && answeredFailure(error, row)),
     safeToRetry: !row.registrationId && (outcome.deleteUnsent === true || refused),
     confirmed: !row.registrationId && !("retryable" in outcome) && !outcome.next,
   };
@@ -1255,7 +1266,7 @@ async function keepEvidence(
   outcome: CleanupOutcome,
   now: Date,
 ) {
-  const { confirmed, refused, safeToRetry } = evidenceOf(row, outcome);
+  const { confirmed, answered, safeToRetry } = evidenceOf(row, outcome);
   await db.transaction(async (tx) => {
     const [locked] = await tx
       .select({ row: cleanups, live: sql<boolean>`${cleanups.claimUntil} > clock_timestamp()` })
@@ -1289,7 +1300,7 @@ async function keepEvidence(
       return;
     }
     const charge =
-      owned && refused
+      owned && answered
         ? retryAfterFailure(
             { attempts: current.retryAttempts, firstFailedAt: current.retryFirstFailedAt },
             await dueWorkTime(tx, now),
