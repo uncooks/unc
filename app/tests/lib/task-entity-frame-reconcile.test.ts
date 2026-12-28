@@ -245,7 +245,7 @@ describe("task-entity-frame-reconcile", () => {
         await draining;
         expect(version).toBe(4);
         expect(taskTwoSlices).toEqual([
-          [{ projectId: "p-1", taskId: "task-2" }, "plans", expect.any(Set)],
+          [{ projectId: "p-1", taskId: "task-2" }, "plans", expect.any(Set), 4],
         ]);
         // Only task-2's patch: task-1's held heal stales nothing until its entity answers.
         expect(taskTwoActions).toBe(1);
@@ -1419,6 +1419,15 @@ describe("task-entity-wire-healing", () => {
       expect(routeTaskEntityChangeFrame(frame, applied, heal)).toBe(true);
       expect(applied).not.toHaveBeenCalled();
       expect(heal).toHaveBeenCalledTimes(1);
+    });
+
+    it("asks for the socket's own task when the frame names no project", () => {
+      const applied = vi.fn();
+      const heal = vi.fn();
+      const frame = { type: "TaskEntityChanged", taskId: "task-1" };
+      expect(routeTaskEntityChangeFrame(frame, applied, heal)).toBe(true);
+      expect(applied).not.toHaveBeenCalled();
+      expect(heal).toHaveBeenCalledExactlyOnceWith(undefined);
     });
 
     it("uses the same date-aware frame on the user socket", () => {

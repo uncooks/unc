@@ -82,6 +82,9 @@ export const userSignalSchema = z.discriminatedUnion("type", [
   z
     .object({ type: z.literal("memoryChanged"), projectId: z.string(), taskId: z.string() })
     .strict(),
+  // A shared memory's description changed or the memory is gone. Reaches every
+  // project member, also when the writer's task is not visible to them.
+  z.object({ type: z.literal("projectMemoryChanged"), projectId: z.string() }).strict(),
   z.object({ type: z.literal("taskListChanged"), projectId: z.string() }).strict(),
   z.object({ type: z.literal("workflowChanged"), projectId: z.string() }).strict(),
   z.object({ type: z.literal("roleChanged"), projectId: z.string() }).strict(),

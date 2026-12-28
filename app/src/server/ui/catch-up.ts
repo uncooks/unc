@@ -86,6 +86,8 @@ export interface UiCatchUpEvents {
   horizon: string | null;
   /** The task's newest event id (cutover sentinels excluded) before the read. */
   head: string | null;
+  /** The task's version at the read; null for a missing task. */
+  version: number | null;
 }
 
 /** The task's newest event id below the lifecycle-cutover sentinel range. */
@@ -240,15 +242,15 @@ export async function readUiCatchUpEvents(
   const resumeHorizon = await readResumeHorizon(db);
   const horizon =
     head === null || resumeHorizon === null ? null : head < resumeHorizon ? head : resumeHorizon;
-  const taskRows = await db
-    .select({ eventsVisibleAfterId: tasks.eventsVisibleAfterId })
+  const [task] = await db
+    .select({ eventsVisibleAfterId: tasks.eventsVisibleAfterId, version: tasks.cardChangeSeq })
     .from(tasks)
     .where(eq(tasks.id, taskId))
     .limit(1);
   const prepared = await prepareUiCatchUp(db, {
     taskId,
     after,
-    eventsVisibleAfterId: taskRows[0]?.eventsVisibleAfterId ?? null,
+    eventsVisibleAfterId: task?.eventsVisibleAfterId ?? null,
     verbosity,
   });
   const rows = filterDeltaRowsSupersededByAgentMessage(
@@ -260,6 +262,7 @@ export async function readUiCatchUpEvents(
     collapsedDropped: prepared.collapsedDropped,
     horizon,
     head,
+    version: task?.version ?? null,
   };
 }
 

@@ -41,6 +41,7 @@ import type { TaskEntityDependencySource } from "@/server/task-state/entity-depe
 import {
   getProjectAndAccountForTask,
   publishTaskEntityMutationFrame,
+  publishTaskEntityReread,
 } from "@/server/task-state/entity-publication";
 
 export { getProjectAndAccountForTask };
@@ -243,7 +244,11 @@ async function orchestratingCollabParentId(
   return admission ? parent.id : null;
 }
 
-/** Returns the task's captured post-image, when the capture produced one. */
+/**
+ * Returns the task's captured post-image, when the capture produced one. A
+ * capture that fails has no frame to send, so the open pages of every task it
+ * already knows are told to read their entity again.
+ */
 async function settlePublishedTaskEntity(
   db: AppDb,
   taskId: string,
@@ -251,10 +256,26 @@ async function settlePublishedTaskEntity(
   authority: SessionAuthority | undefined,
 ): Promise<TaskEntitySnapshot["entity"] | undefined> {
   if (sources.size === 0) return undefined;
+  const affectedTaskIds = new Set([taskId]);
+  try {
+    return await captureAndSettleTaskEntity(db, taskId, sources, authority, affectedTaskIds);
+  } catch (error) {
+    await publishTaskEntityReread(db, [...affectedTaskIds]);
+    throw error;
+  }
+}
+
+/** Adds each parent it publishes for to `affectedTaskIds` as soon as it is known. */
+async function captureAndSettleTaskEntity(
+  db: AppDb,
+  taskId: string,
+  sources: ReadonlySet<TaskEntityDependencySource>,
+  authority: SessionAuthority | undefined,
+  affectedTaskIds: Set<string>,
+): Promise<TaskEntitySnapshot["entity"] | undefined> {
   const boundary = productionTaskEntityMutationBoundary(db);
   // Inside a committed group the settle below publishes the frames in it.
   const collect = currentPublicationBatch() === undefined;
-  let affectedTaskIds: string[] = [taskId];
   let commit: TaskEntityMutationCommit<null> | undefined;
   await runAuthorityBoundEffect(db, authority, async (authorityTx) => {
     const mutate = async (tx: Tx): Promise<TaskEntityMutationCommit<null>> => {
@@ -293,7 +314,7 @@ async function settlePublishedTaskEntity(
             : await orchestratingCollabParentId(tx, taskId, child);
         if (collabParentId !== null) parentIds.push(collabParentId);
       }
-      affectedTaskIds = [taskId, ...parentIds];
+      for (const parentId of parentIds) affectedTaskIds.add(parentId);
       return boundary.captureCommittedBatchInTransaction(
         tx,
         [
@@ -310,7 +331,7 @@ async function settlePublishedTaskEntity(
   });
   if (commit === undefined) return undefined;
   const committed: TaskEntityMutationCommit<null> = commit;
-  await boundary.settle(Promise.resolve(committed), affectedTaskIds);
+  await boundary.settle(Promise.resolve(committed), [...affectedTaskIds]);
   return committed.installs.find((install) => install.snapshot.entity.id === taskId)?.snapshot
     .entity;
 }

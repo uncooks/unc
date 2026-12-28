@@ -29,13 +29,12 @@ export function useTaskEventJournal({
   enabled?: boolean;
 }) {
   const hydrated = journal !== null && journal.taskId === taskId && journal.verbosity === mode;
-  const journalHydrated = enabled && hydrated;
   useEffect(() => {
     if (!taskId || !floor || !enabled) return;
     void dropTaskBelowFloor(taskId, floor).catch(() => undefined);
   }, [taskId, floor, enabled]);
   const journalEvents = hydrated ? journal.events : null;
-  const events = useMemo(() => {
+  return useMemo(() => {
     if (!metadataLoaded) return [];
     const byId = new Map<string, UiEventWire>();
     if (journalEvents)
@@ -45,6 +44,4 @@ export function useTaskEventJournal({
     merged.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     return stripSupersededDeltasFromWireEvents(merged);
   }, [metadataLoaded, journalEvents, liveEvents, floor, taskId]);
-  const maxJournalEventId = hydrated ? journal.maxId : null;
-  return { events, journalHydrated, maxJournalEventId };
 }

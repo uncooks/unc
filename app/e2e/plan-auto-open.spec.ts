@@ -8,7 +8,8 @@ import { gotoResolved } from "./helpers/nav";
  * The full-screen plan panel auto-opens once per Plan on the coordinator's
  * first idle (`lib/plan-auto-open.ts`). Closing it and reloading the tab keeps
  * it closed; a new Plan opens it again. Working/idle transitions are covered by
- * `tests/lib/plan-auto-open.test.ts`.
+ * `tests/lib/plan-auto-open.test.ts`. The transcript behind the panel keeps the
+ * memory descriptions it has read.
  */
 test("pending plan auto-opens once per plan and stays closed across reload", async ({
   page,
@@ -105,4 +106,55 @@ test("pending plan auto-opens once per plan and stays closed across reload", asy
   await page.reload();
   await expect(reopen).toBeVisible({ timeout: 20_000 });
   await expect(panel).toHaveCount(0);
+
+  // A memory row in the transcript behind the panel asks for its description
+  // once, however often the panel replaces the transcript.
+  const kind = await client.memory.createKind.mutate({
+    projectId: project.id,
+    name: "note",
+    description: "Notes",
+  });
+  if (!kind) throw new Error("memory kind missing");
+  const memory = await client.memory.create.mutate({
+    projectId: project.id,
+    kindId: kind.id,
+    description: "First name",
+    content: "Body",
+  });
+  const agents = await client.task.listAgents.query(scope);
+  const coordinator = agents[0];
+  if (!coordinator) throw new Error("coordinator missing");
+  let descriptionRequests = 0;
+  page.on("request", (sent) => {
+    if (sent.url().includes("memory.descriptionsBySeqs")) descriptionRequests += 1;
+  });
+  await client.e2e.injectMcpToolCall.mutate({
+    ...scope,
+    agentId: coordinator.id,
+    payload: {
+      type: "McpToolCall",
+      tool: "update_memory",
+      args: JSON.stringify({ id: memory.seq }),
+      entityRef: { kind: "memory", memoryId: memory.seq },
+    },
+  });
+  await expect(page.getByText("First name")).toBeVisible();
+  expect(descriptionRequests).toBe(1);
+  for (let round = 0; round < 2; round += 1) {
+    await reopen.click();
+    await expect(panel).toBeVisible();
+    await expect(page.getByText("First name")).toHaveCount(0);
+    await page.getByRole("button", { name: "Collapse" }).click();
+    await expect(page.getByText("First name")).toBeVisible();
+  }
+  expect(descriptionRequests).toBe(1);
+
+  // An edit reaches the open transcript with one more request.
+  await client.memory.update.mutate({
+    projectId: project.id,
+    id: memory.id,
+    description: "Second name",
+  });
+  await expect(page.getByText("Second name")).toBeVisible();
+  expect(descriptionRequests).toBe(2);
 });

@@ -10,7 +10,10 @@ import { parseUncRef } from "@/lib/unc-ref";
 import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
 import { suggestStagedMemoryWrite } from "@/server/engine/memory/stage-advice";
 import { collectPostcommitPublication } from "@/server/scheduler/dispatch-collection";
-import { collectMemoryChangesPublication } from "@/server/engine/memory/stage-publication";
+import {
+  collectMemoryChangesPublication,
+  collectProjectMemoryPublication,
+} from "@/server/engine/memory/stage-publication";
 import {
   effectiveMemoryInbound,
   findEffectiveMemory,
@@ -1996,6 +1999,8 @@ export function registerMemoryTools(
                       createdAt: now,
                     });
                     collectMemoryChangesPublication(tx, session.projectId, [session.taskId]);
+                    if (input.description !== undefined && input.description !== row.description)
+                      collectProjectMemoryPublication(tx, session.projectId);
                   }),
                 ),
               );
@@ -2422,6 +2427,7 @@ export function registerMemoryTools(
                   createdAt: new Date(),
                 });
                 collectMemoryChangesPublication(tx, session.projectId, [session.taskId]);
+                collectProjectMemoryPublication(tx, session.projectId);
 
                 await recordMemoryGraphChunkRemoval(tx, session.projectId, [row.id]);
                 await tx.delete(memories).where(eq(memories.id, row.id));

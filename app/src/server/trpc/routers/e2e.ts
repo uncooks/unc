@@ -6467,6 +6467,9 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
    * Insert a `type='commit'` artifact plus the `ArtifactCreated` transcript row
    * that links to it, bypassing the runtime's `CommitDetected` signal.
    *
+   * The insert advances the task version and publishes its change frame like
+   * the runtime path does, so a page that opens later sees the version move.
+   *
    * Both halves are required: the artifact is what `task.getArtifact` reads
    * when the drawer opens, and the event row is the only thing in the
    * transcript a person can click to open it.
@@ -6542,19 +6545,33 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         .where(and(eq(agents.id, agentId), eq(agents.branchName, "")));
 
       const artifactId = ulid();
-      await insertE2eArtifactRow(ctx.db, {
-        id: artifactId,
-        taskId: input.taskId,
-        agentId,
-        type: "commit",
-        title: input.message,
-        refData: {
-          sha: input.sha,
-          branch: input.branch,
-          message: input.message,
-          changedFiles: input.changedFiles,
-        },
-      });
+      const boundary = productionTaskEntityMutationBoundary(ctx.db);
+      await boundary.settle(
+        ctx.db.transaction((tx) =>
+          boundary.mutateInTransaction(tx, input.taskId, async (ownerTx) => {
+            const serial = await allocateProjectArtifactSerial(ownerTx, input.taskId);
+            await ownerTx.insert(artifacts).values({
+              ...serial,
+              id: artifactId,
+              taskId: input.taskId,
+              agentId,
+              type: "commit",
+              title: input.message,
+              refData: {
+                sha: input.sha,
+                branch: input.branch,
+                message: input.message,
+                changedFiles: input.changedFiles,
+              },
+            });
+            return {
+              value: undefined,
+              sources: ["artifacts" as const, "artifacts.detail" as const],
+            };
+          }),
+        ),
+        [input.taskId],
+      );
       await appendTaskEvent(ctx.db, {
         taskId: input.taskId,
         agentId,

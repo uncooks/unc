@@ -150,11 +150,11 @@ describe("process-wide task entity store", () => {
       ).toBe("mismatch");
       const scope = { projectId: fixture.projectId, taskId: fixture.taskId };
       expect(fetchEntity).toHaveBeenCalledExactlyOnceWith(scope);
-      expect(invalidateActions).toHaveBeenCalledExactlyOnceWith(scope);
+      expect(invalidateActions).toHaveBeenCalledExactlyOnceWith(scope, after.version);
       // Usage shares the agents query.
       expect(invalidateSlice).toHaveBeenCalledTimes(taskEntityLazySliceEnum.length - 1);
       for (const slice of taskEntityLazySliceEnum.filter((slice) => slice !== "usage")) {
-        expect(invalidateSlice).toHaveBeenCalledWith(scope, slice, expect.any(Set));
+        expect(invalidateSlice).toHaveBeenCalledWith(scope, slice, expect.any(Set), after.version);
       }
       expect(cache.get(fixture.taskId)).toEqual(after);
     } finally {

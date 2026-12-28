@@ -55,6 +55,7 @@ export function createUserHub(replication: () => BrowserPublicationPort = browse
       case "notificationsChanged":
         return { kind: "account" };
       case "documentChanged":
+      case "projectMemoryChanged":
       case "taskListChanged":
       case "workflowChanged":
       case "roleChanged":

@@ -364,7 +364,7 @@ test.describe("Cache-first task rendering", () => {
     });
   }
 
-  test("warm reopen keeps one Syncing line from the last replay batch through the artifact refetch it starts", async ({
+  test("warm reopen keeps one Syncing line from the replay through the refetch of an artifact written before the sockets registered", async ({
     page,
     request,
     baseURL,
@@ -375,16 +375,25 @@ test.describe("Cache-first task rendering", () => {
     await expect(page.getByText(fixture.prose).first()).toBeVisible();
     await waitForDurableTask(page, fixture.task.id);
     await traceSyncStatus(page, fixture.prose);
-    // Only the refetch the replayed event starts is held, not the boot read.
+    // Only the refetch the replay's task version starts is held, not the boot read.
     let armed = false;
+    const connect = { ui: Promise.withResolvers<null>(), user: Promise.withResolvers<null>() };
     const hold = await holdCacheNetworkStaged(page, {
       stages: { artifacts: (procedures) => armed && procedures.includes("task.artifactSlice") },
       ws: true,
+      connectAfter: { ui: connect.ui.promise, user: connect.user.promise },
     });
     try {
-      // Off the task first: an open socket would journal the event before the
-      // reopen, and the reopen's replay must be what delivers it.
+      // Off the task first: the reopen starts new sockets, which the route holds back.
       await page.goto("about:blank");
+      await gotoResolved(page, `${baseURL}/api/go/task/${fixture.task.id}`);
+      await expect(page.getByText(fixture.prose).first()).toBeVisible();
+      const status = syncStatus(page);
+      await expect(status).toHaveAttribute("data-pending-paths", "");
+      await expect(status).toHaveAttribute("data-conversation-pending", "true");
+      armed = true;
+      // After the page's own reads and before either socket is registered:
+      // only the replay marker's version tells the page about this write.
       await fixture.client.e2e.injectCommitArtifact.mutate({
         projectId: fixture.project.id,
         taskId: fixture.task.id,
@@ -393,16 +402,12 @@ test.describe("Cache-first task rendering", () => {
         message: "feat: replayed artifact",
         changedFiles: [],
       });
-      await gotoResolved(page, `${baseURL}/api/go/task/${fixture.task.id}`);
-      await expect(page.getByText(fixture.prose).first()).toBeVisible();
-      const status = syncStatus(page);
-      await expect(status).toHaveAttribute("data-pending-paths", "");
-      await expect(status).toHaveAttribute("data-conversation-pending", "true");
-      armed = true;
+      connect.ui.resolve(null);
+      await hold.ws.started;
       // The event and the replay marker arrive in one burst.
       hold.ws.release();
       await hold.stages.artifacts.started;
-      await expect(status).toHaveAttribute("data-pending-paths", "task.artifactSlice");
+      await expect(status).toHaveAttribute("data-pending-paths", /\btask\.artifactSlice\b/);
       await expect(status).toHaveAttribute("data-conversation-pending", "false");
       expect((await syncTrace(page)).removals).toBe(0);
       hold.stages.artifacts.release();
@@ -411,6 +416,8 @@ test.describe("Cache-first task rendering", () => {
       expect(trace.atFirstProse).toBe(true);
       expect(trace.removals).toBe(1);
     } finally {
+      connect.ui.resolve(null);
+      connect.user.resolve(null);
       await hold.dispose();
     }
   });

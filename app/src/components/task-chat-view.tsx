@@ -9,7 +9,6 @@ import { cn } from "@/lib/utils";
 import { errorText } from "@/lib/error-text";
 import { usePendingAskUserQuestion } from "@/hooks/use-pending-ask-user-question";
 
-import { selectTaskArtifactInvalidation } from "@/lib/task-artifact-invalidation";
 import { useRegisterViewedTask } from "@/contexts/notification-cards";
 import { useTaskDetailReadiness } from "@/hooks/use-task-detail-readiness";
 import { Skeleton, SkeletonStatus } from "@/components/ui/skeleton";
@@ -45,6 +44,7 @@ import { trpc } from "@/components/providers";
 import { useChatVerbose } from "@/components/chat-verbose";
 import { LocalCommandRows } from "@/components/local-command-rows";
 import { uncoverTitleIndex } from "@/lib/uncover-copy";
+import { MemoryDescriptionsProvider } from "@/components/chat/memory-descriptions";
 import { ChatTranscript } from "@/components/chat-transcript";
 import {
   INITIAL_TASK_HEADER_UI,
@@ -230,8 +230,6 @@ export const TaskChatView = memo(function TaskChatView({
 
   const {
     events,
-    journalHydrated,
-    maxJournalEventId,
     receivedHeadId,
     connectionState,
     visitReplay,
@@ -846,8 +844,7 @@ export const TaskChatView = memo(function TaskChatView({
   const conversationPending = !visitReplayDone || !caughtUp;
   const syncParts = taskSyncParts({ conversationPending, pendingPaths });
   // Latched per mount: once the visit synced, only the conversation falling
-  // behind again shows Syncing; a frame's slice refresh does not. The latch
-  // effect is declared after the replay-driven invalidations below.
+  // behind again shows Syncing; a frame's slice refresh does not.
   const [synced, setSynced] = useState(false);
   const syncSettled = syncParts.length === 0;
   // Until the latch arms, the line stays up even across a pass with nothing
@@ -1432,33 +1429,8 @@ export const TaskChatView = memo(function TaskChatView({
     heavySlices.slices.agent,
   ]);
 
-  const artifactEventsSeen = useRef<{ taskId: string; ids: Set<string> }>({
-    taskId,
-    ids: new Set(),
-  });
-
-  // -- Invalidate sidebar artifacts on events that touch refData -------------
-  // ArtifactCreated covers new artifacts (PR opened, commit pushed, etc.).
-  // The Webhook* events below update the existing PR artifact's refData (CI
-  // dot, merge_conflict flag) — without invalidating here, the sidebar
-  // would show stale status until something else triggers a refetch.
-  useEffect(() => {
-    if (!journalHydrated) return;
-    if (artifactEventsSeen.current.taskId !== taskId)
-      artifactEventsSeen.current = { taskId, ids: new Set() };
-    const selection = selectTaskArtifactInvalidation({
-      events,
-      journalHydrated,
-      maxJournalEventId,
-      seenEventIds: artifactEventsSeen.current.ids,
-    });
-    for (const id of selection.observedEventIds) artifactEventsSeen.current.ids.add(id);
-    if (selection.invalidateArtifacts)
-      void utils.task.artifactSlice.invalidate({ projectId, taskId });
-  }, [events, journalHydrated, maxJournalEventId, utils.task.artifactSlice, projectId, taskId]);
-
-  // Runs after the effect above in the same commit, and re-reads the live
-  // pending list, so a refetch the final replay batch started holds the latch.
+  // Re-reads the live pending list, so a refetch the final replay batch
+  // started holds the latch.
   useEffect(() => {
     if (!syncSettled || synced) return;
     return whenSettled(() => {
@@ -1738,253 +1710,255 @@ export const TaskChatView = memo(function TaskChatView({
   ) : null;
 
   return (
-    <div
-      className="surface-page flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden"
-      data-testid="task-chat-view"
-      data-message-target={focusRequest ? (currentResolution?.outcome ?? "pending") : undefined}
-    >
-      {terminal}
-      <TaskNavigationComplete />
-      {heavySlices.slices.taskMeta?.rolloverRefusal ? (
-        <p role="status">{heavySlices.slices.taskMeta.rolloverRefusal}</p>
-      ) : null}
-      {(planExpanded || !transcriptReady) && visibleChatCommands.length > 0 ? (
-        <div className="mx-auto w-full max-w-4xl px-6 py-3">
-          <LocalCommandRows
-            entries={visibleChatCommands}
-            projectId={projectId}
-            taskId={taskId}
-            repoUrl={taskRepo?.repoUrl}
-            defaultBranch={taskRepo?.defaultBranch}
-            onDiscard={(commandId) => {
-              outbox.discard(commandId);
-            }}
-            onRetry={retryCommand}
-          />
-        </div>
-      ) : null}
-      {planExpanded ? (
-        <PlanApprovalView
-          // Each revision reads its own owner-keyed draft.
-          key={pendingPlan.id}
-          projectId={projectId}
-          taskId={taskId}
-          plan={pendingPlan}
-          compareWith={previousPlan?.content ?? null}
-          bodyMode={chatBodyMode}
-          onBodyModeChange={setChatBodyMode}
-          switchGuardRef={planSwitchGuardRef}
-          mode="approve"
-          validations={validationList}
-          hasValidator={hasValidator}
-          planAttempts={planAttempts}
-          validationEffort={validationEffort}
-          isGoal={task?.kind === "goal"}
-          repoUrl={taskRepo?.repoUrl}
-          defaultBranch={taskRepo?.defaultBranch}
-          onDiscuss={() => {
-            setPlanView("closed");
-          }}
-          onDecide={() => {
-            setPlanView("closed");
-          }}
-          onCommentsSent={() => {
-            setPlanView("closed");
-          }}
-          onOpenValidation={setSelectedValidationId}
-          header={
-            <div className="mb-3 flex items-start justify-between gap-2">
-              <h2 className="text-lg font-bold tracking-tight text-t1">Plan pending approval</h2>
-              <div className="flex shrink-0 items-center gap-2">
-                {planBodyModeAvailable(previousPlan?.content ?? null, pendingPlan.content) ? (
-                  <ContentModeSwitcher
-                    mode={chatBodyMode}
-                    onModeChange={(next) => {
-                      if (planSwitchGuardRef.current?.() !== true) setChatBodyMode(next);
-                    }}
-                  />
-                ) : null}
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="size-7 shrink-0 -mr-1 text-t3 hover:text-t1"
-                        aria-label="Collapse"
-                        onClick={() => {
-                          setPlanView("closed");
-                        }}
-                      >
-                        <X className="size-4" />
-                      </Button>
-                    }
-                  />
-                  <TooltipContent>Collapse</TooltipContent>
-                </Tooltip>
-              </div>
-            </div>
-          }
-        />
-      ) : !transcriptReady ? (
-        <div className="min-h-0 flex-1 overflow-hidden">
-          <div className="mx-auto flex w-full max-w-4xl flex-col gap-3 pt-4 pr-12 pl-6">
-            {taskHeader}
-            <SkeletonStatus data-testid="task-transcript-loading">
-              <Skeleton className="mb-3 h-4 w-3/4" />
-              <Skeleton className="h-4 w-1/2" />
-            </SkeletonStatus>
-            {syncStatusLine}
-          </div>
-        </div>
-      ) : (
-        <>
-          {/* The channel name the destination rows print. Resolved per snapshot
-              rather than carried on each event, so a `channel_rename` reaches
-              rows written months ago — the context module has the why. */}
-          <WithdrawnCommitsProvider ids={withdrawnCommitIds}>
-            <ChatTranscript
+    <MemoryDescriptionsProvider projectId={projectId}>
+      <div
+        className="surface-page flex min-h-0 w-full min-w-0 flex-1 flex-col overflow-hidden"
+        data-testid="task-chat-view"
+        data-message-target={focusRequest ? (currentResolution?.outcome ?? "pending") : undefined}
+      >
+        {terminal}
+        <TaskNavigationComplete />
+        {heavySlices.slices.taskMeta?.rolloverRefusal ? (
+          <p role="status">{heavySlices.slices.taskMeta.rolloverRefusal}</p>
+        ) : null}
+        {(planExpanded || !transcriptReady) && visibleChatCommands.length > 0 ? (
+          <div className="mx-auto w-full max-w-4xl px-6 py-3">
+            <LocalCommandRows
+              entries={visibleChatCommands}
               projectId={projectId}
               taskId={taskId}
               repoUrl={taskRepo?.repoUrl}
               defaultBranch={taskRepo?.defaultBranch}
-              gitProvider={taskRepo?.gitProvider}
-              events={projectedTranscriptEvents}
-              uncoverTitles={uncoverTitles}
-              historyLoaded={caughtUp}
-              focusRequest={transcriptFocusRequest}
-              onFocusSettled={settleFocus}
-              localCommands={composerHiddenByFilter ? [] : visibleChatCommands}
-              onDiscardCommand={(commandId) => {
+              onDiscard={(commandId) => {
                 outbox.discard(commandId);
               }}
-              onRetryCommand={retryCommand}
-              agentRoleMap={agentRoleMap}
-              agentAvatarMap={agentAvatarMap}
-              showSender={!filterAgentId}
-              filterAgentId={filterAgentId}
-              emptyTitle={task ? "" : "Task"}
-              emptyDescription={null}
-              taskHeader={taskHeader}
-              nativeScroll
-              windowed
-              statusLine={
-                statusSlotLine != null ||
-                status.panel != null ||
-                feedbackData.length > 0 ||
-                attentionActions ? (
-                  <>
-                    {/* Wraps instead of squeezing. The status block's flex basis is
+              onRetry={retryCommand}
+            />
+          </div>
+        ) : null}
+        {planExpanded ? (
+          <PlanApprovalView
+            // Each revision reads its own owner-keyed draft.
+            key={pendingPlan.id}
+            projectId={projectId}
+            taskId={taskId}
+            plan={pendingPlan}
+            compareWith={previousPlan?.content ?? null}
+            bodyMode={chatBodyMode}
+            onBodyModeChange={setChatBodyMode}
+            switchGuardRef={planSwitchGuardRef}
+            mode="approve"
+            validations={validationList}
+            hasValidator={hasValidator}
+            planAttempts={planAttempts}
+            validationEffort={validationEffort}
+            isGoal={task?.kind === "goal"}
+            repoUrl={taskRepo?.repoUrl}
+            defaultBranch={taskRepo?.defaultBranch}
+            onDiscuss={() => {
+              setPlanView("closed");
+            }}
+            onDecide={() => {
+              setPlanView("closed");
+            }}
+            onCommentsSent={() => {
+              setPlanView("closed");
+            }}
+            onOpenValidation={setSelectedValidationId}
+            header={
+              <div className="mb-3 flex items-start justify-between gap-2">
+                <h2 className="text-lg font-bold tracking-tight text-t1">Plan pending approval</h2>
+                <div className="flex shrink-0 items-center gap-2">
+                  {planBodyModeAvailable(previousPlan?.content ?? null, pendingPlan.content) ? (
+                    <ContentModeSwitcher
+                      mode={chatBodyMode}
+                      onModeChange={(next) => {
+                        if (planSwitchGuardRef.current?.() !== true) setChatBodyMode(next);
+                      }}
+                    />
+                  ) : null}
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="size-7 shrink-0 -mr-1 text-t3 hover:text-t1"
+                          aria-label="Collapse"
+                          onClick={() => {
+                            setPlanView("closed");
+                          }}
+                        >
+                          <X className="size-4" />
+                        </Button>
+                      }
+                    />
+                    <TooltipContent>Collapse</TooltipContent>
+                  </Tooltip>
+                </div>
+              </div>
+            }
+          />
+        ) : !transcriptReady ? (
+          <div className="min-h-0 flex-1 overflow-hidden">
+            <div className="mx-auto flex w-full max-w-4xl flex-col gap-3 pt-4 pr-12 pl-6">
+              {taskHeader}
+              <SkeletonStatus data-testid="task-transcript-loading">
+                <Skeleton className="mb-3 h-4 w-3/4" />
+                <Skeleton className="h-4 w-1/2" />
+              </SkeletonStatus>
+              {syncStatusLine}
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* The channel name the destination rows print. Resolved per snapshot
+              rather than carried on each event, so a `channel_rename` reaches
+              rows written months ago — the context module has the why. */}
+            <WithdrawnCommitsProvider ids={withdrawnCommitIds}>
+              <ChatTranscript
+                projectId={projectId}
+                taskId={taskId}
+                repoUrl={taskRepo?.repoUrl}
+                defaultBranch={taskRepo?.defaultBranch}
+                gitProvider={taskRepo?.gitProvider}
+                events={projectedTranscriptEvents}
+                uncoverTitles={uncoverTitles}
+                historyLoaded={caughtUp}
+                focusRequest={transcriptFocusRequest}
+                onFocusSettled={settleFocus}
+                localCommands={composerHiddenByFilter ? [] : visibleChatCommands}
+                onDiscardCommand={(commandId) => {
+                  outbox.discard(commandId);
+                }}
+                onRetryCommand={retryCommand}
+                agentRoleMap={agentRoleMap}
+                agentAvatarMap={agentAvatarMap}
+                showSender={!filterAgentId}
+                filterAgentId={filterAgentId}
+                emptyTitle={task ? "" : "Task"}
+                emptyDescription={null}
+                taskHeader={taskHeader}
+                nativeScroll
+                windowed
+                statusLine={
+                  statusSlotLine != null ||
+                  status.panel != null ||
+                  feedbackData.length > 0 ||
+                  attentionActions ? (
+                    <>
+                      {/* Wraps instead of squeezing. The status block's flex basis is
                     its first row (bar, label, actions menu; the detail row is
                     `contain: inline-size`), so when that row and the attention
                     actions cannot share the line, the actions drop to their own
                     right-aligned line below instead of the menu running under
                     them. `gap-y-3` leaves 8px under their 4px top overhang. */}
-                    <div className="flex flex-wrap items-start justify-end gap-x-3 gap-y-3">
-                      <div className="min-w-0 flex-[1_1_auto]">{statusSlotLine}</div>
-                      {/* `-mt-1` centres 28px controls on the status block's fixed
+                      <div className="flex flex-wrap items-start justify-end gap-x-3 gap-y-3">
+                        <div className="min-w-0 flex-[1_1_auto]">{statusSlotLine}</div>
+                        {/* `-mt-1` centres 28px controls on the status block's fixed
                     20px first row (`STATUS_FIRST_ROW_CLASS`), so the button and
                     the label share one axis. The 4px overhang leaves 8px of the
                     transcript's 12px item gap above the controls.
                     `max-w-full` caps it to the row, so on a phone too narrow for
                     chip + split button on one line its own `flex-wrap` stacks
                     them rather than pushing one off-screen. */}
-                      {attentionActions ? (
-                        <div
-                          className={cn(
-                            "-mt-1 min-h-5 max-w-full shrink-0 flex-wrap items-center justify-end gap-2",
-                            composerFocused ? "hidden md:flex" : "flex",
-                          )}
-                          data-testid="task-attention-actions"
-                        >
-                          {attentionActions}
-                        </div>
-                      ) : null}
-                    </div>
-                    <FeedbackPanels
-                      surveys={feedbackData}
-                      agents={agentList ?? []}
-                      connectedRuntimeIds={connectedRuntimeIds}
-                      hidden={conversationPending}
-                      disabled={!readiness.canControlAgents || connectionState !== "open"}
-                      provideFeedback={provideFeedback}
-                      dismissFeedback={dismissFeedback}
-                    >
-                      {status.panel}
-                    </FeedbackPanels>
-                  </>
-                ) : undefined
-              }
-              onLoadPreviousSession={loadPreviousSession}
-              interruptDisabled={!readiness.canControlAgents}
-              cancelDisabled={chatDelivery.cancelDisabled}
-              executionPaused={deliveryPaused}
-              onInterruptAndSend={deliveryPaused ? undefined : interruptAndSend}
-              onCancel={chatDelivery.onCancel}
-              onRetry={chatDelivery.onRetry}
-              retryDisabled={chatDelivery.retryDisabled}
-              onSubagentClick={setSelectedSubagent}
-              onValidationClick={openValidation}
-              validationEffort={validationEffort}
-              validationFindingsById={validationFindingsById}
-              actionableValidationIds={actionableValidationIds}
-            />
-          </WithdrawnCommitsProvider>
-        </>
-      )}
-
-      {!composerReady ? (
-        <SkeletonStatus
-          className="border-t border-line px-6 py-4"
-          data-testid="task-composer-loading"
-        >
-          <Skeleton className="h-4 w-2/5" />
-        </SkeletonStatus>
-      ) : (
-        !planExpanded &&
-        !composerHiddenByFilter && (
-          <div className="border-t border-[var(--line)]">
-            {!managerRuntimeOnline && (
-              <div className="flex justify-center px-6 py-4">
-                <NoRuntimesBanner />
-              </div>
-            )}
-            {deliveryPaused && (
-              <p className="px-6 pt-3 text-13 text-t3" data-testid="paused-composer-notice">
-                Messages are saved and will be delivered when you Resume.
-              </p>
-            )}
-            <ComposerSendAvailabilityProvider value={sendReady}>
-              <ChatComposer
-                projectId={projectId}
-                repoUrl={taskRepo?.repoUrl}
-                defaultBranch={taskRepo?.defaultBranch}
-                uploadScope={uploadScope}
-                sourceTaskId={taskId}
-                offerJoinableRoles
-                draft={draft}
-                setDraft={setDraft}
-                clearDraft={clearDraft}
-                registerLiveDraft={registerLiveDraft}
-                takeDraftFocusRestore={takeDraftFocusRestore}
-                onSend={onSend}
-                sending={isSending}
-                canSend={canSend}
-                placeholder="Message to coordinator..."
-                sendTestId="task-chat-send"
-                clearTestId="task-chat-clear"
-                enableWireframe
-                onDocumentSelect={selectDocument}
-                onRefsRemoved={dropRemovedDocumentRefs}
-                onClearDocuments={handleClearDocuments}
-                uploadOwnershipKey={`chat:${taskId}`}
-                trailing={composerTrailing}
-                onFocusChange={setComposerFocused}
+                        {attentionActions ? (
+                          <div
+                            className={cn(
+                              "-mt-1 min-h-5 max-w-full shrink-0 flex-wrap items-center justify-end gap-2",
+                              composerFocused ? "hidden md:flex" : "flex",
+                            )}
+                            data-testid="task-attention-actions"
+                          >
+                            {attentionActions}
+                          </div>
+                        ) : null}
+                      </div>
+                      <FeedbackPanels
+                        surveys={feedbackData}
+                        agents={agentList ?? []}
+                        connectedRuntimeIds={connectedRuntimeIds}
+                        hidden={conversationPending}
+                        disabled={!readiness.canControlAgents || connectionState !== "open"}
+                        provideFeedback={provideFeedback}
+                        dismissFeedback={dismissFeedback}
+                      >
+                        {status.panel}
+                      </FeedbackPanels>
+                    </>
+                  ) : undefined
+                }
+                onLoadPreviousSession={loadPreviousSession}
+                interruptDisabled={!readiness.canControlAgents}
+                cancelDisabled={chatDelivery.cancelDisabled}
+                executionPaused={deliveryPaused}
+                onInterruptAndSend={deliveryPaused ? undefined : interruptAndSend}
+                onCancel={chatDelivery.onCancel}
+                onRetry={chatDelivery.onRetry}
+                retryDisabled={chatDelivery.retryDisabled}
+                onSubagentClick={setSelectedSubagent}
+                onValidationClick={openValidation}
+                validationEffort={validationEffort}
+                validationFindingsById={validationFindingsById}
+                actionableValidationIds={actionableValidationIds}
               />
-            </ComposerSendAvailabilityProvider>
-          </div>
-        )
-      )}
-    </div>
+            </WithdrawnCommitsProvider>
+          </>
+        )}
+
+        {!composerReady ? (
+          <SkeletonStatus
+            className="border-t border-line px-6 py-4"
+            data-testid="task-composer-loading"
+          >
+            <Skeleton className="h-4 w-2/5" />
+          </SkeletonStatus>
+        ) : (
+          !planExpanded &&
+          !composerHiddenByFilter && (
+            <div className="border-t border-[var(--line)]">
+              {!managerRuntimeOnline && (
+                <div className="flex justify-center px-6 py-4">
+                  <NoRuntimesBanner />
+                </div>
+              )}
+              {deliveryPaused && (
+                <p className="px-6 pt-3 text-13 text-t3" data-testid="paused-composer-notice">
+                  Messages are saved and will be delivered when you Resume.
+                </p>
+              )}
+              <ComposerSendAvailabilityProvider value={sendReady}>
+                <ChatComposer
+                  projectId={projectId}
+                  repoUrl={taskRepo?.repoUrl}
+                  defaultBranch={taskRepo?.defaultBranch}
+                  uploadScope={uploadScope}
+                  sourceTaskId={taskId}
+                  offerJoinableRoles
+                  draft={draft}
+                  setDraft={setDraft}
+                  clearDraft={clearDraft}
+                  registerLiveDraft={registerLiveDraft}
+                  takeDraftFocusRestore={takeDraftFocusRestore}
+                  onSend={onSend}
+                  sending={isSending}
+                  canSend={canSend}
+                  placeholder="Message to coordinator..."
+                  sendTestId="task-chat-send"
+                  clearTestId="task-chat-clear"
+                  enableWireframe
+                  onDocumentSelect={selectDocument}
+                  onRefsRemoved={dropRemovedDocumentRefs}
+                  onClearDocuments={handleClearDocuments}
+                  uploadOwnershipKey={`chat:${taskId}`}
+                  trailing={composerTrailing}
+                  onFocusChange={setComposerFocused}
+                />
+              </ComposerSendAvailabilityProvider>
+            </div>
+          )
+        )}
+      </div>
+    </MemoryDescriptionsProvider>
   );
 });

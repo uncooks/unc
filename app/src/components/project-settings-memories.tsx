@@ -261,7 +261,6 @@ function MemoryCreateForm({
     await Promise.all([
       utils.memory.list.invalidate({ projectId }),
       utils.memory.graph.invalidate({ projectId }),
-      ...(created ? [] : [utils.memory.descriptionsBySeqs.invalidate({ projectId })]),
     ]);
     if (created) toast.success("Memory created");
     if (
@@ -446,7 +445,6 @@ function MemoryEditForm({
     await Promise.all([
       utils.memory.list.invalidate({ projectId }),
       utils.memory.graph.invalidate({ projectId }),
-      utils.memory.descriptionsBySeqs.invalidate({ projectId }),
     ]);
   };
 
