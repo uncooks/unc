@@ -1,4 +1,5 @@
 import { createHardDeletionCompletionJob } from "@/server/engine/hard-deletion";
+import { runtimeDeferredValidationReadySql } from "@/server/engine/deferred-validation-sql";
 import { createHash } from "node:crypto";
 import {
   configureForgeAutomationFixture,
@@ -1641,6 +1642,13 @@ describe("runtime safety actionability", () => {
     // a claim behind an accepted spawn is delivery the runtime still owns.
     { kind: "claimed-input", wake: true },
     { kind: "claimed-input-accepted", wake: false },
+    { kind: "queued-pass", wake: true },
+    { kind: "queued-pass-paused", wake: false },
+    { kind: "queued-pass-busy", wake: false },
+    { kind: "queued-pass-retry", wake: false },
+    { kind: "queued-pass-settled", wake: false },
+    // The pending recycle has its own demand; the queued pass adds none.
+    { kind: "queued-pass-recycle", wake: true },
   ])("dispatches only for actionable $kind", async ({ kind, wake }) => {
     const session = await seedSchedulerRuntime(db, "safety-matrix", now);
     const start = ["start", "start-paused", "claim", "expired-claim", "handoff"].includes(kind);
@@ -1782,6 +1790,46 @@ describe("runtime safety actionability", () => {
         deliveryAttemptId: kind.startsWith("claimed-input") ? ulid() : null,
         sentSpawnIncarnationId: kind.startsWith("claimed-input") ? ulid() : null,
       });
+    if (kind.startsWith("queued-pass")) {
+      const pass = {
+        kind: "result" as const,
+        validatorAgentId: fixture.coordinator.id,
+        requestedRoleId: fixture.coordinatorRoleId,
+        requestedRoleSlug: "reviewer",
+        requesterKind: "system" as const,
+        purpose: "fresh" as const,
+        isReverification: false,
+      };
+      const result = await seedSubmittedResult(db, fixture.taskId, "Ready for review");
+      await seedValidationRound(db, fixture, {
+        target: { targetKind: "result", resultId: result.resultId, attemptId: result.attemptId },
+        status: kind === "queued-pass-settled" ? "settled" : "running",
+        passes: [
+          { ...pass, status: "queued" },
+          ...(kind === "queued-pass-busy"
+            ? [{ ...pass, status: "running" as const, purpose: "reverify" as const }]
+            : []),
+        ],
+      });
+      if (kind === "queued-pass-paused")
+        await db
+          .update(taskStates)
+          .set({ pausedAt: now, pausedBy: fixture.userId })
+          .where(eq(taskStates.taskId, fixture.taskId));
+      if (kind === "queued-pass-retry" || kind === "queued-pass-recycle")
+        await db
+          .update(agents)
+          .set(
+            kind === "queued-pass-retry"
+              ? { retryNotBefore: new Date(now.getTime() + 1) }
+              : { validatorRecycleToken: `validator:${String(fixture.coordinator.id)}:recycle:0` },
+          )
+          .where(eq(agents.id, fixture.coordinator.id));
+      const { rows } = await db.execute<{ ready: boolean }>(
+        sql`SELECT ${runtimeDeferredValidationReadySql(session.runtimeId)} AS ready`,
+      );
+      expect(rows).toEqual([{ ready: kind === "queued-pass" }]);
+    }
     await db.delete(schedulerWakeups).where(eq(schedulerWakeups.runtimeId, session.runtimeId));
     expect(await checkRuntimeSafety(db, session.runtimeId, now)).toEqual(
       new Date(now.getTime() + 60_000),

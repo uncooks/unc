@@ -459,6 +459,8 @@ function taskDueBatches(demand: TaskDueDemand, ids: string[]): DeadlineBatch[] {
         scope: and(
           anyTask(events.taskId),
           isNull(events.followupInputEnqueuedAt),
+          // Only user messages carry the intent; other payloads can be large and stay unread.
+          eq(events.eventType, "UserChat"),
           sql`${events.payload}->'followupIntent'->>'kind' = 'closed_success_followup'`,
         ),
         writes: [merge(events.followupRepairAt, at)],

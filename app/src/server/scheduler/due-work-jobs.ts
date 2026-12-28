@@ -8,6 +8,7 @@ import {
 import { storageMaintenancePlanCases } from "@/server/storage/maintenance";
 import { retainedDocumentApplicationCandidatesQuery } from "@/server/engine/results/document-application-owner";
 import { runtimeEffectDueSql } from "./runtime-probes";
+import { runtimeDeferredValidationReadySql } from "@/server/engine/deferred-validation-sql";
 import { pendingInputCancellationDeadlineSql } from "@/server/engine/pending-input-cancellations";
 import {
   runUncCloudCapabilities,
@@ -751,6 +752,7 @@ export function runtimeDueWorkArmsSql(
     )
 `,
     sql`(${pendingInputCancellationDeadlineSql(runtimeId)}) IS NOT NULL`,
+    runtimeDeferredValidationReadySql(runtimeId),
     runtimeEffectDueSql({ runtimeId, now }, undefined, recipientKnown),
   ];
   // CASE is deliberately ordered: cheap positive arms avoid costly routing
@@ -785,6 +787,7 @@ const safetyPlanColumns = [
   "tasks.runtime_id",
   "pending_agent_inputs.target_agent_id",
   "pending_input_cancellations.runtime_id",
+  "validations.validator_agent_id",
   "task_effects.runtime_id",
   "task_effects.task_id",
   "task_effects.agent_id",

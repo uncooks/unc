@@ -1,12 +1,14 @@
 import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { getAuth } from "@/server/auth/auth";
-import { agents, members, runtimes } from "@/server/db/schema";
+import { agents, members, runtimes, validationRounds, validations } from "@/server/db/schema";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask, signUpAndCreateOrganization } from "../helpers/fixtures";
+import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { seedValidationRound } from "../helpers/validation-v2-schema";
 
 async function ownerCaller() {
   const identity = await signUpAndCreateOrganization({
@@ -102,6 +104,77 @@ describe("runtime deletion repair demand", () => {
         strandedRepairRetryFirstFailedAt: firstFailedAt,
         strandedRepairRetryGaveUpAt: gaveUpAt,
       });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("ends the running and queued reviews of a validator whose runtime is deleted", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const owner = await ownerCaller();
+      const deleted = await createTestRuntime(db, { accountId: owner.organizationId });
+      const kept = await createTestRuntime(db, { accountId: owner.organizationId });
+      let taskNumber = 0;
+      const task = async (coordinatorRuntimeId?: string) => {
+        taskNumber += 1;
+        return scaffoldTask(db, {
+          accountId: owner.organizationId,
+          userId: owner.userId,
+          withWorker: false,
+          taskNumber,
+          taskSlug: `task-${String(taskNumber)}`,
+          ...(coordinatorRuntimeId ? { withRuntime: { coordinatorRuntimeId } } : {}),
+        });
+      };
+      const busy = await task(deleted.runtimeId);
+      const other = await task(kept.runtimeId);
+      const review = async (host: typeof busy, status: "running" | "queued") => {
+        const reviewed = await task();
+        const result = await seedSubmittedResultV2(db, reviewed.taskId);
+        const round = await seedValidationRound(db, reviewed, {
+          target: { targetKind: "result", resultId: result.resultId, attemptId: result.attemptId },
+          passes: [
+            {
+              kind: "result",
+              status,
+              validatorAgentId: host.coordinator.id,
+              requestedRoleId: host.coordinatorRoleId,
+              requestedRoleSlug: "reviewer",
+              requesterKind: "system",
+              purpose: "fresh",
+              isReverification: false,
+            },
+          ],
+        });
+        return async () => {
+          const [row] = await db
+            .select({
+              status: validations.status,
+              code: validations.unavailableCode,
+              reason: validations.unavailableReason,
+              round: validationRounds.status,
+            })
+            .from(validations)
+            .innerJoin(validationRounds, eq(validationRounds.id, validations.roundId))
+            .where(eq(validations.roundId, round.roundId));
+          return row;
+        };
+      };
+      const running = await review(busy, "running");
+      await db
+        .update(validations)
+        .set({ reservedRuntimeId: deleted.runtimeId })
+        .where(eq(validations.validatorAgentId, busy.coordinator.id));
+      const queued = await review(busy, "queued");
+      const unrelated = await review(other, "queued");
+      await owner.caller.runtime.delete({ id: deleted.runtimeId });
+      const ended = await running();
+      expect(ended).toMatchObject({ status: "unavailable", code: "runtime_deleted" });
+      expect(ended?.reason).toContain(deleted.runtimeId);
+      expect(ended?.round).not.toBe("running");
+      expect(await queued()).toEqual(ended);
+      expect(await unrelated()).toMatchObject({ status: "queued", round: "running" });
     } finally {
       await destroyTestDatabase(pglite);
     }

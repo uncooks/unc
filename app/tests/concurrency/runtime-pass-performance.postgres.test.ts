@@ -3,6 +3,7 @@ import { sql, type SQL } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
 import { runtimeFutureDeadlineSql } from "@/server/scheduler/runtime-pass";
 import { checkRuntimeSafetySql } from "@/server/scheduler/due-work-jobs";
+import { runtimeDeferredValidationReadySql } from "@/server/engine/deferred-validation-sql";
 import { scaffoldTask } from "../helpers/fixtures";
 import {
   createPostgresTestEnv,
@@ -16,6 +17,9 @@ const retryAt = new Date(now.getTime() + 45_000);
 const target = "runtime-plan-target";
 const HISTORY_COUNT = 30_000;
 const TARGET_HISTORY_COUNT = 2_000;
+const FOREIGN_QUEUED_PASSES = 20_000;
+/** One descent of the queued-pass index, plus the agent's share of its own index and heap pages. */
+const QUEUED_PASS_BLOCKS_PER_AGENT = 3;
 interface PlanNode {
   "Node Type": string;
   "Relation Name"?: string;
@@ -161,6 +165,104 @@ describePostgres("runtime pass and safety plans with terminal agent history", ()
     const plan = await explain(query);
     expectIndexedAgents(plan);
   });
+  it("bounds the queued-pass probe by the runtime's agents over 20,000 foreign queued passes", async () => {
+    const query = sql`SELECT ${runtimeDeferredValidationReadySql(target)} AS ready`;
+    const ready = async () => (await session.db.execute<{ ready: boolean }>(query)).rows[0]?.ready;
+    const passScans = (plan: PlanNode[]) =>
+      plan.filter((node) => node["Relation Name"] === "validations");
+    // The range probe runs once; only the branch over the runtime's agents repeats.
+    const lookups = (plan: PlanNode[]) =>
+      passScans(plan).filter((node) => node["Actual Loops"] > 1);
+    const blocks = ([root]: PlanNode[]) =>
+      (root?.["Shared Hit Blocks"] ?? Infinity) + (root?.["Shared Read Blocks"] ?? Infinity);
+    await session.query("BEGIN");
+    try {
+      const [host] = await session.query<{ task_id: string; project_id: string; role_id: string }>(
+        `SELECT a.task_id, t.project_id, a.role_id FROM agents a
+          JOIN tasks t ON t.id = a.task_id WHERE a.id = $1`,
+        [retryAgentId],
+      );
+      if (!host) throw new Error("probe host missing");
+      await session.query(
+        `INSERT INTO agents (task_id, runtime_id, role_id, state, agent_config, worktree_path,
+           branch_name, wire_name, instance_index)
+         SELECT $1, 'runtime-plan-1', $2, 'unknown', '{"type":"claude","model":"opus"}'::jsonb,
+           '/foreign/' || n, 'foreign-' || n, 'foreign-' || n, 1000 + n
+         FROM generate_series(1, 200) n`,
+        [host.task_id, host.role_id],
+      );
+      await session.query(
+        `INSERT INTO validations (id, project_id, number, task_id, kind, status, purpose, validator_agent_id)
+         SELECT 'foreign-pass-' || n, $1, 100000 + n, $2, 'result', 'queued', 'fresh',
+           (SELECT max(id) FROM agents WHERE runtime_id = $3) + 1 + n % 200
+         FROM generate_series(1, $4) n`,
+        [host.project_id, host.task_id, target, FOREIGN_QUEUED_PASSES],
+      );
+      await session.query("ANALYZE validations; ANALYZE agents");
+      expect(await ready()).toBe(false);
+      const outside = await explain(query);
+      expect(lookups(outside)).toEqual([]);
+      expect(blocks(outside)).toBeLessThanOrEqual(20);
+
+      // The same backlog on other runtimes' agents between the target's own ids.
+      await session.query(
+        `WITH foreign_agents AS (
+           SELECT id, row_number() OVER (ORDER BY id) AS n FROM agents
+           WHERE runtime_id <> $1 AND id BETWEEN (SELECT min(id) FROM agents WHERE runtime_id = $1)
+             AND (SELECT max(id) FROM agents WHERE runtime_id = $1)
+         )
+         UPDATE validations SET validator_agent_id = foreign_agents.id
+         FROM foreign_agents WHERE validations.id = 'foreign-pass-' || foreign_agents.n`,
+        [target],
+      );
+      await session.query("ANALYZE validations");
+      expect(await ready()).toBe(false);
+      const interleaved = await explain(query);
+      expect(passScans(interleaved).map((node) => node["Node Type"])).not.toContain("Seq Scan");
+      expect(passScans(interleaved).map((node) => node["Index Name"])).toContain(
+        "validations_queued_validator_idx",
+      );
+      const [lookup, ...others] = lookups(interleaved);
+      expect(others).toEqual([]);
+      expect(lookup?.["Actual Loops"]).toBe(TARGET_HISTORY_COUNT + 1);
+      expect(lookup?.["Actual Rows"]).toBe(0);
+      expect(lookup?.["Rows Removed by Filter"] ?? 0).toBe(0);
+      expect(blocks(interleaved)).toBeLessThanOrEqual(
+        QUEUED_PASS_BLOCKS_PER_AGENT * (TARGET_HISTORY_COUNT + 1),
+      );
+
+      await session.query(
+        "INSERT INTO task_plan_cycle_claims (project_id, number, task_id, cycle) VALUES ($1, 1, $2, 1)",
+        [host.project_id, host.task_id],
+      );
+      await session.query(
+        `INSERT INTO plans (id, task_id, content, approval_status, cycle, revision)
+         VALUES ('ready-plan', $1, 'plan', 'pending', 1, 1)`,
+        [host.task_id],
+      );
+      await session.query(
+        `INSERT INTO validation_rounds (id, project_id, task_id, target_kind, plan_id)
+         VALUES ('ready-round', $1, $2, 'plan', 'ready-plan')`,
+        [host.project_id, host.task_id],
+      );
+      await session.query("UPDATE agents SET retry_not_before = NULL WHERE id = $1", [
+        retryAgentId,
+      ]);
+      const safety = async () =>
+        (await session.db.execute(checkRuntimeSafetySql(target, now))).rows;
+      expect(await safety()).toEqual([]);
+      await session.query(
+        `INSERT INTO validations (id, project_id, number, task_id, kind, status, purpose, validator_agent_id, plan_id, round_id)
+         VALUES ('ready-pass', $1, 99999, $2, 'plan', 'queued', 'fresh', $3, 'ready-plan', 'ready-round')`,
+        [host.project_id, host.task_id, retryAgentId],
+      );
+      expect(await ready()).toBe(true);
+      expect(await safety()).toHaveLength(1);
+    } finally {
+      await session.query("ROLLBACK");
+    }
+  });
+
   it("keeps plain runtime-id access indexed across 30k agent rows", async () => {
     const query = sql`SELECT id FROM agents WHERE runtime_id = ${target}`;
     expect((await session.db.execute(query)).rows).toHaveLength(TARGET_HISTORY_COUNT + 1);

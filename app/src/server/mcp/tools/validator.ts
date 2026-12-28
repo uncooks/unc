@@ -6,6 +6,7 @@ import { projects, validationFindings, validations } from "@/server/db/schema";
 import { McpToolError } from "@/server/engine/delivery";
 import { reportFinding, updateFinding } from "@/server/engine/findings";
 import { completeValidationPass } from "@/server/engine/validation";
+import { readCompletionPinnedRuntimeIds } from "@/server/engine/validation-rounds";
 import { publishPostCommitTaskMutation } from "@/server/engine/user-signals";
 import { mcpToolCommandId } from "@/server/mcp/command-id";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
@@ -222,31 +223,41 @@ export function registerValidatorTools(
       inputSchema: { summary: z.string().trim().min(1).max(32_768) },
     },
     async (input: { summary: string }, extra) =>
-      runMutationTool("complete_validation", input, async (toolDb) => {
-        if (!session.isValidator)
-          throw new McpToolError(
-            `complete_validation requires a validator session (agent: ${session.agentId}, validator: ${session.isValidator})`,
-          );
-        const commandId = mcpToolCommandId(session, "complete_validation", extra.requestId);
-        const authority =
-          (await loadCompletionReplayAuthority(toolDb, session, commandId)) ??
-          (await activeAuthority(toolDb, session, true));
-        const completed = await completeValidationPass(toolDb, {
-          validationId: authority.validation.id,
-          todoId: authority.todo.id,
-          summary: input.summary,
-          senderAgentId: session.agentId,
-          binding: validatorPassBinding(authority),
-          senderWire: session.agentWire,
-          commandId,
-        });
-        // Addressed by the pass's canonical ref: a goal reviewer completes
-        // passes that belong to its children.
-        return withEntityRef(completed, {
-          kind: "validation",
-          validationId: completed.validationId,
-          ref: await passRef(toolDb, completed.validationId),
-        });
-      }),
+      runMutationTool(
+        "complete_validation",
+        input,
+        async (toolDb) => {
+          if (!session.isValidator)
+            throw new McpToolError(
+              `complete_validation requires a validator session (agent: ${session.agentId}, validator: ${session.isValidator})`,
+            );
+          const commandId = mcpToolCommandId(session, "complete_validation", extra.requestId);
+          const authority =
+            (await loadCompletionReplayAuthority(toolDb, session, commandId)) ??
+            (await activeAuthority(toolDb, session, true));
+          const completed = await completeValidationPass(toolDb, {
+            validationId: authority.validation.id,
+            todoId: authority.todo.id,
+            summary: input.summary,
+            senderAgentId: session.agentId,
+            binding: validatorPassBinding(authority),
+            senderWire: session.agentWire,
+            commandId,
+          });
+          // Addressed by the pass's canonical ref: a goal reviewer completes
+          // passes that belong to its children.
+          return withEntityRef(completed, {
+            kind: "validation",
+            validationId: completed.validationId,
+            ref: await passRef(toolDb, completed.validationId),
+          });
+        },
+        {
+          prelock: {
+            runtimeGates: (discoveryDb) =>
+              readCompletionPinnedRuntimeIds(discoveryDb, session.agentId),
+          },
+        },
+      ),
   );
 }
