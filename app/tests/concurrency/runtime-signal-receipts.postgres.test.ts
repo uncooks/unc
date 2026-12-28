@@ -56,6 +56,8 @@ import {
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import { localReadySessions, resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
 import { pauseTaskExecution } from "@/server/engine/task-pause";
+import { pushCoordinatorIfDirty } from "@/server/engine/push";
+import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { runRuntimePass } from "@/server/scheduler/runtime-pass";
 import { claimDueWakeups, completeWakeup, requestDispatch } from "@/server/scheduler/wakeups";
@@ -71,6 +73,7 @@ import * as longIdleWorkers from "@/server/engine/long-idle-workers";
 import { readSchedulerLongIdleWorkersCandidates } from "@/server/scheduler/tick";
 import {
   controlPlaneToRuntimeMessageSchema,
+  PINNED_PUBLICATION_CAPABILITY,
   RUNTIME_PROTOCOL_VERSION,
   TOOLCHAINS_CAPABILITY,
   listAgentIdsResultSchema,
@@ -81,7 +84,11 @@ import {
   type RuntimeCommandBody,
 } from "@/server/runtime/protocol";
 import WebSocket from "../helpers/runtime-test-websocket";
-import { socketCheckpoint, startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
+import {
+  socketCheckpoint,
+  startRuntimeWsTestServer,
+  type RuntimeWsTestServerOptions,
+} from "../helpers/runtime-ws-server";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import {
   activeAgentsSignal,
@@ -115,6 +122,7 @@ import {
   pendingAgentInputs,
   members,
   artifacts,
+  gitPushRequests,
   resultAttempts,
   users,
   taskChannels,
@@ -139,7 +147,11 @@ import {
 } from "@/server/runtime/signals";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { runtimeSignalReceiptIdentity } from "@/server/runtime/signal-receipt-identity";
-import { createValidatorTopology, scaffoldTask } from "../helpers/fixtures";
+import {
+  createValidatorTopology,
+  DEFAULT_FIXTURE_REPOSITORY,
+  scaffoldTask,
+} from "../helpers/fixtures";
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import { makeGate, pauseBeforeFirstTransaction } from "../helpers/db-gate";
 import type { TestDb } from "../helpers/db";
@@ -8614,9 +8626,60 @@ function installLoadDiagnostics(pool: Pool, env: PostgresTestEnv) {
   };
 }
 
+interface LanePeerOptions {
+  capabilities?: string[];
+  /** Supplies a command's result; a pending promise holds the reply. */
+  reply?: (command: RuntimeCommandBody) => Promise<object | undefined> | object | undefined;
+}
+
+/** Record one peer's signal ACKs in arrival order and answer its commands. */
+function answerLanePeer(
+  ws: WebSocket,
+  peer: { acks: Set<string>; ackLog: string[]; commands: RuntimeCommandBody[] },
+  reply?: LanePeerOptions["reply"],
+) {
+  ws.on("message", (raw) => {
+    const frame = JSON.parse(
+      Buffer.isBuffer(raw)
+        ? raw.toString("utf8")
+        : Array.isArray(raw)
+          ? Buffer.concat(raw).toString("utf8")
+          : Buffer.from(raw).toString("utf8"),
+    ) as { kind?: string; commandId?: string };
+    const ack = signalAckSchema.safeParse(frame);
+    if (ack.success) {
+      peer.acks.add(ack.data.signalId);
+      peer.ackLog.push(ack.data.signalId);
+    }
+    const command = controlPlaneToRuntimeMessageSchema.safeParse(frame);
+    if (command.success) peer.commands.push(command.data.command);
+    if (frame.kind !== "command" || !frame.commandId) return;
+    const answer = (result?: object) => {
+      ws.send(
+        JSON.stringify({
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: frame.commandId,
+          accepted: true,
+          ...(result ? { result } : {}),
+        }),
+      );
+    };
+    const result = command.success ? reply?.(command.data.command) : undefined;
+    if (result instanceof Promise) void result.then(answer);
+    else answer(result);
+  });
+}
+
 async function socketLaneRig(
   env: PostgresTestEnv,
-  options: { holdSnapshot?: ReturnType<typeof makeGate>; nonLiveThird?: boolean } = {},
+  options: LanePeerOptions & {
+    holdSnapshot?: ReturnType<typeof makeGate>;
+    nonLiveThird?: boolean;
+    admission?: RuntimeWsTestServerOptions["admission"];
+    /** Runs at handler entry, before the production handler. */
+    onHandlerEntry?: (signal: RuntimeSignal) => Promise<void>;
+  } = {},
 ) {
   const { pool, onClose } = socketCase(env);
   const db = withDispatchCollection(drizzle({ client: pool, relations: appRelations }));
@@ -8726,10 +8789,18 @@ async function socketLaneRig(
   const acks = new Set<string>(),
     seen = new Set<string>(),
     finished = new Set<string>();
-  const commands: RuntimeCommandBody[] = [];
+  const commands: RuntimeCommandBody[] = [],
+    ackLog: string[] = [];
+  const outcomes: { type: RuntimeSignal["type"]; outcome: unknown }[] = [];
   let initialized = false,
     pings = 0;
   const server = await startRuntimeWsTestServer({
+    admission: options.admission,
+    wrapSignal: async (signal, run) => {
+      const outcome = await run();
+      outcomes.push({ type: signal.type, outcome });
+      return outcome;
+    },
     afterPing: () => {
       pings++;
     },
@@ -8739,6 +8810,7 @@ async function socketLaneRig(
         options.holdSnapshot.arrive();
         await options.holdSnapshot.released;
       }
+      await options.onHandlerEntry?.(signal);
     },
     afterSignal: (_signal, ctx) => {
       finished.add(ctx.signalId);
@@ -8757,28 +8829,7 @@ async function socketLaneRig(
   onClose(close);
   const closed = vi.fn();
   ws.on("close", closed);
-  ws.on("message", (raw) => {
-    const frame = JSON.parse(
-      Buffer.isBuffer(raw)
-        ? raw.toString("utf8")
-        : Array.isArray(raw)
-          ? Buffer.concat(raw).toString("utf8")
-          : Buffer.from(raw).toString("utf8"),
-    ) as { kind?: string; commandId?: string };
-    const ack = signalAckSchema.safeParse(frame);
-    if (ack.success) acks.add(ack.data.signalId);
-    const command = controlPlaneToRuntimeMessageSchema.safeParse(frame);
-    if (command.success) commands.push(command.data.command);
-    if (frame.kind === "command" && frame.commandId)
-      ws.send(
-        JSON.stringify({
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: frame.commandId,
-          accepted: true,
-        }),
-      );
-  });
+  answerLanePeer(ws, { acks, ackLog, commands }, options.reply);
   await new Promise<void>((resolve, reject) => {
     ws.once("open", resolve);
     ws.once("error", reject);
@@ -8794,7 +8845,7 @@ async function socketLaneRig(
     connectionId,
     instanceId: TEST_RUNTIME_INSTANCE_ID,
     version: "test",
-    capabilities: [],
+    capabilities: options.capabilities ?? [],
     availableAdapters: [
       {
         id: "claude",
@@ -8875,6 +8926,8 @@ async function socketLaneRig(
     cursor,
     ack,
     acks,
+    ackLog,
+    outcomes,
     seen,
     finished,
     pingCount: () => pings,
@@ -8882,30 +8935,17 @@ async function socketLaneRig(
   };
 }
 
-async function reconnectLaneRig(rig: Awaited<ReturnType<typeof socketLaneRig>>, highWater: number) {
+async function reconnectLaneRig(
+  rig: Awaited<ReturnType<typeof socketLaneRig>>,
+  highWater: number,
+  options: LanePeerOptions = {},
+) {
   const connectionId = crypto.randomUUID();
   const ws = new WebSocket(`ws://127.0.0.1:${String(rig.server.port)}/ws/runtime`),
-    acks = new Set<string>();
-  ws.on("message", (raw) => {
-    const frame = JSON.parse(
-      Buffer.isBuffer(raw)
-        ? raw.toString("utf8")
-        : Array.isArray(raw)
-          ? Buffer.concat(raw).toString("utf8")
-          : Buffer.from(raw).toString("utf8"),
-    ) as { kind?: string; commandId?: string };
-    const ack = signalAckSchema.safeParse(frame);
-    if (ack.success) acks.add(ack.data.signalId);
-    if (frame.kind === "command" && frame.commandId)
-      ws.send(
-        JSON.stringify({
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: frame.commandId,
-          accepted: true,
-        }),
-      );
-  });
+    acks = new Set<string>(),
+    ackLog: string[] = [],
+    commands: RuntimeCommandBody[] = [];
+  answerLanePeer(ws, { acks, ackLog, commands }, options.reply);
   await new Promise<void>((resolve, reject) => {
     ws.once("open", resolve);
     ws.once("error", reject);
@@ -8921,7 +8961,7 @@ async function reconnectLaneRig(rig: Awaited<ReturnType<typeof socketLaneRig>>, 
     connectionId,
     instanceId: TEST_RUNTIME_INSTANCE_ID,
     version: "test",
-    capabilities: [],
+    capabilities: options.capabilities ?? [],
     availableAdapters: [
       {
         id: "claude",
@@ -8942,10 +8982,169 @@ async function reconnectLaneRig(rig: Awaited<ReturnType<typeof socketLaneRig>>, 
     ),
   );
   await rig.server.settle();
-  return { ws, acks, send };
+  return { ws, acks, ackLog, commands, send };
 }
 
 /* eslint-enable @typescript-eslint/no-restricted-types */
+
+const PUSH_HEAD = "a".repeat(40);
+
+/** The forge and runtime side of one push whose branch has no pull request yet. */
+function answerPushCommand(command: RuntimeCommandBody, branch: string, number: number) {
+  if (command.type === "GitPush") return { started: true, pushId: command.pushId };
+  if (command.type !== "ProviderOp") return undefined;
+  const { forgeRepoId, repoUrl } = DEFAULT_FIXTURE_REPOSITORY;
+  const request = {
+    id: String(number),
+    number,
+    webUrl: `${repoUrl}/pull/${String(number)}`,
+    headSha: PUSH_HEAD,
+    sourceRepositoryId: forgeRepoId,
+    targetRepositoryId: forgeRepoId,
+  };
+  switch (command.op.type) {
+    case "findPullRequests":
+      return { ok: true, value: [] };
+    case "createPullRequest":
+      return { ok: true, value: request };
+    case "getPullRequest":
+      return {
+        ok: true,
+        value: {
+          ...request,
+          state: "open",
+          mergeable: null,
+          targetBranch: "main",
+          headBranch: branch,
+          mergeCommitSha: null,
+          mergedAt: null,
+        },
+      };
+    default:
+      throw new Error(`Unexpected provider op: ${command.op.type}`);
+  }
+}
+
+/**
+ * A started push whose parked owner is due only after a receipt re-arms it. Its
+ * retry gate has elapsed, so the report's postcommit run claims the owner.
+ * `publication` holds every provider reply once the report is sent.
+ */
+async function pushLaneRig(
+  env: PostgresTestEnv,
+  options: Pick<
+    NonNullable<Parameters<typeof socketLaneRig>[1]>,
+    "admission" | "onHandlerEntry"
+  > = {},
+) {
+  const publication = makeGate();
+  // Cases share one database and repository, so each owns its branch and request number.
+  const branch = `push-${crypto.randomUUID()}`,
+    worktreePath = "/worktrees/push";
+  let reported = false,
+    requestNumber = 0;
+  const answer = (command: RuntimeCommandBody) => answerPushCommand(command, branch, requestNumber);
+  const capabilities = ["pinned_push_v1", PINNED_PUBLICATION_CAPABILITY];
+  const rig = await socketLaneRig(env, {
+    ...options,
+    capabilities,
+    reply: (command) => {
+      const result = answer(command);
+      if (!reported || command.type !== "ProviderOp") return result;
+      publication.arrive();
+      return publication.released.then(() => result);
+    },
+  });
+  const f = must(rig.fixtures[1], "push task");
+  requestNumber = f.coordinator.id;
+  await seedVerifiedGitCoordinator(rig.db, f);
+  await rig.db
+    .update(agents)
+    .set({ worktreePath, branchName: branch })
+    .where(eq(agents.id, f.coordinator.id));
+  await rig.db.update(tasks).set({ dirty: true }).where(eq(tasks.id, f.taskId));
+  expect(await pushCoordinatorIfDirty(rig.db, f.taskId)).toEqual({ started: true });
+  const push = must(
+    (await rig.db.select().from(gitPushRequests).where(eq(gitPushRequests.taskId, f.taskId)))[0],
+    "push row",
+  );
+  expect(push).toMatchObject({ state: "running", error: null });
+  const ownerId = must(push.ownerEffectId, "push owner");
+  const [parked] = await rig.db
+    .update(taskEffects)
+    .set({
+      retryNotBefore: sql`statement_timestamp() - interval '1 second'`,
+      availableAt: sql`statement_timestamp() + interval '1 day'`,
+    })
+    .where(and(eq(taskEffects.id, ownerId), eq(taskEffects.state, "pending")))
+    .returning({ id: taskEffects.id });
+  must(parked, "parked owner");
+  const report: RuntimeSignal = {
+    type: "GitPushFinished",
+    pushId: push.id,
+    branch,
+    headSha: PUSH_HEAD,
+  };
+  return {
+    ...rig,
+    // A replacement session's snapshot must report the checkout the push was frozen on.
+    owners: rig.owners.map((owner) =>
+      owner.agentId === String(f.coordinator.id) ? { ...owner, worktreePath } : owner,
+    ),
+    publication,
+    pushId: push.id,
+    branch,
+    ownerId,
+    capabilities,
+    answer,
+    report,
+    sendReport: (id: string) => {
+      reported = true;
+      rig.send(report, id);
+    },
+    reportOutcomes: () =>
+      rig.outcomes.filter(({ type }) => type === "GitPushFinished").map(({ outcome }) => outcome),
+    /** Read from a separate session, so it sees committed state only. */
+    committed: async (signalId: string) =>
+      must(
+        (
+          await env.readCommitted<{
+            receipts: string[] | null;
+            push: string;
+            owner: string;
+            branches: number;
+            requests: number;
+          }>(
+            `SELECT (SELECT array_agg(result::text) FROM runtime_signal_receipts WHERE signal_id=$1) AS receipts,
+              (SELECT state::text FROM git_push_requests WHERE id=$2) AS push,
+              (SELECT state::text FROM task_effects WHERE id=$3) AS owner,
+              (SELECT count(*)::int FROM artifacts WHERE task_id=$4 AND type='branch-pushed') AS branches,
+              (SELECT count(*)::int FROM artifacts WHERE task_id=$4 AND type='pr') AS requests`,
+            [signalId, push.id, ownerId, f.taskId],
+          )
+        )[0],
+        "committed push state",
+      ),
+    close: () => {
+      publication.release();
+      return rig.close();
+    },
+  };
+}
+
+const PUBLISHED = {
+  receipts: ["completed"],
+  push: "succeeded",
+  owner: "succeeded",
+  branches: 1,
+  requests: 1,
+};
+
+function createdPullRequests(commands: readonly RuntimeCommandBody[]) {
+  return commands.filter(
+    (command) => command.type === "ProviderOp" && command.op.type === "createPullRequest",
+  ).length;
+}
 
 describePostgres("runtime socket task-lane commit order", () => {
   let env: PostgresTestEnv;
@@ -9400,6 +9599,149 @@ describePostgres("runtime socket task-lane commit order", () => {
     } finally {
       gate.release();
       spy.mockRestore();
+      await rig.close();
+    }
+  });
+
+  it("ACKs a push report after its root COMMIT while publication is held", async () => {
+    const rig = await pushLaneRig(env),
+      id = crypto.randomUUID(),
+      commit = rig.hold(id, "commit");
+    try {
+      rig.sendReport(id);
+      await commit.reached;
+      await socketCheckpoint(rig.ws);
+      expect(rig.ackLog).not.toContain(id);
+      expect(await rig.committed(id)).toMatchObject({ receipts: null, push: "running" });
+
+      commit.release();
+      await rig.publication.reached;
+      await rig.ack(id);
+      const held = await rig.committed(id);
+      expect(held).toMatchObject({ receipts: ["completed"], push: "succeeded", requests: 0 });
+      expect(held.owner).not.toBe("succeeded");
+
+      rig.publication.release();
+      await rig.server.settle();
+      expect(await rig.committed(id)).toEqual(PUBLISHED);
+      expect(rig.ackLog.filter((acked) => acked === id)).toHaveLength(1);
+      expect(createdPullRequests(rig.commands)).toBe(1);
+    } finally {
+      await rig.close();
+    }
+  });
+
+  it("holds a push report ACK through its postcommit publication without early ACK headroom", async () => {
+    // 64 ordinary frames and two reserved ones leave no early ACK capacity.
+    const rig = await pushLaneRig(env, { admission: { limits: { maxPendingDurableFrames: 66 } } }),
+      id = crypto.randomUUID();
+    try {
+      rig.sendReport(id);
+      await rig.publication.reached;
+      await socketCheckpoint(rig.ws);
+      expect(await rig.committed(id)).toMatchObject({
+        receipts: ["completed"],
+        push: "succeeded",
+        requests: 0,
+      });
+      expect(rig.ackLog).not.toContain(id);
+
+      rig.publication.release();
+      await rig.ack(id);
+      expect(await rig.committed(id)).toEqual(PUBLISHED);
+    } finally {
+      await rig.close();
+    }
+  });
+
+  it("starts a later frame of one push only after the report's publication returns", async () => {
+    const entry: { read?: () => Promise<string> } = {},
+      ownerAtEntry: string[] = [];
+    const rig = await pushLaneRig(env, {
+      onHandlerEntry: async (signal) => {
+        if (signal.type === "PrePushHookStarted" && entry.read)
+          ownerAtEntry.push(await entry.read());
+      },
+    });
+    const id = crypto.randomUUID();
+    entry.read = async () => (await rig.committed(id)).owner;
+    try {
+      rig.sendReport(id);
+      await rig.publication.reached;
+      const later = rig.send({
+        type: "PrePushHookStarted",
+        pushId: rig.pushId,
+        branch: rig.branch,
+        timeoutSecs: 600,
+      });
+      await socketCheckpoint(rig.ws);
+      expect(rig.seen.has(later)).toBe(false);
+
+      rig.publication.release();
+      await rig.ack(later);
+      expect(ownerAtEntry).toEqual(["succeeded"]);
+      expect(rig.ackLog.filter((acked) => acked === id || acked === later)).toEqual([id, later]);
+    } finally {
+      await rig.close();
+    }
+  });
+
+  it("replays a push report after a lost ACK and publishes it once", async () => {
+    const rig = await pushLaneRig(env),
+      id = crypto.randomUUID();
+    let replacement: Awaited<ReturnType<typeof reconnectLaneRig>> | undefined;
+    try {
+      rig.sendReport(id);
+      await rig.publication.reached;
+      rig.ws.terminate();
+      await rig.server.settle();
+      const interrupted = await rig.committed(id);
+      expect(interrupted).toMatchObject({
+        receipts: ["completed"],
+        push: "succeeded",
+        owner: "pending",
+        requests: 0,
+      });
+
+      const peer = await reconnectLaneRig(rig, 10, {
+        capabilities: rig.capabilities,
+        reply: rig.answer,
+      });
+      replacement = peer;
+      const acked = () => peer.ackLog.filter((signalId) => signalId === id).length;
+      peer.send(rig.report, id);
+      await waitFor(() => acked() === 1, { timeout: 10_000 });
+      await rig.server.settle();
+      expect(rig.reportOutcomes()).toMatchObject([{ ack: "completed" }, { ack: "replayed" }]);
+      expect(await rig.committed(id)).toEqual(interrupted);
+
+      const owner = must(
+        (await rig.db.select().from(taskEffects).where(eq(taskEffects.id, rig.ownerId)))[0],
+        "interrupted owner",
+      );
+      // The due time has microseconds that a Date drops.
+      const due = new Date(
+        Math.max(owner.availableAt.getTime(), owner.retryNotBefore?.getTime() ?? 0) + 1,
+      );
+      expect(
+        await runEffectSweep(rig.db, { kinds: ["git_push"], effectIds: [owner.id], now: due }),
+      ).toMatchObject({ claimed: 1, completed: 1 });
+      const created = () => createdPullRequests([...rig.commands, ...peer.commands]);
+      expect(await rig.committed(id)).toEqual(PUBLISHED);
+      expect(created()).toBe(1);
+
+      peer.send(rig.report, id);
+      await waitFor(() => acked() === 2, { timeout: 10_000 });
+      await rig.server.settle();
+      expect(rig.reportOutcomes()).toMatchObject([
+        { ack: "completed" },
+        { ack: "replayed" },
+        { ack: "replayed" },
+      ]);
+      expect(await rig.committed(id)).toEqual(PUBLISHED);
+      expect(created()).toBe(1);
+    } finally {
+      replacement?.ws.terminate();
       await rig.close();
     }
   });
