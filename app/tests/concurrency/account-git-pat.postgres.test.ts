@@ -112,7 +112,7 @@ import { currentHistoricalRepositorySource } from "@/server/git/source-authority
 import { getForgeTokenMinter, InAppForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { executeDispatchPolicy, validateDispatchPolicy } from "@/server/runtime/dispatch-policy";
 import { registerStubRuntimeSocket, runtimeHasCapability } from "@/server/runtime/connection";
-import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
+import { proveBotWriteAccess, seedGitlabBot } from "../helpers/fake-gitlab-bot";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { gitTokenBinding, sshKeyBinding } from "@/lib/sealed-secret";
@@ -14176,12 +14176,7 @@ describePostgres("account Git PAT authority races", () => {
       botUserId: "100",
       memberships: [{ kind: "group", path: "team", accessLevel: 30, membershipExpiresAt: null }],
     });
-    await writer.query(
-      `UPDATE account_integrations i SET config=i.config||jsonb_build_object('writeEvidence',
- jsonb_build_object('canPush',true,'secretId',s.id,'updatedAt',to_char(s.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')))
- FROM secrets s WHERE i.id=$1 AND s.scope_id=i.id`,
-      [bot],
-    );
+    await proveBotWriteAccess(writer.db, bot);
     const { runtimeId } = await createTestRuntime(writer.db, { accountId });
     await connectTestRuntime(writer.db, runtimeId, {
       session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),

@@ -892,6 +892,20 @@ export function createRemoteHookRegistration(
     return "failed" as const;
   }
 
+  /** Settle an answer of the forge that needs the parents of its attempt. */
+  function settleWithParents<T>(
+    db: AppDb,
+    settings: Settings | undefined,
+    settle: (tx: Tx) => Promise<T>,
+  ) {
+    if (settings) return db.transaction(settle);
+    const bounded = async (tx: Tx) => {
+      await limitLockWaits(tx);
+      return settle(tx);
+    };
+    return withDbRetry(() => db.transaction(bounded), hookSetupRetry);
+  }
+
   async function recordCreateFailure(
     db: AppDb,
     row: Remote,
@@ -899,25 +913,22 @@ export function createRemoteHookRegistration(
     prepared: PreparedRemoteHookAdmin,
     error: Error,
     restore: Restore,
+    settings?: Settings,
   ) {
     const ref = prepared.target;
     const denied = async (tx: Tx) => {
       const account = await lockAccountDeletionAuthority(tx, ref.accountId);
-      const live = await lockRemote(tx, ref);
+      const live = await lockRemote(tx, ref, { shared: settings ? undefined : true });
       return (
         !account.deletionStartedAt &&
         live?.state === "attached" &&
         sameTarget(live, ref) &&
         matchingInstallation(live, journal) &&
         live.webhookCutoverIntegrationId === row.webhookCutoverIntegrationId &&
-        botDenied(error, prepared) &&
         (await holdsRestore(tx, live, restore))
       );
     };
-    return db.transaction(async (tx) => {
-      // The parents decide only a denial, which needs an answer from the forge. A request that
-      // never left settles on its attempt alone, also while the work that refused it holds them.
-      const denialCurrent = !hookMutationUnsent(error) && (await denied(tx));
+    const settle = async (tx: Tx, denialCurrent: boolean) => {
       const current = await lockAttempt(tx, ref, journal.id);
       if (current?.attempt.state !== "creating") return null;
       // Runtime waits can repeat indefinitely. Only the untouched reservation
@@ -954,7 +965,19 @@ export function createRemoteHookRegistration(
         return "bot_denied" as const;
       }
       return null;
-    });
+    };
+    // Only a denial changes the repository. Every other answer, or a request that never left,
+    // settles on its attempt alone, also while other work holds the parents.
+    const settleAlone = () => db.transaction((tx) => settle(tx, false));
+    if (!botDenied(error, prepared)) return settleAlone();
+    try {
+      return await settleWithParents(db, settings, async (tx) => settle(tx, await denied(tx)));
+    } catch (busy) {
+      if (settings || !(busy instanceof Error) || !isHookContention(busy)) throw busy;
+      // The refused CREATE left no hook, so the next pass can ask the forge again.
+      await settleAlone();
+      throw busy;
+    }
   }
 
   async function compensate(
@@ -964,13 +987,17 @@ export function createRemoteHookRegistration(
     error: Error,
     deniedMarker?: string | null,
     disabledCandidate = false,
+    settings?: Settings,
   ) {
     const ref = fence.target;
-    return db.transaction(async (tx) => {
+    const shared = settings ? undefined : true;
+    return settleWithParents(db, settings, async (tx) => {
       const account = await lockAccountDeletionAuthority(tx, ref.accountId);
       const attachedOwner =
-        deniedMarker !== undefined && !account.deletionStartedAt ? await lockRemote(tx, ref) : null;
-      const live = attachedOwner ?? (await lockRemote(tx, ref, { allowDeleting: true }));
+        deniedMarker !== undefined && !account.deletionStartedAt
+          ? await lockRemote(tx, ref, { shared })
+          : null;
+      const live = attachedOwner ?? (await lockRemote(tx, ref, { allowDeleting: true, shared }));
       const denialCurrent =
         attachedOwner?.state === "attached" &&
         sameTarget(attachedOwner, ref) &&
@@ -1214,20 +1241,36 @@ export function createRemoteHookRegistration(
           activating &&
           prepared.credentialWitness.kind === "gitlab_bot" &&
           definitiveGitlabHookDenial(error);
-        const denied = await compensate(
-          db,
-          fence,
-          hookId,
-          error,
-          provenDisabled || (activating && botDenied(error, prepared))
-            ? row.webhookCutoverIntegrationId
-            : undefined,
-          provenDisabled,
-        );
+        const refused = provenDisabled || (activating && botDenied(error, prepared));
+        let denied = false;
+        try {
+          denied = await compensate(
+            db,
+            fence,
+            hookId,
+            error,
+            refused ? row.webhookCutoverIntegrationId : undefined,
+            provenDisabled,
+            settings,
+          );
+        } catch (busy) {
+          // The attempt still owns the saved hook. A failure that changes nothing else is
+          // charged as the forge answered it; an unrecorded denial is asked again.
+          if (settings || refused || !(busy instanceof Error) || !isHookContention(busy))
+            throw busy;
+        }
         if (denied) return "bot_denied" as const;
         if (callbackChanged(error)) return "failed" as const;
       } else {
-        const outcome = await recordCreateFailure(db, row, journal, prepared, error, restore);
+        const outcome = await recordCreateFailure(
+          db,
+          row,
+          journal,
+          prepared,
+          error,
+          restore,
+          settings,
+        );
         if (outcome) return outcome;
       }
       throw error;

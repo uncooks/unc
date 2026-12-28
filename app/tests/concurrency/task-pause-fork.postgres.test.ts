@@ -1426,13 +1426,16 @@ describePostgres("paused accepted fork ownership", () => {
     expect(await reissue.claim(worker.db, { limit: 1 })).toEqual([]);
   });
 
+  const FORK_CONTENTION = "[fork-spawn] contention_waiting";
   it.each(["before its preparation", "before its first fence", "between its fences"] as const)(
     "queues a fork reissue again when its account is held %s",
     async (stage) => {
       const f = await fixture(1);
       const mint = await installAppCredential(f);
+      const warn = vi.spyOn(console, "warn");
       onTestFinished(() => {
         mint.mockRestore();
+        warn.mockRestore();
       });
       const root = await expireForkCredential(f);
       const readAttempt = async (attemptId: string) =>
@@ -1504,6 +1507,17 @@ describePostgres("paused accepted fork ownership", () => {
           processUnconfirmedIncarnationId: null,
         });
         expect((await dreamAgent(seed.db, root.agentId)).state).not.toBe("errored");
+        expect(warn.mock.calls.filter(([message]) => message === FORK_CONTENTION)).toEqual([
+          [
+            FORK_CONTENTION,
+            {
+              attemptId: leased.attemptId,
+              agentId: root.agentId,
+              site: expect.any(String) as string,
+              contentionKind: "55P03",
+            },
+          ],
+        ]);
       } finally {
         await holder?.end();
         await limits.restore();

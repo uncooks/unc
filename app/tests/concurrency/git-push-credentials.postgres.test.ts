@@ -3,7 +3,7 @@ import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-d
 import { removalHeld } from "@/server/engine/agent-data-removal-dispatch";
 import { ulid } from "ulid";
 import { eq } from "drizzle-orm";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { setTestDb } from "@/server/db/client";
 import { LOCK_TIMEOUT_CONTENTION_RETRY } from "@/server/db/retry";
 import { RowLockBusyError } from "@/server/db/row-lock-busy";
@@ -36,6 +36,7 @@ import { gitPushCommand, sendRuntimeCommand } from "@/server/runtime/commands";
 import * as commands from "@/server/runtime/commands";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import * as remoteCredentials from "@/server/git/remote-credentials";
+import * as dispatchLease from "@/server/db/provider-dispatch-lease";
 import { resolvedCredentialIdentity } from "@/server/git/credential-identity";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { requestGitFetch } from "@/server/trpc/routers/task-orchestration";
@@ -795,7 +796,13 @@ describePostgres("Git push credential row locking", () => {
   it.each(
     (["push", "pull request"] as const).flatMap((stage) =>
       (
-        ["reservation", "socket fence", "socket fence on another replica", "settlement"] as const
+        [
+          "reservation",
+          "dispatch lease",
+          "socket fence",
+          "socket fence on another replica",
+          "settlement",
+        ] as const
       ).map((busy) => ({ stage, busy })),
     ),
   )(
@@ -859,6 +866,18 @@ describePostgres("Git push credential row locking", () => {
       const observed = instrumentPostgresPool(bounded.db.$client);
       try {
         if (busy === "reservation") await hold();
+        if (busy === "dispatch lease") {
+          const prepare = dispatchLease.prepareProviderDispatchAccount;
+          const lease = vi
+            .spyOn(dispatchLease, "prepareProviderDispatchAccount")
+            .mockImplementationOnce(async (...args) => {
+              await hold();
+              return prepare(...args);
+            });
+          onTestFinished(() => {
+            lease.mockRestore();
+          });
+        }
         observed.start();
         // The holder outlives the whole run: only a bounded wait lets it return.
         expect(await sweep()).toMatchObject({ state: "pending", lastError: before.lastError });
@@ -870,6 +889,7 @@ describePostgres("Git push credential row locking", () => {
         expect(await pushFailures(goal.taskId)).toEqual(failures);
         expect(count(sent, "GitPush")).toBe(pushes);
         expect(count(sent, "createPullRequest")).toBe(0);
+        if (busy === "dispatch lease") expect(count(sent, "branch_rules")).toBe(0);
         await held?.end();
 
         expect(await sweep()).toMatchObject({ state: "succeeded" });

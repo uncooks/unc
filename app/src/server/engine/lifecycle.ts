@@ -3116,6 +3116,13 @@ export async function dispatchForkAgentSpawn(
           return { changed: true, value: undefined };
         },
       );
+      if (busy && queuedOutcome.changed)
+        console.warn("[fork-spawn] contention_waiting", {
+          attemptId,
+          agentId: fork.id,
+          site: err.site,
+          contentionKind: err.contentionKind,
+        });
       if (!queuedOutcome.value) return { claim, outcome: Promise.resolve({ kind: "stale" }) };
       await rejectForkContext(db, captureOwner, queuedOutcome.value.message);
       return { claim, outcome: Promise.resolve({ kind: "failed", error: queuedOutcome.value }) };

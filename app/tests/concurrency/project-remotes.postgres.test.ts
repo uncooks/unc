@@ -127,7 +127,9 @@ import {
   RUNTIME_PROTOCOL_VERSION,
   type ProviderOperation,
   type ControlPlaneToRuntimeMessage,
+  providerOpErrorSchema,
 } from "@/server/runtime/protocol";
+import { proveBotWriteAccess, seedGitlabBot } from "../helpers/fake-gitlab-bot";
 import { setTestDb } from "@/server/db/client";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -1083,7 +1085,11 @@ describePostgres("project remote storage", () => {
       runtimeId: string;
       frames: string[];
       /** Runs after the runtime received a command and before it answers. */
-      onFrame: { current?: (type: string) => Promise<void> };
+      onFrame: {
+        current?: (type: string) => Promise<void>;
+        /** Refuse the command, or close the socket without an answer. */
+        fail?: Partial<Record<string, z.input<typeof providerOpErrorSchema> | "lost">>;
+      };
     }) => Promise<void>,
   ) {
     vi.stubEnv("UNC_PUBLIC_URL", "https://control.test");
@@ -1158,7 +1164,7 @@ describePostgres("project remote storage", () => {
       const session = must(authorityForRuntime(runtimeId), "hook socket");
       markRuntimeReady(runtimeId, session.connectionId, session.activeConnectionSeq);
       const frames: string[] = [];
-      const onFrame: { current?: (type: string) => Promise<void> } = {};
+      const onFrame: HookSocketRun["onFrame"] = {};
       const answer = async (raw: RawData) => {
         const bytes = Buffer.isBuffer(raw)
           ? raw
@@ -1168,30 +1174,35 @@ describePostgres("project remote storage", () => {
         const frame = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(bytes.toString()));
         if (!frame.success || frame.data.command.type !== "ProviderOp") return;
         const { op } = frame.data.command;
-        frames.push(
-          op.type === "updateWebhookEvents" ? (op.disabled ? "disable" : "enable") : op.type,
-        );
-        if (loseAck) {
+        const type =
+          op.type === "updateWebhookEvents" ? (op.disabled ? "disable" : "enable") : op.type;
+        frames.push(type);
+        await onFrame.current?.(op.type);
+        const failure = loseAck ? "lost" : onFrame.fail?.[type];
+        if (failure === "lost") {
           ws.terminate();
           return;
         }
-        await onFrame.current?.(op.type);
         ws.send(
           JSON.stringify({
             v: RUNTIME_PROTOCOL_VERSION,
             kind: "commandAck",
             commandId: frame.data.commandId,
             accepted: true,
-            result: {
-              ok: true,
-              value:
-                op.type === "registerWebhook"
-                  ? {
-                      id: "17",
-                      ...(provider === "gitlab" ? { signed: true, pendingActivation: true } : {}),
-                    }
-                  : null,
-            },
+            result: failure
+              ? { ok: false, error: failure }
+              : {
+                  ok: true,
+                  value:
+                    op.type === "registerWebhook"
+                      ? {
+                          id: "17",
+                          ...(provider === "gitlab"
+                            ? { signed: true, pendingActivation: true }
+                            : {}),
+                        }
+                      : null,
+                },
           }),
         );
       };
@@ -1680,6 +1691,94 @@ describePostgres("project remote storage", () => {
       });
     },
   );
+
+  it.each(["github", "gitlab"] as const)(
+    "records a %s hook CREATE that lost its answer while a delivery runs",
+    async (provider) => {
+      await withHookJobs(provider, async (f) => {
+        f.onFrame.current = () => f.hold("delivery");
+        f.onFrame.fail = { registerWebhook: "lost" };
+        // The delivery outlives the pass: the outcome is saved without its repository.
+        await f.reconcile();
+        expect(f.frames).toEqual(["registerWebhook"]);
+        expect(await f.attempts()).toEqual([{ state: "unknown", webhook_id: null }]);
+        // GitLab can look the hook up by its registration. GitHub cannot, so a person decides.
+        expect(await f.demand()).toMatchObject({
+          claimToken: null,
+          dueAt: provider === "gitlab" ? (expect.any(Date) as Date) : null,
+          retryAttempts: provider === "gitlab" ? 1 : 0,
+          retryLastError: provider === "gitlab" ? "ambiguous" : null,
+        });
+      });
+    },
+  );
+
+  it.each([
+    { step: "registerWebhook", state: "retired", hook: null, next: "17" },
+    { step: "enable", state: "ready", hook: "17", next: null },
+  ])(
+    "asks a denied bot again after a delivery held its repository at $step",
+    async ({ step, state, hook, next }) => {
+      await withHookJobs("gitlab", async (f) => {
+        const bot = await seedGitlabBot(first.db, {
+          accountId: owner.accountId,
+          memberships: [
+            { kind: "group", path: "team", accessLevel: 40, membershipExpiresAt: null },
+          ],
+        });
+        await proveBotWriteAccess(first.db, bot);
+        f.onFrame.fail = {
+          [step]: { class: "forbidden", message: "Forbidden", httpStatus: 403 },
+        };
+        f.onFrame.current = async () => {
+          if (f.frames.at(-1) === step) await f.hold("delivery");
+        };
+        await f.reconcile();
+        expect(f.frames.at(-1)).toBe(step);
+        expect(await f.attempts()).toEqual([{ state, webhook_id: hook }]);
+        expect(await f.demand()).toMatchObject(uncharged);
+        await f.release();
+        f.onFrame.current = f.onFrame.fail = undefined;
+        await f.expireDispatchLeases();
+        await f.reconcile();
+        // Without a recorded denial the bot stays the registrar, and a saved hook is cleaned up.
+        expect(
+          await first.query(
+            `select webhook_id, webhook_integration_id, webhook_bot_denied
+             from project_git_remotes where id=$1`,
+            [f.input.remoteId],
+          ),
+        ).toEqual([
+          { webhook_id: next, webhook_integration_id: next && bot, webhook_bot_denied: null },
+        ]);
+        expect(await f.cleanups()).toMatchObject(hook ? [{ hookId: hook, completedAt: null }] : []);
+      });
+    },
+  );
+
+  it("charges a failed hook activation while a delivery runs", async () => {
+    await withHookJobs("gitlab", async (f) => {
+      f.onFrame.fail = {
+        enable: { class: "transient", message: "Service Unavailable", httpStatus: 503 },
+      };
+      f.onFrame.current = async () => {
+        if (f.frames.at(-1) === "enable") await f.hold("delivery");
+      };
+      await f.reconcile();
+      expect(await f.attempts()).toEqual([{ state: "ready", webhook_id: "17" }]);
+      expect(await f.demand()).toMatchObject({
+        claimToken: null,
+        retryAttempts: 1,
+        retryLastError: "transient",
+      });
+      await f.release();
+      f.onFrame.current = f.onFrame.fail = undefined;
+      await f.expireDispatchLeases();
+      await first.query("update project_hook_reconciles set retry_not_before=null");
+      await f.reconcile();
+      expect(await f.cleanups()).toMatchObject([{ hookId: "17", completedAt: null }]);
+    });
+  });
 
   it.each([
     { point: "preparation", kind: "account" },

@@ -44,7 +44,8 @@ export async function leaseCurrentEffectProviderAttempt(db: AppDb | Tx, maxCallM
   // Provider I/O cannot nest inside an owner transaction or use another root's effect authority.
   if (!ownsRoot(scope, db))
     throw new Error("Provider effect dispatch requires its standalone database root");
-  return leaseEffectProviderAttempt(scope.db, scope.ref, maxCallMs);
+  // The caller's handle, so that work which limits its lock waits limits this one too.
+  return leaseEffectProviderAttempt(db as AppDb, scope.ref, maxCallMs);
 }
 
 /** Explicit current effect identity for read-only reconciliation outside implicit provider scope. */
