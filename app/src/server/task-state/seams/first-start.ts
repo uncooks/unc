@@ -104,7 +104,7 @@ import {
   repositoryFactsSelection,
   TaskRepositoryUnavailable,
 } from "@/server/git/task-repository";
-import { readSelectedBaseProvisionIntent } from "@/server/task-state/goal-base-provision-intent";
+import { grantGoalBaseProvision } from "@/server/task-state/goal-base-provision-intent";
 import { recordHumanTaskAction } from "@/server/engine/task-participants";
 import { purgeDetachedTaskUploads } from "@/server/engine/upload-detach";
 import { publishCommittedTaskMutationWithoutPreImage } from "@/server/engine/user-signals";
@@ -1492,20 +1492,12 @@ async function executeCanonicalFirstStartInOutboxBoundary(
     input.signal?.throwIfAborted();
     const prepared = await prepareFirstStart(reader, input, allowLegacyBackfill);
     const { taskRepository } = prepared;
-    const boundProvision =
-      taskRepository?.kind === "pinned" &&
-      input.task.codeTarget === null &&
-      input.task.goalTaskId === null &&
-      input.task.startPointRequestSha === null &&
-      input.task.replacementSourceAttemptId === null
-        ? await readSelectedBaseProvisionIntent(reader, input.task, taskRepository)
-        : null;
     // Stored readiness only: the checkout is where a missing base branch is found.
     if (taskRepository?.kind === "pinned")
       await assertPinnedRepositoryReady(reader, taskRepository);
-    return { prepared, boundProvision };
+    return prepared;
   };
-  const { prepared, boundProvision } = await withReadConnection(startDb, (reader) =>
+  const prepared = await withReadConnection(startDb, (reader) =>
     prepare(
       input.signal && reader !== startDb
         ? withSchedulerAdmission(reader, { signal: input.signal })
@@ -1999,14 +1991,6 @@ async function executeCanonicalFirstStartInOutboxBoundary(
           )
             throw new TaskRepositoryUnavailable();
         }
-        if (boundProvision) {
-          const current = await readSelectedBaseProvisionIntent(tx, task, lockedRepository);
-          if (!isDeepStrictEqual(current, boundProvision))
-            throw new TRPCError({
-              code: "CONFLICT",
-              message: "Goal base confirmation changed; retry",
-            });
-        }
         if (currentGoalStartWitness.goalTaskId !== null) {
           const [source] = await tx
             .select({ snapshot: agents.executionRepo, remoteId: tasks.remoteId })
@@ -2133,6 +2117,15 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       ];
 
       const phase = startsPlanless(task) ? "execute" : "plan";
+      // The effect looks the base branch up and creates it only if it is missing.
+      const boundProvision =
+        lockedRepository.kind === "pinned" &&
+        task.codeTarget === null &&
+        task.goalTaskId === null &&
+        task.startPointRequestSha === null &&
+        task.replacementSourceAttemptId === null
+          ? await grantGoalBaseProvision(tx, task, lockedRepository, actorUserId)
+          : null;
       const provisionIntent = boundProvision
         ? preallocateEffectIntents([
             {

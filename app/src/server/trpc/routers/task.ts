@@ -8,7 +8,6 @@ import {
   setupRepositoryPatch,
   type TaskExecutionRepositoryInput,
 } from "@/server/git/task-repository";
-import { revokeGoalBaseProvisionIntent } from "@/server/task-state/goal-base-provision-intent";
 import { isMemberValidationCancellation } from "@/lib/lifecycle-events";
 import { documentRefsInputSchema } from "@/server/trpc/input-bounds";
 import { detachTaskChannel } from "@/server/integrations/routing/manual-attachment";
@@ -1209,46 +1208,22 @@ const taskCrudRouter = router({
 
   update: protectedProcedure
     .input(
-      z
-        .object({
-          projectId: z.string().min(1),
-          taskId: z.string().min(1),
-          title: taskTitleSchema.optional(),
-          brief: z.string().max(65535).optional(),
-          // Empty content is a real edit: deleting a field's only pill saves "".
-          content: taskUpdateContentSchema.optional(),
-          deliverable: taskDeliverableSchema.optional(),
-          remoteId: z.string().min(1).optional(),
-          expectedCardChangeSeq: z.number().int().nonnegative().optional(),
-          // Empty string clears the override (falls back to project.defaultBranch).
-          baseBranch: z.string().max(256).optional(),
-          documentRefs: documentRefsInputSchema.optional(),
-          /** Uploads the setup editors created; reconciled against the saved text. */
-          uploadIds: z.array(z.uuid()).max(100).optional(),
-          /**
-           * Consent to create a standalone goal's missing base branch from the
-           * source default, for the pair saved at `expectedCardChangeSeq`.
-           */
-          goalBaseProvision: z
-            .strictObject({
-              remoteId: z.string().min(1),
-              branch: z.string().min(1).max(256),
-              sourceRef: z.string().min(1).max(256),
-            })
-            .optional(),
-        })
-        .refine(
-          (input) =>
-            input.goalBaseProvision === undefined ||
-            (input.expectedCardChangeSeq !== undefined &&
-              input.remoteId === undefined &&
-              input.baseBranch === undefined &&
-              input.deliverable === undefined),
-          {
-            message:
-              "goalBaseProvision needs expectedCardChangeSeq and excludes remoteId, baseBranch and deliverable",
-          },
-        ),
+      z.object({
+        projectId: z.string().min(1),
+        taskId: z.string().min(1),
+        title: taskTitleSchema.optional(),
+        brief: z.string().max(65535).optional(),
+        // Empty content is a real edit: deleting a field's only pill saves "".
+        content: taskUpdateContentSchema.optional(),
+        deliverable: taskDeliverableSchema.optional(),
+        remoteId: z.string().min(1).optional(),
+        expectedCardChangeSeq: z.number().int().nonnegative().optional(),
+        // Empty string clears the override (falls back to project.defaultBranch).
+        baseBranch: z.string().max(256).optional(),
+        documentRefs: documentRefsInputSchema.optional(),
+        /** Uploads the setup editors created; reconciled against the saved text. */
+        uploadIds: z.array(z.uuid()).max(100).optional(),
+      }),
     )
     .mutation(async ({ ctx, input }) => {
       const project = await getMetadataProject(ctx.db, ctx.session.user.id, input.projectId);
@@ -1284,18 +1259,6 @@ const taskCrudRouter = router({
             requireSetup: input.documentRefs !== undefined ? true : undefined,
           },
           {
-            ...(input.goalBaseProvision
-              ? {
-                  goalBaseProvision: {
-                    actor: { userId: ctx.session.user.id },
-                    request: {
-                      kind: "create_if_missing" as const,
-                      expectedCardChangeSeq: input.expectedCardChangeSeq ?? null,
-                      ...input.goalBaseProvision,
-                    },
-                  },
-                }
-              : {}),
             rootPrelock: async (tx) => {
               if (!editsText && input.documentRefs === undefined) return;
               if (editsText) {
@@ -1661,13 +1624,6 @@ const taskCrudRouter = router({
                 : {}),
             })
             .where(and(eq(tasks.id, input.taskId), taskVisibleToUserSql(ctx.session.user.id)));
-          if (
-            task.kind === "goal" &&
-            (input.kind !== task.kind ||
-              pair.remoteId !== task.remoteId ||
-              pair.baseBranch !== task.baseBranch)
-          )
-            await revokeGoalBaseProvisionIntent(tx, task.id, ctx.session.user.id);
           await recordHumanTaskAction(tx, { taskId: input.taskId, userId: ctx.session.user.id });
           const updatedRows = await tx
             .select()

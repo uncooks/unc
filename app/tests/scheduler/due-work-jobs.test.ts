@@ -2806,6 +2806,16 @@ describe("repository reach claim gates", () => {
     expect(ranked?.id).toBe(sleeper);
     expect(await claim()).toEqual([]);
 
+    // What a sleeping host last reported says nothing about its next
+    // connection: it is woken, and still claims nothing while asleep.
+    for (const stored of [[], partial]) {
+      await db.update(runtimes).set({ capabilities: stored }).where(eq(runtimes.id, sleeper));
+      expect(await demand(sleeper)).toBe(true);
+      expect(await hasRuntimeDueWork(db, sleeper, now)).toBe(true);
+      expect(await demand(incumbent)).toBe(false);
+      expect(await claim()).toEqual([]);
+    }
+
     // Reconnecting without signing-rule reads is not progress.
     await connect(sleeper);
     await db.update(runtimes).set({ capabilities: partial }).where(eq(runtimes.id, sleeper));

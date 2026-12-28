@@ -1453,7 +1453,6 @@ describe("connection edge during visibility catch-up", () => {
         local: false,
         fixed: false,
         cardChangeSeq: 3,
-        baseProvision: null,
         identity: {
           kind: "regular",
           deliveryCode: pinned ? "required" : "not_required",
