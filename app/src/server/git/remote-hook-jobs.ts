@@ -1021,7 +1021,10 @@ async function chargeDemand(
   { row, now }: ClaimItem<Reconcile>,
   outcome: HookWorkOutcome,
 ) {
-  if (!("retryable" in outcome) || outcome.external?.failure.disposition === "wait") return false;
+  if (!("retryable" in outcome)) return false;
+  // A runtime wait or an already blocked cause means that the pass did not ask the forge.
+  const { external } = outcome;
+  if (external?.failure.disposition === "wait" || external?.admission.blocked) return false;
   return db.transaction(async (tx) => {
     const [current] = await tx
       .select()

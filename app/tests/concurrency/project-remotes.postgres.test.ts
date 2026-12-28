@@ -1457,7 +1457,7 @@ describePostgres("project remote storage", () => {
     provider: "github" | "gitlab",
     run: (
       fixture: HookSocketRun & {
-        reconcile: () => Promise<void>;
+        reconcile: (beforeCompletion?: () => Promise<void>) => Promise<void>;
         cleanup: () => Promise<void>;
         /** Hold until `release`, also when the test fails. */
         hold: (kind: HookHold, remoteId?: string) => Promise<void>;
@@ -1536,12 +1536,13 @@ describePostgres("project remote storage", () => {
                  where provider_dispatch_lease_until is not null`,
               );
           },
-          reconcile: async () => {
+          reconcile: async (beforeCompletion) => {
             await first.query(
               "update project_hook_reconciles set due_at=now()-interval '1 minute' where due_at is not null",
             );
             const item = must((await reconcileJob.claim(db, { limit: 1 }))[0], "due reconcile");
             const outcome = await withSpentContentionBudget(() => reconcileJob.run(item));
+            await beforeCompletion?.();
             await reconcileJob.complete(item, outcome);
           },
           cleanup: async () => {
@@ -1577,6 +1578,7 @@ describePostgres("project remote storage", () => {
   }
 
   type HookJobsRun = Parameters<Parameters<typeof withHookJobs>[1]>[0];
+  const forbidden = { class: "forbidden", message: "Forbidden", httpStatus: 403 } as const;
   const uncharged = {
     claimToken: null,
     claimUntil: null,
@@ -1752,6 +1754,23 @@ describePostgres("project remote storage", () => {
     });
   });
 
+  it("does not charge a blocked forge that a hook reconcile did not ask", async () => {
+    await withHookJobs("gitlab", async (f) => {
+      const { armRemoteHookReconcile } = await import("@/server/git/remote-hook-jobs");
+      const parked = { claimToken: null, dueAt: null, retryLastError: "external_cause_blocked" };
+      f.onFrame.fail = { registerWebhook: forbidden };
+      await f.reconcile();
+      expect(await f.demand()).toMatchObject(parked);
+      await first.db.transaction((tx) => armRemoteHookReconcile(tx, f.input));
+      await f.reconcile(() => f.hold("remote"));
+      expect(await f.demand()).toMatchObject(uncharged);
+      await f.release();
+      await f.reconcile();
+      expect(await f.demand()).toMatchObject(parked);
+      expect(f.frames).toEqual(["registerWebhook"]);
+    });
+  });
+
   const withRefusingBot = (run: (f: HookJobsRun, bot: string) => Promise<void>) =>
     withHookJobs("gitlab", async (f) => {
       const bot = await seedGitlabBot(first.db, {
@@ -1761,7 +1780,6 @@ describePostgres("project remote storage", () => {
       await proveBotWriteAccess(first.db, bot);
       await run(f, bot);
     });
-  const forbidden = { class: "forbidden", message: "Forbidden", httpStatus: 403 } as const;
   const registrar = (remoteId: string) =>
     first.query(
       `select webhook_id, webhook_integration_id, webhook_bot_denied
