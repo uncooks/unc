@@ -193,12 +193,19 @@ describePostgres("large task and list reads cost what they return", () => {
     source?: "agent" | "runtime" | "system" | "user";
     payload?: Record<string, string | number | null | Record<string, string | number>>;
     count?: number;
+    from?: string;
+    /** Extend the agent's lifecycle chain, as the lifecycle writer does. */
+    lifecycle?: boolean;
   }) {
     await seeder.query(
-      `INSERT INTO events (id, task_id, agent_id, event_type, source, payload, created_at)
-       SELECT '01' || lpad(n::text, 24, '0'), $1, $2::integer, $3, $4, $5::jsonb,
-         timestamptz '2026-01-01' + n * interval '1 second'
-       FROM (SELECT nextval('seed_event_id') n FROM generate_series(1, $6::integer)) ids`,
+      `INSERT INTO events (id, task_id, agent_id, event_type, source, payload, created_at,
+         lifecycle_subject_kind, lifecycle_task_id, lifecycle_agent_id, previous_lifecycle_event_id)
+       SELECT id, $1, $2::integer, $3, $4, $5::jsonb, $7::timestamptz + n * interval '1 second',
+         CASE WHEN $8 THEN 'agent' END, CASE WHEN $8 THEN $1 END, CASE WHEN $8 THEN $2::integer END,
+         CASE WHEN $8 THEN coalesce(lag(id) OVER (ORDER BY n),
+           (SELECT max(id) FROM events WHERE lifecycle_agent_id = $2::integer)) END
+       FROM (SELECT n, '01' || lpad(n::text, 24, '0') AS id
+         FROM (SELECT nextval('seed_event_id') n FROM generate_series(1, $6::integer)) seq) ids`,
       [
         input.taskId,
         input.agentId ?? null,
@@ -206,6 +213,8 @@ describePostgres("large task and list reads cost what they return", () => {
         input.source ?? "runtime",
         JSON.stringify({ type: input.type, ...input.payload }),
         input.count ?? 1,
+        input.from ?? "2026-01-01Z",
+        input.lifecycle ?? false,
       ],
     );
   }
@@ -292,6 +301,19 @@ describePostgres("large task and list reads cost what they return", () => {
     const before = await read();
     await history("waking-1", 8_000);
     const afterEvents = await read();
+    // Neither can end a wake's ownership: a state change is no process evidence,
+    // and an exit before the wake belongs to an earlier process.
+    for (let n = 1; n <= 20; n += 1) {
+      const fact = { ...goal, agentId: goal.agent(`waking-${String(n)}`), lifecycle: true };
+      const exited = {
+        type: "AgentLifecycleExited",
+        payload: { spawnIncarnationId: "ended", executionGeneration: 0 },
+        from: "2025-01-01Z",
+      };
+      await seedEvents({ ...fact, ...exited, count: 250 });
+      await seedEvents({ ...fact, type: "AgentLifecycleStateChanged", count: 250 });
+    }
+    const afterLifecycle = await read();
     await seeder.query(
       `INSERT INTO task_effects (id, task_id, effect_kind, target, state, runtime_id, agent_id,
          execution_generation, spawn_incarnation_id, origin_cycle)
@@ -302,7 +324,10 @@ describePostgres("large task and list reads cost what they return", () => {
     );
     const afterWakes = await read();
     expect(afterEvents - before).toBeLessThanOrEqual(goal.agentCount);
-    expect(Math.max(before, afterEvents, afterWakes) / goal.agentCount).toBeLessThan(25);
+    expect(afterLifecycle - before).toBeLessThanOrEqual(goal.agentCount);
+    expect(
+      Math.max(before, afterEvents, afterLifecycle, afterWakes) / goal.agentCount,
+    ).toBeLessThan(25);
   }, 60_000);
 
   it("sums message usage only for agents without a cumulative total", async () => {

@@ -1,7 +1,7 @@
 {
   "version": "8",
   "dialect": "postgres",
-  "id": "e19781c9-d2d4-413c-8737-dbf2f7a92fb2",
+  "id": "0f74e361-4a84-4733-be11-b66972fc6e88",
   "prevIds": [
     "dbf8b2d1-fe79-44be-8e32-5862ae5f53f2"
   ],
@@ -47417,6 +47417,34 @@
       "method": "btree",
       "concurrently": false,
       "name": "events_sparse_task_facts_idx",
+      "entityType": "indexes",
+      "schema": "public",
+      "table": "events"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        {
+          "value": "lifecycle_agent_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        },
+        {
+          "value": "created_at",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": false,
+      "where": "\"event_type\" IN ('AgentLifecycleExited', 'AgentLifecycleSpawnFailed', 'AgentLifecycleReconciled')",
+      "with": "",
+      "method": "btree",
+      "concurrently": false,
+      "name": "events_agent_process_absence_idx",
       "entityType": "indexes",
       "schema": "public",
       "table": "events"

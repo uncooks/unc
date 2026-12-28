@@ -7,6 +7,12 @@ interface SpawnOwnerIdentityQuery {
   taskId?: string | SQL;
 }
 
+/**
+ * The absence check reads `events_agent_process_absence_idx` from the wake on.
+ * `OFFSET 0` keeps it a correlated probe: as an anti join it drops the time
+ * bound from the index condition, or leaves that index, and then reads every
+ * lifecycle fact of the agent.
+ */
 function succeededWakeInputOwnerSql<T>(
   select: SQL<T>,
   identity: SpawnOwnerIdentityQuery,
@@ -36,6 +42,7 @@ function succeededWakeInputOwnerSql<T>(
       AND CASE WHEN ev.event_type = 'AgentLifecycleExited'
         THEN ${exitEvidenceSql(sql`ev.payload`, sql`owner.state = 'unknown'`)}
         ELSE ev.payload->>'streamObsoleteReason' IS NULL END
+    OFFSET 0
   ))`;
 }
 

@@ -6202,6 +6202,13 @@ export const events = pgTable(
       .where(
         sql`${t.eventType} IN ('ConversationReset', 'UncoverRetracted', 'ValidationUnavailable', 'ResultValidationStarted', 'ResultValidationCompleted', 'ResultValidationErrored', 'ResultValidationCancelled')`,
       ),
+    // Facts that can prove an agent's process is gone, from a wake on
+    // (`succeededWakeInputOwnerSql`).
+    index("events_agent_process_absence_idx")
+      .on(t.lifecycleAgentId, t.createdAt)
+      .where(
+        sql`${t.eventType} IN ('AgentLifecycleExited', 'AgentLifecycleSpawnFailed', 'AgentLifecycleReconciled')`,
+      ),
     // Per-project dream count (`countProjectDreams`) for memory-health quiescence.
     index("events_agent_dreaming_started_idx")
       .on(t.taskId, t.createdAt)
