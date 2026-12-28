@@ -14,7 +14,10 @@ import {
   agents,
   artifacts,
   events,
+  members,
+  taskEffects,
   todos,
+  users,
   validations,
 } from "@/server/db/schema";
 import {
@@ -22,11 +25,39 @@ import {
   type NonCreatedTaskStatus,
 } from "../helpers/task-state-preset";
 import { ulid } from "ulid";
+import { createTaskWithLifecycle } from "@/server/task-state/create";
+import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { taskStateToRow } from "@/server/task-state/row";
 import { baseState } from "../lib/task-state/fixtures/state";
 import { registerTaskCardDelete } from "@/server/task-state/card-cursor";
+
+function ctxFor(db: TestDb, userId: string, accountId: string) {
+  return {
+    db,
+    session: {
+      session: {
+        id: "sess-test",
+        userId,
+        expiresAt: new Date(Date.now() + 86_400_000),
+        token: "test",
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        activeOrganizationId: accountId,
+      },
+      user: {
+        id: userId,
+        name: "testuser",
+        email: "test@test.local",
+        emailVerified: true,
+        image: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    },
+  };
+}
 
 describe("task.list-archived", () => {
   async function adminCaller(db: TestDb) {
@@ -42,6 +73,131 @@ describe("task.list-archived", () => {
     ctx.db = db;
     return { caller: appRouter.createCaller(ctx), organizationId };
   }
+
+  it("keeps visibility, order and live card fields across active, related and archived tasks", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const f = await scaffoldTask(db, { taskNumber: 1, taskSlug: "slot-waiting" });
+      const { runtimeId } = await createTestRuntime(db, { accountId: f.accountId });
+      const viewerId = ulid();
+      await db
+        .insert(users)
+        .values({ id: viewerId, name: "viewer", email: `${viewerId}@test.local` });
+      await db.insert(members).values({
+        id: ulid(),
+        organizationId: f.accountId,
+        userId: viewerId,
+        role: "member",
+        createdAt: new Date(),
+      });
+      const create = async (
+        number: number,
+        status: NonCreatedTaskStatus,
+        fields: Partial<typeof tasks.$inferInsert> = {},
+      ) => {
+        const id = ulid();
+        await createTaskWithLifecycle(db, {
+          task: withTaskExecutionPolicy({
+            id,
+            projectId: f.projectId,
+            number,
+            workflowId: f.workflowId,
+            slug: `task-${String(number)}`,
+            title: `Task ${String(number)}`,
+            content: "c",
+            createdBy: f.userId,
+            ...fields,
+          }),
+          commandId: `list-population:${String(number)}`,
+          ingress: "browser",
+          receipt: { scope: "project", scopeId: f.projectId },
+        });
+        await installLegacyTaskStatusPreset(db, id, status);
+        return id;
+      };
+      const related = await create(2, "completed");
+      const archived = await create(3, "completed");
+      const cancelled = await create(4, "cancelled");
+      await create(5, "running", { relatedTaskId: related });
+      const paused = await create(6, "running");
+      const manager = await create(7, "running", { kind: "manager" });
+      await create(8, "running");
+      for (const [index, id] of [archived, cancelled, related].entries())
+        await db
+          .update(taskStates)
+          .set({ finishedAt: new Date(Date.UTC(2026, 0, 10 - index)) })
+          .where(eq(taskStates.taskId, id));
+
+      // Both agents hold the same waiting start; only the pause hides the second.
+      const waitForSlot = async (taskId: string, agentId: number) => {
+        const incarnation = crypto.randomUUID();
+        await db
+          .update(agents)
+          .set({ runtimeId, turnIncarnationId: incarnation, state: "unknown", pid: null })
+          .where(eq(agents.id, agentId));
+        await db.insert(taskEffects).values({
+          id: ulid(),
+          taskId,
+          effectKind: "runtime_spawn",
+          target: String(agentId),
+          state: "pending",
+          originCycle: 1,
+          runtimeId,
+          agentId: String(agentId),
+          executionGeneration: 0,
+          spawnIncarnationId: incarnation,
+          capacityWaitingSince: new Date(),
+        });
+      };
+      await waitForSlot(f.taskId, f.coordinator.id);
+      const [pausedAgent] = await db
+        .insert(agents)
+        .values({
+          taskId: paused,
+          roleId: f.coordinatorRoleId,
+          state: "unknown",
+          agentConfig: { type: "claude", model: "sonnet" },
+          worktreePath: "/w",
+          branchName: "b",
+          wireName: "coordinator",
+        })
+        .returning({ id: agents.id });
+      await waitForSlot(paused, must(pausedAgent, "paused agent").id);
+      await db
+        .update(taskStates)
+        .set({ pausedAt: new Date(), pausedBy: f.userId })
+        .where(eq(taskStates.taskId, paused));
+
+      const kinds: ("regular" | "goal" | "collab" | "manager")[] = [
+        "regular",
+        "goal",
+        "collab",
+        "manager",
+      ];
+      const input = { projectId: f.projectId, kinds };
+      const owner = taskRouter.createCaller(ctxFor(db, f.userId, f.accountId));
+      const viewer = taskRouter.createCaller(ctxFor(db, viewerId, f.accountId));
+      const numbers = (cards: readonly { number: number }[]) => cards.map((card) => card.number);
+
+      const cards = await owner.list(input);
+      expect(numbers(cards)).toEqual([8, 7, 6, 5, 2, 1]);
+      expect(numbers(await viewer.list(input))).toEqual([8, 6, 5, 2, 1]);
+      expect(numbers(await owner.list({ ...input, includeArchived: true }))).toEqual([
+        8, 7, 6, 5, 4, 3, 2, 1,
+      ]);
+      // Newest finish first, whichever read holds the snapshot.
+      for (const tasksPaneOnly of [false, true])
+        expect(numbers(await owner.listDone({ ...input, tasksPaneOnly }))).toEqual([3, 4, 2]);
+
+      const waiting = cards.filter((card) => card.agentSlotWaiting).map((card) => card.id);
+      expect(waiting).toEqual([f.taskId]);
+      for (const card of cards)
+        expect(card).toEqual(await owner.entity({ projectId: f.projectId, id: card.id }));
+      expect(await viewer.entity({ projectId: f.projectId, id: manager })).toBeNull();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
 
   /**
    * task.list excludes archived tasks (completed/cancelled) by default — the
@@ -713,32 +869,6 @@ describe("task.list-since", () => {
    * timestamp-based `task.list({ since })` path is intentionally gone. Card
    * cursor pagination is bounded, durable, and independent of `updatedAt`.
    */
-
-  function ctxFor(db: TestDb, userId: string, accountId: string) {
-    return {
-      db,
-      session: {
-        session: {
-          id: "sess-test",
-          userId,
-          expiresAt: new Date(Date.now() + 86_400_000),
-          token: "test",
-          createdAt: new Date(),
-          updatedAt: new Date(),
-          activeOrganizationId: accountId,
-        },
-        user: {
-          id: userId,
-          name: "testuser",
-          email: "test@test.local",
-          emailVerified: true,
-          image: null,
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        },
-      },
-    };
-  }
 
   describe("task.listCardChanges", () => {
     it("rejects the removed timestamp cursor on the strict task.list input", async () => {
