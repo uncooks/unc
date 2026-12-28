@@ -87,6 +87,8 @@ import {
 } from "@/server/engine/goal-validator-instances";
 import { ExecutionRepoUnavailableError } from "@/server/engine/agent-execution-repo";
 import { maybeRecycleValidator } from "@/server/engine/validator-session-lifecycle";
+import { deferDispatchUntilCommit } from "@/server/scheduler/dispatch-collection";
+import { deferAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import {
   openRound,
   passReportPayload,
@@ -1251,16 +1253,20 @@ export async function wakeDormantValidationTarget(db: AppDb, taskId: string): Pr
 }
 
 /**
- * On the root, the completion is already durable, so a failure is logged and left to
+ * Start the passes queued behind a finished one. Promotion locks runtime
+ * capacity before tasks, so it needs a root handle that holds neither. The
+ * finished pass is committed either way, and a failure here is left to
  * `sweepDeferredValidationAdmissions`: a pass promotion never committed stays
  * `queued`, and one whose dispatch failed keeps its pending input and spawn
- * owner for their own sweeps.
+ * owner for their own sweeps. Returns the queued passes settled as lost.
  */
-async function promoteQueuedPassesAfterCompletion(db: AppDb, agentId: number): Promise<void> {
+async function promoteQueuedPassesAfterCompletion(
+  root: AppDb,
+  agentId: number,
+): Promise<readonly string[]> {
   try {
-    await promoteDeferredValidationPasses(db, agentId);
+    return (await promoteDeferredValidationPasses(root, agentId)).settled;
   } catch (error) {
-    if (!("$client" in db)) throw error;
     logStateDecision({
       subject: "agent",
       subjectId: String(agentId),
@@ -1270,6 +1276,7 @@ async function promoteQueuedPassesAfterCompletion(db: AppDb, agentId: number): P
       agentId: String(agentId),
       detail: { error: error instanceof Error ? error.message : String(error) },
     });
+    return [];
   }
 }
 
@@ -1299,6 +1306,7 @@ export async function completeValidationPass(
   const completionTransaction = <T>(run: (tx: Tx) => Promise<T>) =>
     withValidationRoundOwnerPrelockRetry(db, () => withNotificationPublicationTransaction(db, run));
   const completed = await completionTransaction(async (tx) => {
+    deferDispatchUntilCommit(tx);
     await lockValidationTaskForPass(tx, args.validationId);
     const [sender] = await tx
       .select({ taskId: agents.taskId })
@@ -1556,11 +1564,21 @@ export async function completeValidationPass(
     }
   }
   // A pass queued behind this one starts now rather than on the next sweep.
-  await promoteQueuedPassesAfterCompletion(db, args.senderAgentId);
+  const insideTransaction = !("$client" in db);
+  if (!insideTransaction) await promoteQueuedPassesAfterCompletion(db, args.senderAgentId);
   // A validator never takes another fresh review: every round provisions its
   // own instance. Once its pass is done it only waits for its repairs, so it
-  // stops now, keeping its session, and frees its slot.
+  // stops now, keeping its session, and frees its slot. A queued pass keeps it.
   await maybeRecycleValidator(db, String(args.senderAgentId), true);
+  if (
+    insideTransaction &&
+    !deferAfterCommit("queued validation promotion", async (root) => {
+      const lost = await promoteQueuedPassesAfterCompletion(root, args.senderAgentId);
+      // The queued pass that kept the validator is gone.
+      if (lost.length > 0) await maybeRecycleValidator(root, String(args.senderAgentId), true);
+    })
+  )
+    throw new Error("Queued validation promotion requires a commit-effects collector");
   if (!completed.replayed && finishedPass && entitySettlement) {
     await publishCommittedTaskMutation(db, {
       taskId: finishedPass.taskId,

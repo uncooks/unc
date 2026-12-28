@@ -31,6 +31,7 @@ import {
   MemoryRoutingChangedError,
 } from "@/server/engine/memory/stage-context";
 import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
+import { disableTransactionJit } from "@/server/db/jit";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { planGateError } from "@/server/mcp/plan-gate";
@@ -274,6 +275,11 @@ type Tx = Parameters<Parameters<AppDb["transaction"]>[0]>[0];
  * the placement moved between the two reads and the attempt is retried with the
  * fresh set rather than letting the body lock a runtime after the task row.
  *
+ * `runtimeGates` discovers runtimes the body references without taking their
+ * capacity. The fence shares their authority gate, which holds off deletion and
+ * connection takeover until commit, and leaves the runtime row free for
+ * heartbeats and other tasks' submissions. Discovery is proven like `runtimes`.
+ *
  * `ownerTasks` names the other task rows that discovery reads (a child
  * submission's goal task, whose validators may be the candidates). They are
  * locked between the runtimes and the session task, the runtime, goal, child
@@ -291,6 +297,7 @@ type Tx = Parameters<Parameters<AppDb["transaction"]>[0]>[0];
 export interface RuntimeMcpMutationPrelock {
   canvasTasks?: (db: AppDbOrTx) => Promise<readonly string[]>;
   runtimes?: (db: AppDbOrTx) => Promise<readonly string[]>;
+  runtimeGates?: (db: AppDbOrTx) => Promise<readonly string[]>;
   ownerTasks?: (db: AppDbOrTx) => Promise<readonly string[]>;
   /** Goal owner groups lock after capacity and before the session task. */
   ownerGroups?: (db: AppDbOrTx) => Promise<void>;
@@ -315,6 +322,7 @@ function mergePrelocks(
     },
     canvasTasks: union(left.canvasTasks, right.canvasTasks),
     runtimes: union(left.runtimes, right.runtimes),
+    runtimeGates: union(left.runtimeGates, right.runtimeGates),
     ownerTasks: union(left.ownerTasks, right.ownerTasks),
     validatorAgents: union(left.validatorAgents, right.validatorAgents),
   };
@@ -355,13 +363,21 @@ export function unfencedMutation(db: AppDb): FencedMutation {
   };
 }
 
+/** The runtimes one fence attempt locks before its task rows, sorted. */
+interface FenceRuntimeSet {
+  /** Gate and capacity row. */
+  capacity: readonly string[];
+  /** Gate only. May overlap `capacity`. */
+  gates: readonly string[];
+}
+
 /**
  * Discovery named a runtime, owner task or Canvas task the attempt did not lock
  * first; retry with the new runtime set. Owner and Canvas tasks are discovered
  * again on every attempt.
  */
 export class McpFencePrelockStaleError extends Error {
-  constructor(readonly runtimeIds: readonly string[]) {
+  constructor(readonly runtimes: FenceRuntimeSet) {
     super("prelocked rows changed while locking");
     this.name = "McpFencePrelockStaleError";
   }
@@ -373,12 +389,22 @@ function sortedUnique(ids: readonly string[]): string[] {
   return [...new Set(ids)].sort();
 }
 
+async function discoverFenceRuntimes(
+  prelock: RuntimeMcpMutationPrelock | undefined,
+  db: AppDbOrTx,
+): Promise<FenceRuntimeSet> {
+  return {
+    capacity: sortedUnique((await prelock?.runtimes?.(db)) ?? []),
+    gates: sortedUnique((await prelock?.runtimeGates?.(db)) ?? []),
+  };
+}
+
 async function runWithLockedRuntimeMcpExecutionGeneration<T>(
   rawTx: Tx,
   session: ResolvedMcpSession,
   mutate: (tx: AppDb) => Promise<T>,
   gatedTool?: string,
-  prelocked?: { prelock: RuntimeMcpMutationPrelock; runtimeIds: readonly string[] },
+  prelocked?: { prelock: RuntimeMcpMutationPrelock; runtimes: FenceRuntimeSet },
   projectLock?: "share" | "no key update",
   beforeTaskLock?: (tx: Tx) => Promise<void>,
 ): Promise<T> {
@@ -390,12 +416,17 @@ async function runWithLockedRuntimeMcpExecutionGeneration<T>(
   let heldCanvasTasks = new Set<string>();
   let heldValidatorAgents = new Set<number>();
   let sessionTaskValidatorAgents: number[] = [];
+  const heldGates = sortedUnique(
+    prelocked ? [...prelocked.runtimes.capacity, ...prelocked.runtimes.gates] : [],
+  );
   if (prelocked) {
     const canvasTasks = sortedUnique((await prelocked.prelock.canvasTasks?.(rawTx)) ?? []);
     await lockCanvasTasksInTransaction(rawTx, canvasTasks);
     heldCanvasTasks = new Set(canvasTasks);
-    await lockRuntimeAuthorityGates(rawTx, prelocked.runtimeIds);
-    for (const runtimeId of prelocked.runtimeIds) await lockRuntimeCapacity(rawTx, runtimeId);
+    await lockRuntimeAuthorityGates(rawTx, heldGates);
+    if (heldGates.length > 0) await disableTransactionJit(rawTx);
+    for (const runtimeId of prelocked.runtimes.capacity)
+      await lockRuntimeCapacity(rawTx, runtimeId);
   }
   // Project before any task row: quota policy holds the project and then
   // waits on task rows, so a body reading project settings under the task
@@ -403,7 +434,7 @@ async function runWithLockedRuntimeMcpExecutionGeneration<T>(
   if (projectLock) {
     // A nonempty gate prefix installs a lock timeout. Move project contention
     // to the existing fresh-transaction retry only for those attempts.
-    const nonWaiting = prelocked?.runtimeIds.length ? true : undefined;
+    const nonWaiting = heldGates.length > 0 ? true : undefined;
     // The normal-work batch takes the final mode: a held SHARE upgraded below
     // would deadlock two writers of one project.
     if (projectLock === "no key update")
@@ -521,9 +552,12 @@ async function runWithLockedRuntimeMcpExecutionGeneration<T>(
 
   if (prelocked) {
     // Every task the discovery reads is now held, so this answer is final.
-    const current = sortedUnique((await prelocked.prelock.runtimes?.(rawTx)) ?? []);
-    const held = new Set(prelocked.runtimeIds);
-    if (current.some((id) => !held.has(id))) throw new McpFencePrelockStaleError(current);
+    const current = await discoverFenceRuntimes(prelocked.prelock, rawTx);
+    if (
+      current.capacity.some((id) => !prelocked.runtimes.capacity.includes(id)) ||
+      current.gates.some((id) => !heldGates.includes(id))
+    )
+      throw new McpFencePrelockStaleError(current);
     if (prelocked.prelock.canvasTasks) {
       const currentCanvas = await prelocked.prelock.canvasTasks(rawTx);
       if (currentCanvas.some((taskId) => !heldCanvasTasks.has(taskId))) {
@@ -584,7 +618,7 @@ async function withRuntimeMcpExecutionGenerationFence<T>(
     }
 
     const prelock = options.prelock;
-    let runtimeIds: readonly string[] = sortedUnique((await prelock?.runtimes?.(db)) ?? []);
+    let runtimes = await discoverFenceRuntimes(prelock, db);
     for (let attempt = 1; ; attempt += 1) {
       try {
         // Spawn claims the body arms are queued and run only after the commit,
@@ -609,7 +643,7 @@ async function withRuntimeMcpExecutionGenerationFence<T>(
                         session,
                         mutate,
                         gatedTool,
-                        prelock ? { prelock, runtimeIds } : undefined,
+                        prelock ? { prelock, runtimes } : undefined,
                         projectLock,
                         options.beforeTaskLock,
                       );
@@ -640,12 +674,14 @@ async function withRuntimeMcpExecutionGenerationFence<T>(
             `Runtime placement or document owner changed during ${PRELOCK_ATTEMPTS} lock attempts; retry`,
           );
         }
-        runtimeIds = sortedUnique([
-          ...runtimeIds,
-          ...(cancellationConflict || pauseScopeChanged || preparationChanged
-            ? ((await prelock?.runtimes?.(db)) ?? [])
-            : error.runtimeIds),
-        ]);
+        const fresh =
+          cancellationConflict || pauseScopeChanged || preparationChanged
+            ? await discoverFenceRuntimes(prelock, db)
+            : error.runtimes;
+        runtimes = {
+          capacity: sortedUnique([...runtimes.capacity, ...fresh.capacity]),
+          gates: sortedUnique([...runtimes.gates, ...fresh.gates]),
+        };
       }
     }
   });
@@ -679,7 +715,8 @@ export async function withRuntimeMcpPollGuardrailFence<T>(
  * runtime-signal transactions (runtime row first, then task) would otherwise
  * form with it:
  * - A body that takes runtime capacity declares it through `options.prelock`,
- *   and the fence locks those runtime rows before the task row.
+ *   and the fence locks those runtime rows before the task row. Review exit
+ *   declares only `runtimeGates`, so it never holds a runtime row.
  * - A body never converts or sends a spawn claim itself; claims armed under the
  *   fence are queued and run after the commit (`deferred-dispatch.ts`). UI/task
  *   publications made under the fence are queued the same way.
@@ -710,7 +747,7 @@ export async function withRuntimeMcpMutationFence<T>(
 }
 
 /**
- * Direct memory order for every authentication source: read-only preparation, runtime capacity,
+ * Direct memory order for every authentication source: read-only preparation, runtime gates,
  * the session project FOR NO KEY UPDATE, review-exit owners,
  * then the session-task/agent identity and runtime-only generation fence. Publications
  * and runtime dispatch drain only after the owning attempt commits.

@@ -6,7 +6,6 @@ import { withDbRetry, LOCK_TIMEOUT_CONTENTION_RETRY } from "@/server/db/retry";
 import {
   readTaskExecutionPaused,
   readTaskPauseApplicabilityTaskIds,
-  taskExecutionUnpausedSql,
 } from "@/server/task-state/pause-policy";
 import { acquireGoalChildEntry } from "./goal-child-entry";
 import { lockGoalChildParentRows } from "./goal-child-locks";
@@ -64,13 +63,12 @@ import {
   gt,
   inArray,
   like,
-  isNotNull,
   isNull,
   max,
   ne,
-  notExists,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
 import { alias, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { ulid } from "ulid";
@@ -170,6 +168,7 @@ import {
   terminallyRemovePendingInputs,
 } from "@/server/engine/pending-input-outbox";
 import { armResultPublicationRequested } from "@/server/engine/results/publication-request";
+import { queuedPassOpenSql, validatorTakesPassSql } from "@/server/engine/deferred-validation-sql";
 import { refuseManualResultValidationWhileDeferred } from "@/server/engine/results/deferred-round-state";
 import { freezeDocumentAwareInput } from "@/server/engine/document-manifest";
 import { getCoordinatorAgentForTask } from "@/server/engine/coordinator";
@@ -871,9 +870,9 @@ export async function validationCancellationPrelockMatches(
  * Fence prelock for a task-side mutation that may invalidate the task's
  * submitted Result in its body: the goal task plus the owners
  * `prelockValidationCancellationOwners` would lock for the task's running
- * Result validation round, and those validators' runtimes. The fence locks
+ * Result validation round, and those validators' runtime gates. The fence locks
  * them before the session task, so the body's cancellation prelock re-locks
- * rows it already holds.
+ * rows it already holds. Cancellation takes no runtime capacity.
  */
 const RESULT_STALE_CANCEL_REASON =
   "Validation cancelled because the submitted Result became stale.";
@@ -948,7 +947,7 @@ export async function readResultInvalidationOwners(
 export function resultInvalidationOwnerPrelock(taskId: string): ValidationCancellationFencePrelock {
   return {
     // Only owner tasks fall back to the goal task, so the other kinds skip its read.
-    runtimes: async (db) =>
+    runtimeGates: async (db) =>
       (await readResultInvalidationOwners(db, taskId, undefined, null)).runtimeIds,
     ownerTasks: async (db) => (await readResultInvalidationOwners(db, taskId)).ownerTaskIds,
     validatorAgents: async (db) =>
@@ -957,7 +956,7 @@ export function resultInvalidationOwnerPrelock(taskId: string): ValidationCancel
 }
 
 export interface ValidationCancellationFencePrelock {
-  runtimes: (db: AppDb | Tx) => Promise<string[]>;
+  runtimeGates: (db: AppDb | Tx) => Promise<string[]>;
   ownerTasks: (db: AppDb | Tx) => Promise<string[]>;
   validatorAgents: (db: AppDb | Tx) => Promise<number[]>;
 }
@@ -1032,7 +1031,7 @@ export function reviewExitOwnerPrelock(taskId: string): ValidationCancellationFe
     };
   };
   return {
-    runtimes: async (db) => (await discover(db)).runtimeIds,
+    runtimeGates: async (db) => (await discover(db)).runtimeIds,
     ownerTasks: async (db) => (await discover(db, true)).ownerTaskIds,
     validatorAgents: async (db) => (await discover(db)).validatorAgentIds,
   };
@@ -3081,42 +3080,23 @@ export async function sweepDeferredValidationAdmissions(
   const limit = opts.runtimeId === undefined ? (opts.limit ?? 20) : 500;
   let cursor = 0;
   for (;;) {
-    const busyPass = alias(validations, "busy_pass");
-    const rows = await db
+    // Distinct first, so each validator's readiness is read once.
+    const waiting = db
       .selectDistinct({ validatorAgentId: validations.validatorAgentId })
       .from(validations)
-      .innerJoin(validationRounds, eq(validationRounds.id, validations.roundId))
-      .innerJoin(agents, eq(agents.id, validations.validatorAgentId))
+      .where(and(queuedPassOpenSql(sql`validations`), gt(validations.validatorAgentId, cursor)))
+      .as("waiting");
+    const rows = await db
+      .select({ validatorAgentId: waiting.validatorAgentId })
+      .from(waiting)
+      .innerJoin(agents, eq(agents.id, waiting.validatorAgentId))
       .where(
         and(
           opts.runtimeId === undefined ? undefined : eq(agents.runtimeId, opts.runtimeId),
-          gt(validations.validatorAgentId, cursor),
-          eq(validations.status, "queued"),
-          eq(validationRounds.status, "running"),
-          taskExecutionUnpausedSql({
-            taskId: sql`${validations.taskId}`,
-            agentId: sql`${agents.id}`,
-          }),
-          isNotNull(validations.validatorAgentId),
-          or(
-            isNull(agents.validatorRecycleToken),
-            isNotNull(agents.validatorRecycleStopConfirmedAt),
-          ),
-          isNull(agents.retryNotBefore),
-          notExists(
-            db
-              .select({ id: busyPass.id })
-              .from(busyPass)
-              .where(
-                and(
-                  eq(busyPass.validatorAgentId, validations.validatorAgentId),
-                  eq(busyPass.status, "running"),
-                ),
-              ),
-          ),
+          validatorTakesPassSql(sql`${waiting.validatorAgentId}`),
         ),
       )
-      .orderBy(validations.validatorAgentId)
+      .orderBy(waiting.validatorAgentId)
       .limit(limit);
     for (const row of rows) {
       if (row.validatorAgentId === null) continue;
@@ -3475,6 +3455,37 @@ export async function lockValidationTaskForPass(tx: Tx, validationId: string): P
   const current = await readValidationRoundGoalOwnerTaskIds(tx, validationId);
   if (current?.owners.some((id) => !held.has(id)))
     throw new ValidationRoundOwnerPrelockStaleError(validationId);
+}
+
+/**
+ * Fence gates for a validator completing its pass: its own runtime, and the
+ * runtimes the reviewed task and that task's goal are pinned to. The completion
+ * updates those task rows more than once, and the recycle of a live validator
+ * updates the validator's row twice. PostgreSQL re-checks a row's foreign keys
+ * when its own transaction updates it again. That check locks the runtime,
+ * which deletion holds while it waits for the tasks. The gate makes deletion
+ * wait before it takes the runtime row.
+ */
+export async function readCompletionRuntimeIds(
+  db: AppDb | Tx,
+  validatorAgentId: number,
+): Promise<string[]> {
+  const goal = alias(tasks, "goal_task");
+  const rows = await db
+    .select({
+      validator: agents.runtimeId,
+      reviewed: tasks.runtimeId,
+      goal: goal.runtimeId,
+    })
+    .from(agents)
+    .leftJoin(
+      validations,
+      and(eq(validations.validatorAgentId, agents.id), eq(validations.status, "running")),
+    )
+    .leftJoin(tasks, eq(tasks.id, validations.taskId))
+    .leftJoin(goal, eq(goal.id, tasks.goalTaskId))
+    .where(eq(agents.id, validatorAgentId));
+  return rows.flatMap((row) => [row.validator, row.reviewed, row.goal]).filter((id) => id !== null);
 }
 
 /** `inTransaction` for a pass terminal writer: a root transaction retries a stale owner prelock. */
@@ -4848,14 +4859,19 @@ export async function readRuntimeDeletionTaskIds(
     .select({ id: agents.id, taskId: agents.taskId })
     .from(agents)
     .where(inArray(agents.runtimeId, [...runtimeIds]));
-  const reservedPasses = await tx
+  const hostedPasses = await tx
     .select({ taskId: validations.taskId })
     .from(validations)
-    .where(inArray(validations.reservedRuntimeId, [...runtimeIds]));
+    .where(
+      passesHostedByRuntimes(
+        runtimeIds,
+        runtimeAgents.map((agent) => agent.id),
+      ),
+    );
   const hintedTaskIds = [
     ...new Set([
       ...runtimeAgents.map((agent) => agent.taskId),
-      ...reservedPasses.map((pass) => pass.taskId),
+      ...hostedPasses.map((pass) => pass.taskId),
     ]),
   ];
   const affectedTasks = await tx
@@ -4875,7 +4891,27 @@ export async function readRuntimeDeletionTaskIds(
   return taskIds;
 }
 
-/** Mark every pass holding capacity on a deleted runtime unavailable. */
+/**
+ * Live passes a deleted runtime takes down: running ones holding its capacity,
+ * and queued ones waiting for a validator it hosts. A queued pass has no
+ * reservation, and nothing starts it once its validator has no runtime.
+ */
+function passesHostedByRuntimes(
+  runtimeIds: readonly string[],
+  hostedAgentIds: readonly number[],
+): SQL | undefined {
+  return or(
+    inArray(validations.reservedRuntimeId, [...runtimeIds]),
+    hostedAgentIds.length === 0
+      ? undefined
+      : and(
+          eq(validations.status, "queued"),
+          inArray(validations.validatorAgentId, [...hostedAgentIds]),
+        ),
+  );
+}
+
+/** Mark every pass that needs a deleted runtime unavailable. */
 export async function terminalizeValidationReservationsForRuntimesInTransaction(
   tx: Tx,
   runtimeIds: readonly string[],
@@ -4906,11 +4942,16 @@ export async function terminalizeValidationReservationsForRuntimesInTransaction(
       .for("update");
   }
   const lockedAgents = await tx
-    .select({ id: agents.id, taskId: agents.taskId })
+    .select({ id: agents.id, taskId: agents.taskId, runtimeId: agents.runtimeId })
     .from(agents)
     .where(inArray(agents.runtimeId, [...runtimeIds]))
     .orderBy(agents.id)
     .for("update");
+  const validatorRuntimes = new Map(lockedAgents.map((agent) => [agent.id, agent.runtimeId]));
+  const hosted = passesHostedByRuntimes(
+    runtimeIds,
+    lockedAgents.map((agent) => agent.id),
+  );
   const taskOwners = new Set(taskIds);
   if (lockedAgents.some((agent) => !taskOwners.has(agent.taskId))) {
     throw new McpToolError("runtime agent task ownership changed during deletion; retry");
@@ -4921,10 +4962,7 @@ export async function terminalizeValidationReservationsForRuntimesInTransaction(
     .where(
       inArray(
         validationRounds.id,
-        tx
-          .select({ roundId: validations.roundId })
-          .from(validations)
-          .where(inArray(validations.reservedRuntimeId, [...runtimeIds])),
+        tx.select({ roundId: validations.roundId }).from(validations).where(hosted),
       ),
     )
     .orderBy(validationRounds.id)
@@ -4935,10 +4973,11 @@ export async function terminalizeValidationReservationsForRuntimesInTransaction(
       roundId: validations.roundId,
       taskId: validations.taskId,
       runtimeId: validations.reservedRuntimeId,
+      validatorAgentId: validations.validatorAgentId,
       status: validations.status,
     })
     .from(validations)
-    .where(inArray(validations.reservedRuntimeId, [...runtimeIds]))
+    .where(hosted)
     .orderBy(validations.id)
     .for("update");
   if (passes.some((pass) => !taskOwners.has(pass.taskId))) {
@@ -4948,7 +4987,7 @@ export async function terminalizeValidationReservationsForRuntimesInTransaction(
   for (const pass of passes) {
     if (pass.status !== "queued" && pass.status !== "running") continue;
     if (pass.roundId) roundIds.add(pass.roundId);
-    const runtimeId = pass.runtimeId;
+    const runtimeId = pass.runtimeId ?? validatorRuntimes.get(pass.validatorAgentId ?? -1);
     await settleRoundIfTerminal(
       tx,
       {

@@ -104,8 +104,11 @@ function collectionFor(handle: object): DispatchCollection | undefined {
 }
 
 /**
- * Human mutations that hold a membership can race offboarding's runtime-first
- * locks. The committed owner demand still drives the runtime safety check if
+ * For a transaction that holds rows runtime deletion waits for while it holds
+ * the runtime: a missing wakeup row would take the runtime's foreign-key lock
+ * and close the cycle. Human mutations hold a membership that offboarding needs,
+ * and a validation completion holds the tasks of every runtime it wakes.
+ * The committed owner demand still drives the runtime safety check if
  * this post-commit poke is lost. Scheduler lease holders must flush in place.
  */
 export function deferDispatchUntilCommit(tx: Tx): void {

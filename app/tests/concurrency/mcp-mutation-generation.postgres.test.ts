@@ -1023,7 +1023,9 @@ describePostgres("runtime MCP mutation generation fence", () => {
           },
         ],
       });
-      expect(await reviewExitOwnerPrelock(s.taskId).runtimes(seed.db)).toEqual([validatorRuntime]);
+      expect(await reviewExitOwnerPrelock(s.taskId).runtimeGates(seed.db)).toEqual([
+        validatorRuntime,
+      ]);
       const policy = async () => {
         const [row] = await seed.db
           .select({ autoResumeOnQuota: projects.autoResumeOnQuota })
@@ -1104,6 +1106,10 @@ describePostgres("runtime MCP mutation generation fence", () => {
         expect(firstAttempt.some((q) => /from "tasks".*for no key update/i.test(q.sql))).toBe(
           false,
         );
+        // The validator's runtime is held through its gate alone.
+        expect(
+          recorded.queries.filter((q) => /from "runtimes"[\s\S]*for (no key )?update/i.test(q.sql)),
+        ).toEqual([]);
         expect(bodies).toBe(0);
         expect(await policy()).toBe(before);
         expect(recorded.queries.filter((q) => q.errorCode !== undefined)).toEqual([]);
