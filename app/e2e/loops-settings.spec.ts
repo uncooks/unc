@@ -376,6 +376,13 @@ test.describe("Loops settings", () => {
       fixtureOrigin: "http://127.0.0.1:1",
       repoPath: "acme/api",
     });
+    const { status } = await f.client.projectRemotes.forgeAutomation.query({
+      accountId: f.user.organizationId,
+      projectId: f.project.id,
+      remoteId: repo.remoteId,
+    });
+    const integrationId = status.connectionKey?.replace(/^git_pat:/, "");
+    if (!integrationId) throw new Error("Missing GitLab connection");
     const eventType = "gitlab.pr.updated";
     const loop = await f.client.loop.create.mutate({
       projectId: f.project.id,
@@ -386,8 +393,8 @@ test.describe("Loops settings", () => {
         provider: "gitlab",
         eventTypes: [eventType],
         authorityConfig: {
-          via: "pat",
-          projectId: f.project.id,
+          via: "account_pat",
+          integrationId,
           repository: { host: new URL(repo.repoUrl).host, id: repo.repoId },
         },
       },
@@ -722,7 +729,11 @@ test.describe("Loops settings", () => {
     );
     expect((await f.client.loop.get.query({ loopId: saved.id })).revision?.runtimeId).toBeNull();
     await page.getByTestId(`loop-row-${saved.id}`).click();
-    await expect(page.getByTestId("loop-no-runtime")).toContainText("No runtime available");
+    await expect(page.getByTestId("loop-no-runtime")).toHaveText("No runtime available");
+    await page.getByRole("group", { name: "No runtime available", exact: true }).hover();
+    await expect(page.locator('[data-slot="tooltip-content"][data-open]')).toHaveText(
+      "Ask an admin to add a Shared runtime or dedicate one to you in this organization.",
+    );
     await expect(page.getByTestId("loop-runtime")).toHaveCount(0);
     await page.getByTestId("loop-save").click();
     await expect(page.getByTestId("loop-editor-error")).toHaveText(
@@ -1302,7 +1313,7 @@ test.describe("Loops settings", () => {
           "Follow-up overlap requires Repeats",
         );
         await expect(
-          page.getByTestId("loop-repeats-enabled").locator("../../..").getByRole("alert"),
+          page.getByTestId("loop-repeats-enabled").locator("../../../..").getByRole("alert"),
         ).toContainText("Follow-up overlap requires Repeats");
         await schedule.scrollIntoViewIfNeeded();
         await screenshot(page, "schedule-field-errors-" + String(width));
@@ -1329,7 +1340,7 @@ test.describe("Loops settings", () => {
         await page.getByTestId("loop-repeats-max").fill("1.5");
         await page.getByTestId("loop-save").click();
         await expect(
-          page.getByTestId("loop-repeats-enabled").locator("../../..").getByRole("alert"),
+          page.getByTestId("loop-repeats-enabled").locator("../../../..").getByRole("alert"),
         ).toContainText("Max repeats must be a whole number");
         // Incomplete numeric text survives a Repeats toggle and still refuses Save.
         const max = page.getByTestId("loop-repeats-max");
@@ -1342,7 +1353,7 @@ test.describe("Loops settings", () => {
         expect(await max.evaluate((input: HTMLInputElement) => input.validity.badInput)).toBe(true);
         await page.getByTestId("loop-save").click();
         await expect(
-          page.getByTestId("loop-repeats-enabled").locator("../../..").getByRole("alert"),
+          page.getByTestId("loop-repeats-enabled").locator("../../../..").getByRole("alert"),
         ).toContainText("Max repeats must be a whole number");
         await max.fill("5");
       });
@@ -2542,7 +2553,15 @@ test.describe("Loops settings", () => {
             .locator(
               '[data-testid="loop-run-as"], [data-testid="loop-runtime"], [data-testid="task-setup-workflow-trigger"]',
             )
-            .evaluateAll((fields) => fields.map((field) => getComputedStyle(field).borderTopColor));
+            .evaluateAll((fields) =>
+              fields.map((field) => {
+                const style = getComputedStyle(field);
+                // A picker has no border: it draws the same line inside its box.
+                return parseFloat(style.borderTopWidth) > 0
+                  ? style.borderTopColor
+                  : /([^\s,]+\([^)]*\)) 0px 0px 0px 1px inset/.exec(style.boxShadow)?.[1];
+              }),
+            );
           return colors.length === 3 && colors.every((color) => color === colors[0]);
         })
         .toBe(true);
@@ -3207,17 +3226,15 @@ test.describe("Loops settings", () => {
     await repository.scrollIntoViewIfNeeded();
     await expect(repository).toBeInViewport({ ratio: 1 });
     await noHorizontalScroll(page, page.getByRole("tabpanel", { name: "General", exact: true }));
-    const attach = page.getByTestId("project-repo-attach-open");
+    const attach = page.getByTestId("project-remote-attach-open");
     await noHorizontalScroll(page, attach);
     await screenshot(page, "neighbor-repository-390");
     await attach.click();
-    const form = page.getByTestId("project-repo-attach-panel");
-    for (const id of ["project-repo-attach-url", "project-repo-attach-token"]) {
-      const field = page.getByTestId(id);
-      await field.scrollIntoViewIfNeeded();
-      await expect(field).toBeInViewport({ ratio: 1 });
-      await expect(field).toHaveCSS("width", "358px");
-    }
+    const form = page.getByTestId("project-remote-form");
+    const url = page.getByTestId("project-remote-url-input");
+    await url.scrollIntoViewIfNeeded();
+    await expect(url).toBeInViewport({ ratio: 1 });
+    await expect(url).toHaveCSS("width", "358px");
     await noHorizontalScroll(page, form);
     await screenshot(page, "neighbor-attach-repository-390");
   });
