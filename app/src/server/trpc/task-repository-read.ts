@@ -13,7 +13,6 @@ import {
   REPOSITORY_IDENTITY_CONFLICT_MESSAGE,
   REPOSITORY_IDENTITY_CONFLICT_PROBLEM,
 } from "@/lib/connection-label";
-import { readGoalBaseProvisionGrant } from "@/server/task-state/goal-base-provision-intent";
 import {
   repositoryFixed,
   readTaskExecutionRepository,
@@ -105,7 +104,6 @@ export function repositorySetup(
               remoteId: task.remoteId,
               baseBranch: task.baseBranch,
             };
-      const pinned = attached.find(({ id }) => id === task.remoteId);
       return {
         cardChangeSeq,
         // Other and Collab can share a null pair. Go needs the identity of
@@ -142,10 +140,6 @@ export function repositorySetup(
             };
           },
         ),
-        // A goal's saved consent to create its missing base branch.
-        baseProvision: pinned
-          ? await readGoalBaseProvisionGrant(tx, { ...task, phase }, pinned)
-          : null,
       };
     },
     { isolationLevel: "repeatable read" },

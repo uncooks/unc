@@ -11,13 +11,11 @@ import { useNormalizedTaskSnapshot } from "@/hooks/use-task-entity-cache";
 import {
   useCallback,
   useEffect,
-  useId,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ReactNode,
-  type RefObject,
   type SetStateAction,
 } from "react";
 import { toast } from "sonner";
@@ -26,7 +24,6 @@ import {
   Archive,
   Code2,
   FileText,
-  GitBranchPlus,
   MessageSquareText,
   Play,
   RotateCcw,
@@ -52,6 +49,7 @@ import type { TaskDeliveryCode, TaskKind, ValidationEffort } from "@/server/db/s
 import { TaskPageSkeleton } from "@/components/task-page-skeleton";
 import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { ControlHint } from "@/components/ui/control-hint";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { SETTINGS_ROW_STACK_NARROW } from "@/components/ui/settings";
 import { cn } from "@/lib/utils";
@@ -89,9 +87,6 @@ import {
 import {
   codeUnavailableReason,
   defaultRepositoryPair,
-  goalBaseProvisionCandidate,
-  type GoalBaseProvisionCandidate,
-  grantLineMessage,
   REPOSITORY_CHANGED,
   REPOSITORY_UNAVAILABLE,
   REPOSITORY_UNVERIFIED,
@@ -467,6 +462,8 @@ const BRANCH_INPUT =
  * focus where it was, but takes no edits until it is read again.
  */
 const HELD_CONTROL = "cursor-not-allowed opacity-50 hover:bg-transparent";
+/** Held after a failed read: dimmed the same, and a press reads the setup again. */
+const RETRY_CONTROL = "opacity-50";
 /**
  * A value at rest that wraps on a phone instead of clipping, so a long name
  * stays readable there. From `sm` it keeps the row's one line, truncated, the
@@ -475,50 +472,18 @@ const HELD_CONTROL = "cursor-not-allowed opacity-50 hover:bg-transparent";
 const WRAPPED_VALUE =
   "h-auto min-h-7 whitespace-normal py-1 text-right sm:h-7 sm:py-0 sm:whitespace-nowrap";
 const WRAPPED_TEXT = "min-w-0 wrap-anywhere sm:truncate";
-/**
- * From `sm`, a value with a line beside it takes its share of the row, 1 to
- * the line's 2, and truncates past it; whichever needs less leaves the rest
- * to the other.
- */
-const SHARED_VALUE = "sm:max-w-max sm:flex-[1_1_0%]";
-/** From `sm`, one line whose `NamedText` name truncates and nothing else. */
-const TRUNCATING_LINE = "sm:flex sm:min-w-0 sm:overflow-hidden sm:whitespace-nowrap";
-
-/**
- * A sentence naming a branch. Inline it wraps as one text; inside
- * `TRUNCATING_LINE` the words around the name keep their width and the name
- * truncates, so a long name never hides what the sentence says.
- */
-function NamedText({ text, name }: { text: string; name: string | null }) {
-  if (!name) return text;
-  // The name as a word: a branch name has no spaces, and a sentence quotes it
-  // or sets it off with spaces, so a name inside another word is not it.
-  const bound = (char: string | undefined) => char === undefined || char === " " || char === '"';
-  let at = text.indexOf(name);
-  while (at >= 0 && !(bound(text[at - 1]) && bound(text[at + name.length]))) {
-    at = text.indexOf(name, at + 1);
-  }
-  if (at < 0) return text;
-  return (
-    <>
-      <span className="sm:shrink-0 sm:whitespace-pre">{text.slice(0, at)}</span>
-      <span className="sm:min-w-0 sm:truncate" data-name="">
-        {name}
-      </span>
-      <span className="sm:shrink-0 sm:whitespace-pre">{text.slice(at + name.length)}</span>
-    </>
-  );
-}
-
+/** `PICKER_EDGE_END` on the field's wrapper, while the field is at rest. */
+const VALUE_EDGE_END = "has-[>[data-variant=picker]]:translate-x-1.5";
 /**
  * The base branch: a typed value, so at rest it is the picker look with a
  * pencil, showing the branch the task will actually be cut from. A click opens
  * an input holding the override (empty means the project default). Blur or
  * Enter returns to rest; Escape restores the value it opened with.
  *
- * With `pair` (one remote of a project with remotes), focus moving into the
- * row's notices keeps the input open, Enter commits a draft held back during
- * recovery and does nothing while held, and Escape is the parent's cancel.
+ * With `pair` (one remote of a project with remotes), Enter commits a draft
+ * held back during recovery and does nothing while held, and Escape is the
+ * parent's cancel. With `onRetry`, a press on the value or on the open input,
+ * and Enter in it, only ask for the setup again.
  */
 function BaseBranchField({
   value,
@@ -527,8 +492,10 @@ function BaseBranchField({
   onChange,
   asyncState,
   wrap = false,
-  share = false,
   held = false,
+  onRetry,
+  describedBy,
+  invalid = false,
   pair,
 }: {
   asyncState: AsyncState;
@@ -539,13 +506,15 @@ function BaseBranchField({
   onChange: (next: string) => void;
   /** Wrap a long value at rest on a phone instead of truncating it. */
   wrap?: boolean;
-  /** A line sits beside the value at rest (see `SHARED_VALUE`). */
-  share?: boolean;
   /** Shown and focusable, but takes no edits (see `HELD_CONTROL`). */
   held?: boolean;
+  /** Reads the setup again; set while the last read has failed. */
+  onRetry?: (() => void) | undefined;
+  /** The id of the reason `ControlHint` shows on this field. */
+  describedBy?: string | undefined;
+  /** The reason is an error about the branch or its repository. */
+  invalid?: boolean;
   pair?: {
-    /** The row's notices: focus there stays inside the open field. */
-    boundary: RefObject<HTMLElement | null>;
     onOpen: () => void;
     onCommit: () => void;
     onCancel: (openedWith: string) => void;
@@ -554,23 +523,6 @@ function BaseBranchField({
   const [editing, setEditing] = useState(false);
   // 16px below `md`: iOS Safari zooms into any smaller field on focus.
   const openedWith = useRef(value);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const boundary = pair?.boundary;
-  const inside = (node: EventTarget | null) =>
-    node instanceof Node &&
-    (inputRef.current?.contains(node) === true || boundary?.current?.contains(node) === true);
-  // Leaving the notices for anywhere but the input closes the field.
-  useEffect(() => {
-    const notices = boundary?.current;
-    if (!editing || !notices) return;
-    const leave = (event: FocusEvent) => {
-      if (!inside(event.relatedTarget)) setEditing(false);
-    };
-    notices.addEventListener("focusout", leave);
-    return () => {
-      notices.removeEventListener("focusout", leave);
-    };
-  });
   const begin = () => {
     openedWith.current = value;
     pair?.onOpen();
@@ -583,21 +535,21 @@ function BaseBranchField({
     return (
       <PickerButton
         disabled={disabled}
-        aria-disabled={held || undefined}
+        aria-disabled={(held && !onRetry) || undefined}
+        aria-invalid={invalid || undefined}
+        aria-describedby={describedBy}
         aria-label={`Base branch: ${effective}`}
-        title={wrap ? effective : undefined}
+        title={wrap && !describedBy ? effective : undefined}
         data-testid="task-setup-base-branch"
         data-async={asyncState}
         className={cn(
-          PICKER_EDGE_END,
           "font-mono text-13",
           wrap && WRAPPED_VALUE,
-          share && SHARED_VALUE,
-          held && HELD_CONTROL,
+          held && (onRetry ? RETRY_CONTROL : HELD_CONTROL),
         )}
         onClick={() => {
-          if (held) return;
-          begin();
+          if (onRetry) onRetry();
+          else if (!held) begin();
         }}
       >
         <span className={wrap ? WRAPPED_TEXT : "min-w-0 truncate"}>{effective}</span>
@@ -607,7 +559,6 @@ function BaseBranchField({
   }
   return (
     <input
-      ref={inputRef}
       // A click on the value means "edit it"; the field takes focus as it opens.
       // eslint-disable-next-line jsx-a11y/no-autofocus
       autoFocus
@@ -618,20 +569,25 @@ function BaseBranchField({
       data-testid="task-setup-base-branch"
       disabled={disabled}
       readOnly={held}
-      aria-disabled={held || undefined}
+      aria-disabled={(held && !onRetry) || undefined}
+      aria-describedby={describedBy}
       data-async={asyncState}
       value={value}
       placeholder={defaultBranch ?? "default"}
       onChange={(event) => {
         onChange(event.target.value);
       }}
-      onBlur={(event) => {
-        if (pair && inside(event.relatedTarget)) return;
+      onClick={onRetry}
+      onBlur={() => {
         setEditing(false);
       }}
       onKeyDown={(event) => {
         if (event.key === "Enter" && !event.nativeEvent.isComposing) {
           event.preventDefault();
+          if (onRetry) {
+            onRetry();
+            return;
+          }
           if (pair) {
             if (held) return;
             pair.onCommit();
@@ -644,7 +600,7 @@ function BaseBranchField({
           event.currentTarget.blur();
         }
       }}
-      className={cn(BRANCH_INPUT, held && HELD_CONTROL)}
+      className={cn(BRANCH_INPUT, held && (onRetry ? RETRY_CONTROL : HELD_CONTROL))}
     />
   );
 }
@@ -655,20 +611,23 @@ function BaseBranchField({
  * shared remote picker, then the inline branch input. Choosing a remote takes
  * its default branch, and a blank branch means that default. The pair is
  * committed on Enter or when focus leaves the group; the open remote popup is
- * portaled but counts as inside, and so do the row's notices with their
- * Retry. Escape restores the pair the group opened with and writes nothing;
- * inside the popup it only closes the popup. While held, leaving the group
- * and Enter neither commit nor close; Escape still discards. `onCommit` says
- * whether the commit is explicit (Enter) or the group was left.
+ * portaled but counts as inside. Escape restores the pair the group opened
+ * with and writes nothing; inside the popup it only closes the popup. While
+ * held, leaving the group and Enter neither commit nor close; Escape still
+ * discards. With `onRetry`, a press on the value, on either control of the open
+ * group, and Enter in it only ask for the setup again: a phone has no key to
+ * leave a held group with. `onCommit` says whether the commit is explicit
+ * (Enter) or the group was left.
  */
 function RepositoryPairField({
   remotes,
   value,
   disabled,
   held,
-  share,
+  onRetry,
+  describedBy,
+  invalid,
   asyncState,
-  boundary,
   onOpen,
   onChange,
   onCommit,
@@ -680,11 +639,13 @@ function RepositoryPairField({
   disabled: boolean;
   /** Shown, open or closed, and focusable, but takes no edits (see `HELD_CONTROL`). */
   held: boolean;
-  /** A line sits beside the pair at rest (see `SHARED_VALUE`). */
-  share: boolean;
+  /** Reads the setup again; set while the last read has failed. */
+  onRetry: (() => void) | undefined;
+  /** The id of the reason `ControlHint` shows on this field. */
+  describedBy: string | undefined;
+  /** The reason is an error about the branch or its repository. */
+  invalid: boolean;
   asyncState: AsyncState;
-  /** The row's notices: focus there stays inside the open group. */
-  boundary: RefObject<HTMLElement | null>;
   onOpen: () => void;
   onChange: (next: RepositoryPairDraft) => void;
   onCommit: (explicit: boolean) => void;
@@ -759,46 +720,31 @@ function RepositoryPairField({
   };
   const inside = (node: EventTarget | null) =>
     node instanceof Node &&
-    (groupRef.current?.contains(node) === true ||
-      popupRef.current?.contains(node) === true ||
-      boundary.current?.contains(node) === true);
-  /** Focus left the group, its popup and the notices. */
+    (groupRef.current?.contains(node) === true || popupRef.current?.contains(node) === true);
+  /** Focus left the group and its popup. */
   const leave = () => {
     if (held) return;
     if (pressed.current) commitOnRelease();
     else close("leave");
   };
-  // Leaving the notices is leaving the group.
-  useEffect(() => {
-    const notices = boundary.current;
-    if (!editing || !notices) return;
-    const left = (event: FocusEvent) => {
-      if (!selectOpen.current && !inside(event.relatedTarget)) leave();
-    };
-    notices.addEventListener("focusout", left);
-    return () => {
-      notices.removeEventListener("focusout", left);
-    };
-  });
-
   if (!editing) {
     return (
       <PickerButton
         ref={restRef}
         disabled={disabled}
-        aria-disabled={held || undefined}
+        aria-disabled={(held && !onRetry) || undefined}
+        aria-invalid={invalid || undefined}
+        aria-describedby={describedBy}
         aria-label={`Base branch: ${remoteName}/${branch}`}
-        title={`${remoteName}/${branch}`}
+        title={describedBy ? undefined : `${remoteName}/${branch}`}
         data-testid="task-setup-base-branch"
         data-async={asyncState}
         className={cn(
-          PICKER_EDGE_END,
           "font-mono text-13",
           WRAPPED_VALUE,
-          share && SHARED_VALUE,
-          held && HELD_CONTROL,
+          held && (onRetry ? RETRY_CONTROL : HELD_CONTROL),
         )}
-        onClick={open}
+        onClick={onRetry ?? open}
       >
         <span className={WRAPPED_TEXT}>
           {remote ? remote.name : <span className="text-t3">unavailable</span>}/{branch}
@@ -831,7 +777,8 @@ function RepositoryPairField({
             !event.nativeEvent.isComposing
           ) {
             event.preventDefault();
-            if (!held) close("enter");
+            if (onRetry) onRetry();
+            else if (!held) close("enter");
           }
         }}
       >
@@ -839,7 +786,13 @@ function RepositoryPairField({
           value={value.remoteId}
           disabled={disabled}
           readOnly={held}
-          onOpenChange={(next) => {
+          onOpenChange={(next, details) => {
+            // A read-only select still opens; one that retries must not.
+            if (next && onRetry) {
+              details.cancel();
+              onRetry();
+              return;
+            }
             selectOpen.current = next;
           }}
           onValueChange={(next) => {
@@ -853,8 +806,9 @@ function RepositoryPairField({
             aria-label="Remote"
             data-testid="task-setup-base-remote"
             data-async={asyncState}
-            aria-disabled={held || undefined}
-            className={cn("font-mono text-13", held && HELD_CONTROL)}
+            aria-disabled={(held && !onRetry) || undefined}
+            aria-describedby={describedBy}
+            className={cn("font-mono text-13", held && (onRetry ? RETRY_CONTROL : HELD_CONTROL))}
           >
             <SelectValue className="min-w-0">
               {() =>
@@ -886,14 +840,16 @@ function RepositoryPairField({
           data-testid="task-setup-base-branch"
           disabled={disabled}
           readOnly={held}
-          aria-disabled={held || undefined}
+          aria-disabled={(held && !onRetry) || undefined}
+          aria-describedby={describedBy}
           data-async={asyncState}
           value={value.branch}
           placeholder={remote?.defaultBranch ?? "default"}
+          onClick={onRetry}
           onChange={(event) => {
             onChange({ remoteId: value.remoteId, branch: event.target.value });
           }}
-          className={cn(BRANCH_INPUT, held && HELD_CONTROL)}
+          className={cn(BRANCH_INPUT, held && (onRetry ? RETRY_CONTROL : HELD_CONTROL))}
         />
       </div>
       <span
@@ -903,53 +859,6 @@ function RepositoryPairField({
         Push and open PR against {remoteName}/{branch}.
       </span>
     </div>
-  );
-}
-
-/**
- * Retry on the Base branch row: it reads the setup again and never commits.
- * Pressed, it stays pending, with focus, until its read settles. A pointer
- * press does not take focus, so an open editor keeps it. Unmounted while it
- * has focus (its line went), it hands focus to the Base branch control.
- */
-function BaseBranchRetry({
-  pending,
-  onRetry,
-  handoff,
-}: {
-  pending: boolean;
-  onRetry: (button: HTMLElement) => Promise<void>;
-  /** Where focus goes when the focused Retry unmounts. */
-  handoff: () => HTMLElement | null;
-}) {
-  const button = useRef<HTMLButtonElement>(null);
-  const target = useRef(handoff);
-  useLayoutEffect(() => {
-    target.current = handoff;
-  }, [handoff]);
-  useLayoutEffect(() => {
-    const node = button.current;
-    return () => {
-      // Focus moved elsewhere first stays where it is.
-      if (node !== null && document.activeElement === node) target.current()?.focus();
-    };
-  }, []);
-  return (
-    <Button
-      ref={button}
-      size="xs"
-      variant="outline"
-      aria-disabled={pending || undefined}
-      onMouseDown={(event) => {
-        event.preventDefault();
-      }}
-      onClick={(event) => {
-        if (!pending) void onRetry(event.currentTarget);
-      }}
-    >
-      <PendingIcon pending={pending} icon={RotateCcw} className="size-3" />
-      Retry
-    </Button>
   );
 }
 
@@ -1148,11 +1057,12 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   const repositoryLayout = converted ? repositoryRowLayout(converted) : null;
   const codeGitAvailable = repositoryLayout !== "none";
   const [repositoryNotice, setRepositoryNotice] = useState<string | null>(null);
-  // A pressed Retry keeps its line and button until the setup read settles.
+  // The unverified setup keeps its hint until the read a press asked for settles.
   const [retrying, setRetrying] = useState(false);
   const retryingNow = useRef(false);
   const baseRowRef = useRef<HTMLDivElement>(null);
-  const noticesRef = useRef<HTMLDivElement>(null);
+  /** What had focus as the setup was read again, until that read settles. */
+  const retryFocus = useRef<Element | null>(null);
   /** Base branch drafts that existed while the setup was held: none saves on its own. */
   const heldDrafts = useRef(new WeakSet<BranchDraft>());
   // The last own write that changed the pair: how many were acknowledged, the
@@ -1356,7 +1266,6 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   // read still controls the preview and any write.
   const codeOffered = repositoryLayout !== null && repositoryLayout !== "none";
   const codeReady = codeOffered && repository.confirmed && codeUnavailable === null;
-  const codeUnavailableId = useId();
   const identityWrite = useRef<RepositorySetup["identity"] | null>(null);
   const identityCtl = useAsyncControl<IdentityChoice>({
     key: "identity",
@@ -2123,26 +2032,33 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   const selectedRuntimeQueued = !selectedRuntimeLive && selectedRuntime?.status === "queued";
   const selectedRuntimePlaceable =
     selectedRuntimeLive || selectedRuntimeIdle || selectedRuntimeQueued;
-  // Why Go waits for the runtime or cannot run, beside the picker and on Go.
-  // Nothing is known until the list loads.
+  // Why Go waits for the runtime or cannot run: the hint of the Runtime value
+  // and of Go. Nothing is known until the list loads.
   const runtimeNotice: { text: string; error: boolean } | null =
-    runtimeList === undefined || selectedRuntimeLive
+    runtimeList === undefined
       ? null
-      : pinnedRuntimeUnavailable
-        ? { text: PINNED_RUNTIME_UNAVAILABLE, error: true }
-        : selectedRuntimeQueued
+      : selectedRuntimeLive
+        ? preparingToolchains
           ? {
-              text: "Runtime is queued. The task starts when capacity frees up.",
+              text: "Agents will start after the runtime finishes preparing toolchains.",
               error: false,
             }
-          : selectedRuntimeIdle
-            ? { text: "Runtime is idle. The task starts when it wakes.", error: false }
-            : {
-                text: hasRuntimes
-                  ? "Runtime offline. Connect the selected runtime to run this task."
-                  : "No runtime available. Connect a runtime to run this task.",
-                error: true,
-              };
+          : null
+        : pinnedRuntimeUnavailable
+          ? { text: PINNED_RUNTIME_UNAVAILABLE, error: true }
+          : selectedRuntimeQueued
+            ? {
+                text: "Runtime is queued. The task starts when capacity frees up.",
+                error: false,
+              }
+            : selectedRuntimeIdle
+              ? { text: "Runtime is idle. The task starts when it wakes.", error: false }
+              : {
+                  text: hasRuntimes
+                    ? "Runtime offline. Connect the selected runtime to run this task."
+                    : "No runtime available. Connect a runtime to run this task.",
+                  error: true,
+                };
   // Scope the map to the current workflow's worker roles so stale entries from
   // a previously-selected workflow don't inflate the count or get persisted.
   const scopedOverrides = useMemo(() => {
@@ -2152,50 +2068,20 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
 
   const effectiveKind = identityCtl.value.kind;
   const isGoal = effectiveKind === "goal";
-  // The creation this goal can consent to. Any pending pair or Type change
-  // comes first: consent names the pair the setup has saved.
-  const provisionCandidate =
-    converted &&
-    showCodeSetup &&
-    readiness.canEditSettings &&
-    !goalChild &&
-    task?.parentTaskId == null &&
-    repository.confirmed &&
-    !pairHeld &&
-    !identityPending &&
-    editBaseBranch === null &&
-    samePair(savedPair, savedRepositoryPair(converted))
-      ? goalBaseProvisionCandidate(converted)
-      : null;
-  const grantLine =
-    converted &&
-    editBaseBranch === null &&
-    !repositoryProblem &&
-    !repositoryNotice &&
-    samePair(savedPair, savedRepositoryPair(converted))
-      ? grantLineMessage(converted)
-      : null;
+  const setupUnverified = repository.failed || retrying;
   const repositoryMessage =
     converted && showCodeSetup
       ? repositoryProblem
         ? repositoryAccessMessage(repositoryProblem)
-        : (repositoryNotice ?? grantLine)
+        : repositoryNotice
       : null;
-  const setupLine = repository.failed || retrying;
-  const baseLineShown = !setupLine && (repositoryMessage !== null || provisionCandidate !== null);
-  // From `sm` a line beside the field shares the row with it (see
-  // `SHARED_VALUE`).
-  const lineBeside = converted !== null && (setupLine || baseLineShown);
-  /** The Base branch control a focused Retry hands focus to as its line goes. */
-  const baseBranchControl = useCallback(
-    () =>
-      baseRowRef.current?.querySelector<HTMLElement>('[data-testid="task-setup-base-branch"]') ??
-      null,
-    [],
-  );
+  const baseBranchHint = setupUnverified
+    ? `${REPOSITORY_UNVERIFIED}. Press to check again.`
+    : repositoryMessage;
   const retrySetup = async () => {
     if (retryingNow.current) return;
     retryingNow.current = true;
+    retryFocus.current = document.activeElement;
     setRetrying(true);
     try {
       await repository.retry();
@@ -2204,11 +2090,36 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       setRetrying(false);
     }
   };
-  const repositoryBlocksStart = showCodeSetup && repositoryProblem !== null;
+  // The first setup read can replace the pressed value with another field: the
+  // new one takes the focus the press left there.
+  useLayoutEffect(() => {
+    const pressed = retryFocus.current;
+    if (pressed && !pressed.isConnected) {
+      retryFocus.current = null;
+      if (document.activeElement === document.body)
+        baseRowRef.current
+          ?.querySelector<HTMLElement>('[data-testid="task-setup-base-branch"]')
+          ?.focus();
+    } else if (!retrying) retryFocus.current = null;
+  });
+  // With no setup ever read, a start has no repository to compare with.
+  const setupNeverRead = setupUnverified && !converted;
+  const repositoryBlocksStart = showCodeSetup && (setupNeverRead || repositoryProblem !== null);
+  // What stops Go comes first, both causes together. A notice that only says
+  // the start will wait shows once nothing stops it.
+  const startBlockers = [
+    runtimeNotice?.error ? runtimeNotice.text : null,
+    repositoryBlocksStart
+      ? setupNeverRead
+        ? `${REPOSITORY_UNVERIFIED}. Press the base branch to check again.`
+        : repositoryMessage
+      : null,
+  ].filter((text) => text !== null);
+  const startHint = startBlockers.join(" ") || (runtimeNotice?.text ?? null);
   // Locked targets, a goal child's inherited base, a pin with no remote left,
   // and a Type change being written keep the pair as it is. A setup that is
-  // unverified, read again by Retry, or read before the latest repository
-  // signal holds it: shown, open or closed, with its draft and focus kept.
+  // unverified, being read again, or read before the latest repository signal
+  // holds it: shown, open or closed, with its draft and focus kept.
   const pairDisabled =
     !readiness.canEditSettings ||
     !converted ||
@@ -2216,30 +2127,11 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     converted.local ||
     identityPending ||
     repositoryLayout === "unavailable";
-  const provisionGoalBase = trpc.task.update.useMutation();
-  const provisionWrite = useAsyncWrite({
-    key: "goal-base-provision",
-    queue: configQueue,
-    write: async (accepted: GoalBaseProvisionCandidate) => {
-      const setup = await readRepositoryForWrite();
-      const offered = goalBaseProvisionCandidate(setup);
-      if (
-        !offered ||
-        offered.remoteId !== accepted.remoteId ||
-        offered.branch !== accepted.branch ||
-        offered.sourceRef !== accepted.sourceRef
-      )
-        throw new Error(REPOSITORY_CHANGED);
-      await provisionGoalBase.mutateAsync({
-        ...scope,
-        expectedCardChangeSeq: setup.cardChangeSeq,
-        goalBaseProvision: accepted,
-      });
-      // The setup shows the grant; Go reads it again on its own.
-      await repository.fetchFresh().catch(() => undefined);
-    },
-  });
-  const provisionPending = provisionWrite.state === "saving";
+  // Only another read can say whether an unverified pair takes edits: it stays
+  // pressable until then, whatever keeps it from being edited.
+  const baseDisabled = pairDisabled && !setupUnverified;
+  const baseHeld = !baseDisabled && pairHeld;
+  const retryBase = setupUnverified ? () => void retrySetup() : undefined;
   // The setup editors search the readable pair's tree and open path-only file
   // references on the saved pair's remote, only while nothing about the pair
   // is pending.
@@ -2472,6 +2364,14 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   );
   // Go flushes the editors; an upload in flight has not inserted its pill yet.
   const setupUploading = briefUploads.pending || contentUploads.pending;
+  // Execution requires the selected runtime to be live or idle.
+  const goDisabled =
+    !readiness.actionsConfirmed ||
+    !readiness.canEditSettings ||
+    !selectedRuntimePlaceable ||
+    startTaskMutation.isPending ||
+    repositoryBlocksStart ||
+    setupUploading;
 
   // Callback refs: the wrappers render after the loading returns below and
   // remount on the brief/details toggle.
@@ -2952,46 +2852,41 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                   {...identityCtl.asyncProps}
                   data-testid="task-setup-deliverable-toggle"
                 >
-                  {typeOptions.map((type) => (
-                    <ToggleGroupItem
-                      key={type}
-                      value={type}
-                      aria-label={TYPE_LABELS[type].aria}
-                      disabled={
-                        !readiness.canEditSettings ||
-                        (type === "code" && codeUnavailable !== null && displayedType !== "code")
-                      }
-                      aria-describedby={
-                        type === "code" && codeUnavailable !== null ? codeUnavailableId : undefined
-                      }
-                      data-testid={`task-setup-deliverable-${type}`}
-                    >
-                      {type === "code" ? (
-                        <Code2 className="size-3.5" />
-                      ) : type === "answer" ? (
-                        <FileText className="size-3.5" />
-                      ) : (
-                        <MessageSquareText className="size-3.5" />
-                      )}
-                      {TYPE_LABELS[type].label}
-                    </ToggleGroupItem>
-                  ))}
+                  {typeOptions.map((type) => {
+                    // Why Other cannot become Code: the default remote is not
+                    // ready.
+                    const unavailable =
+                      type === "code" && displayedType !== "code" ? codeUnavailable : null;
+                    return (
+                      <ControlHint
+                        key={type}
+                        hint={unavailable}
+                        testId="task-setup-code-unavailable"
+                        focusLabel={TYPE_LABELS[type].aria}
+                      >
+                        {() => (
+                          <ToggleGroupItem
+                            value={type}
+                            aria-label={TYPE_LABELS[type].aria}
+                            disabled={!readiness.canEditSettings || unavailable !== null}
+                            data-testid={`task-setup-deliverable-${type}`}
+                          >
+                            {type === "code" ? (
+                              <Code2 className="size-3.5" />
+                            ) : type === "answer" ? (
+                              <FileText className="size-3.5" />
+                            ) : (
+                              <MessageSquareText className="size-3.5" />
+                            )}
+                            {TYPE_LABELS[type].label}
+                          </ToggleGroupItem>
+                        )}
+                      </ControlHint>
+                    );
+                  })}
                 </ToggleGroup>
               </SetupRow>
             )}
-            {/* Why Other cannot become Code with remotes: the default remote
-                is not ready. */}
-            {codeUnavailable !== null &&
-            displayedType !== "code" &&
-            typeOptions.includes("code") ? (
-              <p
-                id={codeUnavailableId}
-                className="-mt-1 mb-1 text-right text-12 text-t3 wrap-anywhere"
-                data-testid="task-setup-code-unavailable"
-              >
-                {codeUnavailable}
-              </p>
-            ) : null}
             {/* Manager and other direct-start tasks never plan for approval; a
                 Collab's approval is what gives it a plan step. */}
             {!isManager && (!startsDirect || effectiveKind === "collab") && (
@@ -3053,10 +2948,13 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
           {/* Execution — WHERE and HOW it runs. */}
           <div className="mt-7 flex flex-col">
             <div className="sect mb-1">Execution</div>
-            {hasRuntimes && (
+            {(hasRuntimes || runtimeNotice) && (
               <SetupRow label="Runtime" stack="never" compact>
                 <RuntimeSelect
                   className={PICKER_EDGE_END}
+                  hint={runtimeNotice?.text ?? null}
+                  hintRole={runtimeNotice?.error ? "alert" : "status"}
+                  hintTestId="task-setup-runtime-notice"
                   connectedRuntimes={selectableRuntimes}
                   prefs={
                     effectiveRuntimeId === prefs.runtimeId
@@ -3074,17 +2972,6 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                   }}
                 />
               </SetupRow>
-            )}
-            {runtimeNotice && (
-              <p
-                className={cn(
-                  "text-right text-12",
-                  runtimeNotice.error ? "text-[var(--tone-error)]" : "text-t3",
-                )}
-                data-testid="task-setup-runtime-notice"
-              >
-                {runtimeNotice.text}
-              </p>
             )}
             {pickerWorkflowList.length > 0 && (
               <SetupRow label="Workflow" stack="never" compact>
@@ -3185,86 +3072,103 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
               ))}
             {/* Base branch is last: Runtime and Workflow are the choices you
                 actually make, and the branch is the one you usually leave at
-                its default. It can also grow a second line, so a row that can
-                change height sits at the end. */}
+                its default. A goal child's also has a second line, so a taller
+                row sits at the end. */}
             {showBaseBranchRow && (
               <SetupRow label="Base branch" stack="never" compact>
-                {/* From `sm`, the row's lines sit left of the field and keep
-                    the row's height; one that does not fit wraps under it,
-                    right-aligned. A phone stacks them under the field. */}
+                {/* A goal child's source line sits left of the field from `sm`
+                    and under it on a phone. */}
                 <div
                   ref={baseRowRef}
                   className="flex min-w-0 max-w-full flex-col items-end gap-1 sm:flex-row-reverse sm:flex-wrap sm:items-center sm:justify-start sm:gap-x-3"
                 >
-                  {/* Controlled: every keystroke lands in `editBaseBranch`, so
-                      `flushEdits` sees a branch typed just before Go blurs the
-                      field. */}
-                  {converted &&
-                  repositoryLayout === "multi" &&
-                  !converted.local &&
-                  shownPairDraft ? (
-                    <RepositoryPairField
-                      remotes={
-                        fallback && !shownPairDraft.branch.trim()
-                          ? converted.remotes.map((r) =>
-                              r.id === shownPairDraft.remoteId
-                                ? { ...r, defaultBranch: fallback }
-                                : r,
-                            )
-                          : converted.remotes
-                      }
-                      value={shownPairDraft}
-                      disabled={pairDisabled}
-                      held={!pairDisabled && pairHeld}
-                      share={lineBeside}
-                      asyncState={baseWrite.state}
-                      boundary={noticesRef}
-                      onOpen={openRepositoryEdit}
-                      onChange={changeRepositoryDraft}
-                      onCommit={commitRepositoryEdit}
-                      onCancel={cancelRepositoryEdit}
-                    />
-                  ) : (
-                    <BaseBranchField
-                      value={
-                        replacementStart?.branch ??
-                        (converted
-                          ? (shownPairDraft?.branch ?? converted.baseBranch ?? "")
-                          : baseBranchValue)
-                      }
-                      defaultBranch={
-                        converted
-                          ? (fallback ??
-                            (shownPairDraft &&
-                              repositoryRemote(converted, shownPairDraft.remoteId)
-                                ?.defaultBranch) ??
-                            null)
-                          : null
-                      }
-                      disabled={pairDisabled}
-                      wrap={converted !== null}
-                      share={lineBeside}
-                      held={converted !== null && !pairDisabled && pairHeld}
-                      asyncState={baseWrite.state}
-                      {...(converted
-                        ? {
-                            pair: {
-                              boundary: noticesRef,
-                              onOpen: openRepositoryEdit,
-                              onCommit: commitSingleEdit,
-                              onCancel: cancelSingleEdit,
-                            },
+                  <ControlHint
+                    hint={baseBranchHint}
+                    role="alert"
+                    testId={
+                      setupUnverified
+                        ? "task-setup-base-branch-unverified"
+                        : "task-setup-base-branch-error"
+                    }
+                    focusLabel={
+                      baseDisabled
+                        ? `Base branch: ${replacementStart?.branch ?? shownPair?.baseBranch ?? baseBranchValue}`
+                        : undefined
+                    }
+                    className={VALUE_EDGE_END}
+                  >
+                    {(describedBy) => {
+                      const field = {
+                        disabled: baseDisabled,
+                        held: baseHeld,
+                        onRetry: retryBase,
+                        describedBy,
+                        invalid: !setupUnverified && repositoryMessage !== null,
+                        asyncState: retrying ? ("saving" as const) : baseWrite.state,
+                      };
+                      // Controlled: every keystroke lands in `editBaseBranch`,
+                      // so `flushEdits` sees a branch typed just before Go blurs
+                      // the field.
+                      return converted &&
+                        repositoryLayout === "multi" &&
+                        !converted.local &&
+                        shownPairDraft ? (
+                        <RepositoryPairField
+                          {...field}
+                          remotes={
+                            fallback && !shownPairDraft.branch.trim()
+                              ? converted.remotes.map((r) =>
+                                  r.id === shownPairDraft.remoteId
+                                    ? { ...r, defaultBranch: fallback }
+                                    : r,
+                                )
+                              : converted.remotes
                           }
-                        : {})}
-                      onChange={(value) => {
-                        if (shownPairDraft)
-                          changeRepositoryDraft({
-                            remoteId: shownPairDraft.remoteId,
-                            branch: value,
-                          });
-                      }}
-                    />
-                  )}
+                          value={shownPairDraft}
+                          onOpen={openRepositoryEdit}
+                          onChange={changeRepositoryDraft}
+                          onCommit={commitRepositoryEdit}
+                          onCancel={cancelRepositoryEdit}
+                        />
+                      ) : (
+                        <BaseBranchField
+                          {...field}
+                          value={
+                            replacementStart?.branch ??
+                            (converted
+                              ? (shownPairDraft?.branch ?? converted.baseBranch ?? "")
+                              : baseBranchValue)
+                          }
+                          defaultBranch={
+                            converted
+                              ? (fallback ??
+                                (shownPairDraft &&
+                                  repositoryRemote(converted, shownPairDraft.remoteId)
+                                    ?.defaultBranch) ??
+                                null)
+                              : null
+                          }
+                          wrap={converted !== null}
+                          {...(converted
+                            ? {
+                                pair: {
+                                  onOpen: openRepositoryEdit,
+                                  onCommit: commitSingleEdit,
+                                  onCancel: cancelSingleEdit,
+                                },
+                              }
+                            : {})}
+                          onChange={(value) => {
+                            if (shownPairDraft)
+                              changeRepositoryDraft({
+                                remoteId: shownPairDraft.remoteId,
+                                branch: value,
+                              });
+                          }}
+                        />
+                      );
+                    }}
+                  </ControlHint>
                   {goalChild && (
                     <span
                       className="text-right text-12 text-t3"
@@ -3275,93 +3179,6 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                         : "From the goal"}
                     </span>
                   )}
-                  {/* The pair stays on screen, read-only, until the setup is read
-                      again. The line counts as inside an open editor: focus
-                      moving to its Retry neither closes nor commits it, and a
-                      pointer Retry leaves focus where it is. */}
-                  <div ref={noticesRef} className="contents">
-                    {setupLine && (
-                      <span
-                        className="flex max-w-full min-w-0 flex-wrap items-center justify-end gap-x-2 text-right text-12 text-[var(--tone-error)] wrap-anywhere"
-                        data-testid="task-setup-base-branch-unverified"
-                      >
-                        {REPOSITORY_UNVERIFIED}.
-                        <BaseBranchRetry
-                          pending={retrying}
-                          onRetry={retrySetup}
-                          handoff={baseBranchControl}
-                        />
-                      </span>
-                    )}
-                    {baseLineShown && (
-                      // Beside the field from `sm`: 2 to the value's 1 of the
-                      // row, its text and action on one line.
-                      <span
-                        className={cn(
-                          "flex max-w-full min-w-0 flex-wrap items-center justify-end gap-x-2 text-right text-12 wrap-anywhere sm:max-w-max sm:flex-[2_1_0%] sm:flex-nowrap",
-                          repositoryProblem !== null || repositoryNotice !== null
-                            ? "text-[var(--tone-error)]"
-                            : "text-t3",
-                        )}
-                      >
-                        {repositoryMessage !== null && (
-                          // A grant line keeps one text line, its source branch
-                          // truncated; any other wraps within its share.
-                          <span
-                            data-testid="task-setup-base-branch-error"
-                            className={cn(
-                              "sm:max-w-max sm:min-w-0 sm:flex-[1_1_0%]",
-                              grantLine && TRUNCATING_LINE,
-                            )}
-                            title={grantLine ? repositoryMessage : undefined}
-                          >
-                            <NamedText
-                              text={repositoryMessage}
-                              name={
-                                grantLine ? (converted?.baseProvision?.sourceRef ?? null) : null
-                              }
-                            />
-                          </span>
-                        )}
-                        {provisionCandidate !== null && (
-                          // The source is a branch name of any length: the
-                          // button keeps to the row, its label wrapping on a
-                          // phone and its source truncated beside the field.
-                          <Button
-                            size="xs"
-                            variant="outline"
-                            className="h-auto min-h-6 max-w-full min-w-0 shrink py-0.5 text-left whitespace-normal sm:h-6 sm:max-w-max sm:min-w-30 sm:flex-[1_1_0%] sm:py-0"
-                            data-testid="task-setup-base-branch-create"
-                            aria-disabled={
-                              provisionPending || startTaskMutation.isPending || undefined
-                            }
-                            onMouseDown={(event) => {
-                              event.preventDefault();
-                            }}
-                            onClick={() => {
-                              if (!provisionPending && !startTaskMutation.isPending)
-                                void provisionWrite.submit(provisionCandidate);
-                            }}
-                          >
-                            <PendingIcon
-                              pending={provisionPending}
-                              icon={GitBranchPlus}
-                              className="size-3"
-                            />
-                            <span
-                              className={cn("min-w-0 wrap-anywhere", TRUNCATING_LINE)}
-                              title={`Create from ${provisionCandidate.sourceRef} if missing`}
-                            >
-                              <NamedText
-                                text={`Create from ${provisionCandidate.sourceRef} if missing`}
-                                name={provisionCandidate.sourceRef}
-                              />
-                            </span>
-                          </Button>
-                        )}
-                      </span>
-                    )}
-                  </div>
                 </div>
               </SetupRow>
             )}
@@ -3408,28 +3225,20 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                 Archive
               </Button>
             </div>
-            {preparingToolchains ? (
-              <p className="ml-auto text-12 text-t3" role="status">
-                Agents will start after the runtime finishes preparing toolchains.
-              </p>
-            ) : null}
-            {/* Execution requires the selected runtime to be live or idle. */}
-            <Tooltip disabled={runtimeNotice === null}>
-              <TooltipTrigger render={<div className="ml-auto flex items-center gap-3" />}>
-                {/* Rightmost and iconed: it is the one action that commits the
-                    page. `Play` is the start glyph — no concept in the icon map
-                    claims it. */}
+            <ControlHint
+              hint={startHint}
+              testId="task-setup-primary-notice"
+              focusLabel={goDisabled ? "Go" : undefined}
+              className="ml-auto"
+            >
+              {(describedBy) => (
+                // Rightmost and iconed: it is the one action that commits the
+                // page. `Play` is the start glyph — no concept in the icon map
+                // claims it.
                 <Button
                   data-testid="task-setup-primary"
-                  disabled={
-                    !readiness.actionsConfirmed ||
-                    !readiness.canEditSettings ||
-                    !selectedRuntimePlaceable ||
-                    startTaskMutation.isPending ||
-                    repositoryBlocksStart ||
-                    setupUploading
-                  }
-                  title={repositoryBlocksStart ? (repositoryMessage ?? undefined) : undefined}
+                  aria-describedby={describedBy}
+                  disabled={goDisabled}
                   onClick={() => void start()}
                 >
                   <PendingIcon
@@ -3439,13 +3248,8 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                   />
                   Go
                 </Button>
-              </TooltipTrigger>
-              {runtimeNotice && (
-                <TooltipContent side="top" className="max-w-56">
-                  {runtimeNotice.text}
-                </TooltipContent>
               )}
-            </Tooltip>
+            </ControlHint>
             <CommandRetryControl entries={startCommand.entries} discard={startCommand.discard} />
           </div>
         </div>

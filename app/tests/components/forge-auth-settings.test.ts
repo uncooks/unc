@@ -2307,7 +2307,13 @@ describe("Connect existing installation view", () => {
     expect(html).toMatch(/checked=""[^>]*value="42"|value="42"[^>]*checked=""/);
     expect(text(html)).toContain("acme Organization");
     expect(text(html)).toContain("personal User");
-    expect(text(html)).toContain("Bound to another organization");
+    // The disabled choice stands under its name, described by the reason in its tooltip.
+    const reason = /role="group"[^>]*aria-label="personal User"[^>]*/.exec(html)?.[0];
+    const id = /aria-describedby="([^"]+)"/.exec(reason ?? "")?.[1];
+    expect(html).toMatch(
+      new RegExp(`id="${id ?? "missing"}"[^>]*class="sr-only"[^>]*>Bound to another organization<`),
+    );
+    expect(html).not.toMatch(/role="group"[^>]*aria-label="acme Organization"/);
     expect(text(html)).toContain("Connect to confirmed-org");
   });
 

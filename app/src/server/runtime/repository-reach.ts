@@ -490,7 +490,9 @@ export function runtimeRepositoryDemandSql(
 ): SQL {
   const candidate = mode === "candidate";
   const clock = clockSql(now);
-  const provisionCapability = provisionCapabilitySql();
+  // A sleeping runtime reports its capabilities again when it connects, so the
+  // ones stored for it cannot rule it out. The claim checks the live session.
+  const provisionCapability = sql`(CASE WHEN s.live THEN ${provisionCapabilitySql()} END)`;
   // All demand arms choose from the same account and presence snapshot.
   const servingCandidates = sql`serving AS MATERIALIZED (
     SELECT r.* FROM (SELECT reach_rt.id, reach_rt.account_id, reach_rt.assignee_user_id,

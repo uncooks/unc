@@ -1,5 +1,6 @@
 "use client";
 
+import { ControlHint } from "@/components/ui/control-hint";
 import { useId, useState } from "react";
 import { trpc } from "@/components/providers";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -114,40 +115,43 @@ export function LoopScheduleFields({
         label="Prior run still open"
         description="Skip waits for it to close. Follow up delivers to it through the dedupe key and Repeats."
       >
-        <div className="flex flex-col items-end gap-1">
-          <ToggleGroup
-            aria-label="Schedule overlap policy"
-            aria-invalid={!!overlapError}
-            value={[config.overlapPolicy]}
-            onValueChange={(values) => {
-              const policy = values[0];
-              if (policy === "parallel" || policy === "skip" || policy === "follow_up")
-                setState((s) => withScheduleOverlap(s, policy));
-            }}
-          >
-            {(
-              [
-                ["parallel", "Parallel"],
-                ["skip", "Skip"],
-                ["follow_up", "Follow up"],
-              ] as const
-            ).map(([policy, label]) => (
-              <ToggleGroupItem
-                key={policy}
-                value={policy}
-                disabled={disabled}
-                data-testid={`loop-schedule-overlap-${policy}`}
-              >
-                {label}
-              </ToggleGroupItem>
-            ))}
-          </ToggleGroup>
-          {overlapError && (
-            <p role="alert" className="text-xs text-destructive">
-              {overlapError}
-            </p>
+        <ControlHint
+          hint={overlapError}
+          role="alert"
+          focusLabel={disabled ? "Schedule overlap policy" : undefined}
+          className="justify-end"
+        >
+          {(describedBy) => (
+            <ToggleGroup
+              aria-label="Schedule overlap policy"
+              aria-invalid={!!overlapError}
+              value={[config.overlapPolicy]}
+              onValueChange={(values) => {
+                const policy = values[0];
+                if (policy === "parallel" || policy === "skip" || policy === "follow_up")
+                  setState((s) => withScheduleOverlap(s, policy));
+              }}
+            >
+              {(
+                [
+                  ["parallel", "Parallel"],
+                  ["skip", "Skip"],
+                  ["follow_up", "Follow up"],
+                ] as const
+              ).map(([policy, label]) => (
+                <ToggleGroupItem
+                  key={policy}
+                  value={policy}
+                  disabled={disabled}
+                  aria-describedby={describedBy}
+                  data-testid={`loop-schedule-overlap-${policy}`}
+                >
+                  {label}
+                </ToggleGroupItem>
+              ))}
+            </ToggleGroup>
           )}
-        </div>
+        </ControlHint>
       </SettingsRow>
       <div
         aria-live="polite"

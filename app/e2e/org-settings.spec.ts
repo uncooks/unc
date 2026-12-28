@@ -960,6 +960,34 @@ test.describe("GitHub-started installation connection", () => {
       await expect(connect.getByRole("radio")).toBeChecked();
       await expect(connect).toContainText(seed.organizationHandle);
     }
+    // Once another organization has the installation, its choice turns off in
+    // place and says why in a tooltip.
+    const radio = connect.getByRole("radio");
+    const row = connect.locator("label").filter({ has: page.getByRole("radio") });
+    await expect(connect.getByRole("button", { name: "Retry", exact: true })).toBeEnabled();
+    const free = await row.boundingBox();
+    await page.route(
+      /\/api\/trpc\/[^?]*accountGithubApp\.listAvailableInstallations/,
+      async (route) => {
+        const response = await route.fetch();
+        const body = (await response.text()).replaceAll(
+          '"boundElsewhere":false',
+          '"boundElsewhere":true',
+        );
+        await route.fulfill({ response, body });
+      },
+    );
+    await connect.getByRole("button", { name: "Retry", exact: true }).click();
+    await expect(radio).toBeDisabled();
+    await expect(connect.getByRole("button", { name: "Retry", exact: true })).toBeEnabled();
+    expect(await row.boundingBox()).toEqual(free);
+    const bound = connect.getByRole("group", { name: /^e2e-owner/ });
+    await expect(bound).toHaveAccessibleDescription("Bound to another organization");
+    await bound.hover();
+    await expect(page.locator('[data-slot="tooltip-content"][data-open]')).toHaveText(
+      "Bound to another organization",
+    );
+    await page.screenshot({ path: test.info().outputPath("github-installation-bound.png") });
     const installed = (
       await client.directory.listAccountIntegrations.query({ accountId: seed.organizationId })
     ).find((row) => row.provider === "github_app");

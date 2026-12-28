@@ -22,6 +22,7 @@ import {
   runtimePresenceMark,
   TOOLCHAINS_PREPARING_LABEL,
 } from "@/lib/status-tone";
+import { ControlHint } from "@/components/ui/control-hint";
 import { StatusMarkDot } from "@/components/status-mark-dot";
 import type { StatusMark } from "@/lib/status-tone";
 import { pickerTriggerClass } from "@/components/ui/picker-trigger";
@@ -69,9 +70,10 @@ export function RuntimeValue({
 /**
  * The task-wide runtime choice: a settings-row VALUE in the task setup view
  * and the project page's Manager composer. One runtime reads as the same value
- * without a chevron; several open a picker. Picking one keeps the adapter,
- * model and effort when the new runtime offers them and falls back to its
- * first offering otherwise.
+ * without a chevron; several open a picker; none reads "No runtime", shown only
+ * with the `hint` that says so. Picking one keeps the adapter, model and effort
+ * when the new runtime offers them and falls back to its first offering
+ * otherwise.
  */
 export function RuntimeSelect({
   connectedRuntimes: runtimes,
@@ -81,7 +83,18 @@ export function RuntimeSelect({
   className,
   disabled,
   asyncState,
+  hint = null,
+  hintRole,
+  hintTestId,
 }: {
+  /** Why the runtime cannot run the work, or what the work will wait for. */
+  hint?: string | null;
+  /**
+   * `alert` when the runtime cannot run the work, `status` when the work waits.
+   * Left out when another control of the form announces the same reason.
+   */
+  hintRole?: "status" | "alert";
+  hintTestId?: string;
   disabled?: boolean;
   asyncState?: AsyncState;
   /** Selectable runtimes, including cached offline catalogs. */
@@ -100,71 +113,85 @@ export function RuntimeSelect({
 
   const selectedRuntime = runtimes.find((r) => r.id === effectiveRuntimeId);
 
-  if (runtimes.length === 1 && selectedRuntime) {
-    // Nothing to choose: the picker's value at rest, minus the chevron and
-    // the hover that would promise a menu.
-    return (
-      <span
-        className={cn(
-          pickerTriggerClass(),
-          "cursor-default font-mono text-13 hover:bg-transparent",
-          className,
-        )}
-        data-testid="runtime-select-value"
-        data-async={asyncState}
-      >
-        <RuntimeValue runtime={selectedRuntime} />
-      </span>
-    );
-  }
-  if (runtimes.length === 0) return null;
+  const only = runtimes.length === 1 ? selectedRuntime : undefined;
+  if (runtimes.length === 0 && !hint) return null;
 
   return (
-    <Select
-      disabled={disabled}
-      value={effectiveRuntimeId ?? ""}
-      onValueChange={(v) => {
-        if (typeof v !== "string") return;
-        const rt = runtimes.find((r) => r.id === v);
-        if (!rt) return;
-        setPrefs((p) => {
-          const adapter =
-            rt.availableAdapters.find((entry) => entry.id === p.adapterId) ??
-            rt.availableAdapters[0];
-          const model = adapter?.models.find((entry) => entry.id === p.model) ?? adapter?.models[0];
-          return {
-            ...p,
-            runtimeId: v,
-            adapterId: adapter && isRuntimeAdapterType(adapter.id) ? adapter.id : p.adapterId,
-            model: model?.id ?? p.model,
-            effort: adapter ? clampEffort(model?.efforts, p.effort) : p.effort,
-          };
-        });
-        onRuntimeSelect?.(v);
-      }}
+    <ControlHint
+      hint={hint}
+      role={hintRole}
+      testId={hintTestId}
+      focusLabel={
+        only ? `Runtime: ${only.name}` : runtimes.length === 0 || disabled ? "Runtime" : undefined
+      }
+      className={className}
     >
-      <SelectTrigger
-        variant="picker"
-        aria-label="Runtime"
-        data-async={asyncState}
-        className={cn("font-mono text-13", className)}
-      >
-        <SelectValue className="min-w-0">
-          {(value: string | null) => {
-            const id = value ?? effectiveRuntimeId;
-            const rt = runtimes.find((r) => r.id === id);
-            if (!rt) return <span className="text-t3">Runtime unavailable</span>;
-            return <RuntimeValue runtime={rt} />;
-          }}
-        </SelectValue>
-      </SelectTrigger>
-      <SelectContent align="end">
-        {runtimes.map((r) => (
-          <SelectItem key={r.id} value={r.id}>
-            <RuntimeValue runtime={r} />
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
+      {(describedBy) =>
+        only || runtimes.length === 0 ? (
+          // Nothing to choose: the picker's value at rest, minus the chevron
+          // and the hover that would promise a menu.
+          <span
+            className={cn(
+              pickerTriggerClass(),
+              "cursor-default font-mono text-13 hover:bg-transparent",
+              !only && "text-[var(--tone-error)]",
+            )}
+            data-testid="runtime-select-value"
+            data-async={asyncState}
+          >
+            {only ? <RuntimeValue runtime={only} /> : "No runtime"}
+          </span>
+        ) : (
+          <Select
+            disabled={disabled}
+            value={effectiveRuntimeId ?? ""}
+            onValueChange={(v) => {
+              if (typeof v !== "string") return;
+              const rt = runtimes.find((r) => r.id === v);
+              if (!rt) return;
+              setPrefs((p) => {
+                const adapter =
+                  rt.availableAdapters.find((entry) => entry.id === p.adapterId) ??
+                  rt.availableAdapters[0];
+                const model =
+                  adapter?.models.find((entry) => entry.id === p.model) ?? adapter?.models[0];
+                return {
+                  ...p,
+                  runtimeId: v,
+                  adapterId: adapter && isRuntimeAdapterType(adapter.id) ? adapter.id : p.adapterId,
+                  model: model?.id ?? p.model,
+                  effort: adapter ? clampEffort(model?.efforts, p.effort) : p.effort,
+                };
+              });
+              onRuntimeSelect?.(v);
+            }}
+          >
+            <SelectTrigger
+              variant="picker"
+              aria-label="Runtime"
+              aria-describedby={describedBy}
+              data-async={asyncState}
+              className="font-mono text-13"
+            >
+              <SelectValue className="min-w-0">
+                {(value: string | null) => {
+                  const id = value ?? effectiveRuntimeId;
+                  const rt = runtimes.find((r) => r.id === id);
+                  if (!rt) return <span className="text-t3">Runtime unavailable</span>;
+                  return <RuntimeValue runtime={rt} />;
+                }}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent align="end">
+              {runtimes.map((r) => (
+                <SelectItem key={r.id} value={r.id}>
+                  <RuntimeValue runtime={r} />
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )
+      }
+    </ControlHint>
   );
 }

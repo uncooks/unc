@@ -1,4 +1,5 @@
 "use client";
+import { ControlHint } from "@/components/ui/control-hint";
 import { PendingIcon } from "@/components/ui/pending-icon";
 import { Plus } from "lucide-react";
 
@@ -473,6 +474,16 @@ export function QuickCreateForm({
 
   const isPending = submitting || createQuick.isPending || createManager.isPending || uploadPending;
 
+  const createDisabled =
+    !brief.trim() ||
+    !effectiveWorkflowId ||
+    !project ||
+    isPending ||
+    ((intent === "code" || intent === "manager") && codeBlockedReason !== null);
+  // Withheld until the project and its workflows load: they decide which Types
+  // exist.
+  const typeRow = !managerOnly && firstChoice !== undefined;
+
   const managerActions = managerOnly ? (
     // Wraps on a phone: the pickers' max-content floor is wider than a 390px
     // composer. Send keeps the row's end through `ml-auto`, whether it shares
@@ -499,6 +510,7 @@ export function QuickCreateForm({
           prefs={managerAgent.prefs}
           setPrefs={managerAgent.setPrefs}
           onRuntimeSelect={managerAgent.rememberRuntime}
+          hint={managerAgent.blockedReason}
         />
       </span>
       <AgentPicker
@@ -519,21 +531,32 @@ export function QuickCreateForm({
         }}
         variant="inline"
       />
-      <ComposerSendButton
-        disabled={
-          !brief.trim() ||
-          !project ||
-          isPending ||
-          !managerAgent.startReady ||
-          codeBlockedReason !== null
-        }
-        sending={createManager.isPending}
-        onClick={() => {
-          void handleCreate(true);
-        }}
-        testId="project-manager-send"
-        className="ml-auto size-8 shrink-0 md:ml-auto"
-      />
+      <ControlHint
+        hint={codeBlockedReason ?? managerAgent.blockedReason}
+        role="status"
+        testId={codeBlockedReason ? "quick-create-code-blocked" : "project-manager-blocked"}
+        focusLabel="Send message"
+        className="ml-auto shrink-0"
+      >
+        {(describedBy) => (
+          <ComposerSendButton
+            disabled={
+              !brief.trim() ||
+              !project ||
+              isPending ||
+              !managerAgent.startReady ||
+              codeBlockedReason !== null
+            }
+            sending={createManager.isPending}
+            onClick={() => {
+              void handleCreate(true);
+            }}
+            testId="project-manager-send"
+            className="size-8 shrink-0 md:ml-0"
+            describedBy={describedBy}
+          />
+        )}
+      </ControlHint>
     </div>
   ) : null;
 
@@ -586,11 +609,18 @@ export function QuickCreateForm({
         />
         <FileDropOverlay isDragging={isDragging} />
       </div>
-      {/* Withheld until the project and its workflows load: they decide
-          which Types exist. */}
-      {managerOnly || firstChoice === undefined ? null : (
+      {typeRow && (
         <div className="flex min-h-8 items-center justify-between gap-3">
-          <span className="text-13 text-t3">Type</span>
+          <ControlHint
+            hint={codeBlockedReason}
+            role="status"
+            testId="quick-create-code-blocked"
+            focusLabel="Type"
+            mark
+            className="shrink-0"
+          >
+            {() => <span className="text-13 text-t3">Type</span>}
+          </ControlHint>
           <ToggleGroup
             value={[intent]}
             disabled={submitting}
@@ -649,15 +679,6 @@ export function QuickCreateForm({
           </ToggleGroup>
         </div>
       )}
-      {codeBlockedReason && (
-        <p
-          className="text-12 text-[var(--tone-attention)]"
-          role="status"
-          data-testid="quick-create-code-blocked"
-        >
-          {codeBlockedReason}
-        </p>
-      )}
       {projectRead.isError && !project && (
         <p
           className="text-12 text-[var(--tone-attention)]"
@@ -674,17 +695,6 @@ export function QuickCreateForm({
           >
             Retry
           </button>
-        </p>
-      )}
-      {/* The composer's Send is otherwise silently disabled: say why. A code
-          block above already explains itself, so it wins. */}
-      {managerOnly && !codeBlockedReason && managerAgent.blockedReason && (
-        <p
-          className="text-12 text-[var(--tone-attention)]"
-          role="status"
-          data-testid="project-manager-blocked"
-        >
-          {managerAgent.blockedReason}
         </p>
       )}
       {managerActions ?? (
@@ -765,46 +775,44 @@ export function QuickCreateForm({
           {/* One group, so the two actions never split across lines: they
               share the row with the workflow picker when it fits and wrap
               below it together, right-aligned, when it doesn't. */}
-          <div className="ml-auto flex shrink-0 items-center gap-1">
-            <Button
-              variant="ghost"
-              className={`shrink-0 ${CONCENTRIC}`}
-              disabled={
-                !brief.trim() ||
-                !effectiveWorkflowId ||
-                !project ||
-                isPending ||
-                ((intent === "code" || intent === "manager") && codeBlockedReason !== null)
-              }
-              onClick={() => {
-                setOpeningCreatedTask(false);
-                void handleCreate(false);
-              }}
-            >
-              <PendingIcon pending={isPending && !openingCreatedTask} icon={Plus} />
-              Create
-            </Button>
-            {/* "open", not "Go": on the task setup view Go STARTS the task. This
-                only navigates to it, and reusing the verb made one word mean two
-                things about the same object. */}
-            <Button
-              className={`shrink-0 ${CONCENTRIC}`}
-              disabled={
-                !brief.trim() ||
-                !effectiveWorkflowId ||
-                !project ||
-                isPending ||
-                ((intent === "code" || intent === "manager") && codeBlockedReason !== null)
-              }
-              onClick={() => {
-                setOpeningCreatedTask(true);
-                void handleCreate(true);
-              }}
-            >
-              <PendingIcon pending={isPending && openingCreatedTask} icon={Plus} />
-              Create &amp; open
-            </Button>
-          </div>
+          <ControlHint
+            hint={typeRow ? null : codeBlockedReason}
+            role="status"
+            testId="quick-create-code-blocked"
+            focusLabel={createDisabled ? "Create" : undefined}
+            className="ml-auto shrink-0 gap-1"
+          >
+            {(describedBy) => (
+              <>
+                <Button
+                  variant="ghost"
+                  className={`shrink-0 ${CONCENTRIC}`}
+                  disabled={createDisabled}
+                  aria-describedby={describedBy}
+                  onClick={() => {
+                    setOpeningCreatedTask(false);
+                    void handleCreate(false);
+                  }}
+                >
+                  <PendingIcon pending={isPending && !openingCreatedTask} icon={Plus} />
+                  Create
+                </Button>
+                {/* Creates the task and opens its setup, where Go starts it. */}
+                <Button
+                  className={`shrink-0 ${CONCENTRIC}`}
+                  disabled={createDisabled}
+                  aria-describedby={describedBy}
+                  onClick={() => {
+                    setOpeningCreatedTask(true);
+                    void handleCreate(true);
+                  }}
+                >
+                  <PendingIcon pending={isPending && openingCreatedTask} icon={Plus} />
+                  Create &amp; open
+                </Button>
+              </>
+            )}
+          </ControlHint>
         </div>
       )}
     </>

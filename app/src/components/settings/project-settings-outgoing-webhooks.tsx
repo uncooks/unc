@@ -1,5 +1,6 @@
 "use client";
 
+import { ControlHint } from "@/components/ui/control-hint";
 import { useEditorSubmission } from "@/hooks/use-editor-submission";
 import { PendingIcon } from "@/components/ui/pending-icon";
 import { Send, Trash2 } from "lucide-react";
@@ -63,6 +64,7 @@ function TestSend({
 }) {
   const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
   const send = trpc.outgoingWebhooks.testSend.useMutation();
+  const testDisabled = disabled === true || send.isPending;
   function showResult(value: { ok: boolean; text: string }) {
     setResult(value);
     if (compact) {
@@ -89,19 +91,27 @@ function TestSend({
     <div
       className={`flex gap-2 ${compact ? "min-w-0 flex-1 items-center" : "flex-wrap items-center"}`}
     >
-      <button
-        type="button"
-        className="btn btn-ghost shrink-0"
-        data-testid="outgoing-webhook-test"
-        disabled={disabled === true || send.isPending}
-        onClick={() => {
-          void test();
-        }}
+      <ControlHint
+        hint={hint}
+        focusLabel={testDisabled ? "Test send" : undefined}
+        className="shrink-0"
       >
-        <PendingIcon pending={send.isPending} icon={Send} />
-        Test send
-      </button>
-      {hint ? <span className="text-12 text-[var(--t3)]">{hint}</span> : null}
+        {(describedBy) => (
+          <button
+            type="button"
+            className="btn btn-ghost shrink-0"
+            data-testid="outgoing-webhook-test"
+            aria-describedby={describedBy}
+            disabled={testDisabled}
+            onClick={() => {
+              void test();
+            }}
+          >
+            <PendingIcon pending={send.isPending} icon={Send} />
+            Test send
+          </button>
+        )}
+      </ControlHint>
       {result && !compact ? (
         <span
           role="status"

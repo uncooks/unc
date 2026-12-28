@@ -82,6 +82,9 @@ function Tooltip({
 
   // Internal open state for coarse-pointer mode
   const [openState, setOpenState] = React.useState(false);
+  // Losing its content closes the tooltip for good: content that comes back
+  // waits for a tap of its own.
+  if (disabled && openState) setOpenState(false);
   const open = !disabled && (openProp ?? openState);
 
   const pressRef = React.useRef({

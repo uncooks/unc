@@ -1610,6 +1610,27 @@ export const e2eRouter = router({
       setWebhookTransportFakeForE2e(input.enabled);
       return { ok: true };
     }),
+  /** Bind a task in setup to one runtime, as a goal does for its children. */
+  pinTaskRuntime: protectedProcedure
+    .input(
+      z.strictObject({
+        projectId: z.string().min(1),
+        taskId: z.string().min(1),
+        runtimeId: z.string().min(1),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      if (!e2eFixturesEnabled())
+        throw new TRPCError({ code: "FORBIDDEN", message: "E2E-only endpoint" });
+      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const [task] = await ctx.db
+        .update(tasks)
+        .set({ runtimeId: input.runtimeId })
+        .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)))
+        .returning({ id: tasks.id });
+      if (!task) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+      return { ok: true };
+    }),
   setAgentPreviewState: protectedProcedure
     .input(z.object({ projectId: z.string(), taskId: z.string(), runtimeId: z.string().min(1) }))
     .mutation(async ({ ctx, input }) => {

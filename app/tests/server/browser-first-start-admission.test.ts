@@ -16,7 +16,6 @@ import { requireRemoteSelection } from "@/server/git/remote-connection";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { projectRouter } from "@/server/trpc/routers/project";
 import { repositoryCoordinates } from "@/server/git/repo-url";
-import { recordRepositoryObservations } from "@/server/git/repository-conflict";
 import { nextTaskEntityAgentPart } from "@/server/task-state/entity-agent-part";
 import { taskEntityAgentReadRowsSql } from "@/server/task-state/entity-agent-read";
 import { ulid } from "ulid";
@@ -75,6 +74,12 @@ import { executeCanonicalFirstStart } from "@/server/task-state/seams/first-star
 import { commitSetupTaskEdit } from "@/server/task-state/setup-owner-mutation";
 import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
+import {
+  assertSelectedBaseProvisionRecipe,
+  grantGoalBaseProvision,
+  SelectedBaseProvisionRecipeChanged,
+} from "@/server/task-state/goal-base-provision-intent";
+import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
 import {
   seedPinnedGithubCredential,
   seedVerifiedGitCoordinator,
@@ -140,31 +145,6 @@ async function fixture(
     await updateTaskPolicy(db, s.taskId, { baseBranch: "goal-release", kind: "goal" });
   }
   const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
-  if (task?.remoteId && repository === "goal") {
-    // Fixture for a persisted consent captured before agent preparation.
-    await db.insert(events).values({
-      id: ulid(),
-      taskId: task.id,
-      eventType: "GoalBaseProvisionIntent",
-      source: "user",
-      payload: {
-        type: "GoalBaseProvisionIntent",
-        actorId: s.userId,
-        intent: {
-          kind: "grant",
-          remoteId: task.remoteId,
-          repoUrl: checkout.repoUrl,
-          repositoryOwner: {
-            provider: "github",
-            forgeOrigin: "https://github.com",
-            repositoryId: checkout.forgeRepoId,
-          },
-          branch: "goal-release",
-          sourceRef: "main",
-        },
-      },
-    });
-  }
   const [coordinator] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
   if (!task || !coordinator) throw new Error("first-start fixture missing");
   return {
@@ -255,7 +235,7 @@ async function seedPinnedInstallation(
 }
 
 describe("first-start durable admission", () => {
-  it("uses the saved repository and arms only explicitly authorized goal provisioning after a default switch", async () => {
+  it("uses the saved repository and arms the goal's base branch after a default switch", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s, input } = await fixture(db, "none");
@@ -315,28 +295,6 @@ describe("first-start durable admission", () => {
       }
       const goalId = await create("goal", 2);
       const regularId = await create("regular", 3);
-      const saved = await read(goalId);
-      const selected = await readTaskExecutionRepository(db, saved);
-      if (selected.kind !== "pinned") throw new Error("Missing saved repository");
-      await commitSetupTaskEdit(
-        db,
-        {
-          projectId: s.projectId,
-          taskId: goalId,
-        },
-        {
-          goalBaseProvision: {
-            actor: { userId: s.userId },
-            request: {
-              kind: "create_if_missing",
-              expectedCardChangeSeq: saved.cardChangeSeq,
-              branch: "topic",
-              repositoryOwner: selected.verifiedOwner,
-              sourceRef: "main",
-            },
-          },
-        },
-      );
       await db.transaction(async (tx) => {
         await setDefaultProjectRemote(tx, { ...owned, id: a.id });
       });
@@ -454,11 +412,22 @@ describe("first-start durable admission", () => {
       ).resolves.toMatchObject({ agentId: first.agentId, replayed: true });
       const effects = await db.select().from(taskEffects).where(eq(taskEffects.taskId, goalId));
       const provision = effects.find((e) => e.effectKind === "base_branch_provision");
+      // The scheduler starts it with no user behind it: the grant names the
+      // goal's creator, and the default branch its repository has by then.
+      const [grant] = await db
+        .select({ id: events.id, source: events.source, payload: events.payload })
+        .from(events)
+        .where(and(eq(events.taskId, goalId), eq(events.eventType, "GoalBaseProvisionIntent")));
+      expect(grant).toMatchObject({ source: "system", payload: { actorId: s.userId } });
       expect(provision?.payload).toMatchObject({
-        defaultBranch: "main",
+        defaultBranch: "stable/v2",
         branch: "topic",
         repoUrl: "https://github.com/o/b",
-        bound: { remoteId: b.id, repositoryOwner: { repositoryId: "19" } },
+        bound: {
+          remoteId: b.id,
+          repositoryOwner: { repositoryId: "19" },
+          intentEventId: grant?.id,
+        },
       });
       expect(effects.find((e) => e.effectKind === "runtime_spawn")?.payload).toMatchObject({
         firstStartProvisionEffectId: provision?.id,
@@ -501,7 +470,7 @@ describe("first-start durable admission", () => {
         expect(push.mock.contexts[0]).toMatchObject({ repository: { forgeRepoId: "19" } });
         expect(push).toHaveBeenCalledExactlyOnceWith({
           branchName: "topic",
-          baseShaOrRef: "refs/heads/main",
+          baseShaOrRef: "refs/heads/stable/v2",
         });
         const notices = await db
           .select()
@@ -744,6 +713,16 @@ describe("first-start durable admission", () => {
           ["TaskPlanningStarted", "TaskExecutionStarted"].includes(event.eventType),
         ),
       ).toHaveLength(1);
+      // The rolled-back attempt leaves no grant and no branch creation behind.
+      const [grant, ...others] = lifecycle.filter(
+        (event) => event.eventType === "GoalBaseProvisionIntent",
+      );
+      expect(others).toEqual([]);
+      expect(
+        effects
+          .filter((effect) => effect.effectKind === "base_branch_provision")
+          .map(({ payload }) => payload),
+      ).toMatchObject([{ bound: { intentEventId: must(grant, "grant").id } }]);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -1604,34 +1583,12 @@ async function pinnedProject(db: TestDb, { withB = true } = {}) {
   }
   const scope = (task: { id: string }) => ({ projectId: s.projectId, taskId: task.id });
   const setup = (task: { id: string }) => tasksApi.repositorySetup(scope(task));
-  /** Consent for the task's saved pair at its current setup revision, unless overridden. */
-  async function consent(
-    task: { id: string; baseBranch: string | null },
-    overrides: {
-      expectedCardChangeSeq?: number;
-      remoteId?: string;
-      branch?: string;
-      sourceRef?: string;
-    } = {},
-  ) {
-    const { cardChangeSeq } = await setup(task);
-    const { expectedCardChangeSeq = cardChangeSeq, ...grant } = overrides;
-    return tasksApi.update({
-      ...scope(task),
-      expectedCardChangeSeq,
-      goalBaseProvision: {
-        remoteId: b?.id ?? a.id,
-        branch: task.baseBranch ?? "",
-        sourceRef: "main",
-        ...grant,
-      },
-    });
-  }
   const intents = (task: { id: string }) =>
     db
-      .select({ payload: events.payload })
+      .select({ id: events.id, source: events.source, payload: events.payload })
       .from(events)
-      .where(and(eq(events.taskId, task.id), eq(events.eventType, "GoalBaseProvisionIntent")));
+      .where(and(eq(events.taskId, task.id), eq(events.eventType, "GoalBaseProvisionIntent")))
+      .orderBy(events.id);
   const startInput = (task: typeof tasks.$inferSelect, commandId: string = ulid()) => ({
     task,
     ingress: "browser" as const,
@@ -1662,7 +1619,6 @@ async function pinnedProject(db: TestDb, { withB = true } = {}) {
     create,
     scope,
     setup,
-    consent,
     intents,
     startInput,
     effectsOf,
@@ -1764,173 +1720,141 @@ function held<T>() {
 
 const policyDeadline = () => new GitProviderError("Branch policy read timed out", null, "deadline");
 
-describe("goal base consent and branch policy", () => {
-  it("records one grant for the saved pair and admits the exact provision before the first start", async () => {
+describe("goal base creation and branch policy", () => {
+  it("arms the creation as the goal starts, naming the grant the start wrote over any earlier one", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const p = await pinnedProject(db);
       const b = present(p.b);
-      const goal = await p.create("goal", "feat/x-y");
-      const before = await p.setup(goal);
-      expect(before.baseProvision).toBeNull();
-      await p.consent(goal);
-      expect(await p.intents(goal)).toEqual([
-        {
-          payload: {
-            type: "GoalBaseProvisionIntent",
-            actorId: p.s.userId,
-            intent: {
-              kind: "grant",
-              remoteId: b.id,
-              repoUrl: "https://github.com/o/b",
-              repositoryOwner: {
-                provider: "github",
-                forgeOrigin: "https://github.com",
-                repositoryId: "19",
-              },
-              branch: "feat/x-y",
-              sourceRef: "main",
-            },
-          },
-        },
-      ]);
-      const after = await p.setup(goal);
-      expect(after.cardChangeSeq).toBeGreaterThan(before.cardChangeSeq);
-      expect(after.baseProvision).toEqual({
+      const repositoryOwner = {
+        provider: "github" as const,
+        forgeOrigin: "https://github.com",
+        repositoryId: "19",
+      };
+      const grant = {
+        kind: "grant" as const,
         remoteId: b.id,
+        repoUrl: "https://github.com/o/b",
+        repositoryOwner,
         branch: "feat/x-y",
         sourceRef: "main",
-      });
-      await deferredPostCommitWork.run([], async () =>
-        executeCanonicalFirstStart(db, p.startInput(await p.read(goal.id))),
-      );
-      const effects = await p.effectsOf(goal);
-      expect(effects.find((effect) => effect.effectKind === "base_branch_provision")).toMatchObject(
-        {
-          payload: { branch: "feat/x-y", defaultBranch: "main", bound: { remoteId: b.id } },
-        },
-      );
-      expect(effects.some((effect) => effect.effectKind === "runtime_spawn")).toBe(true);
+      };
+      for (const earlier of [
+        null,
+        { ...grant, sourceRef: "older-default" },
+        { kind: "revoke" as const },
+      ]) {
+        const goal = await p.create("goal", "feat/x-y");
+        if (earlier)
+          await db.insert(events).values({
+            // Sorts before anything the start writes.
+            id: ulid(1),
+            taskId: goal.id,
+            eventType: "GoalBaseProvisionIntent",
+            source: "user",
+            payload: { type: "GoalBaseProvisionIntent", actorId: "someone", intent: earlier },
+          });
+        const start = await p.command(goal);
+        await deferredPostCommitWork.run([], () =>
+          p.browser.startTask({ ...start, expectedCardChangeSeq: goal.cardChangeSeq ?? undefined }),
+        );
+        const written = must((await p.intents(goal)).at(-1), "grant");
+        expect(written).toMatchObject({
+          source: "user",
+          payload: { type: "GoalBaseProvisionIntent", actorId: p.s.userId, intent: grant },
+        });
+        expect(await p.intents(goal)).toHaveLength(earlier ? 2 : 1);
+        const effects = await p.effectsOf(goal);
+        const provision = must(
+          effects.find((effect) => effect.effectKind === "base_branch_provision"),
+          "provision",
+        );
+        expect(provision).toMatchObject({ target: "feat/x-y" });
+        expect(provision.payload).toEqual({
+          projectId: p.s.projectId,
+          repoUrl: "https://github.com/o/b",
+          branch: "feat/x-y",
+          defaultBranch: "main",
+          bound: { remoteId: b.id, repositoryOwner, intentEventId: written.id },
+        });
+        // The agent waits for this creation.
+        expect(
+          effects.find((effect) => effect.effectKind === "runtime_spawn")?.payload,
+        ).toMatchObject({ firstStartProvisionEffectId: provision.id });
+      }
     } finally {
       await destroyTestDatabase(pglite);
     }
   });
 
-  it("refuses consent that no longer matches, is not allowed or names a pair, recording nothing", async () => {
+  it("writes and arms nothing on the default branch or for another kind of task", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const p = await pinnedProject(db);
-      const { a } = p;
-      const b = present(p.b);
+      const started = [await p.create("goal", "main"), await p.create("regular", "feat/x-y")];
+      for (const task of started) {
+        await deferredPostCommitWork.run([], () =>
+          executeCanonicalFirstStart(db, p.startInput(task)),
+        );
+        expect((await p.effectsOf(task)).map(({ effectKind }) => effectKind)).toContain(
+          "runtime_spawn",
+        );
+      }
       const goal = await p.create("goal", "feat/x-y");
-      const { cardChangeSeq } = await p.setup(goal);
-      for (const overrides of [
-        { expectedCardChangeSeq: cardChangeSeq + 1 },
-        { remoteId: a.id },
-        { branch: "feat/other" },
-        { sourceRef: "develop" },
-      ])
-        await expect(p.consent(goal, overrides)).rejects.toMatchObject({ code: "CONFLICT" });
-      await p.setRemoteDefault(b.id, "develop");
-      await expect(p.consent(goal, { sourceRef: "main" })).rejects.toMatchObject({
-        code: "CONFLICT",
-      });
-      await p.setRemoteDefault(b.id, "main");
-      const onDefault = await p.create("goal", "main");
-      await expect(p.consent(onDefault)).rejects.toMatchObject({ code: "CONFLICT" });
-
-      const regular = await p.create("regular", "feat/x-y");
       const child = await p.create("regular", "feat/x-y", {
         parentTaskId: goal.id,
         goalTaskId: goal.id,
       });
-      const fixedGoal = await p.create("goal", "feat/x-y");
-      await updateTaskPolicy(db, fixedGoal.id, { autoStartRequestedAt: new Date() });
-      for (const task of [regular, child, fixedGoal])
-        await expect(p.consent(task)).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+      const selected = await readTaskExecutionRepository(db, goal);
+      if (selected.kind !== "pinned") throw new Error("Missing saved repository");
+      const childSelection = {
+        ...selected,
+        taskWitness: { id: child.id, codeTarget: null, deliveryCode: child.deliveryCode },
+      };
+      expect(
+        await db.transaction((tx) => grantGoalBaseProvision(tx, child, childSelection, p.s.userId)),
+      ).toBeNull();
 
-      // B stops being ready between the setup read and the save.
-      const read = await p.setup(goal);
-      await db.delete(accountIntegrations).where(eq(accountIntegrations.id, p.credentialId));
-      await expect(
-        p.consent(goal, { expectedCardChangeSeq: read.cardChangeSeq }),
-      ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
-      await seedPinnedGithubCredential(db, p.s.accountId, p.coverage);
-      expect((await p.setup(goal)).remotes.find(({ id }) => id === b.id)?.ready).toBe(true);
-      await recordRepositoryObservations(db, p.s.accountId, [
-        { gitProvider: "github", repoUrl: "https://github.com/o/b", repoId: "99" },
-      ]);
-      await expect(
-        p.consent(goal, { expectedCardChangeSeq: read.cardChangeSeq }),
-      ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
-      const conflicted = await p.setup(goal);
-      expect(conflicted.cardChangeSeq).toBe(read.cardChangeSeq);
-      expect(conflicted.remotes.find(({ id }) => id === b.id)).toMatchObject({ ready: false });
-
-      const started = await p.create("goal", "feat/x-y");
-      await db
-        .update(taskStates)
-        .set({ phase: "execute" })
-        .where(eq(taskStates.taskId, started.id));
-      await expect(
-        p.tasksApi.update({
-          ...p.scope(started),
-          expectedCardChangeSeq: started.cardChangeSeq ?? 0,
-          goalBaseProvision: { remoteId: b.id, branch: "feat/x-y", sourceRef: "main" },
-        }),
-      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
-      const grant = { remoteId: b.id, branch: "feat/x-y", sourceRef: "main" };
-      for (const pair of [
-        { remoteId: b.id },
-        { baseBranch: "feat/x-y" },
-        { deliverable: "code" as const },
-      ])
-        await expect(
-          p.tasksApi.update({
-            ...p.scope(goal),
-            expectedCardChangeSeq: read.cardChangeSeq,
-            goalBaseProvision: grant,
-            ...pair,
-          }),
-        ).rejects.toMatchObject({ code: "BAD_REQUEST" });
-
-      for (const task of [goal, onDefault, regular, child, fixedGoal, started])
+      for (const task of [...started, child]) {
         expect(await p.intents(task)).toEqual([]);
+        expect((await p.effectsOf(task)).map(({ effectKind }) => effectKind)).not.toContain(
+          "base_branch_provision",
+        );
+      }
     } finally {
       await destroyTestDatabase(pglite);
     }
   });
 
-  it("reports the grant only while it matches the saved pair, keeping its source past a default edit", async () => {
+  it("refuses the creation once the goal's remote or branch is another one, not once the default is", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const p = await pinnedProject(db);
       const b = present(p.b);
       const goal = await p.create("goal", "feat/x-y");
-      await p.consent(goal);
-      const grant = { remoteId: b.id, branch: "feat/x-y", sourceRef: "main" };
-      expect((await p.setup(goal)).baseProvision).toEqual(grant);
+      await deferredPostCommitWork.run([], async () =>
+        executeCanonicalFirstStart(db, p.startInput(await p.read(goal.id))),
+      );
+      const recipe = EFFECT_INTENT_SPECS.base_branch_provision.payloadSchema.parse(
+        must(
+          (await p.effectsOf(goal)).find(
+            ({ effectKind }) => effectKind === "base_branch_provision",
+          ),
+          "provision",
+        ).payload,
+      );
+      const check = async () =>
+        assertSelectedBaseProvisionRecipe(db, await p.read(goal.id), recipe);
+      const pin = (pair: { remoteId?: string; baseBranch?: string }) =>
+        db.update(tasks).set(pair).where(eq(tasks.id, goal.id));
       await p.setRemoteDefault(b.id, "develop");
-      expect((await p.setup(goal)).baseProvision).toEqual(grant);
-
-      const { cardChangeSeq } = await p.setup(goal);
-      await p.tasksApi.update({
-        ...p.scope(goal),
-        baseBranch: "feat/other",
-        expectedCardChangeSeq: cardChangeSeq,
-      });
-      expect((await p.setup(goal)).baseProvision).toBeNull();
-      const edited = await p.setup(goal);
-      await p.tasksApi.update({
-        ...p.scope(goal),
-        baseBranch: "feat/x-y",
-        expectedCardChangeSeq: edited.cardChangeSeq,
-      });
-      expect((await p.setup(goal)).baseProvision).toBeNull();
-      expect((await p.intents(goal)).map(({ payload }) => payload)).toMatchObject([
-        { intent: { kind: "grant" } },
-        { intent: { kind: "revoke" } },
-      ]);
+      await expect(check()).resolves.toMatchObject({ baseBranch: "feat/x-y" });
+      await pin({ baseBranch: "feat/other" });
+      await expect(check()).rejects.toBeInstanceOf(SelectedBaseProvisionRecipeChanged);
+      await pin({ baseBranch: "feat/x-y", remoteId: p.a.id });
+      await expect(check()).rejects.toBeInstanceOf(SelectedBaseProvisionRecipeChanged);
+      await pin({ remoteId: b.id });
+      await expect(check()).resolves.toMatchObject({ ref: { remoteId: b.id } });
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -1988,7 +1912,7 @@ describe("goal base consent and branch policy", () => {
     }
   });
 
-  it("provisions a consented missing base only after its own fresh clear, from the consented source", async () => {
+  it("creates a missing base only after its own fresh clear, from the default branch at the start", async () => {
     const { db, pglite } = await createTestDatabase();
     const existing = new Set<string>();
     const ordinary = new Map<string, boolean | null>();
@@ -2030,12 +1954,10 @@ describe("goal base consent and branch policy", () => {
               and(eq(projectBranchRules.remoteId, b.id), eq(projectBranchRules.branch, branch)),
             )
         )[0]?.requiresSignedCommits;
-      async function startConsented(branch: string) {
+      async function startGoal(branch: string) {
         const goal = await p.create("goal", branch);
-        await p.consent(goal);
-        const saved = await p.read(goal.id);
         const started = await deferredPostCommitWork.run([], () =>
-          executeCanonicalFirstStart(db, p.startInput(saved)),
+          executeCanonicalFirstStart(db, p.startInput(goal)),
         );
         const provision = (await p.effectsOf(goal)).find(
           ({ effectKind }) => effectKind === "base_branch_provision",
@@ -2070,19 +1992,18 @@ describe("goal base consent and branch policy", () => {
         return provisionRow(id);
       };
 
-      // B's default moves after consent: creation keeps the consented source.
-      const consented = await p.create("goal", "feat/x-y");
-      await p.consent(consented);
-      await p.setRemoteDefault(b.id, "develop");
-      const checked = await p.setup(consented);
+      // B's default moves after the start: the creation keeps the source it was given.
+      const early = await p.create("goal", "feat/x-y");
+      const checked = await p.setup(early);
       const go = {
-        ...(await p.command(consented)),
+        ...(await p.command(early)),
         expectedCardChangeSeq: checked.cardChangeSeq,
       };
       const submit = () => deferredPostCommitWork.run([], () => p.browser.startTask(go));
       const first = await submit();
       expect(first.commandOutcome).toMatchObject({ state: "accepted", commandId: go.commandId });
-      const [provision] = (await p.effectsOf(consented)).filter(
+      await p.setRemoteDefault(b.id, "develop");
+      const [provision] = (await p.effectsOf(early)).filter(
         ({ effectKind }) => effectKind === "base_branch_provision",
       );
       if (!provision) throw new Error("Missing bound provision");
@@ -2096,15 +2017,15 @@ describe("goal base consent and branch policy", () => {
       });
       expect(push.mock.contexts[0]).toMatchObject({ repository: { forgeRepoId: "19" } });
       expect(await storedRule("feat/x-y")).toBe(false);
-      const effectIds = (await p.effectsOf(consented)).map(({ id }) => id);
+      const effectIds = (await p.effectsOf(early)).map(({ id }) => id);
       await expect(submit()).resolves.toMatchObject({ agentId: first.agentId });
-      expect((await p.effectsOf(consented)).map(({ id }) => id)).toEqual(effectIds);
+      expect((await p.effectsOf(early)).map(({ id }) => id)).toEqual(effectIds);
       expect(push).toHaveBeenCalledOnce();
       await p.setRemoteDefault(b.id, "main");
 
       // A matching classic rule appears after enqueue: no creation, the signing failure.
       evidence = () => Promise.resolve({ requiresSignedCommits: true });
-      const ruled = await startConsented("feat/rule");
+      const ruled = await startGoal("feat/rule");
       await runEffectSweep(db, { effectIds: [ruled.provision.id] });
       expect(await provisionRow(ruled.provision.id)).toMatchObject({ state: "dead" });
       // The veto is this attempt's own committed observation.
@@ -2165,7 +2086,7 @@ describe("goal base consent and branch policy", () => {
       expect(await refreshRemoteBranchRules(db, ref, "feat/veto")).toBe(true);
       ordinary.delete("feat/veto");
       evidence = () => Promise.reject(policyDeadline());
-      const vetoed = await startConsented("feat/veto");
+      const vetoed = await startGoal("feat/veto");
       await runEffectSweep(db, { effectIds: [vetoed.provision.id] });
       expect(await provisionRow(vetoed.provision.id)).toMatchObject({
         state: "pending",
@@ -2182,7 +2103,7 @@ describe("goal base consent and branch policy", () => {
 
       // Only an older runtime: no evidence reader, so the effect waits uncharged.
       evidence = () => Promise.reject(new RuntimeRequiredError());
-      const older = await startConsented("feat/old");
+      const older = await startGoal("feat/old");
       await runEffectSweep(db, { effectIds: [older.provision.id] });
       expect(await provisionRow(older.provision.id)).toMatchObject({
         state: "pending",
@@ -2192,7 +2113,7 @@ describe("goal base consent and branch policy", () => {
       // The existing branch is only looked up, whatever its rules say: no creation.
       existing.add("feat/present");
       ordinary.set("feat/present", true);
-      const existingBase = await startConsented("feat/present");
+      const existingBase = await startGoal("feat/present");
       await runEffectSweep(db, { effectIds: [existingBase.provision.id] });
       expect(await provisionRow(existingBase.provision.id)).toMatchObject({ state: "succeeded" });
       expect(lookup.mock.calls.filter(([branch]) => branch === "feat/present")).toHaveLength(1);
@@ -2206,7 +2127,7 @@ describe("goal base consent and branch policy", () => {
 
       // A rejected credential on the evidence read creates nothing.
       evidence = () => Promise.reject(new GitProviderError("Bad credentials", 401, "unauthorized"));
-      const denied = await startConsented("feat/denied");
+      const denied = await startGoal("feat/denied");
       await runEffectSweep(db, { effectIds: [denied.provision.id] });
       expect(await provisionRow(denied.provision.id)).toMatchObject({ state: "dead" });
       expect(pushesOf("feat/denied")).toEqual([]);
@@ -2223,7 +2144,7 @@ describe("goal base consent and branch policy", () => {
       expect(await failuresOf(denied.goal)).toEqual(accessFailure);
 
       // Exercise the send binder and wire error classification with a tracked 401.
-      const tracked = await startConsented("feat/tracked");
+      const tracked = await startGoal("feat/tracked");
       rules.mockRestore();
       const send = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(
         async (...args) => {

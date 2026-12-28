@@ -25,6 +25,7 @@ import {
   type Request,
   type Route,
   type TestInfo,
+  type WebSocketRoute,
 } from "@playwright/test";
 import superjson from "superjson";
 import { cssColorAlpha } from "@/lib/popup-cover";
@@ -163,6 +164,13 @@ async function seedInstallation(
   // by any refused mint) changes the installation's lifecycle, and a start
   // in flight then fails as a changed connection.
   await client.accountGithubApp.refreshCoverage.mutate({ integrationId });
+}
+
+const UNVERIFIED = "Repository setup could not be verified. Press to check again.";
+
+/** The open tooltip popup: the text a person sees. */
+function tooltip(page: Page) {
+  return page.locator('[data-slot="tooltip-content"][data-open]');
 }
 
 /** Comfortably past the field's 400ms debounce plus a round trip. */
@@ -889,7 +897,7 @@ async function stubRemoteProviders(
     try {
       await intercept(route);
     } catch (error) {
-      // The page cancels a superseded read; its request is gone, not failed.
+      // The page cancels a superseded read, which leaves nothing to answer.
       if (
         error instanceof Error &&
         /disposed|closed|aborted|cancel|already handled/i.test(error.message)
@@ -948,7 +956,7 @@ async function stubRemoteProviders(
       if (refused) denied.add(remoteId);
       else denied.delete(remoteId);
     },
-    /** Reads still in flight when the test ends are dropped, not failed. */
+    /** Reads still in flight when the test ends are dropped silently. */
     dispose: () => page.unrouteAll({ behavior: "ignoreErrors" }),
   };
 }
@@ -1533,7 +1541,7 @@ test.describe("task setup: base branch with several remotes", () => {
     }
   });
 
-  test("no project URL: a first setup read that fails shows Base branch disabled with a retry", async ({
+  test("no project URL: a first setup read that fails keeps Base branch, and a press reads it again", async ({
     page,
   }) => {
     test.setTimeout(120_000);
@@ -1548,17 +1556,22 @@ test.describe("task setup: base branch with several remotes", () => {
     stub.refuseSetup();
     try {
       await openSetup(page, taskId);
-      // Nothing proves the project has no Git: the row stays, disabled, with a retry.
+      // Nothing proves the project has no Git: the row stays, and its value
+      // says why and reads the setup again.
       const unverified = page.getByTestId("task-setup-base-branch-unverified");
-      await expect(unverified).toBeVisible({ timeout: 30_000 });
+      await expect(unverified).toHaveText(UNVERIFIED, { timeout: 30_000 });
       const rest = page.getByTestId("task-setup-base-branch");
-      await expect(rest).toBeDisabled();
-      await expectReadable(unverified);
+      await expect(rest).toBeEnabled();
+      await expect(rest).toHaveAccessibleDescription(UNVERIFIED);
       await expect(page.getByTestId("task-setup-primary")).toBeDisabled();
+      await rest.hover();
+      await expect(tooltip(page)).toHaveText(UNVERIFIED);
+      await expectReadable(tooltip(page));
 
       stub.refuseSetup(false);
-      await unverified.getByRole("button", { name: "Retry" }).click();
+      await rest.click();
       await expect(unverified).toHaveCount(0);
+      await expect(page.getByRole("textbox", { name: "Base branch", exact: true })).toHaveCount(0);
       await expect(rest).toHaveText("origin/main");
       await expect(rest).toBeEnabled();
     } finally {
@@ -1747,7 +1760,6 @@ test.describe("task setup: base branch with several remotes", () => {
       const field = page.getByTestId("task-setup-base-branch");
       await expect(field).toHaveText("main", { timeout: 20_000 });
       const unverified = page.getByTestId("task-setup-base-branch-unverified");
-      const retry = unverified.getByRole("button", { name: "Retry" });
       /**
        * Type `value` with the page's timers stopped, then change the project:
        * its signal holds the setup before the autosave debounce can run, and
@@ -1759,28 +1771,26 @@ test.describe("task setup: base branch with several remotes", () => {
         await field.fill(value);
         stub.refuseSetup();
         await client.project.update.mutate({ id: singleProjectId, description: `Held ${value}` });
-        await expect(field).toHaveAttribute("aria-disabled", "true");
+        await expect(field).not.toBeEditable();
         await page.clock.resume();
-        await expect(unverified).toBeVisible({ timeout: 30_000 });
+        await expect(unverified).toHaveText(UNVERIFIED, { timeout: 30_000 });
         await expect(field).toHaveValue(value);
         await expect(field).toBeFocused();
         stub.refuseSetup(false);
       };
 
       await holdDraft("develop");
-      // Tab reaches Retry with the input still open; Enter reads again.
-      await page.keyboard.press("Tab");
-      await expect(retry).toBeFocused();
-      await expect(field).toHaveValue("develop");
+      // Enter in the held input reads again and keeps the draft open.
       const release = stub.holdSetup();
       await page.keyboard.press("Enter");
-      await expect(retry).toHaveAttribute("aria-disabled", "true");
-      await expect(retry).toBeFocused();
-      await expect(field).toHaveAttribute("aria-disabled", "true");
+      await expect(field).toHaveAttribute("data-async", "saving");
+      await expect(field).not.toBeEditable();
+      await expect(field).toHaveValue("develop");
+      await expect(field).toBeFocused();
       release();
       await expect(unverified).toHaveCount(0);
       await expect(field).toBeFocused();
-      await expect(field).not.toHaveAttribute("aria-disabled");
+      await expect(field).toBeEditable();
       await nextFrames(page);
       expect(saves.count()).toBe(0);
       // Escape drops the draft held back during recovery, unwritten.
@@ -1789,9 +1799,9 @@ test.describe("task setup: base branch with several remotes", () => {
       await nextFrames(page);
       expect(saves.count()).toBe(0);
 
-      // A second held draft, recovered by a pointer Retry, saves on Enter.
+      // A second held draft, recovered by a press on it, saves on the next Enter.
       await holdDraft("develop");
-      await retry.click();
+      await field.click();
       await expect(unverified).toHaveCount(0);
       await expect(field).toBeFocused();
       await nextFrames(page);
@@ -1864,26 +1874,27 @@ test.describe("task setup: base branch with several remotes", () => {
         stub.refuseSetup();
         await socket.disconnect();
         const unverified = page.getByTestId("task-setup-base-branch-unverified");
-        const retry = unverified.getByRole("button", { name: "Retry" });
-        await expect(unverified).toBeVisible({ timeout: 30_000 });
+        await expect(unverified).toHaveText(UNVERIFIED, { timeout: 30_000 });
         await unchanged();
-        await expect(branch).toHaveAttribute("aria-disabled", "true");
+        await expect(branch).not.toBeEditable();
         await page.keyboard.type("x");
         await expect(branch).toHaveValue("release/next");
-        // Tab reaches Retry with the pair still open; Enter reads again, held.
+        // Leaving the held pair neither closes nor writes it.
         await page.keyboard.press("Tab");
-        await expect(retry).toBeFocused();
+        await expect(branch).not.toBeFocused();
         await expect(pair).toBeVisible();
+        await page.keyboard.press("Shift+Tab");
+        await unchanged();
+        // Enter reads again, with the pair still held.
         stub.refuseSetup(false);
         const releaseRetry = stub.holdSetup();
         await page.keyboard.press("Enter");
-        await expect(retry).toHaveAttribute("aria-disabled", "true");
-        await expect(retry).toBeFocused();
-        await expect(unverified).toBeVisible();
-        await expect(branch).toHaveAttribute("aria-disabled", "true");
-        await expect(branch).toHaveValue("release/next");
+        await expect(branch).toHaveAttribute("data-async", "saving");
+        await expect(unverified).toHaveText(UNVERIFIED);
+        await expect(branch).not.toBeEditable();
+        await unchanged();
         const heldShot = info.outputPath(`base-pair-held-retry-${viewport.name}.png`);
-        await page.screenshot({ path: heldShot, clip: await rowClip(pair, unverified, retry) });
+        await page.screenshot({ path: heldShot, clip: await rowClip(pair) });
         await info.attach(`base-pair-held-retry-${viewport.name}`, {
           path: heldShot,
           contentType: "image/png",
@@ -1893,7 +1904,7 @@ test.describe("task setup: base branch with several remotes", () => {
         // The read succeeded: focus goes back to the branch, editable, unwritten.
         await expect(unverified).toHaveCount(0);
         await unchanged();
-        await expect(branch).not.toHaveAttribute("aria-disabled");
+        await expect(branch).toBeEditable();
         await nextFrames(page);
         expect(saves.count()).toBe(0);
         // Tab away without an edit: the group closes on the draft, unwritten.
@@ -1917,28 +1928,40 @@ test.describe("task setup: base branch with several remotes", () => {
         const saved = await client.task.repositorySetup.query({ projectId, taskId });
         expect([saved.remoteId, saved.baseBranch]).toEqual([originId, "main"]);
 
-        // A second failure, recovered by a pointer Retry: focus stays in the
-        // editor, and only Enter writes.
+        // A failure with the pair open and its reason showing: one Escape
+        // discards the draft and closes the pair.
         await expect(primary).toBeEnabled();
+        await rest.click();
+        await branch.fill("release/next");
+        stub.refuseSetup();
+        await socket.disconnect();
+        await expect(unverified).toHaveText(UNVERIFIED, { timeout: 30_000 });
+        await page.keyboard.press("Tab");
+        await page.keyboard.press("Shift+Tab");
+        await expect(branch).toBeFocused();
+        await expect(tooltip(page)).toHaveText(UNVERIFIED);
+        await page.keyboard.press("Escape");
+        await expect(pair).toHaveCount(0);
+        await expect(rest).toHaveText("origin/main");
+        await expect(rest).toBeFocused();
+        // A press on the closed value reads the setup again and opens nothing;
+        // only then does a press open the pair.
+        stub.refuseSetup(false);
+        const releasePointer = stub.holdSetup();
+        await rest.click();
+        await expect(rest).toHaveAttribute("data-async", "saving");
+        await expect(unverified).toHaveText(UNVERIFIED);
+        await expect(pair).toHaveCount(0);
+        releasePointer();
+        await expect(unverified).toHaveCount(0);
+        await expect(pair).toHaveCount(0);
+        await expect(rest).toHaveText("origin/main");
+        await nextFrames(page);
+        expect(saves.count()).toBe(0);
         await rest.click();
         await remote.click();
         await page.getByRole("option", { name: "another", exact: true }).click();
         await branch.fill("release/next");
-        stub.refuseSetup();
-        await socket.disconnect();
-        await expect(unverified).toBeVisible({ timeout: 30_000 });
-        stub.refuseSetup(false);
-        const releasePointer = stub.holdSetup();
-        await retry.click();
-        await expect(retry).toHaveAttribute("aria-disabled", "true");
-        await expect(unverified).toBeVisible();
-        await expect(branch).toBeFocused();
-        releasePointer();
-        await expect(unverified).toHaveCount(0);
-        await expect(branch).toBeFocused();
-        await expect(branch).toHaveValue("release/next");
-        await nextFrames(page);
-        expect(saves.count()).toBe(0);
         await branch.press("Enter");
         await expect(rest).toHaveText("another/release/next");
         await expect
@@ -1956,6 +1979,77 @@ test.describe("task setup: base branch with several remotes", () => {
       }
     });
   }
+
+  test.describe("by touch", () => {
+    test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
+
+    test("a tap in the open pair reads a failed setup again and keeps the draft", async ({
+      page,
+    }) => {
+      test.setTimeout(120_000);
+      const client = await apiClient(page);
+      const taskId = await createSetupTask(client, { projectId, workflowId, title: "Held by tap" });
+      const runtime = await startableRuntime(client, projectId);
+      const socket = await installUserSocketController(page);
+      const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
+      const saves = countTaskUpdateCalls(page);
+      ready = false;
+      try {
+        await openSetup(page, taskId);
+        const rest = page.getByTestId("task-setup-base-branch");
+        const primary = page.getByTestId("task-setup-primary");
+        await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
+        await expect(primary).toBeDisabled();
+        // The repository's reason takes the first tap; the second opens the pair.
+        await rest.tap();
+        await expect(tooltip(page)).toBeVisible();
+        await rest.tap();
+        const pair = page.getByTestId("task-setup-base-pair");
+        const remote = page.getByTestId("task-setup-base-remote");
+        const branch = pair.getByTestId("task-setup-base-branch");
+        await branch.fill("release/next");
+        stub.refuseSetup();
+        await socket.disconnect();
+        const unverified = page.getByTestId("task-setup-base-branch-unverified");
+        await expect(unverified).toHaveText(UNVERIFIED, { timeout: 30_000 });
+        await expect(branch).not.toBeEditable();
+        await socket.waitForAutoReconnect();
+        await expect(unverified).toHaveText(UNVERIFIED, { timeout: 30_000 });
+
+        /** The first tap shows the reason and reads nothing; the second reads once. */
+        const tapTwice = async (control: Locator) => {
+          const reads = stub.setupReads();
+          await control.tap();
+          await expect(tooltip(page)).toHaveText(UNVERIFIED);
+          await nextFrames(page);
+          expect(stub.setupReads()).toBe(reads);
+          await control.tap();
+          await expect.poll(() => stub.setupReads()).toBe(reads + 1);
+          await expect(pair).toBeVisible();
+          await expect(branch).toHaveValue("release/next");
+        };
+        // The read fails again: the pair stays held, and can be tapped again.
+        await tapTwice(remote);
+        await expect(remote).toHaveAttribute("aria-expanded", "false");
+        await expect(branch).not.toHaveAttribute("data-async", "saving");
+        await expect(unverified).toHaveText(UNVERIFIED);
+        await expect(primary).toBeDisabled();
+
+        ready = true;
+        stub.refuseSetup(false);
+        await tapTwice(branch);
+        await expect(unverified).toHaveCount(0);
+        await expect(branch).toBeEditable();
+        await expect(primary).toBeEnabled();
+        await nextFrames(page);
+        expect(saves.count()).toBe(0);
+      } finally {
+        saves.dispose();
+        await stub.dispose();
+        await runtime.close();
+      }
+    });
+  });
 
   for (const viewport of [
     { name: "desktop", width: 1280, height: 800 },
@@ -2122,6 +2216,70 @@ function decodeInput(entry: JsonValue | undefined): Record<string, JsonValue> {
   return decoded && typeof decoded === "object" && !Array.isArray(decoded) ? decoded : {};
 }
 
+/** The parts of a runtime's row that decide how it reads in task setup. */
+interface RuntimeLook {
+  socketConnected: boolean;
+  status: "connected" | "disconnected" | "idle" | "queued";
+  toolchainsStatus?: "preparing";
+  toolchainsPreparingUntil?: string;
+}
+
+/**
+ * Shows one real runtime in a chosen state, alone or with a second one beside
+ * it. A new state reaches the open page as the server sends one: a signal, then
+ * a fresh list.
+ */
+async function controlRuntimes(
+  page: Page,
+  runtimeId: string,
+  options: { look: RuntimeLook; second: boolean },
+) {
+  let look = options.look;
+  let socket: WebSocketRoute | null = null;
+  await page.routeWebSocket(/\/ws\/user(\?|$)/, (ws) => {
+    ws.connectToServer();
+    socket = ws;
+  });
+  const shownRuntimes = (data: Parameters<typeof superjson.deserialize>[0]) => {
+    const row = superjson
+      .deserialize<{ id: string; name: string }[]>(data)
+      .find((entry) => entry.id === runtimeId);
+    if (!row) throw new Error("Missing the shared runtime");
+    const shown = { ...row, ...look };
+    return options.second
+      ? [shown, { ...shown, id: "second-runtime", name: "Second runtime" }]
+      : [shown];
+  };
+  await page.route(/\/api\/trpc\/[^?]*runtime\.listForProject/, async (route) => {
+    const url = new URL(route.request().url());
+    const procedures = decodeURIComponent(url.pathname.split("/api/trpc/")[1] ?? "").split(",");
+    try {
+      const response = await route.fetch();
+      const entries = (await response.json()) as BatchEntry[];
+      procedures.forEach((procedure, index) => {
+        const entry = entries[index];
+        if (procedure === "runtime.listForProject" && entry && "result" in entry)
+          entries[index] = rpcResult(shownRuntimes(entry.result.data));
+      });
+      await route.fulfill({ response, json: entries });
+    } catch (error) {
+      // The page cancels a superseded read, which leaves nothing to answer.
+      if (
+        !(error instanceof Error) ||
+        !/disposed|closed|aborted|cancel|already handled/i.test(error.message)
+      )
+        throw error;
+    }
+  });
+  return {
+    async show(next: RuntimeLook) {
+      look = next;
+      await expect.poll(() => socket !== null).toBe(true);
+      socket?.send(JSON.stringify({ type: "runtimeChanged" }));
+    },
+  };
+}
+
 /** Every tRPC call the page sends from now on, in order, with its decoded input. */
 function recordTrpcCalls(page: Page) {
   const calls: SentCall[] = [];
@@ -2228,14 +2386,6 @@ const RUNTIME_CAPABILITIES = [
   PINNED_PUBLICATION_CAPABILITY,
 ];
 const TYPED = "feat/x-y";
-/** Branch names longer than a phone's row, for the row's layout. */
-const LONG_SOURCE =
-  "release/2026/customer-platform-integration/harden-installation-reconciliation-and-provider-dispatch";
-const LONG_TARGET =
-  "feature/customer-platform-integration/goal-provisioning-with-an-unbreakably-long-branch-name";
-/** Longer than a 1280px row beside the line. */
-const LONGER_TARGET = `${LONG_TARGET}/verification`;
-
 /**
  * A goal's new base branch, end to end through the real router, with remotes
  * covered by a GitHub App. Only setup reads are held or failed, and most
@@ -2323,7 +2473,6 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     remote: page.getByTestId("task-setup-base-remote"),
     branch: page.getByTestId("task-setup-base-pair").getByTestId("task-setup-base-branch"),
     line: page.getByTestId("task-setup-base-branch-error"),
-    create: page.getByTestId("task-setup-base-branch-create"),
     primary: page.getByTestId("task-setup-primary"),
     runtime: page.getByTestId("task-setup-runtime-notice"),
   });
@@ -2398,42 +2547,6 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       .toEqual([target.bRemoteId, TYPED]);
     return goalId;
   }
-  const grantLine = (source: string) =>
-    `If missing, it will be created from ${source} when the goal starts.`;
-  /** Consent through the page: Create, then the grant line from the saved setup. */
-  async function consent(page: Page) {
-    const view = ui(page);
-    await expect(view.create).toHaveText("Create from develop if missing");
-    await expect(view.line).toHaveCount(0);
-    await view.create.click();
-    await expect(view.line).toHaveText(grantLine("develop"));
-    await expect(view.create).toHaveCount(0);
-  }
-  /**
-   * Whether a line sits beside the field, within its height: on a desktop row
-   * it must not push the rows below down.
-   */
-  async function besideField(line: Locator, field: Locator) {
-    const [text, control] = await Promise.all([line.boundingBox(), field.boundingBox()]);
-    if (!text || !control) throw new Error("Expected the line and the field");
-    return (
-      text.x + text.width <= control.x &&
-      text.y >= control.y - 1 &&
-      text.y + text.height <= control.y + control.height + 1
-    );
-  }
-  /** Whether a text shows whole: nothing clipped or ellipsized. */
-  function fullyShown(text: Locator) {
-    return text.evaluate((node) => node.scrollWidth <= node.clientWidth);
-  }
-  /** Rendered lines of a text, from its height and line height. */
-  function lineCount(text: Locator) {
-    return text.evaluate((node) =>
-      Math.round(
-        node.getBoundingClientRect().height / parseFloat(getComputedStyle(node).lineHeight),
-      ),
-    );
-  }
   async function shoot(page: Page, info: TestInfo, name: string, ...parts: Locator[]) {
     const boxes = await Promise.all(parts.map((part) => part.boundingBox()));
     const shown = boxes.filter((box) => box !== null);
@@ -2464,6 +2577,9 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     org = `policy-${unique}`;
   });
 
+  // Reads still in flight when a test ends are dropped silently.
+  test.afterEach(({ page }) => page.unrouteAll({ behavior: "ignoreErrors" }));
+
   test.afterAll(async () => {
     await runtime?.close();
   });
@@ -2485,7 +2601,6 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       "misc",
       "single",
       "empty",
-      "long",
     ]) {
       const single = name === "single" || name === "empty";
       const project = await client.projectRemotes.createForAccount.mutate({
@@ -2502,8 +2617,7 @@ test.describe("task setup: a goal's new base branch through the real router", ()
         });
       // A project's first remote is origin, and its default.
       const aRemoteId = single ? "" : (await attach("origin", aUrl(), "main", A_ID)).id;
-      const bDefault = name === "long" ? LONG_SOURCE : "develop";
-      const bRemoteId = (await attach(single ? "origin" : "b", bUrl(), bDefault, B_ID)).id;
+      const bRemoteId = (await attach(single ? "origin" : "b", bUrl(), "develop", B_ID)).id;
       const role = await client.role.create.mutate({
         projectId: project.id,
         name: "Coordinator",
@@ -2647,7 +2761,7 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     { name: "desktop", width: 1280, height: 800 },
     { name: "mobile", width: 390, height: 844 },
   ] as const) {
-    test(`journey: pair on B through default switches, reconnect and a failed read; then a goal's new branch is consented, kept through B's default change, and amended from B (${viewport.name})`, async ({
+    test(`journey: pair on B through default switches, reconnect and a failed read; then a goal's new branch starts with one press and is amended from B (${viewport.name})`, async ({
       page,
     }, info) => {
       test.setTimeout(240_000);
@@ -2725,32 +2839,31 @@ test.describe("task setup: a goal's new base branch through the real router", ()
         await view.branch.press("Escape");
         await expect(view.rest).toHaveText("b/develop");
 
-        // 3. A failed setup read. A keyboard Retry is held and Go, pressed
-        // meanwhile, waits on the same read: a failed answer cancels Go, and
-        // nothing is written or started until a read answers.
+        // 3. A failed setup read. Another read, asked for on the value, is held
+        // and Go, pressed meanwhile, waits on it: a failed answer cancels Go,
+        // and nothing is written or started until a read answers.
         setupReads.refuse();
         await socket.disconnect();
         const unverified = page.getByTestId("task-setup-base-branch-unverified");
-        const setupRetry = unverified.getByRole("button", { name: "Retry" });
-        await expect(unverified).toBeVisible({ timeout: 30_000 });
+        await expect(unverified).toHaveText(UNVERIFIED, { timeout: 30_000 });
         await socket.waitForAutoReconnect();
         const writesBefore = saves();
         const retryThenGo = async () => {
           const release = setupReads.hold();
-          await setupRetry.focus();
+          await view.rest.focus();
           await page.keyboard.press("Enter");
-          await expect(setupRetry).toHaveAttribute("aria-disabled", "true");
+          await expect(view.rest).toHaveAttribute("data-async", "saving");
           await expect(view.primary).toBeEnabled();
           await view.primary.click();
           await nextFrame(page);
-          await expect(unverified).toBeVisible();
+          await expect(unverified).toHaveText(UNVERIFIED);
           expect(gate.calls).toHaveLength(0);
           expect(saves()).toBe(writesBefore);
           release();
         };
         await retryThenGo();
-        await expect(setupRetry).not.toHaveAttribute("aria-disabled");
-        await expect(unverified).toBeVisible();
+        await expect(view.rest).not.toHaveAttribute("data-async", "saving");
+        await expect(unverified).toHaveText(UNVERIFIED);
         await nextFrame(page);
         expect(gate.calls).toHaveLength(0);
         expect(saves()).toBe(writesBefore);
@@ -2764,73 +2877,30 @@ test.describe("task setup: a goal's new base branch through the real router", ()
         await expect(view.primary).toBeEnabled();
         gate.hold();
 
-        // 5. A standalone goal on private B with a typed slash branch offers to
-        // create it, and starts without that too.
+        // 4. A standalone goal on private B with a typed branch that may not
+        // exist yet: nothing asks about it, and one press starts it.
         const goalId = await typedGoal(page, client, target);
-        await expect(view.create).toHaveText("Create from develop if missing");
+        await expect(view.rest).toHaveAccessibleName(`Base branch: b/${TYPED}`);
         await expect(view.line).toHaveCount(0);
+        await expect(page.getByRole("button", { name: /^Create/ })).toHaveCount(0);
         await expect(view.primary).toBeEnabled();
-        expect(await besideField(view.create, view.rest)).toBe(viewport.name === "desktop");
-        await shoot(page, info, `goal-base-create-${viewport.name}`, view.rest, view.create);
-        const before = await client.task.repositorySetup.query({ projectId, taskId: goalId });
-        const grant = { remoteId: target.bRemoteId, branch: TYPED, sourceRef: "develop" };
-
-        // 4. A consent against a setup made stale by a later card change is
-        // refused by the server and writes nothing.
-        await expect(
-          client.task.update.mutate({
-            projectId,
-            taskId: goalId,
-            expectedCardChangeSeq: before.cardChangeSeq - 1,
-            goalBaseProvision: grant,
-          }),
-        ).rejects.toMatchObject({ data: { code: "CONFLICT" } });
-        expect(
-          (await client.task.repositorySetup.query({ projectId, taskId: goalId })).baseProvision,
-        ).toBeNull();
-        await expect(view.create).toHaveText("Create from develop if missing");
-
-        const consentsBefore = sent.of("task.update").length;
-        await consent(page);
-        const consents = sent
-          .of("task.update")
-          .slice(consentsBefore)
-          .filter((call) => "goalBaseProvision" in call.input);
-        expect(consents.map((call) => call.input)).toEqual([
-          {
-            projectId,
-            taskId: goalId,
-            expectedCardChangeSeq: before.cardChangeSeq,
-            goalBaseProvision: grant,
-          },
-        ]);
-        expect(
-          (await client.task.repositorySetup.query({ projectId, taskId: goalId })).baseProvision,
-        ).toMatchObject({ remoteId: target.bRemoteId, sourceRef: "develop" });
-        // Beside the field on a desktop, one line; under it on a phone,
-        // wrapping. The whole sentence shows either way, and stays in the
-        // title for a name truncated on a desktop.
-        await expect(view.line).toHaveAttribute("title", grantLine("develop"));
-        expect(await fullyShown(view.line)).toBe(true);
-        if (viewport.name === "desktop") expect(await lineCount(view.line)).toBe(1);
-        expect(await besideField(view.line, view.rest)).toBe(viewport.name === "desktop");
-        await shoot(page, info, `goal-base-grant-${viewport.name}`, view.rest, view.line);
-
-        // 6. Go starts once; a reload replays neither the consent nor the start.
+        await shoot(page, info, `goal-base-typed-${viewport.name}`, view.rest, view.primary);
+        const typed = await client.task.repositorySetup.query({ projectId, taskId: goalId });
+        const savesBefore = saves();
         await view.primary.click();
         await expect.poll(() => gate.calls.length).toBe(2);
-        expect(gate.calls[1]?.input).toMatchObject({ projectId, taskId: goalId });
+        expect(gate.calls[1]?.input).toMatchObject({
+          projectId,
+          taskId: goalId,
+          expectedCardChangeSeq: typed.cardChangeSeq,
+        });
         await refuseStart(page, gate);
-        await page.reload();
-        await expect(view.line).toHaveText(grantLine("develop"), { timeout: 20_000 });
-        await nextFrame(page);
-        expect(gate.calls).toHaveLength(2);
-        expect(
-          sent.of("task.update").filter((call) => "goalBaseProvision" in call.input),
-        ).toHaveLength(1);
+        expect(saves()).toBe(savesBefore);
+        expect(sent.of("project.checkBranchExists")).toEqual([]);
         gate.hold();
 
-        // 7. B's default moves on; the consent keeps its source.
+        // 5. B's default moves on. With A still the project's default on main,
+        // the goal's amendment falls back to B's new default.
         await client.e2e.setRemoteDefaultBranch.mutate({
           accountId: seed.organizationId,
           projectId,
@@ -2845,12 +2915,6 @@ test.describe("task setup: a goal's new base branch through the real router", ()
               )?.defaultBranch,
           )
           .toBe("release");
-        await expect(view.line).toHaveText(grantLine("develop"));
-
-        expect(sent.of("project.checkBranchExists")).toEqual([]);
-
-        // 8. With A still the default on main, the goal's amendment falls back
-        // to B's default.
         // The amendment lives in the running goal's panel.
         await client.e2e.setTaskStatePreset.mutate({
           projectId,
@@ -2881,42 +2945,6 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       }
     });
   }
-
-  test("Escape leaves no offer; a saved branch offers its creation on every opening", async ({
-    page,
-  }) => {
-    test.setTimeout(120_000);
-    const client = await apiClient(page);
-    const target = fixture("misc");
-    const view = ui(page);
-    const goalId = await createGoal(client, target);
-    await openTask(page, goalId);
-    await expect(view.rest).toHaveText("origin/main", { timeout: 20_000 });
-    await typePair(page, "b", TYPED, false);
-    await expect(view.create).toHaveCount(0);
-    await view.branch.press("Escape");
-    await expect(view.rest).toHaveText("origin/main");
-    await nextFrame(page);
-    await expect(view.create).toHaveCount(0);
-
-    // Saved elsewhere, never typed on this page.
-    const saved = await createGoal(client, target);
-    const setup = await client.task.repositorySetup.query({
-      projectId: target.projectId,
-      taskId: saved,
-    });
-    await client.task.update.mutate({
-      projectId: target.projectId,
-      taskId: saved,
-      expectedCardChangeSeq: setup.cardChangeSeq,
-      remoteId: target.bRemoteId,
-      baseBranch: TYPED,
-    });
-    await openTask(page, saved);
-    await expect(view.rest).toHaveText(`b/${TYPED}`, { timeout: 20_000 });
-    await expect(view.create).toHaveText("Create from develop if missing");
-    await expect(view.primary).toBeEnabled();
-  });
 
   test("Go starts on a sleeping runtime, which takes the task when it wakes", async ({
     page,
@@ -2949,14 +2977,15 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       await expect(view.rest).toHaveText("origin/main", { timeout: 20_000 });
       await expect(view.runtime).toHaveText("Runtime is idle. The task starts when it wakes.");
       await expect(view.line).toHaveCount(0);
-      await expect(page.getByRole("button", { name: "Retry" })).toHaveCount(0);
       await expect(view.primary).toBeEnabled();
+      await expect(view.primary).toHaveAccessibleDescription(
+        "Runtime is idle. The task starts when it wakes.",
+      );
       await shoot(
         page,
         info,
         "setup-sleeping-runtime",
         page.getByText("Sleeping runtime", { exact: true }),
-        view.runtime,
         view.rest,
         view.primary,
       );
@@ -2983,184 +3012,6 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       sent.dispose();
       await woken?.close();
       if (runtime) await client.runtimePref.set.mutate({ projectId, runtimeId: runtime.runtimeId });
-    }
-  });
-
-  for (const { title, project, short, target } of [
-    { title: "a long source and a short target", project: "long", short: false, target: TYPED },
-    {
-      title: "a long target and a short source",
-      project: "misc",
-      short: true,
-      target: LONGER_TARGET,
-    },
-    { title: "a long source and target", project: "long", short: false, target: LONGER_TARGET },
-    {
-      title: "a long source and a target just short of the row",
-      project: "long",
-      short: false,
-      target: LONG_TARGET,
-    },
-  ]) {
-    test(`at 1280px ${title} keep the action, then the line, beside the field on one line`, async ({
-      page,
-    }, info) => {
-      test.setTimeout(150_000);
-      await page.setViewportSize({ width: 1280, height: 800 });
-      const client = await apiClient(page);
-      const fixtureProject = fixture(project);
-      const { projectId } = fixtureProject;
-      const source = short ? "develop" : LONG_SOURCE;
-      const view = ui(page);
-      const gate = await gateCommandProcedure(page, "task.startTask");
-      const slug = title.replaceAll(" ", "-");
-      const row = view.rest.locator("xpath=ancestor::*[@data-setup-row][1]");
-      /** One line beside the field at the row's own floor, nothing scrolled. */
-      const beside = async (part: Locator, text: Locator) => {
-        const floor = await row.evaluate((node) => parseFloat(getComputedStyle(node).minHeight));
-        expect((await row.boundingBox())?.height).toBe(floor);
-        expect(
-          await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
-        ).toBe(true);
-        expect(await lineCount(text)).toBe(1);
-        expect(await besideField(part, view.rest)).toBe(true);
-      };
-      /**
-       * A sentence naming a branch reads whole around the name: its words
-       * show, and the name shows at least a character or its whole.
-       */
-      const readable = async (text: Locator) => {
-        const words = text.locator(":scope > span:not([data-name])");
-        for (const word of await words.all()) expect(await fullyShown(word)).toBe(true);
-        const name = text.locator(":scope > [data-name]");
-        expect(await name.evaluate((node) => node.clientWidth)).toBeGreaterThan(12);
-      };
-      try {
-        const goalId = await createGoal(client, fixtureProject);
-        const created = await client.task.repositorySetup.query({ projectId, taskId: goalId });
-        await client.task.update.mutate({
-          projectId,
-          taskId: goalId,
-          expectedCardChangeSeq: created.cardChangeSeq,
-          remoteId: fixtureProject.bRemoteId,
-          baseBranch: source,
-        });
-        await openTask(page, goalId);
-        await expect(view.rest).toHaveText(`b/${source}`, { timeout: 20_000 });
-        await view.rest.click();
-        await view.branch.fill(target);
-        await view.branch.press("Enter");
-        await expect(view.rest).toHaveText(`b/${target}`);
-        await expect(view.rest).toHaveAccessibleName(`Base branch: b/${target}`);
-        await expect(view.rest).toHaveAttribute("title", `b/${target}`);
-        const create = `Create from ${source} if missing`;
-        const label = view.create.locator("[title]");
-        await expect(view.create).toHaveText(create, { timeout: 20_000 });
-        await expect(view.create).toHaveAccessibleName(create);
-        await expect(label).toHaveAttribute("title", create);
-        await beside(view.create, label);
-        await readable(label);
-        await shoot(page, info, `goal-base-wide-${slug}-create`, view.rest, view.create);
-
-        await view.create.click();
-        await expect(view.line).toHaveText(grantLine(source));
-        await expect(view.line).toHaveAttribute("title", grantLine(source));
-        await beside(view.line, view.line);
-        await readable(view.line);
-        await shoot(page, info, `goal-base-wide-${slug}-grant`, view.rest, view.line);
-        const granted = await client.task.repositorySetup.query({ projectId, taskId: goalId });
-        await view.primary.click();
-        await expect.poll(() => gate.calls.length).toBe(1);
-        expect(gate.calls[0]?.input).toMatchObject({
-          projectId,
-          taskId: goalId,
-          expectedCardChangeSeq: granted.cardChangeSeq,
-        });
-        await refuseStart(page, gate);
-      } finally {
-        await gate.dispose();
-      }
-    });
-  }
-
-  test("at 390px a long source and target keep to the row through Create, consent and Go", async ({
-    page,
-  }, info) => {
-    test.setTimeout(150_000);
-    await page.setViewportSize({ width: 390, height: 844 });
-    const client = await apiClient(page);
-    const target = fixture("long");
-    const { projectId } = target;
-    const view = ui(page);
-    const gate = await gateCommandProcedure(page, "task.startTask");
-    /** No horizontal scroll, and each part inside the viewport, shown whole. */
-    const fits = async (...parts: Locator[]) => {
-      expect(
-        await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
-      ).toBe(true);
-      for (const part of parts) {
-        const box = await part.boundingBox();
-        if (!box) throw new Error("Expected a shown part");
-        expect(box.x).toBeGreaterThanOrEqual(0);
-        expect(box.x + box.width).toBeLessThanOrEqual(390);
-        expect(await fullyShown(part)).toBe(true);
-      }
-    };
-    try {
-      const goalId = await createGoal(client, target);
-      const created = await client.task.repositorySetup.query({ projectId, taskId: goalId });
-      await client.task.update.mutate({
-        projectId,
-        taskId: goalId,
-        expectedCardChangeSeq: created.cardChangeSeq,
-        remoteId: target.bRemoteId,
-        baseBranch: LONG_SOURCE,
-      });
-      await openTask(page, goalId);
-      await expect(view.rest).toHaveText(`b/${LONG_SOURCE}`, { timeout: 20_000 });
-      await view.rest.click();
-      await view.branch.fill(LONG_TARGET);
-      await view.branch.press("Enter");
-      await expect(view.rest).toHaveText(`b/${LONG_TARGET}`);
-      await expect(view.create).toHaveText(`Create from ${LONG_SOURCE} if missing`, {
-        timeout: 20_000,
-      });
-      await fits(view.rest, view.create, view.create.locator("[title]"));
-      await shoot(page, info, "goal-base-long-create-mobile", view.rest, view.create);
-
-      await view.create.click();
-      await expect(view.line).toHaveText(grantLine(LONG_SOURCE));
-      await fits(view.rest, view.line);
-      await shoot(page, info, "goal-base-long-grant-mobile", view.rest, view.line);
-      const granted = await client.task.repositorySetup.query({ projectId, taskId: goalId });
-      await view.primary.click();
-      await expect.poll(() => gate.calls.length).toBe(1);
-      expect(gate.calls[0]?.input).toMatchObject({
-        projectId,
-        taskId: goalId,
-        expectedCardChangeSeq: granted.cardChangeSeq,
-      });
-      await refuseStart(page, gate);
-    } finally {
-      await gate.dispose();
-    }
-  });
-
-  test("an open second editor observes consent without a reload", async ({ page }) => {
-    const client = await apiClient(page);
-    const target = fixture("misc");
-    const goalId = await typedGoal(page, client, target);
-    await expect(ui(page).create).toBeVisible();
-    const reader = await page.context().newPage();
-    try {
-      await openTask(reader, goalId);
-      await expect(ui(reader).create).toBeVisible({ timeout: 20_000 });
-      await consent(page);
-      await expect(ui(reader).line).toHaveText(grantLine("develop"), { timeout: 20_000 });
-      await expect(ui(reader).create).toHaveCount(0);
-      await expect(ui(reader).primary).toBeEnabled();
-    } finally {
-      await reader.close();
     }
   });
 
@@ -3193,7 +3044,7 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     ).toEqual([]);
   });
 
-  test("one remote: the same consent through the branch field; a locked or scratch task offers none", async ({
+  test("one remote: a goal's typed base saves through the branch field; a locked goal takes none, a scratch task has no row", async ({
     page,
   }) => {
     test.setTimeout(150_000);
@@ -3213,28 +3064,22 @@ test.describe("task setup: a goal's new base branch through the real router", ()
             .baseBranch,
       )
       .toBe(TYPED);
-    await consent(page);
+    await view.rest.press("Enter");
+    await expect(view.rest).toHaveText(TYPED);
+    await expect(view.line).toHaveCount(0);
+    await expect(view.primary).toBeEnabled();
 
-    // Locked while it is open, a goal withdraws the offer.
+    // Locked while it is open, a goal keeps its branch and takes no other.
     const locked = await createGoal(client, target);
     await openTask(page, locked);
     await expect(view.rest).toHaveText("develop", { timeout: 20_000 });
-    await view.rest.click();
-    await view.rest.fill(TYPED);
-    await expect(view.create).toHaveText("Create from develop if missing", { timeout: 20_000 });
-    await expect(view.rest).toBeEnabled();
     await client.e2e.setSidebarTaskSource.mutate({
       projectId: target.projectId,
       taskId: locked,
       source: "schedule",
     });
     await expect(view.rest).toBeDisabled({ timeout: 20_000 });
-    await expect(view.rest).toHaveText(TYPED);
-    await expect(view.create).toHaveCount(0);
-    expect(
-      (await client.task.repositorySetup.query({ projectId: target.projectId, taskId: locked }))
-        .baseProvision,
-    ).toBeNull();
+    await expect(view.rest).toHaveText("develop");
 
     // A scratch task (an answer, no Git) has no Base branch row at all.
     const answer = await client.task.create.mutate({
@@ -3249,6 +3094,239 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     await openTask(page, answer.id);
     await expect(page.getByTestId("task-setup-primary")).toBeVisible({ timeout: 20_000 });
     await expect(view.rest).toHaveCount(0);
-    await expect(view.create).toHaveCount(0);
+  });
+
+  const OFFLINE = "Runtime offline. Connect the selected runtime to run this task.";
+  const LIVE: RuntimeLook = { socketConnected: true, status: "connected" };
+  const LOOKS: { name: string; look: RuntimeLook; reason: string }[] = [
+    {
+      name: "offline",
+      look: { socketConnected: false, status: "disconnected" },
+      reason: OFFLINE,
+    },
+    {
+      name: "idle",
+      look: { socketConnected: false, status: "idle" },
+      reason: "Runtime is idle. The task starts when it wakes.",
+    },
+    {
+      name: "queued",
+      look: { socketConnected: false, status: "queued" },
+      reason: "Runtime is queued. The task starts when capacity frees up.",
+    },
+    {
+      name: "preparing",
+      look: {
+        ...LIVE,
+        toolchainsStatus: "preparing",
+        toolchainsPreparingUntil: "2999-01-01T00:00:00.000Z",
+      },
+      reason: "Agents will start after the runtime finishes preparing toolchains.",
+    },
+  ];
+  /** A task on the shared runtime, whose state the test then chooses. */
+  async function openRuntimeTask(page: Page, options: { second: boolean; pinned?: boolean }) {
+    if (!runtime) throw new Error("Missing shared runtime");
+    const client = await apiClient(page);
+    const target = fixture("misc");
+    const taskId = await createCodeTask(client, target);
+    if (options.pinned)
+      await client.e2e.pinTaskRuntime.mutate({
+        projectId: target.projectId,
+        taskId,
+        runtimeId: runtime.runtimeId,
+      });
+    const control = await controlRuntimes(page, runtime.runtimeId, {
+      look: LIVE,
+      second: options.second,
+    });
+    await openTask(page, taskId);
+    await expect(ui(page).rest).toHaveText("origin/main", { timeout: 20_000 });
+    await expect(ui(page).primary).toBeEnabled();
+    return control;
+  }
+
+  for (const viewport of [
+    { name: "desktop", width: 1280, height: 800 },
+    { name: "mobile", width: 390, height: 844 },
+  ] as const) {
+    for (const second of [false, true]) {
+      const shown = second ? "a picker" : "one runtime";
+      test(`the runtime's state moves nothing on the page, with ${shown} (${viewport.name})`, async ({
+        page,
+      }, info) => {
+        test.setTimeout(120_000);
+        await page.setViewportSize({ width: viewport.width, height: viewport.height });
+        const control = await openRuntimeTask(page, { second });
+        const view = ui(page);
+        const boxes = async () => {
+          await nextFrame(page);
+          return page.evaluate(async () => {
+            await document.fonts.ready;
+            const parts = document.querySelectorAll(
+              "[data-setup-row], [data-testid='task-setup-primary']",
+            );
+            return [...parts].map((part) => {
+              const { x, y, width, height } = part.getBoundingClientRect();
+              return { x, y: y + window.scrollY, width, height };
+            });
+          });
+        };
+        const live = await boxes();
+        expect(live.length).toBeGreaterThan(3);
+        const runtimeRow = page
+          .getByText("Shared runtime", { exact: true })
+          .locator("xpath=ancestor::*[@data-setup-row][1]");
+        const shot = `runtime-${second ? "picker" : "single"}-${viewport.name}`;
+        await shoot(page, info, `${shot}-live`, runtimeRow, view.primary);
+        for (const { name, look, reason } of LOOKS) {
+          await control.show(look);
+          await expect(view.runtime).toHaveText(reason);
+          expect(await boxes(), name).toEqual(live);
+          await shoot(page, info, `${shot}-${name}`, runtimeRow, view.primary);
+        }
+        await control.show(LIVE);
+        await expect(view.runtime).toHaveCount(0);
+        expect(await boxes()).toEqual(live);
+      });
+    }
+  }
+
+  test("an offline runtime's reason opens on hover and on Tab, over the picker, a single value and Go", async ({
+    page,
+  }, info) => {
+    test.setTimeout(150_000);
+    for (const second of [true, false]) {
+      const control = await openRuntimeTask(page, { second });
+      await control.show(LOOKS[0]?.look ?? LIVE);
+      const go = page.getByRole("group", { name: "Go", exact: true });
+      await expect(ui(page).primary).toBeDisabled();
+      const value = second
+        ? page.getByRole("combobox", { name: "Runtime", exact: true })
+        : page.getByRole("group", { name: "Runtime: Shared runtime", exact: true });
+      for (const target of [value, go]) {
+        await expect(target).toHaveAccessibleDescription(OFFLINE);
+        await target.hover();
+        await expect(tooltip(page)).toHaveText(OFFLINE);
+        await expect(tooltip(page)).toBeInViewport({ ratio: 1 });
+        if (second && target === value)
+          await shoot(
+            page,
+            info,
+            "runtime-picker-reason",
+            tooltip(page),
+            page.getByText("Runtime", { exact: true }),
+            ui(page).primary,
+          );
+        await page.mouse.move(0, 0);
+        await expect(tooltip(page)).toHaveCount(0);
+        // By keyboard: away and back in, so Tab itself lands on the target.
+        await target.focus();
+        await page.keyboard.press("Shift+Tab");
+        await expect(target).not.toBeFocused();
+        await expect(tooltip(page)).toHaveCount(0);
+        await page.keyboard.press("Tab");
+        await expect(target).toBeFocused();
+        await expect(tooltip(page)).toHaveText(OFFLINE);
+      }
+      await go.blur();
+      await expect(tooltip(page)).toHaveCount(0);
+      if (second) {
+        // The open list belongs to the picker: moving in it opens no tooltip.
+        await value.click();
+        const option = page.getByRole("option", { name: /Second runtime/ });
+        await option.hover();
+        await expect(option).toBeVisible();
+        await expect(tooltip(page)).toHaveCount(0);
+        await page.keyboard.press("Escape");
+        await expect(option).toHaveCount(0);
+      }
+      await page.unrouteAll({ behavior: "ignoreErrors" });
+    }
+  });
+
+  test.describe("by touch", () => {
+    test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
+
+    /** Tap just inside a control's top left corner, clear of its text and icon. */
+    async function tapPadding(page: Page, control: Locator) {
+      await control.scrollIntoViewIfNeeded();
+      const box = await control.boundingBox();
+      if (!box) throw new Error("Expected a shown control");
+      await page.touchscreen.tap(box.x + 3, box.y + box.height / 2);
+    }
+
+    test("the first tap shows the reason, the second opens the picker", async ({ page }) => {
+      test.setTimeout(120_000);
+      const control = await openRuntimeTask(page, { second: true });
+      await control.show(LOOKS[0]?.look ?? LIVE);
+      const picker = page.getByRole("combobox", { name: "Runtime", exact: true });
+      const option = page.getByRole("option", { name: /Second runtime/ });
+      await expect(picker).toHaveAccessibleDescription(OFFLINE);
+      await picker.tap();
+      await expect(tooltip(page)).toHaveText(OFFLINE);
+      await expect(option).toHaveCount(0);
+      await picker.tap();
+      await expect(option).toBeVisible();
+      await expect(tooltip(page)).toHaveCount(0);
+    });
+
+    test("a reason that clears and comes back waits for a tap of its own", async ({ page }) => {
+      test.setTimeout(120_000);
+      const gate = await gateCommandProcedure(page, "task.startTask");
+      try {
+        const control = await openRuntimeTask(page, { second: false });
+        const { primary } = ui(page);
+        const state = (name: string) => {
+          const found = LOOKS.find((entry) => entry.name === name);
+          if (!found) throw new Error(`Missing runtime state ${name}`);
+          return found;
+        };
+        await control.show(state("idle").look);
+        await expect(primary).toHaveAccessibleDescription(state("idle").reason);
+        await primary.tap();
+        await expect(tooltip(page)).toHaveText(state("idle").reason);
+
+        await control.show(LIVE);
+        await expect(page.getByTestId("task-setup-primary-notice")).toHaveCount(0);
+        await expect(tooltip(page)).toHaveCount(0);
+        await control.show(state("queued").look);
+        await expect(primary).toHaveAccessibleDescription(state("queued").reason);
+        await nextFrame(page);
+        await expect(tooltip(page)).toHaveCount(0);
+
+        await primary.tap();
+        await expect(tooltip(page)).toHaveText(state("queued").reason);
+        await nextFrame(page);
+        expect(gate.calls).toHaveLength(0);
+        await primary.tap();
+        await expect.poll(() => gate.calls.length).toBe(1);
+      } finally {
+        await gate.dispose();
+      }
+    });
+
+    test("a tap anywhere on a disabled picker or Go only shows the reason", async ({ page }) => {
+      test.setTimeout(120_000);
+      const gate = await gateCommandProcedure(page, "task.startTask");
+      try {
+        const control = await openRuntimeTask(page, { second: true, pinned: true });
+        await control.show(LOOKS[0]?.look ?? LIVE);
+        const picker = page.getByRole("combobox", { name: "Runtime", exact: true });
+        await expect(picker).toBeDisabled();
+        const { primary } = ui(page);
+        await expect(primary).toBeDisabled();
+        for (const target of [picker, primary]) {
+          await tapPadding(page, target);
+          await expect(tooltip(page)).toHaveText(OFFLINE);
+          await expect(page.getByRole("option")).toHaveCount(0);
+          await page.touchscreen.tap(5, 300);
+          await expect(tooltip(page)).toHaveCount(0);
+        }
+        expect(gate.calls).toHaveLength(0);
+      } finally {
+        await gate.dispose();
+      }
+    });
   });
 });

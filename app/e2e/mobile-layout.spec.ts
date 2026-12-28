@@ -347,6 +347,7 @@ test.describe("mobile layout", () => {
         taskId: goalSetupTask.id,
         kind: "goal",
         workflowId: goalWorkflow.workflowId,
+        expectedCardChangeSeq: goalSetupTask.cardChangeSeq ?? undefined,
       });
       goalSetupTaskId = goalSetupTask.id;
 

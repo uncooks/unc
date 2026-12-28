@@ -219,9 +219,7 @@ import { readTaskRepositoryIdentity } from "@/server/git/task-repository";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { GitProviderError } from "@/server/git/errors";
 import { signedCommitsBaseMessage } from "@/lib/connection-label";
-import { REPOSITORY_NOT_READY } from "@/lib/task-repository-pair";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
-import { commitSetupTaskEdit } from "@/server/task-state/setup-owner-mutation";
 import { repositorySetup } from "@/server/trpc/task-repository-read";
 
 const owner = { accountId: "account", projectId: "one" };
@@ -6109,107 +6107,6 @@ describePostgres("project remote storage", () => {
     repoUrl: other.repoUrl,
     repoId: "99",
   };
-
-  function consent(
-    db: PostgresSession["db"],
-    goal: typeof tasks.$inferSelect,
-    pair: Awaited<ReturnType<typeof pinnedPairFixture>>,
-  ) {
-    return commitSetupTaskEdit(
-      db,
-      { projectId: owner.projectId, taskId: goal.id },
-      {
-        goalBaseProvision: {
-          actor: { userId: "member" },
-          request: {
-            kind: "create_if_missing",
-            expectedCardChangeSeq: goal.cardChangeSeq,
-            remoteId: pair.b.id,
-            branch: must(goal.baseBranch, "goal base"),
-            sourceRef: "main",
-          },
-        },
-      },
-    );
-  }
-
-  async function provisionIntents(taskId: string) {
-    return first.db
-      .select({ payload: events.payload })
-      .from(events)
-      .where(and(eq(events.taskId, taskId), eq(events.eventType, "GoalBaseProvisionIntent")));
-  }
-
-  it("orders goal base consent against an identity observation on the pinned remote row", async () => {
-    const pair = await pinnedPairFixture();
-    const consenter = await env.session("consent");
-    const observer = await env.session("observer");
-    const readiness = remoteConnection.remoteCredentialReadiness;
-    try {
-      // Consent holds the remote row shared while it checks credential
-      // readiness: the observation waits, and lands after the grant.
-      const granted = await pair.task("goal", "feat/x-y");
-      const paused = barrier();
-      const resume = barrier();
-      vi.spyOn(remoteConnection, "remoteCredentialReadiness").mockImplementationOnce(
-        async (...args) => {
-          paused.release();
-          await resume.wait;
-          return readiness(...args);
-        },
-      );
-      const granting = consent(consenter.db, granted, pair);
-      void granting.catch(() => undefined);
-      await paused.wait;
-      const observing = recordRepositoryObservations(observer.db, owner.accountId, [mismatch]);
-      void observing.catch(() => undefined);
-      await env.waitUntilBlocked(observer, { operation: observing });
-      resume.release();
-      await granting;
-      expect(await observing).toBe(1);
-      expect(await provisionIntents(granted.id)).toMatchObject([
-        { payload: { intent: { kind: "grant", remoteId: pair.b.id, branch: "feat/x-y" } } },
-      ]);
-      const setup = await repositorySetup(first.db, "member", {
-        projectId: owner.projectId,
-        taskId: granted.id,
-      });
-      expect(setup.remotes.find(({ id }) => id === pair.b.id)).toMatchObject({ ready: false });
-      expect(setup.remotes.find(({ id }) => id === pair.a.id)).toMatchObject({ ready: true });
-
-      // An open observation transaction has marked the conflict: consent
-      // waits on the row, then refuses and records nothing.
-      await first.db
-        .update(projectGitRemotes)
-        .set({ repositoryConflictRevision: null })
-        .where(eq(projectGitRemotes.id, pair.b.id));
-      const refusedGoal = await pair.task("goal", "feat/x-y");
-      const marked = barrier();
-      const commit = barrier();
-      const marking = observer.db.transaction(async (tx) => {
-        const count = await recordRepositoryObservationsInTransaction(tx, owner.accountId, [
-          mismatch,
-        ]);
-        marked.release();
-        await commit.wait;
-        return count;
-      });
-      void marking.catch(() => undefined);
-      await marked.wait;
-      const refusing = consent(consenter.db, refusedGoal, pair);
-      void refusing.catch(() => undefined);
-      await env.waitUntilBlocked(consenter, { operation: refusing });
-      commit.release();
-      expect(await marking).toBe(1);
-      await expect(refusing).rejects.toMatchObject({
-        code: "PRECONDITION_FAILED",
-        message: REPOSITORY_NOT_READY,
-      });
-      expect(await provisionIntents(refusedGoal.id)).toEqual([]);
-    } finally {
-      vi.restoreAllMocks();
-    }
-  }, 120_000);
 
   it("reports a pinned non-default remote's setup readiness from its credential and identity only", async () => {
     const pair = await pinnedPairFixture();

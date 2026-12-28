@@ -630,8 +630,8 @@ describePostgres("setup task owner mutation authority", () => {
     return { f, a, b, task, runtimeId, credential };
   }
 
-  /** Start a goal on repository B whose missing base branch the user agreed to create. */
-  async function authorizeGoalBase(fixture: ConvertedStart, branch: string) {
+  /** Starts a goal on repository B from a branch other than its default, which arms the branch effect. */
+  async function startGoalOnBranch(fixture: ConvertedStart, branch: string) {
     const { f, b, task } = fixture;
     if (!b.forgeRepoId) throw new Error("Missing selected repository identity");
     const selectedOwner = {
@@ -647,18 +647,6 @@ describePostgres("setup task owner mutation authority", () => {
       expectedCardChangeSeq: task.cardChangeSeq ?? undefined,
     });
     const goal = await saved(task.id);
-    await commitSetupTaskEdit(seeder.db, setup, {
-      goalBaseProvision: {
-        actor: { userId: f.userId },
-        request: {
-          kind: "create_if_missing",
-          expectedCardChangeSeq: goal.cardChangeSeq,
-          branch,
-          repositoryOwner: selectedOwner,
-          sourceRef: "main",
-        },
-      },
-    });
     const committed = new Error("test stopped after committed first start");
     await expect(
       startConverted(
@@ -677,7 +665,7 @@ describePostgres("setup task owner mutation authority", () => {
       .where(
         and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "base_branch_provision")),
       );
-    if (!effect) throw new Error("Missing authorized branch effect");
+    if (!effect) throw new Error("Missing branch effect");
     return { effect, selectedOwner };
   }
 
@@ -710,7 +698,7 @@ describePostgres("setup task owner mutation authority", () => {
       const fixture = await seedConvertedStart("main", "goal");
       const { f, b, task } = fixture;
       const branch = "goal/delivery";
-      const { effect } = await authorizeGoalBase(fixture, branch);
+      const { effect } = await startGoalOnBranch(fixture, branch);
       const progress = async () => {
         const rows = await seeder.db
           .select({ state: taskEffects.state, attempts: taskEffects.retryAttempts })
@@ -787,7 +775,7 @@ describePostgres("setup task owner mutation authority", () => {
       const fixture = await seedConvertedStart("main", "goal");
       const { f, a, b, runtimeId, credential } = fixture;
       const branch = "goal/delivery";
-      const { effect, selectedOwner } = await authorizeGoalBase(fixture, branch);
+      const { effect, selectedOwner } = await startGoalOnBranch(fixture, branch);
       expect(effect.payload).toMatchObject({
         branch,
         repoUrl: b.repoUrl,

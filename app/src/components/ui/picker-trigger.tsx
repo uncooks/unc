@@ -51,8 +51,9 @@ export function PickerButton({
       className={cn(
         pickerTriggerClass({ compact }),
         // A missing required pick reads like any invalid field beside it: the
-        // same destructive border and halo a box control draws.
-        "aria-invalid:border aria-invalid:border-destructive aria-invalid:text-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20",
+        // same destructive border and halo a box control draws. The border is an
+        // inset ring, so the value keeps its size and place.
+        "aria-invalid:inset-ring aria-invalid:inset-ring-destructive aria-invalid:text-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20",
         className,
       )}
       {...props}

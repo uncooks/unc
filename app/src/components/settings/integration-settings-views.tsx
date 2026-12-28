@@ -25,11 +25,11 @@ import {
 } from "@/components/ui/dropdown-menu";
 
 import { Activity, Check, RefreshCw, Trash2 } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { AccountMcpServerForm, type McpServerFormInput } from "@/components/project-settings-mcps";
-import { NoRuntimeAvailable } from "./no-runtime-available";
+import { NoRuntimeAvailable, NoRuntimeOptions } from "./no-runtime-available";
 import type { SlackBindingRuntimeProjection } from "@/server/integrations/slack/provider-storage";
 import { SlackRequestUrlsSection } from "@/components/settings/slack-setup";
 
@@ -70,6 +70,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { TableCell, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { ControlHint } from "@/components/ui/control-hint";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { gitlabAccessCanPush } from "@/lib/gitlab-bot";
 import { SLACK_RATE_LIMIT_RECENCY_MS } from "@/lib/slack-rate-limit";
@@ -1836,7 +1837,6 @@ function SlackBindingRow({
   const consumedDraft = useRef<SlackBindingCarryover | undefined>(undefined);
   const [lastField, setLastField] = useState<RoutingField>();
   const [routingError, setRoutingError] = useState<{ field: RoutingField; message: string }>();
-  const errorId = useId();
   const runtimeId = held.runtimeId?.value ?? baseline.runtimeId ?? "";
   const workflowId = held.workflowId?.value ?? baseline.workflowId;
   const routingDirty =
@@ -2033,6 +2033,7 @@ function SlackBindingRow({
     !!draft && (draft.options.runtimes.length > 0 || draft.options.workflows.length > 0),
   );
   const [optionsPending, setOptionsPending] = useState(false);
+  const routingLocked = !!removing || (optionsPending && !optionsLoaded);
   // Options refresh on every open; the bound runtime's name follows the live binding meanwhile.
   const runtimeOptions = options.runtimes.map((row) =>
     row.id === binding.runtimeId && binding.runtimeName
@@ -2085,120 +2086,132 @@ function SlackBindingRow({
         <SlackCollisionVerdict binding={binding} />
       </TableCell>
       <TableCell>
-        <Select
-          value={runtimeId}
-          disabled={!!removing || (optionsPending && !optionsLoaded)}
-          onOpenChange={(open) => {
-            if (open) loadOptions();
-          }}
-          onValueChange={(value) => {
-            if (value || (value === "" && baseline.runtimeId === null && !saving))
-              changeRouting("runtimeId", value);
-          }}
+        <ControlHint
+          hint={runtimeError}
+          role="alert"
+          focusLabel={routingLocked ? "Runtime" : undefined}
+          className="flex"
         >
-          <SelectTrigger
-            data-async={
-              runtimeError ? "error" : lastField === "runtimeId" ? routingFeedback.state : "idle"
-            }
-            size="sm"
-            aria-label="Runtime"
-            aria-invalid={runtimeError ? true : undefined}
-            aria-describedby={runtimeError ? `${errorId}-runtime` : undefined}
-            data-testid="settings-slack-binding-runtime"
-          >
-            <SelectValue placeholder="Needs a runtime">
-              {(value: string) =>
-                runtimeChoiceLabel(
-                  runtimeOptions.find((row) => row.id === value) ?? {
-                    name:
-                      value === binding.runtimeId
-                        ? (binding.runtimeName ?? "Unavailable runtime")
-                        : value || "Needs a runtime",
-                  },
-                )
-              }
-            </SelectValue>
-          </SelectTrigger>
-          <SelectContent>
-            {baseline.runtimeId === null && held.runtimeId && !saving ? (
-              <SelectItem value="">Needs a runtime</SelectItem>
-            ) : null}
-            {optionsLoaded && runtimeOptions.length === 0 ? (
-              <NoRuntimeAvailable testId="settings-slack-binding-no-runtime" />
-            ) : null}
-            {binding.runtimeId && !runtimeOptions.some((row) => row.id === binding.runtimeId) ? (
-              <SelectItem value={binding.runtimeId} disabled={runtimeId === binding.runtimeId}>
-                {binding.runtimeName ?? "Unavailable runtime"}
-              </SelectItem>
-            ) : null}
-            {runtimeOptions.map((row) => (
-              <SelectItem key={row.id} value={row.id}>
-                {runtimeChoiceLabel(row)}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        {runtimeError && (
-          <p
-            id={`${errorId}-runtime`}
-            role="alert"
-            className="mt-1 whitespace-normal text-xs text-destructive"
-          >
-            {runtimeError}
-          </p>
-        )}
+          {(describedBy) => (
+            <Select
+              value={runtimeId}
+              disabled={routingLocked}
+              onOpenChange={(open) => {
+                if (open) loadOptions();
+              }}
+              onValueChange={(value) => {
+                if (value || (value === "" && baseline.runtimeId === null && !saving))
+                  changeRouting("runtimeId", value);
+              }}
+            >
+              <SelectTrigger
+                data-async={
+                  runtimeError
+                    ? "error"
+                    : lastField === "runtimeId"
+                      ? routingFeedback.state
+                      : "idle"
+                }
+                size="sm"
+                aria-label="Runtime"
+                aria-invalid={runtimeError ? true : undefined}
+                aria-describedby={describedBy}
+                data-testid="settings-slack-binding-runtime"
+              >
+                <SelectValue placeholder="Needs a runtime">
+                  {(value: string) =>
+                    runtimeChoiceLabel(
+                      runtimeOptions.find((row) => row.id === value) ?? {
+                        name:
+                          value === binding.runtimeId
+                            ? (binding.runtimeName ?? "Unavailable runtime")
+                            : value || "Needs a runtime",
+                      },
+                    )
+                  }
+                </SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                {baseline.runtimeId === null && held.runtimeId && !saving ? (
+                  <SelectItem value="">Needs a runtime</SelectItem>
+                ) : null}
+                {optionsLoaded && runtimeOptions.length === 0 ? (
+                  <NoRuntimeOptions testId="settings-slack-binding-no-runtime" />
+                ) : null}
+                {binding.runtimeId &&
+                !runtimeOptions.some((row) => row.id === binding.runtimeId) ? (
+                  <SelectItem value={binding.runtimeId} disabled={runtimeId === binding.runtimeId}>
+                    {binding.runtimeName ?? "Unavailable runtime"}
+                  </SelectItem>
+                ) : null}
+                {runtimeOptions.map((row) => (
+                  <SelectItem key={row.id} value={row.id}>
+                    {runtimeChoiceLabel(row)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+        </ControlHint>
       </TableCell>
       <TableCell>
-        <Select
-          value={workflowId}
-          disabled={!!removing || (optionsPending && !optionsLoaded)}
-          onOpenChange={(open) => {
-            if (open) loadOptions();
-          }}
-          onValueChange={(value) => {
-            if (value) changeRouting("workflowId", value);
-          }}
+        <ControlHint
+          hint={workflowError}
+          role="alert"
+          focusLabel={routingLocked ? "Workflow" : undefined}
+          className="flex"
         >
-          <SelectTrigger
-            data-async={
-              workflowError ? "error" : lastField === "workflowId" ? routingFeedback.state : "idle"
-            }
-            size="sm"
-            aria-label="Workflow"
-            data-testid="settings-slack-binding-workflow"
-            aria-invalid={workflowError ? true : undefined}
-            aria-describedby={workflowError ? `${errorId}-workflow` : undefined}
-          >
-            <SelectValue>
-              {(value: string) =>
-                value === binding.workflowId
-                  ? binding.workflowName
-                  : (options.workflows.find((row) => row.id === value)?.name ?? value)
-              }
-            </SelectValue>
-          </SelectTrigger>
-          <SelectContent>
-            {!options.workflows.some((row) => row.id === binding.workflowId) ? (
-              <SelectItem value={binding.workflowId} disabled={workflowId === binding.workflowId}>
-                {binding.workflowName}
-              </SelectItem>
-            ) : null}
-            {options.workflows.map((row) => (
-              <SelectItem key={row.id} value={row.id}>
-                {row.name}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        {workflowError && (
-          <p
-            id={`${errorId}-workflow`}
-            role="alert"
-            className="mt-1 whitespace-normal text-xs text-destructive"
-          >
-            {workflowError}
-          </p>
-        )}
+          {(describedBy) => (
+            <Select
+              value={workflowId}
+              disabled={routingLocked}
+              onOpenChange={(open) => {
+                if (open) loadOptions();
+              }}
+              onValueChange={(value) => {
+                if (value) changeRouting("workflowId", value);
+              }}
+            >
+              <SelectTrigger
+                data-async={
+                  workflowError
+                    ? "error"
+                    : lastField === "workflowId"
+                      ? routingFeedback.state
+                      : "idle"
+                }
+                size="sm"
+                aria-label="Workflow"
+                data-testid="settings-slack-binding-workflow"
+                aria-invalid={workflowError ? true : undefined}
+                aria-describedby={describedBy}
+              >
+                <SelectValue>
+                  {(value: string) =>
+                    value === binding.workflowId
+                      ? binding.workflowName
+                      : (options.workflows.find((row) => row.id === value)?.name ?? value)
+                  }
+                </SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                {!options.workflows.some((row) => row.id === binding.workflowId) ? (
+                  <SelectItem
+                    value={binding.workflowId}
+                    disabled={workflowId === binding.workflowId}
+                  >
+                    {binding.workflowName}
+                  </SelectItem>
+                ) : null}
+                {options.workflows.map((row) => (
+                  <SelectItem key={row.id} value={row.id}>
+                    {row.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+        </ControlHint>
       </TableCell>
       <TableCell>
         <Switch

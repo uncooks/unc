@@ -152,13 +152,6 @@ export function repositoryReadScope(taskId: string, setup: RepositorySetup, pair
 
 export type RepositoryReadScope = ReturnType<typeof repositoryReadScope>;
 
-/** The line for a base branch the goal's first start will create if it is missing. */
-export function grantLineMessage(setup: RepositorySetup): string | null {
-  const grant = setup.baseProvision;
-  if (!grant) return null;
-  return `If missing, it will be created from ${grant.sourceRef} when the goal starts.`;
-}
-
 /**
  * Why Other cannot become Code: the default remote the server selects for an
  * unpinned task is not ready. A pinned task follows its own pair, which Go
@@ -253,27 +246,4 @@ export function repositoryFileUrl(
 ): string | null {
   if (target.isCurrent && !target.isCurrent()) return null;
   return getRepoBlobUrl({ repoUrl: target.webUrl, ref: target.ref, path });
-}
-
-/** The branch creation a goal can consent to: `branch` on its remote, from `sourceRef`. */
-export interface GoalBaseProvisionCandidate {
-  remoteId: string;
-  branch: string;
-  sourceRef: string;
-}
-
-/**
- * What a standalone goal in setup may consent to: creating its saved base
- * branch from the remote's default, if the start finds it missing. The remote
- * must be ready, and the setup must carry no consent yet.
- */
-export function goalBaseProvisionCandidate(
-  setup: RepositorySetup,
-): GoalBaseProvisionCandidate | null {
-  const pair = savedRepositoryPair(setup);
-  if (setup.identity.kind !== "goal" || setup.fixed || setup.local) return null;
-  if (pair === null || setup.baseProvision !== null) return null;
-  const remote = repositoryRemote(setup, pair.remoteId);
-  if (!remote?.ready || remote.defaultBranch === pair.baseBranch) return null;
-  return { remoteId: pair.remoteId, branch: pair.baseBranch, sourceRef: remote.defaultBranch };
 }

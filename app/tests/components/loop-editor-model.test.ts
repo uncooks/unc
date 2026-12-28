@@ -1082,17 +1082,37 @@ describe("loop runtime picker guidance", () => {
         value: "",
         runtimes: [],
         pending: false,
-        invalid: true,
+        error: "Choose a runtime",
         disabled: false,
         onChange: vi.fn(),
       }),
     );
     expect(html).toContain("No runtime available");
+    // The refusal, then what to do about it, in the text its tooltip shows.
+    expect(html).toMatch(
+      /role="alert"[^>]*><span[^>]*>Choose a runtime<\/span> <span[^>]*>Ask an admin to add a Shared runtime/,
+    );
     expect(html).toContain('data-testid="loop-no-runtime"');
     expect(html).not.toContain('role="combobox"');
     expect(loopRequiredFieldErrors({ ...draft(), runtimeId: "" })).toEqual({
       runtimeId: "Choose a runtime",
     });
+  });
+  it("says why a chosen runtime was refused on its picker", () => {
+    const html = renderToStaticMarkup(
+      createElement(LoopRuntimePicker, {
+        value: "gone",
+        runtimes: [{ id: "org", name: "Shared", kind: "shared" as const, assignee: null }],
+        pending: false,
+        error: "Runtime unavailable",
+        disabled: false,
+        onChange: vi.fn(),
+      }),
+    );
+    const [, describedBy] = /<button[^>]*aria-describedby="([^"]+)"/.exec(html) ?? [];
+    expect(html).toMatch(/<button[^>]*aria-invalid="true"/);
+    expect(html).toContain(`id="${describedBy ?? ""}" role="alert"`);
+    expect(html).toContain(">Runtime unavailable</span>");
   });
   it("disambiguates the selected runtime owner", () => {
     const runtimes = [
@@ -1110,7 +1130,7 @@ describe("loop runtime picker guidance", () => {
           value: runtime.id,
           runtimes,
           pending: false,
-          invalid: false,
+          error: null,
           disabled: false,
           onChange: vi.fn(),
         }),
