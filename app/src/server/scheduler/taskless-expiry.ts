@@ -63,7 +63,8 @@ export interface TasklessExpiryEntry {
   lockDependents?: (tx: Tx, candidate: TasklessExpiryCandidate, now: SQL) => Promise<boolean>;
   /** Repair mirrored ownership while the candidate and any required dependents are locked. */
   rederiveOwnership?: (tx: Tx, candidate: TasklessExpiryCandidate) => Promise<void>;
-  /** Runs before framework locks. Defer contention by returning false; return true only on deletion. */
+  /** Runs before framework locks. Return true only on deletion. On contention return false, or
+   * "retained" if the row is known to be kept on purpose: with agedByHandler, false warns. */
   handler?: (
     tx: Tx,
     candidate: TasklessExpiryCandidate,
