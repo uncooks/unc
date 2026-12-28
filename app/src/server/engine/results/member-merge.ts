@@ -1601,13 +1601,18 @@ async function memberConflictEvidence(
     episode = mergeabilityEpisode(data);
   }
   if (!episode) throw new Error("Missing mergeability episode");
+  const { probedAt } = episode;
+  // Earlier evidence ends, but the head and target are the same: the probe limit still applies.
+  const newRound = () => {
+    data = newMergeabilityEpisode(data, status.targetBranch);
+    const next = mergeabilityEpisode(data);
+    if (!next) throw new Error("Missing new mergeability episode");
+    return probedAt ? { ...next, probedAt } : next;
+  };
   const resolved = status.state !== "open" || status.mergeable === true;
   let verifiedClean = false;
-  if (resolved) {
-    data = newMergeabilityEpisode(data, status.targetBranch);
-    episode = mergeabilityEpisode(data);
-    if (!episode) throw new Error("Missing resolved mergeability episode");
-  } else if (definitive) return { artifact: current, evidence: "refusal" as const };
+  if (resolved) episode = newRound();
+  else if (definitive) return { artifact: current, evidence: "refusal" as const };
   else if (status.mergeable === null && status.mergeabilityState === "checking") {
     if (sameMergeabilityEpisode(data, snapshot.refData)) episode.checkingObserved = true;
   } else if (status.mergeable === false) {
@@ -1636,16 +1641,11 @@ async function memberConflictEvidence(
           sameHead(probe.result.headSha, status.headSha)
         ) {
           // Neither verdict is permanent evidence for later base drift.
-          const probedAt = recentlyProbed(episode, now) ? episode.probedAt : undefined;
-          if (probedAt && !probe.result.mergeable)
+          const recent = recentlyProbed(episode, now);
+          if (recent && !probe.result.mergeable)
             return { artifact: current, evidence: "git" as const };
-          data = newMergeabilityEpisode(data, status.targetBranch);
-          episode = mergeabilityEpisode(data);
-          if (!episode) throw new Error("Missing verified mergeability episode");
-          if (probedAt) {
-            episode.probedAt = probedAt;
-            verifiedClean = true;
-          }
+          episode = newRound();
+          verifiedClean = recent;
         }
       }
     }

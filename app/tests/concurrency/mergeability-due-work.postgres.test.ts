@@ -810,10 +810,11 @@ describePostgres("mergeability freshness versus committed head writers", () => {
           const current = required(
             await writer.db.select().from(artifacts).where(eq(artifacts.id, artifact.id)),
           );
-          const episode = must(
-            mergeabilityEpisode(current.refData),
-            "Missing current mergeability episode",
-          );
+          // Without its probe id, the episode can only find the row by its origin.
+          const episode = {
+            ...must(mergeabilityEpisode(current.refData), "Missing current mergeability episode"),
+            probeId: undefined,
+          };
           await expect(
             writer.db.transaction((tx) =>
               armMergeabilityProbe(tx, project, current, episode, "main"),

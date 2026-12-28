@@ -379,6 +379,7 @@ async function seedPublishedResult(
     item,
     publicationId,
     providerPullRequestId,
+    prNumber: number,
     branch,
     submittedHeadSha,
   };
@@ -678,13 +679,13 @@ async function finishLineage(db: AppDb, taskId: string) {
 }
 
 function terminal(
-  f: Awaited<ReturnType<typeof seedPublishedResult>> & { prNumber?: number },
+  f: Awaited<ReturnType<typeof seedPublishedResult>>,
   action: "merged" | "closed",
   headSha = f.submittedHeadSha,
 ) {
   return {
     action,
-    prNumber: f.prNumber ?? 5100 + f.seeded.taskNumber - 4100,
+    prNumber: f.prNumber,
     deliveryId: `delivery-${action}-${f.publicationId}`,
     payloadHash: action === "merged" ? "a".repeat(64) : "b".repeat(64),
     providerPullRequestId: f.providerPullRequestId,
@@ -9479,11 +9480,13 @@ describe("member merge effect admission and recovery", () => {
             expect(after?.observation).not.toBe(before?.observation);
             expect(after?.checkingObserved).toBe(false);
             expect(after?.probeId).toBeUndefined();
+            expect(after?.probedAt).toBe(before?.probedAt);
             getPullRequestStatus.mockResolvedValue({
               ...statusFor(f, "open"),
               mergeable: false,
               mergeabilityState: "settled",
             });
+            if (after?.probedAt) await endProbeLimit(db, f.seeded.taskId, "interval");
             await expect(
               acceptAndMergeResult(db, memberMergeInput(f, "stuck-merge")),
             ).rejects.toThrow("provider_merge_unresolved");
@@ -9578,158 +9581,242 @@ describe("member merge effect admission and recovery", () => {
       },
     );
 
+    async function insertPublishedPr(
+      db: AppDb,
+      f: Awaited<ReturnType<typeof seedPublishedResult>>,
+    ) {
+      await db
+        .update(projects)
+        .set({ nudgeOnMergeConflict: true })
+        .where(eq(projects.id, f.seeded.projectId));
+      await db.insert(artifacts).values({
+        ...(await allocateProjectArtifactSerial(db, f.seeded.taskId)),
+        id: ulid(),
+        taskId: f.seeded.taskId,
+        agentId: f.seeded.coordinator.id,
+        type: "pr",
+        title: "Published PR",
+        prNumber: f.prNumber,
+        prUrl: `https://github.com/o/r/pull/${String(f.prNumber)}`,
+        refData: withMergeabilityHead(
+          {},
+          {
+            repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
+            headSha: f.submittedHeadSha,
+            headBranch: f.branch,
+            providerId: f.providerPullRequestId,
+          },
+          "main",
+        ),
+      });
+    }
+
+    async function publishedPr(db: AppDb, taskId: string) {
+      const [artifact] = await db
+        .select()
+        .from(artifacts)
+        .where(and(eq(artifacts.taskId, taskId), eq(artifacts.type, "pr")));
+      return must(artifact, "missing PR");
+    }
+
+    /** End the interval by moving its start, or as a push to the target branch does. */
+    async function endProbeLimit(db: AppDb, taskId: string, by: "interval" | "target push") {
+      const { id, refData } = await publishedPr(db, taskId);
+      const episode = must(mergeabilityEpisode(refData), "missing episode");
+      const probedAt = new Date(
+        Date.parse(must(episode.probedAt, "missing probe time")) - MERGEABILITY_PROBE_INTERVAL_MS,
+      ).toISOString();
+      await db
+        .update(artifacts)
+        .set({
+          refData:
+            by === "interval"
+              ? { ...refData, mergeabilityEpisode: { ...episode, probedAt } }
+              : must(withoutProbeLimit(refData), "missing probe limit"),
+        })
+        .where(eq(artifacts.id, id));
+    }
+
+    async function ambiguousMerge(db: AppDb) {
+      const f = await seedPublishedResult(db, 114);
+      const { taskId } = f.seeded;
+      await insertPublishedPr(db, f);
+      const { applyMergeabilityStatus } = await import("../helpers/forge-state");
+      const getPullRequestStatus = vi.fn();
+      const mergePullRequest = vi.fn().mockRejectedValue(new Error("socket hang up"));
+      vi.mocked(pinnedProvider).mockReturnValue({
+        getPullRequestStatus,
+        mergePullRequest,
+      } as never);
+      const answer = (mergeable: boolean) =>
+        getPullRequestStatus.mockResolvedValue({
+          ...statusFor(f, "open"),
+          mergeable,
+          mergeabilityState: "settled",
+        });
+      const merge = () => acceptAndMergeResult(db, memberMergeInput(f, "stuck-merge"));
+      const probes = () =>
+        db
+          .select()
+          .from(taskEffects)
+          .where(
+            and(
+              eq(taskEffects.taskId, taskId),
+              eq(taskEffects.effectKind, "repository_mergeability_probe"),
+            ),
+          )
+          .orderBy(taskEffects.createdAt, taskEffects.id);
+      answer(true);
+      await expect(merge()).rejects.toThrow("provider_merge_unresolved");
+      answer(false);
+      await db
+        .update(resultMemberMergeCommands)
+        .set({ providerMutationAmbiguousAt: new Date(Date.now() - 11 * 60_000) })
+        .where(eq(resultMemberMergeCommands.attemptId, f.attempt.attemptId));
+      const [parent] = await db
+        .select()
+        .from(taskEffects)
+        .where(
+          and(eq(taskEffects.taskId, taskId), eq(taskEffects.effectKind, "result_member_merge")),
+        );
+      return {
+        ...f,
+        answer,
+        merge,
+        mergePullRequest,
+        probes,
+        pr: () => publishedPr(db, taskId),
+        /** A scheduled read that repeats the forge's unconfirmed "not mergeable". */
+        poll: async () =>
+          applyMergeabilityStatus(
+            db,
+            { ...f.project, nudgeOnMergeConflict: true },
+            await publishedPr(db, taskId),
+            "conflict",
+            {
+              prNumber: f.prNumber,
+              targetBranch: "main",
+              headSha: f.submittedHeadSha,
+              evidence: "provider",
+              mergeabilityState: "settled",
+            },
+          ),
+        /** Finish the latest probe the way its handler does while this merge is pending. */
+        finishProbe: async (mergeable: boolean) => {
+          const probe = must((await probes()).at(-1), "missing Git probe");
+          expect(probe.state).toBe("pending");
+          await db
+            .update(taskEffects)
+            .set({
+              state: "succeeded",
+              result: {
+                headSha: f.submittedHeadSha,
+                baseSha: "a".repeat(40),
+                mergeable,
+                ...(probe.originKey.endsWith(":notice")
+                  ? { adoptedParentEffectId: must(parent, "missing merge effect").id }
+                  : {}),
+              },
+            })
+            .where(eq(taskEffects.id, probe.id));
+        },
+        endProbeLimit: (by: "interval" | "target push") => endProbeLimit(db, taskId, by),
+      };
+    }
+
     it.each([
       { mergeable: true, evidence: "recent" },
       { mergeable: false, evidence: "recent" },
-      { mergeable: false, evidence: "old" },
-      { mergeable: false, evidence: "before a target push" },
+      { mergeable: false, evidence: "interval" },
+      { mergeable: false, evidence: "target push" },
     ] as const)(
       "an ambiguous merge asks Git once per interval (mergeable=$mergeable, evidence=$evidence)",
       async ({ mergeable, evidence }) => {
         const { db, pglite } = await createTestDatabase();
         try {
-          const f = await seedPublishedResult(db, 114);
-          await db
-            .update(projects)
-            .set({ nudgeOnMergeConflict: true })
-            .where(eq(projects.id, f.seeded.projectId));
-          await db.insert(artifacts).values({
-            ...(await allocateProjectArtifactSerial(db, f.seeded.taskId)),
-            id: ulid(),
-            taskId: f.seeded.taskId,
-            agentId: f.seeded.coordinator.id,
-            type: "pr",
-            title: "Published PR",
-            prNumber: 5214,
-            prUrl: "https://github.com/o/r/pull/5214",
-            refData: withMergeabilityHead(
-              {},
-              {
-                repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
-                headSha: f.submittedHeadSha,
-                headBranch: f.branch,
-                providerId: f.providerPullRequestId,
-              },
-              "main",
-            ),
-          });
-          const currentPr = async () => {
-            const [artifact] = await db
-              .select()
-              .from(artifacts)
-              .where(and(eq(artifacts.taskId, f.seeded.taskId), eq(artifacts.type, "pr")));
-            if (!artifact) throw new Error("missing PR");
-            return artifact;
-          };
-          const probes = () =>
-            db
-              .select()
-              .from(taskEffects)
-              .where(
-                and(
-                  eq(taskEffects.taskId, f.seeded.taskId),
-                  eq(taskEffects.effectKind, "repository_mergeability_probe"),
-                ),
-              );
-          const endInterval = async () => {
-            const { id, refData } = await currentPr();
-            const episode = mergeabilityEpisode(refData);
-            if (!episode?.probedAt) throw new Error("missing probe time");
-            const probedAt = new Date(
-              Date.parse(episode.probedAt) - MERGEABILITY_PROBE_INTERVAL_MS,
-            ).toISOString();
-            await db
-              .update(artifacts)
-              .set({ refData: { ...refData, mergeabilityEpisode: { ...episode, probedAt } } })
-              .where(eq(artifacts.id, id));
-          };
-          const { applyMergeabilityStatus } = await import("../helpers/forge-state");
-          const poll = async () =>
-            applyMergeabilityStatus(
-              db,
-              { ...f.project, nudgeOnMergeConflict: true },
-              await currentPr(),
-              "conflict",
-              {
-                prNumber: 5214,
-                targetBranch: "main",
-                headSha: f.submittedHeadSha,
-                evidence: "provider",
-                mergeabilityState: "settled",
-              },
-            );
-          const mergePullRequest = vi.fn().mockRejectedValue(new Error("socket hang up"));
-          const getPullRequestStatus = vi.fn().mockResolvedValue({
-            ...statusFor(f, "open"),
-            mergeable: true,
-            mergeabilityState: "settled",
-          });
-          vi.mocked(pinnedProvider).mockReturnValue({
-            getPullRequestStatus,
-            mergePullRequest,
-          } as never);
-          const merge = () => acceptAndMergeResult(db, memberMergeInput(f, "stuck-merge"));
-          await expect(merge()).rejects.toThrow("provider_merge_unresolved");
-          getPullRequestStatus.mockResolvedValue({
-            ...statusFor(f, "open"),
-            mergeable: false,
-            mergeabilityState: "settled",
-          });
-          await expect(merge()).rejects.toThrow("provider_merge_unresolved");
-          await db
-            .update(resultMemberMergeCommands)
-            .set({ providerMutationAmbiguousAt: new Date(Date.now() - 11 * 60_000) })
-            .where(eq(resultMemberMergeCommands.attemptId, f.attempt.attemptId));
-          const [probe, ...others] = await probes();
-          if (!probe) throw new Error("missing Git probe");
-          expect(others).toEqual([]);
-          await db
-            .update(taskEffects)
-            .set({
-              state: "succeeded",
-              result: { headSha: f.submittedHeadSha, baseSha: "a".repeat(40), mergeable },
-            })
-            .where(eq(taskEffects.id, probe.id));
-
-          expect(await poll()).toBe("skipped");
-          if (evidence === "old") await endInterval();
-          if (evidence === "before a target push") {
-            const { id, refData } = await currentPr();
-            const pushed = withoutProbeLimit(refData);
-            if (!pushed) throw new Error("missing probe time");
-            await db.update(artifacts).set({ refData: pushed }).where(eq(artifacts.id, id));
-          }
+          const f = await ambiguousMerge(db);
+          await expect(f.merge()).rejects.toThrow("provider_merge_unresolved");
+          expect(await f.probes()).toHaveLength(1);
+          await f.finishProbe(mergeable);
+          expect(await f.poll()).toBe("skipped");
+          if (evidence !== "recent") await f.endProbeLimit(evidence);
 
           if (!mergeable && evidence === "recent") {
-            await expect(merge()).rejects.toThrow("has conflicts with `main`");
+            await expect(f.merge()).rejects.toThrow("has conflicts with `main`");
             expect(await memberCommand(db, f.attempt.attemptId)).toMatchObject({
               state: "rejected",
             });
-            expect((await currentPr()).refData.merge_conflict).toBe("true");
-            expect(await probes()).toHaveLength(1);
+            expect((await f.pr()).refData.merge_conflict).toBe("true");
+            expect(await f.probes()).toHaveLength(1);
           } else if (!mergeable) {
-            await expect(merge()).rejects.toThrow("provider_merge_unresolved");
+            await expect(f.merge()).rejects.toThrow("provider_merge_unresolved");
             expect(await memberCommand(db, f.attempt.attemptId)).toMatchObject({
               state: "pending",
             });
-            expect(await probes()).toHaveLength(2);
+            expect(await f.probes()).toHaveLength(2);
           } else {
             for (let read = 0; read < 3; read += 1) {
-              await expect(merge()).rejects.toThrow("provider_merge_unresolved");
-              expect(await poll()).toBe("skipped");
+              await expect(f.merge()).rejects.toThrow("provider_merge_unresolved");
+              expect(await f.poll()).toBe("skipped");
             }
-            expect((await currentPr()).refData.merge_conflict).toBe("false");
-            expect(await probes()).toHaveLength(1);
-            await endInterval();
-            await expect(merge()).rejects.toThrow("provider_merge_unresolved");
-            expect(await probes()).toHaveLength(2);
+            expect((await f.pr()).refData.merge_conflict).toBe("false");
+            expect(await f.probes()).toHaveLength(1);
+            await f.endProbeLimit("interval");
+            await expect(f.merge()).rejects.toThrow("provider_merge_unresolved");
+            expect(await f.probes()).toHaveLength(2);
           }
-          expect(mergePullRequest).toHaveBeenCalledTimes(1);
+          expect(f.mergePullRequest).toHaveBeenCalledTimes(1);
         } finally {
           await destroyTestDatabase(pglite);
         }
       },
     );
+
+    it.each(["interval", "target push"] as const)(
+      "a scheduled read after the %s never revives the verdict an ambiguous merge has not used",
+      async (by) => {
+        const { db, pglite } = await createTestDatabase();
+        try {
+          const f = await ambiguousMerge(db);
+          expect(await f.poll()).toBe("applied");
+          await f.finishProbe(false);
+          await f.endProbeLimit(by);
+
+          expect(await f.poll()).toBe("applied");
+          expect((await f.probes()).map((probe) => probe.state)).toEqual(["succeeded", "pending"]);
+          await expect(f.merge()).rejects.toThrow("provider_merge_unresolved");
+          expect(await memberCommand(db, f.attempt.attemptId)).toMatchObject({ state: "pending" });
+
+          await f.finishProbe(true);
+          await expect(f.merge()).rejects.toThrow("provider_merge_unresolved");
+          expect(await memberCommand(db, f.attempt.attemptId)).toMatchObject({ state: "pending" });
+          expect((await f.pr()).refData.merge_conflict).toBe("false");
+          expect(await f.probes()).toHaveLength(2);
+          expect(f.mergePullRequest).toHaveBeenCalledTimes(1);
+        } finally {
+          await destroyTestDatabase(pglite);
+        }
+      },
+    );
+
+    it("a clean member read keeps the probe limit for the same head and target", async () => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const f = await ambiguousMerge(db);
+        expect(await f.poll()).toBe("applied");
+        f.answer(true);
+        await expect(f.merge()).rejects.toThrow("provider_merge_unresolved");
+        expect((await f.pr()).refData.merge_conflict).toBe("false");
+
+        expect(await f.poll()).toBe("skipped");
+        expect(await f.probes()).toHaveLength(1);
+        await f.endProbeLimit("interval");
+        expect(await f.poll()).toBe("applied");
+        expect(await f.probes()).toHaveLength(2);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
 
     function raced() {
       return new GitProviderMergeRacedError(
