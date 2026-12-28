@@ -14,7 +14,7 @@ export function jsxNodes<P extends { children?: ReactNode }>(node: ReactNode): R
 }
 
 /** `ControlHint` hands its control the id of its reason, so its child is a function. */
-function childrenOf(node: ReactElement<{ children?: ReactNode }>): ReactNode {
+export function childrenOf(node: ReactElement<{ children?: ReactNode }>): ReactNode {
   if (!isControlHint(node)) return node.props.children;
   const { hint, children } = node.props;
   return children(hint ? "hint" : undefined);

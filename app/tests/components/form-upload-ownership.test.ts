@@ -10,6 +10,7 @@ import {
 import { Children, isValidElement, type ReactElement, type ReactNode } from "react";
 import { QueryClient } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { childrenOf } from "../helpers/shallow-component";
 import type { DocumentDiffCommentDraft } from "@/lib/document-diff-client";
 import {
   UPLOAD_A,
@@ -284,6 +285,7 @@ import { FindingDecisionActions } from "@/components/finding-decision-actions";
 import { DocumentDiffReview } from "@/components/document-diff-review";
 import { ProseInput } from "@/components/prose-input";
 import { ComposerSendButton } from "@/components/chat-composer";
+import { RuntimeSelect } from "@/components/runtime-select";
 import {
   DocumentDiffReviewView,
   type DocumentDiffReviewSubmitter,
@@ -325,10 +327,30 @@ function search(node: ReactNode, type: object): Props | undefined {
     if (!isValidElement(child)) continue;
     const element = child as ReactElement<Props>;
     if (element.type === type) return element.props;
-    const nested = search(element.props.render, type) ?? search(element.props.children, type);
+    const nested = search(element.props.render, type) ?? search(childrenOf(element), type);
     if (nested) return nested;
   }
   return undefined;
+}
+
+interface Hint {
+  hint: string;
+  role?: string;
+  testId?: string;
+  focusLabel?: string;
+}
+
+/** Every reason the tree's controls show in their tooltips. */
+function hints(node: ReactNode): Hint[] {
+  return Children.toArray(node).flatMap((child) => {
+    if (!isValidElement<Props & Partial<Hint>>(child)) return [];
+    const { hint } = child.props;
+    return [
+      ...(hint ? [{ ...child.props, hint }] : []),
+      ...hints(child.props.render),
+      ...hints(childrenOf(child)),
+    ];
+  });
 }
 
 function findByTestId(node: ReactNode, testId: string): Props {
@@ -339,7 +361,7 @@ function findByTestId(node: ReactNode, testId: string): Props {
     // A CommentBar renders its host action from the `action` prop.
     const action = element.props.action;
     if (action?.["data-testid"] === testId) return action;
-    for (const nested of [element.props.render, element.props.children]) {
+    for (const nested of [element.props.render, childrenOf(element)]) {
       try {
         return findByTestId(nested, testId);
       } catch {
@@ -912,7 +934,7 @@ describe("quick create on a project whose connection is not ready", () => {
       if (!isValidElement<Props>(child)) return [];
       return child.type === Button
         ? [child.props]
-        : [...buttons(child.props.render), ...buttons(child.props.children)];
+        : [...buttons(child.props.render), ...buttons(childrenOf(child))];
     });
   const offered = (tree: ReactNode) =>
     (["code", "answer", "collab", "manager"] as const).filter((type) => {
@@ -924,13 +946,18 @@ describe("quick create on a project whose connection is not ready", () => {
       }
     });
   const deliverableKey = "unc.quickCreateDraft.project.deliverable";
-  const reason = (tree: ReactNode) => findByTestId(tree, "quick-create-code-blocked").children;
+  /** Where the form says why Code is blocked, and what it says. */
+  const reason = (tree: ReactNode) =>
+    hints(tree).map(({ hint, testId, focusLabel }) => ({ hint, testId, focusLabel }));
+  const blockedOn = (focusLabel: string) => [
+    { hint: NO_CREDENTIAL_MESSAGE, testId: "quick-create-code-blocked", focusLabel },
+  ];
 
   it("hides Code and Manager, selects Other for a saved Code, and keeps the saved Type", async () => {
     const tree = form(false);
     expect(offered(tree)).toEqual(["answer"]);
     expect(toggle(tree).value).toEqual(["answer"]);
-    expect(reason(tree)).toBe(NO_CREDENTIAL_MESSAGE);
+    expect(reason(tree)).toEqual(blockedOn("Type"));
     (find(tree, Button) as Props).onClick?.({});
     await flushMicrotasks();
     expect(mocks.toastError).not.toHaveBeenCalled();
@@ -940,16 +967,16 @@ describe("quick create on a project whose connection is not ready", () => {
     expect(mocks.clearDraft).not.toHaveBeenCalledWith(deliverableKey);
   });
 
-  it("keeps the reason visible on a saved Other", () => {
+  it("keeps the reason on a saved Other", () => {
     const tree = form(false, "answer");
     expect(toggle(tree).value).toEqual(["answer"]);
-    expect(reason(tree)).toBe(NO_CREDENTIAL_MESSAGE);
+    expect(reason(tree)).toEqual(blockedOn("Type"));
   });
 
   it("offers and creates the Code task once the connection is ready", async () => {
     const tree = form(true);
     expect(offered(tree)).toEqual(["code", "answer", "manager"]);
-    expect(() => findByTestId(tree, "quick-create-code-blocked")).toThrow();
+    expect(reason(tree)).toEqual([]);
     (find(tree, Button) as Props).onClick?.({});
     await flushMicrotasks();
     expect(mocks.toastError).not.toHaveBeenCalled();
@@ -969,7 +996,7 @@ describe("quick create on a project whose connection is not ready", () => {
       mocks.quickProjectRead = READING;
       mocks.mutateAsync.mockResolvedValue({ ok: true, id: "created", number: 7 });
       const tree = form(true);
-      expect(() => findByTestId(tree, "quick-create-code-blocked")).toThrow();
+      expect(reason(tree)).toEqual([]);
       expect(() => findByTestId(tree, "quick-create-project-error")).toThrow();
       const button = buttons(tree)[action === "Create" ? 0 : 1];
       expect(button?.disabled).toBe(false);
@@ -1178,7 +1205,7 @@ describe("quick create on a project whose connection is not ready", () => {
     expect(() => toggle(tree)).toThrow();
     expect(() => find(tree, Select)).toThrow();
     expect(findByTestId(tree, "quick-create-no-workflows")).toBeDefined();
-    expect(reason(tree)).toBe(NO_CREDENTIAL_MESSAGE);
+    expect(reason(tree)).toEqual(blockedOn("Create"));
   });
 });
 
@@ -1331,13 +1358,19 @@ describe("Manager quick-create failures", () => {
         ["", "", [], false, {}, "upload-draft"],
       );
       expect((find(tree, ComposerSendButton) as { disabled: boolean }).disabled).toBe(true);
+      // Both the runtime and Send say why; only Send announces it.
+      const reason =
+        "No runtime connected. Connect one in Settings → Runtimes to start a Manager task.";
+      expect(find(tree, RuntimeSelect)).toMatchObject({ connectedRuntimes: [], hint: reason });
+      expect(find(tree, RuntimeSelect)).not.toHaveProperty("hintRole");
+      expect(hints(tree).filter(({ role }) => role)).toMatchObject([
+        { hint: reason, testId: "project-manager-blocked", focusLabel: "Send message" },
+      ]);
       const input = find(tree, ProseInput) as { onSubmit: () => void };
       input.onSubmit();
       await flushMicrotasks();
       expect(mocks.mutateAsync).not.toHaveBeenCalled();
-      expect(mocks.toastError).toHaveBeenCalledExactlyOnceWith(
-        "No runtime connected. Connect one in Settings → Runtimes to start a Manager task.",
-      );
+      expect(mocks.toastError).toHaveBeenCalledExactlyOnceWith(reason);
       expect(mocks.drafts["unc.quickCreateDraft.project.manager"]).toBe(brief);
     } finally {
       mocks.runtimeList = undefined;

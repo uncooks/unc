@@ -84,12 +84,15 @@ export function RuntimeSelect({
   disabled,
   asyncState,
   hint = null,
-  hintRole = "status",
+  hintRole,
   hintTestId,
 }: {
   /** Why the runtime cannot run the work, or what the work will wait for. */
   hint?: string | null;
-  /** `alert` when the runtime cannot run the work. */
+  /**
+   * `alert` when the runtime cannot run the work, `status` when the work waits.
+   * Left out when another control of the form announces the same reason.
+   */
   hintRole?: "status" | "alert";
   hintTestId?: string;
   disabled?: boolean;
