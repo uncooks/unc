@@ -89,7 +89,8 @@ export async function pinnedAction<T>(
     if (admission.observedFailure) await clearExternalFailureCause(db, admission);
     return result;
   } catch (error) {
-    if (archive && error instanceof UnsentDispatchContentionError) throw error;
+    // Nothing was sent, so there is no observation to arbitrate: the caller waits and retries.
+    if (error instanceof UnsentDispatchContentionError) throw error;
     if (error instanceof PinnedGoalOwnerRefusal) {
       // Only the socket's promotion winner can certify a possible send as
       // unsent. The caller may retire its own unpromoted reservation.
