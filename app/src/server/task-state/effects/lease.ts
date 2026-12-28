@@ -36,6 +36,7 @@ import {
 import type { AppDb } from "@/server/db/client";
 import { agents, tasks, runtimes, taskEffects, taskStates } from "@/server/db/schema";
 import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
+import { contentionDelayMs } from "./lock-contention";
 import { armProviderMergeRepair } from "@/server/scheduler/due-work-producers";
 import { retryAfterFailure } from "@/server/retry-policy";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
@@ -986,9 +987,7 @@ export async function deferEffectForContention(
     parkUnsent: false,
     contention: {
       rearm: {
-        availableAt: new Date(
-          now.getTime() + 1000 + Math.floor((options.random ?? Math.random)() * 4000),
-        ),
+        availableAt: new Date(now.getTime() + contentionDelayMs(options.random)),
         changes: options.changes,
         predicate: options.predicate,
       },

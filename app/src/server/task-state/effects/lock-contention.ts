@@ -5,6 +5,11 @@ import { LOCK_TIMEOUT_CONTENTION_RETRY, retryWhileBusy } from "@/server/db/retry
 import { RowLockBusyError } from "@/server/db/row-lock-busy";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 
+/** A busy lock is tried again after 1 to 5 s, spread so that waiters do not return together. */
+export function contentionDelayMs(random: () => number = Math.random): number {
+  return 1000 + Math.floor(random() * 4000);
+}
+
 export interface SendWitness {
   sendStarted: boolean;
 }

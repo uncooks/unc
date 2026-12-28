@@ -905,7 +905,7 @@ async function lockRuntimeStartDispatchOwners(
   assertBoundCredentials: () => Promise<void>;
 }> {
   return withLockSite("runtime start dispatch owners", async () => {
-    if (input.attempt.firstStart) await limitLockWaits(tx);
+    await limitLockWaits(tx);
     const [scope] = await tx
       .select({
         projectId: tasks.projectId,
@@ -930,12 +930,12 @@ async function lockRuntimeStartDispatchOwners(
       async () => {
         await input.authority.assertHeld(tx);
       },
-      route || (input.attempt.firstStart && credentials.length)
-        ? credentials.map((c) => c.anchor.projectId)
-        : undefined,
-      expiries.length === 1 && expiries[0]?.remote?.witness.anchor.kind === "pat"
-        ? { batchSpawnCredentialLocks: true }
-        : undefined,
+      {
+        ...(expiries.length === 1 && expiries[0]?.remote?.witness.anchor.kind === "pat"
+          ? { batchSpawnCredentialLocks: true }
+          : {}),
+        ...(route ? { forgeRoute: true } : {}),
+      },
     );
     const verifyRoute = route && (await lockForgeStart(tx, input.attempt.taskId, route));
     if (route && !verifyRoute) throw new ForgeStartDenied();
@@ -1155,13 +1155,16 @@ async function lockRuntimeStartDispatchOwners(
         input.launch.linkedRepoOwners,
         requireCurrentLinkedSlug,
       );
-      if (input.attempt.firstStart && (route || task.integrationProvenance?.forgeStart)) {
-        if (!verifyRoute?.(task)) throw new ForgeStartDenied();
-        await checkRetainedAccess(
-          tx,
-          credentials.map((c) => c.anchor),
-        );
-      }
+      if (
+        input.attempt.firstStart &&
+        (route || task.integrationProvenance?.forgeStart) &&
+        !verifyRoute?.(task)
+      )
+        throw new ForgeStartDenied();
+      await checkRetainedAccess(
+        tx,
+        credentials.map((c) => c.anchor),
+      );
     };
     const committedLaunch = input.attempt.effectiveLaunch;
     if (committedLaunch !== undefined) {

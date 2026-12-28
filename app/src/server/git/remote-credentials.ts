@@ -650,26 +650,29 @@ export async function renewExecutionFetchCredential(
 }
 
 /**
- * @public Start before any account SHARE or runtime row lock. Acquire the session gate before keys.
- * With `projectIds`, hold shared coverage of only those projects instead of the whole account.
+ * @public For starts and forks, before any account SHARE or runtime row lock. Acquire the
+ * session gate before keys. Hold shared coverage of only the projects whose credentials the
+ * start carries. A forge route is checked against the account's coverage without any credential.
  */
 export async function lockExecutionCredentialCoverage(
   tx: Tx,
   accountId: string,
-  credentials: readonly { anchor: { accountId: string } }[],
+  credentials: readonly { anchor: { accountId: string; projectId: string } }[],
   assertSessionGate: () => Promise<void>,
-  projectIds?: readonly string[],
-  options?: { batchSpawnCredentialLocks?: true },
+  options?: { batchSpawnCredentialLocks?: true; forgeRoute?: true },
 ) {
   if (credentials.some(({ anchor }) => anchor.accountId !== accountId))
     throw new CoverageChangedError();
-  if (projectIds)
-    return lockProjectCoverage(tx, accountId, projectIds, {
-      ...options,
-      sessionGate: assertSessionGate,
-    });
-  if (credentials.length)
-    return lockRemoteCoverage(tx, accountId, { ...options, sessionGate: assertSessionGate });
+  if (credentials.length || options?.forgeRoute)
+    return lockProjectCoverage(
+      tx,
+      accountId,
+      credentials.map(({ anchor }) => anchor.projectId),
+      {
+        batchSpawnCredentialLocks: options?.batchSpawnCredentialLocks,
+        sessionGate: assertSessionGate,
+      },
+    );
   await assertSessionGate();
   return null;
 }

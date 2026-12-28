@@ -1153,7 +1153,7 @@ export async function mcpForkAgent(
         forks.push({
           agent_id: wireName,
           status: "waiting",
-          error: "waiting for agent data removal",
+          error: "waiting for agent data removal or for a busy account; it starts on its own",
         });
         continue;
       }

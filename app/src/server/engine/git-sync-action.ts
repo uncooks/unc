@@ -28,9 +28,9 @@ import {
 } from "@/server/git/task-repository";
 import {
   assertExecutionCredentialFences,
-  lockExecutionCredentialCoverage,
   prepareExecutionFetchCredential,
 } from "@/server/git/remote-credentials";
+import { lockRemoteCoverage } from "@/server/git/remote-connection";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import {
   GitProviderError,
@@ -433,9 +433,13 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
         entitySources: ["tasks", "agents", "task_effects", "pending_agent_inputs"],
         signals: [{ tag: "taskChanged" }],
         beforeTaskLock: async (tx) => {
-          await lockExecutionCredentialCoverage(tx, project.accountId, credentials, async () => {
+          const sessionGate = async () => {
             await target.runtime.authority.assertHeld(tx);
-          });
+          };
+          if (credentials.some(({ anchor }) => anchor.accountId !== project.accountId))
+            throw new CoverageChangedError();
+          if (credentials.length) await lockRemoteCoverage(tx, project.accountId, { sessionGate });
+          else await sessionGate();
           if (!(await lockRuntimeReachabilityForProject(tx, target.runtime.runtimeId, project.id)))
             throw conflict();
           if (!(await lockProjectRow(tx, project.id, "share"))) throw conflict();

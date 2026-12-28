@@ -1,5 +1,6 @@
 import {
   assertSpawnRepositoryCredentials,
+  spawnCredentialAccounts,
   spawnRepoExpiry,
 } from "@/server/engine/spawn-repository-credentials";
 import {
@@ -221,102 +222,98 @@ describePostgres("spawn credential reissue CAS", () => {
       }
     },
   );
-  it.each([
-    ["wake", "repository replaced"],
-    ["first start", "repository replaced"],
-    ["first start", "credential disabled"],
-    ["first start", "project grant removed"],
-  ] as const)("holds the credential of a %s through dispatch: %s", async (launch, change) => {
-    const s = await scaffoldVerifiedGitTask(seed.db, {
-      coordinatorState: "unknown",
-      withWorker: false,
-    });
-    const [task] = await seed.db.select().from(tasks).where(eq(tasks.id, s.taskId));
-    const [agent] = await seed.db.select().from(agents).where(eq(agents.id, s.coordinator.id));
-    if (!task || !agent?.executionRepo || !task.remoteId) throw new Error("Missing Git fixture");
-    const remoteId = task.remoteId;
-    const repository = await readTaskRepositoryIdentity(seed.db, task);
-    const credential = await prepareExecutionFetchCredential(seed.db, repository);
-    const { integrationId } = credential.anchor;
-    if (!integrationId) throw new Error("Missing credential integration");
-    const expiry = spawnRepoExpiry({
-      repoUrl: repository.repoUrl,
-      verifiedOwner: repository.verifiedOwner,
-      gitToken: credential.envelope,
-      authScheme: credential.authScheme,
-      expiresAt: credential.expiresAt,
-      worktree: { type: "Detached", parentBranch: repository.baseBranch },
-      remoteCredential: credential.witness,
-    });
-    const verify = async (tx: Parameters<Parameters<AppDb["transaction"]>[0]>[0]) => {
-      await lockExecutionCredentialCoverage(
-        tx,
-        s.accountId,
-        [credential],
-        () => Promise.resolve(),
-        // Only a first start narrows its locks to the credential's project.
-        launch === "first start" ? [task.projectId] : undefined,
-        { batchSpawnCredentialLocks: true },
-      );
-      await assertSpawnRepositoryCredentials(tx, task, agent.executionRepo, [expiry]);
-    };
-    const [saved] = await seed.db
-      .select()
-      .from(accountIntegrations)
-      .where(eq(accountIntegrations.id, integrationId));
-    if (!saved) throw new Error("Missing credential row");
-    const apply = async (db: AppDb) => {
-      if (change === "project grant removed")
-        return void (await setGitPatAccess(db, {
-          accountId: s.accountId,
-          actorUserId: s.userId,
-          integrationId,
-          lifecycleRevision: saved.lifecycleRevision,
-          accessRevision: saved.accessRevision,
-          access: { mode: "selected_projects", projectIds: [] },
-        }));
-      await db.transaction(async (tx) => {
-        if (change === "credential disabled") {
-          await lockAccountDeletionAuthority(tx, s.accountId);
-          await lockGitCoverageChange(tx, s.accountId);
-          await tx
-            .update(accountIntegrations)
-            .set({ disabledAt: new Date(), disabledReason: "revoked" })
-            .where(eq(accountIntegrations.id, integrationId));
-          return;
-        }
-        // Every production writer of a repository pin owns its project first.
-        await tx
-          .select({ id: projects.id })
-          .from(projects)
-          .where(eq(projects.id, task.projectId))
-          .for("no key update");
-        await tx
-          .update(projectGitRemotes)
-          .set({ forgeRepoId: "456" })
-          .where(eq(projectGitRemotes.id, remoteId));
+  it.each(["repository replaced", "credential disabled", "project grant removed"] as const)(
+    "holds the credential of a start through dispatch: %s",
+    async (change) => {
+      const s = await scaffoldVerifiedGitTask(seed.db, {
+        coordinatorState: "unknown",
+        withWorker: false,
       });
-    };
-    const entered = barrier(),
-      hold = barrier();
-    const dispatch = first.db.transaction(async (tx) => {
-      await verify(tx);
-      entered.release();
-      await hold.wait;
-    });
-    await Promise.race([entered.wait, dispatch]);
-    const waiting = apply(second.db);
-    try {
-      expect(await env.waitUntilBlocked(second, { operation: waiting })).toContain(first.pid);
-    } finally {
-      hold.release();
-    }
-    await dispatch;
-    await waiting;
-    await expect(seed.db.transaction(verify)).rejects.toThrow(
-      change === "repository replaced" ? ExecutionRepoUnavailableError : CoverageChangedError,
-    );
-  });
+      const [task] = await seed.db.select().from(tasks).where(eq(tasks.id, s.taskId));
+      const [agent] = await seed.db.select().from(agents).where(eq(agents.id, s.coordinator.id));
+      if (!task || !agent?.executionRepo || !task.remoteId) throw new Error("Missing Git fixture");
+      const remoteId = task.remoteId;
+      const repository = await readTaskRepositoryIdentity(seed.db, task);
+      const credential = await prepareExecutionFetchCredential(seed.db, repository);
+      const { integrationId } = credential.anchor;
+      if (!integrationId) throw new Error("Missing credential integration");
+      const expiry = spawnRepoExpiry({
+        repoUrl: repository.repoUrl,
+        verifiedOwner: repository.verifiedOwner,
+        gitToken: credential.envelope,
+        authScheme: credential.authScheme,
+        expiresAt: credential.expiresAt,
+        worktree: { type: "Detached", parentBranch: repository.baseBranch },
+        remoteCredential: credential.witness,
+      });
+      const verify = async (tx: Parameters<Parameters<AppDb["transaction"]>[0]>[0]) => {
+        await lockExecutionCredentialCoverage(
+          tx,
+          s.accountId,
+          spawnCredentialAccounts([expiry]),
+          () => Promise.resolve(),
+          { batchSpawnCredentialLocks: true },
+        );
+        await assertSpawnRepositoryCredentials(tx, task, agent.executionRepo, [expiry]);
+      };
+      const [saved] = await seed.db
+        .select()
+        .from(accountIntegrations)
+        .where(eq(accountIntegrations.id, integrationId));
+      if (!saved) throw new Error("Missing credential row");
+      const apply = async (db: AppDb) => {
+        if (change === "project grant removed")
+          return void (await setGitPatAccess(db, {
+            accountId: s.accountId,
+            actorUserId: s.userId,
+            integrationId,
+            lifecycleRevision: saved.lifecycleRevision,
+            accessRevision: saved.accessRevision,
+            access: { mode: "selected_projects", projectIds: [] },
+          }));
+        await db.transaction(async (tx) => {
+          if (change === "credential disabled") {
+            await lockAccountDeletionAuthority(tx, s.accountId);
+            await lockGitCoverageChange(tx, s.accountId);
+            await tx
+              .update(accountIntegrations)
+              .set({ disabledAt: new Date(), disabledReason: "revoked" })
+              .where(eq(accountIntegrations.id, integrationId));
+            return;
+          }
+          // Every production writer of a repository pin owns its project first.
+          await tx
+            .select({ id: projects.id })
+            .from(projects)
+            .where(eq(projects.id, task.projectId))
+            .for("no key update");
+          await tx
+            .update(projectGitRemotes)
+            .set({ forgeRepoId: "456" })
+            .where(eq(projectGitRemotes.id, remoteId));
+        });
+      };
+      const entered = barrier(),
+        hold = barrier();
+      const dispatch = first.db.transaction(async (tx) => {
+        await verify(tx);
+        entered.release();
+        await hold.wait;
+      });
+      await Promise.race([entered.wait, dispatch]);
+      const waiting = apply(second.db);
+      try {
+        expect(await env.waitUntilBlocked(second, { operation: waiting })).toContain(first.pid);
+      } finally {
+        hold.release();
+      }
+      await dispatch;
+      await waiting;
+      await expect(seed.db.transaction(verify)).rejects.toThrow(
+        change === "repository replaced" ? ExecutionRepoUnavailableError : CoverageChangedError,
+      );
+    },
+  );
 
   it.each(["same owner", "replaced owner"] as const)(
     "rechecks the frozen checkout after closed PR follow-up preflight: %s",

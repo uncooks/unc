@@ -1576,7 +1576,6 @@ describePostgres("SSH final permission against repository replacement and signed
       }),
     ]);
     const args = permissionArgs(f, push.pushId);
-    const ackGate = makeGate();
     const replyGate = gateBeforeCommit(request);
     atPermissionBoundary = (boundary) => physicalBoundary(boundary, replyGate.db, true);
 
@@ -1599,23 +1598,13 @@ describePostgres("SSH final permission against repository replacement and signed
         },
       ]);
 
-      if (refresh) ackGate.release();
-      else refresh = publishRule(f); // With no row, reservation itself must refuse.
-      const denied = await settleWithoutLockWait(
-        writer,
-        refresh.then(
-          () => {
-            throw new Error("Publisher committed before the socket transaction released");
-          },
-          (error: Error) => pgErrorInfo(error),
-        ),
-      );
-      expect(denied.code).toBe("55P03");
+      // The branch has no rule row yet, and its reservation still waits for the send.
+      refresh = publishRule(f);
+      expect(await env.waitUntilBlocked(writer, { operation: refresh })).toContain(request.pid);
       expect(await readRule(f)).toBe(undefined);
       replyGate.release();
       await allow;
-      atRuleAck = undefined;
-      await expect(publishRule(f)).resolves.toBe(true);
+      expect(await refresh).toBe(true);
       expect(await readRule(f)).toBe(true);
 
       const readLease = async () => {
@@ -1647,7 +1636,6 @@ describePostgres("SSH final permission against repository replacement and signed
       expect(settled).toMatchObject({ state: "succeeded", head_sha: landedHeadSha });
       expect(await readLease()).toBe(newerHeadSha);
     } finally {
-      ackGate.release();
       replyGate.release();
       await Promise.allSettled([allow, refresh]);
     }
@@ -1679,19 +1667,22 @@ describePostgres("SSH final permission against repository replacement and signed
 
   it("settles a certified-unsent SSH start under publisher contention for a current checkout", async () => {
     const f = await sshFixture();
+    await seedRule(f, "false");
     const push = await admit(f);
     const held = makeGate();
-    // This is the project's lock mode in both reservation and settlement.
-    // Hold only that lock so contention cannot come from credential or runtime rows.
+    // The row lock of a rule reservation and of its settlement. Hold only that
+    // lock so contention cannot come from credential or runtime rows.
     const holding = writer.db.transaction(async (tx) => {
-      await tx.execute(sql`SELECT id FROM projects WHERE id = ${f.projectId} FOR SHARE`);
+      await tx.execute(
+        sql`SELECT 1 FROM project_branch_rules WHERE remote_id = ${f.remote.id} FOR NO KEY UPDATE`,
+      );
       held.arrive();
       await held.released;
     });
     let driving: ReturnType<typeof drive> | undefined;
     let effects: ReturnType<typeof runOwnerEffects> | undefined;
     try {
-      await awaitGateBeforeSettle(held, holding, "publisher's project SHARE");
+      await awaitGateBeforeSettle(held, holding, "publisher's rule row");
       atStartBoundary = async (args) => {
         try {
           await physicalBoundary(args, seed.db, false);
