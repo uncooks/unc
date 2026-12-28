@@ -68,9 +68,13 @@ describePostgres("CI outcome handoff commits", () => {
     writer = await env.session("writer");
     reader = await env.session("reader");
   }, 180_000);
-  afterEach(() => {
+  afterEach(async () => {
     vi.restoreAllMocks();
     setFileStorageForTests("local", null);
+    // One lane pass takes at most four rows of the whole database. Rows left
+    // due here would compete with those of the next test.
+    await seeder.db.update(forgeCiHeadStates).set({ dueAt: null });
+    await seeder.db.update(integrationInboxDeliveries).set({ dueAt: null });
   });
   afterAll(async () => {
     await env.destroy();
