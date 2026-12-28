@@ -1,4 +1,4 @@
-import { ciHintSchema, proofOwners, livePhaseSql } from "./ci-gitlab";
+import { ciHintSchema, pipelineKindSchema, proofOwners, livePhaseSql } from "./ci-gitlab";
 import { recoverRow, restarting } from "@/server/git/forge-recovery";
 import { tagAccess, tagStageSchema, tagStages, type TagStage } from "./tag-stage";
 import { CHANGE, lockTagRepository, atBirth } from "./tag-owner";
@@ -87,7 +87,7 @@ const frozenSchema = z.strictObject({
       // A source flag alone carries no target identity.
       terminalMrPipeline: z.literal(true).optional(),
       gitlabMr: gitlabMrSchema.optional(),
-      tagPipeline: z.literal(true).optional(),
+      pipelineKind: pipelineKindSchema.optional(),
       recipients: z.array(
         z.strictObject({
           taskId: z.string(),
@@ -133,7 +133,7 @@ interface RepositoryFactInput {
   reservation?: {
     pipelineId?: string;
     gitlabMr?: GitlabMr;
-    tagPipeline?: boolean;
+    pipelineKind?: z.infer<typeof pipelineKindSchema>;
   } & ({ binding: string; phase: "reserve" | "consume" } | { phase: "admit" });
 }
 
@@ -262,7 +262,7 @@ export async function stageForgeRepositoryFact(
     if (m.terminalPipelineId && m.terminalPipelineId !== terminalPipelineId)
       throw Error("Signed pipeline changed");
     m.terminalPipelineId = terminalPipelineId;
-    if (copy.tagPipeline) m.tagPipeline = true;
+    m.pipelineKind ??= copy.pipelineKind;
     if (phase !== "reserve") {
       m.state = "admitted";
     } else {
@@ -285,7 +285,7 @@ export async function stageForgeRepositoryFact(
       state: phase === "admit" ? "admitted" : "reserved",
       copies: phase === "admit" ? [] : [machine.binding],
       gitlabMr: machine.gitlabMr,
-      ...(machine.tagPipeline && { tagPipeline: true as const }),
+      pipelineKind: machine.pipelineKind,
       recipients: await freezeRecipients(tx, target, payload, machine.pipelineId, machine.gitlabMr),
     };
   }
@@ -800,7 +800,7 @@ async function loopDemand(
   payload: z.infer<typeof forgePayloadSchema>,
 ) {
   const ci = payload.kind === "state" ? payload.ci : undefined;
-  if (!ci?.headSha || m.tagPipeline || m.gitlabMr || ci.mergeRequestIid) return null;
+  if (!ci?.headSha || m.pipelineKind === "tag" || m.gitlabMr || ci.mergeRequestIid) return null;
   // A later batch of the same fact settles it. Only that one adds demand.
   if (m.recipients.length > machineBatchSize) return null;
   const head = {

@@ -173,9 +173,11 @@ export const ciHintSchema = z.object({
   mrPipeline: z.boolean().optional(),
 });
 export type CiHint = z.infer<typeof ciHintSchema>;
+export const pipelineKindSchema = z.enum(["tag", "child"]);
 export type Hint = CiHint & {
   fact: string;
   id: string | null;
+  child: boolean;
   mrPipelineRequestId?: string;
 };
 export function hintPending(id: SQL) {
@@ -196,13 +198,18 @@ export async function signedHints(db: Db, h: Head): Promise<Hint[]> {
       ),
     );
   return rows.map(({ fact, machine }) => {
-    const { ciHint, terminalPipelineId } = z
-      .object({ ciHint: ciHintSchema, terminalPipelineId: z.string().optional() })
+    const { ciHint, terminalPipelineId, pipelineKind } = z
+      .object({
+        ciHint: ciHintSchema,
+        terminalPipelineId: z.string().optional(),
+        pipelineKind: pipelineKindSchema.optional(),
+      })
       .parse(machine);
     return {
       ...ciHint,
       fact,
       id: terminalPipelineId ?? null,
+      child: pipelineKind === "child",
       mrPipelineRequestId: ciHint.mrPipeline ? ciHint.requestId : undefined,
     };
   });

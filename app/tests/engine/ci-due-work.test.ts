@@ -400,6 +400,33 @@ describe.each(["github", "gitlab"] as const)("CI of a %s commit no live task own
     resetServerEnvCache();
   });
 
+  function failuresFor(f: Awaited<ReturnType<typeof ciLoopFixture>>) {
+    const now = new Date();
+    return externalFailureRouter.createCaller({
+      db,
+      session: {
+        session: {
+          id: "session",
+          userId: f.userId,
+          token: "token",
+          createdAt: now,
+          updatedAt: now,
+          expiresAt: new Date(now.getTime() + 86400000),
+          activeOrganizationId: f.accountId,
+        },
+        user: {
+          id: f.userId,
+          name: "viewer",
+          email: "viewer@test.local",
+          emailVerified: true,
+          image: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      },
+    });
+  }
+
   it("makes one task with its log attached, and repeats add nothing", async () => {
     const f = await ciLoopFixture(db, provider);
     await f.hook();
@@ -539,30 +566,7 @@ describe.each(["github", "gitlab"] as const)("CI of a %s commit no live task own
     await f.hook();
     await f.read();
     expect(await f.head()).toMatchObject({ retryLastError: "external_cause_blocked", dueAt: null });
-    const now = new Date();
-    const failures = externalFailureRouter.createCaller({
-      db,
-      session: {
-        session: {
-          id: "session",
-          userId: f.userId,
-          token: "token",
-          createdAt: now,
-          updatedAt: now,
-          expiresAt: new Date(now.getTime() + 86400000),
-          activeOrganizationId: f.accountId,
-        },
-        user: {
-          id: f.userId,
-          name: "viewer",
-          email: "viewer@test.local",
-          emailVerified: true,
-          image: null,
-          createdAt: now,
-          updatedAt: now,
-        },
-      },
-    });
+    const failures = failuresFor(f);
     const listed = (await failures.listForProject({ projectId: f.projectId })).failures;
     expect(listed).toHaveLength(1);
     // Waiting out a long outage does not lose the failure while its webhook is recent.
@@ -702,6 +706,47 @@ describe.each(["github", "gitlab"] as const)("CI of a %s commit no live task own
       await f.read();
       expect(checks).toHaveBeenCalledTimes(2);
     });
+
+    it.each(["its own read", "the read of another commit"])(
+      "finishes a late follow-up on Retry after an outage stopped %s",
+      async (stopped) => {
+        const f = await ciLoopFixture(db, provider);
+        checks.mockResolvedValueOnce(ciInventory(provider, [{ id: 300, conclusion: "success" }]));
+        await f.hook();
+        await f.read();
+        const passed = await f.head();
+        expect(passed.inventoryStatus).toBe("passed");
+        expect(passed.dueAt).not.toBeNull();
+        checks.mockRejectedValueOnce(new GitProviderError("denied", 403));
+        const other = "b".repeat(40);
+        if (stopped !== "its own read") {
+          await db
+            .update(forgeCiHeadStates)
+            .set({ dueAt: sql`clock_timestamp()+interval '1 hour'` });
+          await f.hook({ sha: other });
+          await f.drain("ci");
+          expect(await f.head(other)).toMatchObject({ retryLastError: "external_cause_blocked" });
+        }
+        await f.read();
+        expect(checks).toHaveBeenCalledTimes(2);
+        expect(await f.head()).toMatchObject({ retryLastError: "external_cause_blocked" });
+
+        await f.age("11 minutes");
+        const failures = failuresFor(f);
+        const { failures: listed } = await failures.listForProject({ projectId: f.projectId });
+        await failures.retry({ causeId: required(listed).id });
+        await f.drain("ci");
+        await f.route();
+        expect(await f.head()).toMatchObject({ inventoryStatus: "failed", retryLastError: null });
+        expect(checks.mock.calls.filter(([input]) => input.sha === head)).toHaveLength(
+          stopped === "its own read" ? 3 : 2,
+        );
+        const announced = (await f.events()).map(({ payload }) => payload);
+        expect(announced).toContainEqual(
+          expect.objectContaining({ headSha: head, outcome: "failed" }),
+        );
+      },
+    );
   } else {
     it("waits for the pipeline its hook names", async () => {
       const f = await ciLoopFixture(db, provider);
@@ -717,37 +762,45 @@ describe.each(["github", "gitlab"] as const)("CI of a %s commit no live task own
       expect(await f.created()).toEqual([]);
     });
 
-    it("announces the listed failure when the named pipeline never appears", async () => {
+    it("never announces another pipeline in place of the named one", async () => {
       const f = await ciLoopFixture(db, provider);
-      await f.hook({ id: 302 });
-      await f.read();
-      expect(await f.events()).toEqual([]);
-      expect((await f.head()).dueAt).not.toBeNull();
+      await f.hook({ id: 302, conclusion: "success" });
       await f.age("11 minutes");
-      await f.drain("ci");
-      await f.route();
-      const task = required(await f.created());
-      expect(await db.select().from(uploads).where(eq(uploads.taskId, task.id))).toHaveLength(1);
+      for (let reads = 0; reads < 3; reads++) {
+        await f.read();
+        await f.age("1 hour");
+      }
+      expect(checks).toHaveBeenCalledTimes(3);
+      expect(await f.events()).toEqual([]);
+      expect(await f.head()).toMatchObject({ generation: 0, observedBranches: ["main"] });
+    });
+
+    it("does not wait for a child pipeline, which GitLab never lists", async () => {
+      const f = await ciLoopFixture(db, provider);
+      await f.hook();
+      await f.hook({ id: 302, child: true });
       await f.read();
-      expect(await f.events()).toHaveLength(1);
+      await f.route();
+      expect(await f.created()).toHaveLength(1);
+      expect(await f.head()).toMatchObject({ inventoryStatus: "failed", dueAt: null });
     });
 
     it.each(["with", "without"])(
-      "ignores a tag on the commit, reserved %s its tag flag",
-      async (flag) => {
+      "ignores a tag on the commit, reserved %s its pipeline kind",
+      async (kind) => {
         const unflagged = new Proxy(db, {
           get(source, property, receiver): TestDb[keyof TestDb] {
             if (property !== "transaction")
               return Reflect.get(source, property, receiver) as TestDb[keyof TestDb];
             return async <T>(body: (tx: never) => Promise<T>): Promise<T> => {
               await source.execute(sql`UPDATE integration_inbox
-                SET access_target=access_target #- '{frozen,machine,tagPipeline}'
+                SET access_target=access_target #- '{frozen,machine,pipelineKind}'
                 WHERE access_target#>>'{frozen,machine,state}'='reserved'`);
               return source.transaction((tx) => body(tx as never));
             };
           },
         });
-        const f = await ciLoopFixture(flag === "with" ? db : unflagged, provider);
+        const f = await ciLoopFixture(kind === "with" ? db : unflagged, provider);
         await f.hook({ branch: "v1", tag: true });
         expect(await f.heads()).toEqual([]);
         await f.hook({ id: 302 });

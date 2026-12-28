@@ -49,7 +49,7 @@ import {
 } from "./contracts";
 import {
   gitlabCiRequest,
-  gitlabTagPipeline,
+  gitlabPipelineKind,
   normalizeCredentiallessForgeFacts,
 } from "./core-facts";
 import { normalizeGithub } from "./github/normalize";
@@ -668,8 +668,10 @@ async function stageFacts(
           pipelineId,
           gitlabMr:
             target.provider === "gitlab" ? gitlabCiRequest(input.event, input.payload) : undefined,
-          tagPipeline:
-            target.provider === "gitlab" && gitlabTagPipeline(input.event, input.payload),
+          pipelineKind:
+            target.provider === "gitlab"
+              ? gitlabPipelineKind(input.event, input.payload)
+              : undefined,
         },
         signedGitlabId: input.signedGitlabMessage ? input.deliveryId : undefined,
       })) === "admitted"

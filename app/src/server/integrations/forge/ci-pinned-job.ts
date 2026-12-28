@@ -67,7 +67,7 @@ import {
   type LoopCiReader,
   type PinnedOwner,
 } from "./ci-pinned-owners";
-import { loopFollowUpEnd, settledCiHead, terminalCiInventory } from "./ci-loop-heads";
+import { settledCiHead, terminalCiInventory } from "./ci-loop-heads";
 import { settlePinnedCi, type PinnedCiReceiptWriter } from "./ci-pinned-settle";
 import {
   CI_PENDING_STALL_MS,
@@ -100,6 +100,12 @@ const OWNED_SAFETY_READ_MS = 30_000;
 /** GitHub can list a new run after its hook. Reads of a covered commit no live
  * task owns wait at least this long, then as long as the demand is old. */
 const LOOP_FOLLOW_UP_MIN_MS = 30_000;
+/** The last such read falls within this time of the latest demand. */
+const LOOP_FOLLOW_UP_WINDOW_MS = 10 * 60_000;
+
+function loopFollowUpEnd(row: ForgeCiHeadState): number {
+  return row.updatedAt.getTime() + LOOP_FOLLOW_UP_WINDOW_MS;
+}
 
 /** When to read a covered commit again without a new webhook. */
 function safetyRead({ row, owners }: Claim, scheduled: boolean, now: Date): Date | null {
@@ -286,7 +292,7 @@ async function schedule(
   if (!row.dueAt && !row.claimToken && !blocked && !row.runtimeUnplaceableSince && !outstanding)
     return null;
   // A follow-up read can wait for a sleeping runtime longer than it is useful.
-  // A failure episode still finishes, so a Retry reaches the provider.
+  // One that failed is still finished.
   const lapsed =
     settledCiHead(row) && !row.retryFirstFailedAt && at.getTime() > loopFollowUpEnd(row);
   if (!liveWitness && (!loopWitness || lapsed)) {

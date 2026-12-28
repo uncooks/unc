@@ -156,6 +156,9 @@ export async function resumePinned(tx: AppDbOrTx, link: BlockedExternalWork) {
       retryAttempts: 0,
       eligibleCheckedAt: null,
       runtimeUnplaceableSince: null,
+      // An old verdict does not answer a Retry, so the claim must not take this
+      // read of an unowned commit for a late follow-up.
+      ...(owners.length ? {} : { coveredDemandRevision: null }),
     })
     .where(eq(heads.id, head.id));
   let blocked = false,

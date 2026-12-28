@@ -24,16 +24,6 @@ export function settledCiHead(
   );
 }
 
-/**
- * A provider can list a run after its webhook. Reads for create loops allow for
- * that until this long after the latest demand.
- */
-const LOOP_FOLLOW_UP_WINDOW_MS = 10 * 60_000;
-
-export function loopFollowUpEnd(row: Pick<Head, "updatedAt">): number {
-  return row.updatedAt.getTime() + LOOP_FOLLOW_UP_WINDOW_MS;
-}
-
 /** {@link settledCiHead} for the row aliased `h`. */
 export function settledCiHeadSql(h: SQL) {
   return sql<boolean>`((${h}.covered_demand_revision=${h}.demand_revision
