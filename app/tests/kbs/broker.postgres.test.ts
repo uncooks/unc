@@ -937,8 +937,8 @@ describePostgres("retirement producer fences", () => {
           // Pause after the advisory check, before either producer owner lock.
           // Coverage locks the account before the key fence, so retirement
           // cannot get to tx1 while the producer holds it.
-          const lock = remoteCoverage.lockRemoteCoverage;
-          vi.spyOn(remoteCoverage, "lockRemoteCoverage").mockImplementation(async (...args) => {
+          const lock = remoteCoverage.lockProjectCoverage;
+          vi.spyOn(remoteCoverage, "lockProjectCoverage").mockImplementation(async (...args) => {
             if (args[1] === f.accountId) {
               expect(brokerKey).toHaveBeenCalledWith(f.accountId);
               locked.release();
