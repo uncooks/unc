@@ -138,7 +138,7 @@ export async function collectCiInventory(
   retry?: () => never;
 }> {
   const partial: { retry?: () => never; limited: boolean } = { limited: false };
-  const hints = await signedHints(db, row);
+  const hints = await signedHints(db, row, true);
   const byMr = new Map<number, InventoryRead>();
   function inventoryCall<T>(
     run: () => Promise<T>,

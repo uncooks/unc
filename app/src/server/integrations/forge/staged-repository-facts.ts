@@ -44,7 +44,10 @@ import type { Tx } from "@/server/task-state/tx";
 import { lockForgeRemoteTargets, readForgeRemote } from "./remote-authority";
 import { forgePayloadSchema, type ForgeCoreStatePayload } from "./contracts";
 import type { NormalizedOccurrence } from "../routing/registry";
-import { FORGE_STAGED_FACT_CONNECTION_KEY } from "./staged-fact-namespace";
+import {
+  FORGE_STAGED_FACT_CONNECTION_KEY,
+  FORGE_STAGED_FACT_RETAINED_MS,
+} from "./staged-fact-namespace";
 
 const provenance = z.discriminatedUnion("kind", [
   z.strictObject({
@@ -112,7 +115,6 @@ const frozenSchema = z.strictObject({
     .nullable(),
 });
 
-const retainedMs = 24 * 60 * 60_000;
 type FrozenFact = z.infer<typeof frozenSchema>;
 type FactOccurrence = Pick<
   NormalizedOccurrence,
@@ -319,7 +321,10 @@ export async function stageForgeRepositoryFact(
 }
 
 async function completion(tx: Tx, kind: NonNullable<FrozenFact["completion"]>["kind"]) {
-  return { kind, retainThroughMs: (await dueWorkTime(tx)).getTime() + retainedMs };
+  return {
+    kind,
+    retainThroughMs: (await dueWorkTime(tx)).getTime() + FORGE_STAGED_FACT_RETAINED_MS,
+  };
 }
 
 /** @public Staged receiver integration; never used by the scalar state worker. */
@@ -699,13 +704,19 @@ async function freezeRecipients(
   for (const task of candidates.rows) {
     const sha = task.sha;
     if (typeof sha !== "string" || !/^[a-f0-9]{40}$/i.test(sha)) continue;
-    const { witness: owner } = await lockedCiOwners(tx, {
-      accountId: target.accountId,
-      taskId: task.id,
-      headSha: sha.toLowerCase(),
-      structuralOnly: true,
-      excludeClosed: true,
-    });
+    // Intake only records evidence, so a busy owner cannot refuse the delivery.
+    // recoverMachineFacts proves it again under the owner locks before arming work.
+    const { witness: owner } = await lockedCiOwners(
+      tx,
+      {
+        accountId: target.accountId,
+        taskId: task.id,
+        headSha: sha.toLowerCase(),
+        structuralOnly: true,
+        excludeClosed: true,
+      },
+      "status",
+    );
     if (!owner || owner.displaced || owner.pin.remoteId !== target.remoteId) continue;
     const corroborated = (r: { number: number; requestId: string }) =>
       !!(
