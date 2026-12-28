@@ -7,6 +7,7 @@ import {
   saveProof,
   devWitnesses,
   consumeHints,
+  queuedBranches,
   signedHints,
   updateEpisode,
   type MrProof,
@@ -33,6 +34,7 @@ import { lockProjectCoverage, finishRemoteFence } from "@/server/git/remote-conn
 import type { pinnedCiProvider } from "@/server/git/remote-credentials";
 import { publishProjectWebhookResult } from "@/server/git/webhook-ingest";
 import { armTaskDueWork } from "@/server/scheduler/due-work-producers";
+import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import type { DueWorkOutcome } from "@/server/scheduler/due-work";
 import { abandonBlob } from "@/server/storage/blobs";
@@ -49,6 +51,7 @@ import {
 import { applyRecoveredCiSettlements } from "./ci-apply";
 import { cancelledCiNames, formatCiUploadRefs, scopedGitlabFailures } from "./ci-diagnostics";
 import { ciOutcomeOccurrenceId, pinnedEpisodeStart } from "./ci-outcome-occurrence";
+import { admitCiVerdict, ciVerdictAnnounced, ciVerdictDestinations } from "./ci-loop-event";
 import { assertCiRead } from "./ci-pinned-fence";
 import type { Claim } from "./ci-pinned-job";
 import { ciArtifactSource, pinnedRequests } from "./ci-pinned-owners";
@@ -116,7 +119,10 @@ async function receipt(
   }
   // No webhook is required for a branch-filtered follow-up. Conflicting
   // witnesses must not select an arbitrary branch on a shared commit.
-  const branches = new Set(scope ? [] : row.observedBranches);
+  const branches = new Set(scope && !claim.loopReaders.length ? [] : row.observedBranches);
+  // A loop hears a verdict once, so a branch learned at a later handoff is too late.
+  if (claim.loopReaders.length)
+    for (const name of await queuedBranches(tx, row)) branches.add(name);
   for (const o of owners) {
     for (const name of [
       ...(!scope?.mr ? [o.pushBranch, ...o.branches.map((a) => a.refData.branch)] : []),
@@ -210,6 +216,7 @@ async function receipt(
     );
   if (stored.length !== 1 || !isDeepStrictEqual(stored[0]?.payload, payload))
     throw new Error("CI receipt missing or conflicting");
+  return payload;
 }
 
 type Pr = Claim["owners"][number]["prs"][number];
@@ -363,7 +370,9 @@ function gitlabScopes(
   }
   // Every exact read also samples common CI. A dev baseline can converge
   // before the first push-only participant arrives.
-  if ((common || prior.some((e) => !e.mr)) && !groups.has(0)) groups.set(0, []);
+  // A commit no live task owns has only its branch pipelines.
+  if ((common || prior.some((e) => !e.mr) || claim.loopReaders.length) && !groups.has(0))
+    groups.set(0, []);
   return [...groups]
     .filter(([mr]) => !mr || byMr.has(mr))
     .map(([mr, recipients]) => {
@@ -417,6 +426,8 @@ function gitlabScopes(
         prev,
         baseline,
         deliveryOwners,
+        /** Create loops hear a verdict once. A baseline was announced before its scope existed. */
+        loops: mr === 0 && !baseline && claim.loopReaders.length > 0,
         start,
         pending,
         verdict: {
@@ -511,6 +522,7 @@ export async function settlePinnedCi(
   write: PinnedCiReceiptWriter,
 ): Promise<{ next: DueWorkOutcome; covered: boolean }> {
   const { row, reader, owners, fence } = claim;
+  const loops = claim.loopReaders.find((o) => o.pin.remoteId === reader.remoteId)?.authority;
   const pendingAttempts = row.pendingAttempts.filter((link) =>
     owners.some((o) => isDeepStrictEqual(o.attempt?.link, link)),
   );
@@ -597,17 +609,18 @@ export async function settlePinnedCi(
       byMr
         .get(a.prNumber ?? 0)
         ?.excludedTagPipelineIds?.includes(String(readCiRun(a.refData)?.pipelineId));
-    // GitLab can announce a finished pipeline before it lists it. A fact that no task
-    // carries to this head only keeps a matching empty scope from settling.
-    const hints = (await signedHints(tx, row, true)).filter(
-      (h) =>
-        !h.unattached ||
-        candidates?.some(
-          (s) =>
-            !s.sample.items.length &&
-            (!h.mr || (h.mr === s.mr && h.requestId === s.verdict.requestId)),
-        ),
-    );
+    const hints = (await signedHints(tx, row, true)).filter((h) => {
+      if (!h.unattached) return true;
+      // The handoff can run after this settlement, too late to stop a loop's event.
+      if (h.queued && !h.mr && h.kind !== "tag" && claim.loopReaders.length) return true;
+      // GitLab can announce a finished pipeline before it lists it. A fact that no task
+      // carries to this head only keeps a matching empty scope from settling.
+      return candidates?.some(
+        (s) =>
+          !s.sample.items.length &&
+          (!h.mr || (h.mr === s.mr && h.requestId === s.verdict.requestId)),
+      );
+    });
     // A signed MR pipeline can advance the artifact clock before any provider read.
     // Both the progress fence and the terminal obligation require the same lane.
     function provesMrPipeline(
@@ -727,6 +740,8 @@ export async function settlePinnedCi(
     const remaining = hints.filter((hint) => {
       const { id, mr, mrPipelineRequestId } = hint;
       if (mr && displaced?.has(mr)) return false;
+      // No read can list a child pipeline, so a loop does not wait for one.
+      if (hint.kind === "child" && claim.loopReaders.length) return !terminal;
       if (
         mr &&
         hint.requestId &&
@@ -765,14 +780,19 @@ export async function settlePinnedCi(
     });
     // An equal predecessor watermark is not proof of the signed pipeline.
     for (const hint of remaining) {
-      if (hint.mr && read.status === "ok") held.add(hint.mr);
+      if (read.status !== "ok") break;
+      if (hint.mr) held.add(hint.mr);
+      // Another pipeline's verdict must not reach a loop under this one's branch.
+      else if (hint.id && terminal && claim.loopReaders.length) held.add(0);
     }
-    const deliveryScopes = candidates?.filter((s) => s.mr || s.recipients.length);
+    const deliveryScopes = candidates?.filter((s) => s.mr || s.recipients.length || s.loops);
     const single = deliveryScopes?.length === 1 ? deliveryScopes[0] : undefined;
     const diagnostics =
       !held.size &&
       (candidates
-        ? single?.terminal === "failed" && single.fresh && !!single.deliveryOwners.length
+        ? single?.terminal === "failed" &&
+          single.fresh &&
+          (single.loops || !!single.deliveryOwners.length)
         : newEpisode);
     return {
       held,
@@ -795,12 +815,15 @@ export async function settlePinnedCi(
     read.status === "ok" &&
     !displaced?.size &&
     outcome === "failed" &&
-    owners.length === 1 &&
+    (owners.length === 1 || !!loops) &&
     (row.provider === "gitlab" || newEpisode) &&
     (await settleResponse(db, async (tx) => {
       await lockProjectCoverage(tx, row.accountId, [reader.projectId]);
       const locked = await assertCiRead(tx, reader, fence);
-      return (await evaluate(tx, locked)).diagnostics;
+      const { diagnostics, candidates } = await evaluate(tx, locked);
+      if (!diagnostics || !loops) return diagnostics;
+      const { items } = candidates?.find((s) => s.loops)?.sample ?? read;
+      return !(await ciVerdictAnnounced(tx, loops, row.headSha, outcome, items));
     }));
   const logs = canPrepare
     ? await prepareFailureLogs(db, row, read, row.authority, reader.projectId, client)
@@ -808,6 +831,8 @@ export async function settlePinnedCi(
   try {
     const result = await settleResponse(db, async (tx) => {
       await lockProjectCoverage(tx, row.accountId, [reader.projectId]);
+      // Every destination of a loop event is locked before the head.
+      const discovery = loops && (await ciVerdictDestinations(tx, loops));
       const current = await assertCiRead(tx, reader, fence, undefined, undefined, true);
       const {
         held,
@@ -842,7 +867,7 @@ export async function settlePinnedCi(
       const scopes = candidates?.filter((s) => !held.has(s.mr));
       const lag = held.size > 0 && !scopes?.length;
       const common = scopes?.find((s) => !s.mr);
-      const branchScope = common?.recipients.length ? common : undefined;
+      const branchScope = common?.recipients.length || common?.loops ? common : undefined;
       const initial =
         gitlabBaseline(row, prior, proofs).initial &&
         !!scopes?.some((s) => s.terminal !== null || s.verdict.status === "empty");
@@ -863,7 +888,8 @@ export async function settlePinnedCi(
                 return [];
               return [{ taskId: o.taskId, attemptId: a.link.attemptId }];
             });
-        if (!s.recipients.length && !baselineAttempts.length && !(s.baseline && !s.mr)) return [];
+        if (!s.recipients.length && !baselineAttempts.length && !(s.baseline && !s.mr) && !s.loops)
+          return [];
         return [{ ...s, terminal: s.terminal, baselineAttempts }];
       });
       const changed = settlements
@@ -928,10 +954,28 @@ export async function settlePinnedCi(
           : emptyWebhookCoreResult();
       const settled = terminal && !lag && read.status === "ok";
       const scopedSettlement = !lag && !!scopes && changed;
+      let announced = false;
+      const announce = async (
+        payload: Awaited<ReturnType<typeof receipt>>,
+        verdict: CiSettledOutcome,
+        items: Inventory["items"],
+      ) => {
+        if (loops && discovery)
+          announced = await admitCiVerdict(
+            tx,
+            loops,
+            discovery,
+            payload,
+            row.headSha,
+            verdict,
+            items,
+            logs,
+          );
+      };
       if ((settled || scopedSettlement) && changed) {
         if (settlements) {
           for (const scope of settlements) {
-            await receipt(
+            const payload = await receipt(
               tx,
               { ...claim, owners: scope.recipients },
               scope.sample,
@@ -942,9 +986,14 @@ export async function settlePinnedCi(
               write,
               scope,
             );
+            if (scope.loops) await announce(payload, scope.terminal, scope.sample.items);
           }
         } else if (terminal && read.status === "ok")
-          await receipt(tx, claim, read, terminal, generation, newEpisode, logs, write);
+          await announce(
+            await receipt(tx, claim, read, terminal, generation, newEpisode, logs, write),
+            terminal,
+            read.items,
+          );
       }
       const gitlab = row.provider === "gitlab";
       const commonHeld = held.has(0);
@@ -1129,16 +1178,19 @@ export async function settlePinnedCi(
           inherit ? { ...row, pendingFingerprint: fingerprint } : row,
           fingerprint,
           row.terminalDemand || remaining.length ? CI_TERMINAL_DEBOUNCE_MS : CI_PENDING_SAFETY_MS,
-          current.owners.length > 0,
+          current.owners.length > 0 || !!loops,
         );
       } else if (status === "unknown") next = { retryable: "ci_inventory_unknown" };
-      for (const pin of new Map(owners.map((o) => [o.pin.remoteId, o.pin])).values())
+      for (const pin of new Map(
+        [...owners, ...claim.loopReaders].map((o) => [o.pin.remoteId, o.pin]),
+      ).values())
         await finishRemoteFence(tx, pin);
       if (!isCurrentCiRead(current.row, row, await dueWorkTime(tx))) throw new StaleCiRead();
       await current.publish?.();
-      return { publications, next, covered };
+      return { publications, next, covered, announced };
     });
     await publishProjectWebhookResult(db, result.publications);
+    if (result.announced) wakeDueWorkJobs(["staged-forge-inbox-delivery"]);
     return { next: result.next, covered: result.covered };
   } finally {
     for (const log of logs?.staged ?? []) await abandonBlob(db, log.blobId).catch(() => undefined);

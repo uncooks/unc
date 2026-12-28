@@ -1,6 +1,7 @@
 import { requestRuntimeReady } from "./request-fence";
 import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
 import { ASLEEP_RUNTIME_STATUSES } from "@/server/runtime/presence";
+import { loopWitnessSql, remoteOnHeadSql } from "./ci-loop-heads";
 import { factWitnessSql, participantWitnessSql } from "./ci-pinned-owners";
 import { sql, type SQL } from "drizzle-orm";
 import { effectiveDueAtSql } from "@/server/db/effective-due";
@@ -240,7 +241,7 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
     );
     const offline = lane === "ciWake" || lane === "ciLeaseWake";
     eligible = lane === "parked" ? sql`placeable` : offline ? sql`not (${awake})` : awake;
-    readers = sql`refs`;
+    readers = sql`coalesce(refs,loop_refs)`;
     if (offline)
       readers = sql`case when ${forgeCiHeadCheckedSql(now)} then
         case when ${readers} is not null then '[]' end else ${readers} end`;
@@ -318,9 +319,19 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
         and r.state='attached' and r.git_provider=h.provider and r.forge_repo_id=h.forge_repo_id and split_part(r.origin,'://',2)=h.host
       where ${participantWitnessSql(sql`h.head_sha`)}
       group by h.id
+    ), loops as materialized (
+      select h.id,json_agg(distinct jsonb_build_object('accountId',h.account_id,'projectId',r.project_id,'remoteId',r.id))::text loop_refs
+      from (select m.* from members m where not exists (select from witnesses w where w.id=m.id)) h
+      join lateral (select id,account_id,canvas_deletion_started_at from projects
+        where id>=h.project_id order by id limit 1) p
+        on p.id=h.project_id and p.account_id=h.account_id and p.canvas_deletion_started_at is null
+      join lateral (select * from project_git_remotes where project_id=p.id offset 0) r
+        on ${remoteOnHeadSql(sql`h`)}
+      where ${loopWitnessSql()}
+      group by h.id
     )
     select source,id,sort_key::text stamp,case when actionable then ${lane}::text end as action,case when runtime_unplaceable_since is not null and due_at is not null then null else ${readers} end as readers
-    from visible as forge_ci_head_states left join witnesses using(id) order by source,sort_key,id`;
+    from visible as forge_ci_head_states left join witnesses using(id) left join loops using(id) order by source,sort_key,id`;
   }
   return sql`${raw}
  select source,id,sort_key::text stamp,case when ${eligible} then ${lane}::text end as action,${lane === "facts" ? sql`case when ${eligible} then ${readers} end` : sql`null::text`} as readers from raw as ${table}
