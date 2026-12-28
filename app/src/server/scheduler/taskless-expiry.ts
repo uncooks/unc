@@ -18,12 +18,15 @@ const PAGES_PER_POLL = 5;
 
 export interface TasklessExpiryCandidate extends Record<
   string,
-  string | boolean | readonly string[] | undefined
+  string | number | boolean | readonly string[] | null | undefined
 > {
   /** SQL text, not a JS Date: cursor comparison preserves microseconds. */
   created: string;
   keys: readonly string[];
 }
+
+/** True: deleted. "retained": kept on purpose. "gone": already deleted elsewhere. False: could not be deleted now. */
+export type TasklessExpiryOutcome = boolean | "retained" | "gone";
 
 export interface TasklessExpiryGuards {
   now: SQL;
@@ -44,6 +47,9 @@ export interface TasklessExpiryEntry {
   /** Exactly the predicate of a time-leading index over rows kept on purpose: never expired
    * or warned about here. Only the oldest age is reported, on the claim span. */
   retained?: SQL;
+  /** Only the handler can tell a row kept on purpose from a stuck one, so the ages come from its
+   * outcomes. Leased rows are not inspected, and so not reported, until their lease ends. */
+  agedByHandler?: true;
   /** Smaller ordered pages keep dense, small expiry worklists on their index. */
   pageSize?: number;
   /** A single-column key gives dense heaps a bounded B-tree delete path. */
@@ -62,7 +68,7 @@ export interface TasklessExpiryEntry {
     tx: Tx,
     candidate: TasklessExpiryCandidate,
     guards: TasklessExpiryGuards,
-  ) => Promise<boolean>;
+  ) => Promise<TasklessExpiryOutcome>;
   planCases?: () => PlanCase[];
 }
 
@@ -76,6 +82,8 @@ interface Page {
   pages: number;
   stalled: boolean;
   checkedOverdue: boolean;
+  /** Ages from handler outcomes, reported once per poll. */
+  reported: { overdue?: true; retained?: true };
 }
 
 interface ExpiryItem {
@@ -118,6 +126,12 @@ function columnOrder(entry: TasklessExpiryEntry): SQL {
   return comma([entry.createdColumn, ...entry.keyColumns].map((column) => sql`${column}`));
 }
 
+/** Null until the row is past the overdue age. */
+function overdueAge(entry: TasklessExpiryEntry, now: SQL): SQL {
+  return sql`CASE WHEN ${entry.createdColumn} <= ${now} - ${OVERDUE_AGE}
+    THEN extract(epoch FROM (${now} - ${entry.createdColumn}))::double precision END`;
+}
+
 function probeSql(
   entry: TasklessExpiryEntry,
   now: SQL,
@@ -133,7 +147,7 @@ function probeSql(
           FROM ${entry.table} WHERE ${entry.createdColumn} <= ${now} - ${OVERDUE_AGE} AND (${rows})
           ORDER BY ${columnOrder(entry)} LIMIT 1)`;
   return sql`SELECT ${ready} AS ready,
-    ${oldestAge(entry.ownerFree)} AS overdue_seconds,
+    ${oldestAge(entry.agedByHandler ? undefined : entry.ownerFree)} AS overdue_seconds,
     ${oldestAge(entry.retained)} AS retained_seconds`;
 }
 
@@ -143,7 +157,9 @@ function keysProjection(keys: readonly SQL[]) {
 
 function candidatesSql(entry: TasklessExpiryEntry, now: SQL, after?: TasklessExpiryCandidate) {
   const keyColumns = entry.keyColumns.map((key) => sql`${key}`);
-  const projection = sql`${entry.createdColumn}::text AS created, ${keysProjection(keyColumns)}`;
+  const projection = sql`${entry.createdColumn}::text AS created, ${keysProjection(keyColumns)}${
+    entry.agedByHandler ? sql`, ${overdueAge(entry, now)} AS age_seconds` : sql``
+  }`;
   const page = sql`FROM ${entry.table} WHERE ${discoverable(entry, now)}${keyset(entry, after)}
     ORDER BY ${columnOrder(entry)} LIMIT ${pageSize(entry)}`;
   if (!entry.afterPagePredicate) return sql`SELECT ${projection} ${page}`;
@@ -212,7 +228,7 @@ async function expireVictim(
   entry: TasklessExpiryEntry,
   candidate: TasklessExpiryCandidate,
   now: SQL,
-): Promise<boolean> {
+): Promise<TasklessExpiryOutcome> {
   let locking: Promise<boolean> | undefined;
   const lockVictim = async () => {
     if ((await tx.execute(lockVictimSql(entry, now, candidate))).rows.length === 0) return false;
@@ -236,6 +252,32 @@ async function expireVictim(
   return (await guards.lock()) && guards.delete();
 }
 
+function reportOverdue(entry: TasklessExpiryEntry, oldestAgeSeconds: number) {
+  console.warn("taskless_expiry_overdue", { table: getTableName(entry.table), oldestAgeSeconds });
+}
+
+function reportRetained(entry: TasklessExpiryEntry, ageSeconds: number) {
+  trace
+    .getActiveSpan()
+    ?.setAttribute(`expiry.retained_age_seconds.${getTableName(entry.table)}`, ageSeconds);
+}
+
+/** Candidates arrive oldest first, so the first of each kind has the oldest inspected age. */
+function reportOutcome(
+  entry: TasklessExpiryEntry,
+  { reported }: Page,
+  ageSeconds: number,
+  outcome: TasklessExpiryOutcome,
+) {
+  if (outcome === "retained" && !reported.retained) {
+    reported.retained = true;
+    reportRetained(entry, ageSeconds);
+  } else if (outcome === false && !reported.overdue) {
+    reported.overdue = true;
+    reportOverdue(entry, ageSeconds);
+  }
+}
+
 async function expirePage(
   db: AppDb,
   { table, page, now }: ExpiryItem,
@@ -248,15 +290,22 @@ async function expirePage(
   try {
     if (needsVictimTransaction(table)) {
       const inspected = (
-        await db.execute<TasklessExpiryCandidate & { dependency_free?: boolean }>(
-          candidatesSql(table, clock, page.after),
-        )
+        await db.execute<
+          TasklessExpiryCandidate & { dependency_free?: boolean; age_seconds?: number | null }
+        >(candidatesSql(table, clock, page.after))
       ).rows;
       candidates = inspected;
       for (const candidate of inspected) {
         signal?.throwIfAborted();
         if (candidate.dependency_free === false) continue;
-        if (await db.transaction((tx) => expireVictim(tx, table, candidate, clock))) deleted++;
+        let outcome: TasklessExpiryOutcome = false;
+        try {
+          outcome = await db.transaction((tx) => expireVictim(tx, table, candidate, clock));
+        } finally {
+          if (candidate.age_seconds != null)
+            reportOutcome(table, page, candidate.age_seconds, outcome);
+        }
+        if (outcome === true) deleted++;
       }
     } else {
       // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Only locked, owner-free victims in an explicit expiry entry can be deleted.
@@ -339,6 +388,7 @@ function expiryPoll(tables: readonly TasklessExpiryEntry[]) {
         page.pages = 0;
         page.stalled = false;
         page.checkedOverdue = false;
+        page.reported = {};
       }
       resetOnClaim = false;
     }
@@ -349,7 +399,7 @@ function expiryPoll(tables: readonly TasklessExpiryEntry[]) {
       if (!table) continue;
       let page = pages.get(table);
       if (!page) {
-        page = { pages: 0, stalled: false, checkedOverdue: false };
+        page = { pages: 0, stalled: false, checkedOverdue: false, reported: {} };
         pages.set(table, page);
       }
       if (page.stalled) continue;
@@ -360,18 +410,8 @@ function expiryPoll(tables: readonly TasklessExpiryEntry[]) {
       }>(probeSql(table, expiryClock(now), page));
       signal?.throwIfAborted();
       const probe = rows[0];
-      if (probe?.overdue_seconds != null)
-        console.warn("taskless_expiry_overdue", {
-          table: getTableName(table.table),
-          oldestAgeSeconds: probe.overdue_seconds,
-        });
-      if (probe?.retained_seconds != null)
-        trace
-          .getActiveSpan()
-          ?.setAttribute(
-            `expiry.retained_age_seconds.${getTableName(table.table)}`,
-            probe.retained_seconds,
-          );
+      if (probe?.overdue_seconds != null) reportOverdue(table, probe.overdue_seconds);
+      if (probe?.retained_seconds != null) reportRetained(table, probe.retained_seconds);
       page.checkedOverdue = true;
       if (probe?.ready) {
         cursor = (index + 1) % tables.length;

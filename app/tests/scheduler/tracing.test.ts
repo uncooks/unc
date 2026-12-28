@@ -115,6 +115,64 @@ describe("scheduler tracing", () => {
     }
   });
 
+  it("reports CI head ages from handler outcomes once per scheduled poll", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const { accountId } = await scaffoldTask(db, { withWorker: false });
+      const now = new Date();
+      // Two pages. Heads 0 and 1 are the oldest; the rest are one hour younger.
+      await db.execute(sql`INSERT INTO forge_ci_head_states
+          (account_id, provider, host, forge_repo_id, head_sha, authority, project_ids, created_at)
+        SELECT ${accountId}, 'github', 'github.com', '1', n::text, '{}', '{}',
+          ${now}::timestamptz - CASE n WHEN 0 THEN interval '50 hours' WHEN 1 THEN interval '49 hours'
+            ELSE interval '48 hours' END
+        FROM generate_series(0, 501) n`);
+      let failing = false;
+      let inspected = 0;
+      const job = createTasklessExpiryJob(db, { includePlanCatalog: true }, () => {
+        if (failing) return Promise.reject(new Error("expiry failed"));
+        return Promise.resolve(inspected++ % 502 === 0 ? "retained" : false);
+      });
+      const runPage = async () => {
+        exporter.reset();
+        warn.mockClear();
+        await withSpan("test.expiry.page", {}, async () => {
+          const [item] = await job.claim(db, { limit: 1, now });
+          if (!item) throw new Error("missing CI head page");
+          await job.run(item, new AbortController().signal).catch(() => undefined);
+        });
+        const span = exporter.getFinishedSpans().find((s) => s.name === "test.expiry.page");
+        return {
+          retained: span?.attributes["expiry.retained_age_seconds.forge_ci_head_states"],
+          overdue: warn.mock.calls
+            .filter(([event]) => event === "taskless_expiry_overdue")
+            .map(([, detail]) => detail as object),
+        };
+      };
+      const overdue = (hours: number) => [
+        { table: "forge_ci_head_states", oldestAgeSeconds: hours * 3600 },
+      ];
+      const reported = { retained: 50 * 3600, overdue: overdue(49) };
+
+      job.onScheduledPoll?.();
+      expect(await runPage()).toEqual(reported);
+      expect(await runPage()).toEqual({ retained: undefined, overdue: [] });
+      expect(inspected).toBe(502);
+
+      job.onScheduledPoll?.();
+      expect(await runPage()).toEqual(reported);
+      expect(await runPage()).toEqual({ retained: undefined, overdue: [] });
+
+      failing = true;
+      job.onScheduledPoll?.();
+      expect(await runPage()).toEqual({ retained: undefined, overdue: overdue(50) });
+    } finally {
+      warn.mockRestore();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it.each([
     { name: "only retained rows", ordinary: 0 },
     { name: "a page of ordinary rows behind them", ordinary: 501 },

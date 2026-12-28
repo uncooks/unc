@@ -411,8 +411,8 @@ function headCandidateSql(head: Head, retention: boolean) {
       AND ${witnessSql(head.headSha, participant, retention)})`;
 }
 
-/** Status takes no locks: display and intake evidence, which a locking reader must prove again before it acts.
- * Mutations own account coverage and lock pins and tasks before the aggregate. */
+/** The status modes take no locks: display, intake and expiry evidence, which a locking reader must prove again
+ * before it acts. Mutations own account coverage and lock pins and tasks before the aggregate. */
 export async function lockedCiOwners(
   tx: Tx,
   scope:
@@ -425,14 +425,14 @@ export async function lockedCiOwners(
         structuralOnly?: true;
         excludeClosed?: true;
       },
-  mode: "reader" | "settle" | "retain" | "status" = "reader",
+  mode: "reader" | "settle" | "retain" | "status" | "retain-status" = "reader",
   excludingProjects: string[] = [],
 ) {
   const sha = scope.headSha;
-  const display = mode === "status";
+  const display = mode === "status" || mode === "retain-status";
+  const retain = mode === "retain" || mode === "retain-status";
   const retention =
-    "provider" in scope &&
-    (mode === "retain" || (mode === "settle" && scope.provider === "gitlab"));
+    "provider" in scope && (retain || (mode === "settle" && scope.provider === "gitlab"));
   const retentionIds: string[] = [];
   // A participating request can outlive its grant. It constrains union completeness,
   // not the set of requests the reader may send to the provider.
@@ -606,7 +606,7 @@ export async function lockedCiOwners(
         )
           participatingMrs.push({ mr: pr.prNumber, requestId: pr.refData.providerId });
       }
-    if (mode === "retain" && hints.length) liveWitness = true;
+    if (retain && hints.length) liveWitness = true;
     if (outsideDemand(task.projectId) && !task.codeTarget && !prs.length) continue;
     if (hints.length) liveWitness = true;
     const branchEvidence = evidence.filter((a) => a.type === "branch-pushed");

@@ -7,10 +7,11 @@
  * input.
  */
 import { eq, getTableName, sql, type SQL } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import {
   artifacts,
   forgeCiHeadStates,
+  integrationInbox,
   integrationInboxDeliveries,
   appRelations,
   pendingAgentInputs,
@@ -230,6 +231,92 @@ describePostgres("CI outcome handoff commits", () => {
     );
   });
 
+  /** One poll over this account's heads only; other cases leave old heads behind. */
+  async function expireHeads(session: PostgresSession, accountId: string, now: Date) {
+    const entry = TASKLESS_EXPIRY_TABLES.find(
+      (entry) => getTableName(entry.table) === "forge_ci_head_states",
+    );
+    if (!entry) throw new Error("CI expiry entry missing");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const { deleted } = await runTasklessExpiry(session.db, {
+        now,
+        tables: [{ ...entry, ownerFree: eq(forgeCiHeadStates.accountId, accountId) }],
+      });
+      return {
+        deleted,
+        overdueHours: warn.mock.calls
+          .filter(([event]) => event === "taskless_expiry_overdue")
+          .map(([, detail]) => (detail as { oldestAgeSeconds: number }).oldestAgeSeconds / 3600),
+      };
+    } finally {
+      warn.mockRestore();
+    }
+  }
+
+  it.each([
+    { name: "a head a live task uses", kept: true, stuck: false },
+    { name: "a head whose task another session holds", kept: true, stuck: false, busy: true },
+    { name: "a stuck head behind a kept one", kept: true, stuck: true },
+    { name: "only a stuck head", kept: false, stuck: true },
+  ])("expiry warns about stuck CI heads only: $name", async ({ kept, stuck, busy }) => {
+    const fixture = await seedPreparing();
+    const now = new Date();
+    const hoursAgo = (hours: number) => new Date(now.getTime() - hours * 3600_000);
+    const [head] = await seeder.db
+      .update(forgeCiHeadStates)
+      .set({ createdAt: hoursAgo(48) })
+      .where(eq(forgeCiHeadStates.accountId, fixture.accountId))
+      .returning();
+    if (!head) throw new Error("CI head missing");
+    if (stuck) {
+      // No task uses this commit, but a pinned delivery for the head has not settled.
+      const ownerless = crypto.randomUUID();
+      await seeder.db.insert(forgeCiHeadStates).values({
+        ...head,
+        id: ownerless,
+        headSha: "d".repeat(40),
+        createdAt: hoursAgo(30),
+      });
+      const [inbox] = await seeder.db
+        .insert(integrationInbox)
+        .values({
+          accountId: fixture.accountId,
+          provider: "github",
+          connectionKey: "forge_machine:ci:v1",
+          occurrenceId: ownerless,
+          payloadHash: "a".repeat(64),
+          eventClass: "provider_state_fact",
+          eventType: "forge_machine:ci:v1",
+          actor: sql`'{}'::jsonb`,
+          envelope: sql`'{}'::jsonb`,
+          payload: {},
+          accessTarget: sql`jsonb_build_object('frozen',
+            jsonb_build_object('mode', 'pinned_machine', 'head', ${ownerless}::text))`,
+          receivedAt: now,
+        })
+        .returning({ id: integrationInbox.id });
+      if (!inbox) throw new Error("pinned delivery missing");
+      await seeder.db
+        .insert(integrationInboxDeliveries)
+        .values({ accountId: fixture.accountId, inboxId: inbox.id, machineKind: "ci" });
+    }
+    if (!kept) await seeder.db.delete(forgeCiHeadStates).where(eq(forgeCiHeadStates.id, head.id));
+
+    const expected = { deleted: 0, overdueHours: stuck ? [30] : [] };
+    const expire = async () => {
+      expect(await expireHeads(reader, fixture.accountId, now)).toEqual(expected);
+    };
+    if (busy)
+      await holdOpen(async (tx) => {
+        await tx.select().from(tasks).where(eq(tasks.id, fixture.taskId)).for("update");
+      }, expire);
+    else await expire();
+    expect(
+      await seeder.db.$count(forgeCiHeadStates, eq(forgeCiHeadStates.accountId, fixture.accountId)),
+    ).toBe(Number(kept) + Number(stuck));
+  });
+
   it.each([false, true])(
     "serializes CI demand behind expiry or retains a live attempt (pending attempt: %s)",
     async (withPendingAttempt) => {
@@ -375,14 +462,16 @@ describePostgres("CI outcome handoff commits", () => {
         [writer.pid],
       );
       expect(activity?.query).toMatch(/^select .*forge_ci_head_states.*for update/i);
-      expect(
-        await runTasklessExpiry(reader.db, { tables: ["forge_ci_head_states"], now }),
-      ).toMatchObject({ deleted: 0 });
+      expect(await expireHeads(reader, fixture.accountId, now)).toEqual({
+        deleted: 0,
+        overdueHours: [24],
+      });
       await holder.query("COMMIT");
       await producer;
-      expect(
-        await runTasklessExpiry(reader.db, { tables: ["forge_ci_head_states"], now }),
-      ).toMatchObject({ deleted: 1 });
+      expect(await expireHeads(reader, fixture.accountId, now)).toEqual({
+        deleted: 1,
+        overdueHours: [],
+      });
     } finally {
       await holder.query("ROLLBACK");
       await producerDone;
@@ -431,9 +520,10 @@ describePostgres("CI outcome handoff commits", () => {
     expect((await readHandoff(peer.taskId))?.ciOutcomeHandoff).toMatchObject({
       stage: "preparing",
     });
-    expect(
-      await runTasklessExpiry(writer.db, { tables: ["forge_ci_head_states"], now }),
-    ).toMatchObject({ deleted: 0 });
+    expect(await expireHeads(writer, fixture.accountId, now)).toEqual({
+      deleted: 0,
+      overdueHours: [],
+    });
     expect(await peerChanges()).toEqual(before);
     expect((await readHandoff(peer.taskId))?.ciOutcomeHandoff).toMatchObject({
       stage: "preparing",
