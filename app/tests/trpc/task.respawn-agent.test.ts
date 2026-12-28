@@ -437,6 +437,39 @@ async function acknowledgeInvalidation(db: TestDb, runtimeId: string, agentId: n
   await settleAgentDataRemoval(db, row, { done: true });
 }
 
+/** Report the started process as spawned and idle, then deliver its queued inputs. */
+async function reportReadyProcess(
+  db: TestDb,
+  input: { runtimeId: string; agentId: number; checkedOutHeadSha?: string },
+) {
+  const { runtimeId, agentId, ...spawned } = input;
+  const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+  const { executionGeneration, turnIncarnationId } = must(agent, "started agent");
+  const authority = must(authorityForRuntime(runtimeId), "test authority missing");
+  await setRuntimeStateStream(db, runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
+  for (const event of [
+    { type: "AgentSpawned" as const, pid: 5151, ...spawned },
+    { type: "AgentStateChanged" as const, state: { newState: "idle" as const } },
+  ]) {
+    await handleRuntimeSignal(
+      identifiedRuntimeSignal({
+        ...event,
+        agentId: String(agentId),
+        executionGeneration,
+        spawnIncarnationId: must(turnIncarnationId, "started incarnation"),
+      }),
+      testSignalContext({
+        runtimeId,
+        connectionId: authority.connectionId,
+        sessionAuthority: authority,
+        signalId: crypto.randomUUID(),
+      }),
+    );
+    await flushBackgroundWork();
+  }
+  await dispatchPendingInputsForAgent(db, agentId);
+}
+
 async function setupUnverifiedRestart(db: TestDb, stored: "missing" | "mismatch") {
   const { caller, accountId } = await adminCaller(db);
   const { project, role, task, remote } = await setupVerifiedProject(db, caller, accountId);
@@ -710,36 +743,13 @@ describe("task.respawnAgent", () => {
               : {}),
           },
         ]);
-        const [replacement] = await db.select().from(agents).where(eq(agents.id, f.agent.id));
-        const incarnation = must(replacement?.turnIncarnationId, "replacement incarnation");
-        await setRuntimeStateStream(db, f.runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
-        for (const event of [
-          {
-            type: "AgentSpawned" as const,
-            pid: 5151,
-            ...(f.codeTargetLaunch?.mode === "initial"
-              ? { checkedOutHeadSha: f.codeTargetLaunch.expectedRemoteHeadSha }
-              : {}),
-          },
-          { type: "AgentStateChanged" as const, state: { newState: "idle" as const } },
-        ]) {
-          await handleRuntimeSignal(
-            identifiedRuntimeSignal({
-              ...event,
-              agentId: String(f.agent.id),
-              executionGeneration: must(replacement, "replacement agent").executionGeneration,
-              spawnIncarnationId: incarnation,
-            }),
-            testSignalContext({
-              runtimeId: f.runtimeId,
-              connectionId: f.authority.connectionId,
-              sessionAuthority: f.authority,
-              signalId: crypto.randomUUID(),
-            }),
-          );
-          await flushBackgroundWork();
-        }
-        await dispatchPendingInputsForAgent(db, f.agent.id);
+        await reportReadyProcess(db, {
+          runtimeId: f.runtimeId,
+          agentId: f.agent.id,
+          ...(f.codeTargetLaunch?.mode === "initial"
+            ? { checkedOutHeadSha: f.codeTargetLaunch.expectedRemoteHeadSha }
+            : {}),
+        });
         expect(
           f.writes
             .filter((write) => write.type === "SendInput")
@@ -1583,29 +1593,7 @@ describe("task.respawnAgent", () => {
       expect(pending).toMatchObject([{ kind: "user_chat" }]);
       expect(pending[0]?.payload).toContain(text);
 
-      const authority = must(authorityForRuntime(runtimeId), "test authority missing");
-      await setRuntimeStateStream(db, runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
-      for (const event of [
-        { type: "AgentSpawned" as const, pid: 5151 },
-        { type: "AgentStateChanged" as const, state: { newState: "idle" as const } },
-      ]) {
-        await handleRuntimeSignal(
-          identifiedRuntimeSignal({
-            ...event,
-            agentId: String(agent.id),
-            executionGeneration: replacement?.executionGeneration,
-            spawnIncarnationId: incarnation,
-          }),
-          testSignalContext({
-            runtimeId,
-            connectionId: authority.connectionId,
-            sessionAuthority: authority,
-            signalId: crypto.randomUUID(),
-          }),
-        );
-        await flushBackgroundWork();
-      }
-      await dispatchPendingInputsForAgent(db, agent.id);
+      await reportReadyProcess(db, { runtimeId, agentId: agent.id });
       const deliveries = writes.filter((command) => command.type === "SendInput");
       expect(deliveries).toMatchObject([{ expectedSpawnIncarnationId: incarnation }]);
       expect(deliveries[0]?.text).toContain(text);
@@ -2200,6 +2188,13 @@ describe("task.respawnAgent", () => {
             spawnIncarnationId: pending[0]?.spawnIncarnationId,
             payload: { restartBudget: "manual_reset" },
           });
+        await reportReadyProcess(db, { runtimeId: f.runtimeId, agentId: f.agent.id });
+        const delivered = vi
+          .mocked(sendRuntimeCommand)
+          .mock.calls.flatMap(([, body]) => (body.type === "SendInput" ? [body.text] : []));
+        expect(delivered).toEqual(
+          pendingStart ? [expect.stringContaining("Continue the task.")] : [],
+        );
       } finally {
         await destroyTestDatabase(pglite);
       }
