@@ -1,18 +1,16 @@
-import { isDeepStrictEqual } from "node:util";
-import { CoverageChangedError } from "../coverage-changed-error";
 import { hookWinners } from "../remote-hook-winners";
 import { retainAccessRevision } from "../remote-connection";
 import type { RemoteHookConsumer, RemoteHookAdmittedDelivery } from "../remote-hook-contracts";
 import { authenticatedWebhookRepository } from "../remote-webhook-receiver";
 import type { VerifiedGithubAppInstallationReceiver } from "./app-webhook";
 
-/** Called inside each attempt's new receipt transaction, with Git definitions held. */
+/** Called once inside the new receipt transaction, with Git definitions held. */
 export function createRemoteGithubAppInstallationReceiver({
   consumer,
 }: {
   consumer: RemoteHookConsumer;
 }): VerifiedGithubAppInstallationReceiver {
-  return async (tx, input, binding, election) => {
+  return async (tx, input, binding) => {
     const repository = authenticatedWebhookRepository("github", input.payload);
     if (!repository) return;
     const { installationId, ...envelope } = input;
@@ -34,9 +32,6 @@ export function createRemoteGithubAppInstallationReceiver({
         anchor.repoUrl === row.repoUrl &&
         anchor.provider === "github",
     );
-    const remoteIds = winners.map(({ row }) => row.remoteId);
-    election.remoteIds ??= remoteIds;
-    if (!isDeepStrictEqual(election.remoteIds, remoteIds)) throw new CoverageChangedError();
     if (!winners.length) return;
     await lock(winners);
     const deliveries: RemoteHookAdmittedDelivery[] = [];

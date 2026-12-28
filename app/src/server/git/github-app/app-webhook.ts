@@ -5,7 +5,8 @@ import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { isJsonObject, jsonValueSchema, type JsonValue } from "@/lib/json-value";
 import { GitWebhookBodyError, readGitWebhookBody } from "@/server/api/git-webhook-body";
 import type { AppDb } from "@/server/db/client";
-import { withDbRetry } from "@/server/db/retry";
+import { isRetryableDbError } from "@/server/db/error";
+import { retryWhileBusy } from "@/server/db/retry";
 import { withSpan } from "@/server/tracing";
 import {
   allowsScalarDemand,
@@ -45,14 +46,7 @@ export type VerifiedGithubAppInstallationReceiver = (
   tx: import("@/server/task-state/tx").Tx,
   input: VerifiedGithubAppInstallationDelivery,
   binding: InstallationBinding,
-  election: InstallationElection,
 ) => Promise<void>;
-
-/** Remote ids the first attempt elected. A retry that elects others is refused: a larger or
- * smaller set can route the event differently, such as making an ambiguous project unique. */
-export interface InstallationElection {
-  remoteIds?: string[];
-}
 
 export interface GithubAppWebhookDeps {
   db: AppDb;
@@ -64,6 +58,7 @@ export interface GithubAppWebhookDeps {
   deadlineMs?: number;
 }
 
+const LOCK_BUSY: ReadonlySet<string> = new Set(["55P03"]);
 const HEADER_TOKEN = /^[A-Za-z0-9._-]{1,128}$/;
 
 function reply(status: number, body: Record<string, string>): Response {
@@ -174,9 +169,9 @@ export async function handleGithubAppWebhook(
       const receiveInstallation =
         deps.receiveInstallation ??
         (routed ? getRepositoryRoot(deps.db).machine.installation : undefined);
-      // A retry must not adopt an installation or attachments that changed during the wait.
+      // A retry must not adopt an installation reconnected during the wait.
       let observed: InstallationBinding | null | undefined;
-      const election: InstallationElection = {};
+      let elected = false;
       const admit = () =>
         deps.db.transaction(async (tx) => {
           const id = incoming.installationId;
@@ -214,7 +209,8 @@ export async function handleGithubAppWebhook(
           if (routed && result.kind === "claimed") {
             if (binding) {
               if (!receiveInstallation) throw Error("Installation receiver unavailable");
-              await receiveInstallation(tx, verified, binding, election);
+              elected = true;
+              await receiveInstallation(tx, verified, binding);
             }
             if (!(await finishWebhookDelivery(tx, result.receiptId, result.claimToken)))
               throw Error("Admission lost receipt");
@@ -228,9 +224,12 @@ export async function handleGithubAppWebhook(
         });
       let claim;
       try {
-        // Routed admission is DB-only, so each attempt can start over after a busy row.
+        // Routed admission is DB-only, so it can start over after a busy row. Winners are
+        // elected once: settings changed during a wait could route the event differently.
         claim = await (routed
-          ? withDbRetry(admit, { extraRetryableCodes: new Set(["55P03"]) })
+          ? retryWhileBusy(admit, {
+              isBusy: (error) => !elected && isRetryableDbError(error, LOCK_BUSY),
+            })
           : admit());
       } catch (error) {
         if (error instanceof WebhookDeliveryConflictError)

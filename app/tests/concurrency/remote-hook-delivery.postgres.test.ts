@@ -9894,44 +9894,29 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
-    it.each(["gained", "lost"])(
-      "hosted retry refuses an election that %s an attachment while a winner was busy",
-      async (change) => {
-        const grant = () => grantApp(["b"]);
-        const revoke = () =>
-          first.db
-            .delete(accountIntegrationProjects)
-            .where(eq(accountIntegrationProjects.projectId, "b"));
-        await routedInstallation();
-        const other = await remote("b", "rb", "shared");
-        await grant();
-        await activate(other);
-        if (change === "gained") await revoke();
-        const before = await admitted();
-        await second.query("begin");
-        await second.query("select id from project_git_remotes where id='ra' for update");
-        const busy = useBusyInstallation(async () => {
-          await (change === "gained" ? grant() : revoke());
-          return [];
-        });
-        const send = () => signedNative("elected", comment(45, 99, "@unc implement"));
-        try {
-          const response = await send();
-          expect(response.status).toBe(500);
-          expect(await response.json()).toEqual({ status: "failed" });
-          expect(busy.sleep).toHaveBeenCalledOnce();
-        } finally {
-          await busy.free();
-        }
+    it("hosted intake decides its routing once when a winner is busy", async () => {
+      await routedInstallation();
+      const before = await admitted();
+      await second.query("begin");
+      await second.query("select id from project_git_remotes where id='ra' for update");
+      const busy = useBusyInstallation();
+      const send = () => signedNative("winner", comment(45, 99, "@unc implement"));
+      try {
+        const response = await send();
+        expect(response.status).toBe(500);
+        expect(await response.json()).toEqual({ status: "failed" });
+        // A second attempt could route by settings that changed during the wait.
+        expect(busy.sleep).not.toHaveBeenCalled();
         expect(await admitted()).toEqual(before);
-        // Nothing was recorded, so a redelivery elects from the current attachments.
-        // Without a designation or default, two eligible projects have no creation target.
-        expect(await (await send()).json()).toEqual({ status: "admitted" });
-        expect([...new Set((await deliveries()).map((d) => d.createProjectId))]).toEqual([
-          change === "gained" ? null : "a",
-        ]);
-      },
-    );
+      } finally {
+        await busy.free();
+      }
+      expect(await (await send()).json()).toEqual({ status: "admitted" });
+      const once = await admitted();
+      expect(once).toMatchObject({ receipts: 1, deliveries: 1 });
+      expect(await (await send()).json()).toEqual({ status: "duplicate" });
+      expect(await admitted()).toEqual(once);
+    });
 
     it("hosted retry refuses a signer rotated while the installation was busy", async () => {
       await routedInstallation();
