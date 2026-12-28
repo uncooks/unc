@@ -168,7 +168,7 @@ async function seedInstallation(
 
 const UNVERIFIED = "Repository setup could not be verified. Press to check again.";
 
-/** The open tooltip popup: what a person reads, not the text kept for assistive tech. */
+/** The open tooltip popup: the text a person sees. */
 function tooltip(page: Page) {
   return page.locator('[data-slot="tooltip-content"][data-open]');
 }
@@ -897,7 +897,7 @@ async function stubRemoteProviders(
     try {
       await intercept(route);
     } catch (error) {
-      // The page cancels a superseded read; its request is gone, not failed.
+      // The page cancels a superseded read, which leaves nothing to answer.
       if (
         error instanceof Error &&
         /disposed|closed|aborted|cancel|already handled/i.test(error.message)
@@ -956,7 +956,7 @@ async function stubRemoteProviders(
       if (refused) denied.add(remoteId);
       else denied.delete(remoteId);
     },
-    /** Reads still in flight when the test ends are dropped, not failed. */
+    /** Reads still in flight when the test ends are dropped silently. */
     dispose: () => page.unrouteAll({ behavior: "ignoreErrors" }),
   };
 }
@@ -2263,7 +2263,7 @@ async function controlRuntimes(
       });
       await route.fulfill({ response, json: entries });
     } catch (error) {
-      // The page cancels a superseded read; its request is gone, not failed.
+      // The page cancels a superseded read, which leaves nothing to answer.
       if (
         !(error instanceof Error) ||
         !/disposed|closed|aborted|cancel|already handled/i.test(error.message)
@@ -2577,7 +2577,7 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     org = `policy-${unique}`;
   });
 
-  // Reads still in flight when a test ends are dropped, not failed.
+  // Reads still in flight when a test ends are dropped silently.
   test.afterEach(({ page }) => page.unrouteAll({ behavior: "ignoreErrors" }));
 
   test.afterAll(async () => {

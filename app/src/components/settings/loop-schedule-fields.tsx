@@ -143,7 +143,6 @@ export function LoopScheduleFields({
                   key={policy}
                   value={policy}
                   disabled={disabled}
-                  // The options take focus, not the group.
                   aria-describedby={describedBy}
                   data-testid={`loop-schedule-overlap-${policy}`}
                 >
