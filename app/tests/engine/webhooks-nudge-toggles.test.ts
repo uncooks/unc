@@ -20,7 +20,7 @@ import {
 } from "@/server/db/schema";
 import { DORMANCY_PARK_STOP_REASON } from "@/server/engine/dormancy-wake";
 import { readTaskRepositoryIdentity } from "@/server/git/task-repository";
-import { recordRepositoryObservations } from "@/server/git/repository-conflict";
+import { recordRepositoryObservationsInTransaction } from "@/server/git/repository-conflict";
 import {
   publishProviderSignalReviewPostCommit,
   requestChangesForProviderSignalInTransaction,
@@ -1242,13 +1242,15 @@ it.each(["github", "gitlab"] as const)(
         .returning();
 
       expect(
-        await recordRepositoryObservations(db, s.accountId, [
-          {
-            gitProvider: provider,
-            repoId: "8",
-            repoUrl: project.repoUrl,
-          },
-        ]),
+        await db.transaction((tx) =>
+          recordRepositoryObservationsInTransaction(tx, s.accountId, [
+            {
+              gitProvider: provider,
+              repoId: "8",
+              repoUrl: project.repoUrl,
+            },
+          ]),
+        ),
       ).toBe(1);
       await attachFixtureRepository(db, s, {
         repoUrl: `https://${new URL(project.repoUrl).host}/o/other`,

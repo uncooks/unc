@@ -1,6 +1,7 @@
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
 import { sendAgentDataRemovals } from "@/server/engine/agent-data-removal-dispatch";
 import { claimDueWakeups } from "@/server/scheduler/wakeups";
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { fixtureGitProbe, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
 import { AUTO_START_MAX } from "@/server/engine/auto-start-budget";
@@ -1194,7 +1195,11 @@ describePostgres("agent spawn claim uniqueness", () => {
           );
           expect(active).toEqual([{ count: 0 }]);
         }
-        expect(await createRepositoryDeletion(second.db).remove(deletion)).toEqual({
+        expect(
+          await createRemoteDeletion(second.db, repositoryDeletionOwner(second.db)).remove(
+            deletion,
+          ),
+        ).toEqual({
           status: "deleted",
         });
         expect(

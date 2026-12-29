@@ -57,7 +57,7 @@ import { restoreRuntimeRelayError } from "@/server/replica/runtime";
 import { GITHUB_APP_ENV_KEYS, loadGithubAppCredentials } from "@/server/git/github-app/config";
 import { storeGithubAppConversion } from "@/server/git/github-app/manifest";
 import { FAKE_GITHUB_APP_CREDENTIALS } from "../helpers/fake-github-app";
-import { recordRepositoryObservations } from "@/server/git/repository-conflict";
+import { recordRepositoryObservationsInTransaction } from "@/server/git/repository-conflict";
 import * as userSignals from "@/server/engine/user-signals";
 import { ulid } from "ulid";
 import { branchUrlFor } from "@/lib/git-urls";
@@ -10723,9 +10723,11 @@ describePostgres("account Git PAT authority races", () => {
               await consumeRemoteHookChanges(writer.db, 100);
               if (!gh) {
                 expect(
-                  await recordRepositoryObservations(writer.db, accountId, [
-                    { gitProvider: provider, repoUrl: transport, repoId: "404" },
-                  ]),
+                  await writer.db.transaction((tx) =>
+                    recordRepositoryObservationsInTransaction(tx, accountId, [
+                      { gitProvider: provider, repoUrl: transport, repoId: "404" },
+                    ]),
+                  ),
                 ).toBe(1);
               } else await grant(false);
               await consumeRemoteHookChanges(writer.db, 100);

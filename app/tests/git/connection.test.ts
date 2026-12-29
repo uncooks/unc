@@ -42,13 +42,13 @@ import {
   secrets,
 } from "@/server/db/schema";
 import {
-  GITLAB_BOT_PROJECT_SPECIFICITY,
   GITLAB_BOT_TOKEN_INVALID,
   gitlabBotCoverageSource,
-  gitlabBotMatchPathsSql,
   isAccountGitlabBotUser,
   repoUrlHost,
 } from "@/server/git/gitlab-bot/coverage";
+import { gitlabBotMatchPathsSql } from "@/server/git/connection-candidates";
+import { GITLAB_BOT_PROJECT_SPECIFICITY } from "@/server/git/connection-candidates";
 import {
   gitlabHostOps,
   probeGitlabBot,

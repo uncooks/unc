@@ -1,3 +1,4 @@
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
 import { FOLLOWUP_REMOVAL_WAIT_CODE } from "@/server/engine/agent-data-removal-state";
 import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
@@ -36,7 +37,7 @@ import {
 import { checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { settleGitPush } from "@/server/engine/git-push-requests";
 import { createRemoteAutomation } from "@/server/git/remote-automation";
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { taskCodeTargetSchema } from "@/server/db/json-types";
 import { armForTest, claimRetention, RETENTION_NOW } from "../helpers/retention-due-work";
 import { taskDataRetentionColumns } from "@/server/scheduler/due-work-jobs";
@@ -7449,7 +7450,7 @@ describePostgres("remote webhook transport", () => {
         const job = createStagedForgeOutboxDispatchJob(first.db);
         const claimed = must((await job.claim(first.db, { limit: 1 }))[0], "claimed dispatch");
         const remove = () =>
-          createRepositoryDeletion(second.db).remove({
+          createRemoteDeletion(second.db, repositoryDeletionOwner(second.db)).remove({
             target: { kind: "project", accountId, projectId: "a" },
             actorUserId: userId,
             forceAbandonSlackCanvases: false,
@@ -9245,7 +9246,7 @@ describePostgres("remote webhook transport", () => {
       await remote("a", "ra", "shared");
       await remote("b", "rb", "other", "github", "101");
       await installApp(["a"]);
-      const { claimWebhookDelivery } = await import("@/server/git/webhook-deliveries");
+      const { claimTestWebhookDelivery } = await import("../helpers/webhook-delivery-claim");
       const { claimWebhookRecoveries, runWebhookRecoveryBatch, registerWebhookRedeliverer } =
         await import("@/server/git/webhook-delivery-recovery");
       const { gateBeforeCommit } = await import("../helpers/postgres");
@@ -9274,7 +9275,7 @@ describePostgres("remote webhook transport", () => {
       try {
         expect(
           (
-            await claimWebhookDelivery(first.db, {
+            await claimTestWebhookDelivery(first.db, {
               scope: "installation",
               installationId: "42",
               projectId: null,

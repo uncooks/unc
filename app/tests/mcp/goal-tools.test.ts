@@ -1,7 +1,8 @@
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
 import { agentDataRemovals } from "@/server/db/schema";
 import { fixtureCodePin } from "../helpers/fixtures";
 import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import {
   fixtureGitProbe,
@@ -8536,7 +8537,7 @@ describe("collab child creation and setup", () => {
       ).rejects.toThrow("linked child: target project is not authorized");
       expect(await db.select({ id: tasks.id }).from(tasks).orderBy(tasks.id)).toEqual(beforeUnlink);
 
-      await createRepositoryDeletion(db).remove({
+      await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
         target: { kind: "project", accountId: f.source.accountId, projectId: f.target.projectId },
         actorUserId: f.source.userId,
         forceAbandonSlackCanvases: false,

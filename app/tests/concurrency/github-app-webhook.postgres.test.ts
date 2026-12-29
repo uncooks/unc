@@ -1,3 +1,4 @@
+import { claimTestWebhookDelivery } from "../helpers/webhook-delivery-claim";
 import type { RemoteHookConsumer } from "@/server/git/remote-hook-contracts";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
@@ -35,7 +36,6 @@ import {
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
 import { createGithubAppInstallationReconcileJob } from "@/server/scheduler/due-work-jobs";
 import {
-  claimWebhookDelivery,
   type IncomingWebhookDelivery,
   WEBHOOK_CLAIM_LEASE_MS,
 } from "@/server/git/webhook-deliveries";
@@ -771,7 +771,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         const body = lifecycle("suspend");
         const send = (id: string) => deliver(second, body, { id, event: "installation" });
         for (const id of ["live", "stale"]) {
-          await claimWebhookDelivery(db(first), incoming(id, body.sha));
+          await claimTestWebhookDelivery(db(first), incoming(id, body.sha));
         }
         const proof = () =>
           keeper.query(
@@ -1345,7 +1345,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
   }
 
   async function inline(id: string, connection = db(first)) {
-    const claim = await claimWebhookDelivery(db(keeper), incoming(id, lifecycle("added").sha));
+    const claim = await claimTestWebhookDelivery(db(keeper), incoming(id, lifecycle("added").sha));
     if (claim.kind !== "claimed") throw new Error("expected a claim");
     return processInstallationDelivery(connection, {
       claim,
@@ -2041,9 +2041,9 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
   it("lets one of two concurrent claims win and reports a live lease as in_progress", async () => {
     const message = lifecycle("suspend");
     const gated = gateBeforeCommit(first);
-    const winner = claimWebhookDelivery(gated.db, incoming("race-1", message.sha));
+    const winner = claimTestWebhookDelivery(gated.db, incoming("race-1", message.sha));
     await gated.entered;
-    const loser = claimWebhookDelivery(db(second), incoming("race-1", message.sha));
+    const loser = claimTestWebhookDelivery(db(second), incoming("race-1", message.sha));
     await env.waitUntilBlocked(second);
     gated.release();
     expect((await winner).kind).toBe("claimed");
@@ -2210,12 +2210,12 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
 
   it("takes over expired and failed claims and fences the stale claimer", async () => {
     const message = lifecycle("suspend");
-    const stale = await claimWebhookDelivery(db(first), incoming("lease-1", message.sha));
+    const stale = await claimTestWebhookDelivery(db(first), incoming("lease-1", message.sha));
     if (stale.kind !== "claimed") throw new Error("expected a claim");
     await keeper.query(
       `UPDATE webhook_deliveries SET lease_until = now() - interval '1 second' WHERE delivery_id = 'lease-1'`,
     );
-    const takeover = await claimWebhookDelivery(db(second), incoming("lease-1", message.sha));
+    const takeover = await claimTestWebhookDelivery(db(second), incoming("lease-1", message.sha));
     expect(takeover).toMatchObject({ kind: "claimed", reason: "retry" });
     expect(await finishWithoutEffect(db(first), stale.receiptId, stale.claimToken)).toBe(
       "lost_claim",
@@ -2225,7 +2225,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       `UPDATE webhook_deliveries SET status = 'failed', claim_token = NULL, lease_until = NULL
        WHERE delivery_id = 'lease-1'`,
     );
-    const retry = await claimWebhookDelivery(db(third), incoming("lease-1", message.sha));
+    const retry = await claimTestWebhookDelivery(db(third), incoming("lease-1", message.sha));
     expect(retry).toMatchObject({ kind: "claimed", reason: "retry" });
     expect(await finishWithoutEffect(db(second), takeover.receiptId, takeover.claimToken)).toBe(
       "lost_claim",
@@ -2252,7 +2252,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     await bindSeed();
     github.installations.get(42)?.repos.push(C);
     const message = lifecycle("added", { repositories_added: [C] });
-    const claim = await claimWebhookDelivery(
+    const claim = await claimTestWebhookDelivery(
       db(keeper),
       incoming("lock-1", message.sha, "installation_repositories"),
     );
@@ -2448,7 +2448,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     await bindSeed();
     unregister.push(registerWebhookRedeliverer("installation", () => Promise.resolve(new Map())));
     for (const id of ["expired", "failed"])
-      await claimWebhookDelivery(keeper.db, incoming(id, lifecycle("x").sha, "push"));
+      await claimTestWebhookDelivery(keeper.db, incoming(id, lifecycle("x").sha, "push"));
     await keeper.query(`
       update webhook_deliveries set lease_until=now()-interval '1 second' where delivery_id='expired';
       update webhook_deliveries set status='failed',claim_token=null,lease_until=null,
@@ -2488,7 +2488,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         ),
       );
       const guid = "original";
-      await claimWebhookDelivery(keeper.db, incoming(guid, lifecycle("x").sha, "push"));
+      await claimTestWebhookDelivery(keeper.db, incoming(guid, lifecycle("x").sha, "push"));
       await keeper.query(
         "update webhook_deliveries set status='failed',claim_token=null,lease_until=null,next_attempt_at=now()-interval '1 second',retry_attempts=1,retry_first_failed_at=now()",
       );
@@ -2559,7 +2559,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         }),
       );
       const guid = "lease";
-      await claimWebhookDelivery(keeper.db, incoming(guid, lifecycle("x").sha, "push"));
+      await claimTestWebhookDelivery(keeper.db, incoming(guid, lifecycle("x").sha, "push"));
       await keeper.query(
         "update webhook_deliveries set status='failed',claim_token=null,lease_until=null,retry_attempts=1,retry_first_failed_at=now()",
       );
@@ -2635,7 +2635,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     const original = signed({ installation: { id: 42 } });
     for (const id of [42, 43]) {
       const guid = "takeover-" + id;
-      await claimWebhookDelivery(keeper.db, {
+      await claimTestWebhookDelivery(keeper.db, {
         ...incoming(guid, signed({ installation: { id } }).sha, "ping"),
         installationId: String(id),
       });
@@ -2685,7 +2685,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       }),
     );
     const message = lifecycle("suspend");
-    const claim = await claimWebhookDelivery(db(keeper), incoming("rec-1", message.sha));
+    const claim = await claimTestWebhookDelivery(db(keeper), incoming("rec-1", message.sha));
     if (claim.kind !== "claimed") throw new Error("expected a claim");
     await keeper.query(
       `UPDATE webhook_deliveries SET status = 'failed', claim_token = NULL, lease_until = NULL,
@@ -2725,7 +2725,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
        WHERE delivery_id = 'rec-1'`,
     );
     const claimGate = gateBeforeCommit(second);
-    const held = claimWebhookDelivery(claimGate.db, incoming("rec-1", message.sha));
+    const held = claimTestWebhookDelivery(claimGate.db, incoming("rec-1", message.sha));
     await claimGate.entered;
     expect(await claimWebhookRecoveries(db(third))).toEqual([]);
     claimGate.release();

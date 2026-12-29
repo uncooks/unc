@@ -1,10 +1,5 @@
 import { gitlabBotCandidatesSql as candidatesSql } from "../connection-candidates";
-export {
-  GITLAB_BOT_PROJECT_SPECIFICITY,
-  GITLAB_BOT_TOKEN_INVALID,
-  gitlabBotMatchPathsSql,
-  gitlabBotCoverageEligibleSql,
-} from "../connection-candidates";
+export { GITLAB_BOT_TOKEN_INVALID, gitlabBotCoverageEligibleSql } from "../connection-candidates";
 import { sql } from "drizzle-orm";
 import type { SealedEnvelope } from "@/lib/sealed-secret";
 import { gitlabBotConfigSchema } from "@/server/db/json-types";

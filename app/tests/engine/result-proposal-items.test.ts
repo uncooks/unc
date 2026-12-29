@@ -1,4 +1,5 @@
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import {
@@ -1121,7 +1122,7 @@ describe("Result document proposal items", () => {
       feedback: "Revise the code.",
       commandId: "changes",
     });
-    await createRepositoryDeletion(db).remove({
+    await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
       target: { kind: "project", accountId: source.accountId, projectId: source.projectId },
       actorUserId: source.userId,
       forceAbandonSlackCanvases: false,

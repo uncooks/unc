@@ -154,17 +154,6 @@ export async function readRemoteAuthoritativeCiReadiness(
   );
 }
 
-/** @public Exact pinned PR only. No fallback to a newer sibling or grace without coverage. */
-export async function readPinnedArtifactCi(
-  tx: Tx,
-  input: { taskId: string; artifactId: string; sha: string; anchor: Date; now: Date },
-) {
-  const owner = await lockedCiTask(tx, input.taskId, input.sha);
-  const artifact = owner?.prs.find((a) => a.id === input.artifactId);
-  if (!owner || !artifact) return false;
-  return pinnedPrCovered(tx, owner.pin, artifact, input.sha, input.anchor, input.now);
-}
-
 export function pinnedPrCovered(
   tx: Tx,
   pin: PinnedOwner["pin"],

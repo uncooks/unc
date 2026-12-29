@@ -189,7 +189,6 @@ import { repositoryCoordinates, repositoryIdentityKey } from "@/server/git/repo-
 import {
   historicalRepositoryCoordinates,
   readTaskPinnedRepository,
-  recordRepositoryObservations,
   recordRepositoryObservationsInTransaction,
 } from "@/server/git/repository-conflict";
 import { getEnvelopeWithIdentity, putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
@@ -2514,9 +2513,11 @@ describePostgres("project remote storage", () => {
       connection: { ready: false },
     });
     await db.transaction((tx) => setDefaultProjectRemote(tx, remote));
-    await recordRepositoryObservations(db, owner.accountId, [
-      { gitProvider: "github", repoUrl: remote.repoUrl, repoId: "99" },
-    ]);
+    await db.transaction((tx) =>
+      recordRepositoryObservationsInTransaction(tx, owner.accountId, [
+        { gitProvider: "github", repoUrl: remote.repoUrl, repoId: "99" },
+      ]),
+    );
     await check(true);
     const meta = await projectRepositoryMetadata(db, [owner.projectId], {
       accountId: owner.accountId,
@@ -2617,14 +2618,20 @@ describePostgres("project remote storage", () => {
     ).toBeNull();
 
     expect(
-      await recordRepositoryObservations(db, owner.accountId, [
-        observation,
-        { ...replacement, repoUrl: "http://github.com/team/repo" },
-        { ...replacement, repoId: "bad" },
-        { gitProvider: "gitlab", repoUrl: "https://forge.example:8443/team/gitlab", repoId: "99" },
-        { gitProvider: "gitlab", repoUrl: "https://forge.example/Team/gitlab", repoId: "99" },
-        { gitProvider: "gitlab", repoUrl: "https://forge.example/Team/legacy", repoId: "99" },
-      ]),
+      await db.transaction((tx) =>
+        recordRepositoryObservationsInTransaction(tx, owner.accountId, [
+          observation,
+          { ...replacement, repoUrl: "http://github.com/team/repo" },
+          { ...replacement, repoId: "bad" },
+          {
+            gitProvider: "gitlab",
+            repoUrl: "https://forge.example:8443/team/gitlab",
+            repoId: "99",
+          },
+          { gitProvider: "gitlab", repoUrl: "https://forge.example/Team/gitlab", repoId: "99" },
+          { gitProvider: "gitlab", repoUrl: "https://forge.example/Team/legacy", repoId: "99" },
+        ]),
+      ),
     ).toBe(0);
     expect(await readProjectRemote(db, { ...owner, id: gitlab.id })).toEqual(gitlab);
 
@@ -2643,7 +2650,11 @@ describePostgres("project remote storage", () => {
         ),
       ).rejects.toMatchObject({ cause: { code: "55P03" } });
     });
-    expect(await recordRepositoryObservations(db, owner.accountId, [replacement])).toBe(2);
+    expect(
+      await db.transaction((tx) =>
+        recordRepositoryObservationsInTransaction(tx, owner.accountId, [replacement]),
+      ),
+    ).toBe(2);
     const marked = await readTaskPinnedRepository(second.db, target);
     expect(marked?.repositoryConflictRevision).toEqual(expect.any(String));
     expect(marked).toEqual({
@@ -2658,25 +2669,35 @@ describePostgres("project remote storage", () => {
     expect(
       await readProjectRemote(db, { accountId: "other", projectId: "foreign", id: foreign.id }),
     ).toEqual(foreign);
-    expect(await recordRepositoryObservations(db, owner.accountId, [observation])).toBe(0);
+    expect(
+      await db.transaction((tx) =>
+        recordRepositoryObservationsInTransaction(tx, owner.accountId, [observation]),
+      ),
+    ).toBe(0);
     expect(await readTaskPinnedRepository(db, target)).toEqual(marked);
-    expect(await recordRepositoryObservations(db, owner.accountId, [replacement])).toBe(2);
+    expect(
+      await db.transaction((tx) =>
+        recordRepositoryObservationsInTransaction(tx, owner.accountId, [replacement]),
+      ),
+    ).toBe(2);
     expect((await readTaskPinnedRepository(db, target))?.repositoryConflictRevision).not.toBe(
       marked?.repositoryConflictRevision,
     );
     expect(
-      await recordRepositoryObservations(db, owner.accountId, [
-        {
-          gitProvider: "gitlab",
-          repoUrl: "https://forge.example:8443/Team/gitlab.git/",
-          repoId: "99",
-        },
-        {
-          gitProvider: "gitlab",
-          repoUrl: "https://forge.example:80/Team/legacy",
-          repoId: "99",
-        },
-      ]),
+      await db.transaction((tx) =>
+        recordRepositoryObservationsInTransaction(tx, owner.accountId, [
+          {
+            gitProvider: "gitlab",
+            repoUrl: "https://forge.example:8443/Team/gitlab.git/",
+            repoId: "99",
+          },
+          {
+            gitProvider: "gitlab",
+            repoUrl: "https://forge.example:80/Team/legacy",
+            repoId: "99",
+          },
+        ]),
+      ),
     ).toBe(2);
     const markedLegacy = await readProjectRemote(db, { ...owner, id: legacyGitlab.id });
     expect(markedLegacy?.repoUrl).toBe("http://forge.example:80/Team/legacy");
@@ -6632,7 +6653,11 @@ describePostgres("project remote storage", () => {
       checkedAt: new Date(),
     });
     expect(await readiness()).toEqual({ a: true, b: true });
-    expect(await recordRepositoryObservations(first.db, owner.accountId, [mismatch])).toBe(1);
+    expect(
+      await first.db.transaction((tx) =>
+        recordRepositoryObservationsInTransaction(tx, owner.accountId, [mismatch]),
+      ),
+    ).toBe(1);
     expect(await readiness()).toEqual({ a: true, b: false });
     const { remotes } = await repositorySetup(first.db, "member", {
       projectId: owner.projectId,

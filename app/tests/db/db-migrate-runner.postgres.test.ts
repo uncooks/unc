@@ -1551,7 +1551,8 @@ describePostgres("migration runner", () => {
       expect(await state()).toEqual(converted);
       expect(await receipts()).toEqual(history);
       if (fixture.startsWith("unproved")) {
-        const { createRepositoryDeletion } = await import("@/server/engine/repository-deletion");
+        const { repositoryDeletionOwner } = await import("@/server/engine/repository-deletion");
+        const { createRemoteDeletion } = await import("@/server/engine/remote-deletion");
         await db.insert(users).values({ id: "owner", name: "Owner", email: "owner@example.org" });
         await db.insert(members).values({
           id: "m",
@@ -1565,7 +1566,7 @@ describePostgres("migration runner", () => {
             .rows,
         ).toEqual([{ webhook_id: "27", webhook_callback_url: null }]);
         expect(
-          await createRepositoryDeletion(db).remove({
+          await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
             target: fixture.endsWith("project")
               ? { kind: "project", ...owner }
               : { kind: "account", accountId: owner.accountId },

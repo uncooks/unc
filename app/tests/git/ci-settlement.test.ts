@@ -5,7 +5,6 @@ import {
 } from "@/server/engine/chat-failure-copy";
 import { describe, expect, it } from "vitest";
 import {
-  ciSettlementCheckNames,
   gitHubCheckRunSettlement,
   gitHubWorkflowJobProgress,
   gitLabPipelineSettlement,
@@ -473,18 +472,14 @@ describe("ci-settlement", () => {
     });
   });
 
-  describe("ciSettlementCheckNames", () => {
-    it("lists every name a completed settlement touches", () => {
-      expect(
-        ciSettlementCheckNames({
-          kind: "completed",
-          succeeded: ["a"],
-          failed: ["b"],
-          failedJobs: [],
-          cleared: ["c"],
-        }),
-      ).toEqual(["a", "b", "c"]);
-    });
+  it("includes the names of succeeded, failed and cleared builds in the settlement", () => {
+    expect(
+      gitLabPipelineSettlement("failed", [
+        { name: "a", status: "success" },
+        { name: "b", status: "failed" },
+        { name: "c", status: "skipped" },
+      ]),
+    ).toMatchObject({ kind: "completed", succeeded: ["a"], failed: ["b"], cleared: ["c"] });
   });
 });
 

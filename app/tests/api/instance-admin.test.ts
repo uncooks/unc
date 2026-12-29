@@ -25,7 +25,6 @@ import {
   signManifestState,
   readManifestState,
   githubAppManifestInputSchema,
-  verifyManifestState,
 } from "@/server/git/github-app/manifest";
 import { clearGithubAppMetadataCache } from "@/server/git/github-app/view";
 import { createTRPCContext } from "@/server/trpc/context";
@@ -454,10 +453,8 @@ describe("GitHub App manifest flow", () => {
       "https://github.com/organizations/acme-inc/settings/apps/new",
     );
     const state = action.searchParams.get("state") ?? "";
-    expect(verifyManifestState(state, { userId: admin.userId, sessionId: admin.sessionId })).toBe(
-      true,
-    );
-    expect(verifyManifestState(state, { userId: admin.userId, sessionId: "other" })).toBe(false);
+    expect(readManifestState(state, admin)).toEqual({ public: true });
+    expect(readManifestState(state, { ...admin, sessionId: "other" })).toBeNull();
     const manifest = buildGithubAppManifest({ type: "organization", login: "acme-inc" });
     expect(JSON.parse(started.manifest)).toEqual(manifest);
     expect(manifest).toMatchObject({

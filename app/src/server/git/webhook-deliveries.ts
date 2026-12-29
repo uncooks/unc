@@ -3,7 +3,6 @@ import { liveDeadline } from "./github-app/reconcile-pending";
 import {
   currentBinding,
   lockCurrentBinding,
-  lockIngressBinding,
   type InstallationBinding,
 } from "./github-app/installation-binding";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
@@ -59,11 +58,6 @@ export function allowsScalarDemand(claim: WebhookClaim) {
   return claim.kind === "claimed" || !claim.unverifiedBinding;
 }
 
-export interface ClaimWebhookOptions {
-  /** Runs last for scalar outcomes with verified installation ownership. */
-  inClaim?: (tx: Tx, claim: WebhookClaim) => Promise<void>;
-}
-
 /** Scalar workers must not claim or expire receipts owned by remote transport. */
 export function legacyWebhookDeliverySql() {
   return sql`${webhookDeliveries.scope} <> 'remote'`;
@@ -106,28 +100,6 @@ function logMismatch(
     storedEvent: stored.event,
     incomingEvent: incoming.event,
     bodyDiffers: stored.bodySha256 !== incoming.bodySha256,
-  });
-}
-
-/**
- * Phase 1. Deduplicates by scope key + delivery id only: a done receipt
- * suppresses matching later requests with that id, and a live claim answers
- * `in_progress`. Project receipts reject event or body conflicts. Installation
- * receipts log conflicts. Only the original binding can take over a failed
- * or expired installation claim or wake reconciliation through `inClaim`.
- */
-export async function claimWebhookDelivery(
-  db: AppDb,
-  incoming: IncomingWebhookDelivery,
-  options: ClaimWebhookOptions = {},
-): Promise<WebhookClaim> {
-  return db.transaction(async (tx) => {
-    const binding = incoming.installationId
-      ? ((await lockIngressBinding(tx, incoming.installationId)) ?? null)
-      : null;
-    const claim = await claimInTransaction(tx, incoming, binding);
-    if (allowsScalarDemand(claim)) await options.inClaim?.(tx, claim);
-    return claim.kind === "claimed" && incoming.installationId ? { ...claim, binding } : claim;
   });
 }
 

@@ -1,4 +1,5 @@
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { scaffoldCollabChildAdmission } from "../helpers/fixtures";
 import { loadResultTaskViewById } from "@/server/engine/results/task-view";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
@@ -2236,7 +2237,7 @@ describe("collab parent Result document authority", () => {
         state: "committed",
       });
 
-      await createRepositoryDeletion(db).remove({
+      await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
         target: { kind: "project", accountId: parent.accountId, projectId: parent.projectId },
         actorUserId: parent.userId,
         forceAbandonSlackCanvases: false,
@@ -2418,7 +2419,7 @@ describe("collab parent Result document authority", () => {
               .where(eq(taskStates.taskId, f.parent.taskId)),
           ).toEqual([{ phase: "closed" }]);
         } else {
-          await createRepositoryDeletion(db).remove({
+          await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
             target: {
               kind: "project",
               accountId: f.parent.accountId,

@@ -11,7 +11,7 @@ import { GitProviderError } from "@/server/git/errors";
 import { putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { consumeRemoteHookChanges } from "@/server/git/remote-hook-jobs";
 import { accountIntegrations, integrationChangeEvents, secrets } from "@/server/db/schema";
-import { CONNECTION_CHANGED_MESSAGE } from "@/server/git/connection";
+import { CONNECTION_CHANGED_MESSAGE } from "@/server/git/coverage-changed-error";
 import { createRemoteProvider } from "@/server/git/remote-credentials";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import {
