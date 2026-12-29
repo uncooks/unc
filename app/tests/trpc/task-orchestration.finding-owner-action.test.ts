@@ -30,7 +30,7 @@ import { formatFindingCommentNotice, formatFindingRejectNotice } from "@/server/
 import { resolveValidations } from "@/server/engine/task-views";
 import { planPassesForTarget } from "@/server/engine/validation";
 import { formatValidationFindingRef } from "@/lib/unc-ref";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { makeWorkerValidator, scaffoldTask } from "../helpers/fixtures";
 import { attachedDocumentIds, citableDocument } from "../helpers/document-grant-fixtures";

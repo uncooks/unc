@@ -4,7 +4,7 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 
 import { plans, roles, tasks, validationRounds, validations } from "@/server/db/schema";
 import { completeValidationPass, requestValidation } from "@/server/engine/validation";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import {

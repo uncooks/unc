@@ -13,7 +13,7 @@ import { tryIncrementAndMaybeError } from "@/server/engine/system-input-counter"
 import { projectChatAttemptState } from "@/lib/chat-attempt-state";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { uiEventWireFromRowOrNull } from "@/server/ui/event-wire";
 import { actionCredentials } from "../helpers/action-envelope";
 import {

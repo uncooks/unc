@@ -155,7 +155,7 @@ import {
   settleRoundIfTerminal,
 } from "@/server/engine/validation-rounds";
 import { failRunningValidationsForAgent, requestValidation } from "@/server/engine/validation";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { rearmEffect } from "@/server/task-state/effects/rearm";
 import {

@@ -37,7 +37,7 @@ import { recordRecoveryContinue } from "@/server/engine/recovery-continue";
 import { GOALIE_RESUME_CONTINUE_NUDGE, RESUME_CONTINUE_NUDGE } from "@/server/engine/messages";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { releaseApprovedPlan } from "@/server/engine/plan";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import {
   confirmTestAgentDataRemoval,
   connectTestRuntime,

@@ -25,7 +25,7 @@ import { resolveValidationState, resolveValidations } from "@/server/engine/task
 import { loadResultCardStatus } from "@/server/integrations/slack/result-card-view";
 import { taskLifecycleEventPayloadSchema } from "@/lib/lifecycle-events";
 import { resultAttemptChip } from "@/lib/result-status";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";

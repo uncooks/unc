@@ -134,7 +134,7 @@ import {
   TOOLCHAINS_CAPABILITY,
 } from "@/server/runtime/protocol";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { actionCredentials } from "../helpers/action-envelope";

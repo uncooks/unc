@@ -14,7 +14,7 @@ import {
   runBrowserQuestionAction,
 } from "@/server/engine/todos";
 import { approveExactPlanOwner } from "@/server/task-state/plan-approval-owners";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { applyTaskOwnerMutations } from "@/server/task-state/owner-mutations";
 import type { SessionAuthority } from "@/server/runtime/session-authority";
 import * as notifications from "@/server/notifications/notifications";

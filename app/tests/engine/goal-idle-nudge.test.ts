@@ -40,7 +40,7 @@ import type { TestDb } from "../helpers/db";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { releaseApprovedPlan } from "@/server/engine/plan";
 import { TEST_EXECUTION_IDENTITY } from "../helpers/runtime-signal";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";

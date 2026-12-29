@@ -208,7 +208,7 @@ import { startRoutedTask } from "@/server/engine/routed-task-start";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import { resolveTaskState } from "@/server/task-state/resolve";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { runGuardedReopenCommand } from "@/server/task-state/terminal-writers";
