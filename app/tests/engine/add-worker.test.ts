@@ -48,6 +48,11 @@ import {
 } from "@/server/db/schema";
 
 import { mcpAddWorker } from "@/server/engine/plan";
+import * as taskEvents from "@/server/engine/events";
+import { getMcpJwtSecret, signMcpJwt } from "@/server/mcp/auth";
+import { handleMcpRequest } from "@/server/mcp/handler";
+import { formatTaskSessionClaimForTest } from "../helpers/session-claims";
+
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask, buildMcpSession } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
@@ -216,6 +221,90 @@ async function connectedScaffold(
 }
 
 describe("add_worker coordinator tool", () => {
+  it("does not mark an audit failure as a refusal after committing a worker and its assignment", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const { port, settle, close } = await startRuntimeWsTestServer();
+    let ws: WebSocket | undefined;
+    const append = taskEvents.appendTaskEvent;
+    const audit = vi
+      .spyOn(taskEvents, "appendTaskEvent")
+      .mockImplementation(async (writer, event) => {
+        if (event.payload.type === "McpToolCall" && event.payload.tool === "add_worker") {
+          // Even a domain-shaped error is inconclusive after the worker commits.
+          throw new McpToolError("audit unavailable");
+        }
+        return append(writer, event);
+      });
+    try {
+      const connected = await connectedScaffold(db, port, settle);
+      ws = connected.ws;
+      const s = connected.scaffold;
+      const worker = must(s.worker, "worker");
+      const token = await signMcpJwt(
+        {
+          sub: s.coordinator.wireName,
+          task: formatTaskSessionClaimForTest(s.taskNumber),
+          projectId: s.projectId,
+          role: "coordinator",
+          executionGeneration: 0,
+        },
+        getMcpJwtSecret(),
+      );
+      const reply = await handleMcpRequest(
+        new Request("http://localhost/mcp", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+            Authorization: `Bearer ${token}`,
+            "mcp-protocol-version": "2024-11-05",
+            "x-unc-client": "workers",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: "worker-audit-failure",
+            method: "tools/call",
+            params: {
+              name: "add_worker",
+              arguments: { agent_id: worker.wireName, n: 1, assignments: ["Inspect the audit"] },
+            },
+          }),
+        }),
+      );
+      const response = (await reply.json()) as {
+        result?: {
+          isError?: boolean;
+          content?: { type: string; text: string }[];
+          _meta?: { "unc/refusal"?: boolean };
+        };
+      };
+      expect(response.result).toMatchObject({
+        isError: true,
+        content: [{ type: "text", text: "error: audit unavailable" }],
+      });
+      expect(response.result?._meta?.["unc/refusal"]).toBeUndefined();
+      expect(
+        audit.mock.calls.some(
+          ([, event]) =>
+            event.payload.type === "McpToolCall" && event.payload.tool === "add_worker",
+        ),
+      ).toBe(true);
+      const rows = await db.select().from(agents).where(eq(agents.taskId, s.taskId));
+      expect(rows).toHaveLength(3);
+      const added = must(
+        rows.find((row) => row.id !== worker.id && row.id !== s.coordinator.id),
+        "new worker",
+      );
+      const assignments = await db.select().from(todos).where(eq(todos.targetAgentId, added.id));
+      expect(assignments).toMatchObject([{ kind: "assignment", content: "Inspect the audit" }]);
+    } finally {
+      audit.mockRestore();
+      ws?.close();
+      await close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it.each([
     ["adds a new instance beside a stopped worker", 1, false, null, false, ["spawned"]],
     [
@@ -826,7 +915,7 @@ describe("add_worker coordinator tool", () => {
             n: 1,
             assignments: ["a"],
           }),
-        ).rejects.toThrow("@worker is not a worker; add_worker takes a worker's wire name");
+        ).rejects.toThrow("@worker is not a worker; workers add takes a worker's wire name");
       }
       const rows = await db.select().from(agents).where(eq(agents.taskId, scaffold.taskId));
       expect(rows.find((a) => a.wireName === "dev_2")).toBeUndefined();

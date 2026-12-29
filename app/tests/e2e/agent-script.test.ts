@@ -195,6 +195,7 @@ async function prompt(baseUrl: string, input: string) {
 async function stubMcp(handler: (name: string, args: any) => unknown) {
   const calls: Array<{ name: string; arguments: any }> = [];
   const authorizations: Array<string | undefined> = [];
+  const clients: Array<string | string[] | undefined> = [];
   const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -228,6 +229,7 @@ async function stubMcp(handler: (name: string, args: any) => unknown) {
       return;
     }
     authorizations.push(request.headers.authorization);
+    clients.push(request.headers["x-unc-client"]);
     const call =
       rpc.method === "tools/list"
         ? { name: "tools/list", arguments: rpc.params }
@@ -267,7 +269,7 @@ async function stubMcp(handler: (name: string, args: any) => unknown) {
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("stub MCP did not bind");
-  return { url: `http://127.0.0.1:${String(address.port)}/mcp`, calls, authorizations };
+  return { url: `http://127.0.0.1:${String(address.port)}/mcp`, calls, authorizations, clients };
 }
 
 describe("ScriptComposer resolution", () => {
@@ -848,13 +850,17 @@ describe("coordination steps", () => {
     }));
     const root = await makeRoot(
       script()
-        .turn(listsTools({ saveAs: "availableTools" }))
+        .turn(listsTools({ saveAs: "availableTools" }), listsTools({ client: "workers" }))
         .build(),
     );
     const { baseUrl } = await startFake(root, mcp.url);
     await prompt(baseUrl, "inspect available tools");
     expect((await completedTurns(root))[0]?.error).toBeNull();
-    expect(mcp.calls).toEqual([{ name: "tools/list", arguments: {} }]);
+    expect(mcp.calls).toEqual([
+      { name: "tools/list", arguments: {} },
+      { name: "tools/list", arguments: {} },
+    ]);
+    expect(mcp.clients).toEqual([undefined, "workers"]);
     expect((await readAgentSession(root, "branch")).bag.availableTools).toEqual([
       "submit_plan",
       "submit_result",
@@ -1052,6 +1058,17 @@ describe("coordination steps", () => {
         { name: "finish_assignment", arguments: { id: 7, outcome: "done" } },
         { name: "list_todos", arguments: {} },
         { name: "answer_question", arguments: { id: 8, answer: "answered" } },
+      ]);
+      expect(mcp.clients).toEqual([
+        "workers",
+        "workers",
+        "workers",
+        "workers",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
       ]);
     },
   );

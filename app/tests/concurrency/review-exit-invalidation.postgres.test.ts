@@ -484,6 +484,7 @@ describePostgres("Result review exit under concurrent owners", () => {
       fencedRunner(actor.db, f.session),
       undefined,
       fencedPhasedRunner(actor.db, f.session),
+      true,
     );
     const found = handlers.get(name);
     if (!found) throw new Error(`${name} was not registered`);

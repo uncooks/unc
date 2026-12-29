@@ -1258,7 +1258,7 @@ describe("maybeFireWorkersIdleUnstoppedNudge", () => {
       expect(inputs1).toHaveLength(1);
       const text = (inputs1[0]?.payload as { text?: string }).text ?? "";
       expect(text).toContain("1 worker is idle and was never stopped");
-      expect(text).toContain("stop_agent");
+      expect(text).toContain("workers stop");
 
       const fired2 = await maybeFireWorkersIdleUnstoppedNudge(db, s.taskId, coord, 2);
       expect(fired2).toBe(false);

@@ -22,8 +22,8 @@ describe("coordinator delegation registration", () => {
       } as unknown as McpServer;
       const session = buildMcpSession(scaffold, "coordinator", { solo });
       const runTool: RunTool = async (_name, _input, fn) => okJson((await fn()) as never);
-      registerCoordinatorTools(server, db, session, runTool);
-      registerTodoTools(server, db, session, runTool);
+      registerCoordinatorTools(server, db, session, runTool, undefined, undefined, undefined, true);
+      registerTodoTools(server, db, session, runTool, undefined, undefined, true);
       for (const name of [
         "assign",
         "fork_agent",

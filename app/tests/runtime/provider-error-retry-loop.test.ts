@@ -3547,7 +3547,7 @@ describe("the coordinator's worker-error notice", () => {
       expect(notices[0]?.payload).toContain(
         "state → errored: Started too many times without user input.",
       );
-      expect(notices[0]?.payload).toContain("`stop_agent` it");
+      expect(notices[0]?.payload).toContain("use `workers stop`");
     },
   );
 
@@ -3560,7 +3560,7 @@ describe("the coordinator's worker-error notice", () => {
     expect(notices[0]?.payload).toContain("state → errored: Provider authentication failed.");
   });
 
-  it("tells the coordinator a user restarts an errored validator, not stop_agent", async () => {
+  it("tells the coordinator a user restarts an errored validator, not workers stop", async () => {
     const f = await workerFixture();
     await makeWorkerValidator(f.db, f.s.workerRoleId);
     await signal(f, { newState: "errored", errorType: "auth_failure" }, f.workerId);
@@ -3569,7 +3569,7 @@ describe("the coordinator's worker-error notice", () => {
     expect(notices[0]?.payload).toContain(
       "A user Start restarts it; a new validation runs on a fresh instance.",
     );
-    expect(notices[0]?.payload).not.toContain("stop_agent");
+    expect(notices[0]?.payload).not.toContain("workers stop");
   });
 });
 

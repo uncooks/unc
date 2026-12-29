@@ -89,7 +89,7 @@ describe("formatWorkersIdleUnstoppedNudge", () => {
     const text = formatWorkersIdleUnstoppedNudge(["ts"]);
     expect(text).toContain("1 worker is idle and was never stopped");
     expect(text).toContain("- `ts`");
-    expect(text).toContain("stop_agent");
+    expect(text).toContain("workers stop");
     expect(text).toContain("keep working");
   });
 
@@ -451,7 +451,7 @@ describe("Result MCP messages", () => {
       "The user tried to accept your Result, but acceptance was refused: workers must be stopped first so their memory review can run.\n\n" +
         "Still running:\n- `backend` (working)\n- `frontend` (idle)\n\n" +
         "Already stopping, no action needed: `docs`.\n\n" +
-        "Call `stop_agent` on each worker whose work is done and integrated. Let a working worker finish its assignment first, or stop it if its work is no longer needed. " +
+        "Call `workers stop` on each worker whose work is done and integrated. Let a working worker finish its assignment first, or stop it if its work is no longer needed. " +
         "The user will retry acceptance once the workers are stopped.",
     );
     expect(
