@@ -287,11 +287,6 @@ export class GithubAppClient {
     return fencedSend(fence, () => this.fetchImpl(url, init));
   }
 
-  /** A 401 under clock skew is retried once with a JWT re-signed on GitHub's clock. */
-  async requestAsApp(operation: string, method: string, path: string, body?: object) {
-    return (await this.requestAsAppWithHeaders(operation, method, path, body)).json;
-  }
-
   private async requestAsAppWithHeaders(
     operation: string,
     method: string,

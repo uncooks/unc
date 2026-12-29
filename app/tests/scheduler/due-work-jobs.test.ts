@@ -1,3 +1,4 @@
+import { claimTestWebhookDelivery } from "../helpers/webhook-delivery-claim";
 import { createHardDeletionCompletionJob } from "@/server/engine/hard-deletion";
 import { runtimeDeferredValidationReadySql } from "@/server/engine/deferred-validation-sql";
 import { createHash } from "node:crypto";
@@ -65,7 +66,7 @@ import { runQuiescenceForTask } from "../helpers/quiescence-job";
 import { REMOTE_HOOK_LEASE_MS } from "@/server/git/remote-hook-jobs";
 import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
 import { remoteHookFailureKey } from "@/server/git/remote-hook-failure";
-import { claimWebhookDelivery, finishWebhookDelivery } from "@/server/git/webhook-deliveries";
+import { finishWebhookDelivery } from "@/server/git/webhook-deliveries";
 import { forgeDueAdmission, forgeDueCall, runForgeDueUnit } from "@/server/git/forge-retry";
 import {
   claimDueRows,
@@ -623,7 +624,7 @@ describe("taskless expiry framework", () => {
       const now = new Date("2026-10-01T00:00:00Z");
       const createdAt = new Date(now.getTime() - 24 * 3600_000);
       const claim = (deliveryId: string) =>
-        claimWebhookDelivery(db, {
+        claimTestWebhookDelivery(db, {
           scope: "installation",
           installationId: "42",
           projectId: null,
@@ -2571,7 +2572,7 @@ describe("repository reach claim gates", () => {
       if (family === "installation") {
         await db.insert(githubAppInstallationReconciles).values({ installationId, dueAt: now });
       } else {
-        const claim = await claimWebhookDelivery(db, {
+        const claim = await claimTestWebhookDelivery(db, {
           scope: "installation",
           installationId,
           projectId: null,

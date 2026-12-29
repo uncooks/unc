@@ -80,9 +80,6 @@ import {
   externalBlockedWorkSql,
   EXTERNAL_WORK_KINDS,
   repositoryScopeKey,
-  repositoryRepairWorkSql,
-  repositoryRepairAuthorizedSql,
-  promoteRepositoryUrlCauses,
   ExternalAdmissionSupersededError,
   bumpCredentialEpoch,
   clearExternalFailureCause,
@@ -1231,8 +1228,7 @@ describePostgres("repository repair provenance and serialization", () => {
   }
   type RepairFixture = Awaited<ReturnType<typeof fixture>>;
   type Tx = Parameters<Parameters<typeof repairSession.db.transaction>[0]>[0];
-  // Exercise the production folded authorization and fenced promotion inside the business project transaction.
-  async function commitRepair(tx: Tx, f: RepairFixture) {
+  async function attachVerifiedRepository(tx: Tx, f: RepairFixture) {
     await tx.execute(sql`SELECT id FROM account_integrations
       WHERE account_id = ${f.accountId} AND id = ${f.rotation.scopeId} FOR SHARE`);
     await tx
@@ -1240,33 +1236,10 @@ describePostgres("repository repair provenance and serialization", () => {
       .from(projects)
       .where(eq(projects.id, f.projectId))
       .for("no key update");
-    const observation = {
-      forgeRepoId: projectGitRemotes.forgeRepoId,
-      repairWork: repositoryRepairWorkSql(f.scopes),
-      repairAuthorized: repositoryRepairAuthorizedSql(f.admission),
-    };
-    const [updated] = await tx
+    await tx
       .update(projectGitRemotes)
       .set({ forgeRepoId: "7", state: "attached" })
-      .where(
-        and(eq(projectGitRemotes.id, f.remote.id), sql`${projectGitRemotes.forgeRepoId} IS NULL`),
-      )
-      .returning(observation);
-    const current =
-      updated ??
-      (
-        await tx
-          .select(observation)
-          .from(projectGitRemotes)
-          .where(eq(projectGitRemotes.id, f.remote.id))
-      )[0];
-    if (current?.forgeRepoId !== "7" || !current.repairAuthorized)
-      throw new ExternalAdmissionSupersededError("key");
-    if (
-      current.repairWork &&
-      !(await promoteRepositoryUrlCauses(tx, { ...f.scopes, admission: f.admission }))
-    )
-      throw new ExternalAdmissionSupersededError("key");
+      .where(eq(projectGitRemotes.id, f.remote.id));
   }
   async function projectId(f: RepairFixture) {
     return (
@@ -1280,172 +1253,53 @@ describePostgres("repository repair provenance and serialization", () => {
       .where(and(eq(causes.accountId, f.accountId), eq(causes.credentialKey, f.key.credentialKey)));
   }
 
-  it.each(["failure", "reset", "rotation"] as const)(
-    "rejects a stale absent repair after %s before commit",
-    async (change) => {
-      const f = await fixture();
-      const entered = barrier(),
-        release = barrier();
-      const holder = failureSession.db.transaction(async (tx) => {
-        if (change === "rotation")
-          await replaceVerifiedPatSlot(tx, f.accountId, f.rotation.scopeId, f.rotation);
-        else {
-          await recordExternalFailure(tx, externalFailureReport(f.admission, unavailable), {
-            now: clock,
-          });
-          if (change === "reset")
-            await clearExternalFailureCauses(
-              tx,
-              { accountId: f.accountId, credentialKey: f.key.credentialKey },
-              "retry",
-            );
-        }
-        entered.release();
-        await release.wait;
-      });
-      const held = Promise.allSettled([holder]);
-      await Promise.race([entered.wait, holder]);
-      const repair = recovering(repairSession, f.accountId).transaction((tx) =>
-        commitRepair(tx, f),
-      );
-      const drained = Promise.allSettled([repair]);
-      try {
-        expect(await env.waitUntilBlocked(repairSession, { operation: repair })).toContain(
-          failureSession.pid,
-        );
-      } finally {
-        release.release();
-        await held;
-      }
-      await holder;
-      await expect(repair).rejects.toBeInstanceOf(ExternalAdmissionSupersededError);
-      await drained;
-      expect(await projectId(f)).toBeNull();
-      if (change === "failure") expect((await scopedRows(f))[0]?.firstFailedAt).toEqual(clock);
-      const fresh = { ...f, admission: await externalCauseGate(seed.db, f.key) };
-      await repairSession.db.transaction((tx) => commitRepair(tx, fresh));
-      expect(await projectId(f)).toBe("7");
-    },
-  );
-
-  it.each(["failure-first", "repair-first"] as const)(
-    "never strands the first late URL failure (%s)",
-    async (order) => {
-      const f = await fixture();
-      const operation = await externalCauseGate(seed.db, {
-        ...f.key,
-        workKind: "forge_review_request:request_reviewers",
-      });
-      const entered = barrier(),
-        release = barrier();
-      const holderSession = order === "repair-first" ? repairSession : failureSession;
-      const contenderSession = order === "repair-first" ? failureSession : repairSession;
-      const fail = (tx: Tx) =>
-        recordExternalFailure(tx, externalFailureReport(operation, denied), {
-          now: clock,
-          owner: { workKind: "repair_test", workId: f.projectId },
-        });
-      const holder = holderSession.db.transaction(async (tx) => {
-        if (order === "repair-first") await commitRepair(tx, f);
-        else await fail(tx);
-        entered.release();
-        await release.wait;
-      });
-      const held = Promise.allSettled([holder]);
-      await Promise.race([entered.wait, holder]);
-      const contender = contenderSession.db.transaction(async (tx) => {
-        if (order === "repair-first") await fail(tx);
-        else await commitRepair(tx, f);
-      });
-      const drained = Promise.allSettled([contender]);
-      try {
-        expect(await env.waitUntilBlocked(contenderSession, { operation: contender })).toContain(
-          holderSession.pid,
-        );
-      } finally {
-        release.release();
-        await Promise.all([held, drained]);
-      }
-      await holder;
-      await contender;
-      expect(await projectId(f)).toBe("7");
-      const rows = await scopedRows(f);
-      const failed = must(
-        rows.find((row) => row.firstFailedAt !== null),
-        "promoted failure",
-      );
-      expect(failed).toMatchObject({
-        scopeKey: f.scopes.repositoryScopeKey,
-        firstFailedAt: clock,
-        blockedAt: clock,
-      });
-      expect(rows.filter((row) => row.scopeKey === f.key.scopeKey && row.firstFailedAt)).toEqual(
-        [],
-      );
-      expect(
-        (await seed.db.select().from(links).where(eq(links.workId, f.projectId)))[0]?.causeId,
-      ).toBe(failed.id);
-    },
-  );
-
-  it("holds project authority across authorization and promotion", async () => {
+  it("records the first late URL failure on the verified repository", async () => {
     const f = await fixture();
-    const unrelated = await externalCauseGate(seed.db, {
+    const operation = await externalCauseGate(seed.db, {
       ...f.key,
       workKind: "forge_review_request:request_reviewers",
     });
-    await recordExternalFailure(seed.db, externalFailureReport(unrelated, unavailable), {
-      now: clock,
-    });
     const entered = barrier(),
       release = barrier();
-    const repair = recovering(repairSession, f.accountId).transaction(async (tx) => {
-      await lockExternalCauseMutation(tx, f.accountId);
-      await tx
-        .select({ id: projects.id })
-        .from(projects)
-        .where(eq(projects.id, f.projectId))
-        .for("no key update");
-      expect(
-        (
-          await tx
-            .select({ authorized: repositoryRepairAuthorizedSql(f.admission) })
-            .from(projects)
-            .where(eq(projects.id, f.projectId))
-        )[0]?.authorized,
-      ).toBe(true);
-      await tx
-        .update(projectGitRemotes)
-        .set({ forgeRepoId: "7", state: "attached" })
-        .where(eq(projectGitRemotes.id, f.remote.id));
+    const fail = (tx: Tx) =>
+      recordExternalFailure(tx, externalFailureReport(operation, denied), {
+        now: clock,
+        owner: { workKind: "repair_test", workId: f.projectId },
+      });
+    const holder = repairSession.db.transaction(async (tx) => {
+      await attachVerifiedRepository(tx, f);
       entered.release();
       await release.wait;
-      expect(await promoteRepositoryUrlCauses(tx, { ...f.scopes, admission: f.admission })).toBe(
-        true,
-      );
     });
-    const held = Promise.allSettled([repair]);
-    await Promise.race([entered.wait, repair]);
-    const failure = recovering(failureSession, f.accountId).transaction((tx) =>
-      recordExternalFailure(tx, externalFailureReport(f.admission, unavailable), { now: clock }),
-    );
-    const drained = Promise.allSettled([failure]);
+    const held = Promise.allSettled([holder]);
+    await Promise.race([entered.wait, holder]);
+    const contender = failureSession.db.transaction(fail);
+    const drained = Promise.allSettled([contender]);
     try {
-      expect(await env.waitUntilBlocked(failureSession, { operation: failure })).toContain(
+      expect(await env.waitUntilBlocked(failureSession, { operation: contender })).toContain(
         repairSession.pid,
       );
     } finally {
       release.release();
       await Promise.all([held, drained]);
     }
-    await repair;
-    await failure;
+    await holder;
+    await contender;
     expect(await projectId(f)).toBe("7");
+    const rows = await scopedRows(f);
+    const failed = must(
+      rows.find((row) => row.firstFailedAt !== null),
+      "verified repository failure",
+    );
+    expect(failed).toMatchObject({
+      scopeKey: f.scopes.repositoryScopeKey,
+      firstFailedAt: clock,
+      blockedAt: clock,
+    });
+    expect(rows.filter((row) => row.scopeKey === f.key.scopeKey && row.firstFailedAt)).toEqual([]);
     expect(
-      (await scopedRows(f))
-        .filter((row) => row.firstFailedAt)
-        .every((row) => row.scopeKey === f.scopes.repositoryScopeKey),
-    ).toBe(true);
+      (await seed.db.select().from(links).where(eq(links.workId, f.projectId)))[0]?.causeId,
+    ).toBe(failed.id);
   });
 
   it("a tombstone Retry during a healthy repair leaves the committed identity unblocked", async () => {
@@ -1462,7 +1316,7 @@ describePostgres("repository repair provenance and serialization", () => {
     const entered = barrier(),
       release = barrier();
     const repair = recovering(repairSession, f.accountId).transaction(async (tx) => {
-      await commitRepair(tx, f);
+      await attachVerifiedRepository(tx, f);
       entered.release();
       await release.wait;
     });
@@ -1491,7 +1345,7 @@ describePostgres("repository repair provenance and serialization", () => {
     const entered = barrier(),
       release = barrier();
     const repair = recovering(repairSession, f.accountId).transaction(async (tx) => {
-      await commitRepair(tx, f);
+      await attachVerifiedRepository(tx, f);
       entered.release();
       await release.wait;
     });
@@ -1537,18 +1391,18 @@ describePostgres("repository repair provenance and serialization", () => {
       const entered = barrier(),
         release = barrier();
       const repair = recovering(repairSession, f.accountId).transaction(async (tx) => {
-        await tx
-          .select({ id: projects.id })
-          .from(projects)
-          .where(eq(projects.id, f.projectId))
-          .for("no key update");
         if (change === "generation") {
+          await tx
+            .select({ id: projects.id })
+            .from(projects)
+            .where(eq(projects.id, f.projectId))
+            .for("no key update");
           await tx
             .update(projectGitRemotes)
             .set({ forgeRepoId: "7", state: "attached", forgeAutomationEpoch: randomUUID() })
             .where(eq(projectGitRemotes.id, f.remote.id));
         } else {
-          await commitRepair(tx, f);
+          await attachVerifiedRepository(tx, f);
           if (change === "two-identities")
             await tx
               .update(projectGitRemotes)

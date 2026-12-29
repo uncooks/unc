@@ -1,3 +1,4 @@
+import type { RemoteHookCleanupFence } from "../helpers/remote-hook-cleanup";
 import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import { gitTokenBinding } from "@/lib/sealed-secret";
@@ -26,7 +27,6 @@ import * as hookFailure from "@/server/git/remote-hook-failure";
 import { createRemoteHookCleanupJob } from "@/server/git/remote-hook-jobs";
 import { remoteHasAppDelivery } from "@/server/git/remote-connection";
 import type {
-  RemoteHookCleanupFence,
   RemoteHookOperation,
   RemoteHookRegistrationFence,
 } from "@/server/git/remote-hook-contracts";

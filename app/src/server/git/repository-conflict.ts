@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
-import type { AppDb } from "@/server/db/client";
 import { projectGitRemotes as remotes, tasks, type GitProvider } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { deferPublication } from "@/server/task-state/effects/deferred-dispatch";
@@ -158,19 +157,6 @@ export async function recordRepositoryObservationsInTransaction(
     });
   }
   return conflicts.length;
-}
-
-/** For observations whose account/credential admission does not require transaction-local locks. */
-export function recordRepositoryObservations(
-  db: AppDb,
-  accountId: string,
-  observations: readonly RepositoryObservation[],
-  assertFresh?: (tx: Tx) => Promise<void>,
-): Promise<number> {
-  if (!observations.length) return Promise.resolve(0);
-  return db.transaction((tx) =>
-    recordRepositoryObservationsInTransaction(tx, accountId, observations, assertFresh),
-  );
 }
 
 /**

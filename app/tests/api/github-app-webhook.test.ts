@@ -1,3 +1,4 @@
+import { claimTestWebhookDelivery } from "../helpers/webhook-delivery-claim";
 import { createSqlStatementCounter } from "../helpers/sql-budget";
 import { instrumentPgliteStatements } from "../helpers/db";
 import {
@@ -35,7 +36,6 @@ import { createAppHookRedeliverer } from "@/server/git/github-app/hook-redeliver
 import { finishWithoutEffect } from "@/server/git/github-app/installation-lifecycle";
 import { bumpInstallationReconcile } from "@/server/git/github-app/reconcile-pending";
 import {
-  claimWebhookDelivery,
   failWebhookDeliveryStandalone,
   WEBHOOK_CLAIM_LEASE_MS,
   type IncomingWebhookDelivery,
@@ -52,10 +52,8 @@ import {
   registerWebhookRedeliverer,
   runWebhookRecoveryBatch,
 } from "@/server/git/webhook-delivery-recovery";
-import {
-  GITHUB_APP_SYNC_FAILED,
-  syncInstallation,
-} from "@/server/git/github-app/installation-sync";
+import { syncInstallation } from "@/server/git/github-app/installation-sync";
+import { GITHUB_APP_SYNC_FAILED } from "@/server/git/github-app/coverage";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { signUpAndCreateOrganization } from "../helpers/fixtures";
 import { InAppForgeTokenMinter } from "@/server/git/forge-token-minter";
@@ -185,7 +183,7 @@ function receiptInput(deliveryId: string, signed: Signed, event: string): Incomi
 
 /** A claim held by a request that has not finished, bumped the way the route bumps. */
 async function holdClaim(deliveryId: string, signed: Signed, event: string) {
-  const claim = await claimWebhookDelivery(db, receiptInput(deliveryId, signed, event), {
+  const claim = await claimTestWebhookDelivery(db, receiptInput(deliveryId, signed, event), {
     inClaim: (tx, result) =>
       bumpInstallationReconcile(tx, "42", {
         inlineReconcile: result.kind === "claimed" && event !== "ping",
@@ -1074,7 +1072,7 @@ describe("installation recovery admission budgets", () => {
     github.setPageSize(pageSize);
     const now = later(60_000);
     for (let i = 0; i < size; i++) {
-      const claim = await claimWebhookDelivery(
+      const claim = await claimTestWebhookDelivery(
         db,
         receiptInput(`budget-${i}`, sign(lifecyclePayload("removed")), "push"),
       );
@@ -1216,7 +1214,7 @@ describe("webhook delivery recovery", () => {
     const failure = vi.fn(() => new Response("{}", { status: 403 }));
     github.setIntercept(({ path }) => (path === "/app/hook/deliveries" ? failure() : undefined));
     for (const id of ["blocked-redelivery-1", "blocked-redelivery-2"]) {
-      const claim = await claimWebhookDelivery(
+      const claim = await claimTestWebhookDelivery(
         db,
         receiptInput(id, sign(lifecyclePayload("removed")), "push"),
       );
@@ -1230,7 +1228,7 @@ describe("webhook delivery recovery", () => {
         .filter((row) => row.deliveryId.startsWith("blocked-redelivery"))
         .every((row) => row.retryGaveUpAt !== null),
     ).toBe(true);
-    const claim = await claimWebhookDelivery(
+    const claim = await claimTestWebhookDelivery(
       db,
       receiptInput("blocked-redelivery-3", sign(lifecyclePayload("removed")), "push"),
     );
@@ -1252,7 +1250,7 @@ describe("webhook delivery recovery", () => {
       { id: "lifecycle-failure", event: "installation_repositories" },
       { id: "routed-failure", event: "push" },
     ]) {
-      const claim = await claimWebhookDelivery(
+      const claim = await claimTestWebhookDelivery(
         db,
         receiptInput(id, sign(lifecyclePayload("removed")), event),
       );
@@ -1270,7 +1268,7 @@ describe("webhook delivery recovery", () => {
   it("expires an abandoned claim, redelivers it and lets the redelivered request finish it", async () => {
     github.installations.get(42)?.repos.splice(1, 1);
     const signed = sign(lifecyclePayload("removed", { repositories_removed: [B] }));
-    const claim = await claimWebhookDelivery(db, {
+    const claim = await claimTestWebhookDelivery(db, {
       scope: "installation",
       installationId: "42",
       projectId: null,
@@ -1383,7 +1381,7 @@ describe("webhook delivery recovery", () => {
         createAppHookRedeliverer({ minter: github.minter }),
       ),
     ];
-    const claim = await claimWebhookDelivery(db, {
+    const claim = await claimTestWebhookDelivery(db, {
       scope: "app",
       installationId: null,
       projectId: null,

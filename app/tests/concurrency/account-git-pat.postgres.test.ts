@@ -57,7 +57,7 @@ import { restoreRuntimeRelayError } from "@/server/replica/runtime";
 import { GITHUB_APP_ENV_KEYS, loadGithubAppCredentials } from "@/server/git/github-app/config";
 import { storeGithubAppConversion } from "@/server/git/github-app/manifest";
 import { FAKE_GITHUB_APP_CREDENTIALS } from "../helpers/fake-github-app";
-import { recordRepositoryObservations } from "@/server/git/repository-conflict";
+import { recordRepositoryObservationsInTransaction } from "@/server/git/repository-conflict";
 import * as userSignals from "@/server/engine/user-signals";
 import { ulid } from "ulid";
 import { branchUrlFor } from "@/lib/git-urls";
@@ -151,9 +151,9 @@ import {
   sendGitPushSshPermission,
   startCoordinatorPush,
 } from "@/server/engine/git-push-requests";
-import { refreshRemoteBranchRules } from "@/server/git/remote-branch-rules";
+import { observeDefaultSigningRule } from "../helpers/remote-branch-rules";
 import { effectiveGitRepoUrl, repositoryCoordinates } from "@/server/git/repo-url";
-import { readEligibleAccountPats } from "@/server/git/pat-eligibility";
+import { readPatCoverage } from "../helpers/pat-coverage";
 import {
   createGitPat,
   refreshGitPat,
@@ -1083,15 +1083,11 @@ describePostgres("SSH final permission against repository replacement and signed
   }
 
   function publishRule(f: SshFixture) {
-    return refreshRemoteBranchRules(
-      writer.db,
-      {
-        accountId: f.accountId,
-        projectId: f.projectId,
-        remoteId: f.remote.id,
-      },
-      "main",
-    );
+    return observeDefaultSigningRule(writer.db, {
+      accountId: f.accountId,
+      projectId: f.projectId,
+      remoteId: f.remote.id,
+    });
   }
 
   async function readRule(f: SshFixture) {
@@ -7616,7 +7612,7 @@ describePostgres("account Git PAT authority races", () => {
       const before = await snapshot(baseline.integrationId);
       expect(gitPatConfigSchema.parse(before.row?.config).expiresAt).toBe(expiresAt);
       const eligibility = () =>
-        readEligibleAccountPats(writer.db, {
+        readPatCoverage(writer.db, {
           accountId,
           projectId: PROJECT,
           provider: "github",
@@ -7702,7 +7698,7 @@ describePostgres("account Git PAT authority races", () => {
   });
 
   function gitlabCandidates(forgeRepoId: string) {
-    return readEligibleAccountPats(reader.db, {
+    return readPatCoverage(reader.db, {
       accountId,
       projectId: PROJECT,
       provider: "gitlab",
@@ -7721,7 +7717,10 @@ describePostgres("account Git PAT authority races", () => {
     const baseline = await create("gitlab");
     const before = await snapshot(baseline.integrationId);
     expect(await gitlabCandidates("41")).toEqual([
-      expect.objectContaining({ integrationId: baseline.integrationId, expiresAt: tokenExpiry }),
+      expect.objectContaining({
+        integrationId: baseline.integrationId,
+        tokenExpiresAt: tokenExpiry,
+      }),
     ]);
 
     membershipExpiresAt = deadline;
@@ -7765,7 +7764,7 @@ describePostgres("account Git PAT authority races", () => {
           expect(await gitlabCandidates("42")).toEqual([
             expect.objectContaining({
               integrationId: baseline.integrationId,
-              expiresAt: tokenExpiry,
+              tokenExpiresAt: tokenExpiry,
             }),
           ]);
         } finally {
@@ -11227,9 +11226,11 @@ describePostgres("account Git PAT authority races", () => {
               await consumeRemoteHookChanges(writer.db, 100);
               if (!gh) {
                 expect(
-                  await recordRepositoryObservations(writer.db, accountId, [
-                    { gitProvider: provider, repoUrl: transport, repoId: "404" },
-                  ]),
+                  await writer.db.transaction((tx) =>
+                    recordRepositoryObservationsInTransaction(tx, accountId, [
+                      { gitProvider: provider, repoUrl: transport, repoId: "404" },
+                    ]),
+                  ),
                 ).toBe(1);
               } else await grant(false);
               await consumeRemoteHookChanges(writer.db, 100);
@@ -12684,7 +12685,7 @@ describePostgres("account Git PAT authority races", () => {
                   expect(shown?.refData).not.toHaveProperty(key);
                 expect((await review.fresh())?.reviewChecksPending).toBe(true);
               };
-              const { ciHandoffTaskIds, ciHandoffTaskIdsForHeads } =
+              const { ciHandoffTaskIds, ciHandoffTaskIdsForDelivery } =
                 await import("@/server/integrations/forge/ci-handoff");
               if (failedAdoption) {
                 const { anchor } = await preparePinnedFence(db, input);
@@ -12710,7 +12711,10 @@ describePostgres("account Git PAT authority races", () => {
                 const inputs = await queued();
                 expect(inputs).toHaveLength(1);
                 const inputRow = inputs[0];
-                if (!inputRow) throw Error("missing handoff");
+                if (!inputRow?.integrationDeliveryId) throw Error("missing handoff delivery");
+                expect(
+                  await ciHandoffTaskIdsForDelivery(db, inputRow.integrationDeliveryId),
+                ).toEqual([taskId]);
                 const sends: string[] = [];
                 const sent = await dispatchMachineInput(
                   {
@@ -12755,7 +12759,7 @@ describePostgres("account Git PAT authority races", () => {
               await change({ repoId: "42" });
               await hidden();
               expect(await direct()).toBe(false);
-              expect(await ciHandoffTaskIdsForHeads(db, [head.id])).toEqual([]);
+              expect(await ciHandoffTaskIds(db, head)).toEqual([]);
               const [passed] = await db
                 .select()
                 .from(artifacts)
@@ -12781,7 +12785,6 @@ describePostgres("account Git PAT authority races", () => {
               await db.insert(forgeCiHeadStates).values(otherHead);
               const inert = async () => {
                 expect(await ciHandoffTaskIds(db, otherHead)).toEqual([]);
-                expect(await ciHandoffTaskIdsForHeads(db, [otherHead.id])).toEqual([]);
                 expect((await review.fresh())?.ciOutcomeHandoff).toBeNull();
                 expect(await notices()).toHaveLength(0);
               };
@@ -12821,7 +12824,7 @@ describePostgres("account Git PAT authority races", () => {
                   refData: { repository: { host: legacy.host }, ci_build: "success" },
                 },
               ]);
-              expect(await ciHandoffTaskIdsForHeads(db, [head.id])).toEqual([taskId]);
+              expect(await ciHandoffTaskIds(db, head)).toEqual([taskId]);
               expect(await ciHandoffTaskIds(db, { ...head, host: legacy.host })).toEqual([]);
               if (designated) {
                 status.targetBranch = "elsewhere";

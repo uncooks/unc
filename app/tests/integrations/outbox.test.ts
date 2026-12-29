@@ -136,7 +136,7 @@ import {
   GitProviderRateLimitedError,
   RepositoryIdentityPreparationError,
 } from "@/server/git/errors";
-import { RuntimeRequiredError } from "@/server/git/provider";
+import { RuntimeRequiredError } from "@/server/git/runtime-required";
 import { CommandNotDispatchedError } from "@/server/runtime/connection";
 import type { OutboxOpPayload, LoopCreateRevisionConfig } from "@/server/db/json-types";
 import type { JsonValue, JsonObject } from "@/lib/json-value";

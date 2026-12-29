@@ -31,10 +31,7 @@ import {
   externalFailureFromError,
   externalFailureReport,
   externalRetryDecision,
-  externalWorkRegistryComplete,
-  integrationScopeKey,
   linkBlockedWork,
-  promoteRepositoryUrlCauses,
   registerExternalWorkKind,
   repositoryScopeKey,
   withExternalCause,
@@ -330,7 +327,6 @@ describe("external failure policy", () => {
       expect(error).toBe(failure);
       expect(externalFailureFromError(failure)?.failure.message).not.toContain("sensitive");
     }
-    expect(integrationScopeKey("i")).toBe("integration:i");
     expect(
       repositoryScopeKey({
         provider: "github",
@@ -560,7 +556,7 @@ describe("external failure policy", () => {
     });
   });
 
-  it("promotes raw git URL failure evidence using captured forge provenance", async () => {
+  it("records raw git URL failures on the verified repository using captured forge provenance", async () => {
     const account = await seedAccount(fixture.db, { slug: "raw-git-provenance" });
     const repoUrl = "https://github.com/A/Raw.git";
     const remoteId = await addUrlWitness("raw-git-project", account.id, repoUrl);
@@ -578,18 +574,8 @@ describe("external failure policy", () => {
     };
     const raw = await externalCauseGate(fixture.db, rawKey);
     expect(raw.repositoryScope?.provider).toBe("github");
-    await record(externalFailureReport(raw, failure), start);
-    const repair = await externalCauseGate(fixture.db, repairKey);
     await verifyIdentity(remoteId, "7");
-    expect(
-      await promoteRepositoryUrlCauses(fixture.db, {
-        accountId: account.id,
-        credentialKey: repairKey.credentialKey,
-        urlScopeKey: repairKey.scopeKey,
-        repositoryScopeKey: repositoryScopeKey({ provider: "github", repoUrl, repoId: "7" }),
-        admission: repair,
-      }),
-    ).toBe(true);
+    await record(externalFailureReport(raw, failure), start);
     expect((await fixture.db.select().from(externalFailureCauses))[0]).toMatchObject({
       system: "git",
       scopeKey: "repo:github:github.com:7",
@@ -607,43 +593,6 @@ describe("external failure policy", () => {
     ).toBe(true);
   });
 
-  it("promotes URL-scoped failure clocks", async () => {
-    const account = await seedAccount(fixture.db, { slug: "repo-fixture" });
-    const scoped: ExternalCauseKey = {
-      ...key,
-      accountId: account.id,
-      system: "github",
-      workKind: "forge_review_request:request_reviewers",
-      scopeKey: "repo-url:github.com/a/b",
-    };
-    const remoteId = await addUrlWitness(
-      "promotion-project",
-      account.id,
-      "https://github.com/A/B.git",
-    );
-    await record(
-      externalFailureReport(await externalCauseGate(fixture.db, scoped, { now: start }), failure),
-      start,
-    );
-    const admission = await externalCauseGate(
-      fixture.db,
-      { ...scoped, workKind: "forge_repository_id_repair:probe" },
-      { now: start },
-    );
-    await verifyIdentity(remoteId, "7");
-    await promoteRepositoryUrlCauses(fixture.db, {
-      accountId: account.id,
-      credentialKey: scoped.credentialKey,
-      urlScopeKey: scoped.scopeKey,
-      repositoryScopeKey: "repo:github:github.com:7",
-      admission,
-    });
-    const [row] = await fixture.db
-      .select()
-      .from(externalFailureCauses)
-      .where(eq(externalFailureCauses.scopeKey, "repo:github:github.com:7"));
-    expect(row?.firstFailedAt).toEqual(start);
-  });
   it("keeps skipped owners pending and revives them through the owner-first sweep", async () => {
     const account = await seedAccount(fixture.db, { slug: "pending-owner" });
     let available = false;
@@ -883,7 +832,6 @@ describe("external failure policy", () => {
         for (const hook of ["settleOutstanding", "unblock", "lockUnblockOwners"] as const)
           expect(registry.hasExternalWorkHook(kind, hook), `${kind}.${hook}`).toBe(true);
       }
-      expect(externalWorkRegistryComplete()).toBe(true);
       // Preparation and once-only review own no durable rows, including caller effects.
       for (const kind of ["forge_repository_id_repair", "forge_review_request"])
         expect(

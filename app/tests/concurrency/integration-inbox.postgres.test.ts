@@ -1,8 +1,9 @@
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
 import { removalPending } from "@/server/engine/agent-data-removal";
 import { FOLLOWUP_REMOVAL_WAIT_CODE } from "@/server/engine/agent-data-removal-state";
 import { confirmTestAgentDataRemoval } from "../helpers/runtime-fixtures";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { attachTestRemote } from "../helpers/postgres-task-state";
 import { defaultProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { fixtureCredentials, insertFixtureCredential } from "../helpers/fixture-authority";
@@ -4324,7 +4325,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       if (/from "documents".*for update nowait/i.test(q)) triedDocument = true;
       if (triedDocument && /^rollback/i.test(q)) rolledBack.release();
     };
-    const deleting = createRepositoryDeletion(first.db).remove({
+    const deleting = createRemoteDeletion(first.db, repositoryDeletionOwner(first.db)).remove({
       target: { kind: "project", accountId: f.accountId, projectId: f.projectId },
       actorUserId: f.userId,
       forceAbandonSlackCanvases: false,
@@ -10053,7 +10054,7 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
           throw new Error("Deferral did not discover its durable recipient");
         }),
       ]);
-      const owner = createRepositoryDeletion(second.db);
+      const owner = createRemoteDeletion(second.db, repositoryDeletionOwner(second.db));
       const target = { kind: "project" as const, accountId: s.accountId, projectId: s.projectId };
       const deletion = await owner.remove({
         target,

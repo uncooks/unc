@@ -1,3 +1,4 @@
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
 import { insertFixtureCredential } from "../helpers/fixture-authority";
 import {
   foldExpiringCanvasGrantReceipts,
@@ -118,7 +119,7 @@ import { withCanvasTaskLocks } from "@/server/integrations/slack/canvas-lock";
 import { appRouter } from "@/server/trpc/router";
 import { closeConversationAsMember } from "@/server/engine/conversation-close";
 import { resolveTaskState } from "@/server/task-state/resolve";
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { buildMcpSession, scaffoldTask, scaffoldTaskView } from "../helpers/fixtures";
 import {
   createSlackCanvasImportSource,
@@ -538,7 +539,7 @@ describePostgres("Canvas access reconcile races", () => {
     const transport = vi
       .spyOn(slackTransport, "defaultSlackClientFactory")
       .mockImplementation(() => createFakeSlackClient());
-    return createRepositoryDeletion(db)
+    return createRemoteDeletion(db, repositoryDeletionOwner(db))
       .remove({
         target: { kind: "project", accountId, projectId },
         actorUserId: userId,

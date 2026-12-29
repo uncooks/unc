@@ -1,3 +1,4 @@
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
 import { removalPending } from "@/server/engine/agent-data-removal";
 import { sendAgentDataRemovals } from "@/server/engine/agent-data-removal-dispatch";
 import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
@@ -31,7 +32,7 @@ import {
   requestHardDeletion,
   type HardDeletionTarget,
 } from "@/server/engine/hard-deletion";
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { beginResultCardDeletion } from "@/server/db/wave1-deletion";
 import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
 import { drainDueJob } from "../helpers/drain-due-job";
@@ -1305,7 +1306,10 @@ describe("background hard deletion", () => {
       await lease.expire();
       const firstClaim = new Date(Date.now() + LATER);
       // A worker claims the request, then dies before it runs or reports back.
-      const abandoned = await createRepositoryDeletion(f.testDb).job.claim(f.testDb, {
+      const abandoned = await createRemoteDeletion(
+        f.testDb,
+        repositoryDeletionOwner(f.testDb),
+      ).job.claim(f.testDb, {
         limit: 10,
         now: firstClaim,
       });

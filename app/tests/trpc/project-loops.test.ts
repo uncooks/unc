@@ -34,7 +34,6 @@ import { seedTestGitPat } from "../helpers/secrets";
 import { registerForgeRoutingProvider } from "@/server/integrations/forge/routing-provider";
 import {
   FORGE_SEED_CATALOG_VERSION,
-  createForgeSeedTargetLister,
   listRemoteForgeSeedTargets,
 } from "@/server/integrations/forge/loop-seeds";
 import { lockProjectCoverage, lockRemoteCoverage } from "@/server/git/remote-connection";
@@ -9341,11 +9340,11 @@ describe("forge seed loops and PAT catalog exposure", () => {
   );
   it("reconciliation retains the explicitly chosen principal after membership removal", async () => {
     const { target } = await setupForge("github");
-    const result = await createForgeSeedTargetLister("github")(db, { limit: 10 });
+    const result = await listRemoteForgeSeedTargets(db, "github", { limit: 10 });
     expect(result.targets).toContainEqual(target);
     expect(result.nextCursor).toBeNull();
     await db.delete(members).where(eq(members.userId, s.userId));
-    expect((await createForgeSeedTargetLister("github")(db, { limit: 10 })).targets).toContainEqual(
+    expect((await listRemoteForgeSeedTargets(db, "github", { limit: 10 })).targets).toContainEqual(
       target,
     );
   });
@@ -10135,7 +10134,7 @@ describe("explicit forge automation Connect", () => {
       }
       await expect(connect(input)).resolves.toMatchObject({ configured: true });
       const target = required(
-        (await createForgeSeedTargetLister("github")(db, { limit: 100, includeSettled: true }))
+        (await listRemoteForgeSeedTargets(db, "github", { limit: 100, includeSettled: true }))
           .targets[0],
       );
       expect(target.connection.connectionKey).toBe(input.connectionKey);
@@ -10195,7 +10194,7 @@ describe("explicit forge automation Connect", () => {
     "never reconciles credential-only %s projects and publishes exact explicit choices",
     async (provider) => {
       const input = await fixture(provider);
-      expect((await createForgeSeedTargetLister(provider)(db, { limit: 100 })).targets).toEqual([]);
+      expect((await listRemoteForgeSeedTargets(db, provider, { limit: 100 })).targets).toEqual([]);
       expect(await caller.list({ projectId: s.projectId })).toHaveLength(0);
       await connect(input);
       const seeds = await caller.list({ projectId: s.projectId });

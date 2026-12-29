@@ -4,8 +4,6 @@ import {
   CI_LOG_EXCERPT_MAX_LINES,
   excerptCiLog,
   sanitizeCiLogText,
-  sanitizeTestMessage,
-  splitCiLog,
   stripArtifactHints,
 } from "@/server/git/log-sanitize";
 
@@ -14,7 +12,6 @@ describe("sanitizeCiLogText", () => {
     const secret = `whsec_${Buffer.alloc(32, 251).toString("base64")}`;
     expect(secret).toMatch(/[+/]/);
     expect(sanitizeCiLogText(`key=${secret} done`)).toBe("key=[redacted] done");
-    expect(sanitizeTestMessage(`key=${secret} done`, 1000)).toBe("key=[redacted] done");
   });
 
   it("returns empty string for empty input", () => {
@@ -307,10 +304,10 @@ describe("stripArtifactHints", () => {
   });
 });
 
-describe("splitCiLog", () => {
+describe("CI log redaction", () => {
   const green = (cmd: string) => `\x1b[32;1m$ ${cmd}\x1b[0;m`;
 
-  it("slices a GitLab script section from the last runner-echoed command", () => {
+  it("keeps the script output and job summary", () => {
     const raw = [
       "section_start:1:prepare_script\r\x1b[0Kprepare",
       "section_end:1:prepare_script\r\x1b[0K",
@@ -325,15 +322,14 @@ describe("splitCiLog", () => {
       "section_start:4:upload_artifacts_on_failure\r\x1b[0KUploading artifacts for failed job",
       "ERROR: Job failed: exit code 1",
     ].join("\n");
-    const { failedStep, logText } = splitCiLog(raw);
-    expect(failedStep).toEqual({
-      command: "cd app && pnpm test:e2e",
-      logText: "$ pnpm test:e2e\n$ E2E_DB=pglite node scripts/run-lane.mjs e2e\n  1 failed",
-    });
+    const logText = sanitizeCiLogText(raw);
+    expect(logText).toContain(
+      "$ pnpm test:e2e\n$ E2E_DB=pglite node scripts/run-lane.mjs e2e\n  1 failed",
+    );
     expect(logText).toContain("ERROR: Job failed");
   });
 
-  it("redacts credentials in a GitLab failed command and the notice that shows it", () => {
+  it("redacts credentials echoed in GitLab commands", () => {
     const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln";
     const raw = [
       "section_start:2:step_script\r\x1b[0K",
@@ -344,56 +340,11 @@ describe("splitCiLog", () => {
       "fatal: Authentication failed",
       "section_end:3:step_script\r\x1b[0K",
     ].join("\n");
-    const { failedStep } = splitCiLog(raw);
-    const notice = `Failed command: ${failedStep?.command ?? ""}`;
-    for (const text of [failedStep?.command ?? "", failedStep?.logText ?? "", notice]) {
-      expect(text).not.toContain("secret-value");
-      expect(text).not.toContain(jwt);
-      expect(text).not.toContain("glpat-abcdef123456");
-    }
-    expect(failedStep?.command).toBe("git push https://oauth2:[redacted]@gitlab.example/o/r.git");
-    expect(notice).toContain("Failed command: git push https://oauth2:[redacted]@");
-  });
-
-  it("ends a GitLab script section that never closes at the next runner section", () => {
-    const raw = [
-      "section_start:2:step_script\r\x1b[0K",
-      green("make test"),
-      "killed",
-      "section_start:4:after_script\r\x1b[0KRunning after_script",
-      green("coverage xml"),
-      "ERROR: Job failed: exit code 137",
-    ].join("\n");
-    expect(splitCiLog(raw).failedStep).toEqual({
-      command: "make test",
-      logText: "$ make test\nkilled",
-    });
-  });
-
-  it("keeps every failing GitHub step when a continue-on-error step also failed", () => {
-    const raw = [
-      "2026-10-08T01:00:00.0000000Z ##[group]Run npm run lint",
-      "2026-10-08T01:00:00.0000000Z npm run lint",
-      "2026-10-08T01:00:00.0000000Z shell: /usr/bin/bash -e {0}",
-      "2026-10-08T01:00:00.0000000Z ##[endgroup]",
-      "2026-10-08T01:00:01.0000000Z lint: 3 problems",
-      "2026-10-08T01:00:01.0000000Z ##[error]Process completed with exit code 1.",
-      "2026-10-08T01:00:02.0000000Z ##[group]Run npm test",
-      "2026-10-08T01:00:02.0000000Z npm test",
-      "2026-10-08T01:00:02.0000000Z shell: /usr/bin/bash -e {0}",
-      "2026-10-08T01:00:02.0000000Z ##[endgroup]",
-      "2026-10-08T01:00:03.0000000Z FAIL a.test.js",
-      "2026-10-08T01:00:03.0000000Z ##[error]Process completed with exit code 1.",
-      "2026-10-08T01:00:04.0000000Z Post job cleanup.",
-    ].join("\n");
-    const step = splitCiLog(raw).failedStep;
-    expect(step?.command).toBeNull();
-    expect(step?.logText).toContain("▶ npm run lint");
-    expect(step?.logText).toContain("lint: 3 problems");
-    expect(step?.logText).toContain("▶ npm test");
-    expect(step?.logText).toContain("FAIL a.test.js");
-    expect(step?.logText).not.toContain("Process completed");
-    expect(step?.logText).not.toContain("Post job cleanup");
+    const logText = sanitizeCiLogText(raw);
+    expect(logText).not.toContain("secret-value");
+    expect(logText).not.toContain(jwt);
+    expect(logText).not.toContain("glpat-abcdef123456");
+    expect(logText).toContain("$ git push https://oauth2:[redacted]@gitlab.example/o/r.git");
   });
 
   it("redacts a credential in a failing GitHub step title", () => {
@@ -411,10 +362,10 @@ describe("splitCiLog", () => {
       "FAIL a.test.js",
       "##[error]Process completed with exit code 1.",
     ].join("\n");
-    const step = splitCiLog(raw).failedStep;
-    expect(step?.logText).toContain("▶ curl --fail https://example.test/?token=[redacted]");
-    expect(step?.logText).toContain("▶ npm test");
-    expect(step?.logText).not.toContain("secret-value");
+    const logText = sanitizeCiLogText(raw);
+    expect(logText).toContain("Run curl --fail https://example.test/?token=[redacted]");
+    expect(logText).toContain("FAIL a.test.js");
+    expect(logText).not.toContain("secret-value");
   });
 
   it("redacts tokens, JWTs and access tokens", () => {
@@ -423,7 +374,7 @@ describe("splitCiLog", () => {
       "auth eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl",
       "GITHUB=ghp_abcdefghijklmnop glpat-abcdef123",
     ].join("\n");
-    expect(splitCiLog(raw).logText).toBe(
+    expect(sanitizeCiLogText(raw)).toBe(
       [
         "Uploading to https://gitlab.example/api?token=[redacted]&x=1",
         "auth [redacted]",
@@ -444,24 +395,5 @@ describe("splitCiLog", () => {
         'curl --user deploy:demo\ncurl --user="deploy:demo pw"\ncurl -u deploy:demo',
       ),
     ).toBe("curl --user [redacted]\ncurl --user=[redacted]\ncurl -u [redacted]");
-  });
-});
-
-describe("sanitizeTestMessage", () => {
-  it("keeps a message that fits whole, minus artifact hints", () => {
-    expect(sanitizeTestMessage("\x1b[31mE   assert 1 == 2\x1b[0m", 100)).toBe("E   assert 1 == 2");
-  });
-
-  it("keeps the head and the closing error of a message over the cap", () => {
-    const message = [
-      "def test_complete():",
-      ...Array.from({ length: 200 }, (_, i) => `    frame ${String(i)}`),
-      "E   ValueError: Please update ase/cli/complete.py",
-    ].join("\n");
-    const out = sanitizeTestMessage(message, 400);
-    expect(out.length).toBeLessThanOrEqual(400);
-    expect(out.startsWith("def test_complete():")).toBe(true);
-    expect(out).toContain("\n…\n");
-    expect(out.endsWith("E   ValueError: Please update ase/cli/complete.py")).toBe(true);
   });
 });

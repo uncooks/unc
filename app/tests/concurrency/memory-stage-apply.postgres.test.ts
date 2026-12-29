@@ -1,5 +1,6 @@
 import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { recoverExpiredEffectLeases } from "@/server/task-state/effects/recovery";
 import type { JsonValue } from "@/lib/json-value";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -503,7 +504,7 @@ describePostgres("memory stage publication under independent PostgreSQL backends
         diff: { type: "memory", content: { old: "Private historical plaintext", new: null } },
       });
       if (scope === "project") {
-        await createRepositoryDeletion(direct.db).remove({
+        await createRemoteDeletion(direct.db, repositoryDeletionOwner(direct.db)).remove({
           target: {
             kind: "project",
             accountId: f.scaffold.accountId,
@@ -514,7 +515,10 @@ describePostgres("memory stage publication under independent PostgreSQL backends
           forceAbandonSlackTokens: false,
         });
       } else {
-        const outcome = await createRepositoryDeletion(direct.db).remove({
+        const outcome = await createRemoteDeletion(
+          direct.db,
+          repositoryDeletionOwner(direct.db),
+        ).remove({
           target: { kind: "account", accountId: f.scaffold.accountId },
           actorUserId: f.scaffold.userId,
           forceAbandonSlackCanvases: false,
@@ -3298,7 +3302,7 @@ describePostgres("memory stage publication under independent PostgreSQL backends
       expect(
         await env.readCommitted("SELECT visibility FROM memories WHERE id=$1", [secondBase.id]),
       ).toEqual([{ visibility: 4 }]);
-      await createRepositoryDeletion(direct.db).remove({
+      await createRemoteDeletion(direct.db, repositoryDeletionOwner(direct.db)).remove({
         target: {
           kind: "project",
           accountId: f.scaffold.accountId,
