@@ -613,11 +613,14 @@ pub(crate) fn envelope_stream_barrier(envelope: &serde_json::Value) -> (uuid::Uu
     )
 }
 
-pub(crate) fn assert_snapshot_digest(envelope: &serde_json::Value, expected: &str) {
+pub(crate) fn assert_snapshot_digest(
+    envelope: &serde_json::Value,
+    expected: unc_runtime::wire::SnapshotDigest,
+) {
     let digest = envelope["signal"]["snapshotDigest"]
         .as_str()
         .expect("ActiveAgents must carry snapshotDigest");
-    assert_eq!(digest, expected);
+    assert_eq!(digest, serde_json::to_value(expected).unwrap());
     assert_eq!(digest.len(), 64);
     assert!(
         digest

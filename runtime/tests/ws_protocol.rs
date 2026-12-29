@@ -205,7 +205,7 @@ async fn handshake_and_active_agents() {
     let (stream_epoch, high_water) = envelope_stream_barrier(&active_envelope);
     let empty_digest =
         unc_runtime::wire::active_agents_snapshot_digest(&[], stream_epoch, high_water);
-    assert_snapshot_digest(&active_envelope, empty_digest.as_str());
+    assert_snapshot_digest(&active_envelope, empty_digest);
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), client_handle).await;
@@ -678,7 +678,7 @@ async fn disconnected_spawn_failure_is_buffered_with_session_identity() {
     );
     let empty_digest =
         unc_runtime::wire::active_agents_snapshot_digest(&[], stream_epoch, high_water);
-    assert_snapshot_digest(&second_active, empty_digest.as_str());
+    assert_snapshot_digest(&second_active, empty_digest);
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), client_handle).await;
