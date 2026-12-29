@@ -29,19 +29,3 @@ export function codeValidationTopologyIsEligible(topology: {
     topology.validator.executionRepo?.readOnly !== true
   );
 }
-
-/**
- * A completed code validation covers the latest code-producing artifact.
- * PR artifacts are delivery metadata: creating or refreshing one cannot make
- * an already-reviewed commit stale.
- */
-export function codeValidationCoversArtifact(
-  completedAt: Date | null,
-  latestCodeArtifactAt: Date | null,
-): boolean {
-  return (
-    completedAt !== null &&
-    latestCodeArtifactAt !== null &&
-    completedAt.getTime() >= latestCodeArtifactAt.getTime()
-  );
-}

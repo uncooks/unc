@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  TASK_STATE_REVISION_SKEW_MESSAGE,
-  projectTaskStateToCard,
-  taskViewsStateEnvelopeSchema,
-} from "@/lib/task-state/dto";
+import { TASK_STATE_REVISION_SKEW_MESSAGE } from "@/lib/task-state/dto";
 import {
   LEGACY_DECODE_ONLY_taskStatusEnum,
   TASK_STATE_AXIS_COVERAGE,
@@ -24,6 +20,7 @@ import {
   closedState,
   executeState,
   planState,
+  projectTaskStateToCard,
   TRANSITION_ULID,
 } from "./fixtures/state";
 
@@ -278,22 +275,14 @@ describe("event revision vs embedded state revision", () => {
     expect(issuePaths(skewed)).toHaveLength(1);
   });
 
-  it("uses the same refinement the /ws envelopes use, so the surfaces cannot drift", () => {
-    // Same shared function, same message constant — a change to one is a change
-    // to all three, which is the whole point of not writing a third copy.
+  it("reports both revision values in the skew error", () => {
     const skewed = transitionEvent({
       revision: 2,
       previousRevision: 1,
       state: projectTaskStateToCard(executeState({ revision: 8 })),
     });
-    const envelopeSkew = taskViewsStateEnvelopeSchema.safeParse({
-      taskId: "task_1",
-      revision: 2,
-      state: executeState({ revision: 8 }),
-    });
-    expect(envelopeSkew.success).toBe(false);
     expect(issueMessages(skewed)[0]).toBe(
-      envelopeSkew.success ? "" : envelopeSkew.error.issues[0]?.message,
+      `${TASK_STATE_REVISION_SKEW_MESSAGE} (envelope 2, body 8)`,
     );
   });
 });

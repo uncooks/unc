@@ -7,7 +7,8 @@ import {
   type ChatGateAgent,
 } from "@/lib/task-status-agent";
 import { isArchivedSidebarTask, needsAttention } from "@/lib/task-status";
-import { type TaskStateCardProjection } from "@/lib/task-state/dto";
+import type { taskStateCardProjectionSchema } from "@/lib/task-state/dto";
+import type { z } from "zod";
 import {
   canEditDeliverable,
   hasRepositoryCapability,
@@ -264,7 +265,9 @@ describe("task-status-archival", () => {
    * and archiving is what folds it into Done and stops it asking for attention.
    */
 
-  function state(over: Partial<TaskStateCardProjection> = {}): TaskStateCardProjection {
+  function state(
+    over: Partial<z.output<typeof taskStateCardProjectionSchema>> = {},
+  ): z.output<typeof taskStateCardProjectionSchema> {
     return {
       revision: 1,
       cycle: 1,
@@ -289,7 +292,10 @@ describe("task-status-archival", () => {
     closure: { outcome: "error", cause: "runtime" },
   });
 
-  function taskFromState(value: TaskStateCardProjection, errorArchived: boolean) {
+  function taskFromState(
+    value: z.output<typeof taskStateCardProjectionSchema>,
+    errorArchived: boolean,
+  ) {
     return {
       phase: value.phase,
       outcome: value.outcome,

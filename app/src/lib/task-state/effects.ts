@@ -87,7 +87,6 @@ export const taskEffectStatusEnum = [
   "dead",
 ] as const;
 export type TaskEffectStatus = (typeof taskEffectStatusEnum)[number];
-export const taskEffectStatusSchema = z.enum(taskEffectStatusEnum);
 
 /** How a stuck `runtime_input` effect may be resolved by a human. */
 export const effectManualResolutionEnum = ["resend", "accept_as_delivered", "discard"] as const;
@@ -435,67 +434,6 @@ export const resultPublishStageEnum = [
 ] as const;
 export type ResultPublishStage = (typeof resultPublishStageEnum)[number];
 
-// ---------------------------------------------------------------------------
-// Effect identity and leasing
-// ---------------------------------------------------------------------------
-
-/**
- * The unique key of an effect row: `(transitionId, effectKind, target)`.
- *
- * Because the transition id is part of the key, arming is idempotent at the DB
- * level — a retried command that returns a `recorded_replay` cannot arm the
- * same effect twice. `target` disambiguates several effects of one kind from
- * one transition (two agents to stop, two pushes to send).
- */
-export const taskEffectIdentitySchema = z
-  .object({
-    transitionId: z.ulid(),
-    effectKind: taskEffectKindSchema,
-    target: z.string().min(1),
-  })
-  .strict();
-
-/**
- * The fencing token and its bookkeeping.
- *
- * Claims use `SELECT … FOR UPDATE SKIP LOCKED`, so every instance may run the
- * dispatcher sweep concurrently without two workers claiming one row.
- *
- * Every renew/complete/fail update is conditioned on
- * `state = 'leased' AND leaseToken = ?`. That single predicate is what stops an
- * expired worker from completing a row another instance has already reclaimed:
- * the reclaim issued a NEW token, so the old worker's update matches zero rows
- * and it learns it lost rather than overwriting the winner's result.
- *
- * `leaseExpiresAt` and every other timestamp use the DB clock. Process clock
- * skew across instances would otherwise decide who owns a lease.
- */
-export const taskEffectLeaseSchema = z
-  .object({
-    leaseToken: z.string().min(1),
-    leaseExpiresAt: z.date(),
-    attempts: z.number().int().nonnegative(),
-    lastError: z.string().nullable(),
-  })
-  .strict();
-
-/** Documented leasing rules, so a Wave 1 implementer needs nothing else. */
-export const EFFECT_LEASE_RULES = {
-  claim: "SELECT … FOR UPDATE SKIP LOCKED, so concurrent sweeps never claim one row twice",
-  mutateCondition:
-    "renew/complete/fail all require `state = 'leased' AND leaseToken = ?`, so an expired worker cannot complete a row another instance has reclaimed under a new token",
-  clock:
-    "DB clock for availability, lease expiry and every recorded timestamp — never a process clock",
-  arming:
-    "unique (transitionId, effectKind, target) plus command idempotency prevents duplicate arming",
-  sweep:
-    "every instance may run the dispatcher sweep; process-local singletons are optimization only. Workers sweep expired leases at boot and on ticks, expose ambiguous/dead effects, and only re-arm records proven never dispatched",
-  reentry:
-    "effects that re-enter task state carry the originating transition, revision and cycle plus current owner fences",
-  domainOutboxes:
-    "existing durable Slack/poll/dev-task outboxes stay domain-owned and are armed inside the transition transaction, not wrapped in another outbox; each must demonstrate the same token/expiry/CAS property before it is declared multi-instance safe",
-} as const;
-
 /**
  * Owner identities a runtime effect record persists, per protocol v4.
  *
@@ -512,110 +450,6 @@ export const taskEffectRuntimeOwnerSchema = z
   })
   .strict();
 export type TaskEffectRuntimeOwner = z.infer<typeof taskEffectRuntimeOwnerSchema>;
-
-// ---------------------------------------------------------------------------
-// Runtime ack semantics
-// ---------------------------------------------------------------------------
-
-export interface RuntimeAckRule {
-  /** What receiving the ack actually proves. */
-  ackMeans: string;
-  /** The reconciled fact that DOES establish success. */
-  evidenceOfSuccess: string;
-  /** What to do when the ack arrived but the evidence did not. */
-  ambiguityRule: string;
-  /** Whether the ack alone may gate a task-state transition. Always false. */
-  authorizesTransition: boolean;
-}
-
-/**
- * `satisfies Record<…, RuntimeAckRule>` over the five runtime commands.
- *
- * **Every entry has `authorizesTransition: false`, and that uniformity is the
- * contract.** Acks describe transport, not the world. Encoding it as a per-command
- * field rather than a comment means a future command must state its answer
- * explicitly, and a test pins that the answer is still `false` everywhere.
- */
-export const RUNTIME_ACK_SEMANTICS = {
-  spawn: {
-    ackMeans:
-      "reservation acceptance — the supervisor took the request, NOT that a process started",
-    evidenceOfSuccess:
-      "`AgentSpawned`, or a matching agent in ActiveAgents at the persisted generation/incarnation",
-    ambiguityRule:
-      "a retried logical spawn reuses its persisted incarnation; a lost ack together with matching generation/incarnation means in-progress success, not resend. An exact protocol-v6 `SpawnFailed` proves that incarnation cannot start; identity-free or mismatched failures remain nonterminal",
-    authorizesTransition: false,
-  },
-  stop: {
-    ackMeans: "the request was accepted; it does NOT prove supervisor exit",
-    evidenceOfSuccess:
-      "the agent absent from a later ActiveAgents snapshot, or an exit signal at the stored generation/incarnation",
-    ambiguityRule:
-      "stop intent is stored BEFORE dispatch, so a crash between the two is recoverable; retries reconcile generation/incarnation and tolerate an unknown-agent response after a prior success",
-    authorizesTransition: false,
-  },
-  send_input: {
-    ackMeans: "supervisor enqueue only",
-    evidenceOfSuccess: "exact-generation `InputSent(triggeringEventId)`",
-    ambiguityRule:
-      "an ack without `InputSent` after runtime loss becomes ambiguous and is NEVER automatically replayed; the effect's exact id joins the task's recovery attention for manual resend / accept_as_delivered / discard",
-    authorizesTransition: false,
-  },
-  conditional_interrupt: {
-    ackMeans: "transport acceptance only — insufficient on its own",
-    evidenceOfSuccess:
-      "the inspected outcome: one of `applied`, `no_active_turn`, `incarnation_mismatch`, `turn_mismatch`",
-    ambiguityRule:
-      "an accepted transport ack whose outcome was never inspected proves nothing and must be treated as unresolved",
-    authorizesTransition: false,
-  },
-  cancel_queued_input: {
-    ackMeans: "best effort — the input may already have been delivered",
-    evidenceOfSuccess: "none; there is no positive evidence of cancellation",
-    ambiguityRule:
-      "never authorizes a task transition under any circumstances; reconcile the input effect's own status instead",
-    authorizesTransition: false,
-  },
-} satisfies Record<
-  "spawn" | "stop" | "send_input" | "conditional_interrupt" | "cancel_queued_input",
-  RuntimeAckRule
->;
-
-export type RuntimeAckCommand = keyof typeof RUNTIME_ACK_SEMANTICS;
-
-/** The outcomes a conditional interrupt MUST be inspected for. */
-export const interruptOutcomeEnum = [
-  "applied",
-  "no_active_turn",
-  "incarnation_mismatch",
-  "turn_mismatch",
-] as const;
-export const interruptOutcomeSchema = z.enum(interruptOutcomeEnum);
-
-/**
- * Reconnect ordering. Current truth first, history second — otherwise a
- * buffered older signal overwrites the snapshot that superseded it and the task
- * regresses a phase.
- */
-export const RECONNECT_ORDERING = {
-  rule: "process the ActiveAgents current-truth snapshot BEFORE any buffered older signal",
-  bufferLoss:
-    "the runtime buffer is bounded; losing its tail on reconnect is expected, not an error",
-  consequence:
-    "a buffered signal that contradicts the reconciled snapshot is stale and loses, so no phase regression is possible",
-} as const;
-
-/**
- * What remains genuinely unknowable, stated plainly so nobody 'fixes' it by
- * guessing.
- */
-export const RESIDUAL_AMBIGUITY_NOTE = {
-  scope:
-    "identity-free or mismatched SpawnFailed signals cannot be guessed into irreversible failure; exact protocol-v6 generation/incarnation evidence can be terminal",
-  failureCause:
-    "structured failure cause remains a control-plane classification with an `unknown` fallback",
-  livePidQuota: "a live-PID quota/auth error stays NONTERMINAL — the process is still there",
-} as const;
 
 // ---------------------------------------------------------------------------
 // Composite auto-resume eligibility
@@ -669,59 +503,6 @@ export const autoResumeExclusionCodeEnum = [
   "task_paused",
 ] as const;
 export type AutoResumeExclusionCode = (typeof autoResumeExclusionCodeEnum)[number];
-export const autoResumeExclusionCodeSchema = z.enum(autoResumeExclusionCodeEnum);
-
-export const AUTO_RESUME_EXCLUSIONS = {
-  task_paused: { summary: "Task execution is paused by user; reconnect does not own its resume." },
-  intentional_stop: {
-    summary:
-      "A user Stop buried this agent (`intentionalStopAt`, or a `stopReason` recorded without one). It was deliberately stopped; auto-resume must not dig it up.",
-  },
-  graceful_shutdown: {
-    summary:
-      "A graceful shutdown/retirement was requested (`shutdownRequestedAt`). This is its OWN fence, not a synonym for the intentional-stop columns: the ordinary worker shutdown path sets only this one, and respawning then would race a shutdown already in flight.",
-  },
-  dreaming: {
-    summary:
-      "The agent is mid-dream. A dream is a bounded shutdown pass, not an interruption to recover from.",
-  },
-  quota_or_window_blocked: {
-    summary:
-      "A recovery is already armed against this agent (`retry_not_before` in the future) or the runtime is outside its allowed window. Resuming would immediately fail again, or would race the owner that is already going to re-prompt it. The name predates the column generalizing from quota to every retryable provider failure; the fence deliberately covers all of them, and a second code for the non-quota half would report the same one fact twice.",
-  },
-  repo_invalidated: {
-    summary:
-      "The agent is marked `execution_repo_invalidated`: its repository or worktree is no longer valid. Unconditional — the marker itself is the evidence, and the task's deliverable does not weaken it.",
-  },
-  nudge_loop_circuit_breaker: {
-    summary:
-      "The system-input loop circuit breaker tripped this agent into `errored`. Resuming would restart the same runaway nudge loop the breaker exists to stop.",
-  },
-  no_resumable_session: {
-    summary:
-      "The agent has no provider session id, so there is no CLI transcript to resume. A respawn would silently start a fresh conversation instead of continuing the interrupted one.",
-  },
-  phase_not_resumable: {
-    summary:
-      "The task is closed, so it has no interrupted work to resume. Live `setup`, `plan`, `execute`, and non-dormant `assess` phases qualify.",
-  },
-  dormant_assessment: {
-    summary:
-      "The task is parked dormant in assessment. It wakes on the next message through the assess→execute guard, not through agent resumption.",
-  },
-  identity_mismatch: {
-    summary:
-      "The stored execution generation or spawn incarnation no longer matches the runtime's current truth — INCLUDING the one-sided case where exactly one of the two incarnations is absent. Resuming would act on a superseded incarnation.",
-  },
-  task_closed: {
-    summary:
-      "The task is closed. Nothing may run on it until an explicit reopen starts a new cycle.",
-  },
-  task_abandoned: {
-    summary:
-      "The task was abandoned, which is irreversible. Replacement is a new task via the clone policy, never a resumed agent.",
-  },
-} satisfies Record<AutoResumeExclusionCode, { summary: string }>;
 
 /**
  * Runtime/agent facts the eligibility check needs, alongside the task-state
