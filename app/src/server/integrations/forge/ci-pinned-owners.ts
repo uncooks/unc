@@ -153,6 +153,7 @@ async function attemptEvidence(
   prs: Artifact[],
   hints: Artifact[],
   branches: Artifact[],
+  lock: boolean,
 ) {
   const taskId = task.id;
   const [link] = await submittedHeadAttempts(tx, sha, [pin.projectId], taskId);
@@ -227,7 +228,7 @@ async function attemptEvidence(
       !forgeWireIdSchema.safeParse(publication.providerPullRequestId).success ||
       Number(/\/(\d+)\/?$/.exec(new URL(publication.providerPullRequestUrl).pathname)?.[1]) !==
         publication.providerPullRequestNumber ||
-      !(await exactDesignationCurrent(tx, publication))
+      !(await exactDesignationCurrent(tx, publication, { lock }))
     )
       return null;
     return { link, designation: publication, pr: null };
@@ -492,8 +493,9 @@ async function selectLoopReaders(
   return readers;
 }
 
-/** The status modes take no locks: display, intake and expiry evidence, which a locking reader must prove again
- * before it acts. Mutations own account coverage and lock pins and tasks before the aggregate. */
+/** Status modes read evidence without locks. Check mode fences coverage and
+ * attachments without locking task evidence. Writers also lock task evidence
+ * before the aggregate. */
 export async function lockedCiOwners(
   tx: Tx,
   scope:
@@ -506,11 +508,12 @@ export async function lockedCiOwners(
         structuralOnly?: true;
         excludeClosed?: true;
       },
-  mode: "reader" | "settle" | "retain" | "status" | "retain-status" = "reader",
+  mode: "reader" | "settle" | "retain" | "check" | "status" | "retain-status" = "reader",
   excludingProjects: string[] = [],
 ) {
   const sha = scope.headSha;
   const display = mode === "status" || mode === "retain-status";
+  const lockOwner = !display && mode !== "check";
   const retain = mode === "retain" || mode === "retain-status";
   const retention =
     "provider" in scope && (retain || (mode === "settle" && scope.provider === "gitlab"));
@@ -638,8 +641,8 @@ export async function lockedCiOwners(
       ),
     )
     .orderBy(...parentFirstTaskOrder);
-  const locked = await (display ? taskQuery : taskQuery.for(TASK_ROW_LOCK, { noWait: true }));
-  for (const task of locked) {
+  const taskRows = await (lockOwner ? taskQuery.for(TASK_ROW_LOCK, { noWait: true }) : taskQuery);
+  for (const task of taskRows) {
     const entry = task.remoteId ? pins.get(task.remoteId) : null;
     if (!entry || task.projectId !== entry.coordinates.projectId) continue;
     const { coordinates: pin, reader } = entry;
@@ -647,7 +650,7 @@ export async function lockedCiOwners(
       .select({ id: taskStates.taskId })
       .from(taskStates)
       .where(and(eq(taskStates.taskId, task.id), ne(taskStates.phase, "closed")));
-    const [live] = await (display ? stateQuery : stateQuery.for("update", { noWait: true }));
+    const [live] = await (lockOwner ? stateQuery.for("update", { noWait: true }) : stateQuery);
     if (!live) continue;
     const source = pinnedSource(pin);
     const logical = legacyGitlabHost(pin.provider, pin.repoUrl, source.host);
@@ -666,11 +669,11 @@ export async function lockedCiOwners(
         ),
       )
       .orderBy(asc(artifacts.id));
-    const lockedArtifacts = await (display
-      ? artifactQuery
-      : artifactQuery.for("update", { noWait: true }));
+    const artifactRows = await (lockOwner
+      ? artifactQuery.for("update", { noWait: true })
+      : artifactQuery);
     const evidence: Artifact[] = [];
-    for (const { artifact, adoptedHost } of lockedArtifacts) {
+    for (const { artifact, adoptedHost } of artifactRows) {
       if (authorizesPrArtifactRepository(artifact, source)) evidence.push(artifact);
       else if (
         logical &&
@@ -714,9 +717,9 @@ export async function lockedCiOwners(
       .from(agents)
       .innerJoin(tasks, eq(tasks.id, agents.taskId))
       .where(and(eq(agents.taskId, task.id), eq(agents.wireName, "coordinator")));
-    const [agent] = await (display
-      ? agentQuery
-      : agentQuery.for("share", { of: agents, noWait: true }));
+    const [agent] = await (lockOwner
+      ? agentQuery.for("share", { of: agents, noWait: true })
+      : agentQuery);
     const [latest] = agent?.branch
       ? await tx
           .select()
@@ -742,7 +745,7 @@ export async function lockedCiOwners(
         ? branchEvidence.filter((a) => a.refData.branch === branch && a.agentId === agent?.id)
         : [];
     const candidate = matches
-      ? await attemptEvidence(tx, task, pin, sha, prs, hints, branchEvidence)
+      ? await attemptEvidence(tx, task, pin, sha, prs, hints, branchEvidence, lockOwner)
       : null;
     const attempt = candidate?.deferred ? null : candidate;
     if (candidate?.deferred) deferred.push(candidate.link);
@@ -801,6 +804,7 @@ export async function lockedCiEvidence(
   taskId: string,
   headSha: string,
   publication?: true,
+  mode: "reader" | "check" = "reader",
 ) {
   const [project] = await tx
     .select({ accountId: projects.accountId, project: projects.id })
@@ -813,12 +817,22 @@ export async function lockedCiEvidence(
   const {
     owners: [owner],
     witness,
-  } = await lockedCiOwners(tx, { ...project, taskId, headSha: headSha.toLowerCase(), publication });
+  } = await lockedCiOwners(
+    tx,
+    { ...project, taskId, headSha: headSha.toLowerCase(), publication },
+    mode,
+  );
   return { owner, witness, accountId: project.accountId };
 }
 
-export async function lockedCiTask(tx: Tx, taskId: string, headSha: string, publication?: true) {
-  return (await lockedCiEvidence(tx, taskId, headSha, publication))?.owner ?? null;
+export async function lockedCiTask(
+  tx: Tx,
+  taskId: string,
+  headSha: string,
+  publication?: true,
+  mode?: "reader" | "check",
+) {
+  return (await lockedCiEvidence(tx, taskId, headSha, publication, mode))?.owner ?? null;
 }
 
 export async function reopenEvidence(tx: Tx, taskId: string) {

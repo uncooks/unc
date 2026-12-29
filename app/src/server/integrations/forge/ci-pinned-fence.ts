@@ -63,13 +63,13 @@ export function ciReadFence(
   };
 }
 
-/** Lock current participants even if they invalidate the read. Only an
- * unchanged reader and witness set can authorize a response. */
+/** Only an unchanged reader and witness set match the read. Check mode
+ * leaves task evidence unlocked; settlement holds the participant locks. */
 export async function lockCiReadParticipants(
   tx: Tx,
   anchor: RemoteAnchor,
   fence: CiReadFence,
-  phase: "reader" | "settle" | "resume" = "reader",
+  phase: "check" | "reader" | "settle" | "resume" = "reader",
 ) {
   const [sample] = await tx
     .select()
@@ -77,7 +77,7 @@ export async function lockCiReadParticipants(
     .where(eq(forgeCiHeadStates.id, fence.id));
   if (!sample || sample.accountId !== anchor.accountId || sample.headSha !== fence.sha) return null;
   const { owners, loopReaders, deferred, structural, retentionIds, participatingMrs } =
-    await lockedCiOwners(tx, sample, phase === "settle" ? "settle" : "reader");
+    await lockedCiOwners(tx, sample, phase === "resume" ? "reader" : phase);
   const readers: { pin: PinnedOwner["pin"] }[] = owners.length ? owners : loopReaders;
   // Only an eligible current reader can receive rearmed work on a resumed lease.
   if (phase === "resume" && !readers.length) throw new RetiredOwner();
@@ -105,14 +105,9 @@ export async function assertCiRead(
   fence: CiReadFence,
   mr?: number,
   mrId?: string,
-  settling = false,
+  phase: "check" | "reader" | "settle" = "reader",
 ) {
-  const participants = await lockCiReadParticipants(
-    tx,
-    anchor,
-    fence,
-    settling ? "settle" : "reader",
-  );
+  const participants = await lockCiReadParticipants(tx, anchor, fence, phase);
   if (!participants?.reader) throw new CoverageChangedError();
   const {
     sample,
@@ -124,7 +119,7 @@ export async function assertCiRead(
     retentionIds,
     participatingMrs,
   } = participants;
-  const publish = settling ? await lockPinnedCiProjection(tx, [sample]) : undefined;
+  const publish = phase === "settle" ? await lockPinnedCiProjection(tx, [sample]) : undefined;
   const [row] = await tx
     .select()
     .from(forgeCiHeadStates)

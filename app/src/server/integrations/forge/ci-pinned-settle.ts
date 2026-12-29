@@ -14,7 +14,7 @@ import {
   type ProofOwner,
   type Episode,
 } from "./ci-gitlab";
-import { settleResponse } from "@/server/git/forge-recovery";
+import { settleResponse, withForgeOwnerCheck } from "@/server/git/forge-recovery";
 import { isJsonObject } from "@/lib/json-value";
 import { isCiRefDataKey, readCiRun } from "@/lib/ci-status";
 import {
@@ -817,14 +817,16 @@ export async function settlePinnedCi(
     outcome === "failed" &&
     (owners.length === 1 || !!loops) &&
     (row.provider === "gitlab" || newEpisode) &&
-    (await settleResponse(db, async (tx) => {
-      await lockProjectCoverage(tx, row.accountId, [reader.projectId]);
-      const locked = await assertCiRead(tx, reader, fence);
-      const { diagnostics, candidates } = await evaluate(tx, locked);
-      if (!diagnostics || !loops) return diagnostics;
-      const { items } = candidates?.find((s) => s.loops)?.sample ?? read;
-      return !(await ciVerdictAnnounced(tx, loops, row.headSha, outcome, items));
-    }));
+    (await withForgeOwnerCheck((phase) =>
+      settleResponse(db, async (tx) => {
+        await lockProjectCoverage(tx, row.accountId, [reader.projectId]);
+        const current = await assertCiRead(tx, reader, fence, undefined, undefined, phase);
+        const { diagnostics, candidates } = await evaluate(tx, current);
+        if (!diagnostics || !loops) return diagnostics;
+        const { items } = candidates?.find((s) => s.loops)?.sample ?? read;
+        return !(await ciVerdictAnnounced(tx, loops, row.headSha, outcome, items));
+      }),
+    ));
   const logs = canPrepare
     ? await prepareFailureLogs(db, row, read, row.authority, reader.projectId, client)
     : null;
@@ -833,7 +835,7 @@ export async function settlePinnedCi(
       await lockProjectCoverage(tx, row.accountId, [reader.projectId]);
       // Every destination of a loop event is locked before the head.
       const discovery = loops && (await ciVerdictDestinations(tx, loops));
-      const current = await assertCiRead(tx, reader, fence, undefined, undefined, true);
+      const current = await assertCiRead(tx, reader, fence, undefined, undefined, "settle");
       const {
         held,
         remaining,
