@@ -661,9 +661,14 @@ describe("documents — version-gated update", () => {
         .select({ payload: events.payload })
         .from(events)
         .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "DocumentUpdated")));
-      expect(journaled).toContainEqual({
-        payload: expect.objectContaining({ action: "updated", documentId: doc.id }),
-      });
+      expect(
+        journaled.some(
+          ({ payload }) =>
+            payload.type === "DocumentUpdated" &&
+            payload.action === "updated" &&
+            payload.documentId === doc.id,
+        ),
+      ).toBe(true);
       expect(
         await db
           .select()
