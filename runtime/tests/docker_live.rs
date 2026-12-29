@@ -21,6 +21,8 @@ use std::process::Command;
 use unc_runtime::docker::api;
 use unc_runtime::docker::policy::Policy;
 use unc_runtime::docker::proxy::{DockerProxy, Labels};
+use unc_runtime::engine::RuntimeEngine;
+use unc_runtime::types::{AgentId, Command as RuntimeCommand};
 
 const DEFAULT_DAEMON: &str = "/var/run/docker.sock";
 const IMAGE: &str = "alpine:latest";
@@ -356,6 +358,7 @@ async fn container_owned_agent_trees_are_reclaimed_through_the_owned_daemon() {
         Path::new("swapped"),
         "live",
         None,
+        reclaim::ReclaimScope::All,
         || {
             std::fs::rename(&swapped, root.join("swapped.real")).unwrap();
             std::os::unix::fs::symlink(&elsewhere, &swapped).unwrap();
@@ -392,4 +395,56 @@ async fn container_owned_agent_trees_are_reclaimed_through_the_owned_daemon() {
     ));
     unc_runtime::safe_remove::remove_dir_all_beneath(&root, Path::new("stale")).unwrap();
     assert!(!stale.exists());
+
+    // A cleanup command stopped by two container-owned directories: one helper
+    // run takes both back, and the runtime's own directory inside keeps its
+    // mode. `CleanWorktree` never makes a second pass.
+    let repos = base.path().canonicalize().unwrap().join("repos");
+    let worktree = repos.join("worktrees/repo/agent-1");
+    let own = worktree.join("target/pg/own");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let own_before = mode(&own);
+    base.run_as_root(
+        &worktree.join("target"),
+        "mkdir /t/cache && touch /t/cache/f /t/pg/f \
+         && chown 999:999 /t/cache /t/pg && chmod 755 /t/cache /t/pg",
+    );
+    let engine = RuntimeEngine::new().with_repos_dir(Some(repos));
+    let mut signals = engine.signal_sender().subscribe();
+    let clean = |command: &str| RuntimeCommand::CleanWorktree {
+        worktree_path: worktree.to_str().unwrap().into(),
+        command: command.into(),
+        expected_agent_id: AgentId::new("agent-1"),
+        expected_execution_generation: 1,
+        timeout_secs: 120,
+    };
+    engine
+        .handle_command(clean(
+            "echo run >> runs; rm -rf target/cache && rm -f target/pg/f && touch cleaned",
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        while !worktree.join("cleaned").exists() {
+            assert!(
+                signals.try_recv().is_err(),
+                "the cleanup command failed for good"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the cleanup command never succeeded");
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("runs")).unwrap(),
+        "run\nrun\n"
+    );
+    assert!(!worktree.join("target/cache").exists());
+    assert_eq!(mode(&worktree.join("target/pg")).0, own_before.0);
+    assert_eq!(
+        mode(&own),
+        own_before,
+        "the runtime's own directory changed"
+    );
 }

@@ -111,6 +111,32 @@ impl fmt::Display for ForeignDir {
     }
 }
 
+/// Which directories of a target the root helper changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReclaimScope {
+    /// Every directory gets the runtime's uid and gid and `u+rwx`. For a tree
+    /// that is about to be removed.
+    All,
+    /// Only directories owned by another uid. The runtime's own keep their
+    /// group and mode at every depth. For a tree that stays.
+    ForeignOnly,
+}
+
+impl ReclaimScope {
+    fn arg(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::ForeignOnly => "foreign",
+        }
+    }
+
+    fn parse(value: &OsStr) -> Option<Self> {
+        [Self::All, Self::ForeignOnly]
+            .into_iter()
+            .find(|scope| value == scope.arg())
+    }
+}
+
 /// What [`repair_and_scan`] did and found.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Scan {
@@ -155,12 +181,43 @@ pub fn repair_and_scan_if_identity(
     }
 }
 
-/// The helper's own work: hand every directory below `target` to `uid:gid`
-/// with `u+rwx`, after proving `target` is the `(st_dev, st_ino)` the runtime
-/// pinned. Returns how many directories changed.
+/// The first directory at or below `parent/relative` owned by another uid.
+/// Changes nothing. A runtime-owned directory that cannot be opened or searched
+/// is passed over, so a foreign directory inside one is not found.
+pub fn find_foreign(
+    parent: &PinnedRoot,
+    relative: &Path,
+    expected: (u64, u64),
+) -> io::Result<Option<ForeignDir>> {
+    #[cfg(target_os = "linux")]
+    {
+        let euid = rustix::process::geteuid().as_raw();
+        let Some((dir, leaf)) = walk::open_parent(parent.descriptor(), relative)? else {
+            return Ok(None);
+        };
+        let mut walk = walk::Walk::new(walk::Policy::Inspect { euid });
+        walk.run(dir.as_ref(), &leaf, relative.to_path_buf(), Some(expected))?;
+        Ok(walk.into_scan().foreign)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (parent, relative, expected);
+        Ok(None)
+    }
+}
+
+/// The helper's own work: hand the directories below `target` that `scope`
+/// covers to `uid:gid` with `u+rwx`, after proving `target` is the
+/// `(st_dev, st_ino)` the runtime pinned. Returns how many directories changed.
 #[cfg(target_os = "linux")]
-pub fn reclaim_tree(target: &Path, expected: (u64, u64), uid: u32, gid: u32) -> io::Result<usize> {
-    let mut walk = walk::Walk::new(walk::Policy::Root { uid, gid });
+pub fn reclaim_tree(
+    target: &Path,
+    expected: (u64, u64),
+    uid: u32,
+    gid: u32,
+    scope: ReclaimScope,
+) -> io::Result<usize> {
+    let mut walk = walk::Walk::new(walk::Policy::Root { uid, gid, scope });
     walk.run(
         None,
         target.as_os_str(),
@@ -170,12 +227,18 @@ pub fn reclaim_tree(target: &Path, expected: (u64, u64), uid: u32, gid: u32) -> 
     Ok(walk.into_scan().repaired)
 }
 
-/// Entry point for `unc __unc-reclaim-foreign <target> <dev> <ino> <uid> <gid>`.
+/// Target, its `(st_dev, st_ino)`, the runtime's uid and gid, and the scope.
+type HelperArgs = (PathBuf, (u64, u64), u32, u32, ReclaimScope);
+
+/// Entry point for
+/// `unc __unc-reclaim-foreign <target> <dev> <ino> <uid> <gid> <scope>`.
 /// Runs before the async runtime exists and never returns.
 pub fn run_helper(args: Vec<OsString>) -> ! {
-    let parsed = (|| -> Result<(PathBuf, (u64, u64), u32, u32), String> {
-        let [target, dev, ino, uid, gid] = <[OsString; 5]>::try_from(args)
-            .map_err(|_| format!("usage: {HELPER_ARG} <target> <dev> <ino> <uid> <gid>"))?;
+    let parsed = (|| -> Result<HelperArgs, String> {
+        let [target, dev, ino, uid, gid, scope] =
+            <[OsString; 6]>::try_from(args).map_err(|_| {
+                format!("usage: {HELPER_ARG} <target> <dev> <ino> <uid> <gid> <all|foreign>")
+            })?;
         let num = |value: &OsStr, what: &str| -> Result<u64, String> {
             value
                 .to_str()
@@ -190,9 +253,10 @@ pub fn run_helper(args: Vec<OsString>) -> ! {
             (num(&dev, "dev")?, num(&ino, "ino")?),
             id(&uid, "uid")?,
             id(&gid, "gid")?,
+            ReclaimScope::parse(&scope).ok_or_else(|| format!("invalid scope: {scope:?}"))?,
         ))
     })();
-    let (target, expected, uid, gid) = match parsed {
+    let (target, expected, uid, gid, scope) = match parsed {
         Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("{error}");
@@ -200,7 +264,7 @@ pub fn run_helper(args: Vec<OsString>) -> ! {
         }
     };
     #[cfg(target_os = "linux")]
-    match reclaim_tree(&target, expected, uid, gid) {
+    match reclaim_tree(&target, expected, uid, gid, scope) {
         Ok(changed) => {
             println!("reclaimed {changed} directories");
             std::process::exit(0);
@@ -212,7 +276,7 @@ pub fn run_helper(args: Vec<OsString>) -> ! {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (target, expected, uid, gid);
+        let _ = (target, expected, uid, gid, scope);
         eprintln!("reclaim helper is Linux-only");
         std::process::exit(1);
     }
@@ -220,7 +284,7 @@ pub fn run_helper(args: Vec<OsString>) -> ! {
 
 #[cfg(target_os = "linux")]
 mod walk {
-    use super::{ForeignDir, Scan};
+    use super::{ForeignDir, ReclaimScope, Scan};
     use rustix::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
     use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
     use rustix::process::{Gid, Uid};
@@ -302,8 +366,15 @@ mod walk {
         /// The unprivileged runtime: repair its own directories, stop at the
         /// first foreign one.
         Runtime { euid: u32 },
-        /// The root helper: hand every directory to `uid:gid`.
-        Root { uid: u32, gid: u32 },
+        /// The unprivileged runtime: change nothing, stop at the first foreign
+        /// directory and pass over its own that it cannot open or search.
+        Inspect { euid: u32 },
+        /// The root helper: hand the directories in `scope` to `uid:gid`.
+        Root {
+            uid: u32,
+            gid: u32,
+            scope: ReclaimScope,
+        },
     }
 
     enum Step {
@@ -317,6 +388,19 @@ mod walk {
         root_dev: Option<u64>,
         repaired: usize,
         foreign: Option<ForeignDir>,
+        #[cfg(test)]
+        visited: Vec<PathBuf>,
+    }
+
+    /// Every directory a read-only scan of `target` identified.
+    #[cfg(test)]
+    pub(super) fn inspected_directories(target: &Path) -> Vec<PathBuf> {
+        let mut walk = Walk::new(Policy::Inspect {
+            euid: rustix::process::geteuid().as_raw(),
+        });
+        walk.run(None, target.as_os_str(), target.to_path_buf(), None)
+            .unwrap();
+        walk.visited
     }
 
     fn magic(fd: &OwnedFd) -> String {
@@ -343,6 +427,8 @@ mod walk {
                 root_dev: None,
                 repaired: 0,
                 foreign: None,
+                #[cfg(test)]
+                visited: Vec::new(),
             }
         }
 
@@ -379,6 +465,7 @@ mod walk {
                 let stat = match fs::statat(&*current, &child, AtFlags::SYMLINK_NOFOLLOW) {
                     Ok(stat) => stat,
                     Err(rustix::io::Errno::NOENT) => continue,
+                    Err(error) if self.passes_over(error) => continue,
                     Err(error) => return Err(os_error(error)),
                 };
                 if !FileType::from_raw_mode(stat.st_mode).is_dir() {
@@ -400,6 +487,11 @@ mod walk {
             Ok(())
         }
 
+        /// A directory the inspecting runtime may not open or search.
+        fn passes_over(&self, error: rustix::io::Errno) -> bool {
+            matches!(self.policy, Policy::Inspect { .. }) && error == rustix::io::Errno::ACCESS
+        }
+
         fn step(
             &mut self,
             dir: Option<BorrowedFd<'_>>,
@@ -418,8 +510,11 @@ mod walk {
                 Err(
                     rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP,
                 ) if expected.is_none() => return Ok(Step::Skip),
+                Err(error) if self.passes_over(error) => return Ok(Step::Skip),
                 Err(error) => return Err(os_error(error)),
             };
+            #[cfg(test)]
+            self.visited.push(relative.to_path_buf());
             let stat = fs::fstat(&pinned).map_err(os_error)?;
             #[allow(clippy::unnecessary_cast)]
             let (dev, ino) = (stat.st_dev as u64, stat.st_ino as u64);
@@ -446,8 +541,9 @@ mod walk {
                 (stat.st_mode as u32) & 0o7777,
             );
             let mut changed = false;
+            let mut keep_mode = false;
             match self.policy {
-                Policy::Runtime { euid } => {
+                Policy::Runtime { euid } | Policy::Inspect { euid } => {
                     if uid != euid {
                         return Ok(Step::Foreign(ForeignDir {
                             relative: relative.to_path_buf(),
@@ -456,10 +552,17 @@ mod walk {
                             mode,
                         }));
                     }
+                    keep_mode = matches!(self.policy, Policy::Inspect { .. });
                 }
                 Policy::Root {
                     uid: owner,
+                    scope: ReclaimScope::ForeignOnly,
+                    ..
+                } if uid == owner => keep_mode = true,
+                Policy::Root {
+                    uid: owner,
                     gid: group,
+                    ..
                 } => {
                     if uid != owner || gid != group {
                         fs::chownat(
@@ -474,7 +577,7 @@ mod walk {
                     }
                 }
             }
-            if mode & 0o700 != 0o700 {
+            if !keep_mode && mode & 0o700 != 0o700 {
                 fs::chmod(magic(&pinned), Mode::from_bits_truncate(mode | 0o700))
                     .map_err(os_error)?;
                 changed = true;
@@ -482,8 +585,11 @@ mod walk {
             if changed {
                 self.repaired += 1;
             }
-            let readable = fs::openat(&pinned, ".", READ_DIR, Mode::empty()).map_err(os_error)?;
-            Ok(Step::Descend(readable))
+            match fs::openat(&pinned, ".", READ_DIR, Mode::empty()) {
+                Ok(readable) => Ok(Step::Descend(readable)),
+                Err(error) if self.passes_over(error) => Ok(Step::Skip),
+                Err(error) => Err(os_error(error)),
+            }
         }
     }
 }
@@ -546,7 +652,17 @@ pub async fn reclaim(
     relative: &Path,
     agent_id: &str,
 ) -> Result<(), ReclaimError> {
-    reclaim_after_pin(ctx, reclaimer, parent, relative, agent_id, None, || {}).await
+    reclaim_after_pin(
+        ctx,
+        reclaimer,
+        parent,
+        relative,
+        agent_id,
+        None,
+        ReclaimScope::All,
+        || {},
+    )
+    .await
 }
 
 /// [`reclaim`] only while the target is still the directory `expected` names.
@@ -559,6 +675,7 @@ pub async fn reclaim_if_identity(
     relative: &Path,
     agent_id: &str,
     expected: (u64, u64),
+    scope: ReclaimScope,
 ) -> Result<(), ReclaimError> {
     reclaim_after_pin(
         ctx,
@@ -567,6 +684,7 @@ pub async fn reclaim_if_identity(
         relative,
         agent_id,
         Some(expected),
+        scope,
         || {},
     )
     .await
@@ -575,6 +693,7 @@ pub async fn reclaim_if_identity(
 /// [`reclaim`] with a hook between pinning the target and mounting it, for
 /// the live test that swaps the target for a symlink in that window.
 #[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
 pub async fn reclaim_after_pin<F: FnOnce()>(
     ctx: &DockerContext,
     reclaimer: &Reclaimer,
@@ -582,6 +701,7 @@ pub async fn reclaim_after_pin<F: FnOnce()>(
     relative: &Path,
     agent_id: &str,
     expected: Option<(u64, u64)>,
+    scope: ReclaimScope,
     after_pin: F,
 ) -> Result<(), ReclaimError> {
     if !ctx.owned {
@@ -625,6 +745,7 @@ pub async fn reclaim_after_pin<F: FnOnce()>(
                 identity.1.to_string(),
                 uid.to_string(),
                 gid.to_string(),
+                scope.arg(),
             ],
             "Env": [],
             "WorkingDir": "/",
@@ -720,9 +841,10 @@ impl crate::safe_remove::ForeignReclaimer for DaemonReclaimer {
         parent: &PinnedRoot,
         relative: &Path,
         expected: (u64, u64),
+        scope: ReclaimScope,
     ) -> Result<(), String> {
-        std::thread::scope(|scope| {
-            scope
+        std::thread::scope(|threads| {
+            threads
                 .spawn(|| {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
@@ -736,6 +858,7 @@ impl crate::safe_remove::ForeignReclaimer for DaemonReclaimer {
                             relative,
                             CLEANUP_LABEL,
                             expected,
+                            scope,
                         ))
                         .map_err(|error| error.to_string())
                 })
@@ -1042,15 +1165,72 @@ mod tests {
         let uid = rustix::process::geteuid().as_raw();
         let gid = meta.gid();
 
-        assert!(reclaim_tree(&target, (meta.dev(), meta.ino() + 1), uid, gid).is_err());
+        let all = ReclaimScope::All;
+        assert!(reclaim_tree(&target, (meta.dev(), meta.ino() + 1), uid, gid, all).is_err());
         assert_eq!(mode_of(&target.join("sub")), 0o000);
 
-        let changed = reclaim_tree(&target, (meta.dev(), meta.ino()), uid, gid).unwrap();
+        let changed = reclaim_tree(&target, (meta.dev(), meta.ino()), uid, gid, all).unwrap();
         assert!(changed >= 1, "{changed}");
         assert_eq!(mode_of(&target.join("sub")), 0o700);
         assert_eq!(mode_of(&outside), 0o604);
         let link = std::fs::metadata(&outside).unwrap();
         assert_eq!((link.uid(), link.gid()), (uid, meta.gid()));
+    }
+
+    /// Every directory here belongs to the caller, so a foreign-only pass has
+    /// nothing to do, while a full one would open the modes.
+    #[test]
+    fn a_foreign_only_pass_leaves_the_owners_directories_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("agent");
+        std::fs::create_dir_all(target.join("sub/deeper")).unwrap();
+        set_mode(&target.join("sub/deeper"), 0o500);
+        set_mode(&target.join("sub"), 0o510);
+        let meta = std::fs::metadata(&target).unwrap();
+        let identity = (meta.dev(), meta.ino());
+        let uid = rustix::process::geteuid().as_raw();
+        let pass = |scope| reclaim_tree(&target, identity, uid, meta.gid(), scope).unwrap();
+
+        assert_eq!(pass(ReclaimScope::ForeignOnly), 0);
+        assert_eq!(mode_of(&target.join("sub")), 0o510);
+        assert_eq!(mode_of(&target.join("sub/deeper")), 0o500);
+        assert_eq!(pass(ReclaimScope::All), 2);
+        assert_eq!(mode_of(&target.join("sub/deeper")), 0o700);
+    }
+
+    /// Directory order is up to the filesystem, so the test checks which
+    /// directories the scan identified instead of where it stopped.
+    #[test]
+    fn the_read_only_scan_passes_over_locked_directories_and_changes_nothing() {
+        if running_as_root() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("agent");
+        for (name, mode) in [("unsearchable", 0o400), ("closed", 0o000)] {
+            std::fs::create_dir_all(target.join(name).join("inner")).unwrap();
+            set_mode(&target.join(name), mode);
+        }
+        std::fs::create_dir_all(target.join("open/inner")).unwrap();
+        let pinned = PinnedRoot::admit(root.path(), false).unwrap();
+        let identity = pinned
+            .directory_identity(Path::new("agent"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            find_foreign(&pinned, Path::new("agent"), identity).unwrap(),
+            None
+        );
+        assert!(find_foreign(&pinned, Path::new("agent"), (0, 0)).is_err());
+        assert_eq!(mode_of(&target.join("unsearchable")), 0o400);
+        assert_eq!(mode_of(&target.join("closed")), 0o000);
+
+        let visited = walk::inspected_directories(&target);
+        assert!(visited.contains(&target.join("open/inner")), "{visited:?}");
+        assert!(visited.contains(&target.join("unsearchable")));
+        assert!(!visited.contains(&target.join("unsearchable/inner")));
+        set_mode(&target.join("unsearchable"), 0o700);
+        set_mode(&target.join("closed"), 0o700);
     }
 
     #[test]
@@ -1160,6 +1340,7 @@ mod tests {
                 meta.ino().to_string(),
                 rustix::process::geteuid().as_raw().to_string(),
                 rustix::process::getegid().as_raw().to_string(),
+                "all",
             ])
         );
     }
@@ -1240,6 +1421,7 @@ mod tests {
             Path::new("agent"),
             "a1",
             (0, 0),
+            ReclaimScope::All,
         )
         .await
         .unwrap_err();

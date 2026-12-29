@@ -28,6 +28,7 @@ mod signal_sender;
 pub mod spawn_snapshot;
 mod wireframe_bundle;
 mod workspace_claims;
+mod workspace_clean;
 mod workspace_removal;
 use workspace_claims::{
     AgentClaimProof, WorkspaceClaimKeys, WorkspaceClaimKind, WorkspaceClaimLease, WorkspaceClaims,
@@ -1928,8 +1929,8 @@ pub struct RuntimeEngine {
     linked_store_lock_blocked: Arc<[tokio::sync::Notify; 2]>,
     #[cfg(test)]
     prewarm_mock: bool,
-    /// Report this directory as foreign-owned from every ownership scan: a
-    /// non-root test cannot create a directory owned by another uid.
+    /// How a failed cleanup command gets container-owned directories back.
+    workspace_recovery: Arc<dyn workspace_clean::Recovery>,
     /// Worktrees with a `CleanWorktree` command running in them, keyed by the
     /// agent that owns the directory. Third rank of the lock order:
     /// `agents → spawning → cleaning`.
@@ -1957,7 +1958,9 @@ pub struct RuntimeEngine {
 /// corrupted workspace.
 struct CleanReservation {
     /// Process-group id of the `sh -c` child (== pid, it is `setsid`'d).
-    pgid: i32,
+    /// `None` while container-owned directories are taken back: no command
+    /// runs then, and the id of the finished one may be reused.
+    pgid: Option<i32>,
     /// Set by a canceller before it kills the group, so the cleanup task
     /// reports cancellation rather than a spurious command failure.
     cancelled: Arc<AtomicBool>,
@@ -3318,6 +3321,7 @@ impl RuntimeEngine {
             deferred_spawns: Arc::new(RwLock::new(HashMap::new())),
             exited_agents: Arc::new(RwLock::new(HashMap::new())),
             terminal_completions: Arc::new(RwLock::new(HashMap::new())),
+            workspace_recovery: Arc::new(workspace_clean::InstalledReclaimer),
             cleaning: Arc::new(RwLock::new(HashMap::new())),
             shutting_down: Arc::new(AtomicBool::new(false)),
             launch_admission: Arc::default(),
@@ -4976,10 +4980,9 @@ impl RuntimeEngine {
                 return Err(review::mismatch());
             }
             reservation.cancelled.store(true, Ordering::SeqCst);
-            crate::dev_server::send_pgroup_signal(
-                reservation.pgid,
-                nix::sys::signal::Signal::SIGKILL,
-            );
+            if let Some(pgid) = reservation.pgid {
+                crate::dev_server::send_pgroup_signal(pgid, nix::sys::signal::Signal::SIGKILL);
+            }
             reservation.done.clone()
         };
         tracing::info!(agent = %agent_id, "cancelling in-flight worktree cleanup");
@@ -7306,8 +7309,11 @@ impl RuntimeEngine {
                 }
                 let bucket = workspace_removal::bucket(&relative)?;
                 let repo_guard = self.repo_locks.acquire_normalized(bucket).await;
-                let workspace_proof = git_blocking_phase(move || {
-                    workspace_removal::open_checkout(&clean_roots, &relative)
+                let workspace_relative = relative.clone();
+                let (workspace_proof, workspace_identity) = git_blocking_phase(move || {
+                    let proof = workspace_removal::open_checkout(&clean_roots, &relative)?;
+                    let identity = proof.identity()?;
+                    Ok((proof, identity))
                 })
                 .await?;
                 self.signal_tx
@@ -7328,8 +7334,7 @@ impl RuntimeEngine {
                 // a spawn arriving in that window must find the reservation.
                 // Every guard is dropped immediately after; nothing global is
                 // held for the length of the command.
-                let pgid: i32;
-                let mut child = {
+                let child = {
                     let agents = self.agents.read().await;
                     let spawning = self.spawning.read().await;
                     if agents.contains_key(&expected_agent_id) {
@@ -7361,41 +7366,16 @@ impl RuntimeEngine {
                             "CleanWorktree refused: agent {expected_agent_id} is already being cleaned"
                         )));
                     }
-                    let mut cmd = crate::sandbox::tokio_tool_command("sh");
-                    cmd.env_clear().envs(crate::agent_env::agent_base_env(
-                        crate::agent_env::configured_passthrough(),
-                    ));
-                    cmd.envs(crate::agent_env::mise_trust(Some(repos_dir)));
-                    cmd.arg("-c")
-                        .arg(&command)
-                        .current_dir(workspace_proof.path())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .stdin(std::process::Stdio::null());
-                    // SAFETY: `setsid` is async-signal-safe and does not touch
-                    // parent state. It makes the child a group leader so a
-                    // canceller can kill the whole tree, not just `sh`.
-                    unsafe {
-                        cmd.pre_exec(|| {
-                            nix::unistd::setsid()
-                                .map(|_| ())
-                                .map_err(std::io::Error::other)
-                        });
-                    }
-                    let child = cmd.spawn().map_err(|e| {
-                        RuntimeError::Other(format!("CleanWorktree spawn failed: {e}"))
-                    })?;
-                    // After `setsid` the child leads its own group, so
-                    // pgid == pid and one signal reaches everything the command
-                    // spawns.
-                    let child_pgid = child.id().ok_or_else(|| {
-                        RuntimeError::Other("CleanWorktree child has no pid".into())
-                    })? as i32;
-                    pgid = child_pgid;
+                    let child = workspace_clean::CleanChild::spawn(
+                        &command,
+                        workspace_proof.path(),
+                        repos_dir,
+                    )
+                    .map_err(|e| RuntimeError::Other(format!("CleanWorktree spawn failed: {e}")))?;
                     cleaning.insert(
                         expected_agent_id.clone(),
                         CleanReservation {
-                            pgid: child_pgid,
+                            pgid: Some(child.pgid),
                             cancelled: cancelled.clone(),
                             done: done.clone(),
                         },
@@ -7412,6 +7392,22 @@ impl RuntimeEngine {
                 // reaps it, and nobody else can touch the directory meanwhile.
                 let clamped =
                     Duration::from_secs(timeout_secs.min(CLEAN_WORKTREE_MAX_TIMEOUT_SECS));
+                let job = workspace_clean::CleanJob {
+                    owner: expected_agent_id.clone(),
+                    command,
+                    worktree: workspace_proof.path().to_path_buf(),
+                    repos_dir: repos_dir.to_path_buf(),
+                    target: workspace_clean::Target {
+                        worktrees: pinned_worktrees,
+                        relative: workspace_relative,
+                        identity: workspace_identity,
+                    },
+                    limit: clamped,
+                    deadline: tokio::time::Instant::now() + clamped,
+                    cancelled: cancelled.clone(),
+                    cleaning: self.cleaning.clone(),
+                    recovery: self.workspace_recovery.clone(),
+                };
                 let cleaning = self.cleaning.clone();
                 let owner = expected_agent_id.clone();
                 let cleaned_path = canonical.clone();
@@ -7420,30 +7416,7 @@ impl RuntimeEngine {
                 tokio::spawn(async move {
                     let _repo_guard = repo_guard;
                     let _workspace_proof = workspace_proof;
-                    let outcome = match tokio::time::timeout(clamped, child.wait()).await {
-                        Ok(Ok(status)) if status.success() => Ok(()),
-                        Ok(Ok(status)) => Err((
-                            RuntimeFailureCause::Unknown,
-                            format!("cleanup command exited with {status}"),
-                        )),
-                        Ok(Err(e)) => Err((
-                            RuntimeFailureCause::Unknown,
-                            format!("could not wait on cleanup command: {e}"),
-                        )),
-                        Err(_) => {
-                            crate::dev_server::send_pgroup_signal(
-                                pgid,
-                                nix::sys::signal::Signal::SIGKILL,
-                            );
-                            // Reap, or the child stays a zombie and the
-                            // reservation's waiters never learn it is gone.
-                            let _ = child.wait().await;
-                            Err((
-                                RuntimeFailureCause::Timeout,
-                                format!("cleanup command exceeded {}s", clamped.as_secs()),
-                            ))
-                        }
-                    };
+                    let outcome = job.run(child).await;
                     cleaning.write().await.remove(&owner);
                     done.notify_waiters();
                     if cancelled.load(Ordering::SeqCst) {
@@ -7456,7 +7429,11 @@ impl RuntimeEngine {
                             path = %cleaned_path.display(),
                             "CleanWorktree: workspace cleaned"
                         ),
-                        Err((cause, error)) => {
+                        Err(workspace_clean::Failure { cause, error }) => {
+                            let error = crate::types::failure_diagnostic(
+                                &error,
+                                crate::types::OPERATION_ERROR_BYTES,
+                            );
                             tracing::warn!(agent = %owner, %error, "CleanWorktree failed");
                             if let Some(command_id) = command_id {
                                 reporter
@@ -16212,6 +16189,338 @@ esac
                 .await
                 .is_err()
         );
+    }
+
+    /// Stands in for the scan and the helper pass: a test process cannot
+    /// create a directory owned by another uid.
+    struct FakeRecovery {
+        foreign: bool,
+        scans: AtomicUsize,
+        passes: AtomicUsize,
+        gate: Option<Arc<crate::blocking::DelayGate>>,
+        pass: Box<dyn Fn(&std::path::Path) -> std::result::Result<(), String> + Send + Sync>,
+    }
+
+    impl FakeRecovery {
+        fn new(
+            foreign: bool,
+            pass: impl Fn(&std::path::Path) -> std::result::Result<(), String> + Send + Sync + 'static,
+        ) -> Self {
+            Self {
+                foreign,
+                scans: AtomicUsize::new(0),
+                passes: AtomicUsize::new(0),
+                gate: None,
+                pass: Box::new(pass),
+            }
+        }
+
+        fn install(self, engine: &mut RuntimeEngine) -> Arc<Self> {
+            let recovery = Arc::new(self);
+            engine.workspace_recovery = recovery.clone();
+            recovery
+        }
+    }
+
+    impl workspace_clean::Recovery for FakeRecovery {
+        fn find(
+            &self,
+            target: &workspace_clean::Target,
+        ) -> std::io::Result<Option<crate::docker::reclaim::ForeignDir>> {
+            self.scans.fetch_add(1, Ordering::SeqCst);
+            Ok(self.foreign.then(|| crate::docker::reclaim::ForeignDir {
+                relative: target.relative.join("target"),
+                uid: 999,
+                gid: 999,
+                mode: 0o700,
+            }))
+        }
+
+        fn take_back(&self, target: &workspace_clean::Target) -> std::result::Result<(), String> {
+            self.passes.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = &self.gate {
+                gate.wait();
+            }
+            (self.pass)(&target.worktrees.path().join(&target.relative))
+        }
+    }
+
+    fn cleanup_runs(wt: &std::path::Path) -> usize {
+        std::fs::read_to_string(wt.join("runs"))
+            .unwrap()
+            .lines()
+            .count()
+    }
+
+    /// A named pipe and an end of it that neither blocks nor sees EOF while
+    /// the other side has not opened it yet.
+    fn cleanup_fifo(path: &std::path::Path) -> std::fs::File {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a live NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap()
+    }
+
+    /// Cancel the cleanup and return once the cancellation is recorded.
+    async fn begin_cleanup_cancel(
+        engine: &RuntimeEngine,
+        agent: &str,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        let id = AgentId::new(agent);
+        let cancelled = engine.cleaning.read().await[&id].cancelled.clone();
+        let cancel = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.cancel_cleanup_for_agent(&id).await }
+        });
+        while !cancelled.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        cancel
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn clean_worktree_takes_directories_back_and_runs_the_command_once_more() {
+        for (second_run, runs_ok) in [("test -e recovered", true), ("exit 4", false)] {
+            let repos = tempfile::tempdir().unwrap();
+            let (mut engine, wt) = clean_worktree_fixture(&repos, "agent-1");
+            let recovery = FakeRecovery::new(true, |wt| {
+                std::fs::write(wt.join("recovered"), b"").map_err(|error| error.to_string())
+            })
+            .install(&mut engine);
+            let mut signals = engine.signal_sender().subscribe();
+            engine
+                .handle_command_with_id(
+                    clean_command(
+                        &wt,
+                        "agent-1",
+                        &format!("echo run >> runs; {second_run}"),
+                        30,
+                    ),
+                    Some("clean-1"),
+                )
+                .await
+                .unwrap();
+            await_clean_finished(&engine, "agent-1").await;
+
+            assert_eq!(cleanup_runs(&wt), 2);
+            assert_eq!(recovery.passes.load(Ordering::SeqCst), 1);
+            if !runs_ok {
+                let Signal::RuntimeOperationFailed(failure) = signals.recv().await.unwrap() else {
+                    panic!("unexpected signal");
+                };
+                assert!(
+                    failure.error.contains("exit status: 4"),
+                    "{}",
+                    failure.error
+                );
+            }
+            assert!(signals.try_recv().is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn clean_worktree_does_not_run_again_when_nothing_was_taken_back() {
+        for foreign in [false, true] {
+            let repos = tempfile::tempdir().unwrap();
+            let (mut engine, wt) = clean_worktree_fixture(&repos, "agent-1");
+            let recovery =
+                FakeRecovery::new(foreign, |_| Err("no daemon".into())).install(&mut engine);
+            let mut signals = engine.signal_sender().subscribe();
+            engine
+                .handle_command_with_id(
+                    clean_command(
+                        &wt,
+                        "agent-1",
+                        "echo run >> runs; echo denied >&2; exit 3",
+                        30,
+                    ),
+                    Some("clean-1"),
+                )
+                .await
+                .unwrap();
+            let Signal::RuntimeOperationFailed(failure) = signals.recv().await.unwrap() else {
+                panic!("unexpected signal");
+            };
+            assert_eq!(
+                failure.error,
+                "cleanup command exited with exit status: 3: denied"
+            );
+            assert_eq!(cleanup_runs(&wt), 1);
+            assert_eq!(recovery.scans.load(Ordering::SeqCst), 1);
+            assert_eq!(recovery.passes.load(Ordering::SeqCst), usize::from(foreign));
+            assert!(signals.try_recv().is_err());
+        }
+    }
+
+    /// Something may still be changing the tree while recovery runs, so the
+    /// reservation stays until it returns, whatever ended the cleanup.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn clean_worktree_keeps_its_reservation_until_a_held_recovery_returns() {
+        for cancel in [true, false] {
+            let repos = tempfile::tempdir().unwrap();
+            let (mut engine, wt) = clean_worktree_fixture(&repos, "agent-1");
+            let gate = Arc::new(crate::blocking::DelayGate::default());
+            let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
+            let mut recovery = FakeRecovery::new(true, |_| Ok(()));
+            recovery.gate = Some(gate.clone());
+            recovery.install(&mut engine);
+            let mut signals = engine.signal_sender().subscribe();
+            engine
+                .handle_command_with_id(
+                    clean_command(&wt, "agent-1", "echo run >> runs; exit 3", 30),
+                    Some("clean-1"),
+                )
+                .await
+                .unwrap();
+            gate.wait_for_entries(1).await;
+            let id = AgentId::new("agent-1");
+            assert_eq!(engine.cleaning.read().await[&id].pgid, None);
+
+            let cancelling = if cancel {
+                Some(begin_cleanup_cancel(&engine, "agent-1").await)
+            } else {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(31)).await;
+                tokio::time::resume();
+                None
+            };
+            assert!(engine.cleaning.read().await.contains_key(&id));
+            gate.release();
+            match cancelling {
+                Some(cancelling) => cancelling.await.unwrap().unwrap(),
+                None => await_clean_finished(&engine, "agent-1").await,
+            }
+
+            assert!(!engine.cleaning.read().await.contains_key(&id));
+            assert_eq!(cleanup_runs(&wt), 1);
+            if !cancel {
+                assert!(matches!(
+                    signals.recv().await.unwrap(),
+                    Signal::RuntimeOperationFailed(_)
+                ));
+            }
+            assert!(signals.try_recv().is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn clean_worktree_recovery_queued_behind_a_busy_lane_does_nothing_after_cancellation() {
+        let _executors = crate::blocking::isolate_test_executors(1, 1);
+        let repos = tempfile::tempdir().unwrap();
+        let (mut engine, wt) = clean_worktree_fixture(&repos, "agent-1");
+        let recovery = FakeRecovery::new(true, |_| Ok(())).install(&mut engine);
+        let mut go = cleanup_fifo(&wt.join("go"));
+        engine
+            .handle_command(clean_command(&wt, "agent-1", "read x < go; exit 3", 30))
+            .await
+            .unwrap();
+        let gate = Arc::new(crate::blocking::DelayGate::default());
+        let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
+        let occupant = tokio::spawn(crate::blocking::global_executor().run({
+            let gate = gate.clone();
+            move || gate.wait()
+        }));
+        gate.wait_for_entries(1).await;
+        std::io::Write::write_all(&mut go, b"go\n").unwrap();
+        while crate::blocking::global_executor().waiting() == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let cancelling = begin_cleanup_cancel(&engine, "agent-1").await;
+        gate.release();
+        occupant.await.unwrap().unwrap();
+        cancelling.await.unwrap().unwrap();
+        assert_eq!(recovery.scans.load(Ordering::SeqCst), 0);
+        assert_eq!(recovery.passes.load(Ordering::SeqCst), 0);
+    }
+
+    /// The job holds the only other end of `alive`, so its death is the hangup.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn clean_worktree_kills_background_jobs_before_recovery() {
+        let repos = tempfile::tempdir().unwrap();
+        let (mut engine, wt) = clean_worktree_fixture(&repos, "agent-1");
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        drop(cleanup_fifo(&wt.join("alive")));
+        let alive = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(wt.join("alive"))
+            .unwrap();
+        let recovery = FakeRecovery::new(true, move |_| {
+            let mut fd = libc::pollfd {
+                fd: alive.as_raw_fd(),
+                events: 0,
+                revents: 0,
+            };
+            // SAFETY: `fd` is one live pollfd over an open file.
+            let ready = unsafe { libc::poll(&mut fd, 1, 10_000) };
+            match ready == 1 && fd.revents & libc::POLLHUP != 0 {
+                true => Ok(()),
+                false => Err("the background job is still running".into()),
+            }
+        })
+        .install(&mut engine);
+        engine
+            .handle_command(clean_command(
+                &wt,
+                "agent-1",
+                "echo run >> runs; test $(wc -l < runs) = 2 && exit 0; exec >alive; sleep 60 & exit 3",
+                30,
+            ))
+            .await
+            .unwrap();
+        await_clean_finished(&engine, "agent-1").await;
+        assert_eq!(recovery.passes.load(Ordering::SeqCst), 1);
+        assert_eq!(cleanup_runs(&wt), 2, "recovery saw the job alive");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn clean_worktree_leaves_background_jobs_running_when_nothing_is_taken_back() {
+        let repos = tempfile::tempdir().unwrap();
+        let (mut engine, wt) = clean_worktree_fixture(&repos, "agent-1");
+        FakeRecovery::new(false, |_| Ok(())).install(&mut engine);
+        let mut go = cleanup_fifo(&wt.join("go"));
+        let mut done = cleanup_fifo(&wt.join("done"));
+        for status in [0, 3] {
+            engine
+                .handle_command(clean_command(
+                    &wt,
+                    "agent-1",
+                    &format!("(read x < go; echo late >&2; echo alive > done) & exit {status}"),
+                    30,
+                ))
+                .await
+                .unwrap();
+            await_clean_finished(&engine, "agent-1").await;
+            std::io::Write::write_all(&mut go, b"go\n").unwrap();
+            let read = tokio::task::spawn_blocking(move || {
+                use std::os::fd::AsRawFd;
+                let mut fd = libc::pollfd {
+                    fd: done.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `fd` is one live pollfd over an open file.
+                assert_eq!(unsafe { libc::poll(&mut fd, 1, 10_000) }, 1, "the job died");
+                let mut line = [0; 6];
+                std::io::Read::read_exact(&mut done, &mut line).unwrap();
+                assert_eq!(&line, b"alive\n");
+                done
+            });
+            done = read.await.unwrap();
+        }
     }
 
     /// The agent coming back always wins its own workspace: the spawn cancels

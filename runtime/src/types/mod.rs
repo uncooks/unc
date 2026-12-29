@@ -29,7 +29,8 @@ pub use guardrail::{
     MAX_GUARDRAIL_NAME_CHARS, MAX_GUARDRAIL_REASON_CHARS,
 };
 pub(crate) use operation_failure::{
-    failure_diagnostic, failure_diagnostic_with_redactor, OPERATION_ERROR_BYTES,
+    captured_output_diagnostic, failure_diagnostic, failure_diagnostic_with_redactor,
+    OPERATION_ERROR_BYTES,
 };
 pub use operation_failure::{
     RuntimeFailureCause, RuntimeFailureScope, RuntimeOperation, RuntimeOperationFailure,

@@ -180,6 +180,24 @@ pub(crate) fn configured_passthrough() -> &'static [String] {
     PASSTHROUGH.get().map(Vec::as_slice).unwrap_or_default()
 }
 
+/// The values an operator passes through to runtime children, for masking in
+/// what those children print. They can be credentials of any length. `None`
+/// when one cannot be registered: the output must then not be shown.
+pub(crate) fn passthrough_redactor() -> Option<crate::redaction::Redactor> {
+    passthrough_redactor_from(std::env::vars_os(), configured_passthrough())
+}
+
+fn passthrough_redactor_from(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+    names: &[String],
+) -> Option<crate::redaction::Redactor> {
+    let redactor = crate::redaction::Redactor::default().with_min_secret_bytes(1);
+    vars.into_iter()
+        .filter(|(name, _)| names.iter().any(|allowed| name == allowed.as_str()))
+        .all(|(_, value)| redactor.register(value.as_encoded_bytes()).is_ok())
+        .then_some(redactor)
+}
+
 /// Snapshot the allowed host variables and explicitly named operator additions.
 /// Callers apply command, adapter and runtime-owned overrides after this base.
 pub fn agent_base_env(passthrough: &[String]) -> Vec<(OsString, OsString)> {
@@ -344,6 +362,18 @@ mod tests {
             .iter()
             .map(|(name, value)| (OsString::from(name), OsString::from(value)))
             .collect()
+    }
+
+    #[test]
+    fn only_passthrough_values_are_masked_whatever_their_length() {
+        let vars = [("PIN", "4711"), ("EMPTY", ""), ("HOME", "/home/unc")]
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        let names = ["PIN".to_owned(), "EMPTY".to_owned()];
+        let redactor = passthrough_redactor_from(vars, &names).unwrap();
+        assert_eq!(
+            redactor.redact_bytes(b"4711 in /home/unc"),
+            b"[redacted] in /home/unc"
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Process-lifetime secret matching and execution-scoped streaming redaction.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -221,8 +222,8 @@ impl Redactor {
         }
     }
 
-    /// Matcher tests exercise short needles that production never admits.
-    #[cfg(test)]
+    /// The process registry never admits needles this short. Use it only for a
+    /// registry of its own, where masking ordinary text is acceptable.
     pub(crate) fn with_min_secret_bytes(self, min_secret_bytes: usize) -> Self {
         self.registry
             .write()
@@ -238,6 +239,28 @@ impl Redactor {
     pub fn redact_bytes(&self, bytes: &[u8]) -> Vec<u8> {
         let mut masked = vec![0; bytes.len()];
         self.mark(bytes, &mut masked);
+        render(bytes, &masked)
+    }
+
+    /// Mask `spans` and every match of any of `redactors` in one captured
+    /// output, then render once. All of them see the original bytes, so masking
+    /// one match cannot hide another that overlaps it. A partial match at the
+    /// end is masked too: the writer may have been killed inside a value.
+    pub(crate) fn redact_capture(
+        bytes: &[u8],
+        redactors: &[&Redactor],
+        spans: impl IntoIterator<Item = Range<usize>>,
+    ) -> Vec<u8> {
+        let mut masked = vec![0; bytes.len()];
+        for span in spans {
+            masked[span.clone()].fill(MASKED);
+            masked[span.start] |= MASK_START;
+        }
+        let mut hold = 0;
+        for redactor in redactors {
+            hold = hold.max(redactor.mark(bytes, &mut masked));
+        }
+        masked[bytes.len() - hold..].fill(MASKED);
         render(bytes, &masked)
     }
 
