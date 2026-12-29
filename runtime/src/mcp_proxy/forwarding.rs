@@ -391,6 +391,8 @@ mod tests {
             (504, "doc", "get_task"),
             (504, "workers", "get_agent"),
             (504, "workers", "list_agents"),
+            (502, "todos", "list_todos"),
+            (503, "todos", "get_todo"),
         ] {
             let (stub, _) = Stub::new(status, b"gateway unavailable".to_vec(), true);
             let seen = stub.seen.clone();
