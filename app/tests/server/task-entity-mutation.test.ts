@@ -61,33 +61,6 @@ import {
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import { createObservedTaskEntityBoundary } from "../helpers/task-entity-boundary";
 
-const AGENT_SLICE_STATUS_FIELDS = [
-  "state",
-  "executionPaused",
-  "slotWait",
-  "hasProcess",
-  "resourceUsage",
-  "startPending",
-  "startRequestedAt",
-  "spawnIncarnationId",
-  "spawnTerminal",
-  "stopReason",
-  "hasSession",
-  "runtimeId",
-  "branchName",
-  "branchStatus",
-  "errorType",
-  "lastErrorKind",
-  "lastErrorMessage",
-  "retryNotBefore",
-  "devServerUrl",
-  "playwrightSessions",
-  "runningMs",
-  "runningSince",
-  "executionGeneration",
-  "hasStartOwner",
-] as const;
-
 const NOW = new Date("2026-09-07T12:00:00.000Z");
 
 function entity(overrides: Partial<TaskEntity> = {}): TaskEntityRecomputeFields {
@@ -219,14 +192,24 @@ async function expectReplaceMatchesAgentSlice(
 ): Promise<void> {
   expect(patch?.replace).toBe(true);
   const rows = await resolveAgentSliceRows(db, taskId);
+  // The slice owns roster, identity, and the project quota setting. Compare every other field.
+  const sliceOnlyFields = new Set([
+    "roleId",
+    "wireName",
+    "instanceIndex",
+    "agentConfig",
+    "createdAt",
+    "source",
+    "autoResumeOnQuota",
+  ]);
   expect(patch?.agents).toEqual(
-    rows.map((row) => ({
-      id: row.id,
-      ...Object.fromEntries(AGENT_SLICE_STATUS_FIELDS.map((field) => [field, row[field]])),
-      startRequestedAt: row.startRequestedAt?.toISOString() ?? null,
-      retryNotBefore: row.retryNotBefore?.toISOString() ?? null,
-      runningSince: row.runningSince?.toISOString() ?? null,
-    })),
+    rows.map((row) =>
+      Object.fromEntries(
+        Object.entries<(typeof row)[keyof typeof row]>(row)
+          .filter(([field]) => !sliceOnlyFields.has(field))
+          .map(([field, value]) => [field, value instanceof Date ? value.toISOString() : value]),
+      ),
+    ),
   );
   const usage = await resolveUsageBundle(db, taskId);
   expect(

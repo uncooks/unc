@@ -1,3 +1,5 @@
+import { setTestDb } from "@/server/db/client";
+import { awaitGateBeforeSettle, makeGate, pauseBeforeFirstTransaction } from "../helpers/db-gate";
 import { parseUiEventWireJson } from "@/lib/ui-event-wire";
 import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import {
@@ -194,6 +196,28 @@ async function sendState(
   return { signal, ctx, outcome };
 }
 
+async function commitInOrder(
+  db: TestDb,
+  first: "report" | "boundary",
+  report: (db: TestDb) => Promise<void>,
+  boundary: (db: TestDb) => Promise<void>,
+): Promise<void> {
+  const [winner, delayed] = first === "report" ? [report, boundary] : [boundary, report];
+  const gate = makeGate();
+  const gatedDb = pauseBeforeFirstTransaction(db, gate);
+  setTestDb(gatedDb);
+  const pending = delayed(gatedDb);
+  try {
+    await awaitGateBeforeSettle(gate, pending, "agent state writer before transaction");
+    setTestDb(db);
+    await winner(db);
+  } finally {
+    setTestDb(db);
+    gate.release();
+    await pending;
+  }
+}
+
 describe("immutable runtime working AgentStateChanged history", () => {
   it("retains consecutive working facts and publishes each one", async () => {
     const { db, runtimeId, taskId, workerAgentId, membershipId, accountId, userId, projectId } =
@@ -279,53 +303,87 @@ describe("immutable runtime working AgentStateChanged history", () => {
     }
   });
 
-  it("serializes concurrent runtime idle and system error boundaries", async () => {
-    const { db, runtimeId, taskId, coordinatorAgentId, workerAgentId } = await setup();
+  it.each(["report", "boundary"] as const)(
+    "serializes concurrent runtime idle and system error boundaries (%s commits first)",
+    async (first) => {
+      const { db, runtimeId, taskId, coordinatorAgentId, workerAgentId } = await setup();
+      type StateSignal = Extract<RuntimeSignal, { type: "AgentStateChanged" }>;
+      const dispatch = async (signal: StateSignal) => {
+        const outcome = await handleRuntimeSignal(signal, fakeCtx(runtimeId));
+        await outcome.effects?.();
+        expect(outcome.ack).toBe("completed");
+      };
 
-    await sendState(runtimeId, workingPayload(workerAgentId, "Running · worker predecessor"));
-    await Promise.all([
-      sendState(runtimeId, workingPayload(workerAgentId, "Running · worker overlap")),
-      handleRuntimeSignal(
-        orderedStatePayload(statePayload(workerAgentId, "idle")),
-        fakeCtx(runtimeId),
-      ),
-    ]);
+      // Assign the runtime's sequence numbers before either receipt opens.
+      // Both reports belong to the current snapshot and turn.
+      const workerPredecessor = workingPayload(workerAgentId, "Running · worker predecessor");
+      await sendState(runtimeId, workerPredecessor);
+      const workerOverlap = orderedStatePayload(
+        workingPayload(workerAgentId, "Running · worker overlap"),
+      );
+      const idle = orderedStatePayload(statePayload(workerAgentId, "idle"));
+      await commitInOrder(
+        db,
+        first,
+        () => dispatch(workerOverlap),
+        () => dispatch(idle),
+      );
+      expect((await stateRows(db, taskId, workerAgentId)).map((row) => row.payload)).toMatchObject([
+        workerPredecessor,
+        ...(first === "report" ? [workerOverlap, idle] : [idle, workerOverlap]),
+      ]);
+      expect((await runtimeLifecycleStateRows(db, taskId, workerAgentId)).map(stateName)).toContain(
+        "idle",
+      );
+      expect(await agentRow(db, workerAgentId)).toMatchObject({
+        state: first === "report" ? "idle" : "working",
+      });
 
-    const workerStates = [
-      ...(await stateRows(db, taskId, workerAgentId)),
-      ...(await runtimeLifecycleStateRows(db, taskId, workerAgentId)),
-    ]
-      .sort((left, right) => left.id.localeCompare(right.id))
-      .map(stateName);
-    expect(workerStates[0]).toBe("working");
-    expect(workerStates).toContain("idle");
-
-    await sendState(
-      runtimeId,
-      workingPayload(coordinatorAgentId, "Running · coordinator predecessor"),
-    );
-    await db
-      .update(agents)
-      .set({ systemInputCount: SYSTEM_INPUT_LOOP_THRESHOLD - 1 })
-      .where(eq(agents.id, coordinatorAgentId));
-    await Promise.all([
-      sendState(runtimeId, workingPayload(coordinatorAgentId, "Running · coordinator overlap")),
-      tryIncrementAndMaybeError(db, {
-        taskId,
-        agentId: coordinatorAgentId,
-        kind: "incomplete_todos_nudge",
-        expectedExecutionGeneration: 0,
-      }),
-    ]);
-
-    const coordinatorRows = await stateRows(db, taskId, coordinatorAgentId);
-    const coordinatorStates = coordinatorRows.map(
-      (row) => row.payload.type === "AgentStateChanged" && row.payload.state.newState,
-    );
-    expect(coordinatorStates[0]).toBe("working");
-    expect(coordinatorStates).toContain("errored");
-    expect(coordinatorRows.find((row) => row.source === "system")).toBeDefined();
-  });
+      const coordinatorPredecessor = workingPayload(
+        coordinatorAgentId,
+        "Running · coordinator predecessor",
+      );
+      await sendState(runtimeId, coordinatorPredecessor);
+      await db
+        .update(agents)
+        .set({ systemInputCount: SYSTEM_INPUT_LOOP_THRESHOLD - 1 })
+        .where(eq(agents.id, coordinatorAgentId));
+      const coordinatorOverlap = orderedStatePayload(
+        workingPayload(coordinatorAgentId, "Running · coordinator overlap"),
+      );
+      await commitInOrder(
+        db,
+        first,
+        () => dispatch(coordinatorOverlap),
+        async (writer) => {
+          expect(
+            await tryIncrementAndMaybeError(writer, {
+              taskId,
+              agentId: coordinatorAgentId,
+              kind: "incomplete_todos_nudge",
+              expectedExecutionGeneration: 0,
+            }),
+          ).toEqual({ allowed: true, errored: true });
+        },
+      );
+      // A breaker trip that commits first fences working reports for this process.
+      expect(await stateRows(db, taskId, coordinatorAgentId)).toMatchObject([
+        { source: "runtime", payload: coordinatorPredecessor },
+        ...(first === "report" ? [{ source: "runtime", payload: coordinatorOverlap }] : []),
+        {
+          source: "system",
+          payload: {
+            type: "AgentStateChanged",
+            state: { newState: "errored", errorType: "nudge_loop" },
+          },
+        },
+      ]);
+      expect(await agentRow(db, coordinatorAgentId)).toMatchObject({
+        state: "errored",
+        errorType: "nudge_loop",
+      });
+    },
+  );
 
   it("retains idle and real working boundaries, and a UI row for every report", async () => {
     const { db, runtimeId, taskId, workerAgentId } = await setup("idle");
