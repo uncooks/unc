@@ -910,6 +910,7 @@ describe("remote signed-commit readiness", () => {
       .spyOn(RuntimeGitProvider.prototype, "branchRules")
       .mockRejectedValueOnce(new GithubAppAdministrationReadRequiredError())
       .mockResolvedValueOnce({ requiresSignedCommits: null })
+      .mockResolvedValueOnce({ requiresSignedCommits: null })
       .mockResolvedValueOnce({ requiresSignedCommits: false });
     await expect(observeDefaultSigningRule(db, first)).resolves.toBeNull();
     expect(await remoteConnections(db, [first, second])).toMatchObject([
@@ -926,11 +927,12 @@ describe("remote signed-commit readiness", () => {
     expect((await remoteConnections(db, [first]))[0]?.warnings[0]?.message).toContain(
       "Couldn't read branch rules for main",
     );
+    await expect(assertSelectedSigningRule(db, first, "main")).resolves.toBeUndefined();
     await observeDefaultSigningRule(db, first);
     expect(await remoteConnections(db, [first])).toMatchObject([
       { ready: true, branchRules: false, warnings: [] },
     ]);
-    expect(rules).toHaveBeenCalledTimes(3);
+    expect(rules).toHaveBeenCalledTimes(4);
   });
 
   it("does not apply an older read or use it for admission after a later reservation", async () => {

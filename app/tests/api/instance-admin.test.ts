@@ -455,6 +455,7 @@ describe("GitHub App manifest flow", () => {
     const state = action.searchParams.get("state") ?? "";
     expect(readManifestState(state, admin)).toEqual({ public: true });
     expect(readManifestState(state, { ...admin, sessionId: "other" })).toBeNull();
+    expect(readManifestState(state, { ...admin, userId: "other-user" })).toBeNull();
     const manifest = buildGithubAppManifest({ type: "organization", login: "acme-inc" });
     expect(JSON.parse(started.manifest)).toEqual(manifest);
     expect(manifest).toMatchObject({

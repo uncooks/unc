@@ -226,15 +226,19 @@ describe("CI log corpus", () => {
   });
 
   describe("credential redaction", () => {
-    it("redacts tokens in the stored log", () => {
-      for (const file of [
-        "unc-gitlab-e2e-playwright.log",
-        "gitlab-runner-gotest-17021399454.log",
-      ]) {
-        const logText = sanitizeCiLogText(read(file));
-        expect(logText).not.toMatch(/token=(?!\[redacted\]|<redacted>)/);
-        expect(logText).not.toMatch(/eyJ[\w-]{10,}/);
-      }
-    });
+    it.each(["unc-gitlab-e2e-playwright.log", "gitlab-runner-gotest-17021399454.log"])(
+      "redacts injected test credentials from %s",
+      (file) => {
+        const token = "synthetic-ci-corpus-token";
+        const jwt = "eyJhbGciOiJub25lIn0.eyJ0ZXN0Ijp0cnVlfQ.invalid_signature";
+        const logText = sanitizeCiLogText(
+          `${read(file)}\nFetching https://example.test/artifacts?token=${token}&job=1\nAuthorization: Bearer ${jwt}`,
+        );
+        expect(logText).toContain("Fetching https://example.test/artifacts?token=[redacted]&job=1");
+        expect(logText).toContain("Authorization: Bearer [redacted]");
+        expect(logText).not.toContain(token);
+        expect(logText).not.toContain(jwt);
+      },
+    );
   });
 });
