@@ -198,18 +198,19 @@ describe("documents — version-gated update", () => {
 
   it("updates an exact revision, bumps the version and writes a body patch", async () => {
     const doc = await create();
-    const patched = await mcpUpdateDocument(db, session, {
-      document_id: doc.wire,
-      version: doc.version,
-      body: BODY.replace("Ship the thing.", "Ship it by Friday."),
-    });
-    expect(patched.version).toBe(2);
-    expect(patched.body).toBe(BODY.replace("Ship the thing.", "Ship it by Friday."));
-    expect(patched.revision.version).toBe(2);
-    expect(patched.revision.id).not.toBe(doc.revision.id);
+    const body = BODY.replace("Ship the thing.", "Ship it by Friday.");
+    const { result_ref } = await mcpUpdateNativeDocument(
+      db,
+      session,
+      { ref: doc.resultRef, body, rationale: "Refine the goal in the spec." },
+      documentProposalMutationCommand(session, "update_document", 701),
+    );
+    const editedRef = parseUncRef(result_ref);
+    expect(editedRef).toMatchObject({ kind: "documentRevision", revision: 2 });
+    expect(await resolveMcpDocumentRead(db, session, result_ref)).toMatchObject({ body });
 
     const revisions = await revisionsOf(doc.id);
-    expect(revisions.map((r) => r.canonicalMarkdown)).toEqual([BODY, patched.body]);
+    expect(revisions.map((r) => r.canonicalMarkdown)).toEqual([BODY, body]);
     const [, change] = await changelogOf(doc.id);
     expect(change).toMatchObject({ action: "update", documentVersion: 2 });
     expect(change?.diff.body?.patch).toContain("-Ship the thing.");
@@ -225,6 +226,11 @@ describe("documents — version-gated update", () => {
       version: base,
       body: BODY.replace("Ship the thing.", "A's goals."),
     });
+
+    const currentTimestamp = await db
+      .select({ updatedAt: documents.updatedAt })
+      .from(documents)
+      .where(eq(documents.id, doc.id));
 
     const staleError = await mcpUpdateDocument(db, session, {
       document_id: doc.wire,
@@ -254,6 +260,17 @@ describe("documents — version-gated update", () => {
       mcpUpdateDocument(db, session, { document_id: doc.wire, version: base + 1 }),
     ).rejects.toThrow(/nothing to update/i);
     expect(await revisionsOf(doc.id)).toHaveLength(2);
+
+    expect(await changelogOf(doc.id)).toHaveLength(2);
+    expect(await resolveMcpDocumentRead(db, session, current.resultRef)).toMatchObject({
+      body: current.body,
+    });
+    expect(
+      await db
+        .select({ updatedAt: documents.updatedAt })
+        .from(documents)
+        .where(eq(documents.id, doc.id)),
+    ).toEqual(currentTimestamp);
 
     const renamed = await mcpUpdateDocument(db, session, {
       document_id: doc.wire,
@@ -640,6 +657,13 @@ describe("documents — version-gated update", () => {
         }),
       ).rejects.toThrow("crash before outcome");
       expect(providerWrites).toBe(1);
+      const journaled = await db
+        .select({ payload: events.payload })
+        .from(events)
+        .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "DocumentUpdated")));
+      expect(journaled).toContainEqual({
+        payload: expect.objectContaining({ action: "updated", documentId: doc.id }),
+      });
       expect(
         await db
           .select()
@@ -659,6 +683,9 @@ describe("documents — version-gated update", () => {
       expect(mutateMock).toHaveBeenCalledTimes(2);
       const [, recoveryRequest] = mutateMock.mock.calls[1] ?? [];
       expect(recoveryRequest).toMatchObject({
+        projectId: s.projectId,
+        documentId: doc.id,
+        actor: { kind: "agent", agentId: s.coordinator.id, taskId: s.taskId },
         commandId: command.commandId,
         documentMutationRequestHash: hashDocumentMutationRequest("update_document", input),
         baseRevisionId: slackLatest.document.revision.id,
