@@ -8932,7 +8932,7 @@ mod tests {
         );
         assert_eq!(digest.0.len(), 64);
         assert!(digest
-            .as_str()
+            .0
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
     }

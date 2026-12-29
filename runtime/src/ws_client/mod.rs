@@ -6985,7 +6985,7 @@ mod tests {
         assert!(!second_rx.recv().await.unwrap().accepted);
         // Disconnect clears session keys while the worker is still blocked.
         keys.clear();
-        assert!(keys.is_empty());
+        assert!(keys.iter().next().is_none());
         let work = work_rx.recv().await.unwrap();
         assert!(
             work_rx.try_recv().is_err(),

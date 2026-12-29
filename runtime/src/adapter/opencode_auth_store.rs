@@ -198,6 +198,7 @@ pub fn write_store(path: &Path, store: &AuthStore) -> Result<(), StoreError> {
 #[derive(Debug)]
 pub struct StoreLock {
     file: File,
+    #[allow(dead_code, reason = "included in the derived Debug representation")]
     path: PathBuf,
 }
 

@@ -377,7 +377,14 @@ mod tests {
                 ("current", slot("old", 1)),
                 ("next", slot("new", 2)),
             ]);
-            assert_eq!(indexed_keys(&mut reader, "account").await.unwrap().len(), 2);
+            assert_eq!(
+                indexed_keys(&mut reader, "account")
+                    .await
+                    .unwrap()
+                    .iter()
+                    .count(),
+                2
+            );
             assert_eq!(reader.1, 5);
             let mut reader = resources(
                 (0..3)
