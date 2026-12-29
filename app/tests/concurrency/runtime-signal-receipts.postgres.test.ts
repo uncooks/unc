@@ -49,10 +49,8 @@ import * as publicationBatches from "@/server/replica/publication-batch";
 import * as liveMcpConfig from "@/server/mcp/live-config";
 import { drainTaskQuiescenceJobs } from "@/server/engine/task-quiescence-job";
 import { drainTaskTelemetryPublications } from "@/server/engine/task-telemetry-publication";
-import {
-  appendAndProjectAgentLifecycle,
-  verifyAgentLifecycleProjection,
-} from "@/server/lifecycle/projector";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import { verifyAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import { localReadySessions, resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
 import { pauseTaskExecution } from "@/server/engine/task-pause";

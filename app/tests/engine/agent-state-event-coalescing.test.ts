@@ -20,7 +20,7 @@ import {
 } from "@/server/db/schema";
 import type { WireSignal } from "@/server/db/json-types";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
-import { verifyAgentLifecycleProjection } from "@/server/lifecycle/projector";
+import { verifyAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 import type { RuntimeSignalContext } from "@/server/runtime/connection";
 import type { RuntimeSignal } from "@/server/runtime/protocol";
 import type { TaskEntityChangeFrame } from "@/lib/task-entity-frame";

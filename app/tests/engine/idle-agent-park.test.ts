@@ -31,12 +31,11 @@ import {
   publicAgentState,
   sweepIdleAgentProcesses,
 } from "@/server/engine/idle-agent-park";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import {
-  appendAndProjectAgentLifecycle,
-  verifyAgentLifecycleProjection,
-  rebuildAgentLifecycleProjection,
   LifecycleProjectionMismatchError,
-} from "@/server/lifecycle/projector";
+  verifyAgentLifecycleProjection,
+} from "../helpers/lifecycle-projection";
 import { deliverOrQueueToAgent } from "@/server/engine/delivery";
 import * as runtimeCommands from "@/server/runtime/commands";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
@@ -1620,7 +1619,7 @@ describe("idle rest preserves durable input", () => {
 });
 
 describe("idle rest projection and sequential send refusals", () => {
-  it("verifies and rebuilds the persisted idle clock from lifecycle history", async () => {
+  it("verifies the persisted idle clock against lifecycle history", async () => {
     const s = await seed({ withWorker: false });
     const id = s.coordinator.id;
     const original = await row(id);
@@ -1635,13 +1634,11 @@ describe("idle rest projection and sequential send refusals", () => {
       state: "idle",
     });
     expect((await row(id)).runtimeIdleSince).toEqual(s.idleSince);
+    await db.transaction((tx) => verifyAgentLifecycleProjection(tx, s.taskId, id));
     await db.update(agents).set({ runtimeIdleSince: null }).where(eq(agents.id, id));
     await expect(
       db.transaction((tx) => verifyAgentLifecycleProjection(tx, s.taskId, id)),
     ).rejects.toBeInstanceOf(LifecycleProjectionMismatchError);
-    await db.transaction((tx) => rebuildAgentLifecycleProjection(tx, s.taskId, id));
-    expect((await row(id)).runtimeIdleSince).toEqual(s.idleSince);
-    await db.transaction((tx) => verifyAgentLifecycleProjection(tx, s.taskId, id));
   });
 
   it("keeps conversation and in-progress dormancy phases eligible", async () => {
