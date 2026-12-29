@@ -1,4 +1,5 @@
 import { removalPending } from "@/server/engine/agent-data-removal";
+import * as spawnRepair from "@/server/engine/spawn-repair";
 import { agentSpawnRepairTarget } from "@/server/task-state/effects/agent-spawn-identity";
 import * as engineLifecycle from "@/server/engine/lifecycle";
 import * as userSignals from "@/server/engine/user-signals";
