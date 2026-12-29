@@ -1008,11 +1008,14 @@ describe("persisted poll guardrail episodes", () => {
         await db.insert(pollGuardrailEpisodes).values(terminalRows.slice(offset, offset + 100));
       }
       await insertPollEpisode(db, { taskId: s.taskId, agentId: s.coordinator.id });
+      // These deadlines precede every terminal row's deadline, even in a full batch.
+      const protectedEndedAt = new Date("2024-12-01T00:00:00.000Z");
+      const protectedIds: string[] = [];
       for (const status of ["claimed", "dispatching"] as const) {
-        await insertPollEpisode(db, {
+        const id = await insertPollEpisode(db, {
           taskId: s.taskId,
           agentId: worker.id,
-          endedAt: old,
+          endedAt: protectedEndedAt,
           endReason: "settings_changed",
           interruptDueAt: old,
           actions: {
@@ -1032,12 +1035,17 @@ describe("persisted poll guardrail episodes", () => {
             },
           },
         });
+        protectedIds.push(id);
       }
 
       await runPollHistoryRetention(db, new Date("2026-08-12T00:00:00.000Z"));
       const rows = await db.select().from(pollGuardrailEpisodes);
       expect(rows).toHaveLength(4);
       expect(rows.filter((row) => row.endedAt === null)).toHaveLength(1);
+      expect(rows.filter((row) => protectedIds.includes(row.id))).toMatchObject([
+        { retentionDueAt: new Date("2024-12-31T00:00:00.000Z"), retentionClaimToken: null },
+        { retentionDueAt: new Date("2024-12-31T00:00:00.000Z"), retentionClaimToken: null },
+      ]);
       expect(
         rows
           .map((row) => row.actions.interrupt?.status)
