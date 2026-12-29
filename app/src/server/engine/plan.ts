@@ -3359,7 +3359,7 @@ export async function recordGoaliePlanRejection(
     afterTaskLock: (tx) => assertGoaliePlanDecisionOwner(tx, input),
   });
 }
-type ApprovedPlanReleaseOutcome = "complete" | "superseded" | "parked";
+type ApprovedPlanReleaseOutcome = "complete" | "parked";
 
 export interface ApprovedPlanReleaseHooks {
   /** Interleaving seam; production callers leave this unset. */
@@ -3369,7 +3369,6 @@ export interface ApprovedPlanReleaseHooks {
 interface ApprovedPlanReleaseOpts {
   admission?: SchedulerAdmissionHooks;
   taskId: string;
-  preserveReservedWake?: boolean;
   hooks?: ApprovedPlanReleaseHooks;
 }
 
@@ -3504,7 +3503,6 @@ async function prepareApprovedPlanReleaseWake(
 export async function releaseApprovedPlanAttempt(
   db: AppDb,
   opts: ApprovedPlanReleaseOpts,
-  authority?: SessionAuthority,
 ): Promise<ApprovedPlanReleaseOutcome> {
   db = withSchedulerAdmission(db, opts.admission);
   const state = await readPlanState(db, opts.taskId);
@@ -3559,10 +3557,6 @@ export async function releaseApprovedPlanAttempt(
   // plan-gate (`assign`, `create_todo`, ...) blocked — the reported inconsistency.
   // Committing the transition first makes it durable regardless of the wake.
   const releaseCommandId = `release:${opts.taskId}:${state.currentPlanId}`;
-  if (authority) {
-    const admitted = await authority.runFenced(db, () => Promise.resolve(true));
-    if (!admitted) return "superseded";
-  }
   interface ReleaseLock {
     plan: typeof plans.$inferSelect;
     coordinator: typeof agents.$inferSelect | null;
@@ -3577,8 +3571,6 @@ export async function releaseApprovedPlanAttempt(
   // Events this release commit publishes after its card-visible writes.
   let releaseEvents: (typeof events.$inferSelect)[] = [];
   let releasePublished = false as boolean;
-  // The release committed under its fence: a takeover after COMMIT must not
-  // suppress these publications, so they carry no session authority.
   const publishRelease = async (root: AppDb) => {
     // The approval notice and counter reset precede the card, as one ordered entry.
     for (const row of releaseEvents) await publishInsertedTaskEvent(root, row);
@@ -3598,8 +3590,6 @@ export async function releaseApprovedPlanAttempt(
   async function releaseInTransaction(releaseTx: Tx) {
     releaseEvents = [];
     releasePublished = false;
-    // Authority before every owner lock: the reset and publications below commit with the release.
-    if (authority) await authority.assertHeld(releaseTx);
     await lockMcpPauseTaskOwners(releaseTx, { taskId: opts.taskId });
     if (task.goalTaskId && !(await lockExecutingGoal(releaseTx, task.goalTaskId, task.projectId)))
       return null;
@@ -3748,25 +3738,18 @@ export async function releaseApprovedPlanAttempt(
   try {
     release = await releaseTransaction;
   } catch (error) {
-    if (error instanceof SessionSupersededError) return "superseded";
     const current = await readPlanState(db, opts.taskId);
     if (
       error instanceof McpToolError &&
       current?.phase === "execute" &&
       current.currentPlanId === approvedPlanId
     ) {
-      return releaseApprovedPlanAttempt(db, { taskId: opts.taskId }, authority);
+      return releaseApprovedPlanAttempt(db, { taskId: opts.taskId });
     }
     throw error;
   }
   if (release === null) return "parked";
   if (!release.replayed && !releasePublished) await publishRelease(db);
-  // A validator-loss recovery that exhausted its bounded authority retries
-  // deliberately leaves its already-committed pending row in place. The task
-  // is released, but no unfenced live send is attempted while runtime B keeps
-  // changing underneath the recovery.
-  if (opts.preserveReservedWake) return "complete";
-
   if (coord) {
     const agentId = coord.id;
     runAfterCommit(db, "approved plan drain", async (db) => {

@@ -2458,6 +2458,7 @@ describe("set_task_progress", () => {
       )[0];
       expect(afterPartial?.progressPct).toBe(40);
       expect(afterPartial?.progressNote).toBe("wave one landed");
+      expect((await resolveTaskState(db, s.taskId))?.phase).toBe("execute");
       expect(await readTaskStatus(db, afterPartial?.id)).toBe("running");
       expect(await goalCardCount()).toBe(openingCards + 1);
       expect(await assessmentCount()).toBe(0);
@@ -2609,30 +2610,6 @@ describe("set_task_progress — goal lifecycle", () => {
       );
       expect(reached.reached).toBe(true);
       expect((await goalState(db, s.taskId)).phase).toBe("assess");
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-
-  it("stores partial progress on the goal owner", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const { s, session } = await makeGoal(db);
-
-      await mcpSetTaskProgress(
-        db,
-        session,
-        {
-          pct: 40,
-          note: "owner mutation",
-        },
-        { commandId: "test:goal-progress:owner-partial" },
-      );
-
-      const row = await goalRow(db, s.taskId);
-      expect(row.progressPct).toBe(40);
-      expect(row.progressNote).toBe("owner mutation");
-      expect((await goalState(db, s.taskId)).phase).toBe("execute");
     } finally {
       await destroyTestDatabase(pglite);
     }

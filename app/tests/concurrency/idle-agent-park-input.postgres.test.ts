@@ -1468,7 +1468,14 @@ describePostgres("idle process park and input commit-order fences", () => {
           gate.release();
         }
         await gate.done;
-        expect(await dreaming).toBe(false);
+        const dreamed = await dreaming;
+        expect(
+          await env.readCommitted(
+            "SELECT id FROM pending_agent_inputs WHERE target_agent_id=$1 AND kind='memory_review'",
+            [s.id],
+          ),
+        ).toEqual([]);
+        expect(dreamed).toBe(false);
         expect(commands("SendInput")).toHaveLength(0);
         expect(
           await env.readCommitted(
