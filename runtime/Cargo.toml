@@ -35,6 +35,10 @@ name = "doc"
 path = "src/bin/doc.rs"
 
 [[bin]]
+name = "workers"
+path = "src/bin/workers.rs"
+
+[[bin]]
 name = "generate_protocol_fixtures"
 path = "src/bin/generate_protocol_fixtures.rs"
 

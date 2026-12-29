@@ -756,6 +756,8 @@ async fn proxy_handler(
         response = state.forwarding.request(&state, forwarding::Request {
             method, url: &upstream_url, headers: &headers, body: forwarded_body,
             call_id: call_id.as_deref(), flush,
+            retry_gateway: !(rpc_meta.method.as_deref() == Some("tools/call")
+                && matches!(rpc_meta.tool.as_deref(), Some("add_worker" | "fork_agent" | "stop_agent"))),
         }) => response,
     };
     match response {
@@ -1174,7 +1176,6 @@ enum Intercept {
 #[derive(Clone, Copy)]
 enum FileInputShape {
     Scalar,
-    Array,
     Nested(&'static str),
 }
 
@@ -1188,7 +1189,8 @@ struct FileInput {
 }
 
 const PLAN_BYTES: usize = 4 * 65_535;
-const ASSIGNMENT_BYTES: usize = 4 * 32_768;
+/// Maximum UTF-8 bytes read for an agent assignment or question body.
+pub const ASSIGNMENT_BYTES: usize = 4 * 32_768;
 const DOCUMENT_BYTES: usize = 4 * 262_144;
 const MEMORY_BYTES: usize = 1024 * 1024;
 const LOOP_BYTES: usize = 4 * 262_144;
@@ -1243,27 +1245,6 @@ const FILE_INPUTS: &[FileInput] = &[
         "assignment",
         ASSIGNMENT_BYTES,
         FileInputShape::Nested("validations")
-    ),
-    file_input!("assign", "content_path", "content", ASSIGNMENT_BYTES),
-    file_input!(
-        "fork_agent",
-        "source_assignment_path",
-        "source_assignment",
-        ASSIGNMENT_BYTES
-    ),
-    file_input!(
-        "fork_agent",
-        "assignment_paths",
-        "assignments",
-        ASSIGNMENT_BYTES,
-        FileInputShape::Array
-    ),
-    file_input!(
-        "add_worker",
-        "assignment_paths",
-        "assignments",
-        ASSIGNMENT_BYTES,
-        FileInputShape::Array
     ),
     file_input!("create_document", "body_path", "body", DOCUMENT_BYTES),
     file_input!("update_document", "body_path", "body", DOCUMENT_BYTES),
@@ -1336,7 +1317,7 @@ fn maybe_intercept_file_inputs(
         .iter()
         .filter(|entry| entry.tool == tool)
         .any(|entry| match entry.shape {
-            FileInputShape::Scalar | FileInputShape::Array => args.contains_key(entry.source),
+            FileInputShape::Scalar => args.contains_key(entry.source),
             FileInputShape::Nested(key) => {
                 args.get(key)
                     .and_then(Value::as_array)
@@ -1368,7 +1349,6 @@ fn maybe_intercept_file_inputs(
     for entry in FILE_INPUTS.iter().filter(|entry| entry.tool == tool) {
         let result = match entry.shape {
             FileInputShape::Scalar => swap_scalar(args, entry, agent_root),
-            FileInputShape::Array => swap_array(args, entry, agent_root),
             FileInputShape::Nested(key) => {
                 let mut any = false;
                 if let Some(value) = args.get_mut(key) {
@@ -1454,40 +1434,6 @@ fn swap_scalar(
     if entry.source != entry.target {
         args.remove(entry.source);
     }
-    Ok(true)
-}
-
-fn swap_array(
-    args: &mut serde_json::Map<String, Value>,
-    entry: &FileInput,
-    agent_root: &crate::safe_remove::PinnedRoot,
-) -> Result<bool, String> {
-    let Some(value) = args.get(entry.source) else {
-        return Ok(false);
-    };
-    if args.contains_key(entry.target) {
-        return Err(format!(
-            "{} and {} cannot both be supplied",
-            entry.source, entry.target
-        ));
-    }
-    let paths = value
-        .as_array()
-        .ok_or_else(|| format!("{} must be an array", entry.source))?;
-    let mut contents = Vec::with_capacity(paths.len());
-    for (index, path) in paths.iter().enumerate() {
-        let path = path
-            .as_str()
-            .ok_or_else(|| format!("{}[{index}] must be a string", entry.source))?;
-        contents.push(Value::String(read_file_input(
-            agent_root,
-            path,
-            entry.max_bytes,
-            false,
-        )?));
-    }
-    args.insert(entry.target.to_string(), Value::Array(contents));
-    args.remove(entry.source);
     Ok(true)
 }
 
@@ -1806,23 +1752,16 @@ mod tests {
     }
 
     #[test]
-    fn swaps_scalar_array_and_nested_file_inputs() {
+    fn swaps_scalar_and_nested_file_inputs() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("one.md"), "first").unwrap();
         std::fs::write(root.path().join("two.md"), "second").unwrap();
-        let a = root.path().join("one.md").display().to_string();
-        let b = "$UNC_AGENT_DIR/two.md".to_string();
         let args = rewritten_arguments(
-            &file_call(
-                "fork_agent",
-                json!({"source_assignment_path": a, "assignment_paths": ["one.md", b]}),
-            ),
+            &file_call("create_task", json!({"content_path": "one.md"})),
             root.path(),
         );
-        assert_eq!(args["source_assignment"], "first");
-        assert_eq!(args["assignments"], json!(["first", "second"]));
-        assert!(args.get("source_assignment_path").is_none());
-        assert!(args.get("assignment_paths").is_none());
+        assert_eq!(args["content"], "first");
+        assert!(args.get("content_path").is_none());
 
         let args = rewritten_arguments(
             &file_call(
@@ -1892,13 +1831,6 @@ mod tests {
         ] {
             rejects_file_call(&file_call("create_task", args), root.path());
         }
-        rejects_file_call(
-            &file_call(
-                "fork_agent",
-                json!({"assignments": ["inline"], "assignment_paths": ["body.md"]}),
-            ),
-            root.path(),
-        );
         rejects_file_call(
             &file_call(
                 "request_validation",

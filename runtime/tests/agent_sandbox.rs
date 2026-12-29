@@ -359,6 +359,55 @@ async fn proxy(origin: &str, agent: &str, session: &str) -> McpProxy {
     .unwrap()
 }
 
+#[tokio::test]
+async fn agent_shell_runs_workers_from_its_path() {
+    let Some(fx) = fixture() else { return };
+    let agent = "sbx-workers";
+    let worktree = fx.worktree(agent);
+    std::fs::create_dir_all(fx.runtime_dir(agent)).unwrap();
+    let app = axum::Router::new().fallback(
+        |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<serde_json::Value>| async move {
+            assert_eq!(headers["x-unc-client"], "workers");
+            assert_eq!(headers["authorization"], "Bearer workers-test");
+            assert_eq!(body["params"]["name"], "list_agents");
+            axum::Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": { "content": [{ "type": "text", "text": "test worker" }] }
+            }))
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let proxy = proxy(&origin, agent, "workers-test").await;
+    let bin = Path::new(env!("CARGO_BIN_EXE_workers")).parent().unwrap();
+    let env = [
+        ("PATH".into(), bin.display().to_string().into()),
+        (
+            "UNC_MCP_PROXY_URL".into(),
+            format!("http://127.0.0.1:{}", proxy.port).into(),
+        ),
+        (
+            unc_runtime::mcp_proxy::PROXY_TOKEN_ENV.into(),
+            proxy.agent_token().to_string().into(),
+        ),
+    ];
+    let (child, _) = unc_runtime::engine::http_supervisor::spawn_http_child(
+        "/bin/sh",
+        &["-c".into(), "exec workers list".into()],
+        &worktree,
+        &env,
+        &fx.sandbox.agent(agent),
+    )
+    .unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"test worker");
+    proxy.shutdown().await;
+    server.abort();
+}
+
 /// Agent A cannot use agent B's proxy, and cannot read B's proxy bearer from
 /// B's runtime dir or B's environment.
 #[tokio::test]

@@ -19,6 +19,7 @@ pub mod harness;
 pub mod http_timeouts;
 pub mod kbs;
 pub mod linked_repos;
+pub mod mcp_cli;
 pub mod mcp_oauth;
 pub mod mcp_proxy;
 pub mod playwright;
