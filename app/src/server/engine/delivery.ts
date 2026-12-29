@@ -1,6 +1,6 @@
 import {
   AgentDataRemovalPendingError,
-  closureReviewHoldOpen,
+  closureReviewHoldsCoordinator,
   isAgentDataRemovalPendingError,
   removalPending,
 } from "./agent-data-removal-state";
@@ -3597,19 +3597,13 @@ async function pendingInputFinalDispatchFence(
     // assignment against the commit checked out for it.
     if (!(await reviewCheckoutIsCurrent(tx, current.row, review)))
       throw new PendingInputPreDispatchStaleError("Review checkout no longer current");
-    const removal = await removalPending(tx, witness.runtimeId, agent.id);
+    // A closed task's review goes out only while its teardown still waits for it.
+    // The hold can expire between the claim and this send.
+    const targetState = states.find((state) => state.taskId === agent.taskId);
     if (
-      removal &&
-      !(
-        removal.scope === "checkout" &&
-        current.row.kind === "memory_review" &&
-        (await closureReviewHoldOpen(
-          tx,
-          agent,
-          states.find((state) => state.taskId === agent.taskId),
-          removal.createdAt,
-        ))
-      )
+      current.row.kind === "memory_review" && targetState?.phase === "closed"
+        ? !(await closureReviewHoldsCoordinator(tx, agent, targetState))
+        : await removalPending(tx, witness.runtimeId, agent.id)
     )
       throw new AgentDataRemovalPendingError(null);
     if (verify) {

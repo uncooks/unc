@@ -331,6 +331,21 @@ async function scratchStop(db: Db, fixture: Fixture) {
   return stop;
 }
 
+/** The teardown was requested a full hold ago. */
+async function expireTeardown(db: Db, fixture: Fixture, teardown: Teardown) {
+  const createdAt = new Date(Date.now() - CLOSURE_REVIEW_DREAM_HOLD_MS);
+  if (teardown === "checkout")
+    await db
+      .update(agentDataRemovals)
+      .set({ createdAt })
+      .where(eq(agentDataRemovals.id, (await coordinatorRemoval(db, fixture)).id));
+  else
+    await db
+      .update(taskEffects)
+      .set({ createdAt })
+      .where(eq(taskEffects.id, (await scratchStop(db, fixture)).id));
+}
+
 async function teardownHeld(db: Db, fixture: Fixture, teardown: Teardown) {
   return teardown === "checkout"
     ? removalHeld(db, await coordinatorRemoval(db, fixture))
@@ -372,6 +387,38 @@ describe("a closed task's coordinator review across a control-plane restart", ()
     },
   );
 
+  it.each(["checkout", "kept scratch"] as const)(
+    "does not send the review when the %s hold expires between the claim and the send",
+    async (teardown) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const fixture = await seedDreamReview(db);
+        await useWorkspace(db, fixture, teardown);
+        await initiateCoordinatorDreaming(db, fixture.coordinator);
+        await memberAccept(db, fixture);
+        let attempts = 0;
+        runtimeCommand.mockImplementation(async (...args) => {
+          if (args[1].type === "SendInput") {
+            attempts += 1;
+            await expireTeardown(db, fixture, teardown);
+          }
+          return acceptRuntimeCommand(...args);
+        });
+
+        await reconnectIdle(db, fixture);
+        await drainCoordinator(db, fixture);
+
+        expect(attempts).toBeGreaterThan(0);
+        expect(stoppedAgents()).toEqual([]);
+        expect(await teardownHeld(db, fixture, teardown)).toBe(false);
+        expect(dispatchedDeliveries()).toEqual([]);
+        expect(await dreamRows(db, fixture)).toMatchObject([{ deliveryAttemptId: null }]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
   it.each([
     { teardown: "checkout", reason: "no review marker" },
     { teardown: "checkout", reason: "past the teardown deadline" },
@@ -385,19 +432,8 @@ describe("a closed task's coordinator review across a control-plane restart", ()
       await useWorkspace(db, fixture, teardown);
       if (reason !== "no review marker") await initiateCoordinatorDreaming(db, fixture.coordinator);
       await memberAccept(db, fixture);
-      const expired = new Date(Date.now() - CLOSURE_REVIEW_DREAM_HOLD_MS);
-      if (reason === "past the teardown deadline") {
-        if (teardown === "checkout")
-          await db
-            .update(agentDataRemovals)
-            .set({ createdAt: expired })
-            .where(eq(agentDataRemovals.id, (await coordinatorRemoval(db, fixture)).id));
-        else
-          await db
-            .update(taskEffects)
-            .set({ createdAt: expired })
-            .where(eq(taskEffects.id, (await scratchStop(db, fixture)).id));
-      } else if (reason === "a stop already sent")
+      if (reason === "past the teardown deadline") await expireTeardown(db, fixture, teardown);
+      else if (reason === "a stop already sent")
         await db
           .update(taskEffects)
           .set({ state: "ambiguous", attemptState: "dispatched", dispatchedAt: new Date() })

@@ -2,7 +2,7 @@ import { declareTaskEntitySources } from "@/server/task-state/entity-source-decl
 import { DEFAULT_COMMAND_TIMEOUT_MS } from "@/server/runtime/command-timeouts";
 import { settleTransportReceipt, type TransportReceipt } from "@/server/engine/input-transport";
 import { requestAgentDataRemoval, type RemovalRequest } from "@/server/engine/agent-data-removal";
-import { closureReviewHoldsCoordinator } from "@/server/engine/closure-review-dream";
+import { closureReviewHoldsCoordinator } from "@/server/engine/agent-data-removal-state";
 import {
   TaskLocalRuntimeProcessingError,
   asTaskLocalRuntimeProcessingError,
