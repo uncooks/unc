@@ -1,7 +1,7 @@
 import { recordImportedProviderObservationInTransaction } from "@/server/engine/documents";
 import { mutateEditableSlackCanvas } from "@/server/integrations/slack/canvas-mutation-service";
 import { dispatchFakeSlackAttempt } from "../helpers/fake-slack";
-import { nowaitProbe } from "../helpers/postgres-lock-probes";
+import { expectRowLockWait, nowaitProbe } from "../helpers/postgres-lock-probes";
 import { lockAccountNotDeleting } from "@/server/db/account-deletion-authority";
 import { randomUUID } from "node:crypto";
 import { isJsonObject } from "@/lib/json-value";
@@ -16,6 +16,7 @@ import {
   documentKinds,
   documentRevisions,
   documents,
+  integrationActionReceipts,
   integrationOutbox,
   slackResultCardProjections,
 } from "@/server/db/schema";
@@ -440,6 +441,24 @@ describePostgres("Result card and provider action concurrency", () => {
       await expect(execute()).resolves.toEqual(saved);
       expect(mutations).toBe(1);
 
+      const receipts = () =>
+        first.db
+          .select({
+            id: integrationActionReceipts.id,
+            state: integrationActionReceipts.state,
+            bindingId: integrationActionReceipts.documentBindingId,
+            observationId: integrationActionReceipts.resultingObservationId,
+          })
+          .from(integrationActionReceipts)
+          .where(eq(integrationActionReceipts.idempotencyKey, command.commandId));
+      const confirmed = await receipts();
+      expect(confirmed).toEqual([
+        expect.objectContaining({
+          state: "confirmed",
+          bindingId: "case-action-document-binding",
+          observationId: expect.any(String),
+        }),
+      ]);
       const probe = await env.session("action replay lock probe");
       await second.query("BEGIN");
       try {
@@ -451,7 +470,16 @@ describePostgres("Result card and provider action concurrency", () => {
           (value) => ({ value }),
           (error: Error) => ({ error }),
         );
-        await env.waitUntilBlocked(first, { operation: replay });
+        await expectRowLockWait(
+          env,
+          first,
+          second,
+          {
+            table: "account_integrations",
+            ids: ["case-installation"],
+          },
+          { operation: replay },
+        );
         expect(
           await nowaitProbe(
             probe,
@@ -498,6 +526,7 @@ describePostgres("Result card and provider action concurrency", () => {
         await second.query("COMMIT");
         expect(await settledReplay).toEqual({ error: expect.any(Error) });
         expect(mutations).toBe(1);
+        expect(await receipts()).toEqual(confirmed);
       } catch (error) {
         await second.query("ROLLBACK");
         throw error;
