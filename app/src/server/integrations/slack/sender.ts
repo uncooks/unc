@@ -1,7 +1,6 @@
 import { RoutingRefusal } from "../routing/settlement-errors";
 import { wrapSlackInbound, ensureInboundFailureRegistry } from "../routing/external-failure";
 import { slackPermissionWitnessSchema } from "./witness-schema";
-export { slackPermissionWitnessSchema } from "./witness-schema";
 import { and, eq } from "drizzle-orm";
 import type { IntegrationProvider } from "../routing/registry";
 import { externalIdentities } from "@/server/db/schema";

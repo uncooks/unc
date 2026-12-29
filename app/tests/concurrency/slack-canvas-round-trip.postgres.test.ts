@@ -91,6 +91,7 @@ import {
 } from "@/server/integrations/slack/canvas-mirror";
 import { readCanvasMirror } from "@/server/integrations/slack/canvas-binding-state";
 import {
+  CanvasPullBusyError,
   EDITABLE_CANVAS_PULL_BATCH_SIZE,
   editableCanvasPullCandidatesQuery,
   pullEditableSlackCanvas,
@@ -99,7 +100,6 @@ import { armSlackHumanDocumentMentions } from "@/server/integrations/slack/canva
 import { isCanvasAccessCleanupPending } from "@/server/integrations/slack/canvas-content-barrier";
 import { readAccessOps } from "@/server/integrations/provider-sync-storage";
 import {
-  CanvasPullBusyError,
   mutateEditableSlackCanvas,
   reconcileEditableSlackCanvasReceipt,
 } from "@/server/integrations/slack/canvas-mutation-service";

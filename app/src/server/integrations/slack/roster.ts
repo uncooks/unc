@@ -26,7 +26,7 @@ import { withSlackExternalClient } from "./external-work";
 //    composer's autocomplete — a human typing `@tech` picks the group and never
 //    produces a role mention. Exact-match-only reports that workspace clean.
 import { resumeSlackIdentityHolds } from "./identity-holds";
-import { and, eq, inArray, isNull, lte, ne, or } from "drizzle-orm";
+import { and, eq, inArray, isNull, lte, or } from "drizzle-orm";
 import {
   SlackHousekeepingLeaseLostError,
   type SlackHousekeepingLease,
@@ -160,16 +160,6 @@ export function computeRoleNameCollisions(
   );
 }
 
-export interface RosterScanResult {
-  /** Capped at {@link MAX_STORED_WARNINGS}; the rest are counted in `warningsOverflow`. */
-  warnings: SlackRosterWarning[];
-  warningsOverflow: number;
-  /** Workspace names considered (users + groups), not a stored roster. */
-  nameCount: number;
-  pages: number;
-  truncated: boolean;
-}
-
 export interface WorkspaceRosterSnapshot {
   names: WorkspaceName[];
   nameCount: number;
@@ -232,38 +222,6 @@ export async function loadWorkspaceRosterSnapshot(
     ...[...groups].map((name): WorkspaceName => ({ name, kind: "usergroup" })),
   ];
   return { names, nameCount: names.length, pages, truncated };
-}
-
-export async function scanWorkspaceRoster(
-  client: SlackClient,
-  opts: {
-    reserved: readonly string[];
-    /** Excluded from the walk — the app collides with its own reserved alias. */
-    botUserId: string;
-    /** Supplied only for an org-wide (Grid) install; `users.list` requires it there. */
-    teamId?: string;
-    sleep?: (ms: number) => Promise<void>;
-    maxPages?: number;
-    /** Called after each page — the claim heartbeat. Failure must not abort the walk. */
-    onPage?: (pages: number) => Promise<void>;
-  },
-): Promise<RosterScanResult> {
-  const snapshot = await loadWorkspaceRosterSnapshot(
-    client,
-    opts.botUserId,
-    opts.teamId,
-    opts.onPage ?? (() => Promise.resolve()),
-    { sleep: opts.sleep, maxPages: opts.maxPages },
-  );
-  const allWarnings = computeRoleNameCollisions(opts.reserved, snapshot.names);
-  return {
-    // Exact matches sort first, so the cap sheds the least interesting tail.
-    warnings: allWarnings.slice(0, MAX_STORED_WARNINGS),
-    warningsOverflow: Math.max(0, allWarnings.length - MAX_STORED_WARNINGS),
-    nameCount: snapshot.nameCount,
-    pages: snapshot.pages,
-    truncated: snapshot.truncated,
-  };
 }
 
 export interface RosterScanDeps {
@@ -587,63 +545,6 @@ export async function rearmRosterScansForProject(db: AppDbOrTx, projectId: strin
     .from(projectIntegrations)
     .where(eq(projectIntegrations.projectId, projectId));
   for (const row of rows) await requestRosterScan(db, row.id);
-}
-
-/**
- * `subteam_created` / `subteam_updated` — a user group changed (W8d).
- *
- * The collision check is POINT-IN-TIME: it answers "does any workspace name
- * shadow one of this project's role names?" against the groups that existed when
- * it ran. A `@qa` or `@be` group created after binding silently turns role
- * addressing into a ping at humans — next to a `done` badge — and nobody learns
- * until a mention fails to reach unc. So a usergroup change expires the answer.
- *
- * ONE conditional statement, not read-then-write. `subteam_updated` also fires
- * for membership edits, so an admin adding twenty people emits twenty events;
- * `WHERE roster_scan_state <> 'pending'` makes all but the first a no-op, and it
- * cannot race the scanner's `pending → running` claim the way a read followed by
- * an unconditional `requestRosterScan` could. An event that lands while a walk is
- * RUNNING does re-arm: that walk's answer predates the change, and the claim
- * guard (`stillOurs`) means it can no longer write its stale warnings.
- *
- * Scoped to the binding the event was delivered to — one integration, one
- * workspace, no cross-workspace lookup.
- */
-export async function handleUsergroupChangeEvent(
-  db: AppDb,
-  opts: { integration: AccountIntegrationRow },
-): Promise<{ rearmed: boolean }> {
-  if (opts.integration.disabledAt != null) return { rearmed: false };
-  const rows = await db
-    .select({
-      bindingId: projectIntegrations.id,
-      bindingRevision: projectIntegrations.bindingRevision,
-      projectId: projectIntegrations.projectId,
-    })
-    .from(projectIntegrations)
-    .innerJoin(
-      slackProjectBindingSettings,
-      eq(slackProjectBindingSettings.projectIntegrationId, projectIntegrations.id),
-    )
-    .where(
-      and(
-        eq(projectIntegrations.accountIntegrationId, opts.integration.id),
-        isNull(projectIntegrations.disabledAt),
-        ne(slackProjectBindingSettings.rosterScanState, "pending"),
-      ),
-    );
-  if (rows.length === 0) return { rearmed: false };
-  const rearmed = await rearmSlackRosterBindings(
-    db,
-    {
-      accountIntegrationId: opts.integration.id,
-      accountId: opts.integration.accountId,
-      lifecycleRevision: opts.integration.lifecycleRevision,
-      accessRevision: opts.integration.accessRevision,
-    },
-    rows,
-  );
-  return { rearmed };
 }
 
 /**

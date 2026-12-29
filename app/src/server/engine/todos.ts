@@ -124,7 +124,7 @@ import {
 import type { TaskOwnerMutation } from "@/server/task-state/owner-mutations";
 import { TaskOwnerMutationConflictError } from "@/server/task-state/owner-mutations";
 import { associateWireframeReferencesInTransaction } from "@/server/engine/wireframe-ref-ingress";
-import { and, asc, eq, inArray, isNull, max, or, sql, getColumns } from "drizzle-orm";
+import { and, eq, inArray, isNull, max, or, sql, getColumns } from "drizzle-orm";
 import { ulid } from "ulid";
 import { markOutboxBearingTx } from "@/server/integrations/outbound/errors";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -139,7 +139,6 @@ import { prepareAndDeliverPayloadWithUploads } from "@/server/engine/uploads";
 import { todoSeqToId } from "@/server/engine/todo-create";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
 import { publishCommittedTaskMutationWithoutPreImage } from "@/server/engine/user-signals";
-import type { SessionAuthority } from "@/server/runtime/session-authority";
 
 type QuestionWithGoal = typeof todos.$inferSelect & {
   parentTaskId: string | null;
@@ -1125,73 +1124,6 @@ export async function dismissQuestionAsUser(
   }
 
   return { ok: true };
-}
-
-/**
- * Close all open user-target question todos on a task with a sentinel resolution.
- * Called when a plan action supersedes any pending ask_user question.
- * Does NOT deliver any PTY message to the coordinator.
- */
-export async function closeSupersededUserQuestions(
-  db: AppDb,
-  taskId: string,
-  resolution: string,
-  authority?: SessionAuthority,
-): Promise<void> {
-  const result = await withNotificationPublicationTransaction(db, async (tx) => {
-    if (authority) await authority.assertHeld(tx);
-    const open = await tx
-      .select({ id: todos.id, completedAt: todos.completedAt, resolution: todos.resolution })
-      .from(todos)
-      .where(
-        and(
-          eq(todos.taskId, taskId),
-          eq(todos.kind, "question"),
-          eq(todos.targetType, "user"),
-          eq(todos.completed, false),
-        ),
-      )
-      .orderBy(asc(todos.id));
-    if (open.length === 0) return null;
-    const openIds = open.map((r) => r.id);
-    const completedAt = new Date();
-    const payloadHash = hashTaskStatePayload({ openIds, resolution });
-    const transition = await mutateTaskPresentationInTransaction(
-      tx,
-      {
-        taskId,
-        commandId: `supersede-user-questions:${payloadHash}`,
-        outboxBearing: true,
-        kind: "recompute_projections",
-        ingress: "browser",
-        payloadHash,
-      },
-      serializeProjectionMutationInput({
-        ownerMutations: open.map((question) => ({
-          ownerKind: "todo" as const,
-          ownerId: question.id,
-          expected: {
-            completed: false,
-            completedAt: question.completedAt,
-            resolution: question.resolution,
-          },
-          changes: { completed: true, completedAt, resolution },
-        })),
-      }),
-    );
-
-    return { openIds, transition };
-  });
-  if (result === null) return;
-
-  await publishCommittedTaskMutationWithoutPreImage(
-    db,
-    {
-      taskId,
-      signals: [{ tag: "userQuestionChanged" }, { tag: "todoChanged" }],
-    },
-    authority,
-  );
 }
 
 /**

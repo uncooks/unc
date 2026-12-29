@@ -1,3 +1,4 @@
+import { mcpSubmitPlan } from "@/server/engine/plan";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { eq } from "drizzle-orm";
@@ -9,7 +10,6 @@ import { mcpAskUser } from "@/server/engine/todo-create";
 import {
   answerQuestionAsUser,
   dismissQuestionAsUser,
-  closeSupersededUserQuestions,
   runBrowserQuestionAction,
 } from "@/server/engine/todos";
 import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
@@ -115,7 +115,12 @@ describe("resolve-writer matrix", () => {
     "todos browser completion",
     "todos browser dismiss",
   ] as const)("%s resolves only its current subject", async (writer) => {
-    const f = await scaffoldTask(db, { withWorker: false, coordinatorState: "unknown" });
+    const f = await scaffoldTask(db, {
+      withWorker: false,
+      coordinatorState: "unknown",
+      requirePlanApproval: writer === "todos superseded closure" ? true : undefined,
+      taskStatus: writer === "todos superseded closure" ? "planning" : undefined,
+    });
     const asked = await mcpAskUser(db, buildMcpSession(f, "coordinator"), {
       user: "testuser",
       questions: [{ content: "Ship?" }],
@@ -154,7 +159,7 @@ describe("resolve-writer matrix", () => {
         }
       });
     } else if (writer === "todos superseded closure") {
-      await closeSupersededUserQuestions(db, f.taskId, "plan superseded question");
+      await mcpSubmitPlan(db, buildMcpSession(f, "coordinator"), "Plan superseding question");
     } else {
       const actionKind =
         writer === "todos browser completion" ? "answer_question" : "dismiss_question";

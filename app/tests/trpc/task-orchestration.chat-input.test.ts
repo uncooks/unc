@@ -1,3 +1,4 @@
+import { mcpSubmitPlan } from "@/server/engine/plan";
 import { formatTaskRef } from "@/lib/unc-ref";
 import { activeTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { seedForgeItemReads } from "../helpers/forge-routing";
@@ -50,11 +51,7 @@ import {
 import { handleRuntimeSignal } from "@/server/runtime/signals";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
-import {
-  answerQuestionAsUser,
-  closeSupersededUserQuestions,
-  runBrowserQuestionAction,
-} from "@/server/engine/todos";
+import { answerQuestionAsUser, runBrowserQuestionAction } from "@/server/engine/todos";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -3126,7 +3123,7 @@ describe("answerUserQuestion", () => {
   it("loses cleanly when the rendered todo owner retires after validation but before claim", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false });
+      const s = await scaffoldTask(db, { withWorker: false, taskStatus: "planning" });
       const ask = await seedPendingQuestion(db, s);
       const commandId = crypto.randomUUID();
       let retiredState: Awaited<ReturnType<typeof resolveTaskState>> | undefined;
@@ -3139,7 +3136,11 @@ describe("answerUserQuestion", () => {
             todoSeq: ask.id,
             command: { commandId, action: ask.internalAnswerAction },
             afterValidationBeforeClaim: async () => {
-              await closeSupersededUserQuestions(db, s.taskId, "cancelled: owner retired");
+              await mcpSubmitPlan(
+                db,
+                buildMcpSession(s, "coordinator"),
+                "Plan superseding question",
+              );
               retiredState = await resolveTaskState(db, s.taskId);
             },
           },
@@ -3174,7 +3175,7 @@ describe("answerUserQuestion", () => {
       expect(browserEvents).toEqual([]);
       expect(await resolveTaskState(db, s.taskId)).toEqual(retiredState);
       const [todo] = await db.select().from(todos).where(eq(todos.id, ask.todoId)).limit(1);
-      expect(todo).toMatchObject({ completed: true, resolution: "cancelled: owner retired" });
+      expect(todo).toMatchObject({ completed: true, resolution: "[superseded by submit_plan]" });
     } finally {
       await destroyTestDatabase(pglite);
     }

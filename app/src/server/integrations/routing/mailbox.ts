@@ -96,7 +96,7 @@ import type { SystemInputSender } from "@/server/engine/system-input-payload";
 import type { IntegrationInputPresentationJson } from "@/server/db/json-types";
 import type { Tx } from "@/server/task-state/tx";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
-import { getDb, type AppDb } from "@/server/db/client";
+import type { AppDb } from "@/server/db/client";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { getCoordinatorAgentForTask } from "@/server/engine/coordinator";
 import { publishInsertedTaskEvent } from "@/server/engine/events";
@@ -1252,7 +1252,7 @@ async function armStagedMail(db: AppDb, signal?: AbortSignal) {
     });
 }
 
-function mailboxClaimPredicate(lane: RoutingDeliveryLane, taskId?: string, now?: Date | SQL) {
+function mailboxClaimPredicate(lane: RoutingDeliveryLane, now?: Date | SQL) {
   // Seek from due/lease ranges, then verify the candidate's live FIFO head.
   // Admission commits the staged obligation with the slot. Parked slots
   // have neither a due clock nor a lease; arming and locked drain check both
@@ -1269,16 +1269,15 @@ function mailboxClaimPredicate(lane: RoutingDeliveryLane, taskId?: string, now?:
           OR ${repositoryRuntimeNotHeldSql(account, now, true)})
         FROM integration_inbox_deliveries owner WHERE owner.id=task_input_mailbox.delivery_id) IS NOT FALSE`
       : sql`${mailboxLane(lane)} AND ${drainable} AND ${routingRuntimeNotHeldSql("task_input_mailbox", now)}`;
-  return sql`${eligible} AND ${mailboxHeadSql(lane === "scalar")}
-    ${taskId ? sql`AND ${taskInputMailbox.taskId} = ${taskId}` : sql``}`;
+  return sql`${eligible} AND ${mailboxHeadSql(lane === "scalar")}`;
 }
 
-/** The job polls through its compiled claim; a per-task drain claims that task's head. */
+/** Poll the job’s compiled mailbox claim. */
 async function claimMailbox(
   db: AppDb,
   options: DueWorkClaimOptions,
-  source: DueClaim<typeof taskInputMailbox> | { taskId: string },
-  lane: RoutingDeliveryLane = "scalar",
+  source: DueClaim<typeof taskInputMailbox>,
+  lane: RoutingDeliveryLane,
   signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
@@ -1286,13 +1285,6 @@ async function claimMailbox(
   signal?.throwIfAborted();
   if (lane === "staged-forge") await armStagedMail(db, signal);
   signal?.throwIfAborted();
-  if ("taskId" in source)
-    return claimDueRows(db, {
-      ...integrationMailboxColumns,
-      ...options,
-      signal,
-      extraPredicate: mailboxClaimPredicate(lane, source.taskId, options.now),
-    });
   return claimDueRows(db, source, { ...options, signal });
 }
 
@@ -1344,7 +1336,7 @@ function mailboxJob(db: AppDb, lane: RoutingDeliveryLane): DueWorkJob<MailboxEnt
     ...integrationMailboxColumns,
     directRangeClaim: true,
     name,
-    extraPredicate: (now) => mailboxClaimPredicate(lane, undefined, now),
+    extraPredicate: (now) => mailboxClaimPredicate(lane, now),
   });
   return {
     planCases: () => [
@@ -1427,26 +1419,6 @@ export function wakeIntegrationMailbox(db: AppDb): void {
     void runDueWorkJobBatch(db, "integration-mailbox-drain").catch(() => {
       logRoutingDiagnostic({ stage: "mailbox", code: "unexpected_failure", reason: "wake_failed" });
     });
-}
-
-export async function drainTaskInputMailbox(taskId: string, db?: AppDb): Promise<void> {
-  await mailboxWorkerBoundary(() => drainTaskInputMailboxInternal(taskId, db ?? getDb()));
-}
-
-async function drainTaskInputMailboxInternal(taskId: string, db: AppDb): Promise<void> {
-  const [entry] = await claimMailbox(db, { limit: 1 }, { taskId });
-  if (!entry) return;
-  const job = createIntegrationMailboxJob(db);
-  try {
-    const outcome = await job.run(entry);
-    await job.complete(entry, outcome);
-  } catch (error) {
-    await job.complete(entry, {
-      retryable: "mailbox_drain_failed",
-      error: error instanceof Error ? error : undefined,
-    });
-    throw error;
-  }
 }
 
 async function appendIntegrationInput(

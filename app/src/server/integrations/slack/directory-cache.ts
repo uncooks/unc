@@ -31,8 +31,8 @@ import { slackInstallationBlockedSql } from "./external-work";
 // and is what will let `<@U04…>` render as `@robin`. That write is BEST EFFORT
 // and can never fail a Slack flow — see `resolveSlackUserCached`.
 //
-// `user_change` for a MAPPED id invalidates the entry here and expires the row
-// there; unmapped ids never reach here at all (see `handleUserChangeEvent`).
+// A `user_change` state fact invalidates the process-local entry and expires
+// the shared row for the installation and user.
 //
 // ## Two writers, and the second one exists because of who the first misses
 //
