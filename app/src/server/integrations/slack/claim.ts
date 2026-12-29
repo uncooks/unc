@@ -80,14 +80,11 @@ export const CLAIM_DELIVERY_LEASE_MS =
 
 export type ClaimIssueUnavailableReason =
   | AutoBindingIneligibility
-  | "self_serve_disabled"
   | "no_email"
   | "no_public_origin"
   | "dm_failed";
 
-type AdminClaimIssueUnavailableReason =
-  | Exclude<ClaimIssueUnavailableReason, "self_serve_disabled">
-  | "already_bound";
+type AdminClaimIssueUnavailableReason = ClaimIssueUnavailableReason | "already_bound";
 
 export type AdminClaimSendResult =
   | { status: "sent"; mode: "new" | "resent" }
@@ -118,8 +115,6 @@ export interface ClaimIssueIntegration {
   accountIntegrationId: string;
   provider: "slack";
   externalWorkspaceId: string;
-  /** Installation policy is included in the caller's context; admins can issue regardless. */
-  selfServeClaimEnabled: boolean;
   projectId?: string | null;
   id?: string | null;
 }
@@ -135,7 +130,7 @@ interface ClaimIssueOptions {
 type InternalClaimIssueResult =
   | { kind: "sent"; mode: "new" | "resent" }
   | { kind: "pending" }
-  | { kind: "unavailable"; reason: Exclude<ClaimIssueUnavailableReason, "self_serve_disabled"> }
+  | { kind: "unavailable"; reason: ClaimIssueUnavailableReason }
   | { kind: "already_bound" };
 
 async function hasWorkspaceIdentity(

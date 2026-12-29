@@ -644,7 +644,6 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration, client } = await seedForClaim(db);
-      const adminIntegration = { ...integration, selfServeClaimEnabled: false };
       await db
         .update(slackInstallationSecrets)
         .set({ selfServeClaimEnabled: false })
@@ -657,7 +656,7 @@ describe("self-serve claim", () => {
       expect(client.calls).toHaveLength(0);
 
       const issued = await issueAdminClaimToken(db, {
-        integration: adminIntegration,
+        integration,
         slackUser: slackMember(),
         authTest: { user_id: "U_BOT", team_id: "T1" },
         client,
@@ -1661,7 +1660,7 @@ describe("core path sealed identity claims", () => {
         .set({ selfServeClaimEnabled: false })
         .where(eq(slackInstallationSecrets.accountIntegrationId, integration.accountIntegrationId));
       await issueAdminClaimToken(db, {
-        integration: { ...integration, selfServeClaimEnabled: false },
+        integration,
         slackUser: slackMember(),
         authTest: { user_id: "U_BOT", team_id: "T1" },
         client,
