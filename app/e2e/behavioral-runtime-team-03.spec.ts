@@ -254,7 +254,7 @@ test("TEAM-03 Two workers, a crash and a shutdown", async ({ page }, testInfo) =
           expect((await starts("dev_2"))[0]?.branch).toBe(fixture.branch("dev_2"));
           expect((await starts("dev_3"))[0]?.branch).toBe(fixture.branch("dev_3"));
           const assignmentRows = (await todos()).todos;
-          const own = required(
+          const ownAssignment = required(
             assignmentRows.find(
               (todo) =>
                 todo.targetAgentId === first.id && todo.kind === "assignment" && !todo.completed,
@@ -270,7 +270,7 @@ test("TEAM-03 Two workers, a crash and a shutdown", async ({ page }, testInfo) =
           );
           lostSeq = lost.seq;
           expect((await observer.waitForPrompt("dev_2", new RegExp(OWN))).promptText).toContain(
-            `[assignment #${own.seq}] from coordinator: ${OWN} (use \`todos finish ${own.seq} --file PATH\`)`,
+            `[assignment #${ownAssignment.seq}] from coordinator: ${OWN} (use \`todos finish ${ownAssignment.seq} --file PATH\`)`,
           );
           expect((await observer.waitForPrompt("dev_3", new RegExp(LOST))).promptText).toContain(
             `[assignment #${lostSeq}] from coordinator: ${LOST} (use \`todos finish ${lostSeq} --file PATH\`)`,

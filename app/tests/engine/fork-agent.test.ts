@@ -797,11 +797,11 @@ describe("fork_agent coordinator tool", () => {
       // `todos finish` instruction (same contract as a regular assignment).
       expect(fork1Payload).toMatch(/\[assignment #\d+\] from coordinator: /);
       expect(fork1Payload).toMatch(
-        /\[assignment #(\d+)\] from coordinator: .* \(use `todos finish \1 --file PATH`\)/s,
+        /\[assignment #(\d+)\] from coordinator: [\s\S]* \(use `todos finish \1 --file PATH`\)/,
       );
       expect(fork2Payload).toMatch(/\[assignment #\d+\] from coordinator: /);
       expect(fork2Payload).toMatch(
-        /\[assignment #(\d+)\] from coordinator: .* \(use `todos finish \1 --file PATH`\)/s,
+        /\[assignment #(\d+)\] from coordinator: [\s\S]* \(use `todos finish \1 --file PATH`\)/,
       );
 
       // ── ASSERTION 7: Each fork has its OWN assignment todo (kind=assignment,
