@@ -408,6 +408,16 @@ describe("public failure responses", () => {
       failure: false,
     });
     expect(publicErrorMessage(otherBundle)).toBe("Task is closed");
+    const brandedFailure = Object.assign(new Error(internal), {
+      [Symbol.for("unc.McpToolError")]: true,
+      failure: true,
+    });
+    expect(publicErrorMessage(brandedFailure)).toBe("Internal server error");
+    expect(
+      publicErrorMessage(
+        Object.assign(brandedFailure, { safePublicMessage: "Runtime unavailable" }),
+      ),
+    ).toBe("Runtime unavailable");
   });
 });
 
