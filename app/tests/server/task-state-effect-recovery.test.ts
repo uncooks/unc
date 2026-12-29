@@ -63,7 +63,6 @@ import { claimEffects, EFFECT_LEASE_TTL_SECONDS } from "@/server/task-state/effe
 import {
   completeEffect,
   deferEffectForContention,
-  deferEffectForRuntime,
   deferEffectWithoutAttempt,
   failEffect,
   killEffect,
@@ -222,34 +221,29 @@ describe("task-state-effect-retry-exhaustion", () => {
     expect(await readOwner()).toEqual(before);
   });
 
-  it("keeps a failed restore CAS and expired lease from refunding or clearing evidence", async () => {
+  it("leaves retry and dispatch evidence unchanged when the contention lease expired", async () => {
     const id = await seed();
     const claimed = await claim(id);
-    if (!claimed.leaseToken) throw new Error("Missing effect lease");
-    const before = await row(id);
-    expect(
-      await deferEffectForRuntime(db, {
-        effect: claimed,
-        leaseToken: claimed.leaseToken,
-        now: NOW,
-        parkUnsent: false,
-        contention: {
-          rearm: {
-            availableAt: at(1000),
-            predicate: eq(taskEffects.resultPublishStage, "create_dispatched"),
-          },
-        },
-      }),
-    ).toMatchObject({ outcome: "lost_lease" });
-    expect(await row(id)).toEqual(before);
     await db
       .update(taskEffects)
-      .set({ leaseExpiresAt: new Date(0) })
+      .set({
+        leaseExpiresAt: new Date(0),
+        resultPublishStage: "create_dispatched",
+        retryAttempts: 2,
+      })
       .where(eq(taskEffects.id, id));
+    const before = await row(id);
+    expect(before).toMatchObject({
+      state: "leased",
+      attempts: 1,
+      leaseToken: claimed.leaseToken,
+      resultPublishStage: "create_dispatched",
+      retryAttempts: 2,
+    });
     expect(
       (await deferEffectForContention(db, claimed, { site: "expired", now: NOW })).outcome,
     ).toBe("lost_lease");
-    expect((await row(id)).state).toBe("leased");
+    expect(await row(id)).toEqual(before);
   });
 
   const providerEffects: TaskEffectKind[] = [

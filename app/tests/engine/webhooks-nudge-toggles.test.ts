@@ -18,14 +18,22 @@ import {
   taskStates,
   webhookEffectStages,
 } from "@/server/db/schema";
+import { flushBackgroundWork } from "@/server/engine/background";
 import { DORMANCY_PARK_STOP_REASON } from "@/server/engine/dormancy-wake";
 import { readTaskRepositoryIdentity } from "@/server/git/task-repository";
 import { recordRepositoryObservationsInTransaction } from "@/server/git/repository-conflict";
 import {
   publishProviderSignalReviewPostCommit,
-  requestChangesForProviderSignalInTransaction,
+  resolveProviderSignalAttempt,
 } from "@/server/engine/results/provider-signal-review";
-import { requestResultChangesAs } from "@/server/engine/results/review";
+import {
+  requestResultChangesAs,
+  requestResultChangesInTransaction,
+} from "@/server/engine/results/review";
+import {
+  prepareResultReviewTransaction,
+  prelockResultReviewTransaction,
+} from "@/server/engine/results/review-locks";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import {
   publishCommittedTaskMutation,
@@ -56,6 +64,7 @@ import { ulid } from "ulid";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { must } from "../helpers/assert";
 import type { TestDb } from "../helpers/db";
+import type { Tx } from "@/server/task-state/tx";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import {
   attachFixtureRepository,
@@ -63,7 +72,7 @@ import {
   signUpAndCreateOrganization,
   updateTaskPolicy,
 } from "../helpers/fixtures";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { seedProjectGitToken } from "../helpers/secrets";
 import { createProjectInAccount } from "@/server/trpc/routers/project";
 
@@ -632,7 +641,7 @@ async function seedReviewedPublication(
   return attempt;
 }
 
-async function attemptState(db: TestDb, attemptId: string) {
+async function attemptState(db: TestDb | Tx, attemptId: string) {
   const [row] = await db
     .select({ state: resultAttempts.state })
     .from(resultAttempts)
@@ -943,34 +952,72 @@ describe("provider signals on a reviewed Result attempt", () => {
       }
     },
   );
-  it("fences transactional CI decisions to the pending attempt, even on the same head", async () => {
+  it("refuses a provider signal pinned to an older attempt published on the same head", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { repository: repository(), withWorker: false });
       const attempt = await seedReviewedPublication(db, s, { prNumber: 77, headSha: reviewedHead });
-      const decision = await db.transaction((tx) =>
-        requestChangesForProviderSignalInTransaction(
-          tx,
-          {
-            taskId: s.taskId,
-            prNumber: 77,
-            repository: {
-              provider: "github",
-              host: "github.com",
-              forgeRepoId: "7",
-              repoUrl: "https://github.com/o/r",
-            },
-            headSha: reviewedHead,
-            expectedAttemptId: ulid(),
-            commandId: "stale-attempt-ci",
-            feedback: "Tests failed",
-          },
-          { feedback: "none" },
-        ),
-      );
-      expect(decision).toEqual({ decided: false, postCommit: null });
+      const [current] = await db
+        .select()
+        .from(resultAttempts)
+        .where(eq(resultAttempts.id, attempt.attemptId));
+      const [publication] = await db
+        .select()
+        .from(resultAttemptPublications)
+        .where(eq(resultAttemptPublications.attemptId, attempt.attemptId));
+      if (!current || !publication) throw new Error("Missing current attempt publication");
+      const [item] = await db
+        .select()
+        .from(resultItems)
+        .where(eq(resultItems.id, publication.primaryItemId));
+      if (!item) throw new Error("Missing published item");
+
+      const olderId = ulid();
+      const olderItemId = ulid();
+      await db.transaction(async (tx) => {
+        await tx
+          .update(resultAttempts)
+          .set({ attemptNumber: 2 })
+          .where(eq(resultAttempts.id, current.id));
+        await tx.insert(resultAttempts).values({
+          ...current,
+          id: olderId,
+          attemptNumber: 1,
+          commandId: "older-submission",
+          state: "changes_requested",
+        });
+        await tx.insert(resultItems).values({ ...item, id: olderItemId, attemptId: olderId });
+        await tx.insert(resultAttemptPublications).values({
+          ...publication,
+          id: ulid(),
+          attemptId: olderId,
+          primaryItemId: olderItemId,
+          publicationCommandId: "older-publication",
+        });
+      });
+      const signal = {
+        taskId: s.taskId,
+        prNumber: 77,
+        repository: {
+          provider: "github" as const,
+          host: "github.com",
+          forgeRepoId: "7",
+          repoUrl: "https://github.com/o/r",
+        },
+        headSha: reviewedHead,
+      };
+
+      expect(await resolveProviderSignalAttempt(db, signal, attempt.attemptId)).toEqual({
+        resultId: attempt.resultId,
+        attemptId: attempt.attemptId,
+      });
+      expect(await resolveProviderSignalAttempt(db, signal, olderId)).toBeNull();
       expect(await attemptState(db, attempt.attemptId)).toBe("submitted");
-      expect(await changeRequests(db, s.taskId)).toHaveLength(0);
+      expect(await changeRequests(db, s.taskId)).toEqual([]);
+      expect(
+        await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, s.taskId)),
+      ).toEqual([]);
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -985,46 +1032,66 @@ describe("provider signals on a reviewed Result attempt", () => {
         coordinatorState: "working",
       });
       const attempt = await seedReviewedPublication(db, s, { prNumber: 77, headSha: reviewedHead });
+      const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+      await connectTestRuntime(db, runtimeId);
+      await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, s.taskId));
+      await db.update(agents).set({ runtimeId }).where(eq(agents.id, s.coordinator.id));
+      const publisher = vi.mocked(publishCommittedTaskMutation);
+      publisher.mockClear();
+
       const input = {
         taskId: s.taskId,
-        prNumber: 77,
-        repository: {
-          provider: "github" as const,
-          host: "github.com",
-          forgeRepoId: "7",
-          repoUrl: "https://github.com/o/r",
-        },
-        headSha: reviewedHead,
-        expectedAttemptId: attempt.attemptId,
+        resultId: attempt.resultId,
+        attemptId: attempt.attemptId,
+        actor: { kind: "system", ingress: "git_webhook" } as const,
         commandId: "atomic-ci",
         feedback: "Tests failed",
       };
+      const decide = async (tx: Tx) => {
+        const prepared = await prepareResultReviewTransaction(tx, {
+          ...input,
+          decision: "changes_requested",
+        });
+        await prelockResultReviewTransaction(tx, prepared);
+        await tx
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(eq(tasks.id, s.taskId))
+          .for(TASK_ROW_LOCK);
+        const decision = await requestResultChangesInTransaction(tx, input, {
+          feedback: "none",
+          requireHeldPrelock: true,
+        });
+        expect(await attemptState(tx, attempt.attemptId)).toBe("changes_requested");
+        expect(publisher).not.toHaveBeenCalled();
+        return decision;
+      };
       await expect(
         db.transaction(async (tx) => {
-          await tx
-            .select({ id: tasks.id })
-            .from(tasks)
-            .where(eq(tasks.id, s.taskId))
-            .for(TASK_ROW_LOCK);
-          const decision = await requestChangesForProviderSignalInTransaction(tx, input, {
-            feedback: "none",
-          });
-          expect(decision.decided).toBe(true);
+          await decide(tx);
           throw new Error("caller fence lost");
         }),
       ).rejects.toThrow("caller fence lost");
       expect(await attemptState(db, attempt.attemptId)).toBe("submitted");
-      expect(await changeRequests(db, s.taskId)).toHaveLength(0);
-      const decision = await db.transaction((tx) =>
-        requestChangesForProviderSignalInTransaction(tx, input, { feedback: "none" }),
-      );
-      expect(decision.decided).toBe(true);
-      if (!decision.postCommit) throw new Error("missing committed review publication");
-      await publishProviderSignalReviewPostCommit(db, decision.postCommit);
+      expect(await changeRequests(db, s.taskId)).toEqual([]);
+      expect(publisher).not.toHaveBeenCalled();
+
+      const { postCommit } = await db.transaction(decide);
+      if (!postCommit) throw new Error("missing committed review publication");
+      expect(publisher).not.toHaveBeenCalled();
       expect(await attemptState(db, attempt.attemptId)).toBe("changes_requested");
+      await publishProviderSignalReviewPostCommit(db, postCommit);
+      await flushBackgroundWork();
+      expect(publisher).toHaveBeenCalledWith(
+        db,
+        expect.objectContaining({ taskId: s.taskId, slices: ["results"] }),
+      );
+      expect(await changeRequests(db, s.taskId)).toEqual([
+        { ingress: "git_webhook", actorUserId: null },
+      ]);
       expect(
         await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, s.taskId)),
-      ).toHaveLength(0);
+      ).toEqual([]);
       expect(sendRuntimeCommand).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);

@@ -2,7 +2,7 @@ import { refreshChannelStatusSnapshots } from "@/server/integrations/outbound/st
 
 /**
  * Per-task owner settlement: card demand is registered at logical mutation time,
- * with options merged across writers. One keyed preparation refreshes channel
+ * and one keyed preparation refreshes channel
  * snapshots after the root body; the root final statement assigns card numbers.
  */
 import {
@@ -15,7 +15,6 @@ import {
   registerTaskCardUpsert,
   recordPendingCardCursor,
   type CardCursorTarget,
-  type CardCursorRecordOptions,
 } from "./card-cursor";
 import { taskCardTransactionState } from "./card-cursor-intents";
 import type { Tx } from "./tx";
@@ -64,22 +63,18 @@ export function demandChannelStatusSettlement(
 }
 
 /**
- * Register one pending owner cursor and merge subsequent demand options.
+ * Register or reuse one pending owner cursor.
  * Returns false when the handle has no collection.
  */
-export function demandCardSettlement(
-  tx: AppDbOrTx,
-  target: CardCursorTarget,
-  options: CardCursorRecordOptions = {},
-): boolean {
+export function demandCardSettlement(tx: AppDbOrTx, target: CardCursorTarget): boolean {
   if (!hasDispatchCollection(tx)) return false;
   const taskId = target.taskId;
   assertNotSettled(tx, taskId);
   const state = taskCardTransactionState(tx);
   if (!state) throw new Error("Owner settlement requires a collecting transaction");
   const previous = state.ownerCards.get(taskId);
-  if (previous) recordPendingCardCursor(tx as Tx, { ...target, cursorRef: previous }, options);
-  else state.ownerCards.set(taskId, registerTaskCardUpsert(tx, target, options));
+  if (previous) recordPendingCardCursor(tx as Tx, { ...target, cursorRef: previous });
+  else state.ownerCards.set(taskId, registerTaskCardUpsert(tx, target));
   registerSettlement(tx, taskId);
   return true;
 }

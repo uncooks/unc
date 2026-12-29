@@ -33,7 +33,6 @@ import {
   requestResultChangesAs,
   requestResultChangesAsInTransaction,
   publishResultReviewPostcommit,
-  requestResultChangesInTransaction,
   type ResultChangesPostCommit,
 } from "./review";
 export type ProviderSignalReviewPostCommit = ResultChangesPostCommit;
@@ -43,16 +42,11 @@ export function publishProviderSignalReviewPostCommit(
 ): Promise<void> {
   return publishResultReviewPostcommit(db, postCommit);
 }
-export interface ProviderSignalReviewOptions {
-  feedback?: "queue" | "none";
-}
 
 export interface ProviderSignalReviewInput {
   taskId: string;
   prNumber: number;
   repository?: CiReviewRepository;
-  /** Fence a pending CI decision to the attempt that owns it. */
-  expectedAttemptId?: string;
   /** Head the signal was computed for; a signal without one decides nothing. */
   headSha: string | null | undefined;
   feedback: string;
@@ -299,8 +293,7 @@ export async function requestChangesForProviderSignal(
         .from(tasks)
         .where(eq(tasks.id, input.taskId))
         .for(TASK_ROW_LOCK);
-      const exact = { ...input, expectedAttemptId: fresh.attemptId };
-      const locked = await resolveProviderSignalAttempt(tx, exact);
+      const locked = await resolveProviderSignalAttempt(tx, input, fresh.attemptId);
       if (!locked) return null;
       await input.beforeReview?.(tx);
       const result = await requestResultChangesAsInTransaction(
@@ -321,47 +314,14 @@ export async function requestChangesForProviderSignal(
   return committed?.decided ?? false;
 }
 
-/** Caller must fence the provider source, task and signal revision before this mutation. */
-export async function requestChangesForProviderSignalInTransaction(
-  tx: Tx,
-  input: ProviderSignalReviewInput,
-  options: Readonly<ProviderSignalReviewOptions> & {
-    feedback: "none";
-    requireHeldPrelock?: boolean;
-  },
-): Promise<{ decided: boolean; postCommit: ProviderSignalReviewPostCommit | null }> {
-  if (!input.repository) return { decided: false, postCommit: null };
-  const open = await resolveProviderSignalAttempt(tx, input);
-  if (!open) return { decided: false, postCommit: null };
-  await input.beforeReview?.(tx);
-  const result = await requestResultChangesInTransaction(
-    tx,
-    {
-      taskId: input.taskId,
-      resultId: open.resultId,
-      attemptId: open.attemptId,
-      actor: { kind: "system", ingress: "git_webhook" },
-      feedback: input.feedback,
-      commandId: input.commandId,
-    },
-    { ...options, onQueued: input.onQueued },
-  );
-  return { decided: true, postCommit: result.postCommit };
-}
-
 export async function resolveProviderSignalAttempt(
   db: AppDb | Tx,
-  input: Pick<
-    ProviderSignalReviewInput,
-    "taskId" | "headSha" | "repository" | "prNumber" | "expectedAttemptId"
-  >,
+  input: Pick<ProviderSignalReviewInput, "taskId" | "headSha" | "repository" | "prNumber">,
+  expectedAttemptId?: string,
 ) {
   if (!input.headSha || !input.repository) return null;
   const open = await loadAssessedSubmittedAttempt(db, input.taskId);
-  if (
-    !open ||
-    (input.expectedAttemptId !== undefined && open.attemptId !== input.expectedAttemptId)
-  )
+  if (!open || (expectedAttemptId !== undefined && open.attemptId !== expectedAttemptId))
     return null;
   const [publication] = await db
     .select()

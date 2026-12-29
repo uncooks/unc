@@ -42,7 +42,7 @@ import { retryAfterFailure } from "@/server/retry-policy";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { dependencyOwnsRetry, effectRetryReset } from "./retry-state";
 import type { Tx } from "@/server/task-state/tx";
-import { rearmEffect, type RearmEffectOptions } from "./rearm";
+import { rearmEffect } from "./rearm";
 import type { TaskEffectRow } from "./claim";
 import {
   buildEffectAmbiguityDetail,
@@ -601,7 +601,7 @@ export async function deferEffectForRuntime(
     refundRestart?: boolean;
     refundAttempt?: boolean;
     waitUntil?: Date;
-    contention?: { rearm: RearmEffectOptions };
+    contention?: { availableAt: Date };
   },
 ): Promise<FailEffectResult> {
   if ("$client" in db)
@@ -631,12 +631,7 @@ export async function deferEffectForRuntime(
   const [owned] = await db
     .select()
     .from(taskEffects)
-    .where(
-      and(
-        leasedFence({ id: effect.id, leaseToken: input.leaseToken }),
-        input.contention?.rearm.predicate,
-      ),
-    )
+    .where(leasedFence({ id: effect.id, leaseToken: input.leaseToken }))
     .for("update")
     .limit(1);
   if (!owned) return { outcome: "lost_lease" };
@@ -688,7 +683,7 @@ export async function deferEffectForRuntime(
   const now = await dueWorkTime(db, input.now);
   const [pending] = await rearmEffect(db, effect.id, {
     availableAt:
-      input.contention?.rearm.availableAt ??
+      input.contention?.availableAt ??
       (input.waitUntil
         ? new Date(Math.max(now.getTime() + 1000, input.waitUntil.getTime()))
         : undefined) ??
@@ -704,12 +699,8 @@ export async function deferEffectForRuntime(
           )
         : new Date(now.getTime() + (input.capacityWaiting ? 60_000 : 1000))),
     now,
-    predicate: and(
-      leasedFence({ id: effect.id, leaseToken: input.leaseToken }),
-      input.contention?.rearm.predicate,
-    ),
+    predicate: leasedFence({ id: effect.id, leaseToken: input.leaseToken }),
     changes: {
-      ...input.contention?.rearm.changes,
       ...(input.resetDependencyRetry ||
       (input.provisionWaitUntil !== undefined && isLegacyFirstStartProvisionWait(owned))
         ? effectRetryReset
@@ -964,7 +955,6 @@ export async function deferEffectForContention(
     site: string;
     now?: Date;
     random?: () => number;
-    changes?: RearmEffectOptions["changes"];
   },
 ): Promise<FailEffectResult> {
   if (effect.leaseToken === null) return { outcome: "lost_lease" };
@@ -984,12 +974,7 @@ export async function deferEffectForContention(
     leaseToken: effect.leaseToken,
     now,
     parkUnsent: false,
-    contention: {
-      rearm: {
-        availableAt: new Date(now.getTime() + contentionDelayMs(options.random)),
-        changes: options.changes,
-      },
-    },
+    contention: { availableAt: new Date(now.getTime() + contentionDelayMs(options.random)) },
   });
   if (result.outcome === "applied")
     console.warn("[task-effect] contention_waiting", {
