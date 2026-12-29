@@ -6,7 +6,7 @@ import {
   recordExternalFailure,
 } from "@/server/external-failure";
 import { users, members, externalFailureCauses } from "@/server/db/schema";
-import { LocalKbsBroker } from "@/server/kbs/key-broker";
+import { rotateTestAccountKey } from "../helpers/kbs-rotation";
 import { ulid } from "ulid";
 import { createMcpOAuthRefreshRetryJob } from "@/server/engine/mcp-oauth-refresh-retry";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
@@ -240,7 +240,7 @@ describePostgres("runtime MCP OAuth refresh concurrency", () => {
   it("saves an admitted refresh result after its account key rotates to retiring", async () => {
     const { work, release } = await holdRefresh();
     const rotated = await mutator.db.transaction((tx) =>
-      new LocalKbsBroker(tx).rotateAccountKey(tx, "mcp-race-account"),
+      rotateTestAccountKey(tx, "mcp-race-account"),
     );
     release.release();
     expect(await work).toBe(true);
@@ -264,9 +264,7 @@ describePostgres("runtime MCP OAuth refresh concurrency", () => {
     const { work, release } = await holdRefresh();
     if (!result.ok) throw new Error("success fixture required");
     const retiredKid = result.value.accessToken.kid;
-    await mutator.db.transaction((tx) =>
-      new LocalKbsBroker(tx).rotateAccountKey(tx, "mcp-race-account"),
-    );
+    await mutator.db.transaction((tx) => rotateTestAccountKey(tx, "mcp-race-account"));
     const current = await seedMcpSecrets(mutator.db, {
       accountId: "mcp-race-account",
       integrationId: target.integrationId,

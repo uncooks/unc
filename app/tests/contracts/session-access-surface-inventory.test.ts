@@ -176,7 +176,6 @@ const readers: Record<string, string[]> = {
   "src/lib/auth-redirect.ts": ["getSession"],
   "src/server/auth/access-gate-http.ts": ["getSession"],
   "src/server/auth/auth.ts": ["getSessionFromCtx", "getSessionFromCtx", "getSessionFromCtx"],
-  "src/server/auth/instance-admin-page.ts": ["getSessionCached"],
   "src/server/auth/session.ts": ["getSession", "readSessionSnapshot"],
   "src/server/engine/diff-snapshots/http.ts": ["getSession"],
   "src/server/preview/viewer-connection.ts": ["getSession", "getSession"],
@@ -188,7 +187,6 @@ const readers: Record<string, string[]> = {
 const sessionReaderNames = new Set([
   ...Object.values(readers).flat(),
   "getAuthoritativeSessionFromCtx",
-  "requireInstanceAdminPage",
 ]);
 
 // Session reads local to an entry point must reach their guard in the same

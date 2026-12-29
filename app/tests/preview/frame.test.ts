@@ -6,7 +6,6 @@ import {
   type FrameHeader,
 } from "@/server/preview/frame";
 import {
-  isPreviewHost,
   parsePreviewHost,
   resolvePreviewBaseHost,
   buildPreviewOrigin,
@@ -348,51 +347,6 @@ describe("host", () => {
     });
   });
 
-  describe("isPreviewHost", () => {
-    beforeEach(() => {
-      process.env.PREVIEW_BASE_HOST = "app.example.com";
-      _resetPreviewBaseHostCache();
-    });
-
-    it("returns agentId for valid preview host", () => {
-      expect(isPreviewHost("42.app.example.com")).toBe("42");
-    });
-
-    it("strips port before matching", () => {
-      expect(isPreviewHost("42.app.example.com:3000")).toBe("42");
-    });
-
-    it("returns null for main app host", () => {
-      expect(isPreviewHost("app.example.com")).toBeNull();
-    });
-
-    it("returns null for non-numeric label", () => {
-      expect(isPreviewHost("abc.app.example.com")).toBeNull();
-    });
-
-    it("returns null for nested subdomain", () => {
-      expect(isPreviewHost("a.42.app.example.com")).toBeNull();
-    });
-
-    it("returns null for zero agentId", () => {
-      expect(isPreviewHost("0.app.example.com")).toBeNull();
-    });
-
-    it("returns null for different base host", () => {
-      expect(isPreviewHost("42.other.com")).toBeNull();
-    });
-
-    it("returns null when feature is disabled", () => {
-      delete process.env.PREVIEW_BASE_HOST;
-      _resetPreviewBaseHostCache();
-      expect(isPreviewHost("42.app.example.com")).toBeNull();
-    });
-
-    it("accepts large valid agent ids", () => {
-      expect(isPreviewHost("99999.app.example.com")).toBe("99999");
-    });
-  });
-
   describe("parsePreviewHost", () => {
     beforeEach(() => {
       process.env.PREVIEW_BASE_HOST = "app.example.com";
@@ -435,14 +389,16 @@ describe("host", () => {
       expect(parsePreviewHost("0-playwright.app.example.com")).toBeNull();
     });
 
-    it("returns null for nested subdomain in playwright pattern", () => {
+    it("returns null for a nested preview subdomain", () => {
       expect(parsePreviewHost("a.42-playwright.app.example.com")).toBeNull();
+      expect(parsePreviewHost("a.42.app.example.com")).toBeNull();
     });
 
     it("returns null when feature is disabled", () => {
       delete process.env.PREVIEW_BASE_HOST;
       _resetPreviewBaseHostCache();
       expect(parsePreviewHost("42-playwright.app.example.com")).toBeNull();
+      expect(parsePreviewHost("42.app.example.com")).toBeNull();
     });
 
     it("returns null for the base host itself (no subdomain)", () => {
@@ -451,11 +407,16 @@ describe("host", () => {
 
     it("returns null for a different base host", () => {
       expect(parsePreviewHost("42-playwright.other.com")).toBeNull();
+      expect(parsePreviewHost("42.other.com")).toBeNull();
     });
 
-    it("accepts large agentIds in playwright pattern", () => {
+    it("accepts large agent ids for both preview services", () => {
       const result = parsePreviewHost("99999-playwright.app.example.com");
       expect(result).toEqual({ agentId: "99999", service: "playwright" });
+      expect(parsePreviewHost("99999.app.example.com")).toEqual({
+        agentId: "99999",
+        service: "dev-server",
+      });
     });
   });
 

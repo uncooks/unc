@@ -1,4 +1,4 @@
-import { isUsableExternalOrigin } from "./src/server/lib/external-origin";
+import { isNonLoopbackOrigin } from "./tests/helpers/external-origin";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -163,7 +163,7 @@ const workers = (() => {
 // checked just as hard. Resolved after the validations above so a rejected
 // configuration never claims a port.
 const baseURL = resolveBaseURL();
-if (slackOriginScenario === "healthy" && !isUsableExternalOrigin(new URL(baseURL).origin)) {
+if (slackOriginScenario === "healthy" && !isNonLoopbackOrigin(new URL(baseURL).origin)) {
   throw new Error(
     "Healthy Slack E2E requires PLAYWRIGHT_BASE_URL with a non-loopback hostname resolving to the test server. Browser and public origins must match.",
   );

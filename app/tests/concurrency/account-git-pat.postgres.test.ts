@@ -170,7 +170,7 @@ import {
   readProjectRemote,
   setDefaultProjectRemote,
 } from "@/server/git/project-remotes";
-import { LocalKbsBroker } from "@/server/kbs/key-broker";
+import { rotateTestAccountKey } from "../helpers/kbs-rotation";
 import { getEnvelopeWithIdentity, putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
@@ -7559,8 +7559,7 @@ describePostgres("account Git PAT authority races", () => {
     const baseline = await create();
     const before = await snapshot(baseline.integrationId);
     await withPendingRefresh(baseline, async (finishProof, refresh) => {
-      const broker = new LocalKbsBroker(writer.db);
-      const key = await writer.db.transaction((tx) => broker.rotateAccountKey(tx, accountId));
+      const key = await writer.db.transaction((tx) => rotateTestAccountKey(tx, accountId));
       expect(key.kid).not.toBe(before.secret?.kid);
       {
         const { envelope } = await sign(TOKEN);
