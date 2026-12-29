@@ -1511,8 +1511,6 @@ mod tests {
                 "init",
             ],
         );
-        let repo_url = origin.to_str().unwrap().to_owned();
-
         let repos_dir = base.join("repos");
         fs::create_dir_all(repos_dir.join("worktrees")).unwrap();
         fs::write(repos_dir.join("sentinel"), b"secret").unwrap();
@@ -1524,9 +1522,8 @@ mod tests {
         // Root-dependent git work, every path given through a descriptor.
         let git_repos = repos.clone();
         let git_worktrees = worktrees.clone();
-        let git_url = repo_url.clone();
         let git = std::thread::spawn(move || {
-            let binding = crate::repo::RepoBinding::local(Path::new(&git_url)).unwrap();
+            let binding = crate::repo::RepoBinding::local(&origin).unwrap();
             let store = crate::repo::RepoStore::open(git_repos).unwrap();
             let layout = store.provisional(&binding).unwrap();
             let transport =
@@ -1563,6 +1560,7 @@ mod tests {
                     "reclaim left {agent} registered: {listed}"
                 );
             }
+            layout
         });
 
         let fake_bin = base.join("bin");
@@ -1674,10 +1672,8 @@ mod tests {
             }
         }
 
-        git.join().expect("descriptor-path git operations failed");
-        let checkouts = repos_dir
-            .join("worktrees")
-            .join(crate::repo::normalize_repo_name(&repo_url));
+        let layout = git.join().expect("descriptor-path git operations failed");
+        let checkouts = worktrees.path().join(layout.bucket());
         assert_eq!(fs::read_dir(checkouts).unwrap().count(), 0);
     }
 
