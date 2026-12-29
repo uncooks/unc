@@ -831,10 +831,9 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
     const browserOrigin = new URL(projectBaseURL()).origin;
     const healthyPublicOrigin = browserOrigin;
     const expectedManifest = createSlackManifest(healthyPublicOrigin, neverIntegrationId);
-    const expectedJson = createSlackSettingsArtifacts(
-      healthyPublicOrigin,
-      neverIntegrationId,
-    )?.manifestJson;
+    const artifacts = createSlackSettingsArtifacts(healthyPublicOrigin, neverIntegrationId);
+    if (!artifacts) throw new Error("Missing Slack settings artifacts for the healthy origin");
+    const expectedJson = artifacts.manifestJson;
     const eventsUrl = `${healthyPublicOrigin}/api/integrations/slack/${neverIntegrationId}/events`;
     const interactivityUrl = `${healthyPublicOrigin}/api/integrations/slack/${neverIntegrationId}/interactivity`;
 
