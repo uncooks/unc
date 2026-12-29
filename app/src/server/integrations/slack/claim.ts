@@ -118,6 +118,8 @@ export interface ClaimIssueIntegration {
   accountIntegrationId: string;
   provider: "slack";
   externalWorkspaceId: string;
+  /** Installation policy is included in the caller's context; admins can issue regardless. */
+  selfServeClaimEnabled: boolean;
   projectId?: string | null;
   id?: string | null;
 }
