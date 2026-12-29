@@ -510,6 +510,9 @@ describe("regular review dream dormancy", () => {
     try {
       const fixture = await seedDreamReview(db);
       await initiateCoordinatorDreaming(db, fixture.coordinator);
+      const [input] = await reviewInputs(db, fixture.taskId);
+      if (input?.payload.type !== "SystemInput") throw new Error("Missing delivered dream prompt");
+      const reviewPrompt = input.payload.text;
       await agentState(fixture, "working");
       const now = new Date(Date.now() + 20 * 60 * 1000);
       const deps = dreamDormancyDeps(() => now);

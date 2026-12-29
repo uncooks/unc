@@ -2663,7 +2663,7 @@ describe("reopenCompletedTaskForAgent", () => {
 
   it("follows the applied conversation close past an obsolete lifecycle fact", async () => {
     const { db, pglite } = await createTestDatabase();
-    const unregister = registerSchedulerDueWorkJobs(db);
+    const unregister = registerSchedulerDueWorkJobs(db, { includeRetention: true });
     try {
       const { s, runtimeId } = await bulkCloseFixture(db, {
         owners: 2,
