@@ -22,6 +22,7 @@ import { assertSelectedRemoteBranchRules } from "@/server/git/remote-branch-rule
 import { SignedCommitsRequiredError } from "@/server/git/errors";
 import { replaceVerifiedPatSlot, setGitPatAccess } from "@/server/git/pat-lifecycle";
 import { CommandAckLostError } from "@/server/runtime/command-errors";
+import { contentionRetryClock } from "@/server/db/retry";
 import {
   PublicationStartPending,
   retryResultPublication,
@@ -1227,6 +1228,25 @@ describePostgres("exact Result publication under real concurrency", () => {
       } finally {
         retryGate.release();
         await firstObserved;
+      }
+
+      // A user's retry waits out a writer passing over the project row.
+      const projectHolder = await env.session("publication retry project holder");
+      const backoff = vi.spyOn(contentionRetryClock, "sleep").mockImplementationOnce(async () => {
+        await projectHolder.query("ROLLBACK");
+      });
+      try {
+        await projectHolder.query("BEGIN");
+        await projectHolder.query("SELECT id FROM projects WHERE id=$1 FOR SHARE", [
+          seeded.projectId,
+        ]);
+        await expect(
+          retryResultPublication(worker2.db, { ...retryInput, actorUserId: seeded.userId }),
+        ).resolves.toMatchObject({ replayed: true });
+        expect(backoff).toHaveBeenCalledOnce();
+      } finally {
+        backoff.mockRestore();
+        await projectHolder.end();
       }
 
       const firstSweep = runEffectSweep(worker1.db, {

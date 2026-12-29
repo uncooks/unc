@@ -417,22 +417,18 @@ function workerDreamPendingSql(owner: GateOwner): SQL<boolean> {
         or(isNotNull(worker.dreamingQueuedAt), isNotNull(worker.dreamingRequestedAt)),
       ),
     );
-  const wakeAgent = alias(agents, "gate_wake_agent");
-  const awaitingUser = qb
-    .select({ id: wakeAgent.id })
-    .from(wakeAgent)
-    .innerJoin(tasks, eq(tasks.id, wakeAgent.taskId))
-    .where(
-      and(
-        eq(wakeAgent.taskId, owner.taskId),
-        sql`${wakeAgent.id}::text = ${taskEffects.target}`,
-        isNotNull(wakeAgent.pid),
-        isErroredWithoutEnabledRetrySql(
-          "gate_wake_agent",
-          quotaAutoResumeForProjectSql(sql`${tasks.projectId}`),
+  // The payload names the agent only on dream wakes, so the cast is safe, and it
+  // is a primary-key probe. OFFSET 0 keeps it out of the wake scan's join plan.
+  const awaitingUser = sql`(SELECT 1 FROM ${agents} gate_wake_agent
+    WHERE gate_wake_agent.id = (${taskEffects.payload}->'dreamWake'->>'agentId')::int
+      AND gate_wake_agent.pid IS NOT NULL
+      AND ${isErroredWithoutEnabledRetrySql(
+        "gate_wake_agent",
+        quotaAutoResumeForProjectSql(
+          sql`(SELECT wt.project_id FROM ${tasks} wt WHERE wt.id = gate_wake_agent.task_id)`,
         ),
-      ),
-    );
+      )}
+    OFFSET 0)`;
   const wake = qb
     .select({ id: taskEffects.id })
     .from(taskEffects)
@@ -444,7 +440,7 @@ function workerDreamPendingSql(owner: GateOwner): SQL<boolean> {
         inArray(taskEffects.state, [...DREAM_WAKE_ACTIVE_STATES]),
         sql`${taskEffects.target} IS DISTINCT FROM (${owner.coordinatorAgentId})::text`,
         sql`${taskEffects.payload}->'dreamWake'->>'mode' IS DISTINCT FROM 'fork_source'`,
-        notExists(awaitingUser),
+        sql`NOT EXISTS ${awaitingUser}`,
       ),
     );
   return sql<boolean>`(exists (${marked}) OR exists (${wake}))`;
