@@ -1,6 +1,7 @@
 import { runtimes, tasks } from "@/server/db/schema";
 import { wakeDueWorkColumns } from "./due-work-poke";
 import { browserCommandCheckpoint } from "@/server/task-state/browser-command-context";
+import { sharedStore } from "@/server/engine/commit-collector-registry";
 import { flushCommitEffects } from "@/server/engine/spawn-repair";
 import { inheritTaskOwnerAcquisitions } from "@/server/task-state/entry-lock-order";
 import type { Tx } from "@/server/task-state/tx";
@@ -371,6 +372,15 @@ export async function flushDispatch(
 }
 
 const collectionInstalled = Symbol.for("unc.scheduler.dispatch-collection.installed");
+const rootCommitObserver = sharedStore<{ committed: boolean }>("rootCommitObserver");
+
+/**
+ * Observe root commits before their publications run. Savepoint releases
+ * do not count: the root can still roll them back.
+ */
+export function withRootCommitObserver<T>(status: { committed: boolean }, fn: () => T): T {
+  return rootCommitObserver.run(status, fn);
+}
 
 /** Install once on each root or savepoint handle; transparent proxies share the marker. */
 export function withDispatchCollection<T extends AppDbOrTx>(db: T): T {
@@ -530,6 +540,8 @@ export function withDispatchCollection<T extends AppDbOrTx>(db: T): T {
         .then(async (result) => {
           if (nestedTx) registerReleasedSavepoint(nestedTx);
           if (batch) {
+            const observer = rootCommitObserver.getStore();
+            if (observer) observer.committed = true;
             commitPublicationBatch(batch);
             seedPublicationBatchMemo(batch, collection.memoSeeds);
             await flushRootCommit(db as AppDb, effects, collection, batch);

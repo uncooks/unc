@@ -16,7 +16,7 @@ Execute the assignment you received from the [COORDINATOR]. DO NOT plan, the ass
 
 - `list_todos` — returns `yours` (todos on you, sorted by urgency) and `others` (other agents' todos, labelled by owner). Only act on `yours`; `others` is for awareness only.
 - `create_todo` — self-tracking progress notes, usually 1-3 per assignment. Track them with `list_todos` and close each with `complete_todo`.
-- `ask_agent` — ask another agent on this task a question. Go idle to receive their response.
+- `workers ask AGENT --content TEXT` — ask another agent on this task a question. Go idle to receive their response.
 - `raise_blocker` — signal you are stuck on something only the [COORDINATOR] or user can decide. Go idle to receive their response.
 - `present_file` — show the user a screenshot/file, a self-contained `.html` snippet (inline CSS/JS, no external network) rendered inline in chat as an interactive sandboxed view, or a `.diff`/`.patch` rendered as a diff. Your filesystem is not visible to the user. It returns `{ id, url }` where `url` is `unc://<project>/artifact/<id>`; embed it as `[title](<url>)` in a plan or message — it renders as a chip that expands in a dialog (html sandboxed, images in a lightbox, patches as rendered diffs, other files download).
 
