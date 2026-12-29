@@ -2453,8 +2453,16 @@ describe("exact-entity rich unfurl disclosure", () => {
     expect(cardText(cards, f.taskUrl)).not.toContain("Review the documents");
     expect(cardText(cards, f.documentUrl)).toContain("LATER DOCUMENT TITLE");
     expect(cardText(cards, later)).toContain("LATER DOCUMENT TITLE");
+    const projections = await db.select().from(slackUnfurlProjections);
+    expect(projections.find((row) => row.messageTs === MESSAGE_TS)).toMatchObject({
+      desired: "restricted",
+      cleanup: true,
+    });
+    expect(projections.filter((row) => row.messageTs !== MESSAGE_TS)).toHaveLength(3);
     expect(
-      (await db.select().from(slackUnfurlProjections)).every((row) => row.grantId === null),
+      projections
+        .filter((row) => row.messageTs !== MESSAGE_TS)
+        .every((row) => row.grantId === null),
     ).toBe(true);
     const [grant] = await db
       .select()
@@ -2622,8 +2630,9 @@ describe("exact-entity rich unfurl disclosure", () => {
     expect(converge).toBeDefined();
     await f.drain();
     expect(cardText(unfurlPayload(f.fake.calls), f.taskUrl)).not.toContain("Review the documents");
-    // A newer paste cannot cancel the delayed demand to overwrite a late ambiguous remote call.
-    await f.paste();
+    // A second obsolete completion can advance the projection again without
+    // dropping the delayed overwrite for the earlier ambiguous remote call.
+    await settleSlackUnfurlWrite(db, row.id, row.generation, true);
     await f.drain();
     if (!converge) throw new Error("repair demand missing");
     await db

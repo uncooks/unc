@@ -1730,17 +1730,20 @@ describe("transactional integration outbox", () => {
       ).rejects.toThrow("pending_root_connection_mismatch");
     });
     const running = job.run(claimed);
-    await barrier.reached;
-    const [pending] = await db
-      .select()
-      .from(taskSubscriptions)
-      .where(eq(taskSubscriptions.channelId, channelId));
-    expect(pending).toMatchObject({
-      status: "pending_root",
-      acceptance: { eventTypes: ["reply"] },
-    });
-    await db.transaction((tx) => closeTaskChannel(tx, channelId, "human_closed"));
-    barrier.release();
+    try {
+      await barrier.reached;
+      const [pending] = await db
+        .select()
+        .from(taskSubscriptions)
+        .where(eq(taskSubscriptions.channelId, channelId));
+      expect(pending).toMatchObject({
+        status: "pending_root",
+        acceptance: { eventTypes: ["reply"] },
+      });
+      await db.transaction((tx) => closeTaskChannel(tx, channelId, "human_closed"));
+    } finally {
+      barrier.release();
+    }
     await running;
     expect((await row(root.id)).status).toBe("sent");
     expect(

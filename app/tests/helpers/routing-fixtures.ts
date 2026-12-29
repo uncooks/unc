@@ -90,10 +90,11 @@ export async function seedLegacyPendingRoot(
   owner: RoutingTask,
   input: PendingRootMarker & { eventTypes: string[] },
 ) {
+  if (!owner.loopRevisionId) throw new Error("pending-root fixture requires a loop revision");
   const [revision] = await tx
     .select()
     .from(projectLoopRevisions)
-    .where(eq(projectLoopRevisions.id, owner.loopRevisionId ?? ""));
+    .where(eq(projectLoopRevisions.id, owner.loopRevisionId));
   if (!revision) throw new Error("pending-root fixture requires a loop revision");
   const { connection, marker, eventTypes } = input;
   const [claim] = await tx

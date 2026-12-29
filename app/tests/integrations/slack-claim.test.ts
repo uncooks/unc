@@ -1755,9 +1755,15 @@ describe("core path sealed identity claims", () => {
       const first = await h1.arm();
       const second = await h2.arm();
       expect(first).toEqual(second);
-      expect(await db.select().from(externalIdentityClaims)).toHaveLength(1);
-      expect(await h1.link()).toEqual(await h2.link());
-      expect(await h1.link()).toMatchObject({ kind: "claim" });
+      const claims = await db.select().from(externalIdentityClaims);
+      expect(claims).toHaveLength(1);
+      const link = await h1.link();
+      expect(link).toEqual(await h2.link());
+      if (link.kind !== "claim") throw new Error("identity hold produced no claim link");
+      const token = new URL(link.url).pathname.split("/").at(-1);
+      if (!token) throw new Error("identity hold link has no token");
+      expect(claims[0]?.tokenHash).toHaveLength(64);
+      expect(JSON.stringify(claims[0])).not.toContain(token);
       expect(client.callsTo("chat.postMessage")).toHaveLength(0);
     } finally {
       await destroyTestDatabase(pglite);
@@ -1849,12 +1855,15 @@ describe("core path sealed identity claims", () => {
     }
   });
 
-  it("no Slack email produces admin-help and no token", async () => {
+  it.each([
+    { reason: "missing email", user: slackMember({ profile: {} }) },
+    { reason: "guest", user: slackMember({ is_restricted: true }) },
+  ])("$reason produces admin-help and no token", async ({ user }) => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration } = await seedForClaim(db);
       const h = await hold(db, integration);
-      expect(await h.arm(slackMember({ profile: {} }))).toEqual({ expiresAt: null });
+      expect(await h.arm(user)).toEqual({ expiresAt: null });
       expect(await h.link()).toEqual({ kind: "admin_help" });
       expect(await db.select().from(externalIdentityClaims)).toHaveLength(0);
     } finally {
