@@ -326,6 +326,7 @@ describePostgres("notification episodes and sender claims", () => {
     "repairs a %s notification subject with the appropriate owner fence",
     async (kind) => {
       const f = await fixture();
+      await updateTaskPolicy(seeder.db, f.taskId, { kind: "goal" });
       const subjectRef =
         kind === "merge-blocked"
           ? "merge-blocked:missing"
@@ -413,7 +414,10 @@ describePostgres("notification episodes and sender claims", () => {
   });
   it("a condition repair waiting on the task lock keeps a review alert its writer raised with markers unchanged", async () => {
     const f = await scaffoldTask(seeder.db, { taskStatus: "running", withWorker: false });
-    await seeder.db.update(tasks).set({ redNotifiedAt: dbNow() }).where(eq(tasks.id, f.taskId));
+    const stale = await raiseTestNotification(seeder.db, f, {
+      category: "taskErrored",
+      subjectRef: `red:${f.taskId}`,
+    });
     const writer = await env.session("review writer");
     const repairer = await env.session("condition repair");
     const raised = barrier();
@@ -424,7 +428,6 @@ describePostgres("notification episodes and sender claims", () => {
         .from(tasks)
         .where(eq(tasks.id, f.taskId))
         .for(TASK_ROW_LOCK);
-      await tx.update(tasks).set({ redNotifiedAt: null }).where(eq(tasks.id, f.taskId));
       await tx
         .update(taskStates)
         .set({ phase: "assess", assessMode: "deliverable" })
@@ -461,6 +464,9 @@ describePostgres("notification episodes and sender claims", () => {
         `review:${f.taskId}`,
       ]),
     ).toEqual([{ state: "pending" }]);
+    expect(
+      await env.readCommitted("SELECT state FROM user_notifications WHERE id = $1", [stale.id]),
+    ).toEqual([{ state: "resolved" }]);
   });
   describe("failed child owner pushes", () => {
     /** A goal whose coordinator cannot take input, and its closed child's armed notice. */

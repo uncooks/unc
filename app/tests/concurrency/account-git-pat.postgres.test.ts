@@ -4628,7 +4628,8 @@ describePostgres("account Git PAT authority races", () => {
       const pending = withSpentContentionBudget(() => executeMachine(job, item));
       let before: Awaited<ReturnType<typeof f.read>>;
       try {
-        await awaitGateBeforeSettle(retry, pending, "unfinished CI release");
+        await awaitGateBeforeSettle(retry, pending, "interrupted CI settlement");
+        expect(f.sends).toEqual(["readCommitChecks"]);
         expect(pause).toHaveBeenCalledOnce();
         snapshot.release();
         expect(await reconnect).toMatchObject({ accepted: true });
@@ -4655,7 +4656,7 @@ describePostgres("account Git PAT authority races", () => {
         retry.release();
         await Promise.all([pending, reconnect]);
       }
-      expect(f.sends).toEqual([]);
+      expect(f.sends).toEqual(["readCommitChecks"]);
       const released = await f.read();
       if (lease !== "live") {
         expect(released).toEqual(before);
@@ -4678,7 +4679,7 @@ describePostgres("account Git PAT authority races", () => {
       await recoverMachineFacts(f.db);
       expect(await f.read()).toEqual(settled);
       expect(await job.claim(reader.db, { limit: 1 })).toEqual([]);
-      expect(f.sends).toEqual(["readCommitChecks"]);
+      expect(f.sends).toEqual(["readCommitChecks", "readCommitChecks"]);
     },
   );
 
@@ -4694,10 +4695,9 @@ describePostgres("account Git PAT authority races", () => {
       await writer.query("update forge_ci_head_states set due_at=to_timestamp(1) where id=$1", [
         f.id,
       ]);
+      const m = machine();
       const job = must(
-        createForgeMachineJobs(reader.db, machine()).jobs.find(
-          (j) => j.name === "forge-pinned-" + lane,
-        ),
+        createForgeMachineJobs(reader.db, m).jobs.find((j) => j.name === "forge-pinned-" + lane),
         lane,
       );
       const [item] = await job.claim(reader.db, { limit: 1 });
@@ -4709,9 +4709,18 @@ describePostgres("account Git PAT authority races", () => {
         await retry.released;
       });
       const expected = lane === "ci" ? "readCommitChecks" : "getPullRequest";
-      await holder.query("begin");
-      try {
+      const hold = async () => {
+        await holder.query("begin");
         await lockFixtureTask(f);
+      };
+      const run = m.ci.run;
+      using ci = vi.spyOn(m.ci, "run").mockImplementationOnce(async (...args) => {
+        expect((await f.read()).claimToken).toBe(args[0].fence.claimToken);
+        await hold();
+        return run(...args);
+      });
+      try {
+        if (lane === "delivery") await hold();
         const pending = executeMachine(job, item);
         try {
           await awaitGateBeforeSettle(retry, pending, "settlement contention");
@@ -4727,6 +4736,7 @@ describePostgres("account Git PAT authority races", () => {
         await holder.query("rollback");
       }
       expect(pause).toHaveBeenCalled();
+      if (lane === "ci") expect(ci).toHaveBeenCalledOnce();
       expect(f.sends).toEqual([expected]);
       expect(await job.claim(reader.db, { limit: 1 })).toEqual([]);
     },
@@ -4760,14 +4770,26 @@ describePostgres("account Git PAT authority races", () => {
     const claim = await f.claim();
     f.replies.push(inventory("failure"));
     const log = makeGate();
+    const remote = await import("@/server/git/remote-credentials");
+    const prepare = remote.pinnedCiProvider;
+    using inventoryRead = vi
+      .spyOn(remote, "pinnedCiProvider")
+      .mockImplementationOnce(async (...args) => {
+        const client = await prepare(...args);
+        const readChecks = client.readCommitChecks.bind(client);
+        vi.spyOn(client, "readCommitChecks").mockImplementationOnce(async (input) => {
+          const response = await readChecks(input);
+          expect(f.sends).toEqual(["readCommitChecks"]);
+          await holder.query("begin");
+          await lockFixtureTask(f);
+          return response;
+        });
+        return client;
+      });
     f.hooks.after = async () => {
-      if (f.sends.at(-1) === "readCommitChecks") {
-        await holder.query("begin");
-        await lockFixtureTask(f);
-      } else if (f.sends.at(-1) === "readFailedJobDetails") {
-        log.arrive();
-        await log.released;
-      }
+      if (f.sends.at(-1) !== "readFailedJobDetails") return;
+      log.arrive();
+      await log.released;
     };
     const pending = withSpentContentionBudget(() => f.job.run(claim, true));
     try {
@@ -4780,6 +4802,7 @@ describePostgres("account Git PAT authority races", () => {
       log.release();
       await Promise.allSettled([pending]);
     }
+    expect(inventoryRead).toHaveBeenCalled();
     await f.job.scheduledComplete(claim, await pending);
     expect(await f.pr()).toMatchObject({ ci_build: "failure" });
   });
@@ -4793,7 +4816,7 @@ describePostgres("account Git PAT authority races", () => {
           phase: "closed",
           outcome: "abandoned",
           closureCause: "user",
-          finishedAt: sql`now()`,
+          finishedAt: sql`date_trunc('milliseconds', now())`,
         })
         .where(eq(taskStates.taskId, f.taskId));
     });
@@ -4840,26 +4863,34 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
+  async function observePinnedPollResponse(
+    inspect: (status: import("@/server/git/provider-types").PullRequestStatus) => Promise<void>,
+  ) {
+    const remote = await import("@/server/git/remote-credentials");
+    const prepare = remote.pinnedCiProvider;
+    return vi.spyOn(remote, "pinnedCiProvider").mockImplementationOnce(async (...args) => {
+      const client = await prepare(...args);
+      const getStatus = client.getPullRequestStatus.bind(client);
+      vi.spyOn(client, "getPullRequestStatus").mockImplementationOnce(async (input) => {
+        const status = await getStatus(input);
+        await inspect(status);
+        return status;
+      });
+      return client;
+    });
+  }
+
   it.each(["task closes", "head moves"] as const)(
     "pinned MR retires its obsolete delivery when the %s after the response",
     async (change) => {
       const f = await pinnedFixture();
       const id = await armFixtureRequest(f);
-      const { RuntimeGitProvider } = await import("@/server/git/provider");
-      const readStatus = RuntimeGitProvider.prototype.getPullRequestStatus;
       const response = makeGate();
-      using read = vi
-        .spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus")
-        .mockImplementationOnce(async function (
-          this: InstanceType<typeof RuntimeGitProvider>,
-          args,
-        ) {
-          const status = await readStatus.call(this, args);
-          expect(status).toMatchObject({ headSha: sha, state: "open", mergeable: true });
-          response.arrive();
-          await response.released;
-          return status;
-        });
+      using read = await observePinnedPollResponse(async (status) => {
+        expect(status).toMatchObject({ headSha: sha, state: "open", mergeable: true });
+        response.arrive();
+        await response.released;
+      });
       f.hooks.mergeable = true;
       const { pollRequest } = await import("@/server/integrations/forge/request-work");
       const pending = pollRequest(reader.db, id, true);
@@ -4888,6 +4919,7 @@ describePostgres("account Git PAT authority races", () => {
     const f = await pinnedFixture("github", { pushOnly: true });
     const claim = await f.claim();
     const outcome = await f.job.run(claim, true);
+    if (!("next" in outcome)) throw Error("missing covered verdict");
     expect(outcome.next).toBeInstanceOf(Date);
     const covered = await f.read();
     expect(covered).toMatchObject({
@@ -4921,6 +4953,7 @@ describePostgres("account Git PAT authority races", () => {
       const f = await pinnedFixture("github", { pushOnly: true });
       const claim = await f.claim();
       const outcome = await f.job.run(claim, true);
+      if (!("next" in outcome)) throw Error("missing covered verdict");
       expect(outcome.next).toBeInstanceOf(Date);
       const covered = await f.read();
       expect(covered.inventoryStatus).toBe("passed");
@@ -4930,6 +4963,16 @@ describePostgres("account Git PAT authority races", () => {
       if (change === "new demand") {
         expect(before.demandRevision).toBeGreaterThan(covered.demandRevision);
         expect(before.dueAt).toBeInstanceOf(Date);
+        await holder.query("begin");
+        try {
+          await lockFixtureTask(f);
+          await expect(
+            withSpentContentionBudget(() => f.job.scheduledComplete(claim, outcome)),
+          ).rejects.toMatchObject({ cause: { code: "55P03" } });
+          expect(await f.read()).toEqual(before);
+        } finally {
+          await holder.query("rollback");
+        }
       }
       await f.job.scheduledComplete(claim, outcome);
       expect(await f.read()).toMatchObject({
@@ -5261,15 +5304,19 @@ describePostgres("account Git PAT authority races", () => {
       "UPDATE",
       `new.task_id = '${f.taskId}'`,
     );
-    const job = requestJobs().job("delivery");
-    const item = must((await job.claim(reader.db, { limit: 1 }))[0], "poll");
+    const { pollRequest } = await import("@/server/integrations/forge/request-work");
+    const trace = instrumentPostgresPool(reader.db.$client);
     await holder.query("begin");
     try {
       await lockFixtureTask(f);
-      expect(await withSpentContentionBudget(() => executeMachine(job, item))).toEqual({
-        next: null,
-      });
+      await reader.query("SET lock_timeout = '1s'");
+      trace.start();
+      expect(await withSpentContentionBudget(() => pollRequest(reader.db, id, true))).toBe(true);
+      trace.stop();
       expect(f.sends).toEqual(["getPullRequest"]);
+      expect(
+        trace.queries.filter(({ sql, errorCode }) => isTaskRowLock(sql) || errorCode === "55P03"),
+      ).toEqual([]);
       const updated = await pollState(id);
       expect(updated).toMatchObject({
         token: null,
@@ -5283,7 +5330,9 @@ describePostgres("account Git PAT authority races", () => {
       expect(await state.count()).toBe(0);
       expect(await pollCardCursor(f.projectId)).toEqual(cursor);
     } finally {
+      trace.restore();
       await holder.query("rollback");
+      await reader.query("RESET lock_timeout");
       await state.drop();
       await task.drop();
     }
@@ -5301,6 +5350,16 @@ describePostgres("account Git PAT authority races", () => {
     const expired = vi.fn(async (...args: Parameters<typeof finish>) => {
       const current = await pollState(id);
       expect(current.verdict).toBe("mergeable");
+      const [staged] = await args[0]
+        .select({ observed: sql<string>`${integrationInbox.accessTarget}#>>'{frozen,observedAt}'` })
+        .from(integrationInbox)
+        .innerJoin(
+          integrationInboxDeliveries,
+          eq(integrationInbox.id, integrationInboxDeliveries.inboxId),
+        )
+        .where(eq(integrationInboxDeliveries.id, id));
+      expect(staged?.observed).toBeTruthy();
+      expect(staged?.observed).not.toBe(before.observed);
       await advanceClock(Date.parse(must(current.lease, "poll lease")) + 1_000);
       return finish(...args);
     });
@@ -5324,35 +5383,6 @@ describePostgres("account Git PAT authority races", () => {
     } finally {
       await reader.query("reset search_path");
     }
-  });
-
-  it("pinned linked MR still checking takes the locked path without an artifact", async () => {
-    const f = await pinnedFixture("gitlab");
-    await f.attempt();
-    const id = await linkDesignation(f);
-    const [request] = await writer.query<{ artifact: string | null }>(
-      "select payload->>'artifactId' as artifact from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id where d.id=$1",
-      [id],
-    );
-    expect(request).toEqual({ artifact: null });
-    expect((await pollState(id)).verdict).toBe("checking");
-    const { pollRequest } = await import("@/server/integrations/forge/request-work");
-    const trace = instrumentPostgresPool(reader.db.$client);
-    try {
-      trace.start();
-      expect(await pollRequest(reader.db, id, true)).toBe(true);
-    } finally {
-      trace.stop();
-      trace.restore();
-    }
-    expect(f.sends).toEqual(["getPullRequest"]);
-    expect(trace.queries.some(({ sql }) => isTaskRowLock(sql))).toBe(true);
-    expect(await pollState(id)).toMatchObject({
-      verdict: "checking",
-      observed: expect.any(String) as string,
-      token: null,
-      future: true,
-    });
   });
 
   it("pinned MR keeps an urgent rearm committed during an otherwise unchanged read", async () => {
@@ -5384,7 +5414,7 @@ describePostgres("account Git PAT authority races", () => {
       trace?.stop();
       trace?.restore();
     }
-    expect(trace?.queries.some(({ sql }) => isTaskRowLock(sql))).toBe(true);
+    expect(trace.queries.some(({ sql }) => isTaskRowLock(sql))).toBe(true);
     expect(await pollState(id)).toMatchObject({ due: urgent, verdict: "mergeable", token: null });
   });
 
@@ -5392,7 +5422,6 @@ describePostgres("account Git PAT authority races", () => {
     const { f, id, before } = await mergeableAppPoll();
     const owners = await import("@/server/integrations/forge/ci-pinned-owners");
     const { pollRequest } = await import("@/server/integrations/forge/request-work");
-    const { RuntimeGitProvider } = await import("@/server/git/provider");
     const { mergeabilityEpisode } = await import("@/server/engine/mergeability-state");
     const { applyMergeabilityStatus } = await import("../helpers/forge-state");
     const artifact = must(
@@ -5405,38 +5434,33 @@ describePostgres("account Git PAT authority races", () => {
     ).observation;
     const sampled = makeGate();
     const load = owners.lockedCiTask;
-    const readStatus = RuntimeGitProvider.prototype.getPullRequestStatus;
-    using response = vi
-      .spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus")
-      .mockImplementationOnce(async function (this: InstanceType<typeof RuntimeGitProvider>, args) {
-        const status = await readStatus.call(this, args);
-        expect(status).toMatchObject({
-          state: "open",
-          mergeable: true,
-          mergeabilityState: "settled",
-          headSha: sha,
-          targetBranch: "main",
-        });
-        expect(await pollState(id)).toMatchObject({
-          verdict: "mergeable",
-          observed: before.observed,
-        });
-        vi.spyOn(owners, "lockedCiTask").mockImplementationOnce(async (...params) => {
-          const owner = must(await load(...params), "sampled owner");
-          expect(owner.displaced).toBeFalsy();
-          const pr = must(
-            owner.prs.find((a) => a.id === f.artifactId),
-            "sampled artifact",
-          );
-          expect(pr.adoptedFromHost).toBeUndefined();
-          expect(pr.refData.merge_conflict).toBe("false");
-          expect(mergeabilityEpisode(pr.refData)?.observation).toBe(observation);
-          sampled.arrive();
-          await sampled.released;
-          return owner;
-        });
-        return status;
+    using response = await observePinnedPollResponse(async (status) => {
+      expect(status).toMatchObject({
+        state: "open",
+        mergeable: true,
+        mergeabilityState: "settled",
+        headSha: sha,
+        targetBranch: "main",
       });
+      expect(await pollState(id)).toMatchObject({
+        verdict: "mergeable",
+        observed: before.observed,
+      });
+      vi.spyOn(owners, "lockedCiTask").mockImplementationOnce(async (...params) => {
+        const owner = must(await load(...params), "sampled owner");
+        expect(owner.displaced).toBeFalsy();
+        const pr = must(
+          owner.prs.find((a) => a.id === f.artifactId),
+          "sampled artifact",
+        );
+        expect(pr.adoptedFromHost).toBeUndefined();
+        expect(pr.refData.merge_conflict).toBe("false");
+        expect(mergeabilityEpisode(pr.refData)?.observation).toBe(observation);
+        sampled.arrive();
+        await sampled.released;
+        return owner;
+      });
+    });
     const pending = pollRequest(reader.db, id, true);
     let confirmed: Awaited<ReturnType<Fixture["pr"]>>;
     try {
@@ -5462,6 +5486,10 @@ describePostgres("account Git PAT authority races", () => {
       } finally {
         await writer.query("RESET lock_timeout");
       }
+      expect(await pollState(id)).toMatchObject({
+        verdict: "mergeable",
+        observed: before.observed,
+      });
       confirmed = await f.pr();
       expect(confirmed).toMatchObject({
         merge_conflict: "true",
@@ -11974,6 +12002,41 @@ describePostgres("account Git PAT authority races", () => {
                     )
                   ).map((o) => o.proof),
                 ).toMatchObject([{ mr: 3, status: "failed" }]);
+              if (gh) {
+                const [request] = await writer.query<{ id: string; artifact: string | null }>(
+                  "select d.id, i.payload->>'artifactId' as artifact from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id where i.task_id=$1 and i.connection_key='forge_machine:request:v1'",
+                  [taskId],
+                );
+                if (!request) throw Error("missing linked request");
+                expect(request.artifact).toBeNull();
+                expect(status.mergeable).toBe(false);
+                await readyPoll(request.id);
+                expect((await pollState(request.id)).verdict).toBe("checking");
+                const { pollRequest } = await import("@/server/integrations/forge/request-work");
+                const trace = instrumentPostgresPool(db.$client);
+                using response = await observePinnedPollResponse((status) => {
+                  expect(status).toMatchObject({
+                    state: "open",
+                    mergeabilityState: "checking",
+                  });
+                  trace.start();
+                  return Promise.resolve();
+                });
+                try {
+                  expect(await pollRequest(db, request.id, true)).toBe(true);
+                } finally {
+                  trace.stop();
+                  trace.restore();
+                }
+                expect(response).toHaveBeenCalledOnce();
+                expect(trace.queries.some(({ sql }) => isTaskRowLock(sql))).toBe(true);
+                expect(await pollState(request.id)).toMatchObject({
+                  verdict: "checking",
+                  observed: expect.any(String) as string,
+                  token: null,
+                  future: true,
+                });
+              }
               status.mergeable = true;
               await writer.query(
                 "update integration_inbox_deliveries set due_at='2001-01-01' where status='pending'",
