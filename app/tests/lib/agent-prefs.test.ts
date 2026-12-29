@@ -64,8 +64,6 @@ describe("matching catalog models", () => {
   });
 });
 
-describe("agent-prefs", () => {});
-
 describe("setup-agent-prefs", () => {
   /**
    * `resolveSetupAgentPrefs` decides when task setup's Go button has the

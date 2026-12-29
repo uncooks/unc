@@ -2,7 +2,6 @@ import type {
   AgentCommandEvidence,
   ClientCommandOutcome,
   CommandOverlayEntry,
-  CommandSurface,
 } from "@/lib/command-contract";
 import { onClientCacheReset } from "@/lib/client-cache/generation";
 
