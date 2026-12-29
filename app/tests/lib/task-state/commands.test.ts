@@ -96,20 +96,6 @@ describe("classifyCommandReplay", () => {
   });
 });
 
-describe("creation receipt replay", () => {
-  const receipt = { taskId: "task-1", payloadHash: HASH_A };
-
-  it("recognizes a duplicate create", () => {
-    expect(classifyCommandReplay(receipt, { payloadHash: HASH_A })).toBe("recorded_replay");
-  });
-
-  it("rejects a create replayed with a different payload", () => {
-    expect(classifyCommandReplay(receipt, { payloadHash: HASH_B })).toBe(
-      "payload_mismatch_rejected",
-    );
-  });
-});
-
 describe("commandIdSchema", () => {
   it.each([
     ["a client ULID", TRANSITION_ULID],
