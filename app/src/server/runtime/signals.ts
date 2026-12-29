@@ -6952,6 +6952,15 @@ async function handleRuntimeSignalCore(
                               now,
                             })
                           : [];
+                        // The error ends a review and may end the wait for a
+                        // queued stop; no later Idle or exit reports either.
+                        if (
+                          state === "errored" &&
+                          (agent.dreamingRequestedAt !== null || agent.dreamingQueuedAt !== null)
+                        )
+                          await armTaskQuiescence(tx, agent.taskId, {
+                            owners: signalOwnerLocks?.rows,
+                          });
                         return { transition, fenceEvents };
                       },
                     );

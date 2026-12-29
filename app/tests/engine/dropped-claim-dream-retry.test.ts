@@ -7,6 +7,7 @@ import {
   artifacts,
   events,
   pendingAgentInputs,
+  projects,
   runtimes,
   taskEffects,
   tasks,
@@ -21,6 +22,8 @@ import {
   PENDING_INPUT_IDLE_GRACE_MS,
   sweepLostPendingInputDeliveries,
 } from "@/server/engine/pending-input-outbox";
+import { armDreamWakeInTransaction } from "@/server/engine/dream-wake";
+import { loadResultAssessmentSafetyFacts } from "@/server/engine/results/assessment-safety";
 import { armTaskQuiescence } from "@/server/scheduler/due-work-producers";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { authorityForRuntime } from "@/server/runtime/connection";
@@ -794,6 +797,114 @@ describe("a control-plane disconnect keeps queued system inputs", () => {
       }
     },
   );
+
+  it.each(["snapshot", "live signal"] as const)(
+    "keeps the queued stop of a worker whose %s reports a user-action error out of assessment until it recovers",
+    async (route) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const queuedAt = new Date(Date.now() - 1_000);
+        const { fixture, worker, reportedWorker } = await seedReviewWithWorker(db, {
+          state: "working",
+          dreamingQueuedAt: queuedAt,
+        });
+        await armDreamWakeInTransaction(db, fixture.taskId, {
+          mode: "worker_shutdown",
+          agentId: worker.id,
+          executionGeneration: worker.executionGeneration,
+          witness: queuedAt.toISOString(),
+        });
+        const pendingWorkerDream = async () =>
+          (await loadResultAssessmentSafetyFacts(db, fixture.taskId, fixture.coordinator.id))
+            .pendingWorkerDream;
+        if (route === "snapshot") await closeSocket(fixture.runtimeId);
+        expect(await pendingWorkerDream()).toBe(true);
+        await db.update(tasks).set({ quiescenceDueAt: null }).where(eq(tasks.id, fixture.taskId));
+
+        if (route === "snapshot")
+          await reconnectWith(db, fixture.runtimeId, [
+            reportedCoordinator(fixture),
+            reportedWorker({ state: "errored", errorType: "auth_failure" }),
+          ]);
+        else
+          await handleRuntimeSignal(
+            {
+              type: "AgentStateChanged",
+              agentId: String(worker.id),
+              executionGeneration: worker.executionGeneration,
+              spawnIncarnationId: WORKER_INCARNATION_ID,
+              turnEpoch: worker.turnEpoch,
+              state: { newState: "errored", errorType: "auth_failure" },
+            },
+            testSignalContext({
+              runtimeId: fixture.runtimeId,
+              connectionId: TEST_CONNECTION_ID,
+              sessionAuthority: sessionAuthority(fixture.runtimeId, TEST_CONNECTION_ID, 0),
+              signalId: crypto.randomUUID(),
+            }),
+          );
+
+        expect(await agentRow(db, worker.id)).toMatchObject({
+          state: "errored",
+          retryNotBefore: null,
+          dreamingQueuedAt: queuedAt,
+        });
+        expect(await pendingWorkerDream()).toBe(false);
+        const [task] = await db
+          .select({ due: tasks.quiescenceDueAt })
+          .from(tasks)
+          .where(eq(tasks.id, fixture.taskId));
+        expect(task?.due).toBeInstanceOf(Date);
+        await drainTaskQuiescenceJobs(db, { taskId: fixture.taskId });
+        expect(await dreamRequestedAt(db, fixture.coordinator.id)).toBeInstanceOf(Date);
+
+        await db.update(agents).set({ state: "working" }).where(eq(agents.id, worker.id));
+        expect(await pendingWorkerDream()).toBe(true);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it("waits for an errored worker's queued stop only while something will retry it", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const queuedAt = new Date(Date.now() - 1_000);
+      const { fixture, worker } = await seedReviewWithWorker(db, { dreamingQueuedAt: queuedAt });
+      await armDreamWakeInTransaction(db, fixture.taskId, {
+        mode: "worker_shutdown",
+        agentId: worker.id,
+        executionGeneration: worker.executionGeneration,
+        witness: queuedAt.toISOString(),
+      });
+      const pendingWhen = async (
+        values: Partial<typeof agents.$inferInsert>,
+        autoResumeOnQuota = true,
+      ) => {
+        await db
+          .update(projects)
+          .set({ autoResumeOnQuota })
+          .where(eq(projects.id, fixture.projectId));
+        await db
+          .update(agents)
+          .set({ state: "errored", pid: 4500, retryNotBefore: null, retryReason: null, ...values })
+          .where(eq(agents.id, worker.id));
+        return (await loadResultAssessmentSafetyFacts(db, fixture.taskId, fixture.coordinator.id))
+          .pendingWorkerDream;
+      };
+      const retryNotBefore = new Date(Date.now() + 60_000);
+      const quota = { retryNotBefore, retryReason: "quota_exceeded" as const };
+
+      expect(await pendingWhen({})).toBe(false);
+      expect(await pendingWhen({ retryNotBefore, retryReason: "network" as const })).toBe(true);
+      expect(await pendingWhen(quota)).toBe(true);
+      expect(await pendingWhen(quota, false)).toBe(false);
+      // The wake itself is starting this process.
+      expect(await pendingWhen({ pid: null })).toBe(true);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
 
   it.each([
     { name: "a queued live worker", rested: false },

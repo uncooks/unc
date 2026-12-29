@@ -19,6 +19,10 @@ import {
   type SQL,
 } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
+import {
+  isErroredWithoutEnabledRetrySql,
+  quotaAutoResumeForProjectSql,
+} from "@/server/db/agent-retry";
 import { alias, QueryBuilder, type AnyPgColumn } from "drizzle-orm/pg-core";
 import {
   agents,
@@ -397,7 +401,9 @@ function assessedWorkerFilter(
 /**
  * `worker_dream_pending`: a counted worker carries a queue or dream marker, or
  * an active dream wake belongs to an agent other than the coordinator and is
- * not a fork source's.
+ * not a fork source's. A wake whose live process is errored with no automatic
+ * retry keeps the agent's place for its recovery but is not waited for: only a
+ * user can end that error.
  */
 function workerDreamPendingSql(owner: GateOwner): SQL<boolean> {
   const worker = alias(agents, "gate_worker");
@@ -411,6 +417,22 @@ function workerDreamPendingSql(owner: GateOwner): SQL<boolean> {
         or(isNotNull(worker.dreamingQueuedAt), isNotNull(worker.dreamingRequestedAt)),
       ),
     );
+  const wakeAgent = alias(agents, "gate_wake_agent");
+  const awaitingUser = qb
+    .select({ id: wakeAgent.id })
+    .from(wakeAgent)
+    .innerJoin(tasks, eq(tasks.id, wakeAgent.taskId))
+    .where(
+      and(
+        eq(wakeAgent.taskId, owner.taskId),
+        sql`${wakeAgent.id}::text = ${taskEffects.target}`,
+        isNotNull(wakeAgent.pid),
+        isErroredWithoutEnabledRetrySql(
+          "gate_wake_agent",
+          quotaAutoResumeForProjectSql(sql`${tasks.projectId}`),
+        ),
+      ),
+    );
   const wake = qb
     .select({ id: taskEffects.id })
     .from(taskEffects)
@@ -422,6 +444,7 @@ function workerDreamPendingSql(owner: GateOwner): SQL<boolean> {
         inArray(taskEffects.state, [...DREAM_WAKE_ACTIVE_STATES]),
         sql`${taskEffects.target} IS DISTINCT FROM (${owner.coordinatorAgentId})::text`,
         sql`${taskEffects.payload}->'dreamWake'->>'mode' IS DISTINCT FROM 'fork_source'`,
+        notExists(awaitingUser),
       ),
     );
   return sql<boolean>`(exists (${marked}) OR exists (${wake}))`;
