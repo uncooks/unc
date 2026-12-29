@@ -451,8 +451,7 @@ describe("GitLab bot coverage source", () => {
       healthError: GITLAB_BOT_TOKEN_INVALID,
       grants: [],
     });
-    const target = await pointAt("team/app");
-    expect(await outcome(target)).not.toMatchObject({ kind: "gitlab_bot" });
+    expect(await outcome()).toMatchObject({ ready: false, kind: null });
     expect(repoUrlHost("https://GitLab.Example/team/app")).toBe(HOST);
     expect(repoUrlHost("git@gitlab.example:team/app")).toBeNull();
   });
@@ -923,7 +922,7 @@ describe("remote signed-commit readiness", () => {
       },
       { ready: true, branchRules: "unchecked", warnings: [] },
     ]);
-    await expect(assertSelectedSigningRule(db, first, "main")).resolves.toBeUndefined();
+    await expect(observeDefaultSigningRule(db, first)).resolves.toBeNull();
     expect((await remoteConnections(db, [first]))[0]?.warnings[0]?.message).toContain(
       "Couldn't read branch rules for main",
     );
