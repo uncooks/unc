@@ -499,20 +499,6 @@ export function listBranchCommitsCommand(
   return { type: "ListBranchCommits", ...input };
 }
 
-export function prepareRepoCommand(
-  repoUrl: string,
-  credential: ResolvedGitCredential,
-  verifiedOwner: VerifiedRepositoryOwner,
-): Extract<RuntimeCommandBody, { type: "PrepareRepo" }> {
-  return {
-    type: "PrepareRepo",
-    repoUrl,
-    verifiedOwner,
-    gitToken: credential.envelope,
-    authScheme: credential.authScheme,
-  };
-}
-
 export function fetchRepoCommand(
   agentId: string,
   repository: VerifiedGitRepository,

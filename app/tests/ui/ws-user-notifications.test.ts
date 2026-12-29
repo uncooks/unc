@@ -1,5 +1,6 @@
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
 import { removalPending } from "@/server/engine/agent-data-removal";
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { eq } from "drizzle-orm";
 import { drainRetentionJobs } from "../helpers/drain-due-job";
 import { once } from "node:events";
@@ -9,7 +10,8 @@ import { describe, expect, it } from "vitest";
 import { accounts, agents, members, tasks, taskStates } from "@/server/db/schema";
 import { getAuth } from "@/server/auth/auth";
 import { resolvePublicOrigin } from "@/server/lib/public-origin";
-import { parseUserSignalJson, type UserSignal } from "@/lib/user-event-wire";
+import { type UserSignal } from "@/lib/user-event-wire";
+import { parseUserSignalJson } from "../helpers/user-signals";
 import { publishNotificationSnapshots } from "@/server/notifications/notifications";
 import { publishUserSignal } from "@/server/ui/user-hub";
 import { createTRPCContext } from "@/server/trpc/context";
@@ -248,7 +250,7 @@ describe("notification snapshots over /ws/user", () => {
         const caller = appRouter.createCaller(ctx);
         if (removal === "ack") await caller.notifications.ackById({ notificationId: n.id });
         else if (removal === "project deletion")
-          await createRepositoryDeletion(db).remove({
+          await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
             target: { kind: "project", accountId: f.accountId, projectId: f.projectId },
             actorUserId: f.userId,
             forceAbandonSlackCanvases: false,

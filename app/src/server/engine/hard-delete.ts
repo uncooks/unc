@@ -402,8 +402,3 @@ export async function markAccountHardDeletionStarted(tx: Tx, accountId: string):
     })
     .where(eq(accounts.id, accountId));
 }
-
-/** Standalone logical starter: no Canvas/provider/project wait while holding the exclusive account. */
-export async function startAccountHardDeletion(db: AppDb, accountId: string): Promise<void> {
-  await db.transaction((tx) => markAccountHardDeletionStarted(tx, accountId));
-}

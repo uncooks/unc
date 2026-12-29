@@ -1,7 +1,7 @@
 /**
  * Provider CI status mapped onto the check handler payloads in
- * `integrations/forge/artifact-state.ts`. The webhook route and the reconciliation read
- * (`GitProvider.getPullRequestChecks`) both build their payloads here, so a
+ * `integrations/forge/artifact-state.ts`. Webhook intake and reconciliation
+ * both build their payloads here, so a
  * late webhook and a reconciliation pass for the same pipeline carry the same
  * names and failed job ids. The handlers' refData CAS and the GitLab
  * `ci-settle:<checkIdentity>` event dedupe rely on that to settle and nudge once.
@@ -287,16 +287,4 @@ function gitHubCheckRunGateSettlement(run: GitHubCheckRunStatus, name: string): 
     return { kind: "completed", succeeded: [name], failed: [], failedJobs: [], cleared: [] };
   }
   return { kind: "cleared", cleared: [name] };
-}
-
-/** Every check name a settlement records or clears. */
-export function ciSettlementCheckNames(settlement: CiSettlement): string[] {
-  switch (settlement.kind) {
-    case "running":
-      return settlement.running;
-    case "cleared":
-      return settlement.cleared;
-    case "completed":
-      return [...settlement.succeeded, ...settlement.failed, ...settlement.cleared];
-  }
 }

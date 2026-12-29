@@ -1,4 +1,5 @@
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { acceptAndMergeResult } from "@/server/engine/results/member-merge";
 import { acceptResultAsMember } from "@/server/engine/results/member-decision";
 import { startProjectHardDeletion } from "@/server/engine/hard-delete";
@@ -543,7 +544,7 @@ describe("provider Result document application service", () => {
       expect(await loadReview()).toMatchObject({ state: "pending" });
       expect(await repairEvents()).toEqual([]);
 
-      await createRepositoryDeletion(db).remove({
+      await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
         target: { kind: "project", accountId: parent.accountId, projectId: parent.projectId },
         actorUserId: parent.userId,
         forceAbandonSlackCanvases: false,

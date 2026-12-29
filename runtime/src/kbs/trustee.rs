@@ -318,7 +318,7 @@ mod tests {
             ("next", slot("new", 2)),
         ]);
         let keys = indexed_keys(&mut reader, "account").await.unwrap();
-        assert_eq!(keys.len(), 2);
+        assert_eq!(keys.iter().count(), 2);
         assert_eq!(keys.get("old").unwrap().status, KeyStatus::Retiring);
         assert_eq!(keys.get("new").unwrap().status, KeyStatus::Active);
         assert_eq!(keys.sealing_context("old").unwrap().active_kid, "new");
@@ -377,7 +377,14 @@ mod tests {
                 ("current", slot("old", 1)),
                 ("next", slot("new", 2)),
             ]);
-            assert_eq!(indexed_keys(&mut reader, "account").await.unwrap().len(), 2);
+            assert_eq!(
+                indexed_keys(&mut reader, "account")
+                    .await
+                    .unwrap()
+                    .iter()
+                    .count(),
+                2
+            );
             assert_eq!(reader.1, 5);
             let mut reader = resources(
                 (0..3)

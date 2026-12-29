@@ -21,8 +21,8 @@ use futures_util::FutureExt;
 use tokio::sync::{broadcast, watch};
 
 use unc_runtime::adapter::{
-    Adapter, AdapterCapabilities, ComposerState, DialogHandler, InterruptMethod, PromptPattern,
-    ScreenParser, StopMethod,
+    Adapter, AdapterCapabilities, ComposerState, DialogHandler, InterruptMethod, ScreenParser,
+    StopMethod,
 };
 use unc_runtime::engine::agent_supervisor::StallPolicy;
 use unc_runtime::engine::process_tree::{children_with_cmdline, has_child_with_cmdline};
@@ -127,9 +127,6 @@ impl ScreenParser for QuotaScreenParser {
     fn composer_state(&self, screen: &vt100::Screen) -> ComposerState {
         StartupTestScreenParser.composer_state(screen)
     }
-    fn clean_content_lines(&self, content: &str) -> Vec<String> {
-        StartupTestScreenParser.clean_content_lines(content)
-    }
     fn detect_background_tasks(&self, screen: &str) -> bool {
         screen.contains("to manage")
     }
@@ -157,9 +154,6 @@ impl Adapter for MarkedAdapter {
         session_id: Option<&str>,
     ) -> (String, Vec<String>) {
         self.inner.build_command(config, scratch_dir, session_id)
-    }
-    fn prompt_patterns(&self) -> Vec<PromptPattern> {
-        self.inner.prompt_patterns()
     }
     fn format_input(&self, text: &str) -> String {
         self.inner.format_input(text)

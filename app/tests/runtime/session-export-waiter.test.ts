@@ -1,12 +1,10 @@
-import { createDevServerWaiter } from "@/server/runtime/dev-server-waiter";
-import { pollRuntimeCompletion } from "@/server/runtime/completion-hints";
+import { createCompletionHints, pollRuntimeCompletion } from "@/server/runtime/completion-hints";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createSessionExportWaiter,
   SESSION_EXPORT_TIMEOUT_MS,
 } from "@/server/runtime/session-export-waiter";
 import {
-  createForkContextWaiter,
   completeForkContext,
   rejectForkContextsForRuntime,
   waitForForkContext,
@@ -62,8 +60,8 @@ describe("durable fork capture", () => {
     "observes remote %s after an empty lookup without a local hint",
     async (outcome) => {
       const { db, pglite } = await createTestDatabase();
-      const a = createForkContextWaiter(),
-        b = createForkContextWaiter();
+      const a = createCompletionHints(),
+        b = createCompletionHints();
       try {
         const task = await scaffoldTask(db, { taskNumber: 995, withWorker: false });
         const runtime = await createTestRuntime(db, {
@@ -144,7 +142,7 @@ describe("durable fork capture", () => {
 
   it("rejects stale execution outcomes and retains superseded completion", async () => {
     const { db, pglite } = await createTestDatabase();
-    const hints = createForkContextWaiter();
+    const hints = createCompletionHints();
     try {
       const task = await scaffoldTask(db, { taskNumber: 996, withWorker: false });
       const runtime = await createTestRuntime(db, {
@@ -203,7 +201,7 @@ describe("durable fork capture", () => {
 
 it("uses the absolute deadline after its local hint settles", async () => {
   const now = vi.spyOn(Date, "now").mockReturnValue(1000);
-  const a = createDevServerWaiter();
+  const a = createCompletionHints();
   const hint = a.register("exact-boundary", 1000);
   const read = vi.fn(() => Promise.resolve(null));
   let settled = false;

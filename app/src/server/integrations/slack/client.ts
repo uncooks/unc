@@ -4,7 +4,6 @@ import {
   SLACK_CLIENT_DEFAULT_MAX_RETRIES,
   SLACK_CLIENT_MAX_RETRY_AFTER_MS,
 } from "./client-policy";
-export { SLACK_CLIENT_DEFAULT_MAX_RETRIES, SLACK_CLIENT_MAX_RETRY_AFTER_MS } from "./client-policy";
 import type { ProviderAttemptOptions } from "../provider-registry";
 import type { OutboxRow } from "../routing/registry";
 import { sanitizeEffectDiagnostic } from "@/server/task-state/effects/sanitize";
@@ -1431,17 +1430,6 @@ const UNFURL_NOTHING_TO_DO_CODES = new Set([
   "cannot_prompt",
   "cannot_find_service",
 ]);
-
-/**
- * Does this `chat.unfurl` error mean "there is nothing left to decorate"?
- *
- * Exported so the test fake normalizes identically. A fake that threw where
- * production returns `{ unfurled: false }` would prove a caller handles a
- * failure mode Slack never produces here.
- */
-export function isSlackUnfurlNothingToDoCode(code: string): boolean {
-  return UNFURL_NOTHING_TO_DO_CODES.has(code);
-}
 
 export function createSlackClient(options: SlackClientOptions): SlackClient {
   const fetchImpl = options.fetchImpl ?? fetch;

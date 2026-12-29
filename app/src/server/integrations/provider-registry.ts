@@ -145,7 +145,7 @@ export interface ProviderAdapter {
 }
 
 export class ProviderRegistryError extends Error {
-  constructor(readonly code: "unknown_provider" | "unsupported_capability" | "unknown_item") {
+  constructor(readonly code: "unknown_provider" | "unsupported_capability") {
     super(code);
     this.name = "ProviderRegistryError";
   }
@@ -183,13 +183,6 @@ export class ProviderRegistry {
       throw new ProviderRegistryError("unsupported_capability");
     }
     return adapter;
-  }
-
-  resultItem(provider: IntegrationProvider, itemType: string): ProviderResultItemRegistration {
-    const adapter = this.require(provider, "result_item_registration");
-    const item = adapter.resultItems.get(itemType);
-    if (!item) throw new ProviderRegistryError("unknown_item");
-    return item;
   }
 }
 
@@ -247,8 +240,9 @@ export const slackProviderAdapter: ProviderAdapter = {
   resultItems: slackItems,
   readDocument: (input, attempt) =>
     slackCanvasProviderAdapter.readDocument(input.scope, input.entity, attempt),
-  reconcileDocument: slackCanvasProviderAdapter.reconcileDocument,
-  mutateDocument: slackCanvasProviderAdapter.mutateDocument,
+  reconcileDocument: (input, attempt) =>
+    slackCanvasProviderAdapter.reconcileDocument(input, attempt),
+  mutateDocument: (input, attempt) => slackCanvasProviderAdapter.mutateDocument(input, attempt),
   parseConversationRef(ref, installation) {
     const parts = ref.externalId.split(":");
     if (parts.length !== 4 || parts[0] !== "slack") return null;
@@ -275,24 +269,3 @@ export const mcpProviderAdapter: ProviderAdapter = {
 };
 
 export const providerRegistry = new ProviderRegistry([slackProviderAdapter, mcpProviderAdapter]);
-
-export function issueProviderResultRef(
-  input: Readonly<{
-    provider: IntegrationProvider;
-    accountIntegrationId: string;
-    itemType: string;
-    sourceId: string;
-  }>,
-  registry: ProviderRegistry = providerRegistry,
-): Readonly<{
-  ref: string;
-  registeredType: ResultItemType;
-  role: ProviderResultRole;
-}> {
-  const item = registry.resultItem(input.provider, input.itemType);
-  const payload = Buffer.from(
-    JSON.stringify([input.provider, input.accountIntegrationId, input.itemType, input.sourceId]),
-    "utf8",
-  ).toString("base64url");
-  return { ref: `result_ref_${payload}`, ...item };
-}

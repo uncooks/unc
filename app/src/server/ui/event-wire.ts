@@ -27,8 +27,6 @@ import { events } from "@/server/db/schema";
 import type { HistoricalRuntimeSignal } from "@/server/runtime/protocol";
 import { notInArray, type SQL } from "drizzle-orm";
 
-export * from "@/lib/ui-event-wire";
-
 // Exhaustive over `InternalDocumentEventPayload` in both directions, like
 // `controlEventTypes` below: a new internal document fact fails to compile
 // until it is listed here, so every replay query that filters on this list

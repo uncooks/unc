@@ -36,12 +36,11 @@ import {
   taskStateCompactLabel,
   taskStateHollow,
   taskStateMark,
-  taskStateRevisionLine,
   taskActivityFromFacts,
 } from "@/lib/task-state/presentation";
 import { taskPresentationStateFromEntity } from "@/lib/task-state/presentation-dto";
 import { statusMarkEnum } from "@/lib/status-tone";
-import { checkTaskStateInvariants } from "@/lib/task-state/invariants";
+import { taskStateSchema } from "@/lib/task-state/state";
 import type { TaskState } from "@/lib/task-state/state";
 import type { TaskEntity } from "@/lib/task-state/entity";
 import { taskEntityPreset, type TaskEntityPreset } from "../../helpers/task-entity";
@@ -743,121 +742,6 @@ describe("taskStateBadges ordering", () => {
   });
 });
 
-describe("taskStateRevisionLine", () => {
-  it.each([
-    ["no refs", baseState({ revision: 9 }), "revision 9"],
-    [
-      "the deliverable review owner wins — it is the row an action would act on",
-      assessState({
-        revision: 47,
-        deliverableReviewOwner: { kind: "pr_artifact", id: "pr-123" },
-      }),
-      "revision 47 · pr-123",
-    ],
-    [
-      "a code_validation review owner reads like any other validation ref",
-      assessState({
-        revision: 47,
-        deliverableReviewOwner: { kind: "code_validation", id: "12" },
-      }),
-      "revision 47 · validation #12",
-    ],
-    [
-      "the current plan is never a ref — it outlives planning and names no live owner",
-      executeState({ revision: 18, currentPlanId: "42" }),
-      "revision 18",
-    ],
-    [
-      "validation next",
-      executeState({ revision: 47, activeResultValidationRoundId: "12" }),
-      "revision 47 · validation #12",
-    ],
-    [
-      "plan validation counts as a validation ref",
-      executeState({ revision: 3, activePlanValidationRoundId: "5" }),
-      "revision 3 · validation #5",
-    ],
-    [
-      "question next",
-      executeState({ revision: 31, pendingUserQuestionIds: ["7"] }),
-      "revision 31 · question #7",
-    ],
-    [
-      "effect last",
-      executeState({ revision: 22, pendingRuntimeInputEffectIds: [EFFECT_ULID] }),
-      `revision 22 · event ${EFFECT_ULID}`,
-    ],
-  ] as const)("%s", (_name, state: TaskState, expected) => {
-    expect(taskStateRevisionLine(state)).toBe(expected);
-  });
-
-  it("shows only the most specific ref when several are present", () => {
-    expect(
-      taskStateRevisionLine(
-        executeState({
-          revision: 5,
-          currentPlanId: "1",
-          activePlanValidationRoundId: "2",
-          pendingUserQuestionIds: ["3"],
-          pendingRuntimeInputEffectIds: ["4"],
-        }),
-      ),
-    ).toBe("revision 5 · validation #2");
-  });
-
-  it("a closed task names nothing — every ref is a live owner, and it has none", () => {
-    // The regression this guards: `currentPlanId` is never cleared, so while it
-    // ranked as a ref every finished task advertised a 64-character plan id
-    // naming a row no action could act on.
-    expect(
-      taskStateRevisionLine(
-        closedState({ revision: 81, currentPlanId: "plan_c5972bae310a4d0f6bb0d39a98e423bd44" }),
-      ),
-    ).toBe("revision 81");
-  });
-
-  it("a task under review shows the REVIEW target, not the plan it was built from", () => {
-    // The line must name the row the offered action targets. `currentPlanId`
-    // stays set long after planning ends, so ranking it first would show a less
-    // specific ref than the decision the user is being asked to make — and a
-    // different row from the one `accept_deliverable` is bound to.
-    expect(
-      taskStateRevisionLine(
-        assessState({
-          revision: 47,
-          currentPlanId: "1",
-          activePlanValidationRoundId: "2",
-          activeResultValidationRoundId: "3",
-          deliverableReviewOwner: { kind: "pr_artifact", id: "pr-123" },
-          pendingUserQuestionIds: ["4"],
-          pendingRuntimeInputEffectIds: ["5"],
-        }),
-      ),
-    ).toBe("revision 47 · pr-123");
-  });
-
-  it("the line never shows the running code validation in place of the reviewed artifact", () => {
-    // The presentation half of the wrong-arm defect: a live `activeResultValidationRoundId`
-    // beside a `pr_artifact` review owner must not make the line name the
-    // validation, or the user would read one row and act on another.
-    const line = taskStateRevisionLine(
-      assessState({
-        revision: 47,
-        activeResultValidationRoundId: "val-code-1",
-        deliverableReviewOwner: { kind: "pr_artifact", id: "pr-123" },
-      }),
-    );
-    expect(line).toBe("revision 47 · pr-123");
-    expect(line).not.toContain("val-code-1");
-  });
-
-  it("picks the lowest id when several questions are open (canonical order)", () => {
-    expect(
-      taskStateRevisionLine(executeState({ revision: 5, pendingUserQuestionIds: ["q1", "q2"] })),
-    ).toBe("revision 5 · question #q1");
-  });
-});
-
 // ---------------------------------------------------------------------------
 // The five mockup cases
 // ---------------------------------------------------------------------------
@@ -868,7 +752,7 @@ describe("mockup cases", () => {
   // over a PENDING plan. `approved_release_pending` asserts the opposite — that
   // the decision has already been made — and the two cannot hold at once, so the
   // approved shape gets its own case below.
-  it("Plan approval — amber-ping, [Plan approval, Idle, Awaiting approval, Queued], revision 18", () => {
+  it("Plan approval — amber-ping, [Plan approval, Idle, Awaiting approval, Queued]", () => {
     const state = planApprovalState();
     expect(taskStateMark(state)).toBe("amber-ping");
     expect(taskStateBadges(state, {}).map((b) => b.label)).toEqual([
@@ -876,10 +760,7 @@ describe("mockup cases", () => {
       "Idle",
       "Awaiting approval",
     ]);
-    // The plan the gate names is in the badge row ("Awaiting approval"), not in
-    // the ref — the ref is reserved for live owners an action targets.
-    expect(taskStateRevisionLine(state)).toBe("revision 18");
-    expect(checkTaskStateInvariants(state)).toEqual([]);
+    expect(taskStateSchema.safeParse(state).success).toBe(true);
   });
 
   // An approved plan waiting on a queue slot is the textbook "almost starting":
@@ -891,11 +772,10 @@ describe("mockup cases", () => {
       "Idle",
       "Approved, ready to release",
     ]);
-    expect(taskStateRevisionLine(state)).toBe("revision 18");
-    expect(checkTaskStateInvariants(state)).toEqual([]);
+    expect(taskStateSchema.safeParse(state).success).toBe(true);
   });
 
-  it("Ask user — amber-ping, [Question for you, Working], revision 31 · question #7", () => {
+  it("Ask user — amber-ping, [Question for you, Working]", () => {
     const state = executeState({
       revision: 31,
       attention: ["user_question"],
@@ -906,10 +786,9 @@ describe("mockup cases", () => {
     // nothing is lost by the dot reporting the thing that needs a human.
     expect(taskStateMark(state)).toBe("amber-ping");
     expect(taskStateBadges(state).map((b) => b.label)).toEqual(["Question for you", "Working"]);
-    expect(taskStateRevisionLine(state)).toBe("revision 31 · question #7");
   });
 
-  it("Review + dream — violet, [Review Result, Dreaming, Result], revision 47 · validation #12", () => {
+  it("Review + dream — violet, [Review Result, Dreaming, Result]", () => {
     const state = assessState({
       revision: 47,
       assessMode: "deliverable",
@@ -928,10 +807,9 @@ describe("mockup cases", () => {
       "Dreaming",
       "Result",
     ]);
-    expect(taskStateRevisionLine(state)).toBe("revision 47 · validation #12");
   });
 
-  it("the same card under PR-artifact review names the artifact instead", () => {
+  it("PR-artifact review and dreaming show the same dot and badges", () => {
     // The mockup shows only the code-validation arm; the artifact arm renders
     // the same card with the other half of the polymorphic owner.
     const state = assessState({
@@ -947,17 +825,15 @@ describe("mockup cases", () => {
       "Dreaming",
       "Result",
     ]);
-    expect(taskStateRevisionLine(state)).toBe("revision 47 · pr-123");
   });
 
-  it("Dormant chat — pale green, [Inactive, Dormant], revision 9", () => {
+  it("Dormant chat — pale green, [Inactive, Dormant]", () => {
     const state = assessState({ revision: 9, cycle: 3, assessMode: "dormant", mode: [] });
     expect(taskStateMark(state)).toBe("green-pale");
     expect(taskStateBadges(state).map((b) => b.label)).toEqual(["Inactive", "Dormant"]);
-    expect(taskStateRevisionLine(state)).toBe("revision 9");
   });
 
-  it("Failure — red, [Recovery needed, Inactive, Runtime error], revision 22 · event 01J…", () => {
+  it("Failure — red, [Recovery needed, Inactive, Runtime error]", () => {
     const state = closedState({
       revision: 22,
       cycle: 2,
@@ -977,7 +853,6 @@ describe("mockup cases", () => {
       "Inactive",
       "Runtime error",
     ]);
-    expect(taskStateRevisionLine(state)).toBe(`revision 22 · event ${EFFECT_ULID}`);
     expect(EFFECT_ULID.startsWith("01J")).toBe(true);
   });
 });

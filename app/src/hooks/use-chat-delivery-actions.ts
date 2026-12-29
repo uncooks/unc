@@ -3,7 +3,7 @@
 import { useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
 import { trpc } from "@/components/providers";
-import { useCommandOutbox, useCommandQueueScope } from "@/components/command-outbox-provider";
+import { useCommandOutbox } from "@/components/command-outbox-provider";
 import { browserCommandRequestHash } from "@/lib/browser-command";
 import type { ChatRetryKind } from "@/lib/chat-retry-overlay";
 
@@ -19,7 +19,6 @@ export function useChatDeliveryActions({
   enabled?: boolean;
 }) {
   const outbox = useCommandOutbox();
-  const queueKey = useCommandQueueScope();
   const [persisting, setPersisting] = useState(false);
   const persistingRef = useRef(false);
   const cancel = trpc.task.cancelPendingChatInput.useMutation({
@@ -47,7 +46,6 @@ export function useChatDeliveryActions({
       void outbox
         .enqueue({
           commandId,
-          queueKey,
           payload,
           requestHash: browserCommandRequestHash(payload),
           kind,
@@ -65,7 +63,7 @@ export function useChatDeliveryActions({
           setPersisting(false);
         });
     },
-    [enabled, projectId, taskId, ownerRef, outbox, queueKey],
+    [enabled, projectId, taskId, ownerRef, outbox],
   );
   return {
     onCancel,

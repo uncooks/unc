@@ -1,5 +1,6 @@
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
 import { fixtureCodePin } from "../helpers/fixtures";
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { mcpAskChild } from "@/server/engine/ask-child";
 import {
   expectCollabCitedGrantSurvives,
@@ -703,7 +704,7 @@ it("binds reused project references to live identities without reviving historic
       return rows;
     };
     const historical = await record(f.devTask.taskId, f.target.projectId, "historical");
-    await createRepositoryDeletion(db).remove({
+    await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
       target: { kind: "project", accountId: f.source.accountId, projectId: f.target.projectId },
       actorUserId: f.source.userId,
       forceAbandonSlackCanvases: false,
@@ -902,7 +903,7 @@ it("authorizes generic journal argument/result references, multiple targets and 
     );
     if (!unrelated.row) throw new Error("journal missing");
     expect(await projectHandoffEvents(db, [unrelated.row], viewerId)).toEqual([unrelated.row]);
-    await createRepositoryDeletion(db).remove({
+    await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
       target: { kind: "project", accountId: f.source.accountId, projectId: f.target.projectId },
       actorUserId: f.source.userId,
       forceAbandonSlackCanvases: false,
@@ -983,7 +984,7 @@ describe("provider-neutral coordinator handoff return", () => {
               .createCaller(browserContext(db, adminId))
               .remove({ accountId: f.source.accountId, memberId: membership.id });
           } else
-            await createRepositoryDeletion(db).remove({
+            await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
               target: {
                 kind: "project",
                 accountId: f.source.accountId,
@@ -1440,7 +1441,7 @@ describe("provider-neutral coordinator handoff return", () => {
         await materializeHandoffNotices(db, f.handoff.id);
         if (enqueued) await dispatchHandoffReturn(db, f.handoff.id);
         if (deletion === "project") {
-          await createRepositoryDeletion(db).remove({
+          await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
             target: {
               kind: "project",
               accountId: f.source.accountId,
@@ -1969,7 +1970,7 @@ it.each(
       }
       const before = await projectHandoffEvents(db, rows, viewerId);
       expect(before).toEqual(rows);
-      await createRepositoryDeletion(db).remove({
+      await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
         target: { kind: "project", accountId: f.source.accountId, projectId: f.target.projectId },
         actorUserId: f.source.userId,
         forceAbandonSlackCanvases: false,
@@ -2023,7 +2024,7 @@ it("retained ordinary journals do not inherit unrelated same-number handoff deni
     );
     if (!entry.row) throw new Error("missing row");
     expect(await projectHandoffEvents(db, [entry.row], f.source.userId)).toEqual([entry.row]);
-    await createRepositoryDeletion(db).remove({
+    await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
       target: { kind: "project", accountId: f.source.accountId, projectId: f.target.projectId },
       actorUserId: f.source.userId,
       forceAbandonSlackCanvases: false,
@@ -2302,7 +2303,7 @@ it("records target label history atomically through project writes", async () =>
           isNull(agents.pid),
         ),
       );
-    const deletion = await createRepositoryDeletion(db).remove({
+    const deletion = await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
       target: { kind: "project", accountId: f.source.accountId, projectId: f.target.projectId },
       actorUserId: f.source.userId,
       forceAbandonSlackCanvases: false,
@@ -2754,7 +2755,7 @@ describe("linked child admission authority", () => {
           payload: "private deleted child content",
         });
         if (deletion === "project")
-          await createRepositoryDeletion(db).remove({
+          await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
             target: {
               kind: "project",
               accountId: f.parent.accountId,
@@ -2825,7 +2826,7 @@ describe("linked child admission authority", () => {
         },
       ]);
 
-      await createRepositoryDeletion(db).remove({
+      await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
         target: { kind: "project", accountId: parent.accountId, projectId: parent.projectId },
         actorUserId: parent.userId,
         forceAbandonSlackCanvases: false,
@@ -2853,7 +2854,7 @@ describe("linked child admission authority", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const seeded = await seedCollabCitedChildGrant(db);
-      await createRepositoryDeletion(db).remove({
+      await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
         target: {
           kind: "project",
           accountId: seeded.parent.accountId,

@@ -92,7 +92,6 @@ impl Harness {
                 url: url::Url::parse(&format!("ws://127.0.0.1:{port}/ws/runtime")).unwrap(),
                 runtime_id: RUNTIME_ID.into(),
                 api_key: "test-api-key".into(),
-                attestation_mode: Default::default(),
                 kbs_url: None,
                 version: "test".into(),
                 adapter_catalog: Arc::new(AdapterCatalog::empty()),

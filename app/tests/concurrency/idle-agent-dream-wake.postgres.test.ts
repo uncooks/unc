@@ -6,7 +6,7 @@ import { dreamWakeBlocksDelivery } from "@/server/engine/dream-wake";
 import { admitRuntimeSlots, lockRuntimeCapacity } from "@/server/task-state/runtime-capacity";
 import { forkSpawnAttempts, runtimes } from "@/server/db/schema";
 import { updateTaskPolicy } from "../helpers/fixtures";
-import { drainTaskQuiescenceJobs } from "@/server/engine/task-quiescence-job";
+import { runQuiescenceForTask } from "../helpers/quiescence-job";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { settleEffectOwnerMutation } from "@/server/task-state/effects/settlement";
 import type { TaskEffectRow } from "@/server/task-state/effects/claim";
@@ -1153,7 +1153,7 @@ describePostgres("settlement notice reaches a resting coordinator before its rev
         [s.taskId],
       ),
     ).toHaveLength(1);
-    await drainTaskQuiescenceJobs(db, { taskId: s.taskId });
+    await runQuiescenceForTask(db, { taskId: s.taskId });
     const wakes = (await readDreamWakeOwners(db, s.taskId)).map(dreamWakeDemandFromEffect);
     expect(wakes).toMatchObject([{ mode: "coordinator_review", agentId: s.coordinator.id }]);
 
@@ -1169,7 +1169,7 @@ describePostgres("settlement notice reaches a resting coordinator before its rev
     ).toHaveLength(1);
     await reportDreamSpawned(db, s.coordinator.id);
     await coordinatorSignal(s.coordinator.id, { state: { newState: "idle" } });
-    await drainTaskQuiescenceJobs(db, { taskId: s.taskId });
+    await runQuiescenceForTask(db, { taskId: s.taskId });
 
     const pending = await env.readCommitted<{
       notification_id: string;
@@ -1204,7 +1204,7 @@ describePostgres("settlement notice reaches a resting coordinator before its rev
       startedDeliveryId: notice?.delivery_attempt_id,
     });
     await coordinatorSignal(s.coordinator.id, { state: { newState: "idle" } });
-    await drainTaskQuiescenceJobs(db, { taskId: s.taskId });
+    await runQuiescenceForTask(db, { taskId: s.taskId });
     expect((await dreamAgent(db, s.coordinator.id)).dreamingRequestedAt).not.toBeNull();
     expect(
       await env.readCommitted(

@@ -4,10 +4,7 @@ import {
   runClaimedGitPushDeadline,
   settleGitPush,
 } from "@/server/engine/git-push-requests";
-import {
-  createRepositoryDeletion,
-  repositoryDeletionOwner,
-} from "@/server/engine/repository-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { createRemoteDeletion } from "@/server/engine/remote-deletion";
 import {
   applyTaskRefAttachmentsInTransaction,
@@ -1033,7 +1030,7 @@ describePostgres("task-owned retention concurrency", () => {
         await linkedExecutionFixture(closed);
       await writeLink(seed);
       const before = await other();
-      const deletion = createRepositoryDeletion(seed.db);
+      const deletion = createRemoteDeletion(seed.db, repositoryDeletionOwner(seed.db));
       const removal = () =>
         seed.db.select().from(agentDataRemovals).where(eq(agentDataRemovals.agentId, id));
 
@@ -1164,14 +1161,16 @@ describePostgres("task-owned retention concurrency", () => {
         forceAbandonSlackCanvases: false,
         forceAbandonSlackTokens: false,
       };
-      expect(await createRepositoryDeletion(seed.db).remove(input)).toMatchObject({
+      expect(
+        await createRemoteDeletion(seed.db, repositoryDeletionOwner(seed.db)).remove(input),
+      ).toMatchObject({
         status: "deleting",
       });
       expect(
         await env.readCommitted("select id from git_push_requests where id='late'"),
       ).toHaveLength(1);
       await settle();
-      const restarted = createRepositoryDeletion(seed.db).job;
+      const restarted = createRemoteDeletion(seed.db, repositoryDeletionOwner(seed.db)).job;
       await seed.query(
         "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
       );
@@ -3438,7 +3437,7 @@ describePostgres("task-owned retention concurrency", () => {
       expect(await seed.db.$count(tasks, eq(tasks.id, task.taskId))).toBe(0);
     }
     expect(
-      await createRepositoryDeletion(deleter.db).remove({
+      await createRemoteDeletion(deleter.db, repositoryDeletionOwner(deleter.db)).remove({
         target: { kind: "project", accountId: task.accountId, projectId: task.projectId },
         actorUserId: task.userId,
         forceAbandonSlackCanvases: false,

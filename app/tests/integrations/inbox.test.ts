@@ -1,3 +1,8 @@
+import {
+  DEFAULT_DECISION_GROUP_POLICY,
+  runMailboxJobPass,
+  seedLegacyDecisionActivation,
+} from "../helpers/routing-fixtures";
 import { FOLLOWUP_REMOVAL_WAIT_CODE } from "@/server/engine/agent-data-removal-state";
 import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
@@ -6,10 +11,7 @@ import { confirmTestAgentDataRemoval } from "../helpers/runtime-fixtures";
 import { barrier } from "../helpers/postgres";
 import { TickWatchdogExpiredError } from "@/server/lib/tick-watchdog";
 import { createDecisionGroupJob } from "@/server/integrations/routing/decision-groups";
-import {
-  DEFAULT_DECISION_GROUP_POLICY,
-  initialDecisionGroup,
-} from "@/server/integrations/routing/decision-group-state";
+import { initialDecisionGroup } from "@/server/integrations/routing/decision-group-state";
 import { mockFixtureGitProbe } from "../helpers/verified-git-execution";
 import * as dueWorkPoke from "@/server/scheduler/due-work-poke";
 import { fixtureCredentials, insertFixtureCredential } from "../helpers/fixture-authority";
@@ -32,7 +34,6 @@ import {
   InMemorySpanExporter,
   SimpleSpanProcessor,
 } from "@opentelemetry/sdk-trace-base";
-import { withSpan } from "@/server/tracing";
 import { INTERNAL_SERVER_ERROR_MESSAGE } from "@/server/public-error";
 import * as pendingInputWriter from "@/server/engine/pending-input-insert";
 import * as routingEligibility from "@/server/integrations/routing/eligibility";
@@ -43,7 +44,6 @@ import { resolveRoutingSourceAuthorization } from "@/server/integrations/routing
 import {
   armTaskInputMailbox,
   createIntegrationMailboxJob,
-  drainTaskInputMailbox,
   insertIntegrationInput,
 } from "@/server/integrations/routing/mailbox";
 import { pruneRoutingMetadata } from "@/server/integrations/routing/retention";
@@ -137,7 +137,7 @@ import {
   markRuntimeUnready,
   registerStubRuntimeSocket,
 } from "@/server/runtime/connection";
-import { HOST_RUNTIME_CAPABILITIES } from "@/server/runtime/protocol";
+import { HOST_RUNTIME_CAPABILITIES } from "../helpers/runtime-capabilities";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import {
   admitPreparedInboxOccurrence,
@@ -1886,15 +1886,13 @@ describe("registered channel destinations", () => {
     incoming.payload = { choiceTaskId: s.taskId };
     const waiting = await admitAndProcessNow(incoming);
     expect(waiting.decision).toBe("awaiting_decision");
-    const row = await delivery(waiting.deliveryId);
-    const { resolveAwaitingDecision } = await import("@/server/integrations/routing/decisions");
-    await resolveAwaitingDecision(
+    const activated = await seedLegacyDecisionActivation(
+      db,
       waiting.deliveryId ?? "",
-      row?.decisionGeneration ?? 0,
       { taskId: s.taskId },
       incoming.envelope.actor,
-      db,
     );
+    for (const id of activated) await processIntegrationDelivery(db, id);
     expect(await delivery(waiting.deliveryId)).toMatchObject({
       decision: "ignored",
       reason: "context_only",
@@ -2037,97 +2035,84 @@ describe("integration mailbox and payload retention", () => {
   }
 
   it.each([
-    { table: "pending_agent_inputs", column: "payload", direct: false },
-    { table: "events", column: "payload::text", direct: false },
-    { table: "pending_agent_inputs", column: "payload", direct: true },
-    { table: "events", column: "payload::text", direct: true },
-  ])(
-    "contains $table write failures at the mailbox boundary, direct=$direct",
-    async ({ table, column, direct }) => {
-      const sentinel = "CONFIDENTIAL_WEBHOOK_DATA";
-      await queueInput(occurrence(), s.taskId, sentinel);
-      await startMailbox();
-      await db.execute(
-        sql.raw(
-          `ALTER TABLE ${table} ADD CONSTRAINT mailbox_payload_failure CHECK (position('${sentinel}' in ${column}) = 0)`,
-        ),
-      );
-      const original = pendingInputWriter.insertPendingAgentInput;
-      let writeError: Error | undefined;
-      const writer = vi
-        .spyOn(pendingInputWriter, "insertPendingAgentInput")
-        .mockImplementation(async (...args) => {
-          try {
-            return await original(...args);
-          } catch (error) {
-            if (error instanceof Error) writeError = error;
-            throw error;
-          }
-        });
-      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
-      const errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
-      exporter.reset();
-      try {
-        let surfaced: Error | undefined;
-        if (direct) {
-          try {
-            await withSpan("test.mailbox.direct", {}, () => drainTaskInputMailbox(s.taskId, db));
-          } catch (error) {
-            if (error instanceof Error) surfaced = error;
-          }
-        } else {
-          const job = createIntegrationMailboxJob(db);
-          const [entry] = await job.claim(db, { limit: 1 });
-          if (!entry) throw new Error("missing mailbox claim");
-          const outcome = await routingScheduler.executeDueWorkItem(job, entry, (error) => {
-            surfaced = error;
-          });
-          expect(outcome).toMatchObject({ retryable: INTERNAL_SERVER_ERROR_MESSAGE });
+    { table: "pending_agent_inputs", column: "payload" },
+    { table: "events", column: "payload::text" },
+  ])("contains $table write failures at the mailbox boundary", async ({ table, column }) => {
+    const sentinel = "CONFIDENTIAL_WEBHOOK_DATA";
+    await queueInput(occurrence(), s.taskId, sentinel);
+    await startMailbox();
+    await db.execute(
+      sql.raw(
+        `ALTER TABLE ${table} ADD CONSTRAINT mailbox_payload_failure CHECK (position('${sentinel}' in ${column}) = 0)`,
+      ),
+    );
+    const original = pendingInputWriter.insertPendingAgentInput;
+    let writeError: Error | undefined;
+    const writer = vi
+      .spyOn(pendingInputWriter, "insertPendingAgentInput")
+      .mockImplementation(async (...args) => {
+        try {
+          return await original(...args);
+        } catch (error) {
+          if (error instanceof Error) writeError = error;
+          throw error;
         }
-        expect(inspect(writeError, { depth: null })).toContain(sentinel);
-        expect(surfaced?.message).toBe("integration_mailbox_failed");
-        expect(surfaced?.cause).toBeUndefined();
-        expect(inspect(surfaced, { depth: null })).not.toContain(sentinel);
-        const spans = exporter.getFinishedSpans();
-        expect(spans.some((span) => span.events.some((event) => event.name === "exception"))).toBe(
-          true,
-        );
-        expect(
-          JSON.stringify(
-            spans.map((span) => ({
-              attributes: span.attributes,
-              events: span.events,
-              status: span.status,
-            })),
-          ),
-        ).not.toContain(sentinel);
-        expect(inspect([warn.mock.calls, errorLog.mock.calls], { depth: null })).not.toContain(
-          sentinel,
-        );
-        expect(warn).toHaveBeenCalledWith(
-          "Integration routing diagnostic",
-          expect.objectContaining({ stage: "mailbox", code: "retryable_failure" }),
-        );
-        const [entry] = await db
-          .select()
-          .from(taskInputMailbox)
-          .where(eq(taskInputMailbox.taskId, s.taskId));
-        expect(entry).toMatchObject({
-          drainedAt: null,
-          retryAttempts: 1,
-          retryGaveUpAt: null,
-          claimToken: null,
-        });
-        expect(entry?.retryNotBefore).toBeInstanceOf(Date);
-        expect((await inputs()).map((input) => input.payload)).toEqual(["initial assignment"]);
-      } finally {
-        writer.mockRestore();
-        warn.mockRestore();
-        errorLog.mockRestore();
-        await db.execute(sql.raw(`ALTER TABLE ${table} DROP CONSTRAINT mailbox_payload_failure`));
-      }
-    },
-  );
+      });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    exporter.reset();
+    try {
+      let surfaced: Error | undefined;
+      const job = createIntegrationMailboxJob(db);
+      const [claim] = await job.claim(db, { limit: 1 });
+      if (!claim) throw new Error("missing mailbox claim");
+      const outcome = await routingScheduler.executeDueWorkItem(job, claim, (error) => {
+        surfaced = error;
+      });
+      expect(outcome).toMatchObject({ retryable: INTERNAL_SERVER_ERROR_MESSAGE });
+      expect(inspect(writeError, { depth: null })).toContain(sentinel);
+      expect(surfaced?.message).toBe("integration_mailbox_failed");
+      expect(surfaced?.cause).toBeUndefined();
+      expect(inspect(surfaced, { depth: null })).not.toContain(sentinel);
+      const spans = exporter.getFinishedSpans();
+      expect(spans.some((span) => span.events.some((event) => event.name === "exception"))).toBe(
+        true,
+      );
+      expect(
+        JSON.stringify(
+          spans.map((span) => ({
+            attributes: span.attributes,
+            events: span.events,
+            status: span.status,
+          })),
+        ),
+      ).not.toContain(sentinel);
+      expect(inspect([warn.mock.calls, errorLog.mock.calls], { depth: null })).not.toContain(
+        sentinel,
+      );
+      expect(warn).toHaveBeenCalledWith(
+        "Integration routing diagnostic",
+        expect.objectContaining({ stage: "mailbox", code: "retryable_failure" }),
+      );
+      const [entry] = await db
+        .select()
+        .from(taskInputMailbox)
+        .where(eq(taskInputMailbox.taskId, s.taskId));
+      expect(entry).toMatchObject({
+        drainedAt: null,
+        retryAttempts: 1,
+        retryGaveUpAt: null,
+        claimToken: null,
+      });
+      expect(entry?.retryNotBefore).toBeInstanceOf(Date);
+      expect((await inputs()).map((input) => input.payload)).toEqual(["initial assignment"]);
+    } finally {
+      writer.mockRestore();
+      warn.mockRestore();
+      errorLog.mockRestore();
+      await db.execute(sql.raw(`ALTER TABLE ${table} DROP CONSTRAINT mailbox_payload_failure`));
+    }
+  });
 
   it("records one mailbox exhaustion event even when the receipt names the same task", async () => {
     const entry = await queueInput(occurrence(), s.taskId, "exhausted mailbox");
@@ -2307,7 +2292,7 @@ describe("integration mailbox and payload retention", () => {
         ),
       );
     await startMailbox(taskId, coordinator.id);
-    await drainTaskInputMailbox(taskId, db);
+    await runMailboxJobPass(taskId, db);
     expect((await inputs(taskId)).map((row) => row.payload)).toEqual([
       "initial assignment",
       "Event fixture.fresh, outside this task's channels.\n\naccepted entry",
@@ -2387,7 +2372,7 @@ describe("integration mailbox and payload retention", () => {
     expect(entry?.presentation).toEqual(presentation);
     expect(entry?.presentation?.integration).not.toHaveProperty("url");
     await startMailbox();
-    await drainTaskInputMailbox(s.taskId, db);
+    await runMailboxJobPass(s.taskId, db);
     const settled = await delivery(queued.deliveryId);
     if (!settled?.pendingInputId) throw new Error("webhook did not drain");
     const [drained] = await db
@@ -2459,7 +2444,7 @@ describe("integration mailbox and payload retention", () => {
     expect(dueWorkPoke.wakeDueWorkJobs).toHaveBeenCalledWith(["integration-mailbox-drain"]);
     expect(second.mailboxId).not.toBeNull();
     expect(await inputs()).toHaveLength(1);
-    await drainTaskInputMailbox(s.taskId, db);
+    await runMailboxJobPass(s.taskId, db);
     const third = await queueInput(occurrence(), s.taskId, "third", true);
     expect(third.pendingInputId).not.toBeNull();
     const rows = await inputs();
@@ -2566,7 +2551,7 @@ describe("integration mailbox and payload retention", () => {
       .update(taskInputMailbox)
       .set({ retryNotBefore: null, dueAt: new Date(0) })
       .where(eq(taskInputMailbox.id, claimed.id));
-    await drainTaskInputMailbox(s.taskId, db);
+    await runMailboxJobPass(s.taskId, db);
     expect((await inputs()).map((row) => row.payload)).toEqual([
       "initial assignment",
       "Event fixture.fresh, outside this task's channels.\n\nfirst",
@@ -2600,7 +2585,7 @@ describe("integration mailbox and payload retention", () => {
       winningContent: { text: "edited" },
     });
     await startMailbox();
-    await drainTaskInputMailbox(s.taskId, db);
+    await runMailboxJobPass(s.taskId, db);
     const pending = (await inputs()).find(
       (row) => row.integrationDeliveryId === correction.deliveryId,
     );
@@ -2639,7 +2624,7 @@ describe("integration mailbox and payload retention", () => {
     expect(await delivery(queued.deliveryId)).toBeDefined();
     expect(await inputs()).toHaveLength(0);
     await startMailbox();
-    await drainTaskInputMailbox(s.taskId, db);
+    await runMailboxJobPass(s.taskId, db);
     const pending = (await inputs()).find((row) => row.integrationDeliveryId === queued.deliveryId);
     if (!pending) throw new Error("missing integration pending input");
     await db.transaction((tx) =>
@@ -5556,7 +5541,7 @@ describe("acceptance flows", () => {
         .from(taskChannels)
         .where(eq(taskChannels.taskId, s.taskId));
       if (!channel) throw new Error("Missing accepted source channel");
-      const { initialDecisionGroup, DEFAULT_DECISION_GROUP_POLICY } =
+      const { initialDecisionGroup } =
         await import("@/server/integrations/routing/decision-group-state");
       await db
         .update(integrationInboxDeliveries)
@@ -7133,7 +7118,7 @@ describe("subject mutation arbitration", () => {
       action: { commandId: randomUUID() },
       ingress: "browser",
     });
-    await drainTaskInputMailbox(task.id, db);
+    await runMailboxJobPass(task.id, db);
     for (const input of await db
       .select()
       .from(pendingAgentInputs)
@@ -7670,31 +7655,22 @@ describe("deferred integration decisions", () => {
   }
   async function choose(
     groupId: string,
-    generation: number,
     selection: { taskId: string } | { newFromLoopId: string },
   ) {
-    const { resolveAwaitingDecision } = await import("@/server/integrations/routing/decisions");
-    return resolveAwaitingDecision(
-      groupId,
-      generation,
-      selection,
-      { providerUserId: "machine", machine: true, isBot: false },
-      db,
-    );
+    const ids = await seedLegacyDecisionActivation(db, groupId, selection, {
+      providerUserId: "machine",
+      machine: true,
+      isBot: false,
+    });
+    for (const id of ids) await processIntegrationDelivery(db, id);
   }
-  it("joins one active group, refuses stale generations and delivers existing selections without loop application", async () => {
+  it("joins one active group and delivers existing selections without loop application", async () => {
     await installLegacyTaskStatusPreset(db, s.taskId, "running");
     const first = await chooser("first");
     const second = await chooser("second");
     expect(first.row).toMatchObject({ status: "awaiting_decision", decisionGeneration: 1 });
     expect(second.row?.decisionGroupId).toBe(first.row?.id);
-    await expect(choose(second.row?.id ?? "", 1, { taskId: s.taskId })).rejects.toThrow(
-      "decision_not_root",
-    );
-    await expect(choose(first.row?.id ?? "", 0, { taskId: s.taskId })).rejects.toThrow(
-      "stale_generation",
-    );
-    await choose(first.row?.id ?? "", 1, { taskId: s.taskId });
+    await choose(first.row?.id ?? "", { taskId: s.taskId });
     expect(await delivery(first.result.deliveryId)).toMatchObject({
       status: "settled",
       decision: "followup",
@@ -7706,14 +7682,11 @@ describe("deferred integration decisions", () => {
       taskId: s.taskId,
     });
     expect((await db.select().from(tasks)).length).toBe(1);
-    await expect(choose(first.row?.id ?? "", 1, { taskId: s.taskId })).rejects.toThrow(
-      "stale_generation",
-    );
   });
   it("creates a selected loop once and follows up joined messages", async () => {
     const first = await chooser("new-first");
     const second = await chooser("new-second");
-    await choose(first.row?.id ?? "", 1, { newFromLoopId: loopId });
+    await choose(first.row?.id ?? "", { newFromLoopId: loopId });
     const root = await delivery(first.result.deliveryId);
     const joined = await delivery(second.result.deliveryId);
     expect(root?.decision).toBe("created");
@@ -7732,7 +7705,7 @@ describe("deferred integration decisions", () => {
       loopId,
       selected.loopId,
     ]);
-    await choose(first.row?.id ?? "", 1, { newFromLoopId: selected.loopId });
+    await choose(first.row?.id ?? "", { newFromLoopId: selected.loopId });
     const settled = await delivery(first.result.deliveryId);
     const [created] = await db
       .select()
@@ -7765,7 +7738,7 @@ describe("deferred integration decisions", () => {
     });
     edit.envelope = { ...edit.envelope, type: "edit", text: "winning edit" };
     expect((await admitAndProcessNow(edit)).decision).toBe("followup");
-    await choose(first.row?.id ?? "", 1, { taskId: s.taskId });
+    await choose(first.row?.id ?? "", { taskId: s.taskId });
     expect(
       (await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, s.taskId)))[0]
         ?.payload,
@@ -7791,9 +7764,7 @@ describe("deferred integration decisions", () => {
       .update(fixtureCredentials)
       .set({ deletedAt: new Date() })
       .where(eq(fixtureCredentials.id, apiKeyId));
-    await expect(choose(first.row?.id ?? "", 1, { taskId: s.taskId })).rejects.toThrow(
-      "destination_access_revoked",
-    );
+    await choose(first.row?.id ?? "", { taskId: s.taskId });
     expect(await delivery(first.result.deliveryId)).toMatchObject({
       status: "settled",
       decision: "refused",
@@ -7834,7 +7805,7 @@ describe("deferred integration decisions", () => {
       key: key.key,
       acceptance: { eventTypes: ["chooser"] },
     });
-    await choose(first.row?.id ?? "", 1, { newFromLoopId: loopId });
+    await choose(first.row?.id ?? "", { newFromLoopId: loopId });
     expect(await delivery(first.result.deliveryId)).toMatchObject({
       decision: "followup",
       taskId: s.taskId,
@@ -7864,7 +7835,7 @@ describe("deferred integration decisions", () => {
     deletion.envelope.type = "edit";
     await admitAndProcessNow(deletion);
     expect((await delivery(first.result.deliveryId))?.status).toBe("awaiting_decision");
-    await choose(first.row?.id ?? "", 1, { taskId: s.taskId });
+    await choose(first.row?.id ?? "", { taskId: s.taskId });
     expect(await delivery(second.result.deliveryId)).toMatchObject({
       decision: "followup",
       taskId: s.taskId,
@@ -9169,7 +9140,7 @@ describe("acceptance criteria", () => {
       .where(eq(pendingAgentInputs.taskId, owner.id));
     expect(initial).toHaveLength(1);
     expect(initial[0]?.notificationId).toContain("first-start-assignment:");
-    await drainTaskInputMailbox(owner.id, db);
+    await runMailboxJobPass(owner.id, db);
     const pending = await db
       .select()
       .from(pendingAgentInputs)
@@ -9185,7 +9156,7 @@ describe("acceptance criteria", () => {
         (row) => row.drainedAt !== null,
       ),
     ).toBe(true);
-    await drainTaskInputMailbox(owner.id, db);
+    await runMailboxJobPass(owner.id, db);
     expect(
       await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, owner.id)),
     ).toHaveLength(3);
@@ -9690,15 +9661,14 @@ describe("private channel follow-up authority", () => {
       await installLegacyTaskStatusPreset(db, s.taskId, "running");
       const other = await otherMember();
       await db.update(users).set({ name: "chooser" }).where(eq(users.id, other));
-      const { incoming, waiting, generation } = await chooser();
-      const { resolveAwaitingDecision } = await import("@/server/integrations/routing/decisions");
-      await resolveAwaitingDecision(
+      const { incoming, waiting } = await chooser();
+      const activated = await seedLegacyDecisionActivation(
+        db,
         waiting.deliveryId ?? "",
-        generation,
         { taskId: s.taskId },
         human(other, "unclaimed").envelope.actor,
-        db,
       );
+      for (const id of activated) await processIntegrationDelivery(db, id);
       expect(await delivery(waiting.deliveryId)).toMatchObject({
         decision: "followup",
         taskId: s.taskId,
@@ -9729,20 +9699,18 @@ describe("private channel follow-up authority", () => {
 
     it("refuses an ineligible chooser selector with actor-bound permission evidence", async () => {
       const outsider = await scaffoldTask(db, { withWorker: false });
-      const { waiting, generation } = await chooser();
-      const { resolveAwaitingDecision } = await import("@/server/integrations/routing/decisions");
-      await expect(
-        resolveAwaitingDecision(
-          waiting.deliveryId ?? "",
-          generation,
-          { taskId: s.taskId },
-          human(outsider.userId, "unclaimed").envelope.actor,
-          db,
-        ),
-      ).rejects.toThrow("context_only");
+      const { waiting } = await chooser();
+      const ids = await seedLegacyDecisionActivation(
+        db,
+        waiting.deliveryId ?? "",
+        { taskId: s.taskId },
+        human(outsider.userId, "unclaimed").envelope.actor,
+      );
+      for (const id of ids) await processIntegrationDelivery(db, id);
       expect(witnessedActors).toContain(outsider.userId);
       expect(await delivery(waiting.deliveryId)).toMatchObject({
-        decision: "refused",
+        status: "settled",
+        decision: "ignored",
         reason: "context_only",
       });
       await expectNoInput();
@@ -9750,22 +9718,21 @@ describe("private channel follow-up authority", () => {
 
     it("rechecks a distinct chooser selector with actor-bound permission evidence when draining the mailbox", async () => {
       const other = await otherMember();
-      const { waiting, generation } = await chooser();
-      const { resolveAwaitingDecision } = await import("@/server/integrations/routing/decisions");
-      await resolveAwaitingDecision(
+      const { waiting } = await chooser();
+      const activated = await seedLegacyDecisionActivation(
+        db,
         waiting.deliveryId ?? "",
-        generation,
         { taskId: s.taskId },
         human(other, "unclaimed").envelope.actor,
-        db,
       );
+      for (const id of activated) await processIntegrationDelivery(db, id);
       expect(await db.select().from(taskInputMailbox)).toHaveLength(1);
       expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
       witnessedActors = [];
       revalidatedActors = [];
       await installLegacyTaskStatusPreset(db, s.taskId, "running");
       await db.transaction((tx) => armTaskInputMailbox(tx, s.taskId));
-      await drainTaskInputMailbox(s.taskId, db);
+      await runMailboxJobPass(s.taskId, db);
       expect(witnessedActors).toEqual([s.userId, other]);
       expect(revalidatedActors).toEqual([s.userId, other]);
       expect(await delivery(waiting.deliveryId)).toMatchObject({
@@ -9963,16 +9930,14 @@ describe("private channel follow-up authority", () => {
       incoming.payload = { choiceTaskId: s.taskId };
       const waiting = await admitAndProcessNow(incoming);
       expect(waiting.decision).toBe("awaiting_decision");
-      const row = await delivery(waiting.deliveryId);
-      const { resolveAwaitingDecision } = await import("@/server/integrations/routing/decisions");
       const selector = { ...incoming.envelope.actor, uncUserId: selectorOwner ? s.userId : other };
-      await resolveAwaitingDecision(
+      const activated = await seedLegacyDecisionActivation(
+        db,
         waiting.deliveryId ?? "",
-        row?.decisionGeneration ?? 0,
         { taskId: s.taskId },
         selector,
-        db,
       );
+      for (const id of activated) await processIntegrationDelivery(db, id);
       expect(await delivery(waiting.deliveryId)).toMatchObject(
         senderOwner && selectorOwner
           ? { decision: "followup", taskId: s.taskId }
@@ -10003,15 +9968,13 @@ describe("private channel follow-up authority", () => {
     edit.envelope.text = "non-owner chooser edit";
     edit.payload = incoming.payload;
     await admitAndProcessNow(edit);
-    const row = await delivery(waiting.deliveryId);
-    const { resolveAwaitingDecision } = await import("@/server/integrations/routing/decisions");
-    await resolveAwaitingDecision(
+    const activated = await seedLegacyDecisionActivation(
+      db,
       waiting.deliveryId ?? "",
-      row?.decisionGeneration ?? 0,
       { taskId: s.taskId },
       incoming.envelope.actor,
-      db,
     );
+    for (const id of activated) await processIntegrationDelivery(db, id);
     const inputs = await db.select().from(pendingAgentInputs);
     expect(inputs).toHaveLength(1);
     expect(inputs[0]?.payload).toContain("owner chooser original");
@@ -10053,7 +10016,7 @@ describe("private channel follow-up authority", () => {
         .where(eq(taskChannels.id, channel.id));
       await installLegacyTaskStatusPreset(db, s.taskId, "running");
       await db.transaction((tx) => armTaskInputMailbox(tx, s.taskId));
-      await drainTaskInputMailbox(s.taskId, db);
+      await runMailboxJobPass(s.taskId, db);
       expect(await delivery(queued.deliveryId)).toMatchObject({
         decision: "refused",
         reason: "context_only",
@@ -10126,15 +10089,13 @@ describe("private channel follow-up authority", () => {
         });
         incoming.envelope.type = "chooser";
         const waiting = await admitAndProcessNow(incoming);
-        const row = await delivery(waiting.deliveryId);
-        const { resolveAwaitingDecision } = await import("@/server/integrations/routing/decisions");
-        await resolveAwaitingDecision(
+        const activated = await seedLegacyDecisionActivation(
+          db,
           waiting.deliveryId ?? "",
-          row?.decisionGeneration ?? 0,
           { taskId: s.taskId },
           human(s.userId, "unclaimed").envelope.actor,
-          db,
         );
+        for (const id of activated) await processIntegrationDelivery(db, id);
         queuedId = waiting.deliveryId;
       }
       expect(await db.select().from(taskInputMailbox)).toHaveLength(1);
@@ -10144,7 +10105,7 @@ describe("private channel follow-up authority", () => {
         .where(eq(taskChannels.id, channelId));
       await installLegacyTaskStatusPreset(db, s.taskId, "running");
       await db.transaction((tx) => armTaskInputMailbox(tx, s.taskId));
-      await drainTaskInputMailbox(s.taskId, db);
+      await runMailboxJobPass(s.taskId, db);
       expect(await delivery(queuedId)).toMatchObject({
         decision: "refused",
         reason: "context_only",
@@ -10183,15 +10144,13 @@ describe("private channel follow-up authority", () => {
       .update(integrationInbox)
       .set({ routingKeys: [{ scope, key: "private-thread" }] })
       .where(eq(integrationInbox.id, waiting.inboxId ?? ""));
-    const row = await delivery(waiting.deliveryId);
-    const { resolveAwaitingDecision } = await import("@/server/integrations/routing/decisions");
-    await resolveAwaitingDecision(
+    const activated = await seedLegacyDecisionActivation(
+      db,
       waiting.deliveryId ?? "",
-      row?.decisionGeneration ?? 0,
       { taskId: s.taskId },
       human(await otherMember(), "unclaimed").envelope.actor,
-      db,
     );
+    for (const id of activated) await processIntegrationDelivery(db, id);
     expect(await delivery(waiting.deliveryId)).toMatchObject({
       decision: "ignored",
       reason: "context_only",
@@ -11000,7 +10959,7 @@ describe("edited input terminal obligations", () => {
   it("re-arms a late materialized correction after the consumed original has been pruned", async () => {
     const prepared = await prepare("correction");
     await db.transaction((tx) => armTaskInputMailbox(tx, prepared.taskId));
-    await drainTaskInputMailbox(prepared.taskId, db);
+    await runMailboxJobPass(prepared.taskId, db);
     const [first] = await db
       .select()
       .from(pendingAgentInputs)
@@ -11214,7 +11173,7 @@ describe("core human document ingress", () => {
       if (deferred) {
         await installLegacyTaskStatusPreset(db, s.taskId, "running");
         await db.transaction((tx) => armTaskInputMailbox(tx, s.taskId));
-        await drainTaskInputMailbox(s.taskId, db);
+        await runMailboxJobPass(s.taskId, db);
       }
       const pending = await db
         .select()
@@ -11231,7 +11190,7 @@ describe("core human document ingress", () => {
       expect(pending[0]?.payload).toContain(`Read ${doc.wire}-1`);
       const before = await db.select().from(pendingAgentInputs);
       await processIntegrationDelivery(db, result.deliveryId ?? "");
-      await drainTaskInputMailbox(s.taskId, db);
+      await runMailboxJobPass(s.taskId, db);
       expect(await db.select().from(pendingAgentInputs)).toEqual(before);
       expect(
         await db.select().from(taskAttachments).where(eq(taskAttachments.taskId, s.taskId)),
@@ -11272,7 +11231,7 @@ describe("core human document ingress", () => {
       await edit(doc);
       if (deferred) {
         await start(first.taskId ?? "");
-        await drainTaskInputMailbox(first.taskId ?? "", db);
+        await runMailboxJobPass(first.taskId ?? "", db);
       }
       const [pending] = await db
         .select()

@@ -3,7 +3,7 @@ import * as dueWorkPoke from "@/server/scheduler/due-work-poke";
 import { createAccountKeyResealJob } from "@/server/engine/account-key-reseal";
 import { armAccountKeyReseal } from "@/server/kbs/account-key-reseal-demand";
 import { accountKeyRotationStatus } from "@/server/kbs/account-custody";
-import { LocalKbsBroker } from "@/server/kbs/key-broker";
+import { rotateTestAccountKey } from "../helpers/kbs-rotation";
 import { runtimeEnvBinding, sealSecret, type SealedEnvelope } from "@/lib/sealed-secret";
 import { accountKeys, secrets } from "@/server/db/schema";
 import { seedAccount } from "../helpers/secrets";
@@ -1538,7 +1538,7 @@ describe("account-key reseal due job", () => {
         .where(eq(secrets.name, `TOKEN_${String(index)}`));
     const original = await db.select().from(secrets).where(eq(secrets.accountId, owner));
     const active = await db.transaction(async (tx) => {
-      const key = await new LocalKbsBroker(tx).rotateAccountKey(tx, owner);
+      const key = await rotateTestAccountKey(tx, owner);
       await armAccountKeyReseal(tx, owner);
       return key;
     });

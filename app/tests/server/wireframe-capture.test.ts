@@ -1,3 +1,4 @@
+import { WIREFRAME_RENDERER_BUILD } from "@/server/engine/wireframe-source";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getAuth } from "@/server/auth/auth";
 import { createWireframe, type WireframeRevisionView } from "@/server/engine/wireframes";
@@ -6,7 +7,6 @@ import {
   captureWireframePng,
   resetWireframeCaptureForTests,
   setWireframeCaptureRendererForTests,
-  WIREFRAME_RENDERER_BUILD,
   WireframeCaptureError,
   type CaptureWireframePngInput,
 } from "@/server/wireframes/capture";

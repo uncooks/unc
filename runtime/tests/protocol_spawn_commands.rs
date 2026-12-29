@@ -56,8 +56,11 @@ fn shared_spawn_command_fixture_matches_rust_decoder() {
                     serde_json::from_str(include_str!("fixtures/sealed_secret_vectors.json"))
                         .unwrap();
                 let mut keys = unc_runtime::kbs::key_store::AccountKeyStore::default();
-                keys.insert(
-                    v["account"]["kid"].as_str().unwrap().into(),
+                let kid = v["account"]["kid"].as_str().unwrap();
+                keys.insert_released(
+                    kid.into(),
+                    kid.into(),
+                    unc_runtime::kbs::client::KeyStatus::Active,
                     unc_runtime::kbs::envelope::key_bytes(
                         v["account"]["privateKey"].as_str().unwrap(),
                     )

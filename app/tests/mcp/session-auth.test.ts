@@ -1,3 +1,4 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import { attachFixtureRepository } from "../helpers/fixtures";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -28,11 +29,8 @@ import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers
 import { scaffoldTask } from "../helpers/fixtures";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import { handleMcpRequest } from "@/server/mcp/handler";
-import { generatePat, hashPat, isPat, safeEqualHash } from "@/server/mcp/pat";
-import {
-  ensureManagerTask,
-  insertClientMcpManagerAgent,
-} from "@/server/engine/manager-provisioning";
+import { generatePat, hashPat, isPat } from "@/server/mcp/pat";
+import { ensureManagerTask } from "@/server/engine/manager-provisioning";
 
 describe("session-jwt", () => {
   beforeEach(() => {
@@ -468,7 +466,7 @@ describe("session-pat", () => {
         });
 
         // Create a client-MCP agent
-        const agent = await insertClientMcpManagerAgent(db, {
+        const agent = await seedClientMcpAgent(db, {
           taskId: managerTask.id,
           roleId: coordRoleId,
           agentConfig: { type: "claude", model: "none" },
@@ -532,7 +530,7 @@ describe("session-pat", () => {
           projectId,
         });
 
-        const agent = await insertClientMcpManagerAgent(db, {
+        const agent = await seedClientMcpAgent(db, {
           taskId: managerTask.id,
           roleId: coordRoleId,
           agentConfig: { type: "claude", model: "none" },
@@ -663,7 +661,7 @@ describe("session-pat", () => {
           projectId,
         });
 
-        const agent = await insertClientMcpManagerAgent(db, {
+        const agent = await seedClientMcpAgent(db, {
           taskId: managerTask.id,
           roleId: coordRoleId,
           agentConfig: { type: "claude", model: "none" },
@@ -750,7 +748,7 @@ describe("session-pat", () => {
           projectId,
         });
 
-        const agent = await insertClientMcpManagerAgent(db, {
+        const agent = await seedClientMcpAgent(db, {
           taskId: managerTask.id,
           roleId: coordRoleId,
           agentConfig: { type: "claude", model: "none" },
@@ -802,7 +800,7 @@ describe("session-pat", () => {
           projectId,
         });
 
-        const agent = await insertClientMcpManagerAgent(db, {
+        const agent = await seedClientMcpAgent(db, {
           taskId: managerTask.id,
           roleId: coordRoleId,
           agentConfig: { type: "claude", model: "none" },
@@ -880,15 +878,6 @@ describe("pat-helpers", () => {
       expect(isPat(pat.raw)).toBe(true);
       expect(isPat("some-jwt-token")).toBe(false);
       expect(isPat("unc_pat_xyz")).toBe(true);
-    });
-
-    it("safeEqualHash compares hashes", () => {
-      const pat1 = generatePat();
-      const pat2 = generatePat();
-
-      expect(safeEqualHash(pat1.hash, pat1.hash)).toBe(true);
-      expect(safeEqualHash(pat1.hash, pat2.hash)).toBe(false);
-      expect(safeEqualHash("", "")).toBe(true);
     });
   });
 });

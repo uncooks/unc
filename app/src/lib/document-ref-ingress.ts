@@ -230,37 +230,6 @@ export function extractDirectHumanDocumentRefs(
   return results;
 }
 
-export interface ParsedAgentDocumentRef {
-  projectSlug: string;
-  documentSequence: number;
-  revision: number | null;
-  value: string;
-}
-
-/**
- * Extract canonical document refs from agent-authored Markdown:
- * visible text, link targets, blockquotes and inline code spans holding exactly
- * one ref. Fenced and indented code blocks stay inert; browser links are not
- * identities for agents.
- */
-export function extractAgentDocumentRefs(markdownSource: string): ParsedAgentDocumentRef[] {
-  const results: ParsedAgentDocumentRef[] = [];
-  for (const token of markdown.parse(markdownSource, {})) {
-    if (token.type !== "inline") continue;
-    for (const value of inlineCandidates(token.children ?? [], { agent: true })) {
-      const parsed = parseCandidate(value, "message", null);
-      if (parsed === null) continue;
-      results.push({
-        projectSlug: parsed.projectSlug,
-        documentSequence: parsed.documentSequence,
-        revision: parsed.revision,
-        value: parsed.value,
-      });
-    }
-  }
-  return results;
-}
-
 export interface ParsedAuthoredTaskRef {
   ref: UncRef | DocumentProposalUncRef;
   /** Exact spelling from the accepted text (or trusted picker). */

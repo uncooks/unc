@@ -4,6 +4,9 @@ use std::path::PathBuf;
 use serde_json::{json, Value};
 use unc_runtime::wire::{validate_signal_envelope, SignalEnvelope, WireSignal};
 
+#[path = "support/error_type_tokens.rs"]
+mod error_type_tokens;
+
 #[test]
 fn agent_data_commands_match_the_shared_fixture() {
     use unc_runtime::types::Command;
@@ -790,14 +793,14 @@ fn errored_fixture_round_trips_and_covers_every_error_type() {
 
     // The whole vocabulary, exactly once each. A new kind that reaches the
     // wire without a fixture entry fails here.
-    let missing: Vec<_> = unc_runtime::wire::ERROR_TYPE_TOKENS
+    let missing: Vec<_> = error_type_tokens::ERROR_TYPE_TOKENS
         .iter()
         .copied()
         .filter(|t| tokens.get(*t).copied().unwrap_or_default() != 1)
         .collect();
     let extra: Vec<_> = tokens
         .keys()
-        .filter(|t| !unc_runtime::wire::ERROR_TYPE_TOKENS.contains(&t.as_str()))
+        .filter(|t| !error_type_tokens::ERROR_TYPE_TOKENS.contains(&t.as_str()))
         .cloned()
         .collect();
     assert!(

@@ -1,7 +1,5 @@
-import {
-  slackCardCompletion,
-  type SlackCardCompletionTarget,
-} from "@/lib/e2e-slack-card-completion";
+import { slackCardCompletion } from "../tests/helpers/slack-card-completion";
+import { type SlackCardCompletionTarget } from "../tests/helpers/slack-card-completion";
 import { writeFile } from "node:fs/promises";
 import {
   SlackCanvasPublicationHarness,

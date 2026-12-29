@@ -7,7 +7,7 @@ import {
   retireProjectRemote,
   setDefaultProjectRemote,
 } from "@/server/git/project-remotes";
-import { refreshRemoteBranchRules } from "@/server/git/remote-branch-rules";
+import { observeDefaultSigningRule } from "../helpers/remote-branch-rules";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { type RuntimeCommandBody } from "@/server/runtime/protocol";
 import { flushBackgroundWork } from "@/server/engine/background";
@@ -1143,7 +1143,7 @@ it("captures a linked read-only checkout even when its default requires signed c
     const s = await scaffold(db);
     const { original, oldWinner, expected } = await convertLinkedFixture(db, s);
     const ref = { accountId: s.accountId, projectId: original.projectId, remoteId: original.id };
-    expect(await refreshRemoteBranchRules(db, ref)).toBe(true);
+    expect(await observeDefaultSigningRule(db, ref)).toBe(true);
     expect(rules).toHaveBeenCalledExactlyOnceWith(original.defaultBranch);
     const caller = taskOrchestrationRouter.createCaller({
       db,

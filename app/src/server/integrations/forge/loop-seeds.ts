@@ -131,10 +131,3 @@ export async function listRemoteForgeSeedTargets(
   }
   return { targets, nextCursor: rows.length > limit ? (page.at(-1)?.remoteId ?? null) : null };
 }
-
-/** List exact attached Forge seed owners for a provider. */
-export function createForgeSeedTargetLister(
-  provider: ForgeProvider,
-): NonNullable<IntegrationProvider["listSeedTargets"]> {
-  return (db, input) => listRemoteForgeSeedTargets(db, provider, input);
-}

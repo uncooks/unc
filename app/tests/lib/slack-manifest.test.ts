@@ -1,10 +1,10 @@
+import { must } from "../helpers/assert";
 import { readFile } from "node:fs/promises";
 import { parse as parseYaml } from "yaml";
 import { describe, expect, it } from "vitest";
 import {
   createSlackManifest,
   createSlackSettingsArtifacts,
-  renderSlackManifestJson,
   SLACK_MANIFEST_EVENTS,
   SLACK_MANIFEST_RICH_PREVIEW_ENTITY_TYPES,
   SLACK_MANIFEST_SCOPES,
@@ -76,13 +76,16 @@ describe("shared Slack manifest", () => {
     expect(manifest.features.rich_previews.domain_allowlist).toEqual(
       manifest.features.unfurl_domains,
     );
-    expect(renderSlackManifestJson("https://UNC.example:443/", "integration/id")).toBe(
-      renderSlackManifestJson("https://UNC.example:443/", "integration/id"),
-    );
+    const artifacts = createSlackSettingsArtifacts("https://UNC.example:443/", "integration/id");
+    expect(artifacts?.manifestJson).toBe(`${JSON.stringify(manifest, null, 2)}
+`);
   });
 
   it("keeps generated JSON in full credential-free parity with the reviewed YAML", async () => {
-    const rendered = renderSlackManifestJson("https://runtime.example", "binding/id");
+    const rendered = must(
+      createSlackSettingsArtifacts("https://runtime.example", "binding/id"),
+      "Slack settings artifacts",
+    ).manifestJson;
     const generated = JSON.parse(rendered) as ManifestValue;
     const yamlText = await readFile(new URL("../../slack/manifest.yaml", import.meta.url), "utf8");
     const reviewed = parseYaml(yamlText) as ManifestValue;

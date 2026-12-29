@@ -1,3 +1,4 @@
+import { installPendingRootClaimWithSendAuthority } from "@/server/integrations/routing/pending-root";
 import { isRevocableDisclosureDestination } from "@/server/integrations/slack/result-card-disclosure";
 import { registerDueWorkJob, idleDueWorkPollForTests } from "@/server/scheduler/due-work";
 import * as dueWorkPoke from "@/server/scheduler/due-work-poke";
@@ -136,7 +137,7 @@ import {
   GitProviderRateLimitedError,
   RepositoryIdentityPreparationError,
 } from "@/server/git/errors";
-import { RuntimeRequiredError } from "@/server/git/provider";
+import { RuntimeRequiredError } from "@/server/git/runtime-required";
 import { CommandNotDispatchedError } from "@/server/runtime/connection";
 import type { OutboxOpPayload, LoopCreateRevisionConfig } from "@/server/db/json-types";
 import type { JsonValue, JsonObject } from "@/lib/json-value";
@@ -1673,6 +1674,51 @@ describe("transactional integration outbox", () => {
       lastErrorCode: "ssrf_refused",
     });
   });
+  it("refuses a prepared root when its stored credential is revoked before send", async () => {
+    await profile();
+    channelId = await channel("root");
+    await post();
+    const job = createIntegrationOutboxDispatchJob(db);
+    const claimed = required(
+      (await job.claim(db, { limit: 32 })).find(
+        (op) => op.channelId === channelId && op.op === "create_root",
+      ),
+    );
+    const spec = required(getIntegrationProvider("fixture-outbound").channelKinds?.root?.outbound);
+    expect("prepareSend" in spec).toBe(false);
+    const revokedAt = new Date();
+    const prepareSend = vi.fn(async () => {
+      const prepared = { evidence: { generation: claimed.rootGeneration } };
+      await db
+        .update(fixtureCredentials)
+        .set({ deletedAt: revokedAt })
+        .where(eq(fixtureCredentials.id, key));
+      return prepared;
+    });
+    spec.prepareSend = prepareSend;
+    try {
+      await job.run(claimed);
+    } finally {
+      delete spec.prepareSend;
+    }
+
+    expect(prepareSend).toHaveBeenCalledOnce();
+    expect(
+      await db
+        .select({ deletedAt: fixtureCredentials.deletedAt })
+        .from(fixtureCredentials)
+        .where(eq(fixtureCredentials.id, key)),
+    ).toEqual([{ deletedAt: revokedAt }]);
+    expect(await row(claimed.id)).toMatchObject({
+      status: "failed",
+      lastErrorCode: "destination_unauthorized",
+      sentAt: null,
+    });
+    expect(
+      await db.select().from(taskSubscriptions).where(eq(taskSubscriptions.channelId, channelId)),
+    ).toHaveLength(0);
+    expect(fixtureOutboundControls.calls).toHaveLength(0);
+  });
   it("keeps an in-flight root channel closed while recording and confirming its receipt", async () => {
     await profile();
     channelId = await channel("root");
@@ -1701,10 +1747,37 @@ describe("transactional integration outbox", () => {
     };
     const job = createIntegrationOutboxDispatchJob(db);
     const claims = await job.claim(db, { limit: 32 });
-    const running = job.run(required(claims.find((op) => op.id === root.id)));
-    await barrier.reached;
-    await db.transaction((tx) => closeTaskChannel(tx, channelId, "human_closed"));
-    barrier.release();
+    const claimed = required(claims.find((op) => op.id === root.id));
+    const input = await readOutboundDestination(db, claimed);
+    const prepared = await prepareOutboxSendEvidence(db, claimed);
+    await db.transaction(async (tx) => {
+      await prepareOutboxAccountAuthority(tx, claimed);
+      const proof = await acquireOutboxSendAuthority(tx, input, prepared);
+      const [owner] = await tx.select().from(tasks).where(eq(tasks.id, s.taskId));
+      await expect(
+        installPendingRootClaimWithSendAuthority(tx, proof, required(owner), {
+          connection: { ...claimed.destination.connection, accountId: "foreign-account" },
+          marker: randomUUID(),
+          channelId,
+          eventTypes: ["reply"],
+        }),
+      ).rejects.toThrow("pending_root_connection_mismatch");
+    });
+    const running = job.run(claimed);
+    try {
+      await barrier.reached;
+      const [pending] = await db
+        .select()
+        .from(taskSubscriptions)
+        .where(eq(taskSubscriptions.channelId, channelId));
+      expect(pending).toMatchObject({
+        status: "pending_root",
+        acceptance: { eventTypes: ["reply"] },
+      });
+      await db.transaction((tx) => closeTaskChannel(tx, channelId, "human_closed"));
+    } finally {
+      barrier.release();
+    }
     await running;
     expect((await row(root.id)).status).toBe("sent");
     expect(
@@ -1721,18 +1794,7 @@ describe("transactional integration outbox", () => {
         )[0],
       ),
     ).toMatchObject({ status: "closed", closureReason: "human_closed" });
-    const { installPendingRootClaim } = await import("@/server/integrations/routing/pending-root");
-    const [owner] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
-    await expect(
-      db.transaction((tx) =>
-        installPendingRootClaim(tx, required(owner), {
-          connection: { accountId: s.accountId, provider: "fixture-outbound", connectionKey: key },
-          marker: randomUUID(),
-          channelId,
-          eventTypes: ["reply"],
-        }),
-      ),
-    ).rejects.toThrow("channel_closed");
+    await expect(post("cannot reopen a closed root")).rejects.toThrow("channel_closed");
   });
   it("settles a supersession notice as not applicable when the provider has no renderer", async () => {
     await profile();

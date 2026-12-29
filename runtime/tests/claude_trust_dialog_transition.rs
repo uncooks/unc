@@ -111,10 +111,16 @@ async fn only_one_enter_crosses_the_trust_boundary() {
         &out_path,
     );
 
-    let (session, output_rx) =
-        PtySession::spawn("/bin/bash", &["-c".into(), body], Some(dir.path()), &[])
-            .await
-            .unwrap();
+    let (session, output_rx) = PtySession::spawn_recorded(
+        "/bin/bash",
+        &["-c".into(), body],
+        Some(dir.path()),
+        &[],
+        None,
+        &unc_runtime::sandbox::Restriction::None,
+    )
+    .await
+    .unwrap();
 
     let engine = RuntimeEngine::new();
     // Subscribe and drain: the supervisor's first act is to send AgentSpawned,
@@ -283,11 +289,13 @@ impl GatedStartupPeer {
         std::fs::write(dir.path().join("resume.txt"), RESUME_MENU).unwrap();
 
         let listener = tokio::net::UnixListener::bind(dir.path().join("gate.sock")).unwrap();
-        let (session, output_rx) = PtySession::spawn(
+        let (session, output_rx) = PtySession::spawn_recorded(
             "python3",
             &["-u".into(), "-c".into(), GATED_PEER.into()],
             Some(dir.path()),
             &[],
+            None,
+            &unc_runtime::sandbox::Restriction::None,
         )
         .await
         .unwrap();

@@ -12,7 +12,6 @@
     "tests/helpers/auth-rate-limit-replica.ts",
     "drizzle.config.ts",
     "src/server/db/schema.ts",
-    "src/server/task-state/seams/{index,api-webhooks,goals-collab,validation-completion-gate}.ts",
     "tests/sql-profile*-setup.ts",
     "tests/fixtures/sql-profile/*.fixture.ts"
   ],

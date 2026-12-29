@@ -9,7 +9,10 @@ import * as commands from "@/server/runtime/commands";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import { forgeChatFailureOwner } from "@/server/engine/chat-failure-stages/forge";
 import { startRoutedTask } from "@/server/engine/routed-task-start";
-import { refreshRemoteBranchRules } from "@/server/git/remote-branch-rules";
+import {
+  observeDefaultSigningRule,
+  observeSelectedSigningRule,
+} from "../helpers/remote-branch-rules";
 import { fullGitShaSchema } from "@/server/db/json-types";
 import { prepareEffectExternalOperation } from "@/server/task-state/effects/external";
 import { requireRemoteSelection } from "@/server/git/remote-connection";
@@ -546,7 +549,7 @@ describe("first-start durable admission", () => {
       const oldWinner = await seedPinnedInstallation(db, s.accountId, "19", "o/b", {
         administration: true,
       });
-      expect(await refreshRemoteBranchRules(db, ref)).toBe(true);
+      expect(await observeDefaultSigningRule(db, ref)).toBe(true);
       expect(
         await db
           .select()
@@ -2083,7 +2086,7 @@ describe("goal base creation and branch policy", () => {
       // A saved ruleset veto, the ruleset since removed: a timed-out evidence read
       // retries; a definitive clear replaces the veto and creates.
       ordinary.set("feat/veto", true);
-      expect(await refreshRemoteBranchRules(db, ref, "feat/veto")).toBe(true);
+      expect(await observeSelectedSigningRule(db, ref, "feat/veto")).toBe(true);
       ordinary.delete("feat/veto");
       evidence = () => Promise.reject(policyDeadline());
       const vetoed = await startGoal("feat/veto");
@@ -2219,7 +2222,7 @@ describe("goal base creation and branch policy", () => {
             .where(
               and(eq(projectBranchRules.remoteId, b.id), eq(projectBranchRules.branch, "topic")),
             );
-        await refreshRemoteBranchRules(db, { ...p.owned, remoteId: b.id }, "topic");
+        await observeSelectedSigningRule(db, { ...p.owned, remoteId: b.id }, "topic");
         const recorded = await stored();
         expect(recorded).toMatchObject([{ requiresSignedCommits: required }]);
         rules.mockClear();

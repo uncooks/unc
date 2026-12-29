@@ -49,7 +49,7 @@ import type { Tx } from "@/server/task-state/tx";
 import { channelLogicalKey } from "./channel-identity";
 
 export { fullGitShaSchema } from "@/server/db/json-types";
-export type { FullGitSha, PayloadSchema } from "@/server/db/json-types";
+export type { FullGitSha } from "@/server/db/json-types";
 export type AttachmentDescriptor = IntegrationAttachmentDescriptor;
 export type InboxOccurrence = Omit<typeof integrationInbox.$inferSelect, "taskId"> & {
   /** Worker-prepared parent provenance; never transport authority. */
@@ -1232,7 +1232,6 @@ export interface DestinationAccessContext {
   projectId: string;
   stage: string;
 }
-export type { IntegrationAccessTarget };
 
 const providers = new Map<string, IntegrationProvider>();
 const authorities = new Map<string, AuthorityKindSpec>();

@@ -40,17 +40,12 @@ import {
   persistSlackUnfurlProjection,
   slackUnfurlProjectionExists,
 } from "./provider-storage";
-import { parseUncUrl, readLinkSharedEvent, type LinkSharedEvent } from "./link-shared";
+import { parseUncUrl, type LinkSharedEvent } from "./link-shared";
 import { slackStatePayloadSchema, type SlackStatePayload } from "./state-payload";
 import type { IntegrationProvider } from "../routing/registry";
 import { RoutingDeferred } from "../routing/settlement-errors";
 import { outboxCallerBoundary } from "../outbound/errors";
 
-export interface SlackUnfurlDeps {
-  db: AppDb;
-  clientFactory?: AccountSlackClientFactory;
-  resolveOrigin?: () => string | null;
-}
 /** What one pasted URL resolved to, after the tenant fence. */
 type ResolvedEntity =
   | {
@@ -297,7 +292,9 @@ class SlackUnfurlInterrupted extends Error {}
 /** Some link failed transiently after every other link was tried; durable demand retries it. */
 export class SlackUnfurlRetryable extends Error {}
 
-interface SlackUnfurlRunDeps extends SlackUnfurlDeps {
+interface SlackUnfurlRunDeps {
+  db: AppDb;
+  clientFactory?: AccountSlackClientFactory;
   signal?: AbortSignal;
   /** Called last inside every projection transaction; throws when the delivery claim is gone. */
   fence?: (tx: Parameters<Parameters<AppDb["transaction"]>[0]>[0]) => Promise<void>;
@@ -305,17 +302,6 @@ interface SlackUnfurlRunDeps extends SlackUnfurlDeps {
   skipPersisted?: boolean;
   /** Frozen installation revisions the demand was admitted under. */
   expected?: { lifecycleRevision: number; accessRevision: number };
-}
-
-/** Test entry point for one binding: refusals and transient failures both leave the link bare. */
-export async function handleSlackLinkSharedEvent(
-  deps: SlackUnfurlDeps,
-  args: { context: SlackBindingContext; event: Record<string, JsonValue> },
-): Promise<void> {
-  const origin = (deps.resolveOrigin ?? resolveUsableExternalPublicOrigin)();
-  const event = origin ? readLinkSharedEvent(args.event, origin) : null;
-  if (!origin || !event) return;
-  await unfurlBindingLinks(deps, { origin, context: args.context, event });
 }
 
 /** Returns whether any link failed transiently; refusals leave a link bare without a retry. */

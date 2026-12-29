@@ -1,5 +1,4 @@
 import { eq } from "drizzle-orm";
-import { repositoryRepairResetSelector } from "@/server/external-failure/cause";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { projectGitRemotes, projectLinks, projects } from "@/server/db/schema";
 import { taskCodeTargetSchema } from "@/server/db/json-types";
@@ -14,7 +13,7 @@ import {
   setDefaultProjectRemote,
 } from "@/server/git/project-remotes";
 import {
-  assertLockedTaskExecutionRepository,
+  taskRepositoryIdentity,
   readPinnedRepositoryReadiness,
   readTaskExecutionRepository,
   TaskRepositoryUnavailable,
@@ -95,14 +94,10 @@ describe("pinned task execution repository", () => {
       ready: false,
     });
     await db.transaction((tx) => setDefaultProjectRemote(tx, b));
-    await expect(
-      db.transaction((tx) => assertLockedTaskExecutionRepository(tx, task, prepared, project)),
-    ).resolves.toEqual(prepared);
-    await expect(
-      db.transaction((tx) =>
-        assertLockedTaskExecutionRepository(tx, { ...task, baseBranch: "main" }, prepared, project),
-      ),
-    ).rejects.toMatchObject({ code: "CONFLICT" });
+    const current = await readTaskExecutionRepository(db, task, project);
+    expect(taskRepositoryIdentity(current)).toEqual(taskRepositoryIdentity(prepared));
+    const drifted = await readTaskExecutionRepository(db, { ...task, baseBranch: "main" }, project);
+    expect(taskRepositoryIdentity(drifted)).not.toEqual(taskRepositoryIdentity(prepared));
     for (const bad of [
       { ...task, baseBranch: null },
       { ...task, remoteId: null },
@@ -188,16 +183,5 @@ describe("pinned task execution repository", () => {
     await expect(resolveStoredReadOnlyExecutionTarget(db, host.id, first.snapshot)).rejects.toThrow(
       "scope link",
     );
-  });
-});
-
-it("narrows identity-repair resets to the exact scope, credential and tagged caller failure", () => {
-  expect(
-    repositoryRepairResetSelector("account", "repo:github:github.com:7", "pat:secret"),
-  ).toEqual({
-    accountId: "account",
-    scopeKey: "repo:github:github.com:7",
-    credentialKey: "pat:secret",
-    errorClass: "repository_id_repair",
   });
 });

@@ -90,7 +90,6 @@ import { maybeRecycleValidator } from "@/server/engine/validator-session-lifecyc
 import { deferDispatchUntilCommit } from "@/server/scheduler/dispatch-collection";
 import { deferAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import {
-  openRound,
   passReportPayload,
   reporterRoleSlug,
   lockValidationRoundForPass,
@@ -100,7 +99,6 @@ import {
   joinRunningRound,
   settleRoundIfTerminal,
   userRequestValidationId,
-  type OpenValidationRoundResult,
   type ValidationRoundPass,
   type ValidationRoundRequester,
   type ValidationRoundTarget,
@@ -462,30 +460,6 @@ export async function planPassesForTarget(
     if (memory) passes.push(memory.pass);
   }
   return passes;
-}
-
-/** Atomically materialize the resubmission's re-verification and fresh pass list. */
-export async function scheduleReverificationForTarget(
-  db: AppDb,
-  input: { target: ValidationRoundTarget; commandId: string },
-): Promise<OpenValidationRoundResult | null> {
-  const publication = captureValidationEntityPublication(db);
-  const result = await withNotificationPublicationTransaction(db, async (tx) => {
-    const passes = await planPassesForTarget(tx, input.target);
-    if (passes.length === 0) return null;
-    return openRound(
-      tx,
-      {
-        target: input.target,
-        requester: { kind: "system", validatorOwnerTaskId: input.target.taskId },
-        passes,
-        commandId: input.commandId,
-      },
-      publication,
-    );
-  });
-  await publication.publish();
-  return result;
 }
 
 /**

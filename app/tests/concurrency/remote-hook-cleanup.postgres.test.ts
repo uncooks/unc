@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, isNull, ne, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { dbNow, dbNowMinus, dbNowPlus } from "@/server/db/sql-clock";
+import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import {
   accounts,
@@ -896,7 +896,7 @@ describePostgres("remote hook cleanup and retirement", () => {
     deleteError = null;
     await owner.db
       .update(projectHookCleanups)
-      .set({ retryNotBefore: dbNowMinus(sql`interval '1 second'`) })
+      .set({ retryNotBefore: dbNowPlus(sql`interval '-1 second'`) })
       .where(cleanupForA());
     expect(await service.teardownForDeletion(owner.db, input)).toEqual({
       settled: true,
@@ -941,7 +941,7 @@ describePostgres("remote hook cleanup and retirement", () => {
     await owner.db.update(runtimes).set({ capabilities: [] }).where(eq(runtimes.id, "asleep"));
     await owner.db
       .update(projectHookCleanups)
-      .set({ retryNotBefore: dbNowMinus(sql`interval '1 second'`) })
+      .set({ retryNotBefore: dbNowPlus(sql`interval '-1 second'`) })
       .where(cleanupForA());
     expect(await service.teardownForDeletion(owner.db, input)).toEqual({
       settled: false,
@@ -957,8 +957,8 @@ describePostgres("remote hook cleanup and retirement", () => {
     await owner.db
       .update(projectHookCleanups)
       .set({
-        retryFirstFailedAt: dbNowMinus(sql`interval '25 hours'`),
-        retryNotBefore: dbNowMinus(sql`interval '1 second'`),
+        retryFirstFailedAt: dbNowPlus(sql`interval '-25 hours'`),
+        retryNotBefore: dbNowPlus(sql`interval '-1 second'`),
       })
       .where(cleanupForA());
 
@@ -1101,7 +1101,7 @@ describePostgres("remote hook cleanup and retirement", () => {
     expect(await owner.db.transaction((tx) => cancelRestoredRemoteHookCleanup(tx, a))).toBe(false);
     await owner.db
       .update(projectHookCleanups)
-      .set({ providerDispatchLeaseUntil: dbNowMinus(sql`interval '1 second'`) })
+      .set({ providerDispatchLeaseUntil: dbNowPlus(sql`interval '-1 second'`) })
       .where(eq(projectHookCleanups.remoteId, "a"));
     deleteError = new GitProviderError(HOOK_CALLBACK_MISMATCH, null, "invalid", {
       mutationUnsent: true,
@@ -1151,7 +1151,7 @@ describePostgres("remote hook cleanup and retirement", () => {
     // The dispatcher disappears without settling the registration; only its lease expires.
     await owner.db
       .update(projectWebhookRegistrations)
-      .set({ providerDispatchLeaseUntil: dbNowMinus(sql`interval '1 second'`) })
+      .set({ providerDispatchLeaseUntil: dbNowPlus(sql`interval '-1 second'`) })
       .where(eq(projectWebhookRegistrations.id, attemptId));
     expect(await owner.db.transaction((tx) => service.retirementStatus(tx, ref))).toEqual({
       kind: "pending",
@@ -1266,7 +1266,7 @@ describePostgres("remote hook cleanup and retirement", () => {
         expect((await readCleanupForA())?.providerDispatchStartedAt).toEqual(new Date(1));
       if (mode === "runtime" || mode === "certified") {
         await db.update(projectHookCleanups).set({
-          retryFirstFailedAt: dbNowMinus(sql`interval '25 hours'`),
+          retryFirstFailedAt: dbNowPlus(sql`interval '-25 hours'`),
           retryNotBefore: new Date(1),
         });
       }
@@ -1425,7 +1425,7 @@ describePostgres("remote hook cleanup and retirement", () => {
     expect(delivery?.lastError).toBe("deletion_cancelled");
     await owner.db
       .update(projectWebhookRegistrations)
-      .set({ providerDispatchLeaseUntil: dbNowMinus(sql`interval '1 second'`) })
+      .set({ providerDispatchLeaseUntil: dbNowPlus(sql`interval '-1 second'`) })
       .where(eq(projectWebhookRegistrations.id, attemptId));
     recovered = "39";
     expect((await service.teardownForDeletion(owner.db, input)).settled).toBe(false);

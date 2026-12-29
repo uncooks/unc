@@ -48,7 +48,6 @@ fn client() -> WsClient {
             url: "ws://127.0.0.1:1".parse().unwrap(),
             runtime_id: "01TEST00000000000000000000".into(),
             api_key: "test-api-key".into(),
-            attestation_mode: Default::default(),
             kbs_url: None,
             version: "test".into(),
             adapter_catalog: Arc::new(AdapterCatalog::new(vec![AdapterInfo {

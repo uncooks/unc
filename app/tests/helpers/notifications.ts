@@ -2,7 +2,8 @@ import { encryptPushAuth } from "@/server/app-secrets";
 import { createHash } from "node:crypto";
 import { ulid } from "ulid";
 import type WebSocket from "ws";
-import { parseUserSignalJson, type UserSignal } from "@/lib/user-event-wire";
+import { type UserSignal } from "@/lib/user-event-wire";
+import { parseUserSignalJson } from "./user-signals";
 import { registerUserSubscriber } from "@/server/ui/user-hub";
 import { NOTIFICATION_SEVERITY } from "@/lib/notification-categories";
 import { expect } from "vitest";
@@ -18,7 +19,7 @@ import {
   providerEventReceipts,
   taskStates,
 } from "@/server/db/schema";
-import { dbNowMinus } from "@/server/db/sql-clock";
+import { dbNowPlus } from "@/server/db/sql-clock";
 import {
   raiseNotification,
   subjectHolds,
@@ -73,7 +74,7 @@ export async function notificationRow(db: AppDb, id: string) {
 export async function makeNotificationDue(db: AppDb, id: string) {
   await db
     .update(userNotifications)
-    .set({ pushDueAt: dbNowMinus(sql`interval '1 second'`) })
+    .set({ pushDueAt: dbNowPlus(sql`interval '-1 second'`) })
     .where(eq(userNotifications.id, id));
 }
 export async function addNotificationSubscription(db: AppDb, userId: string, id = "device-a") {

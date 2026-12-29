@@ -57,9 +57,6 @@ export async function syncDesiredDocumentRevision(
 // ---------------------------------------------------------------------------
 // Pinning
 
-/** Slack conversion phases after which a binding pins its document. */
-export const PINNING_CONVERSION_PHASES = ["grant_pending", "grant_unknown", "editable"] as const;
-
 /**
  * A binding pins its document when it is imported, or when its Slack Canvas
  * conversion reached `grant_pending`, `grant_unknown` or `editable`. The
@@ -74,19 +71,6 @@ export function documentBindingPinsDocumentSql(): SQL {
       AND ${slackCanvasBindingState.conversionPhase} IN ('grant_pending', 'grant_unknown', 'editable')
     LIMIT 1
   ) IS TRUE)`;
-}
-
-/** The same rule for one already-loaded binding. */
-export function documentBindingPinsDocument(
-  binding: Readonly<{
-    origin: (typeof documentBindings.$inferSelect)["origin"];
-    conversionPhase: string | null;
-  }>,
-): boolean {
-  return (
-    binding.origin === "imported" ||
-    (PINNING_CONVERSION_PHASES as readonly string[]).includes(binding.conversionPhase ?? "")
-  );
 }
 
 // ---------------------------------------------------------------------------

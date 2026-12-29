@@ -34,13 +34,6 @@ where
     bounded(name, WS_WRITE_TIMEOUT, sink.send(message)).await
 }
 
-pub async fn flush_bounded<S>(sink: &mut S, name: &str) -> Result<(), Error>
-where
-    S: Sink<Message, Error = Error> + Unpin,
-{
-    bounded(name, WS_WRITE_TIMEOUT, sink.flush()).await
-}
-
 pub async fn close_bounded<S>(sink: &mut S, name: &str) -> Result<(), Error>
 where
     S: Sink<Message, Error = Error> + Unpin,
@@ -104,14 +97,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn flush_and_close_bounded_time_out_stalled_sink() {
+    async fn close_bounded_times_out_stalled_sink() {
         let mut sink = StalledSink { ready: true };
-        let start = tokio::time::Instant::now();
-        assert_timeout(
-            flush_bounded(&mut sink, "test flush").await.unwrap_err(),
-            "test flush",
-        );
-        assert_eq!(start.elapsed(), WS_WRITE_TIMEOUT);
         let start = tokio::time::Instant::now();
         assert_timeout(
             close_bounded(&mut sink, "test close").await.unwrap_err(),

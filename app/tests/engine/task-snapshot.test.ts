@@ -16,7 +16,7 @@ import { taskRouter } from "@/server/trpc/routers/task";
 import { isTaskChatCaughtUp } from "@/lib/task-catchup";
 import { clientTaskProjectionSchema } from "@/lib/task-client-projection";
 import { recordPlanValidationUnavailable } from "@/server/engine/plan-validation";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { seedSlackTaskChannel, seedSlackIntegration } from "../helpers/slack";
 import { writeEntityName } from "@/server/integrations/entity-names";
 

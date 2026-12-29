@@ -4,30 +4,11 @@ import {
   publishCommittedTaskMutation,
   productionTaskEntityMutationBoundary,
 } from "@/server/engine/user-signals";
-import type { CoverageFence } from "@/lib/connection-label";
-import type { JsonObject } from "@/lib/json-value";
 import type { AppDb } from "@/server/db/client";
-import type { WebhookRetryRepoSnapshot, WebhookRetryRoute } from "@/server/db/json-types";
-import type { GitProvider } from "@/server/db/schema";
 import { publishInsertedTaskEvent } from "@/server/engine/events";
 import type { WebhookCoreResult } from "@/server/integrations/forge/state-result";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 
-export interface ProjectWebhookSnapshot extends WebhookRetryRepoSnapshot {
-  id: string;
-  accountId: string;
-  gitProvider: GitProvider;
-}
-export interface ProjectWebhookIngestInput {
-  project: ProjectWebhookSnapshot;
-  route: WebhookRetryRoute;
-  fence?: CoverageFence | null;
-  event: string;
-  payload: JsonObject;
-  deliveryId: string;
-  payloadHash: string;
-  appSlug?: string;
-}
 export async function publishProjectWebhookResult(
   db: AppDb,
   result: WebhookCoreResult,

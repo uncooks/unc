@@ -18,7 +18,7 @@ import { and, eq, like } from "drizzle-orm";
 import { ulid } from "ulid";
 import { openRound } from "@/server/engine/validation-rounds";
 import { requestTaskReplanning } from "@/server/engine/replanning";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import {
   agents,
   pendingAgentInputs,

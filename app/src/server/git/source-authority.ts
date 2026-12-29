@@ -18,7 +18,7 @@ import {
   type ForgeSource,
   type ForgeSourceObservation,
 } from "./source-authority-schema";
-export type { ForgeSource, ForgeSourceObservation } from "./source-authority-schema";
+export type { ForgeSource } from "./source-authority-schema";
 import {
   executionGitRepository,
   sameVerifiedGitRepository,

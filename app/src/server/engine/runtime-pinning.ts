@@ -164,7 +164,7 @@ function isRefusedCreate(error: GitProviderError): boolean {
  *    present. If `explicitRuntimeId` was supplied and disagrees, refuse.
  * 2. If `task.runtimeId` is null and `explicitRuntimeId` is provided, validate
  *    the explicit runtime is present and use it.
- * 3. Otherwise {@link selectUnpinnedRuntime}: prefer a Dedicated
+ * 3. Otherwise {@link selectUnpinnedRuntimeCandidates}: prefer a Dedicated
  *    runtime assigned to the task creator, then a Shared runtime. Agent-host affinity and
  *    compatible runtime affinity follows. Every candidate must be reachable
  *    by the task's own account. Results within each group use `runtimes.id` for
@@ -349,7 +349,7 @@ export async function readTaskRuntimeCandidates(
   }
 
   // 3. Fallback — agent-host affinity, then the first connected runtime
-  //    reachable by the task's account. Shares `selectUnpinnedRuntime` with
+  //    reachable by the task's account. Shares `selectUnpinnedRuntimeCandidates` with
   //    `respawnAgent` and manager first-chat admission
   //    so every unpinned path runs the exact same scoped query.
   const projectRows =
@@ -585,12 +585,12 @@ export function lockRuntimeEligibilityForTask(
  * Affinity is keyed on `agentId` first because the scratch dir is: a task's
  * other agents may sit on a different host than this one. `orderBy(agents.id)`
  * makes the sibling fallback deterministic rather than row-order luck — the same
- * property `selectAccountScopedConnectedRuntime` gets from `orderBy(runtimes.id)`.
+ * property `accountScopedConnectedRuntimes` gets from `orderBy(runtimes.id)`.
  *
  * **Affinity never widens the tenant scope.** Candidates are intersected with
  * the account-reachable set before being returned, so a stale `agents.runtimeId`
  * can never restore access to a deleted or foreign runtime. That
- * is the same cross-tenant boundary `selectAccountScopedConnectedRuntime` and
+ * is the same cross-tenant boundary `accountScopedConnectedRuntimes` and
  * `assertRuntimeEligible` enforce; affinity only reorders what is already
  * allowed.
  *
@@ -600,27 +600,7 @@ export function lockRuntimeEligibilityForTask(
  * Used by every unpinned path, repo-backed or not: a repo-backed task that
  * genuinely reaches it (first spawn, or a pin cleared by a deleted runtime)
  * benefits from the same affinity — that is where its worktree already is — and
- * on a true first spawn no agent has a runtime yet, so it degrades to exactly
- * the previous behaviour.
- */
-export async function selectUnpinnedRuntime(
-  db: AppDb,
-  opts: {
-    accountId: string;
-    preferredUserId?: string;
-    agentId?: number;
-    taskId?: string;
-    now?: Date;
-    presence?: RuntimePlacementPresence;
-  },
-): Promise<typeof runtimes.$inferSelect | null> {
-  return (await selectUnpinnedRuntimeCandidates(db, opts))[0] ?? null;
-}
-
-/**
- * The full deterministic unpinned candidate order: task creator, account,
- * target-agent and sibling affinity among ownership-compatible runtimes.
- * Dedupe preserves the first occurrence.
+ * on a true first spawn no agent has a runtime yet, so ownership and presence order apply.
  */
 export async function selectUnpinnedRuntimeCandidates(
   db: AppDbOrTx,
@@ -738,14 +718,6 @@ export async function selectUnpinnedRuntimeCandidates(
       placementsById.find(({ runtime }) => runtime.id === ordered[0]?.id)?.actorEligible === true,
     );
   return ordered;
-}
-
-/** Pick the first connected runtime for account work, preferring Shared. */
-export async function selectAccountScopedConnectedRuntime(
-  db: AppDb,
-  accountId: string,
-): Promise<typeof runtimes.$inferSelect | null> {
-  return (await accountScopedConnectedRuntimes(db, accountId))[0] ?? null;
 }
 
 /** Connected runtimes for account work; Shared first, then Dedicated, then id. */

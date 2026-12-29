@@ -158,11 +158,6 @@ impl<T: WorkerTailer> TailerWorker<T> {
         self.received(&result);
         Some(result)
     }
-    pub fn try_recv(&mut self) -> Option<TailerResult<T::Output>> {
-        let result = self.results.try_recv().ok()?;
-        self.received(&result);
-        Some(result)
-    }
 }
 
 pub struct SessionTailerSnapshot {
@@ -707,8 +702,10 @@ mod tests {
             }
         }
         use super::super::TurnBoundary;
-        let mut tailer =
-            AsyncSessionTailer::with_executor(Box::new(Empty), BlockingExecutor::new(1));
+        let mut tailer = AsyncSessionTailer::with_executor(
+            Box::new(Empty),
+            BlockingExecutor::named("custom", 1),
+        );
         tailer.sync_identity(1, Some(1));
         tailer.reset_turn_state();
         tailer.sync_identity(2, Some(2));
@@ -766,8 +763,10 @@ mod tests {
                 self.poll()
             }
         }
-        let mut tailer =
-            AsyncSessionTailer::with_executor(Box::new(Prompt), BlockingExecutor::new(1));
+        let mut tailer = AsyncSessionTailer::with_executor(
+            Box::new(Prompt),
+            BlockingExecutor::named("custom", 1),
+        );
         tailer.sync_identity(1, Some(1));
         tailer.reset_turn_state();
         tailer.sync_identity(2, Some(2));
@@ -796,7 +795,7 @@ mod tests {
     }
 
     fn untranscribed_tailer() -> AsyncSessionTailer {
-        AsyncSessionTailer::with_executor(Box::new(NoLog), BlockingExecutor::new(1))
+        AsyncSessionTailer::with_executor(Box::new(NoLog), BlockingExecutor::named("custom", 1))
     }
 
     /// Feed one whole prompt-opened transcript turn and return the stamp its
@@ -895,8 +894,10 @@ mod tests {
                 Vec::new()
             }
         }
-        let mut tailer =
-            AsyncSessionTailer::with_executor(Box::new(Empty), BlockingExecutor::new(1));
+        let mut tailer = AsyncSessionTailer::with_executor(
+            Box::new(Empty),
+            BlockingExecutor::named("custom", 1),
+        );
         tailer.sync_identity(1, Some(1));
         tailer.reset_turn_state();
         let reset = tailer.worker.recv().await.unwrap();
@@ -918,8 +919,10 @@ mod tests {
                 Vec::new()
             }
         }
-        let mut tailer =
-            AsyncSessionTailer::with_executor(Box::new(Empty), BlockingExecutor::new(1));
+        let mut tailer = AsyncSessionTailer::with_executor(
+            Box::new(Empty),
+            BlockingExecutor::named("custom", 1),
+        );
         tailer.request_poll();
         tailer.sync_identity(1, Some(1));
         let old = tailer.worker.recv().await.unwrap();
@@ -953,8 +956,10 @@ mod tests {
                 Vec::new()
             }
         }
-        let mut tailer =
-            AsyncSessionTailer::with_executor(Box::new(Empty), BlockingExecutor::new(1));
+        let mut tailer = AsyncSessionTailer::with_executor(
+            Box::new(Empty),
+            BlockingExecutor::named("custom", 1),
+        );
         tailer.sync_identity(1, Some(1));
         tailer.reset_turn_state();
         let reset = tailer.worker.recv().await.unwrap();
@@ -999,7 +1004,7 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         let tailer = AsyncSessionTailer::with_executor(
             Box::new(super::super::claude_jsonl::ClaudeJsonlTailer::from_test_file(path.clone())),
-            BlockingExecutor::new(1),
+            BlockingExecutor::named("custom", 1),
         );
         (dir, path, tailer)
     }
@@ -1247,8 +1252,10 @@ mod tests {
 
     #[tokio::test]
     async fn read_crossing_the_reset_with_the_interrupted_end_proves_idle() {
-        let mut tailer =
-            AsyncSessionTailer::with_executor(Box::new(EmptyTailer), BlockingExecutor::new(1));
+        let mut tailer = AsyncSessionTailer::with_executor(
+            Box::new(EmptyTailer),
+            BlockingExecutor::named("custom", 1),
+        );
         tailer.sync_identity(1, Some(1));
         let crossing_generation = tailer.generation;
         // Supervisor interrupt: reset mid-turn, retire epoch 1.
@@ -1268,8 +1275,10 @@ mod tests {
 
     #[tokio::test]
     async fn crossing_end_cannot_prove_input_admitted_after_the_reset_idle() {
-        let mut tailer =
-            AsyncSessionTailer::with_executor(Box::new(EmptyTailer), BlockingExecutor::new(1));
+        let mut tailer = AsyncSessionTailer::with_executor(
+            Box::new(EmptyTailer),
+            BlockingExecutor::named("custom", 1),
+        );
         tailer.sync_identity(1, Some(1));
         let crossing_generation = tailer.generation;
         tailer.reset_turn_state();
@@ -1283,7 +1292,7 @@ mod tests {
     #[tokio::test]
     async fn bounded_poll_and_ordered_reset_keep_launch_identity() {
         let gate = Arc::new(DelayGate::default());
-        let executor = BlockingExecutor::new(1).with_gate(gate.clone());
+        let executor = BlockingExecutor::named("custom", 1).with_gate(gate.clone());
         let mut worker = TailerWorker::with_executor(
             FakeTailer {
                 count: 0,

@@ -267,37 +267,6 @@ export async function revalidateDirectHumanDocumentRefsInTransaction(
   if (identity(current) !== identity(prepared)) throw new NormalWorkPreparationChangedError();
 }
 
-/** Native root only: discovery is read-only, then account/project authority precedes owners. */
-export async function prepareNormalDirectHumanDocumentRefsInTransaction(
-  tx: Tx,
-  input: DirectHumanDocumentRefInput & {
-    taskId: string;
-    projectId?: string;
-    userId: string;
-    unresolvable?: "throw" | "ignore";
-    /**
-     * Host from the caller's authorized discovery. Its account is locked directly;
-     * the caller rechecks membership after its task lock.
-     */
-    host?: { projectId: string; accountId: string };
-  },
-): Promise<PreparedDirectHumanDocumentRefs> {
-  const prepared = await prepareDirectHumanDocumentRefsInTransaction(tx, input);
-  const projectIds = [
-    prepared.projectId,
-    ...prepared.documents.map((document) => document.documentProjectId),
-  ];
-  // Documents resolve only inside the host account, so a known host names every account.
-  await lockNormalWorkAccounts(
-    tx,
-    input.host ? { accountIds: [input.host.accountId] } : { projectIds },
-  );
-  await lockNormalWorkProjects(tx, projectIds);
-  if (!input.host || prepared.documents.length > 0 || prepared.rejected)
-    await revalidateDirectHumanDocumentRefsInTransaction(tx, input, prepared);
-  return prepared;
-}
-
 interface DirectHumanTaskRefsInput extends DirectHumanDocumentRefInput {
   host: { projectId: string; accountId: string; projectSlug?: string };
   /** Omit for fresh creation only; the insert supplies the recipient at admission. */

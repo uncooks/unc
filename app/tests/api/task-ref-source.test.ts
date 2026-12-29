@@ -10,10 +10,12 @@ import {
   revokeDocumentAttachmentAsHuman,
 } from "@/server/engine/document-attachments";
 import { createDocumentAsHuman } from "@/server/engine/documents";
+import { SignJWT } from "jose";
+import { TASK_REF_SOURCE_AUDIENCE } from "@/server/engine/task-ref-source";
 import {
-  signDocumentRevisionSourceToken,
-  verifyDocumentRevisionSourceToken,
-} from "@/server/engine/task-ref-source";
+  signDocumentTaskRefSourceToken,
+  taskRefSourceFixtureKey,
+} from "../helpers/task-ref-source-fixtures";
 import { signUploadToken } from "@/server/engine/uploads";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
@@ -29,10 +31,20 @@ function request(token?: string): Request {
   return new Request(`http://localhost/api/task-ref-source${query}`);
 }
 
+async function signOwnerlessRevisionFixture(revisionId: string): Promise<string> {
+  return new SignJWT({ sourceKind: "document_revision" })
+    .setProtectedHeader({ alg: "HS256" })
+    .setSubject(revisionId)
+    .setAudience(TASK_REF_SOURCE_AUDIENCE)
+    .setExpirationTime("1h")
+    .sign(taskRefSourceFixtureKey());
+}
+
 describe("document revision task-ref source capability", () => {
   it("rejects missing, wrong-audience, expired, and signature-tampered tokens", async () => {
     const revisionId = `revision_${ulid()}`;
     const authority = {
+      sourceKind: "document_revision" as const,
       revisionId,
       taskId: `task_${ulid()}`,
       agentId: 42,
@@ -40,26 +52,18 @@ describe("document revision task-ref source capability", () => {
       executionGeneration: 7,
       spawnIncarnationId: crypto.randomUUID(),
     };
-    const valid = await signDocumentRevisionSourceToken(authority);
-    await expect(verifyDocumentRevisionSourceToken(valid)).resolves.toEqual(authority);
+    const valid = await signDocumentTaskRefSourceToken(authority);
 
     const [header, payload, signature] = valid.split(".");
     if (!header || !payload || !signature) throw new Error("signed token fixture is malformed");
     const tampered = `${header}.${payload}.${signature.startsWith("a") ? "b" : "a"}${signature.slice(1)}`;
-    await expect(verifyDocumentRevisionSourceToken(tampered)).resolves.toBeNull();
-    await expect(
-      verifyDocumentRevisionSourceToken(await signUploadToken(revisionId)),
-    ).resolves.toBeNull();
-    await expect(
-      verifyDocumentRevisionSourceToken(await signDocumentRevisionSourceToken(revisionId, -60)),
-    ).resolves.toBeNull();
+    const expired = await signDocumentTaskRefSourceToken(authority, -60);
 
     expect((await GET(request())).status).toBe(401);
     expect((await GET(request(tampered))).status).toBe(401);
     expect((await GET(request(await signUploadToken(revisionId)))).status).toBe(401);
-    expect((await GET(request(await signDocumentRevisionSourceToken(revisionId)))).status).toBe(
-      401,
-    );
+    expect((await GET(request(expired))).status).toBe(401);
+    expect((await GET(request(await signOwnerlessRevisionFixture(revisionId)))).status).toBe(401);
   });
 
   it("serves only the revision bound to the live task, agent, runtime, generation, and incarnation", async () => {
@@ -111,6 +115,7 @@ describe("document revision task-ref source capability", () => {
       });
 
       const authority = {
+        sourceKind: "document_revision" as const,
         revisionId,
         taskId: scaffold.taskId,
         agentId: scaffold.coordinator.id,
@@ -118,7 +123,7 @@ describe("document revision task-ref source capability", () => {
         executionGeneration: 3,
         spawnIncarnationId: incarnation,
       };
-      const token = await signDocumentRevisionSourceToken(authority);
+      const token = await signDocumentTaskRefSourceToken(authority);
       const response = await GET(request(token));
       expect(response.status).toBe(200);
       expect(response.headers.get("content-type")).toBe("text/markdown; charset=utf-8");
@@ -136,7 +141,7 @@ describe("document revision task-ref source capability", () => {
         { ...authority, spawnIncarnationId: crypto.randomUUID() },
       ];
       for (const refused of refusedAuthorities) {
-        const denied = await GET(request(await signDocumentRevisionSourceToken(refused)));
+        const denied = await GET(request(await signDocumentTaskRefSourceToken(refused)));
         expect(denied.status).toBe(404);
       }
 
@@ -212,6 +217,7 @@ describe("document revision task-ref source capability", () => {
         .set({ runtimeId: runtime.runtimeId, turnIncarnationId: incarnation })
         .where(eq(agents.id, host.coordinator.id));
       const authority = {
+        sourceKind: "document_revision" as const,
         revisionId: document.revision.id,
         taskId: host.taskId,
         agentId: host.coordinator.id,
@@ -220,14 +226,14 @@ describe("document revision task-ref source capability", () => {
         spawnIncarnationId: incarnation,
       };
 
-      expect((await GET(request(await signDocumentRevisionSourceToken(authority)))).status).toBe(
+      expect((await GET(request(await signDocumentTaskRefSourceToken(authority)))).status).toBe(
         200,
       );
       expect(
         (
           await GET(
             request(
-              await signDocumentRevisionSourceToken({
+              await signDocumentTaskRefSourceToken({
                 ...authority,
                 revisionId: foreignDocument.revision.id,
               }),
@@ -241,7 +247,7 @@ describe("document revision task-ref source capability", () => {
         { projectId: source.projectId, userId: source.userId },
         { documentId: document.id, taskId: host.taskId },
       );
-      expect((await GET(request(await signDocumentRevisionSourceToken(authority)))).status).toBe(
+      expect((await GET(request(await signDocumentTaskRefSourceToken(authority)))).status).toBe(
         404,
       );
     } finally {
@@ -287,7 +293,8 @@ describe("document revision task-ref source capability", () => {
         .update(agents)
         .set({ runtimeId: runtime.runtimeId, turnIncarnationId: incarnation })
         .where(eq(agents.id, scaffold.coordinator.id));
-      const token = await signDocumentRevisionSourceToken({
+      const token = await signDocumentTaskRefSourceToken({
+        sourceKind: "document_revision",
         revisionId: document.revision.id,
         taskId: scaffold.taskId,
         agentId: scaffold.coordinator.id,

@@ -1,6 +1,4 @@
 import { and, asc, eq, exists, isNull, or, sql } from "drizzle-orm";
-import { sealedEnvelopeSchema, type SealedEnvelope } from "@/lib/sealed-secret";
-import type { CoverageFence } from "@/lib/connection-label";
 import {
   accountIntegrationProjects as grants,
   accountIntegrations as integrations,
@@ -137,15 +135,6 @@ export function patMembershipExpired(entry: PatCoverageEntry, nowMs: number): bo
   return expiry != null && Date.parse(expiry) <= nowMs;
 }
 
-function effectiveExpiry(tokenExpiresAt: string | null, entry: PatCoverageEntry): string | null {
-  const membershipExpiresAt = entry.membershipExpiresAt ?? null;
-  if (tokenExpiresAt === null) return membershipExpiresAt;
-  if (membershipExpiresAt === null) return tokenExpiresAt;
-  return Date.parse(tokenExpiresAt) <= Date.parse(membershipExpiresAt)
-    ? tokenExpiresAt
-    : membershipExpiresAt;
-}
-
 export type PatSnapshotRow = Pick<
   PatRow,
   | "config"
@@ -209,78 +198,3 @@ type CandidateTarget =
       forgeRepoId?: never;
       repoUrlKey: string;
     });
-
-interface AccountPatCandidate {
-  integrationId: string;
-  coverage: PatCoverageEntry;
-  coverageFence: CoverageFence;
-  envelope: SealedEnvelope;
-  secretId: string;
-  secretUpdatedAt: string;
-  expiresAt: string | null;
-}
-
-/**
- * @public Internal reader for repository setup and account PAT credential policy.
- * Does not choose a winner or authorize dispatch.
- */
-export async function readEligibleAccountPats(db: AppDbOrTx, input: CandidateTarget) {
-  if (
-    input.projectId !== null &&
-    (typeof input.projectId !== "string" ||
-      !input.projectId ||
-      !/^[1-9][0-9]{0,19}$/.test(input.forgeRepoId))
-  )
-    return [];
-  const rows = await readPatRows(db, {
-    accountId: input.accountId,
-    projectId: input.projectId,
-    includeEnvelope: true,
-    repository: input,
-  });
-  const result: AccountPatCandidate[] = [];
-  for (const row of rows) {
-    const { config, eligibleCoverage } = readPatSnapshot(row);
-    if (
-      !config ||
-      config.provider !== input.provider ||
-      config.origin !== input.origin ||
-      !row.ciphertext ||
-      !row.target ||
-      !row.kid ||
-      !row.secretId ||
-      !row.updatedAt
-    )
-      continue;
-    const match = eligibleCoverage.find((entry) =>
-      input.forgeRepoId !== undefined
-        ? entry.forgeRepoId === input.forgeRepoId
-        : entry.repoUrlKey === input.repoUrlKey,
-    );
-    if (!match) continue;
-    const [enc, ct, extra] = row.ciphertext.split(".");
-    if (extra !== undefined) continue;
-    const envelope = sealedEnvelopeSchema.safeParse({
-      v: 2,
-      kid: row.kid,
-      enc,
-      ct,
-      bind: { purpose: "git-token", target: row.target, label: "" },
-    });
-    if (!envelope.success) continue;
-    result.push({
-      integrationId: row.id,
-      coverage: match,
-      coverageFence: {
-        integrationId: row.id,
-        lifecycleRevision: row.lifecycleRevision,
-        accessRevision: row.accessRevision,
-      },
-      envelope: envelope.data,
-      secretId: row.secretId,
-      secretUpdatedAt: row.updatedAt,
-      expiresAt: effectiveExpiry(config.expiresAt, match),
-    });
-  }
-  return result;
-}

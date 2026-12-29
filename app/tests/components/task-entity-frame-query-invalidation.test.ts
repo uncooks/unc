@@ -2,10 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryObserver, type InvalidateOptions } from "@tanstack/react-query";
 import {
   applyAgentPatchToQueryCache,
-  invalidateTaskEntitySliceQueries,
   taskEntitySliceInvalidationTargets,
 } from "@/hooks/use-apply-task-entity-frame";
-import { TaskSliceInvalidationCoalescer } from "@/lib/task-slice-invalidation-coalescer";
+import {
+  getTaskSliceInvalidationCoalescer,
+  TaskSliceInvalidationCoalescer,
+} from "@/lib/task-slice-invalidation-coalescer";
 import { taskDetailQueryKey } from "@/lib/task-slice-freshness";
 import type { TaskEntityChangeFrame } from "@/lib/task-entity-frame";
 
@@ -43,18 +45,25 @@ describe("task entity frame query invalidation", () => {
       },
     };
 
-    await invalidateTaskEntitySliceQueries(
-      utils,
-      { projectId: "project-1", taskId: "task-1" },
-      "results",
+    const client = new QueryClient();
+    const coalescer = getTaskSliceInvalidationCoalescer(client);
+    await Promise.all(
+      taskEntitySliceInvalidationTargets(
+        utils,
+        { projectId: "project-1", taskId: "task-1" },
+        "results",
+      ).map((target) => coalescer.enqueue(target, { immediate: true })),
     );
+    coalescer.stop();
 
     const input = { projectId: "project-1", taskId: "task-1" };
-    expect(invalidateResultSlice).toHaveBeenCalledWith(input);
-    expect(invalidateResultView).toHaveBeenCalledWith();
+    expect(invalidateResultSlice).toHaveBeenCalledWith(input, undefined, { cancelRefetch: false });
+    expect(invalidateResultView).toHaveBeenCalledWith(undefined, undefined, {
+      cancelRefetch: false,
+    });
     // Memory application and repair effects ride the results slice.
     expect(invalidateMemory).toHaveBeenCalledTimes(2);
-    expect(invalidateMemory).toHaveBeenCalledWith(input);
+    expect(invalidateMemory).toHaveBeenCalledWith(input, undefined, { cancelRefetch: false });
   });
 
   it("routes document and target frames to their versioned queries and refetches the open channel roster on taskMeta", async () => {
@@ -97,13 +106,16 @@ describe("task entity frame query invalidation", () => {
       project: { getResultView: unused },
       memory: { taskChanges: unused, taskChangeSummaries: unused },
     };
-    await invalidateTaskEntitySliceQueries(utils, scope, "documents");
-    await invalidateTaskEntitySliceQueries(utils, scope, "validationTargets");
-    await invalidateTaskEntitySliceQueries(utils, scope, "goal");
-    await invalidateTaskEntitySliceQueries(utils, scope, "children");
-    expect(documents).toHaveBeenCalledWith(scope);
-    expect(children).toHaveBeenCalledWith(scope);
-    expect(targets).toHaveBeenCalledWith();
+    const routingCoalescer = getTaskSliceInvalidationCoalescer(client);
+    await Promise.all(
+      (["documents", "validationTargets", "goal", "children"] as const)
+        .flatMap((slice) => taskEntitySliceInvalidationTargets(utils, scope, slice))
+        .map((target) => routingCoalescer.enqueue(target, { immediate: true })),
+    );
+    routingCoalescer.stop();
+    expect(documents).toHaveBeenCalledWith(scope, undefined, { cancelRefetch: false });
+    expect(children).toHaveBeenCalledWith(scope, undefined, { cancelRefetch: false });
+    expect(targets).toHaveBeenCalledWith(undefined, undefined, { cancelRefetch: false });
     expect(invalidateRoster).not.toHaveBeenCalled();
 
     const initialData = { channels: [{ id: "adopted", manual: true }] };
