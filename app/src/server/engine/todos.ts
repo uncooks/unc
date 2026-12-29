@@ -489,17 +489,17 @@ export async function mcpCompleteTodo(
   if (t.completed) throw new McpToolError("todo already completed");
   if (t.kind === "assignment") {
     throw new McpToolError(
-      `this is an assignment — use \`todos finish ${String(t.seq)} --file PATH\` with the full outcome, don't print it to TTY`,
+      `this is an assignment — use \`todos finish ${String(t.seq)} --content TEXT\` with the full outcome, don't print it to TTY`,
     );
   }
   if (t.kind === "question") {
     throw new McpToolError(
-      `this is a question — use \`todos answer ${String(t.seq)} --file PATH\` with the full answer, don't print it to TTY`,
+      `this is a question — use \`todos answer ${String(t.seq)} --content TEXT\` with the full answer, don't print it to TTY`,
     );
   }
   if (t.kind === "blocker") {
     throw new McpToolError(
-      `this is a blocker — use \`todos resolve ${String(t.seq)} --file PATH\` with the full resolution, don't print it to TTY`,
+      `this is a blocker — use \`todos resolve ${String(t.seq)} --content TEXT\` with the full resolution, don't print it to TTY`,
     );
   }
 
@@ -2425,7 +2425,7 @@ export async function mcpFinishAssignment(
   if (claimed.length === 0) throw new McpToolError("todo already completed");
 
   // Cascade only to an open parent blocker. The coordinator receives
-  // `todos resolve X --file PATH`, where X is the parent blocker's todo number.
+  // `todos resolve X --content TEXT`, where X is the parent blocker's todo number.
   // If the blocker is closed, including when its raiser retires, forward the
   // assignment outcome to the assigner instead.
   if (t.parentTodoId !== null) {

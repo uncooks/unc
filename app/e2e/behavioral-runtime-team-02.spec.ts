@@ -299,7 +299,7 @@ test("TEAM-02 A worker's questions, blockers and wrap-up", async ({ page }, test
             "Worker question",
           ).seq;
           expect(question.promptText).toContain(
-            `[question #${seq}] from dev: ${QUESTION} (use \`todos answer ${seq} --file PATH\`)`,
+            `[question #${seq}] from dev: ${QUESTION} (use \`todos answer ${seq} --content TEXT\`)`,
           );
           await expect
             .poll(async () => (await todos()).pendingUserQuestion?.content, { timeout: 40_000 })
@@ -336,7 +336,7 @@ test("TEAM-02 A worker's questions, blockers and wrap-up", async ({ page }, test
           const notice = await observer.waitForPrompt("coordinator", new RegExp(BLOCKER));
           const blockerSeq = (await workerBag()).blocker.id;
           expect(notice.promptText).toContain(
-            `[blocker #${blockerSeq}] from dev: ${BLOCKER} (use \`todos resolve ${blockerSeq} --file PATH\`)`,
+            `[blocker #${blockerSeq}] from dev: ${BLOCKER} (use \`todos resolve ${blockerSeq} --content TEXT\`)`,
           );
           // A blocker is a todo; it does not park its creator in a state of its own.
           expect((await todos()).todos.find((todo) => todo.seq === blockerSeq)).toMatchObject({
@@ -479,7 +479,7 @@ test("TEAM-02 A worker's questions, blockers and wrap-up", async ({ page }, test
             "Coordinator question",
           ).seq;
           expect(question.promptText).toContain(
-            `[question #${seq}] from coordinator: ${STATUS_QUESTION} (use \`todos answer ${seq} --file PATH\`)`,
+            `[question #${seq}] from coordinator: ${STATUS_QUESTION} (use \`todos answer ${seq} --content TEXT\`)`,
           );
           const answer = await observer.waitForPrompt(
             "coordinator",
@@ -526,7 +526,7 @@ test("TEAM-02 A worker's questions, blockers and wrap-up", async ({ page }, test
             "Follow-up assignment",
           ).seq;
           expect(notice.promptText).toContain(
-            `[assignment #${seq}] from coordinator: ${SECOND} (use \`todos finish ${seq} --file PATH\`)`,
+            `[assignment #${seq}] from coordinator: ${SECOND} (use \`todos finish ${seq} --content TEXT\`)`,
           );
           expect(notice.promptText).not.toContain("for the full content and resolution.");
           await observer.waitForTurn("coordinator", /Refill check confirmed after revival/);
@@ -576,7 +576,7 @@ test("TEAM-02 A worker's questions, blockers and wrap-up", async ({ page }, test
         ).toMatchObject({
           expectedError: BAD_COMPLETION,
           error: expect.stringContaining(
-            `${BAD_COMPLETION}${firstSeq} --file PATH\` with the full outcome, don't print it to TTY`,
+            `${BAD_COMPLETION}${firstSeq} --content TEXT\` with the full outcome, don't print it to TTY`,
           ),
         });
         expect(

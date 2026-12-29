@@ -1454,7 +1454,7 @@ describePostgres("transactional task pause and resume", () => {
         expect(second).toMatchObject({
           status: "rejected",
           reason: {
-            message: "Task paused by user. Use `todos raise --file PATH` if you are blocked",
+            message: "Task paused by user. Use `todos raise --content TEXT` if you are blocked",
           },
         });
         expect(mutate).not.toHaveBeenCalled();

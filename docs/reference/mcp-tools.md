@@ -132,15 +132,23 @@ The coordinator of a [collab](/concepts/collab) gets its own set of child tools:
 
 Runtime coordinators use the shell command `workers` to manage colleagues on the same task. This includes goalies, collab coordinators, and coordinators working alone. Manager tasks cannot add or fork workers. Client MCP sessions do not have these commands.
 
-| Command                          | What it does                                                                                                          |
-| -------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `workers` or `workers list`      | List this task's agents, with their state and context usage                                                           |
-| `workers get AGENT`              | Read an agent's details, including its branch                                                                         |
-| `workers add AGENT --file PATH`  | Start fresh workers of an existing worker's role, with separate branches and assignments                              |
-| `workers fork AGENT --file PATH` | Copy an idle or eligible stopped worker's conversation into separate workers, each with its own branch and assignment |
-| `workers stop AGENT`             | Stop a worker. See [Worker shutdown](/reference/agent-states)                                                         |
+| Command                                 | What it does                                                                                                          |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `workers` or `workers list`             | List this task's agents, with their state and context usage                                                           |
+| `workers get AGENT`                     | Read an agent's details, including its branch                                                                         |
+| `workers add AGENT --content TEXT ...`  | Start fresh workers of an existing worker's role, with separate branches and assignments                              |
+| `workers fork AGENT --content TEXT ...` | Copy an idle or eligible stopped worker's conversation into separate workers, each with its own branch and assignment |
+| `workers stop AGENT`                    | Stop a worker. See [Worker shutdown](/reference/agent-states)                                                         |
 
-Use `--file PATH` for a body, `--file -` for stdin, or `--content TEXT` for inline text. For `add` and `fork`, repeat one flag (one to eight bodies, in order); do not mix the flags. Only one body can use stdin. Use `--source-file PATH` or `--source-content TEXT` with `fork` to give the source an assignment after capture. Run `workers --help` for details.
+Use `--content TEXT` for a short body. For a long or multi-line body, or one with backticks or `$`, use stdin in the same call without writing a file first:
+
+```sh
+workers add AGENT --file - <<'EOF'
+Describe the assignment here.
+EOF
+```
+
+Repeat one body flag per new worker (one to eight bodies, in order); don't mix `--content` and `--file` in one command. Only one body can use stdin. Use `--file PATH` only for bodies that already exist as files, including the other bodies when one comes from stdin. With `fork`, use `--source-content TEXT` or `--source-file PATH` (for an existing file) to give the source an assignment after capture. Run `workers --help` for details.
 
 Use `workers add` for work that needs no earlier context. Use `workers fork` when the work needs an existing conversation. Fork supports Claude Code and Codex and can take up to six minutes; give the shell command a longer timeout.
 
@@ -178,20 +186,28 @@ A validator works only on the assignment it is reviewing. It can't ask you quest
 
 Runtime agents use `todos` in their shell to track work, delegate, ask colleagues questions, and report outcomes. Client MCP sessions don't have these commands. Asking a user or a child task still uses `ask_user` or `ask_child` when those tools are available.
 
-| Command                                          | Who can use it                 | What it does                                                                                |
-| ------------------------------------------------ | ------------------------------ | ------------------------------------------------------------------------------------------- |
-| `todos` or `todos list`                          | Coordinator, worker            | List todo IDs, kinds, and statuses; defaults to open todos                                  |
-| `todos get ID [--summary]`                       | Coordinator, worker            | Fetch a todo. With `--summary`, omit the body and show completion status and any resolution |
-| `todos create --file PATH`                       | Coordinator, worker            | Create a self-tracking todo                                                                 |
-| `todos complete ID [--file PATH] [--commit SHA]` | Coordinator, worker            | Complete a self-tracking todo, optionally recording a resolution or commit                  |
-| `todos assign AGENT --file PATH`                 | Coordinator                    | Give a worker an assignment                                                                 |
-| `todos ask AGENT --file PATH`                    | Coordinator, worker, validator | Ask a colleague a question; the answer arrives when the asker goes idle                     |
-| `todos answer ID --file PATH`                    | Coordinator, worker            | Answer a question addressed to you                                                          |
-| `todos raise --file PATH`                        | Worker, validator              | Escalate a blocker to the coordinator                                                       |
-| `todos resolve ID --file PATH [--commit SHA]`    | Coordinator                    | Resolve a worker's blocker                                                                  |
-| `todos finish ID --file PATH [--commit SHA]`     | Coordinator, worker            | Finish an assignment addressed to you                                                       |
+| Command                                             | Who can use it                 | What it does                                                                                |
+| --------------------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------- |
+| `todos` or `todos list`                             | Coordinator, worker            | List todo IDs, kinds, and statuses; defaults to open todos                                  |
+| `todos get ID [--summary]`                          | Coordinator, worker            | Fetch a todo. With `--summary`, omit the body and show completion status and any resolution |
+| `todos create --content TEXT`                       | Coordinator, worker            | Create a self-tracking todo                                                                 |
+| `todos complete ID [--content TEXT] [--commit SHA]` | Coordinator, worker            | Complete a self-tracking todo, optionally recording a resolution or commit                  |
+| `todos assign AGENT --content TEXT`                 | Coordinator                    | Give a worker an assignment                                                                 |
+| `todos ask AGENT --content TEXT`                    | Coordinator, worker, validator | Ask a colleague a question; the answer arrives when the asker goes idle                     |
+| `todos answer ID --content TEXT`                    | Coordinator, worker            | Answer a question addressed to you                                                          |
+| `todos raise --content TEXT`                        | Worker, validator              | Escalate a blocker to the coordinator                                                       |
+| `todos resolve ID --content TEXT [--commit SHA]`    | Coordinator                    | Resolve a worker's blocker                                                                  |
+| `todos finish ID --content TEXT [--commit SHA]`     | Coordinator, worker            | Finish an assignment addressed to you                                                       |
 
-Use one body option: `--file PATH` for a file, `--file -` for stdin, or `--content TEXT` for inline text. A body is optional only for `todos complete` among the commands that take one. Use `--blocker ID` with `todos assign` or `todos ask` to link work to an open blocker you hold.
+Use `--content TEXT` for a short body. For a long or multi-line body, or one with backticks or `$`, send it on stdin in the same call without writing a file first:
+
+```sh
+todos finish ID --file - <<'EOF'
+Describe the outcome here.
+EOF
+```
+
+Use `--file PATH` only for a body that already exists as a file. Choose one body option. A body is optional only for `todos complete` among the commands that take one. Use `--blocker ID` with `todos assign` or `todos ask` to link work to an open blocker you hold.
 
 After an explicit `todos list`, use `--agent AGENT` to filter by agent, `--status` to select `open`, `done`, or `all`, and `--limit` and `--offset` to page. Without an agent filter, a worker's list separates `yours` from `others`. A full `todos get` prints a file path for assignment bodies and question or blocker bodies of at least 500 characters. Self-created todos stay inline.
 

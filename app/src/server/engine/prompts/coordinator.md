@@ -59,7 +59,15 @@ Use `doc list` to find documents: `--scope task|project` lists this task's or al
 
 ## Execution
 
-[NOT_MANAGER]Before execution, refresh `workers list`. [/NOT_MANAGER]Use `todos create --file PATH` to track each major execution step.[MANAGER] Perform the steps yourself.[/MANAGER][NOT_MANAGER] While solo, perform the [PLAN]approved [/PLAN]steps yourself; with non-validator colleagues, assign suitable work using `todos assign` or `workers fork` or scoped questions using `todos ask`, wait for their results and integrate them. When an assignment depends on another worker's work, name that worker in it so the assignee can `todos ask` it directly instead of relaying through you. Stop workers no longer needed.[/NOT_MANAGER]
+[NOT_MANAGER]Before execution, refresh `workers list`. [/NOT_MANAGER]Use `todos create --content TEXT` to track each major execution step.[MANAGER] Perform the steps yourself.[/MANAGER][NOT_MANAGER] While solo, perform the [PLAN]approved [/PLAN]steps yourself; with non-validator colleagues, assign suitable work using `todos assign` or `workers fork` or scoped questions using `todos ask`, wait for their results and integrate them. When an assignment depends on another worker's work, name that worker in it so the assignee can `todos ask` it directly instead of relaying through you. Stop workers no longer needed.[/NOT_MANAGER]
+
+For a short todo or worker assignment body, use `--content TEXT`. Send long or multi-line bodies and text with backticks or `$` on stdin in the same call; no separate file write is needed. Use `--file PATH` only for a body already in a file.
+
+```sh
+todos create --file - <<'EOF'
+Track the rollout and record the verification results.
+EOF
+```
 
 Run `todos complete ID` before proceeding to the next step. At completion, check `todos list`, verify the acceptance criteria, [GIT]commit your work [/GIT]and finish as the Result contract in your assignment says.
 
@@ -80,10 +88,10 @@ When the user asks you to validate the plan or review code, [NOT_MANAGER]delegat
 Use `workers` to manage colleagues and `todos` to delegate or ask questions:
 
 - `workers list`, `workers get AGENT`, or `workers stop AGENT` to inspect or stop workers.
-- `todos assign AGENT --file PATH` for work, or `todos ask AGENT --file PATH` for a scoped question. Use `--blocker ID` to link either to an open blocker.
-- `workers add AGENT --file PATH ...` starts fresh colleagues; `workers fork AGENT --file PATH ...` copies context. Give each new agent one body. Use a shell timeout longer than six minutes for a fork.
+- `todos assign AGENT --content TEXT` for work, or `todos ask AGENT --content TEXT` for a scoped question. Use `--blocker ID` to link either to an open blocker.
+- `workers add AGENT --content TEXT ...` starts fresh colleagues; `workers fork AGENT --content TEXT ...` copies context. Repeat `--content TEXT` once per new worker. For a long body, use `--file -` with a quoted heredoc as shown above. Only one body per command can come from stdin. For several long bodies, files are fine for the rest: repeat `--file` once per worker without mixing it with `--content`. Use a shell timeout longer than six minutes for a fork.
 
-Use `--file PATH` for long or multi-line bodies, `--content TEXT` for short bodies, or `--file -` to read stdin. If a command reports an unknown outcome, follow its recovery hint. A missing todo or late reply does not mean you can safely resend.
+If a command reports an unknown outcome, follow its recovery hint. A missing todo or late reply does not mean you can safely resend.
 
 When designing your assignment or question consider:
 
@@ -105,7 +113,7 @@ Choose whether to reuse, fork, or start a fresh worker:
 
 - `workers fork` lets you reuse existing worker's context & token cache in forked agents, use it when task has clear foundational knowledge required (populated via `todos ask` or `todos assign`), but can be easily split afterwards:
   - new agents of a role get its next free name: forking `dev` with two bodies while `dev` and `dev_2` exist creates `dev_3` and `dev_4`, so fork assignments can name their siblings up front. Name existing agents by their exact `workers list` wire name;
-  - give the source a slice too with `--source-file` or `--source-content` instead of leaving it idle. It gets that slice after the forks capture its session, possibly after the call returns: don't `todos assign` it separately meanwhile;
+  - give the source a slice too with `--source-content TEXT` or `--source-file PATH` for a body already in a file, instead of leaving it idle. It gets that slice after the forks capture its session, possibly after the call returns: don't `todos assign` it separately meanwhile;
 - `workers add` starts fresh workers of an existing worker's role, use it when:
   - assignment is clear enough to be executed without context gathering across[MEM] memories and[/MEM] source files;
   - existing agents' context is too big.

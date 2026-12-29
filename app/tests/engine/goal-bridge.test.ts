@@ -2448,7 +2448,7 @@ describe("goal-bridge", () => {
         const [notice] = await pending();
         expect(notice?.payload).toMatch(
           new RegExp(
-            `^A goal child escalated a question\\. Read ${mirrorRef} and use \`todos answer ${mirrorSeq} --file PATH\` to unblock it\\.\\nchild: ${formatTaskRef(goal.projectSlug, child.taskNumber)} \\(`,
+            `^A goal child escalated a question\\. Read ${mirrorRef} and use \`todos answer ${mirrorSeq} --content TEXT\` to unblock it\\.\\nchild: ${formatTaskRef(goal.projectSlug, child.taskNumber)} \\(`,
           ),
         );
       } finally {
@@ -2719,7 +2719,7 @@ describe("goal-bridge", () => {
             .where(eq(pendingAgentInputs.targetAgentId, goal.coordinator.id));
           expect(pending).toHaveLength(1);
           expect(pending[0]?.payload).toContain(
-            `Read ${formatTodoRef(goal.projectSlug, goal.taskNumber, goalTodo?.seq ?? 0)} and use \`todos answer ${goalTodo?.seq} --file PATH\``,
+            `Read ${formatTodoRef(goal.projectSlug, goal.taskNumber, goalTodo?.seq ?? 0)} and use \`todos answer ${goalTodo?.seq} --content TEXT\``,
           );
 
           // Human web-push suppressed — the goalie is the sole active responder.
@@ -3744,7 +3744,7 @@ describe("collab linked child content transport", () => {
         .where(eq(pendingAgentInputs.taskId, parent.taskId));
       expect(upward?.notificationId).toMatch(new RegExp(`^child-admission:${admission.id}:`));
       expect(upward?.payload).toContain(
-        `A child escalated a question. Read ${formatTodoRef(parent.projectSlug, parent.taskNumber, mirror.seq)} and use \`todos answer ${mirror.seq} --file PATH\` to unblock it.\nchild: ${formatTaskRef(child.projectSlug, child.taskNumber)} (`,
+        `A child escalated a question. Read ${formatTodoRef(parent.projectSlug, parent.taskNumber, mirror.seq)} and use \`todos answer ${mirror.seq} --content TEXT\` to unblock it.\nchild: ${formatTaskRef(child.projectSlug, child.taskNumber)} (`,
       );
       const transcript = await db.select().from(events).where(eq(events.taskId, parent.taskId));
       expect(

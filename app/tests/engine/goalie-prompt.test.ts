@@ -67,7 +67,7 @@ describe("goalie prompt selection (kind='goal' coordinator)", () => {
       );
       expect(goalPrompt).toContain("`workers --help`");
       expect(goalPrompt).toContain("`todos --help`");
-      expect(goalPrompt).toContain("`todos assign`");
+      expect(goalPrompt).toContain("`todos assign AGENT --content TEXT`");
       for (const moved of [
         "AskUserQuestion",
         "## Validation decisions",

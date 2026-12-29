@@ -876,7 +876,7 @@ describe("e2e flow: coordinator + 2 workers with blocker delegation", () => {
         .select()
         .from(pendingAgentInputs)
         .where(eq(pendingAgentInputs.targetAgentId, coordId));
-      const resolveHint = `(use \`todos resolve ${String(blockerTodo.seq)} --file PATH\`)`;
+      const resolveHint = `(use \`todos resolve ${String(blockerTodo.seq)} --content TEXT\`)`;
       const delegateNotif = must(
         pendingForCoord.find(
           (p) => p.kind === "blocker_cascade_ready" && p.payload.includes(resolveHint),

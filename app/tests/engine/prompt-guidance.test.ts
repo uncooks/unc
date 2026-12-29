@@ -85,7 +85,7 @@ describe("task-state solo reference guidance", () => {
   it.each(["worker", "validator"])("only teaches todos ask to the %s", (role) => {
     const prompt = readFileSync(`src/server/engine/prompts/${role}.md`, "utf8");
     expect(prompt).toContain("`todos ask AGENT --content TEXT`");
-    expect(prompt).toContain("`todos raise --file PATH`");
+    expect(prompt).toContain("`todos raise --content TEXT`");
     expect(prompt).not.toMatch(/`(?:ask_agent|raise_blocker|workers |todos (?:assign|resolve)\b)/);
   });
 

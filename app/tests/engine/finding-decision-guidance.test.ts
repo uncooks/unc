@@ -424,7 +424,7 @@ describe("finding decision message contracts", () => {
       `You have incomplete todos and appear idle. Use \`todos list\` to review them. Act on work you can do and complete resolved todos. Use ask_user for unrelated blockers.\n${copy.wait}`,
     );
     expect(formatIncompleteTodosNudge({ isValidator: true })).toBe(
-      "You have incomplete todos and appear idle. Finish your validation pass: report findings with report_finding, then complete_validation. If you're blocked, use `todos raise --file PATH`.",
+      "You have incomplete todos and appear idle. Finish your validation pass: report findings with report_finding, then complete_validation. If you're blocked, use `todos raise --content TEXT`.",
     );
     const text = formatGoalIdleNudge({ pct: 40, backlogLeftovers: 0 });
     expect(text).toBe(

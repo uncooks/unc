@@ -577,7 +577,7 @@ describe("workspace-prompt", () => {
 
         expect(prompt).toContain("You work in a detached read-only checkout, NOT the main repo.");
         expect(prompt).toContain(
-          "Do not commit, push, rebase, or open a pull request. Return findings through `todos finish ID --file PATH`",
+          "Do not commit, push, rebase, or open a pull request. Return findings through `todos finish ID --content TEXT`",
         );
         expect(prompt).toContain("- Go idle. The @coordinator is notified.");
         expect(prompt).toContain("Execution mode: advisory read-only detached checkout.");

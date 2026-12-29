@@ -1317,7 +1317,7 @@ export async function completeValidationPass(
     if (!sender) throw new McpToolError("assigned validator not found");
     if (await readTaskExecutionPaused(tx, { taskId: sender.taskId, agentId: args.senderAgentId }))
       throw new McpToolError(
-        "Task paused by user. Use `todos raise --file PATH` if you are blocked",
+        "Task paused by user. Use `todos raise --content TEXT` if you are blocked",
       );
     if (args.binding) await assertValidatorPassBinding(tx, args.binding, true);
     else await lockValidationRoundForPass(tx, args.validationId);

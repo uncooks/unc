@@ -126,7 +126,7 @@ export function taskPausedToolError(
   session: Pick<ResolvedMcpSession, "role" | "isGoalie">,
 ): string {
   return session.role === "worker"
-    ? "Task paused by user. Use `todos raise --file PATH` if you are blocked"
+    ? "Task paused by user. Use `todos raise --content TEXT` if you are blocked"
     : "Task paused by user. ask_user if you are blocked";
 }
 

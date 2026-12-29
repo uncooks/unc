@@ -593,7 +593,7 @@ describe("worker idle nudge", () => {
       const assignmentId = ulid();
       const pendingId = ulid();
       const assignmentText = "Inspect the ladle boundary";
-      const fullText = `[assignment #2] from coordinator: ${assignmentText} (use \`todos finish 2 --file PATH\`)`;
+      const fullText = `[assignment #2] from coordinator: ${assignmentText} (use \`todos finish 2 --content TEXT\`)`;
       await db.insert(todos).values({
         id: assignmentId,
         taskId: s.taskId,
@@ -1174,13 +1174,13 @@ describe("worker idle nudge", () => {
         if (validator) {
           expect(nudgeCmds[0]?.command.text).toContain("then complete_validation");
           expect(nudgeCmds[0]?.command.text).toContain(
-            "If you're blocked, use `todos raise --file PATH`",
+            "If you're blocked, use `todos raise --content TEXT`",
           );
           expect(nudgeCmds[0]?.command.text).not.toContain("`todos list`");
         } else {
           // A worker who is stuck can escalate or ask a colleague.
           expect(nudgeCmds[0]?.command.text).toContain(
-            "`todos raise --file PATH` or `todos ask AGENT --file PATH`",
+            "`todos raise --content TEXT` or `todos ask AGENT --content TEXT`",
           );
           expect(nudgeCmds[0]?.command.text).toContain("`todos list`");
         }
