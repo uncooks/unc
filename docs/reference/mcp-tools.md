@@ -73,14 +73,8 @@ The manager also gets the [memory](#memory) and [document](#documents) tools ove
 | `submit_plan`                | Submit the plan. Waits for your approval when the task requires it                                                    |
 | `submit_result`              | Submit the task's Result. See [Results](#results)                                                                     |
 | `finding_decision`           | Mark a validation finding fixed, won't fix, or needs decision. Each open finding needs one before the next submission |
-| `assign`                     | Give a worker an assignment                                                                                           |
 | `resolve_blocker`            | Resolve a worker's blocker                                                                                            |
 | `ask_user`                   | Ask you 1 to 20 questions at once                                                                                     |
-| `stop_agent`                 | Stop a worker. The worker dreams first                                                                                |
-| `add_worker`                 | Add fresh workers of a role, each with a clean context, its own branch, and its own assignment                        |
-| `fork_agent`                 | Copy an idle worker into parallel workers that keep its conversation, each with its own branch                        |
-| `get_agent`                  | Fetch an agent's details                                                                                              |
-| `list_agents`                | List the agents on the task                                                                                           |
 | `create_task`                | Create a related task in the project backlog                                                                          |
 | `update_task`                | Update a related task that has not started                                                                            |
 | `cancel_task`                | Cancel a related task                                                                                                 |
@@ -95,12 +89,6 @@ The manager also gets the [memory](#memory) and [document](#documents) tools ove
 A coordinator does not request validation: passes run automatically at the task's validation effort, or when a member requests one. A goalie requests validation for its children with its own tool. A child of a goal gets neither `request_document_access` nor `request_channel_attachment`. It asks its goalie.
 
 `list_tasks` filters by `created`, `planning`, `running`, `review`, `completed`, `cancelled`, or `failed`. With no filter it lists every task.
-
-Use `add_worker` when the job needs no earlier context, such as a self-contained lint fix. Use `fork_agent` when it does: a fork keeps the worker's whole conversation. Some harnesses also reuse token cache for forks. `fork_agent` accepts only Claude Code and Codex workers.
-
-`add_worker` and `fork_agent` report each new agent as `spawned`, `waiting`, or `failed`. A `waiting` agent keeps its assignment and starts by itself when the runtime has a free [agent slot](/concepts/runtimes#agent-limit). A fork needs two slots, one for the fork and one for its stopped source. If the runtime's agent limit is too low for that, the result names the limit. Raise it to start the fork.
-
-A coordinator has the delegation tools even when it works alone.
 
 ### Results
 
@@ -141,6 +129,28 @@ The coordinator of a [collab](/concepts/collab) gets its own set of child tools:
 | `ask_child`               | Ask a running child's coordinator a question                                                                  |
 | `list_linked_dev_targets` | List this project and its linked projects, whether each has a repository, and their workflows                 |
 
+## Workers CLI
+
+Runtime agents use the shell command `workers` to coordinate colleagues on the same task. Any runtime agent can ask a colleague a question. Coordinators, including goalies and collab coordinators, can use the other commands even when working alone. Manager tasks cannot add or fork workers. Client MCP sessions do not have these commands.
+
+| Command                     | What it does                                                                                                          |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `workers` or `workers list` | List this task's agents, with their state and context usage                                                           |
+| `workers get AGENT`         | Read an agent's details, including its branch                                                                         |
+| `workers add AGENT BODY…`   | Start fresh workers of an existing worker's role, with separate branches and assignments                              |
+| `workers fork AGENT BODY…`  | Copy an idle or eligible stopped worker's conversation into separate workers, each with its own branch and assignment |
+| `workers assign AGENT BODY` | Give a worker an assignment                                                                                           |
+| `workers ask AGENT BODY`    | Ask a colleague a question. The answer arrives when the asker goes idle                                               |
+| `workers stop AGENT`        | Stop a worker. See [Worker shutdown](/reference/agent-states)                                                         |
+
+Use `--file PATH` for a body, `--file -` for stdin, or `--content TEXT` for inline text. For `add` and `fork`, repeat one flag (one to eight bodies, in order); do not mix the flags. Only one body can use stdin. Use `--source-file PATH` or `--source-content TEXT` with `fork` to give the source an assignment after capture. Use `--blocker ID` with `assign` or `ask` to link work to an open blocker you hold. Run `workers --help` for details.
+
+Use `workers add` for work that needs no earlier context. Use `workers fork` when the work needs an existing conversation. Fork supports Claude Code and Codex and can take up to six minutes; give the shell command a longer timeout.
+
+Both commands report `spawned` or `failed` per new worker. Only `fork` reports `waiting`: the fork keeps its assignment and starts automatically when the runtime has room. A fork of a stopped worker needs [agent slots](/concepts/runtimes#agent-limit) for both the fork and its source.
+
+If the command reports an unknown outcome, do not repeat it immediately. It tells you where to check whether the work was accepted or whether you should wait for a reply.
+
 ## Channel tools
 
 Coordinators and workers post to the channels attached to their task, such as a Slack thread or a pull request. Loops, matching follow-up events, and a person's **Continue in DM** attach them. A coordinator can also ask a member to attach forge items with `request_channel_attachment`.
@@ -171,7 +181,7 @@ A validator is a worker whose role is marked as a validator. While it reviews, i
 | `update_finding`      | Record whether an earlier finding is now fixed, when re-checking |
 | `complete_validation` | Finish the review with a summary                                 |
 
-A validator works only on the assignment it is reviewing. It can't ask you questions. It keeps `ask_agent` and `raise_blocker`, but none of the other [todo](#todos) tools and no `present_wireframe`: it reads the task's todos, your answers included, with [`read`](#read). With memory on, it also gets `memory_changelog` to read the memory changes it reviews.
+A validator works only on the assignment it is reviewing. It can't ask you questions. It can use [`workers ask`](#workers-cli) and `raise_blocker`, but does not get the [todo](#todos) tools or `present_wireframe`: it reads the task's todos, your answers included, with [`read`](#read). With memory on, it also gets `memory_changelog` to read the memory changes it reviews.
 
 ## Todos
 
@@ -185,8 +195,6 @@ Every runtime agent except a validator gets these:
 | `get_todo`          | Fetch a todo's full content and resolution |
 | `answer_question`   | Answer a question addressed to you         |
 | `finish_assignment` | Complete an assignment addressed to you    |
-
-Every runtime agent also gets `ask_agent`, which asks another agent on the task a question.
 
 ## Read
 

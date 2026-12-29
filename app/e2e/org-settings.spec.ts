@@ -147,7 +147,7 @@ test.describe("Org settings — Runtimes", () => {
     await expect(
       dialog.locator("pre").filter({ hasText: "cargo install --path runtime" }),
     ).toBeVisible();
-    await expect(dialog.locator("pre").filter({ hasText: "unc connect" })).toBeVisible();
+    await expect(dialog.locator("pre").filter({ hasText: "runtime connect" })).toBeVisible();
     await dialog.getByTestId("settings-runtime-done").click();
     await expect(dialog).toBeHidden({ timeout: UI_TIMEOUT });
 

@@ -937,7 +937,8 @@ export async function mcpStopAgent(
     const numericId = await resolveTaskAgentIdFromHandle(tx, session.taskId, targetWire);
     const [target] = await tx.select().from(agents).where(eq(agents.id, numericId)).limit(1);
     if (target?.taskId !== session.taskId) throw new McpToolError("agent not found");
-    if (target.id === session.agentId) throw new McpToolError("cannot stop self via stop_agent");
+    if (target.id === session.agentId)
+      throw new McpToolError("cannot stop yourself with workers stop");
     return target;
   });
 
@@ -2279,7 +2280,7 @@ async function addWorkerForContext(
     workerRole.isValidator
   ) {
     throw new McpToolError(
-      `@${source.wireName} is not a worker; add_worker takes a worker's wire name`,
+      `@${source.wireName} is not a worker; workers add takes a worker's wire name`,
     );
   }
   const workerSlug = roleSlug(workerRole.name);

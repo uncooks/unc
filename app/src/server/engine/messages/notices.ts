@@ -494,7 +494,7 @@ export function formatColleagueJoinedNotice(input: ColleagueJoinedNoticeInput): 
   if (input.goalValidator) {
     return `${input.userWire} added validator ${who} to this goal. Its role \`${input.roleSlug}\` is now eligible in \`request_validation\` for child reviews.`;
   }
-  return `${input.userWire} added ${who} to this task. Start delegating work that fits its role. It is idle until it gets work. Use \`assign\` or \`ask_agent\` with agent_id \`${input.agentWire}\` when the work fits its role.`;
+  return `${input.userWire} added ${who} to this task. Start delegating work that fits its role. It is idle until it gets work. Use \`workers assign ${input.agentWire}\` or \`workers ask ${input.agentWire}\` when the work fits its role.`;
 }
 
 export interface UserMentionNoticeInput {

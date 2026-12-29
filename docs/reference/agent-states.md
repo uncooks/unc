@@ -28,7 +28,7 @@ An agent that stays **Ready** for its runtime's configured idle timeout (120 sec
 
 Dreaming is a memory review phase, and it happens at two points.
 
-**Worker shutdown.** When the coordinator calls `stop_agent`, the worker receives a review prompt listing the memories it accessed this session. It updates stale entries, saves new discoveries, and links references, then goes idle. It is stopped after that. A validator, or any agent on a project with memory off, stops without dreaming.
+**Worker shutdown.** When the coordinator runs `workers stop`, the worker receives a review prompt listing the memories it accessed this session. It updates stale entries, saves new discoveries, and links references, then goes idle. It is stopped after that. A validator, or any agent on a project with memory off, stops without dreaming.
 
 **Coordinator at review.** When every agent goes idle and the task moves to **Review**, the coordinator receives a changelog of every memory change made during the task. It consolidates, deduplicates, and fixes memories, then goes idle.
 

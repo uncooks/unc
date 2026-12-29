@@ -1238,14 +1238,14 @@ describe("runtime connect instructions", () => {
       install.some(
         (node) =>
           node.props.children ===
-          "git clone https://github.com/uncooks/unc.git && cd unc && cargo install --path runtime --locked --bin unc --bin mem --bin doc",
+          "git clone https://github.com/uncooks/unc.git && cd unc && cargo install --path runtime --locked --bin runtime --bin mem --bin doc --bin workers",
       ),
     ).toBe(true);
     expect(
       install.some(
         (node) =>
           typeof node.props.children === "string" &&
-          node.props.children.includes("unc connect --url"),
+          node.props.children.includes("runtime connect --url"),
       ),
     ).toBe(true);
     expect(

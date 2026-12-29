@@ -359,6 +359,7 @@ export function registerCoordinatorTools(
   runMutationTool: RunMutationTool = unfencedMutationRunner(db, runTool),
   runResultMutationTool: RunResultMutationTool = unfencedResultMutationRunner(db, runTool),
   runPhasedMutationTool: RunPhasedMutationTool = unfencedPhasedMutationRunner(db, runTool),
+  workersClient = false,
 ): void {
   const submitResultInputShape = {
     command_id: z
@@ -674,55 +675,57 @@ export function registerCoordinatorTools(
       }),
   );
 
-  server.registerTool(
-    "get_agent",
-    {
-      description:
-        "Get an agent's current state, role description, worktree, branch, context percentage, and completed compaction count when known",
-      inputSchema: { agent_id: z.string().describe("Agent wire name") },
-    },
-    async ({ agent_id }) =>
-      runTool("get_agent", { agent_id }, async () => {
-        const numericId = await resolveTaskAgentIdFromHandle(db, session.taskId, agent_id);
-        const rows = await db.select().from(agents).where(eq(agents.id, numericId)).limit(1);
-        const a = rows[0];
-        if (a?.taskId !== session.taskId) throw new McpToolError("agent not found");
-        const description = await loadAgentRoleDescription(db, a.roleId);
-        const contextByAgent = await loadContextUsageMap(db, session.taskId);
-        return {
-          agent_id: a.wireName,
-          description,
-          state: presentedAgentState(a),
-          worktree_path: a.worktreePath,
-          branch_name: a.branchName,
-          ...contextUsageFields(contextByAgent.get(a.id)),
-        };
-      }),
-  );
-
-  server.registerTool(
-    "list_agents",
-    {
-      description:
-        "List all agents on this task by wire name with their states, context percentage, completed compaction count and role description. Prefer workers with fewer compactions and context headroom. A stopped worker takes work again through assign, ask_agent, or as a fork_agent source. add_worker always creates new instances.",
-      inputSchema: {},
-    },
-    async () =>
-      runTool("list_agents", {}, async () => {
-        const rows = await db.select().from(agents).where(eq(agents.taskId, session.taskId));
-        const contextByAgent = await loadContextUsageMap(db, session.taskId);
-        const out = [];
-        for (const a of rows) {
-          out.push({
+  if (workersClient) {
+    server.registerTool(
+      "get_agent",
+      {
+        description:
+          "Get an agent's current state, role description, worktree, branch, context percentage, and completed compaction count when known",
+        inputSchema: { agent_id: z.string().describe("Agent wire name") },
+      },
+      async ({ agent_id }) =>
+        runTool("get_agent", { agent_id }, async () => {
+          const numericId = await resolveTaskAgentIdFromHandle(db, session.taskId, agent_id);
+          const rows = await db.select().from(agents).where(eq(agents.id, numericId)).limit(1);
+          const a = rows[0];
+          if (a?.taskId !== session.taskId) throw new McpToolError("agent not found");
+          const description = await loadAgentRoleDescription(db, a.roleId);
+          const contextByAgent = await loadContextUsageMap(db, session.taskId);
+          return {
             agent_id: a.wireName,
+            description,
             state: presentedAgentState(a),
+            worktree_path: a.worktreePath,
+            branch_name: a.branchName,
             ...contextUsageFields(contextByAgent.get(a.id)),
-            description: await loadAgentRoleDescription(db, a.roleId),
-          });
-        }
-        return { agents: out };
-      }),
-  );
+          };
+        }),
+    );
+
+    server.registerTool(
+      "list_agents",
+      {
+        description:
+          "List all agents on this task by wire name with their states, context percentage, completed compaction count and role description. Prefer workers with fewer compactions and context headroom. A stopped worker takes work again through workers assign, workers ask, or as a workers fork source. workers add always creates new instances.",
+        inputSchema: {},
+      },
+      async () =>
+        runTool("list_agents", {}, async () => {
+          const rows = await db.select().from(agents).where(eq(agents.taskId, session.taskId));
+          const contextByAgent = await loadContextUsageMap(db, session.taskId);
+          const out = [];
+          for (const a of rows) {
+            out.push({
+              agent_id: a.wireName,
+              state: presentedAgentState(a),
+              ...contextUsageFields(contextByAgent.get(a.id)),
+              description: await loadAgentRoleDescription(db, a.roleId),
+            });
+          }
+          return { agents: out };
+        }),
+    );
+  }
 
   server.registerTool(
     "submit_plan",
@@ -779,20 +782,22 @@ export function registerCoordinatorTools(
       ),
   );
 
-  server.registerTool(
-    "stop_agent",
-    {
-      description:
-        "Stop a worker agent. A running worker is prompted to update memories before shutdown. A failed or unreachable worker (errored, never started, runtime gone) is retired immediately instead — its open assignments and questions are cancelled so the task is no longer waiting on work it can never deliver.",
-      inputSchema: { agent_id: z.string().min(1).describe("Agent id") },
-    },
-    async ({ agent_id }) =>
-      runPhasedMutationTool("stop_agent", { agent_id }, async (rootDb, fence) =>
-        withMcpMeta(await mcpStopAgent(rootDb, session, agent_id, fence), {
-          presentation: { agent: agent_id },
-        }),
-      ),
-  );
+  if (workersClient) {
+    server.registerTool(
+      "stop_agent",
+      {
+        description:
+          "Stop a worker agent. A running worker is prompted to update memories before shutdown. A failed or unreachable worker (errored, never started, runtime gone) is retired immediately instead — its open assignments and questions are cancelled so the task is no longer waiting on work it can never deliver.",
+        inputSchema: { agent_id: z.string().min(1).describe("Agent id") },
+      },
+      async ({ agent_id }) =>
+        runPhasedMutationTool("stop_agent", { agent_id }, async (rootDb, fence) =>
+          withMcpMeta(await mcpStopAgent(rootDb, session, agent_id, fence), {
+            presentation: { agent: agent_id },
+          }),
+        ),
+    );
+  }
 
   // Not registered for the goalie: a goal's children are created with
   // `create_child` (goal runtime, goal branch, goal-scoped wiring), and the
@@ -1480,25 +1485,13 @@ export function registerCoordinatorTools(
       ),
   );
 
-  const assignInputSchema =
-    session.source === "runtime"
-      ? z
-          .strictObject({
-            agent_id: z.string().min(1).describe("Worker agent id"),
-            content: z.string().min(1).max(32768).optional(),
-            content_path: agentFilePathInputSchema.optional(),
-            parent_id: z
-              .number()
-              .int()
-              .positive()
-              .optional()
-              .describe("Optional: id of dependent todo you hold"),
-          })
-          .refine(
-            (input) => hasExactlyOneInput(input.content, input.content_path),
-            "Exactly one of content or content_path is required",
-          )
-      : z.strictObject({
+  if (workersClient) {
+    server.registerTool(
+      "assign",
+      {
+        description:
+          "Creates an assignment todo on a worker. You need to be idle to receive their response.",
+        inputSchema: {
           agent_id: z.string().min(1).describe("Worker agent id"),
           content: z.string().min(1).max(32768).describe("What they should do"),
           parent_id: z
@@ -1506,194 +1499,89 @@ export function registerCoordinatorTools(
             .int()
             .positive()
             .optional()
-            .describe("Optional: id of dependent todo you hold"),
-        });
-  server.registerTool(
-    "assign",
-    {
-      description:
-        "Creates an assignment todo on a worker. You need to be idle to receive their response.",
-      inputSchema: assignInputSchema,
-    },
-    async (
-      rawInput: {
-        agent_id: string;
-        content?: string;
-        content_path?: string;
-        parent_id?: number;
-      },
-      extra: { requestId: string | number },
-    ) => {
-      const input = {
-        agent_id: rawInput.agent_id,
-        content: requireInlineInput(
-          rawInput.content,
-          "content_path" in rawInput ? rawInput.content_path : undefined,
-          "content_path",
-        ),
-        parent_id: rawInput.parent_id,
-      };
-      return runMutationTool(
-        "assign",
-        input,
-        async (db) => {
-          const { id, queued } = await mcpAssign(db, session, input);
-          return { id, ...(queued !== undefined ? { queued } : {}) };
+            .describe("Optional: id of an open blocker you hold"),
         },
-        { invocationId: mcpToolCommandId(session, "assign", extra.requestId) },
-      );
-    },
-  );
+      },
+      async (input: { agent_id: string; content: string; parent_id?: number }, extra) =>
+        runMutationTool(
+          "assign",
+          input,
+          async (db) => {
+            const { id, queued } = await mcpAssign(db, session, input);
+            return { id, ...(queued !== undefined ? { queued } : {}) };
+          },
+          { invocationId: mcpToolCommandId(session, "assign", extra.requestId) },
+        ),
+    );
+  }
 
   registerAskUserTool(server, session, runMutationTool);
 
   // A Manager task never takes colleagues, so its coordinator cannot spawn any.
-  if (session.taskKind !== "manager") {
-    const forkAgentInputSchema =
-      session.source === "runtime"
-        ? z
-            .strictObject({
-              source_agent_id: z
-                .string()
-                .min(1)
-                .describe("Wire id of the idle worker to fork (e.g. ts)"),
-              n: z.number().int().min(1).max(8).describe("Number of forks to create"),
-              assignments: z.array(z.string().min(1).max(32768)).min(1).max(8).optional(),
-              assignment_paths: z.array(agentFilePathInputSchema).min(1).max(8).optional(),
-              source_assignment: z.string().min(1).max(32768).optional(),
-              source_assignment_path: agentFilePathInputSchema.optional(),
-            })
-            .refine(
-              (input) => hasExactlyOneInput(input.assignments, input.assignment_paths),
-              "Exactly one of assignments or assignment_paths is required",
-            )
-            .refine(
-              (input) => hasAtMostOneInput(input.source_assignment, input.source_assignment_path),
-              "source_assignment and source_assignment_path are mutually exclusive",
-            )
-        : z.strictObject({
-            source_agent_id: z
-              .string()
-              .min(1)
-              .describe("Wire id of the idle worker to fork (e.g. ts)"),
-            n: z.number().int().min(1).max(8).describe("Number of forks to create"),
-            assignments: z
-              .array(z.string().min(1).max(32768))
-              .min(1)
-              .max(8)
-              .describe("Per-fork assignment texts — must have exactly n entries"),
-            source_assignment: z
-              .string()
-              .min(1)
-              .max(32768)
-              .optional()
-              .describe(
-                "Optional: assignment for the SOURCE agent, delivered atomically within this call",
-              ),
-          });
+  if (workersClient && session.taskKind !== "manager") {
     server.registerTool(
       "fork_agent",
       {
         description:
-          "Fan an idle or eligible stopped worker into N parallel copies that resume its CLI session (reusing prompt cache). A stopped source is woken to capture its resumable session, even without source_assignment, and stays idle after capture. Each fork gets its own branch and assignment. Entries report spawned, waiting, or failed. Waiting commits the fork and assignment for automatic slot admission; its message explains capacity or a limit too small for the fork. Do not recreate waiting forks. Pass `source_assignment` to give the SOURCE a slice after every fork has copied its session. A separate `assign` can race session capture.",
-        inputSchema: forkAgentInputSchema,
+          "Fan an idle or eligible stopped worker into N parallel copies that resume its CLI session (reusing prompt cache). A stopped source is woken to capture its resumable session, even without source_assignment, and stays idle after capture. Each fork gets its own branch and assignment. Entries report spawned, waiting, or failed. Waiting commits the fork and assignment for automatic slot admission; its message explains capacity or a limit too small for the fork. Do not recreate waiting forks. Use `--source-file` or `--source-content` with `workers fork` to give the source a slice after the forks copy its session. A separate `workers assign` can race session capture.",
+        inputSchema: {
+          source_agent_id: z
+            .string()
+            .min(1)
+            .describe("Wire id of the idle worker to fork (e.g. ts)"),
+          n: z.number().int().min(1).max(8).describe("Number of forks to create"),
+          assignments: z
+            .array(z.string().min(1).max(32768))
+            .min(1)
+            .max(8)
+            .describe("Per-fork assignment texts — must have exactly n entries"),
+          source_assignment: z
+            .string()
+            .min(1)
+            .max(32768)
+            .optional()
+            .describe("Optional: assignment for the source agent, delivered after capture"),
+        },
       },
-      async (rawInput: {
+      async (input: {
         source_agent_id: string;
         n: number;
-        assignments?: string[];
-        assignment_paths?: string[];
+        assignments: string[];
         source_assignment?: string;
-        source_assignment_path?: string;
-      }) => {
-        const input = {
-          source_agent_id: rawInput.source_agent_id,
-          n: rawInput.n,
-          assignments: [
-            ...requireInlineInput(
-              rawInput.assignments,
-              "assignment_paths" in rawInput ? rawInput.assignment_paths : undefined,
-              "assignment_paths",
-            ),
-          ],
-          source_assignment: optionalInlineInput(
-            rawInput.source_assignment,
-            "source_assignment_path" in rawInput ? rawInput.source_assignment_path : undefined,
-            "source_assignment_path",
-          ),
-        };
-        // Phased: the fork rows commit in a short fenced transaction before any
-        // SpawnAgent, and the context-capture wait runs with no transaction
-        // open. The runtime's ForkContextCaptured handler locks the runtime row,
-        // so a fence held across that wait can never be released.
-        return runPhasedMutationTool("fork_agent", input, async (rootDb, fence) => {
+      }) =>
+        // The fork rows commit before SpawnAgent. The runtime's ForkContextCaptured
+        // handler locks the runtime row, so the capture wait cannot hold that lock.
+        runPhasedMutationTool("fork_agent", input, async (rootDb, fence) => {
           const { failure, ...data } = await mcpForkAgent(rootDb, session, input, fence);
           return failure ? withMcpMeta(data, { failure }) : data;
-        });
-      },
+        }),
     );
 
-    const addWorkerInputSchema =
-      session.source === "runtime"
-        ? z
-            .strictObject({
-              agent_id: z
-                .string()
-                .min(1)
-                .describe(
-                  "Wire name of a worker on this task, as shown by list_agents (e.g. dev); the new workers take its role",
-                ),
-              n: z.number().int().min(1).max(8).describe("Number of fresh worker instances to add"),
-              assignments: z.array(z.string().min(1).max(32768)).min(1).max(8).optional(),
-              assignment_paths: z.array(agentFilePathInputSchema).min(1).max(8).optional(),
-            })
-            .refine(
-              (input) => hasExactlyOneInput(input.assignments, input.assignment_paths),
-              "Exactly one of assignments or assignment_paths is required",
-            )
-        : z.strictObject({
-            agent_id: z
-              .string()
-              .min(1)
-              .describe(
-                "Wire name of a worker on this task, as shown by list_agents (e.g. dev); the new workers take its role",
-              ),
-            n: z.number().int().min(1).max(8).describe("Number of fresh worker instances to add"),
-            assignments: z
-              .array(z.string().min(1).max(32768))
-              .min(1)
-              .max(8)
-              .describe("Per-worker assignment texts — must have exactly n entries"),
-          });
     server.registerTool(
       "add_worker",
       {
         description:
-          "Add N new workers of an existing worker's role, each with a CLEAN context (new session, no inherited conversation), its own branch and assignment. Never reuses or revives stopped agents; use assign, ask_agent, or fork_agent with a stopped source to recover one. agent_id names any worker on this task, user-added ones included; the coordinator and validators are refused. Use this for self-contained work that does not need an existing agent's context; fork_agent inherits the source conversation. The named worker and other instances keep running. A spawned entry commits the row, assignment and durable spawn owner, dispatched after commit and retried by the sweeper if needed. A failed entry commits nothing for that worker; error says why.",
-        inputSchema: addWorkerInputSchema,
-      },
-      async (rawInput: {
-        agent_id: string;
-        n: number;
-        assignments?: string[];
-        assignment_paths?: string[];
-      }) => {
-        const input = {
-          agent_id: rawInput.agent_id,
-          n: rawInput.n,
-          assignments: [
-            ...requireInlineInput(
-              rawInput.assignments,
-              "assignment_paths" in rawInput ? rawInput.assignment_paths : undefined,
-              "assignment_paths",
+          "Add N new workers of an existing worker's role, each with a CLEAN context (new session, no inherited conversation), its own branch and assignment. Never reuses or revives stopped agents; use workers assign, workers ask, or workers fork with a stopped source to recover one. agent_id names any worker on this task, user-added ones included; the coordinator and validators are refused. Use this for self-contained work that does not need an existing agent's context; workers fork inherits the source conversation. The named worker and other instances keep running. A spawned entry commits the row, assignment and durable spawn owner, dispatched after commit and retried by the sweeper if needed. A failed entry commits nothing for that worker; error says why.",
+        inputSchema: {
+          agent_id: z
+            .string()
+            .min(1)
+            .describe(
+              "Wire name of a worker on this task, as shown by workers list (e.g. dev); the new workers take its role",
             ),
-          ],
-        };
-        return runMutationTool("add_worker", input, async (db) => {
+          n: z.number().int().min(1).max(8).describe("Number of fresh worker instances to add"),
+          assignments: z
+            .array(z.string().min(1).max(32768))
+            .min(1)
+            .max(8)
+            .describe("Per-worker assignment texts — must have exactly n entries"),
+        },
+      },
+      async (input: { agent_id: string; n: number; assignments: string[] }) =>
+        runMutationTool("add_worker", input, async (db) => {
           const { failure, ...data } = await mcpAddWorker(db, session, input);
           return failure ? withMcpMeta(data, { failure }) : data;
-        });
-      },
+        }),
     );
   }
 
