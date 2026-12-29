@@ -98,7 +98,6 @@ import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import { seedSubmittedGoalChildResult, seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { uiEventWireFromRowOrNull } from "@/server/ui/event-wire";
 import {
-  latestAgentStateFromUiEvents,
   latestErrorDetailFromUiEvents,
   latestWorkingActivityFromUiEvents,
 } from "@/lib/working-activity-from-ui-events";
@@ -2940,7 +2939,7 @@ describe("what a state signal puts on the UI wire", () => {
     const activity = latestWorkingActivityFromUiEvents(wire, f.agentId);
     expect(activity).not.toBeNull();
     expect(activity?.since).toBeTruthy();
-    expect(latestAgentStateFromUiEvents(wire, f.agentId)).toBe("working");
+    expect((await row(f)).state).toBe("working");
   });
 
   it("carries a policy refusal's provider message to the status line and the transcript", async () => {

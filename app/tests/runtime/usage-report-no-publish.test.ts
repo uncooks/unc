@@ -5,7 +5,7 @@ import type { PGlite } from "@electric-sql/pglite";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { testSignalContext } from "../helpers/runtime-signal";
-import { parseUserSignalJson } from "@/lib/user-event-wire";
+import { parseUserSignalJson } from "../helpers/user-signals";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { publishRuntimeUsage } from "@/server/engine/user-signals";
 import { runtimes, runtimeSignalReceipts } from "@/server/db/schema";

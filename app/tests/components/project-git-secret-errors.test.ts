@@ -321,11 +321,8 @@ import { SettingsAttentionCallout } from "@/components/ui/settings";
 import { RepositoryRuntimeRequired } from "@/components/repository-runtime-required";
 import { jsxNodes } from "../helpers/shallow-component";
 import { TEST_SEALED_ENVELOPE } from "../fixtures/sealed-envelope";
-import {
-  EMPTY_ONBOARDING_DRAFT,
-  type OnboardingDraft,
-  type OnboardingDraftPatch,
-} from "@/lib/onboarding";
+import { type OnboardingDraft, type OnboardingDraftPatch } from "@/lib/onboarding";
+import { EMPTY_ONBOARDING_DRAFT } from "../helpers/onboarding-draft";
 import { type ProjectConnectionView } from "@/lib/connection-label";
 import {
   GitTokenRow as GitTokenRowComponent,

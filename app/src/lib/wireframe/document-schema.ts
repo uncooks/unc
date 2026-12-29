@@ -1,6 +1,5 @@
 import { maxRecordKeys } from "@/lib/record-key-count";
 import { z } from "zod";
-import type { WireframeDocument } from "./model";
 
 export const WIREFRAME_LIMITS = Object.freeze({
   canonicalJsonBytes: 1024 * 1024,
@@ -372,7 +371,3 @@ export const wireframeDocumentInputSchema = wireframeDocumentSchema.safeExtend({
     })
     .optional(),
 });
-
-export function parseWireframeDocument(value: object): WireframeDocument {
-  return wireframeDocumentSchema.parse(value);
-}

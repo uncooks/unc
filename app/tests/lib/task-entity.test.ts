@@ -11,7 +11,7 @@ import { TaskEntityCache } from "@/lib/task-entity-cache";
 import type { taskStateCardProjectionSchema } from "@/lib/task-state/dto";
 import type { z } from "zod";
 import { taskCardWireSchema, type TaskCardWire } from "@/lib/user-event-wire";
-import { taskLinkStatusPresentation } from "@/lib/task-link-status";
+
 import { taskEntityPreset } from "../helpers/task-entity";
 
 describe("task-entity", () => {
@@ -342,37 +342,6 @@ describe("task-card-patch", () => {
         {},
       );
       expect(result).toEqual({ needsRefetch: true });
-    });
-  });
-});
-
-describe("task-link-status", () => {
-  describe("task-link drawer status presentation", () => {
-    it("shows real attention ahead of the parked conversation fallback", () => {
-      expect(
-        taskLinkStatusPresentation(taskEntityPreset("dormant", { openUserQuestion: true })),
-      ).toEqual({ label: "Needs attention", tone: "attention" });
-    });
-
-    it("keeps an ordinary parked conversation idle", () => {
-      expect(taskLinkStatusPresentation(taskEntityPreset("dormant"))).toEqual({
-        label: "Idle",
-        tone: "inactive",
-      });
-    });
-
-    it("keeps a finite review task in review", () => {
-      expect(taskLinkStatusPresentation(taskEntityPreset("review"))).toEqual({
-        label: "Review",
-        tone: "attention",
-      });
-    });
-
-    it("keeps a failed task in the error state instead of relabeling it as pending", () => {
-      expect(taskLinkStatusPresentation(taskEntityPreset("failed"))).toEqual({
-        label: "Failed",
-        tone: "error",
-      });
     });
   });
 });

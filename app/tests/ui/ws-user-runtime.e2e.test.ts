@@ -11,7 +11,7 @@ import { publishForRuntime } from "@/server/engine/user-signals";
 import { members, runtimes } from "@/server/db/schema";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import type { UserSignal } from "@/lib/user-event-wire";
-import { parseUserSignalJson } from "@/lib/user-event-wire";
+import { parseUserSignalJson } from "../helpers/user-signals";
 
 function wsRawToUtf8(raw: WebSocket.RawData): string {
   if (typeof raw === "string") return raw;

@@ -54,6 +54,16 @@ async function openJournal(
   return { incarnation: must(snapshot, "journal snapshot").incarnation, generation };
 }
 
+async function journalRows(taskId: string, verbosity: "concise" | "verbose" = "concise") {
+  return must(
+    await dbApi.openJournalSnapshot(taskId, verbosity, {
+      visit: false,
+      generation: generationApi.clientCacheGeneration(),
+    }),
+    "journal snapshot",
+  ).rows;
+}
+
 describe("client cache IndexedDB transactions", () => {
   it("writes and reads checkpoint, shell and detail rows in the current generation", async () => {
     const generation = generationApi.clientCacheGeneration();
@@ -322,12 +332,12 @@ describe("client cache IndexedDB transactions", () => {
       filterVersion: dbApi.TRANSCRIPT_FILTER_VERSION,
     });
     expect(restamped.incarnation).not.toBe(seenScope.incarnation);
-    expect(await dbApi.readTaskEvents("seen")).toEqual([]);
+    expect(await journalRows("seen")).toEqual([]);
     // A writer scoped to the dropped journal is refused.
     await expect(
       dbApi.appendTaskEvents("seen", [{ eventId: "e2", value: "e2" }], seenScope),
     ).rejects.toBeInstanceOf(dbApi.JournalFencedError);
-    expect(await dbApi.readTaskEvents("seen")).toEqual([]);
+    expect(await journalRows("seen")).toEqual([]);
   });
 
   it("stamps a journal on a non-secure origin without crypto.randomUUID", async () => {
@@ -376,7 +386,7 @@ describe("client cache IndexedDB transactions", () => {
       );
       expect(fresh.cursor).toBeNull();
       expect(fresh.incarnation).not.toBe(old.incarnation);
-      expect(await dbApi.readTaskEvents("task")).toEqual([]);
+      expect(await journalRows("task")).toEqual([]);
       expect(await db.table("taskMeta").get("task")).toMatchObject({
         filterVersion: dbApi.TRANSCRIPT_FILTER_VERSION,
         lastOpenedAt: 123,
@@ -462,7 +472,7 @@ describe("client cache IndexedDB transactions", () => {
     expect(
       await dbApi.commitTaskReplay("task", rows, { ...scope, previous: "e0", next: "e1" }),
     ).toBe(false);
-    expect(await dbApi.readTaskEvents("task")).toEqual([]);
+    expect(await journalRows("task")).toEqual([]);
     expect(
       await dbApi.commitTaskReplay("task", rows, { ...scope, previous: null, next: "e5" }),
     ).toBe(true);
@@ -579,7 +589,7 @@ describe("client cache IndexedDB transactions", () => {
         generation,
       }),
     ).toBe(false);
-    expect(await dbApi.readTaskEvents("task")).toEqual([{ eventId: "e1", value: "e1" }]);
+    expect(await journalRows("task")).toEqual([{ eventId: "e1", value: "e1" }]);
 
     // A response without a horizon keeps R.
     expect(
@@ -605,11 +615,7 @@ describe("client cache IndexedDB transactions", () => {
         generation,
       }),
     ).toBe(true);
-    expect((await dbApi.readTaskEvents("task")).map((row) => row.eventId)).toEqual([
-      "e1",
-      "e2",
-      "e3",
-    ]);
+    expect((await journalRows("task")).map((row) => row.eventId)).toEqual(["e1", "e2", "e3"]);
     const db = await inspectDb();
     expect(await db.table("taskMeta").get("task")).toMatchObject({
       lastOpenedAt: 0,

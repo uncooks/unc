@@ -149,12 +149,6 @@ export function useRefQueryState<T>(
   return { state: refQueryState({ ...query, timedOut }), retry };
 }
 
-/** Two states in sequence: the first hop gates the second. */
-export function combineRefStates(first: RefQueryState, second: RefQueryState): RefQueryState {
-  if (first !== "ready") return first;
-  return second;
-}
-
 /**
  * The body for a state that is not `ready`. A plain padded block, no scroller:
  * the shell's scroll contract belongs to whichever body it eventually renders.

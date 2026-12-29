@@ -2,7 +2,6 @@ import type {
   AgentCommandEvidence,
   ClientCommandOutcome,
   CommandOverlayEntry,
-  CommandSurface,
 } from "@/lib/command-contract";
 import { onClientCacheReset } from "@/lib/client-cache/generation";
 
@@ -67,12 +66,6 @@ export class CommandOverlayStore {
 
   get(commandId: string): CommandOverlayEntry | undefined {
     return this.entries.get(commandId);
-  }
-
-  forSurface(surface: CommandSurface, ownerRef: string): readonly CommandOverlayEntry[] {
-    return this.snapshot.filter(
-      (entry) => entry.surface === surface && entry.ownerRef === ownerRef,
-    );
   }
 
   put(entry: CommandOverlayEntry): void {

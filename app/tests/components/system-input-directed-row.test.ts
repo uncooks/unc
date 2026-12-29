@@ -47,7 +47,7 @@ vi.mock("@/components/markdown-view", () => ({
     createElement("div", { "data-testid": "prose" }, value),
 }));
 
-const { DirectedMessageRow } = await import("@/components/chat-transcript");
+const { DirectedMessageRow } = await import("@/components/chat/directed-message-row");
 const { ChannelMessageRow, ChannelEventRow, ChannelPostRow } =
   await import("@/components/chat/channel-rows");
 const { CheckTranscriptRow } = await import("@/components/chat/check-row");
