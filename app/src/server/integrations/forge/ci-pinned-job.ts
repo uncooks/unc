@@ -17,6 +17,7 @@ import {
   checkClaim,
   machineTransaction,
   settleResponse,
+  withForgeOwnerCheck,
   RetiredOwner,
 } from "@/server/git/forge-recovery";
 import { lockPinnedCiProjection } from "./ci-handoff";
@@ -423,20 +424,29 @@ async function schedule(
 }
 
 async function waitForRuntime(db: AppDb, claim: Claim): Promise<DueWorkOutcome> {
-  return machineTransaction(db, async (tx) => {
-    await lockProjectCoverage(tx, claim.row.accountId, []);
-    const { row } = await assertCiRead(tx, claim.reader, claim.fence);
-    const canWait = await placeable(tx, row);
-    const now = await dueWorkTime(tx);
-    await update(tx, row.id, {
-      eligibleCheckedAt: canWait ? now : null,
-      runtimeUnplaceableSince: canWait ? null : now,
-    });
-    return {
-      next: canWait ? new Date(now.getTime() + REPOSITORY_RUNTIME_WAIT_MS) : null,
-      preserveRetry: true,
-    };
-  });
+  return withForgeOwnerCheck((phase) =>
+    machineTransaction(db, async (tx) => {
+      await lockProjectCoverage(tx, claim.row.accountId, []);
+      const { row } = await assertCiRead(
+        tx,
+        claim.reader,
+        claim.fence,
+        undefined,
+        undefined,
+        phase,
+      );
+      const canWait = await placeable(tx, row);
+      const now = await dueWorkTime(tx);
+      await update(tx, row.id, {
+        eligibleCheckedAt: canWait ? now : null,
+        runtimeUnplaceableSince: canWait ? null : now,
+      });
+      return {
+        next: canWait ? new Date(now.getTime() + REPOSITORY_RUNTIME_WAIT_MS) : null,
+        preserveRetry: true,
+      };
+    }),
+  );
 }
 
 // A null deadline alone doesn't distinguish a committed verdict from a stopped safety poll.
@@ -485,12 +495,14 @@ async function run(
       row.id,
       async () => {
         try {
-          const ready = await machineTransaction(db, async (tx) => {
-            await lockProjectCoverage(tx, row.accountId, []);
-            await assertCiRead(tx, reader, fence);
-            await update(tx, row.id, { eligibleCheckedAt: null });
-            return placeable(tx, row);
-          });
+          const ready = await withForgeOwnerCheck((phase) =>
+            machineTransaction(db, async (tx) => {
+              await lockProjectCoverage(tx, row.accountId, []);
+              await assertCiRead(tx, reader, fence, undefined, undefined, phase);
+              await update(tx, row.id, { eligibleCheckedAt: null });
+              return placeable(tx, row);
+            }),
+          );
           if (!ready) return await waitForRuntime(db, claim);
           const prs = owners.flatMap(pinnedRequests);
           const numbers = pinnedMrs(owners);
@@ -533,12 +545,17 @@ async function run(
   }
 }
 
-async function releaseCoveredRead(tx: Tx, claim: Claim, outcome: DueWorkOutcome) {
+async function releaseCoveredRead(
+  tx: Tx,
+  claim: Claim,
+  outcome: DueWorkOutcome,
+  release: "without-deadline" | "with-deadline" = "without-deadline",
+) {
   const { row, fence } = claim;
   if (
     coveredReads.get(outcome) !== claim ||
     "retryable" in outcome ||
-    outcome.next !== null ||
+    (outcome.next !== null) !== (release === "with-deadline") ||
     outcome.preserveRetry ||
     outcome.fenceExternal ||
     outcome.externalSuccess?.observedFailure ||
@@ -551,8 +568,16 @@ async function releaseCoveredRead(tx: Tx, claim: Claim, outcome: DueWorkOutcome)
   )
     return false;
 
+  const next = outcome.next;
   try {
-    await lockLiveProjects(tx, row.accountId, readerProjects(claim));
+    if (next) {
+      // Only a matching reader may add a new deadline. A non-parked head is
+      // active with either the current lease or that deadline.
+      const current = await lockCiReadParticipants(tx, claim.reader, fence, "check");
+      if (!current?.reader) return false;
+    } else {
+      await lockLiveProjects(tx, row.accountId, readerProjects(claim));
+    }
     // oxlint-disable-next-line unc/no-swallowed-tx-catch -- RetiredOwner signals a missing live project after a successful query. All SQL errors propagate.
   } catch (error) {
     if (!(error instanceof RetiredOwner)) throw error;
@@ -561,11 +586,12 @@ async function releaseCoveredRead(tx: Tx, claim: Claim, outcome: DueWorkOutcome)
 
   // Renewed demand can keep its deadline only with a reader. On loss,
   // fall through to locked participant checks for a surviving sibling.
-  const readable = (await availableCiReaders(tx, [claim.reader])).has(claim.reader.remoteId);
+  const readable =
+    next === null && (await availableCiReaders(tx, [claim.reader])).has(claim.reader.remoteId);
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Release only this committed read's live lease.
   const released = await tx
     .update(heads)
-    .set({ claimToken: null, claimUntil: null })
+    .set({ claimToken: null, claimUntil: null, ...(next ? { dueAt: next } : {}) })
     .where(
       and(
         eq(heads.id, row.id),
@@ -728,6 +754,17 @@ export function pinnedCiJob(db: AppDb, write: PinnedCiReceiptWriter) {
       await restoreDemand(db, claim, outcome, scheduled);
       return false;
     }
+    if (
+      scheduled &&
+      coveredReads.get(outcome) === claim &&
+      !("retryable" in outcome) &&
+      outcome.next &&
+      (await settleResponse(db, async (tx) => {
+        await lockProjectCoverage(tx, claim.row.accountId, []);
+        return releaseCoveredRead(tx, claim, outcome, "with-deadline");
+      }))
+    )
+      return true;
     return settleResponse(db, (tx) => complete(tx, claim, outcome));
   }
   return {

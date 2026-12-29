@@ -9,6 +9,7 @@ import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-conte
 import { ExternalCauseBusyError } from "@/server/external-failure/mutation-busy";
 import type { Tx } from "@/server/task-state/tx";
 import { withExpectedLockContention } from "@/server/tracing/expected-contention";
+import { CoverageChangedError } from "./coverage-changed-error";
 
 export class RetiredOwner extends Error {}
 export const retired = (error: Parameters<typeof describeDbError>[0]) =>
@@ -26,6 +27,20 @@ const recovery = new AsyncLocalStorage<Attempt>();
 export const restarting = () => recovery.getStore() !== undefined;
 export const restartDeferral = (error: Parameters<typeof describeDbError>[0]) =>
   restarting() && (busy(error) || retired(error) || error instanceof UnsentDispatchContentionError);
+
+/** Confirm a negative owner read in a fresh transaction, so each attempt
+ * takes coverage, attachment and work locks in order. */
+export async function withForgeOwnerCheck<T>(
+  runTransaction: (phase: "check" | "reader") => Promise<T>,
+  canConfirm = () => true,
+): Promise<T> {
+  try {
+    return await runTransaction("check");
+  } catch (error) {
+    if (!(error instanceof CoverageChangedError) || !canConfirm()) throw error;
+  }
+  return runTransaction("reader");
+}
 
 // Serial until a captured response needs DB-only retries. Let later items
 // progress at that point, and join all continuations before returning.

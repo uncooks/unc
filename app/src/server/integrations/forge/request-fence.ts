@@ -62,9 +62,14 @@ export function requestsFor(owner: StructuralCiOwner, sha: string, base: string 
   return candidates.flatMap((r) => requestSchema.safeParse(r).data ?? []);
 }
 
-export async function assertRequest(tx: Tx, anchor: RemoteAnchor | undefined, fence: RequestFence) {
+export async function assertRequest(
+  tx: Tx,
+  anchor: RemoteAnchor | undefined,
+  fence: RequestFence,
+  phase: "check" | "reader" = "reader",
+) {
   const { request: r } = fence;
-  const owner = await lockedCiTask(tx, r.taskId, r.sha);
+  const owner = await lockedCiTask(tx, r.taskId, r.sha, undefined, phase);
   const [task] = await tx.select().from(tasks).where(eq(tasks.id, r.taskId));
   if (
     !owner ||

@@ -24,7 +24,7 @@ import { serializeProjectionMutationInput } from "@/server/task-state/transition
 import { classifyTaskConsumer } from "@/lib/task-policy";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
-import { machineReviewReady } from "./review-readiness";
+import { machineReviewReady, readReviewReadiness } from "./review-readiness";
 
 export { readReviewReadiness } from "./review-readiness";
 
@@ -41,10 +41,10 @@ export { readReviewReadiness } from "./review-readiness";
  *   - `readReviewReadiness` (validation round, publication, CI on the published
  *     head, no-CI dwell) decides whether the notification may be raised.
  *
- * The readiness check runs once here and again inside the task-locked claim
- * transaction, so a validation round, publication or CI write committed in
- * between cannot slip past it. Returns true only for the claim winner. Push
- * delivery runs after the notification due time.
+ * The scheduler checks readiness before the claim. The claim checks it under
+ * the task lock, so a validation round, publication or CI write cannot slip
+ * past it. Returns true only for the claim winner. Push delivery runs after
+ * the notification due time.
  *
  * The winning claim also commits the Run dev server reminder when the task has
  * preview on, so the coordinator gets it exactly when the review notification
@@ -133,6 +133,11 @@ export async function maybeNotifyTaskReview(
   // null→now flip actually sends.
   let sentPush = false;
   if (task.ciGreenNotifiedAt == null) {
+    if (
+      options.claimToken !== undefined &&
+      !(await readReviewReadiness(db, taskId, state.phaseChangedAt, now))
+    )
+      return false;
     const url = (await buildTaskPath(db, taskId)) ?? "/";
     sentPush = await claimReviewNotification(
       db,

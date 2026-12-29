@@ -1806,14 +1806,19 @@ async function isPublicationRecoverable(db: AppDbOrTx, effect: TaskEffectRow): P
 }
 
 /** Re-read the immutable designation and released source, not a cached view. */
-export async function exactDesignationCurrent(db: AppDbOrTx, input: PublicationViewInput) {
-  return exactDesignation(db, input, "active");
+export async function exactDesignationCurrent(
+  db: AppDbOrTx,
+  input: PublicationViewInput,
+  options?: { lock?: boolean },
+) {
+  return exactDesignation(db, input, "active", options);
 }
 
 async function exactDesignation(
   db: AppDbOrTx,
   input: PublicationViewInput,
   use: "active" | "settled",
+  options?: { lock?: boolean },
 ) {
   const [task] = await db.select().from(tasks).where(eq(tasks.id, input.taskId));
   if (!task?.remoteId) return false;
@@ -1851,7 +1856,7 @@ async function exactDesignation(
   if (task.codeTarget)
     return (
       pub.providerPullRequestNumber ===
-      (await linkedRequestNumber(db, task, { ...repo, provider: repo.gitProvider }))
+      (await linkedRequestNumber(db, task, { ...repo, provider: repo.gitProvider }, options))
     );
   const op = forgeSelfOperations;
   const [operation] = await db
