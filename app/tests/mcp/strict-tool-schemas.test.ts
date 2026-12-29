@@ -73,7 +73,7 @@ interface McpResponse {
       };
     }[];
     isError?: boolean;
-    _meta?: Record<string, unknown>;
+    _meta?: { "unc/refusal"?: boolean };
   };
   error?: { message: string };
 }

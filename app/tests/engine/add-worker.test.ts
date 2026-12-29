@@ -275,7 +275,7 @@ describe("add_worker coordinator tool", () => {
         result?: {
           isError?: boolean;
           content?: { type: string; text: string }[];
-          _meta?: Record<string, unknown>;
+          _meta?: { "unc/refusal"?: boolean };
         };
       };
       expect(response.result).toMatchObject({
@@ -283,10 +283,12 @@ describe("add_worker coordinator tool", () => {
         content: [{ type: "text", text: "error: audit unavailable" }],
       });
       expect(response.result?._meta?.["unc/refusal"]).toBeUndefined();
-      expect(audit).toHaveBeenCalledWith(
-        expect.anything(),
-        expect.objectContaining({ payload: expect.objectContaining({ tool: "add_worker" }) }),
-      );
+      expect(
+        audit.mock.calls.some(
+          ([, event]) =>
+            event.payload.type === "McpToolCall" && event.payload.tool === "add_worker",
+        ),
+      ).toBe(true);
       const rows = await db.select().from(agents).where(eq(agents.taskId, s.taskId));
       expect(rows).toHaveLength(3);
       const added = must(

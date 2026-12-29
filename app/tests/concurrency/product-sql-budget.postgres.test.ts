@@ -3819,9 +3819,9 @@ describePostgres("product SQL budgets", () => {
     );
     for (const reply of replies) {
       expect(reply.result?.isError, JSON.stringify(reply)).not.toBe(true);
-      expect(reply.result?.content?.[0]?.text).toMatch(/^#[1-9]\d*(?:\tqueued)?$/);
+      expect(reply.result?.content[0]?.text).toMatch(/^#[1-9]\d*(?:\tqueued)?$/);
     }
-    expect(new Set(replies.map((reply) => reply.result?.content?.[0]?.text)).size).toBe(2);
+    expect(new Set(replies.map((reply) => reply.result?.content[0]?.text)).size).toBe(2);
     const assignments = await h.observer
       .select({ content: todos.content, target: todos.targetAgentId, kind: todos.kind })
       .from(todos)

@@ -64,7 +64,7 @@ interface ToolResponse {
   result?: {
     content: { type: string; text: string }[];
     isError?: boolean;
-    _meta?: Record<string, unknown>;
+    _meta?: { "unc/refusal"?: boolean };
   };
   error?: { message: string };
 }

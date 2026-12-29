@@ -38,7 +38,7 @@ interface McpTextContent {
 }
 
 interface McpToolResponse {
-  result?: { content: McpTextContent[]; isError?: boolean; _meta?: Record<string, unknown> };
+  result?: { content: McpTextContent[]; isError?: boolean; _meta?: { "unc/refusal"?: boolean } };
   error?: { message: string };
 }
 

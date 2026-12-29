@@ -39,7 +39,7 @@ const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 type Handler = (input: Record<string, JsonValue>) => Promise<{
   content: { type: "text"; text: string }[];
   isError?: true;
-  _meta?: Record<string, unknown>;
+  _meta?: { "unc/refusal"?: boolean };
 }>;
 
 describePostgres("stop_agent commits before runtime ACK", () => {
