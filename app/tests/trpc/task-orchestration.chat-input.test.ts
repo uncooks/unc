@@ -896,10 +896,7 @@ describe("sendCoordinatorInput", () => {
         ),
       ).toHaveLength(0);
       expect(
-        await db
-          .select()
-          .from(pendingAgentInputs)
-          .where(eq(pendingAgentInputs.id, held?.id ?? "")),
+        await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, held.id)),
       ).toHaveLength(0);
       await expect(caller.sendCoordinatorInput(input)).resolves.toMatchObject({
         ok: true,
