@@ -186,6 +186,19 @@ fn stderr<'a>(client: &str, output: &'a Output) -> &'a str {
     message
 }
 
+fn assert_body_help(help: &str, example: &str) {
+    let content = help.find("\nUse --content TEXT").expect(help);
+    let heredoc = help.find(example).expect(help);
+    let file = help.find("--file PATH").expect(help);
+    assert!(content < heredoc && heredoc < file, "{help}");
+    if let Some(file_option) = help.find("--file <PATH>") {
+        assert!(
+            help.find("--content <TEXT>").expect(help) < file_option,
+            "{help}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn workers_maps_each_command_to_one_tagged_call() {
     const TEXT: &str = "agent\tfailed: reason\n";
@@ -269,6 +282,7 @@ async fn assert_mappings(bin: &str, client: &str, stub: &Stub, cases: &[Case<'_>
 #[tokio::test]
 async fn todos_maps_each_command_to_one_tagged_call_with_inline_bodies() {
     const TEXT: &str = "todo response\n";
+    const ANSWER: &str = "Use `status` to see the result.\nThe report is in $HOME.\n";
     let stub = Stub::start(Reply::Success(TEXT)).await;
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("input with spaces.md");
@@ -331,8 +345,8 @@ async fn todos_maps_each_command_to_one_tagged_call_with_inline_bodies() {
         (
             &["answer", "9", "--file", "-"],
             "answer_question",
-            json!({"id":9,"answer":"answer from stdin\n"}),
-            Some(b"answer from stdin\n"),
+            json!({"id":9,"answer":ANSWER}),
+            Some(ANSWER.as_bytes()),
         ),
         (
             &["raise", "--content", "blocked"],
@@ -390,10 +404,14 @@ async fn todos_rejects_invalid_ids_filters_and_bodies_without_a_call() {
         &["complete", "1", "--file", "-", "--content", "mixed"],
     ] {
         let output = run(TODOS, &stub.origin, "test-bearer", args, None).await;
-        assert!(
-            !stderr("todos", &output).contains("Outcome unknown"),
-            "{args:?}: {output:?}"
-        );
+        let message = stderr("todos", &output);
+        assert!(!message.contains("Outcome unknown"), "{args:?}: {output:?}");
+        if args == ["create"] {
+            assert!(
+                message.contains("provide a body with --content or --file"),
+                "{message}"
+            );
+        }
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -427,11 +445,20 @@ async fn todos_rejects_invalid_ids_filters_and_bodies_without_a_call() {
     )
     .await;
     assert!(stderr("todos", &output).contains("not a regular file"));
-    let help = run(TODOS, &stub.origin, "test-bearer", &["--help"], None).await;
-    assert!(help.status.success());
-    assert!(String::from_utf8(help.stdout)
-        .unwrap()
-        .contains("--file PATH"));
+    for (args, example) in [
+        (
+            &["--help"][..],
+            "todos create --file - <<'EOF'\nFirst line\nSecond line\nEOF\n",
+        ),
+        (
+            &["finish", "--help"],
+            "todos finish 12 --file - <<'EOF'\nFinished the change.\nTests passed.\nEOF\n",
+        ),
+    ] {
+        let help = run(TODOS, &stub.origin, "test-bearer", args, None).await;
+        assert!(help.status.success());
+        assert_body_help(&String::from_utf8(help.stdout).unwrap(), example);
+    }
     assert!(stub.calls.lock().unwrap().is_empty());
 }
 
@@ -504,12 +531,41 @@ async fn workers_rejects_moved_commands_and_invalid_bodies_without_a_call() {
     assert!(help.status.success());
     let help = String::from_utf8(help.stdout).unwrap();
     assert!(help.contains("six minutes"), "{help}");
+    assert_body_help(
+        &help,
+        "workers fork AGENT --file - <<'EOF'\nFirst line\nSecond line\nEOF\n",
+    );
     assert!(
         !help
             .lines()
             .any(|line| matches!(line.split_whitespace().next(), Some("assign" | "ask"))),
         "{help}"
     );
+    for verb in ["add", "fork"] {
+        let help = run(
+            WORKERS,
+            &stub.origin,
+            "test-bearer",
+            &[verb, "--help"],
+            None,
+        )
+        .await;
+        assert!(help.status.success());
+        let help = String::from_utf8(help.stdout).unwrap();
+        assert_body_help(
+            &help,
+            &format!("workers {verb} AGENT --file - <<'EOF'\nFirst line\nSecond line\nEOF\n"),
+        );
+        assert!(help.contains("Only one body may come from stdin"), "{help}");
+        if verb == "fork" {
+            assert!(help.contains("six minutes"), "{help}");
+            assert!(
+                help.find("--source-content <TEXT>").unwrap()
+                    < help.find("--source-file <PATH>").unwrap(),
+                "{help}"
+            );
+        }
+    }
     assert!(stub.calls.lock().unwrap().is_empty());
 }
 

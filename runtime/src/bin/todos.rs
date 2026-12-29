@@ -9,11 +9,31 @@ use unc_runtime::mcp_proxy::ASSIGNMENT_BYTES;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const CHECK_REPLY: &str =
     "End your turn so the reply can arrive; if you have access, check `todos list --status all`.";
+const BODY_HELP: &str =
+    "Use --content TEXT for inline text. For long or multi-line text, send the body
+in one shell call:
+
+todos create --file - <<'EOF'
+First line
+Second line
+EOF
+
+Use --file PATH when the body already exists as a file.";
+const FINISH_HELP: &str =
+    "Use --content TEXT for inline text. For long or multi-line text, send the body
+in one shell call:
+
+todos finish 12 --file - <<'EOF'
+Finished the change.
+Tests passed.
+EOF
+
+Use --file PATH when the body already exists as a file.";
 
 #[derive(Parser)]
 #[command(
     about = "Manage todos on this task (defaults to list)",
-    after_help = "Supply a body with --file PATH (use - for stdin) or --content TEXT."
+    after_help = BODY_HELP
 )]
 struct Cli {
     #[arg(
@@ -62,6 +82,7 @@ enum Command {
     /// Resolve a blocker
     Resolve(Completion),
     /// Finish an assignment
+    #[command(after_help = FINISH_HELP)]
     Finish(Completion),
 }
 
@@ -101,12 +122,12 @@ impl Status {
 #[derive(Args)]
 #[group(multiple = false)]
 struct Body {
-    /// Read the body from a UTF-8 file (or - for stdin)
-    #[arg(long, value_name = "PATH")]
-    file: Option<PathBuf>,
     /// Use inline text for the body
     #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
     content: Option<String>,
+    /// Read an existing UTF-8 file (or - for stdin)
+    #[arg(long, value_name = "PATH")]
+    file: Option<PathBuf>,
 }
 
 impl Body {
@@ -119,7 +140,7 @@ impl Body {
 
     fn read_required(self) -> Result<String, CommandError> {
         self.read()?
-            .ok_or_else(|| CommandError::Usage("provide a body with --file or --content".into()))
+            .ok_or_else(|| CommandError::Usage("provide a body with --content or --file".into()))
     }
 }
 

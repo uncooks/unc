@@ -9,11 +9,35 @@ use unc_runtime::mcp_cli::{self, Call, CommandError};
 use unc_runtime::mcp_proxy::ASSIGNMENT_BYTES;
 
 const WORKERS_FORK_TIMEOUT: Duration = Duration::from_secs(360);
+const ADD_HELP: &str =
+    "Use --content TEXT for inline text. For long or multi-line text, send the body
+in one shell call:
+
+workers add AGENT --file - <<'EOF'
+First line
+Second line
+EOF
+
+Only one body may come from stdin. Use --file PATH when the body already exists
+as a file.";
+const FORK_HELP: &str =
+    "Use --content TEXT for inline text. For long or multi-line text, send the body
+in one shell call:
+
+workers fork AGENT --file - <<'EOF'
+First line
+Second line
+EOF
+
+Only one body may come from stdin, including the source assignment. Use
+--file PATH when the body already exists as a file.
+
+Fork waits up to six minutes for the reply; set a longer shell timeout.";
 
 #[derive(Parser)]
 #[command(
     about = "Coordinate agents on this task (defaults to list)",
-    after_help = "Use --file - to read stdin once. Fork waits up to six minutes for the reply; set a longer shell timeout."
+    after_help = FORK_HELP
 )]
 struct Cli {
     #[arg(
@@ -34,22 +58,24 @@ enum Command {
     /// Show one agent
     Get { agent: String },
     /// Add fresh workers, one per body (up to eight)
+    #[command(after_help = ADD_HELP)]
     Add {
         agent: String,
         #[command(flatten)]
         bodies: Bodies,
     },
     /// Copy an agent's context, one fork per body (up to eight)
+    #[command(after_help = FORK_HELP)]
     Fork {
         source: String,
         #[command(flatten)]
         bodies: Bodies,
-        /// Give the source a separate assignment from a file (or - for stdin)
-        #[arg(long, conflicts_with = "source_content", value_name = "PATH")]
-        source_file: Option<PathBuf>,
         /// Give the source a separate assignment inline
         #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
         source_content: Option<String>,
+        /// Give the source a separate assignment from an existing file (or - for stdin)
+        #[arg(long, conflicts_with = "source_content", value_name = "PATH")]
+        source_file: Option<PathBuf>,
     },
     /// Stop a worker
     Stop { agent: String },
@@ -58,12 +84,12 @@ enum Command {
 #[derive(Args)]
 #[group(required = true, multiple = false)]
 struct Bodies {
-    /// Read a body from a UTF-8 file (or - for stdin)
-    #[arg(long, value_name = "PATH")]
-    file: Vec<PathBuf>,
     /// Use inline text for a body
     #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
     content: Vec<String>,
+    /// Read an existing UTF-8 file (or - for stdin)
+    #[arg(long, value_name = "PATH")]
+    file: Vec<PathBuf>,
 }
 
 impl Bodies {
@@ -76,7 +102,9 @@ impl Bodies {
 
     fn read(self, source_file: Option<&Path>) -> Result<Vec<String>, CommandError> {
         if !(1..=8).contains(&(self.file.len() + self.content.len())) {
-            return Err(CommandError::Usage("provide between 1 and 8 bodies".into()));
+            return Err(CommandError::Usage(
+                "provide between 1 and 8 bodies with --content or --file".into(),
+            ));
         }
         let source_stdin = usize::from(source_file == Some(Path::new("-")));
         if self.stdin_count() + source_stdin > 1 {
