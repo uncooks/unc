@@ -62,22 +62,17 @@ export const secretBindingSchema = z
 export type SecretBinding = z.infer<typeof secretBindingSchema>;
 
 /** Canonical destinations are authenticated along with the ciphertext. */
-export function canonicalSecretUrl(input: string, ssh = false): string {
+export function canonicalSecretUrl(input: string): string {
   const url = new URL(input);
   // The URL itself is not echoed: a refused one may carry credentials.
-  if (!(ssh ? url.protocol === "ssh:" : url.protocol === "http:" || url.protocol === "https:"))
+  if (url.protocol !== "http:" && url.protocol !== "https:")
     throw new Error(
-      `Invalid secret destination URL: protocol ${url.protocol} is not ${ssh ? "ssh:" : "http: or https:"}`,
+      `Invalid secret destination URL: protocol ${url.protocol} is not http: or https:`,
     );
   if (url.username || url.password)
     throw new Error("Invalid secret destination URL: it must not contain a username or password");
   if (url.hash || input.includes("#"))
     throw new Error("Invalid secret destination URL: it must not contain a # fragment");
-  if (ssh) {
-    if (url.hostname.startsWith("[")) throw new Error("SSH push does not support IPv6 hosts");
-    url.hostname = new URL(`http://${url.host}`).hostname;
-    if (url.port === "22") url.port = "";
-  }
   return url.href;
 }
 export function secretOrigin(input: string): string {

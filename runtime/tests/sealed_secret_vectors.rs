@@ -145,29 +145,21 @@ fn typescript_canonicalization_vectors_match_rust() {
     let v = vectors();
     for case in v["canonicalizationCases"].as_array().unwrap() {
         let input = case["input"].as_str().unwrap();
-        let ssh = case["ssh"].as_bool().unwrap_or(false);
         assert_eq!(
-            envelope::canonical_secret_url(input, ssh).unwrap(),
+            envelope::canonical_server_url(input).unwrap(),
             case["canonical"].as_str().unwrap(),
             "{input}"
         );
         assert_eq!(
-            envelope::canonical_secret_origin(input, ssh).unwrap(),
+            envelope::canonical_origin(input).unwrap(),
             case["origin"].as_str().unwrap(),
             "{input}"
         );
     }
     for case in v["invalidCanonicalizationCases"].as_array().unwrap() {
         let input = case["input"].as_str().unwrap();
-        let ssh = case["ssh"].as_bool().unwrap_or(false);
-        assert!(
-            envelope::canonical_secret_url(input, ssh).is_err(),
-            "{input}"
-        );
-        assert!(
-            envelope::canonical_secret_origin(input, ssh).is_err(),
-            "{input}"
-        );
+        assert!(envelope::canonical_server_url(input).is_err(), "{input}");
+        assert!(envelope::canonical_origin(input).is_err(), "{input}");
     }
 }
 

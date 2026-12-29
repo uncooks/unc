@@ -247,21 +247,14 @@ SBKtVM/KGWKomDN5H8+UkLumC3lfCQ/jR9ZtP5mk/1n9l0e9WVM1xa4Gk+H+jiO6
           canonical: "https://gitlab.example.test:80/group/a@b.git",
           origin: "https://gitlab.example.test:80",
         },
-        {
-          input: "ssh://EXAMPLE.com:22/repo",
-          canonical: "ssh://example.com/repo",
-          origin: "ssh://example.com",
-          ssh: true,
-        },
       ],
       invalidCanonicalizationCases: [
-        { input: "ssh://[2001:db8::1]/repo", ssh: true },
+        { input: "ssh://example.com/repo" },
         { input: "https://user:password@example.com/api" },
         { input: "https://example.com/api#fragment" },
         { input: "https://example.com/#" },
         { input: "file:///tmp/repo" },
         { input: "ftp://example.com/repo" },
-        { input: "ssh://git@example.com/repo", ssh: true },
       ],
       negativeCases: [
         {
