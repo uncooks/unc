@@ -65,7 +65,7 @@ describe("runtime-backed MCP mutation inventory", () => {
     ["coordinator", false, "ask_user"],
     ["coordinator", true, "ask_user"],
     ["manager", false, "ask_user"],
-    ["worker", false, "raise_blocker"],
+    ["worker", false, "Use `todos raise --file PATH`"],
   ] as const)("directs %s (goalie=%s) to the correct unblock tool", (role, isGoalie, tool) => {
     expect(taskPausedToolError({ role, isGoalie })).toBe(
       `Task paused by user. ${tool} if you are blocked`,

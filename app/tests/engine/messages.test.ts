@@ -283,11 +283,20 @@ describe("goal bridge notices", () => {
 
   it("names the parent-side question todo in an escalation", () => {
     const questionRef = "unc://hub/task/7/3";
-    expect(formatGoalChildStatusNotice({ ...child, reason: "escalation", questionRef })).toBe(
-      "A goal child escalated a question. Read unc://hub/task/7/3 and use answer_question to unblock it.\nchild: unc://unc/task/12 (Repair delivery)",
+    expect(
+      formatGoalChildStatusNotice({ ...child, reason: "escalation", questionRef, questionSeq: 3 }),
+    ).toBe(
+      "A goal child escalated a question. Read unc://hub/task/7/3 and use `todos answer 3 --file PATH` to unblock it.\nchild: unc://unc/task/12 (Repair delivery)",
     );
-    expect(formatCollabChildReviewNotice({ ...child, reason: "escalation", questionRef })).toBe(
-      "A child escalated a question. Read unc://hub/task/7/3 and use answer_question to unblock it.\nchild: unc://unc/task/12 (Repair delivery)",
+    expect(
+      formatCollabChildReviewNotice({
+        ...child,
+        reason: "escalation",
+        questionRef,
+        questionSeq: 3,
+      }),
+    ).toBe(
+      "A child escalated a question. Read unc://hub/task/7/3 and use `todos answer 3 --file PATH` to unblock it.\nchild: unc://unc/task/12 (Repair delivery)",
     );
   });
 
@@ -385,7 +394,7 @@ describe("todo and Slack fragments", () => {
       "[assignment #5 finished] by worker: done (commit def456)",
     );
     expect(formatCascadeReadyLine(5, "worker", "done", "def456", 4)).toBe(
-      "[assignment #5 finished] by worker (re: blocker #4): done (commit def456) (use resolve_blocker on blocker #4)",
+      "[assignment #5 finished] by worker (re: blocker #4): done (commit def456) (use `todos resolve 4 --file PATH`)",
     );
   });
 

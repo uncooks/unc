@@ -647,7 +647,9 @@ describe("add_worker coordinator tool", () => {
       expect(w2Inputs.length).toBeGreaterThan(0);
       expect(w1Inputs[0]?.payload).toMatch(/\[assignment #\d+\] from coordinator: /);
       expect(w1Inputs[0]?.payload).toContain("Fix the eslint error in foo.ts");
-      expect(w1Inputs[0]?.payload).toContain("(use finish_assignment)");
+      expect(w1Inputs[0]?.payload).toMatch(
+        /\[assignment #(\d+)\] from coordinator: .* \(use `todos finish \1 --file PATH`\)/s,
+      );
       // No spawn-specific preamble (unlike fork's "You have been forked from ...").
       expect(w1Inputs[0]?.payload).not.toContain("forked");
       expect(w2Inputs[0]?.payload).toContain("Fix the eslint error in bar.ts");

@@ -199,7 +199,7 @@ function expectPaused(
 ) {
   expect(response.error, context).toBeUndefined();
   expect(response.result?.isError, context).toBe(true);
-  const message = `Task paused by user. ${role === "worker" ? "raise_blocker" : "ask_user"} if you are blocked`;
+  const message = `Task paused by user. ${role === "worker" ? "Use `todos raise --file PATH`" : "ask_user"} if you are blocked`;
   expect(response.result?.content[0]?.text, context).toBe(
     machine ? JSON.stringify({ error: message }) : `error: ${message}`,
   );

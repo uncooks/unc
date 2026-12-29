@@ -876,8 +876,9 @@ describe("e2e flow: coordinator + 2 workers with blocker delegation", () => {
         .select()
         .from(pendingAgentInputs)
         .where(eq(pendingAgentInputs.targetAgentId, coordId));
+      const resolveHint = `(use \`todos resolve ${String(blockerTodo.seq)} --file PATH\`)`;
       const delegateNotif = must(
-        pendingForCoord.find((p) => p.payload.includes("(use resolve_blocker on blocker #")),
+        pendingForCoord.find((p) => p.payload.includes(resolveHint)),
         "cascade notification",
       );
       expect(delegateNotif.payload).toContain(`#${String(blockerTodo.seq)}`);
@@ -890,7 +891,7 @@ describe("e2e flow: coordinator + 2 workers with blocker delegation", () => {
               c.type === "SendInput" &&
               c.agentId === String(coordId) &&
               typeof c.text === "string" &&
-              c.text.includes("(use resolve_blocker on blocker #"),
+              c.text.includes(resolveHint),
           );
           return found.length >= 1 ? found : null;
         },

@@ -559,7 +559,7 @@ describePostgres("a validator pass across a provider retry under real contention
       }
       await pause;
       await expect(completion).rejects.toThrow(
-        "Task paused by user. raise_blocker if you are blocked",
+        "Task paused by user. Use `todos raise --file PATH` if you are blocked",
       );
       expect(
         (await signaller.db.select().from(validations).where(eq(validations.id, pass.id)))[0],

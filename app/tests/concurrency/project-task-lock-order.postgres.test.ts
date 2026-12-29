@@ -3553,6 +3553,7 @@ describePostgres("goal child lock order", () => {
     expect(replay.result).toEqual({
       isError: true,
       content: [{ type: "text", text: "error: todo already completed" }],
+      _meta: { "unc/refusal": true },
     });
     await flushBackgroundWork();
     await dispatchGoalAnswerPropagation(seeder.db, goal.goalTaskId, mirror.id);
