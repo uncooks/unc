@@ -1741,8 +1741,6 @@ export async function buildCoordinatorInitialPrompt(
   );
 }
 
-export { buildTaskAssignment } from "@/server/engine/messages";
-
 export async function buildInitialPrompt(
   db: AppDb,
   opts: {

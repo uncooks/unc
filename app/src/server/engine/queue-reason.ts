@@ -11,10 +11,6 @@ export type QueueReason =
   | "lock_lost"
   | "send_failed";
 
-export function queueReasonNeedsNotice(reason: QueueReason): boolean {
-  return reason !== "busy";
-}
-
 export function queuedReasonForAgent(
   row: Pick<
     typeof agents.$inferSelect,

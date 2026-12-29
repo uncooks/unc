@@ -550,7 +550,7 @@ export type AgentColumn = keyof typeof agents.$inferSelect;
  * `executionGeneration` because `validationRunning` joins the validator agent on
  * it. `agents.detail` covers the identity fields of the rows returned by
  * `task.agentSlice`, and `agents.status` its per-agent status fields, which a
- * frame patches in place (`AGENT_SLICE_STATUS_FIELDS`); `turnIncarnationId` and
+ * frame patches in place; `turnIncarnationId` and
  * `runtimeSpawnTerminalIncarnationId` feed its `startPending`. `agents.roster` covers the identity columns that say which
  * agents and roles are on the task, read by the validation and joinable-role
  * slices (the validation slice also names each pass's validator, goal-owned

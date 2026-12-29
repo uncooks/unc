@@ -5,7 +5,7 @@ import { projectIntegrations, runtimes, members, workflows } from "@/server/db/s
 import { lockAccountNotDeleting } from "@/server/db/account-deletion-authority";
 import { taskChannels } from "@/server/db/schema";
 import { decryptSlackBotToken } from "@/server/app-secrets";
-import { startAccountHardDeletion } from "@/server/engine/hard-delete";
+import { markAccountHardDeletionStarted } from "@/server/engine/hard-delete";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import {
@@ -184,7 +184,7 @@ describePostgres("Slack provider storage authority", () => {
 
     // Account deletion starts its clock, then revokes, as the deletion pipeline does.
     const deletion = (async () => {
-      await startAccountHardDeletion(second.db, scaffold.accountId);
+      await second.db.transaction((tx) => markAccountHardDeletionStarted(tx, scaffold.accountId));
       return revokeSlackAccountInstallationsForDeletion(second.db, scaffold.accountId);
     })();
     await env.waitUntilBlocked(second);

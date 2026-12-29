@@ -1,3 +1,4 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import { confirmTestAgentDataRemoval } from "../helpers/runtime-fixtures";
 import type { ForgeOperationOptions } from "@/server/git/provider-types";
 import * as memberPublicationFence from "@/server/engine/results/pinned-publication-fence";
@@ -9,10 +10,7 @@ import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { createParticipationPeer, expectTaskParticipation } from "../helpers/task-participation";
 import { seedSubmittedGoalChildResult } from "../helpers/result-fixtures";
 import { submitResult } from "@/server/engine/results/service";
-import {
-  ensureManagerTask,
-  insertClientMcpManagerAgent,
-} from "@/server/engine/manager-provisioning";
+import { ensureManagerTask } from "@/server/engine/manager-provisioning";
 import { registerMemoryTools } from "@/server/mcp/tools/memory";
 import { call, makeMockServer, makeRunTool } from "../helpers/memory-tool-harness";
 import { DORMANCY_PARK_STOP_REASON } from "@/server/engine/dormancy-wake";
@@ -4329,7 +4327,7 @@ it("resumes notice-backed Result work after a late restriction and exact manager
       .set({ visibility: 4, version: 3, content: "Restricted replacement" })
       .where(eq(memories.id, memoryId));
     const managerTask = await ensureManagerTask(db, { userId: f.userId, projectId: f.projectId });
-    const managerAgent = await insertClientMcpManagerAgent(db, {
+    const managerAgent = await seedClientMcpAgent(db, {
       taskId: managerTask.id,
       roleId: f.coordinatorRoleId,
       agentConfig: { type: "claude", model: "opus" },
@@ -4613,7 +4611,7 @@ async function reopenAfterAuthorizedMemoryRepair(
   expect(JSON.stringify(handoff)).toContain("Open the project manager chat");
   expect(JSON.stringify(handoff)).not.toContain("manager only concurrent");
   const managerTask = await ensureManagerTask(db, { userId: f.userId, projectId: f.projectId });
-  const managerAgent = await insertClientMcpManagerAgent(db, {
+  const managerAgent = await seedClientMcpAgent(db, {
     taskId: managerTask.id,
     roleId: f.coordinatorRoleId,
     agentConfig: { type: "claude", model: "opus" },
@@ -5770,7 +5768,7 @@ it("transfers a multi-head notice before continuing partial manager and public c
       .set({ visibility: 4, version: 3, content: "Restricted replacement" })
       .where(eq(memories.id, memoryId));
     const managerTask = await ensureManagerTask(db, { userId: f.userId, projectId: f.projectId });
-    const managerAgent = await insertClientMcpManagerAgent(db, {
+    const managerAgent = await seedClientMcpAgent(db, {
       taskId: managerTask.id,
       roleId: f.coordinatorRoleId,
       agentConfig: { type: "claude", model: "opus" },

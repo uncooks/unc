@@ -43,7 +43,7 @@ import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
   prepareHardDelete,
   settleHardDelete,
-  startAccountHardDeletion,
+  markAccountHardDeletionStarted,
   startProjectHardDeletion,
   type HardDeleteScope,
 } from "@/server/engine/hard-delete";
@@ -2212,7 +2212,9 @@ describePostgres("Canvas access reconcile races", () => {
         observedNormal = Promise.allSettled([pendingNormal]);
         await normalReached.wait;
         if (clockScope === "account")
-          await startAccountHardDeletion(writer.db, fixture.owner.accountId);
+          await writer.db.transaction((tx) =>
+            markAccountHardDeletionStarted(tx, fixture.owner.accountId),
+          );
         else await startProjectHardDeletion(writer.db, [fixture.owner.projectId]);
         normalMayStart.release();
         await expect(pendingNormal).rejects.toMatchObject({

@@ -185,8 +185,7 @@ function summarize(rows: readonly { id: string | null; total: number }[]): {
  * yields NULL and a `WHERE` reads that as false — a row with no
  * `state.newState` would be silently dropped instead of kept.
  *
- * Defensive rather than load-bearing today: every writer of this event type
- * (the runtime path and `appendAgentStateEvent`) emits the nested
+ * Writers of this event type emit the nested
  * `state: { newState }` shape, and a row without it fails `runtimeSignalSchema`
  * and is dropped by `uiEventWireFromRowOrNull` before it could reach a client
  * anyway. Kept because the correct operator costs nothing and the failure mode

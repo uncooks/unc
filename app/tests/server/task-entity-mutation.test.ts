@@ -45,11 +45,7 @@ import {
   recomputeTaskEntityFields,
   recomputeTaskEntityFieldsBatch,
 } from "@/server/task-state/entity-recompute";
-import {
-  AGENT_SLICE_STATUS_FIELDS,
-  resolveAgentSliceRows,
-  resolveUsageBundle,
-} from "@/server/engine/task-views";
+import { resolveAgentSliceRows, resolveUsageBundle } from "@/server/engine/task-views";
 import { ulid } from "ulid";
 import { InMemoryTaskEntityStore, type TaskEntitySnapshot } from "@/server/task-state/entity-store";
 import { getTaskEntityStore } from "@/server/process-task-entity-store";
@@ -64,6 +60,33 @@ import {
 } from "../helpers/db";
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import { createObservedTaskEntityBoundary } from "../helpers/task-entity-boundary";
+
+const AGENT_SLICE_STATUS_FIELDS = [
+  "state",
+  "executionPaused",
+  "slotWait",
+  "hasProcess",
+  "resourceUsage",
+  "startPending",
+  "startRequestedAt",
+  "spawnIncarnationId",
+  "spawnTerminal",
+  "stopReason",
+  "hasSession",
+  "runtimeId",
+  "branchName",
+  "branchStatus",
+  "errorType",
+  "lastErrorKind",
+  "lastErrorMessage",
+  "retryNotBefore",
+  "devServerUrl",
+  "playwrightSessions",
+  "runningMs",
+  "runningSince",
+  "executionGeneration",
+  "hasStartOwner",
+] as const;
 
 const NOW = new Date("2026-09-07T12:00:00.000Z");
 

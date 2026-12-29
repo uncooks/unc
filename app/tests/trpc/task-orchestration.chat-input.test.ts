@@ -88,11 +88,8 @@ import {
 } from "@/server/lifecycle/projector";
 import { verifyAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
-import {
-  CommandAckTimeoutError,
-  isRuntimeConnected,
-  registerStubRuntimeSocket,
-} from "@/server/runtime/connection";
+import { isRuntimeConnected, registerStubRuntimeSocket } from "@/server/runtime/connection";
+import { CommandAckTimeoutError } from "@/server/runtime/command-errors";
 import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
 import { runDueWorkJobBatch } from "@/server/scheduler/due-work";
 import { registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";

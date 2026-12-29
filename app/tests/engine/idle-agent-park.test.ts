@@ -2,7 +2,7 @@ import { AUTO_START_MAX } from "@/server/engine/auto-start-budget";
 import { presentedAgentState } from "@/server/engine/idle-agent-rest";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { promoteToManagerTask, seedCoveringUserChat, updateTaskPolicy } from "../helpers/fixtures";
-import { loadAgentAudience } from "@/server/engine/agent-rule-prompts";
+import { classifyAgentAudience } from "@/server/engine/agent-rule-prompts";
 import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import { resetCounterForUserAction } from "@/server/engine/system-input-counter";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
@@ -28,9 +28,9 @@ import {
   exactIdleRestStop,
   idleAgentProcessDeadline,
   idleProcessEligible,
-  publicAgentState,
   sweepIdleAgentProcesses,
 } from "@/server/engine/idle-agent-park";
+import { publicAgentState } from "@/server/engine/idle-agent-rest";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import {
   LifecycleProjectionMismatchError,
@@ -1307,7 +1307,8 @@ describe("idle process rest exit and resume", () => {
         });
       else if (shape === "manager") await promoteToManagerTask(db, s);
       const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
-      expect(task?.executionPolicy.retention).toBe(retention);
+      if (!task) throw new Error("Missing task");
+      expect(task.executionPolicy.retention).toBe(retention);
       await db
         .update(agents)
         .set({
@@ -1315,7 +1316,12 @@ describe("idle process rest exit and resume", () => {
           restartAttempts: 2,
           promptSnapshotFingerprint: {
             version: 1,
-            audience: await loadAgentAudience(db, id),
+            audience: classifyAgentAudience({
+              isManager: shape === "manager",
+              isCoordinator: true,
+              isValidator: false,
+              taskKind: task.kind,
+            }),
             agentConfig: { type: "claude", model: "opus", effort: null },
           },
         })

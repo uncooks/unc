@@ -2680,7 +2680,7 @@ export const tasks = pgTable(
      * non-conversation coordinators spend one review per task regardless of
      * the anchor. Validators never owe a dream.
      *
-     * Cleared on abort, on wake (`wakeConversationalTask` /
+     * Cleared on abort, on wake (`wakeConversationalTaskInTransaction` /
      * `reopenConversationalTaskForAgent`), and by the park itself.
      */
     dormancyStartedAt: timestamp("dormancy_started_at", { mode: "date", withTimezone: true }),

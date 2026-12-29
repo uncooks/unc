@@ -1,3 +1,4 @@
+import { parseUiEventWireJson } from "@/lib/ui-event-wire";
 import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import {
   TEST_CONNECTION_ID,
@@ -10,7 +11,6 @@ import {
 import { afterEach, describe, expect, it } from "vitest";
 import { and, asc, eq } from "drizzle-orm";
 import type { WebSocket } from "ws";
-import { appendAgentStateEvent } from "@/server/engine/events";
 import {
   agents,
   events,
@@ -27,6 +27,7 @@ import type { TaskEntityChangeFrame } from "@/lib/task-entity-frame";
 import { registerUiTaskSubscriber, resetUiHubForTests } from "@/server/ui/hub";
 import {
   SYSTEM_INPUT_LOOP_THRESHOLD,
+  resetCounterForUserAction,
   tryIncrementAndMaybeError,
 } from "@/server/engine/system-input-counter";
 import { uiEventWireFromRow } from "@/server/ui/event-wire";
@@ -181,9 +182,22 @@ function stateName(row: typeof events.$inferSelect): string | false {
   return false;
 }
 
+async function sendState(
+  runtimeId: string,
+  payload: Extract<RuntimeSignal, { type: "AgentStateChanged" }>,
+  overrides: Partial<RuntimeSignalContext> = {},
+) {
+  const signal = orderedStatePayload(payload);
+  const ctx = { ...fakeCtx(runtimeId), ...overrides };
+  const outcome = await handleRuntimeSignal(signal, ctx);
+  await outcome.effects?.();
+  return { signal, ctx, outcome };
+}
+
 describe("immutable runtime working AgentStateChanged history", () => {
   it("retains consecutive working facts and publishes each one", async () => {
-    const { db, taskId, workerAgentId, membershipId, accountId, userId, projectId } = await setup();
+    const { db, runtimeId, taskId, workerAgentId, membershipId, accountId, userId, projectId } =
+      await setup();
     const socket = new MockWebSocket();
     const unsubscribe = registerUiTaskSubscriber(taskId, asWs(socket), "verbose", {
       membershipId,
@@ -192,27 +206,16 @@ describe("immutable runtime working AgentStateChanged history", () => {
       projectId,
     });
 
-    const first = await appendAgentStateEvent(db, {
-      taskId,
-      agentId: workerAgentId,
-      source: "runtime",
-      payload: workingPayload(workerAgentId, "Reading · first"),
-    });
-    const second = await appendAgentStateEvent(db, {
-      taskId,
-      agentId: workerAgentId,
-      source: "runtime",
-      payload: workingPayload(workerAgentId, "Testing · latest"),
-    });
+    await sendState(runtimeId, workingPayload(workerAgentId, "Reading · first"));
+    await sendState(runtimeId, workingPayload(workerAgentId, "Testing · latest"));
     unsubscribe();
 
-    if (!first || !second) throw new Error("expected both working events to be inserted");
-    expect(second.id > first.id).toBe(true);
     const rows = await stateRows(db, taskId, workerAgentId);
     expect(rows).toHaveLength(2);
-    expect(rows[0]?.id).toBe(first.id);
-    expect(rows[1]?.id).toBe(second.id);
-    expect(rows[1]?.payload).toEqual(workingPayload(workerAgentId, "Testing · latest"));
+    const [first, second] = rows;
+    if (!first || !second) throw new Error("Expected both working events");
+    expect(second.id > first.id).toBe(true);
+    expect(second.payload).toMatchObject(workingPayload(workerAgentId, "Testing · latest"));
     expect(
       socket.sentMessages
         .map((message) => JSON.parse(message) as { id?: string })
@@ -223,24 +226,24 @@ describe("immutable runtime working AgentStateChanged history", () => {
   // The journal keeps both facts. Presentation folds them to the newest
   // activity without rewriting storage.
   it("collapses immutable history on the read side", async () => {
-    const { db, taskId, workerAgentId } = await setup();
+    const { db, runtimeId, taskId, workerAgentId, membershipId, accountId, userId, projectId } =
+      await setup();
 
-    const first = await appendAgentStateEvent(db, {
-      taskId,
-      agentId: workerAgentId,
-      source: "runtime",
-      payload: workingPayload(workerAgentId, "Reading · first"),
+    const socket = new MockWebSocket();
+    const unsubscribe = registerUiTaskSubscriber(taskId, asWs(socket), "verbose", {
+      membershipId,
+      accountId,
+      userId,
+      projectId,
     });
-    const second = await appendAgentStateEvent(db, {
-      taskId,
-      agentId: workerAgentId,
-      source: "runtime",
-      payload: workingPayload(workerAgentId, "Testing · latest"),
-    });
-    if (!first || !second) throw new Error("expected both working events to be inserted");
+    await sendState(runtimeId, workingPayload(workerAgentId, "Reading · first"));
+    await sendState(runtimeId, workingPayload(workerAgentId, "Testing · latest"));
 
+    unsubscribe();
     const rows = await stateRows(db, taskId, workerAgentId);
     expect(rows).toHaveLength(2);
+    const second = rows.at(-1);
+    if (!second) throw new Error("Expected the latest working event");
     const replayed = rows.map(uiEventWireFromRow);
     expect(latestWorkingActivityFromUiEvents(replayed, workerAgentId)).toEqual({
       activity: { type: "tool_call", detail: "Testing · latest" },
@@ -248,34 +251,22 @@ describe("immutable runtime working AgentStateChanged history", () => {
     });
 
     // The live client and a database replay see the same immutable rows.
-    const live = [first, second].map(uiEventWireFromRow);
+    const live = socket.sentMessages.flatMap((message) => {
+      const row = parseUiEventWireJson(message);
+      return row === null ? [] : [row];
+    });
     expect(latestWorkingActivityFromUiEvents(live, workerAgentId)).toEqual(
       latestWorkingActivityFromUiEvents(replayed, workerAgentId),
     );
   });
 
   it("serializes concurrent appends for the same agent without deleting evidence", async () => {
-    const { db, taskId, workerAgentId } = await setup();
-    await appendAgentStateEvent(db, {
-      taskId,
-      agentId: workerAgentId,
-      source: "runtime",
-      payload: workingPayload(workerAgentId, "Running · predecessor"),
-    });
+    const { db, runtimeId, taskId, workerAgentId } = await setup();
+    await sendState(runtimeId, workingPayload(workerAgentId, "Running · predecessor"));
 
     await Promise.all([
-      appendAgentStateEvent(db, {
-        taskId,
-        agentId: workerAgentId,
-        source: "runtime",
-        payload: workingPayload(workerAgentId, "Running · overlap one"),
-      }),
-      appendAgentStateEvent(db, {
-        taskId,
-        agentId: workerAgentId,
-        source: "runtime",
-        payload: workingPayload(workerAgentId, "Running · overlap two"),
-      }),
+      sendState(runtimeId, workingPayload(workerAgentId, "Running · overlap one")),
+      sendState(runtimeId, workingPayload(workerAgentId, "Running · overlap two")),
     ]);
 
     const rows = await stateRows(db, taskId, workerAgentId);
@@ -291,19 +282,9 @@ describe("immutable runtime working AgentStateChanged history", () => {
   it("serializes concurrent runtime idle and system error boundaries", async () => {
     const { db, runtimeId, taskId, coordinatorAgentId, workerAgentId } = await setup();
 
-    await appendAgentStateEvent(db, {
-      taskId,
-      agentId: workerAgentId,
-      source: "runtime",
-      payload: workingPayload(workerAgentId, "Running · worker predecessor"),
-    });
+    await sendState(runtimeId, workingPayload(workerAgentId, "Running · worker predecessor"));
     await Promise.all([
-      appendAgentStateEvent(db, {
-        taskId,
-        agentId: workerAgentId,
-        source: "runtime",
-        payload: workingPayload(workerAgentId, "Running · worker overlap"),
-      }),
+      sendState(runtimeId, workingPayload(workerAgentId, "Running · worker overlap")),
       handleRuntimeSignal(
         orderedStatePayload(statePayload(workerAgentId, "idle")),
         fakeCtx(runtimeId),
@@ -319,23 +300,16 @@ describe("immutable runtime working AgentStateChanged history", () => {
     expect(workerStates[0]).toBe("working");
     expect(workerStates).toContain("idle");
 
-    await appendAgentStateEvent(db, {
-      taskId,
-      agentId: coordinatorAgentId,
-      source: "runtime",
-      payload: workingPayload(coordinatorAgentId, "Running · coordinator predecessor"),
-    });
+    await sendState(
+      runtimeId,
+      workingPayload(coordinatorAgentId, "Running · coordinator predecessor"),
+    );
     await db
       .update(agents)
       .set({ systemInputCount: SYSTEM_INPUT_LOOP_THRESHOLD - 1 })
       .where(eq(agents.id, coordinatorAgentId));
     await Promise.all([
-      appendAgentStateEvent(db, {
-        taskId,
-        agentId: coordinatorAgentId,
-        source: "runtime",
-        payload: workingPayload(coordinatorAgentId, "Running · coordinator overlap"),
-      }),
+      sendState(runtimeId, workingPayload(coordinatorAgentId, "Running · coordinator overlap")),
       tryIncrementAndMaybeError(db, {
         taskId,
         agentId: coordinatorAgentId,
@@ -393,34 +367,20 @@ describe("immutable runtime working AgentStateChanged history", () => {
   it("preserves system state boundaries and another agent's working event", async () => {
     const { db, taskId, coordinatorAgentId, workerAgentId } = await setup();
 
-    await appendAgentStateEvent(db, {
+    await sendState(runtimeId, workingPayload(workerAgentId, "Running · worker before system"));
+    await sendState(runtimeId, workingPayload(coordinatorAgentId, "Running · coordinator"));
+    await db
+      .update(agents)
+      .set({ systemInputCount: SYSTEM_INPUT_LOOP_THRESHOLD - 1 })
+      .where(eq(agents.id, workerAgentId));
+    await tryIncrementAndMaybeError(db, {
       taskId,
       agentId: workerAgentId,
-      source: "runtime",
-      payload: workingPayload(workerAgentId, "Running · worker before system"),
+      kind: "incomplete_todos_nudge",
+      expectedExecutionGeneration: 0,
     });
-    await appendAgentStateEvent(db, {
-      taskId,
-      agentId: coordinatorAgentId,
-      source: "runtime",
-      payload: workingPayload(coordinatorAgentId, "Running · coordinator"),
-    });
-    await appendAgentStateEvent(db, {
-      taskId,
-      agentId: workerAgentId,
-      source: "system",
-      payload: {
-        type: "AgentStateChanged",
-        agentId: String(workerAgentId),
-        state: { newState: "errored", errorType: "nudge_loop" },
-      },
-    });
-    await appendAgentStateEvent(db, {
-      taskId,
-      agentId: workerAgentId,
-      source: "runtime",
-      payload: workingPayload(workerAgentId, "Running · worker after system"),
-    });
+    await resetCounterForUserAction(db, workerAgentId);
+    await sendState(runtimeId, workingPayload(workerAgentId, "Running · worker after system"));
 
     const workerRows = await stateRows(db, taskId, workerAgentId);
     expect(workerRows).toHaveLength(3);
@@ -433,25 +393,13 @@ describe("immutable runtime working AgentStateChanged history", () => {
 
     const coordinatorRows = await stateRows(db, taskId, coordinatorAgentId);
     expect(coordinatorRows).toHaveLength(1);
-    expect(coordinatorRows[0]?.payload).toEqual(
+    expect(coordinatorRows[0]?.payload).toMatchObject(
       workingPayload(coordinatorAgentId, "Running · coordinator"),
     );
   });
 });
 
 describe("redundant runtime working reports", () => {
-  async function sendState(
-    runtimeId: string,
-    payload: Extract<RuntimeSignal, { type: "AgentStateChanged" }>,
-    overrides: Partial<RuntimeSignalContext> = {},
-  ) {
-    const signal = orderedStatePayload(payload);
-    const ctx = { ...fakeCtx(runtimeId), ...overrides };
-    const outcome = await handleRuntimeSignal(signal, ctx);
-    await outcome.effects?.();
-    return { signal, ctx, outcome };
-  }
-
   it("publishes only a changed resource sample on the redundant-working path", async () => {
     const { db, runtimeId, taskId, workerAgentId, membershipId, accountId, userId, projectId } =
       await setup("idle");

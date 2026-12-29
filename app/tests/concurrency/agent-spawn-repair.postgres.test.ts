@@ -63,12 +63,12 @@ import {
   events,
 } from "@/server/db/schema";
 import {
-  agentSpawnRepairTarget,
   armAgentSpawnRepairInTransaction,
   dispatchManualAgentSpawn,
   recoverAgentSpawn,
   settleRequestSpawnChildFailure,
 } from "@/server/engine/spawn-repair";
+import { agentSpawnRepairTarget } from "@/server/task-state/effects/agent-spawn-identity";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import { dispatchPendingInputsForAgent, deliverOrQueueToAgent } from "@/server/engine/delivery";
@@ -77,7 +77,7 @@ import { ulid } from "ulid";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { dispatchRuntimeSpawnEffectById } from "@/server/task-state/effects/runtime-spawn";
 import { promptSnapshotFingerprint } from "@/lib/agent-rules";
-import { loadAgentAudience } from "@/server/engine/agent-rule-prompts";
+import { classifyAgentAudience } from "@/server/engine/agent-rule-prompts";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { claimEffects } from "@/server/task-state/effects/claim";
@@ -2157,7 +2157,12 @@ describePostgres("agent spawn claim uniqueness", () => {
       .where(eq(agents.id, agentId));
     if (!owner) throw new Error("agent missing");
     const fingerprint = promptSnapshotFingerprint(
-      await loadAgentAudience(first.db, agentId),
+      classifyAgentAudience({
+        isManager: false,
+        isCoordinator: false,
+        isValidator: false,
+        taskKind: "regular",
+      }),
       owner.agentConfig,
     );
     await first.db
@@ -2262,7 +2267,12 @@ describePostgres("agent spawn claim uniqueness", () => {
         sessionProvisional: true,
         promptSnapshot: "saved prompt",
         promptSnapshotFingerprint: promptSnapshotFingerprint(
-          await loadAgentAudience(first.db, agentId),
+          classifyAgentAudience({
+            isManager: false,
+            isCoordinator: false,
+            isValidator: false,
+            taskKind: "regular",
+          }),
           owner.agentConfig,
         ),
       })

@@ -29,7 +29,7 @@ export const taskEntityActionTargetEnum = ["task.actions"] as const;
 const wireDate = z.iso.datetime();
 
 /**
- * Status fields of one `task.agentSlice` row (`AGENT_SLICE_STATUS_FIELDS`).
+ * Status fields of one `task.agentSlice` row.
  * Dates travel as ISO strings; a diff carries only the changed fields.
  */
 export const taskEntityAgentStatusPatchSchema = z

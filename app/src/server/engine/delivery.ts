@@ -80,7 +80,7 @@ import { chatRoutingContext } from "@/server/engine/chat-routing-context";
 import { goalChildInputIsCurrent } from "./goal-child-inputs";
 import { draftNoticeIsCurrent, lockDraftNoticeSource } from "./draft-notice";
 import { McpToolError } from "./mcp-tool-error";
-export { McpToolError, isMcpToolError, type McpToolErrorOptions } from "./mcp-tool-error";
+export { McpToolError, isMcpToolError } from "./mcp-tool-error";
 import { requestDispatch } from "@/server/scheduler/wakeups";
 import type { PendingInputDispatchGuard } from "@/server/db/schema";
 import type { RuntimeStageResult } from "@/server/scheduler/types";
@@ -547,7 +547,6 @@ async function reminderPhaseDenied(
  * live a moment earlier, so nothing else on any surface tells the reader that
  * their message is now sitting in a queue.
  */
-export type { QueueReason } from "@/server/engine/queue-reason";
 
 /**
  * Which queue outcomes owe the human a sentence.
@@ -564,7 +563,6 @@ export type { QueueReason } from "@/server/engine/queue-reason";
  * Lives here rather than with the Slack transports because it is a property of
  * the reason.
  */
-export { queueReasonNeedsNotice } from "@/server/engine/queue-reason";
 
 export interface DeliverOpts {
   taskId: string;

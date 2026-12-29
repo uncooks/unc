@@ -48,7 +48,7 @@ import { formatTaskRef } from "@/lib/unc-ref";
 import { initiateAgentShutdown } from "@/server/engine/lifecycle";
 import { releaseTodosForRetiredAgent } from "@/server/engine/agent-retire";
 import { ensurePendingInputsDrainable } from "@/server/engine/delivery";
-import { buildTaskAssignment } from "@/server/engine/lifecycle";
+import { buildTaskAssignment } from "@/server/engine/messages/assignments";
 import { resumeTaskFromFailed } from "@/server/engine/review";
 import {
   PENDING_INPUT_CLAIM_TTL_MS,

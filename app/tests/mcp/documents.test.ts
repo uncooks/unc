@@ -1,3 +1,4 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import { storeTestBlob } from "../helpers/upload-storage";
 import { projects } from "@/server/db/schema";
 import { readPresentationFields } from "../helpers/runtime-materialization";
@@ -107,10 +108,7 @@ import {
   resetEnvGatedSlackFake,
 } from "@/server/integrations/slack/client";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
-import {
-  ensureManagerTask,
-  insertClientMcpManagerAgent,
-} from "@/server/engine/manager-provisioning";
+import { ensureManagerTask } from "@/server/engine/manager-provisioning";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import { seedSlackIntegration } from "../helpers/slack";
@@ -477,7 +475,7 @@ describe("document MCP tools", () => {
       // update still uses the provider binding's own lifecycle and receipt
       // fences instead of entering the runtime-I/O admission path.
       const managerTask = await ensureManagerTask(db, { userId: s.userId, projectId: s.projectId });
-      const managerAgent = await insertClientMcpManagerAgent(db, {
+      const managerAgent = await seedClientMcpAgent(db, {
         taskId: managerTask.id,
         roleId: s.coordinatorRoleId,
         agentConfig: { type: "claude", model: "opus" },
@@ -955,7 +953,7 @@ describe("document MCP tools", () => {
       expect(payload).not.toHaveProperty("uploads");
       expect(payload).not.toHaveProperty("unavailable_uploads");
       const managerTask = await ensureManagerTask(db, { userId: s.userId, projectId: s.projectId });
-      const manager = await insertClientMcpManagerAgent(db, {
+      const manager = await seedClientMcpAgent(db, {
         taskId: managerTask.id,
         roleId: s.coordinatorRoleId,
         agentConfig: { type: "claude", model: "opus" },
@@ -1111,7 +1109,7 @@ describe("document MCP tools", () => {
           agentAccess: "read",
         },
       );
-      const managerAgent = await insertClientMcpManagerAgent(db, {
+      const managerAgent = await seedClientMcpAgent(db, {
         taskId: managerTask.id,
         roleId: s.coordinatorRoleId,
         agentConfig: { type: "claude", model: "opus" },
@@ -1580,7 +1578,7 @@ describe("document MCP tools", () => {
         userId: answer.userId,
         projectId: answer.projectId,
       });
-      const managerAgent = await insertClientMcpManagerAgent(db, {
+      const managerAgent = await seedClientMcpAgent(db, {
         taskId: managerTask.id,
         roleId: answer.coordinatorRoleId,
         agentConfig: { type: "claude", model: "opus" },

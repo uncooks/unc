@@ -66,7 +66,6 @@ import { buildEventsOnlyExport } from "@/server/engine/session-export-fallback";
 import { maintainSessionExports } from "@/server/engine/session-export-maintenance";
 import {
   completeExport,
-  EXPORT_CRASH_RELEASE_MS,
   EXPORT_DOWNLOAD_DEADLINE_MS,
   failExport,
   getDownloadableExport,
@@ -1815,7 +1814,6 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
       const response = await downloadExport(meta.exportId, headers);
       expect(response.status).toBe(200);
       expect(deadline).toHaveBeenCalledWith(60 * 60 * 1000);
-      expect(EXPORT_CRASH_RELEASE_MS).toBe(6 * 60 * 60 * 1000);
       const reader = response.body?.getReader();
       if (!reader) throw new Error("Missing response body");
       const rejected = expect(reader.read()).rejects.toThrow();

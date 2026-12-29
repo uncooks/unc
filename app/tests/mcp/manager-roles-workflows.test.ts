@@ -1,3 +1,4 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import { attachFixtureRepository } from "../helpers/fixtures";
 import { isTaskVisibleToUser } from "@/lib/manager-task";
 import * as goalBridge from "@/server/engine/goal-bridge";
@@ -13,10 +14,7 @@ import { ulid } from "ulid";
 import { and, eq, isNull } from "drizzle-orm";
 import { handleMcpRequest } from "@/server/mcp/handler";
 import { generatePat } from "@/server/mcp/pat";
-import {
-  ensureManagerTask,
-  insertClientMcpManagerAgent,
-} from "@/server/engine/manager-provisioning";
+import { ensureManagerTask } from "@/server/engine/manager-provisioning";
 import {
   accountIntegrationEntities,
   accounts,
@@ -178,7 +176,7 @@ async function scaffoldManager(db: TestDb): Promise<ManagerScaffold> {
   await db.update(projects).set({ managerRoleId: mgrRoleId }).where(eq(projects.id, projectId));
 
   const managerTask = await ensureManagerTask(db, { userId, projectId });
-  const agent = await insertClientMcpManagerAgent(db, {
+  const agent = await seedClientMcpAgent(db, {
     taskId: managerTask.id,
     roleId: mgrRoleId,
     agentConfig: { type: "claude", model: "none" },

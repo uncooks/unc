@@ -164,7 +164,7 @@ vi.mock("@/server/engine/delivery", async () => {
 });
 
 import { executeSpawnWorker, respawnAgent } from "@/server/engine/lifecycle";
-import { selectUnpinnedRuntime } from "@/server/engine/runtime-pinning";
+import { selectUnpinnedRuntimeCandidates } from "@/server/engine/runtime-pinning";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { isRuntimeConnected, registerStubRuntimeSocket } from "@/server/runtime/connection";
 import { projectRouter, setupAccountProject } from "@/server/trpc/routers/project";
@@ -618,7 +618,7 @@ describe("dispatching a task on a repo-less project", () => {
   });
 });
 
-describe("selectUnpinnedRuntime candidate order", () => {
+describe("selectUnpinnedRuntimeCandidates candidate order", () => {
   /**
    * Account-owned runtimes take precedence over agent affinity. Durable pins
    * preserve the selected host after the first successful activation.
@@ -671,7 +671,9 @@ describe("selectUnpinnedRuntime candidate order", () => {
         })
         .returning();
 
-      const picked = await selectUnpinnedRuntime(db, { accountId, agentId: agentRow?.id, taskId });
+      const picked = (
+        await selectUnpinnedRuntimeCandidates(db, { accountId, agentId: agentRow?.id, taskId })
+      )[0];
       expect(picked?.id).toBe(rtA);
     } finally {
       await destroyTestDatabase(pglite);
@@ -722,8 +724,8 @@ describe("selectUnpinnedRuntime candidate order", () => {
         turnIncarnationId: TEST_SPAWN_INCARNATION_ID,
       });
 
-      expect((await selectUnpinnedRuntime(db, { accountId, taskId }))?.id).toBe(rtA);
-      expect((await selectUnpinnedRuntime(db, { accountId }))?.id).toBe(rtA);
+      expect((await selectUnpinnedRuntimeCandidates(db, { accountId, taskId }))[0]?.id).toBe(rtA);
+      expect((await selectUnpinnedRuntimeCandidates(db, { accountId }))[0]?.id).toBe(rtA);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -791,7 +793,9 @@ describe("selectUnpinnedRuntime candidate order", () => {
         })
         .returning();
 
-      const picked = await selectUnpinnedRuntime(db, { accountId, agentId: agentRow?.id, taskId });
+      const picked = (
+        await selectUnpinnedRuntimeCandidates(db, { accountId, agentId: agentRow?.id, taskId })
+      )[0];
       expect(picked?.id).toBe(mine);
     } finally {
       await destroyTestDatabase(pglite);
@@ -840,7 +844,9 @@ describe("selectUnpinnedRuntime candidate order", () => {
 
       // Graceful relocation — the counterpart failure to "stranded on a
       // disconnected pin". The scratch workspace is lost, but the thread wakes.
-      const picked = await selectUnpinnedRuntime(db, { accountId, agentId: agentRow?.id, taskId });
+      const picked = (
+        await selectUnpinnedRuntimeCandidates(db, { accountId, agentId: agentRow?.id, taskId })
+      )[0];
       expect(picked?.id).toBe(rtA);
     } finally {
       await destroyTestDatabase(pglite);
@@ -1273,31 +1279,9 @@ describe("successful conversational follow-up persists its cycle owner", () => {
   });
 });
 
-describe("selectUnpinnedRuntime on a repo-backed task", () => {
-  /**
-   * `selectUnpinnedRuntime` replaced `selectAccountScopedConnectedRuntime` on
-   * EVERY unpinned path, not just repo-less ones. So a repo-backed task reaching
-   * the fallback with agents already on a host now prefers that host over the
-   * lowest `runtimes.id`.
-   *
-   * That is INTENDED, not incidental: for a repo-backed task the preferred host
-   * is where its worktree and bare clone already are, so re-cutting there is
-   * strictly cheaper than relocating. A true first spawn is unaffected (no agent
-   * has a runtime yet, so it degrades to the account-ordered pick).
-   *
-   * W4c CORRECTION — this comment used to name "its pin cleared by `ON DELETE
-   * SET NULL` when a runtime row was deleted" as the way a repo-backed task
-   * reaches this. It cannot be: `agents.runtimeId` carries the SAME `ON DELETE
-   * SET NULL` as `tasks.runtimeId` (schema.ts), so deleting the runtime row
-   * clears the affinity source in the same statement and the pick degrades to
-   * the account-ordered one — pinned by the sibling test below. The genuinely
-   * reachable repo-backed case is the MANAGER task, which `respawnAgent` never
-   * pins (`!isManager`) and which resolves through `selectUnpinnedRuntime` with
-   * its own `agentId` on every respawn; there the preference is exactly right,
-   * since the manager's detached worktree and cwd-keyed transcript live on that
-   * host. The assertions below still hold — they hand-insert `runtimeId` — so
-   * only the justification was wrong.
-   */
+describe("selectUnpinnedRuntimeCandidates on a repo-backed task", () => {
+  // Prefer existing host affinity for an unpinned task. Deleting a runtime
+  // clears both agent and task references, leaving the account-wide order.
   it("prefers the agents' existing host after a pin is cleared, and still falls back on a first spawn", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -1330,7 +1314,7 @@ describe("selectUnpinnedRuntime on a repo-backed task", () => {
       await connectTestRuntime(db, rtB);
 
       // No agents yet → unchanged behaviour: the account-ordered first pick.
-      expect((await selectUnpinnedRuntime(db, { accountId, taskId }))?.id).toBe(rtA);
+      expect((await selectUnpinnedRuntimeCandidates(db, { accountId, taskId }))[0]?.id).toBe(rtA);
 
       // Account-owned runtime ordering precedes agent affinity.
       const [agentRow] = await db
@@ -1349,7 +1333,8 @@ describe("selectUnpinnedRuntime on a repo-backed task", () => {
         })
         .returning();
       expect(
-        (await selectUnpinnedRuntime(db, { accountId, agentId: agentRow?.id, taskId }))?.id,
+        (await selectUnpinnedRuntimeCandidates(db, { accountId, agentId: agentRow?.id, taskId }))[0]
+          ?.id,
       ).toBe(rtA);
     } finally {
       await destroyTestDatabase(pglite);
@@ -1423,7 +1408,8 @@ describe("selectUnpinnedRuntime on a repo-backed task", () => {
       )[0];
       expect(refreshed?.runtimeId).toBeNull();
       expect(
-        (await selectUnpinnedRuntime(db, { accountId, agentId: agentRow?.id, taskId }))?.id,
+        (await selectUnpinnedRuntimeCandidates(db, { accountId, agentId: agentRow?.id, taskId }))[0]
+          ?.id,
       ).toBe(rtA);
     } finally {
       await destroyTestDatabase(pglite);
@@ -1483,7 +1469,8 @@ describe("selectUnpinnedRuntime on a repo-backed task", () => {
       ).toBeNull();
 
       expect(
-        (await selectUnpinnedRuntime(db, { accountId, agentId: manager?.id, taskId }))?.id,
+        (await selectUnpinnedRuntimeCandidates(db, { accountId, agentId: manager?.id, taskId }))[0]
+          ?.id,
       ).toBe(rtA);
     } finally {
       await destroyTestDatabase(pglite);

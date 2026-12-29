@@ -1,5 +1,5 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import { fixtureCodePin } from "../helpers/fixtures";
-import { insertClientMcpManagerAgent } from "@/server/engine/manager-provisioning";
 import { handleTerminalMemoryRepair } from "@/server/engine/memory/terminal-repair";
 import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -357,7 +357,7 @@ describe("task memory stages", () => {
       .update(tasks)
       .set({ kind: "manager", workflowId: null })
       .where(eq(tasks.id, managerTask));
-    const managerAgent = await insertClientMcpManagerAgent(db, {
+    const managerAgent = await seedClientMcpAgent(db, {
       taskId: managerTask,
       roleId: s.coordinatorRoleId,
       agentConfig: { type: "claude", model: "opus" },

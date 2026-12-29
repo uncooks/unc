@@ -46,7 +46,6 @@ const hints =
   process.env.VITEST === "true"
     ? createCompletionHints()
     : (globalHints.__wireframeCompletionHints ??= createCompletionHints());
-export const createWireframeWaiter = createCompletionHints;
 export function registerWireframeHint(id: string, timeoutMs = PRESENT_WIREFRAME_TIMEOUT_MS) {
   return hints.register(id, timeoutMs);
 }

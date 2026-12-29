@@ -1,3 +1,4 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import * as mcpAuth from "@/server/mcp/auth-request";
 import { formatTaskSessionClaimForTest } from "../helpers/session-claims";
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
@@ -10,10 +11,7 @@ import { userApiTokens } from "@/server/db/schema";
 import { generatePat } from "@/server/mcp/pat";
 import { CLIENT_MCP_INSTRUCTIONS } from "@/server/mcp/instructions";
 import { UNC_SKILL_URL } from "@/lib/unc-skill";
-import {
-  ensureManagerTask,
-  insertClientMcpManagerAgent,
-} from "@/server/engine/manager-provisioning";
+import { ensureManagerTask } from "@/server/engine/manager-provisioning";
 
 function initializeRequest(token: string): Request {
   return new Request("http://localhost/mcp", {
@@ -147,7 +145,7 @@ describe("MCP HTTP handler", () => {
         userId: s.userId,
         projectId: s.projectId,
       });
-      const agent = await insertClientMcpManagerAgent(db, {
+      const agent = await seedClientMcpAgent(db, {
         taskId: managerTask.id,
         roleId: s.coordinatorRoleId,
         agentConfig: { type: "claude", model: "none" },
