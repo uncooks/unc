@@ -1963,7 +1963,7 @@ struct CleanReservation {
     pgid: Option<i32>,
     /// Set by a canceller before it kills the group, so the cleanup task
     /// reports cancellation rather than a spurious command failure.
-    cancelled: Arc<AtomicBool>,
+    cancelled: tokio_util::sync::CancellationToken,
     /// Notified once the reservation has been removed from the map.
     done: Arc<tokio::sync::Notify>,
 }
@@ -4979,7 +4979,7 @@ impl RuntimeEngine {
             if expected.is_some_and(|e| !Arc::ptr_eq(&e, &reservation.done)) {
                 return Err(review::mismatch());
             }
-            reservation.cancelled.store(true, Ordering::SeqCst);
+            reservation.cancelled.cancel();
             if let Some(pgid) = reservation.pgid {
                 crate::dev_server::send_pgroup_signal(pgid, nix::sys::signal::Signal::SIGKILL);
             }
@@ -7326,7 +7326,7 @@ impl RuntimeEngine {
                     )
                     .await;
 
-                let cancelled = Arc::new(AtomicBool::new(false));
+                let cancelled = tokio_util::sync::CancellationToken::new();
                 let done = Arc::new(tokio::sync::Notify::new());
                 // Spawn the child while holding the identity guards, so the
                 // "no live owner" answer cannot go stale between the check and
@@ -7419,7 +7419,7 @@ impl RuntimeEngine {
                     let outcome = job.run(child).await;
                     cleaning.write().await.remove(&owner);
                     done.notify_waiters();
-                    if cancelled.load(Ordering::SeqCst) {
+                    if cancelled.is_cancelled() {
                         tracing::info!(agent = %owner, "CleanWorktree: cancelled by its agent");
                         return;
                     }
@@ -16197,6 +16197,7 @@ esac
         foreign: bool,
         scans: AtomicUsize,
         passes: AtomicUsize,
+        scan_gate: Option<Arc<crate::blocking::DelayGate>>,
         gate: Option<Arc<crate::blocking::DelayGate>>,
         pass: Box<dyn Fn(&std::path::Path) -> std::result::Result<(), String> + Send + Sync>,
     }
@@ -16210,6 +16211,7 @@ esac
                 foreign,
                 scans: AtomicUsize::new(0),
                 passes: AtomicUsize::new(0),
+                scan_gate: None,
                 gate: None,
                 pass: Box::new(pass),
             }
@@ -16228,6 +16230,9 @@ esac
             target: &workspace_clean::Target,
         ) -> std::io::Result<Option<crate::docker::reclaim::ForeignDir>> {
             self.scans.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = &self.scan_gate {
+                gate.wait();
+            }
             Ok(self.foreign.then(|| crate::docker::reclaim::ForeignDir {
                 relative: target.relative.join("target"),
                 uid: 999,
@@ -16277,9 +16282,7 @@ esac
             let engine = engine.clone();
             async move { engine.cancel_cleanup_for_agent(&id).await }
         });
-        while !cancelled.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
-        }
+        cancelled.cancelled().await;
         cancel
     }
 
@@ -16411,35 +16414,99 @@ esac
         }
     }
 
+    /// The lane stays busy throughout: a cleanup that is over does not wait for
+    /// a turn it no longer needs, neither for the scan nor for the helper pass.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn clean_worktree_recovery_queued_behind_a_busy_lane_does_nothing_after_cancellation() {
-        let _executors = crate::blocking::isolate_test_executors(1, 1);
+    async fn clean_worktree_that_is_over_leaves_a_busy_lane_without_recovering() {
+        for (cancel, scanned) in [(true, false), (false, false), (true, true), (false, true)] {
+            let _executors = crate::blocking::isolate_test_executors(1, 1);
+            let repos = tempfile::tempdir().unwrap();
+            let (mut engine, wt) = clean_worktree_fixture(&repos, "agent-1");
+            let gate = Arc::new(crate::blocking::DelayGate::default());
+            let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
+            let occupy = {
+                let gate = gate.clone();
+                move || {
+                    let gate = gate.clone();
+                    tokio::spawn(crate::blocking::global_executor().run(move || gate.wait()))
+                }
+            };
+            let mut recovery = FakeRecovery::new(true, |_| Ok(()));
+            let scan_gate = Arc::new(crate::blocking::DelayGate::default());
+            let _release_scan = crate::blocking::ReleaseGateOnDrop(scan_gate.clone());
+            if scanned {
+                recovery.scan_gate = Some(scan_gate.clone());
+            }
+            let recovery = recovery.install(&mut engine);
+            let mut go = cleanup_fifo(&wt.join("go"));
+            engine
+                .handle_command(clean_command(&wt, "agent-1", "read x < go; exit 3", 30))
+                .await
+                .unwrap();
+            let occupant = if scanned {
+                // Queued behind the scan, so it is next and the helper pass last.
+                std::io::Write::write_all(&mut go, b"go\n").unwrap();
+                scan_gate.wait_for_entries(1).await;
+                let occupant = occupy();
+                while crate::blocking::global_executor().waiting() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                scan_gate.release();
+                gate.wait_for_entries(1).await;
+                occupant
+            } else {
+                let occupant = occupy();
+                gate.wait_for_entries(1).await;
+                std::io::Write::write_all(&mut go, b"go\n").unwrap();
+                occupant
+            };
+            while crate::blocking::global_executor().waiting() == 0 {
+                tokio::task::yield_now().await;
+            }
+
+            if cancel {
+                engine
+                    .cancel_cleanup_for_agent(&AgentId::new("agent-1"))
+                    .await
+                    .unwrap();
+            } else {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(31)).await;
+                tokio::time::resume();
+                await_clean_finished(&engine, "agent-1").await;
+            }
+            assert!(engine.cleaning.read().await.is_empty());
+            assert!(!occupant.is_finished(), "the lane was free");
+            assert_eq!(crate::blocking::global_executor().waiting(), 0);
+            gate.release();
+            occupant.await.unwrap().unwrap();
+            assert_eq!(recovery.scans.load(Ordering::SeqCst), usize::from(scanned));
+            assert_eq!(recovery.passes.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    /// A scan changes nothing, so a cleanup that is over does not wait for it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn clean_worktree_that_is_over_abandons_a_running_scan() {
         let repos = tempfile::tempdir().unwrap();
         let (mut engine, wt) = clean_worktree_fixture(&repos, "agent-1");
-        let recovery = FakeRecovery::new(true, |_| Ok(())).install(&mut engine);
-        let mut go = cleanup_fifo(&wt.join("go"));
-        engine
-            .handle_command(clean_command(&wt, "agent-1", "read x < go; exit 3", 30))
-            .await
-            .unwrap();
         let gate = Arc::new(crate::blocking::DelayGate::default());
         let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
-        let occupant = tokio::spawn(crate::blocking::global_executor().run({
-            let gate = gate.clone();
-            move || gate.wait()
-        }));
+        let mut recovery = FakeRecovery::new(true, |_| Ok(()));
+        recovery.scan_gate = Some(gate.clone());
+        let recovery = recovery.install(&mut engine);
+        engine
+            .handle_command(clean_command(&wt, "agent-1", "exit 3", 30))
+            .await
+            .unwrap();
         gate.wait_for_entries(1).await;
-        std::io::Write::write_all(&mut go, b"go\n").unwrap();
-        while crate::blocking::global_executor().waiting() == 0 {
-            tokio::task::yield_now().await;
-        }
-
-        let cancelling = begin_cleanup_cancel(&engine, "agent-1").await;
-        gate.release();
-        occupant.await.unwrap().unwrap();
-        cancelling.await.unwrap().unwrap();
-        assert_eq!(recovery.scans.load(Ordering::SeqCst), 0);
+        engine
+            .cancel_cleanup_for_agent(&AgentId::new("agent-1"))
+            .await
+            .unwrap();
+        assert!(engine.cleaning.read().await.is_empty());
         assert_eq!(recovery.passes.load(Ordering::SeqCst), 0);
     }
 

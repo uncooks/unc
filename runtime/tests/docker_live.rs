@@ -9,8 +9,7 @@
 //! cargo test --test docker_live -- --ignored --nocapture
 //! ```
 //!
-//! A missing daemon fails these tests: asking for them by name and getting a
-//! pass that ran nothing would be a lie.
+//! A missing daemon fails these tests.
 //!
 //! They remove what they create and never prune: on a shared daemon that would
 //! delete somebody else's images.
@@ -115,8 +114,11 @@ async fn containers_and_volumes_created_through_the_proxy_are_labeled_and_reapab
         container: None,
         volume: None,
     };
-    let container = docker(&host, &["run", "-d", IMAGE, "sleep", "300"]);
+    // Created and started separately, so the guard knows the container before
+    // a start that fails.
+    let container = docker(&host, &["create", IMAGE, "sleep", "300"]);
     created.container = Some(container.clone());
+    docker(&host, &["start", &container]);
     let volume = docker(&host, &["volume", "create"]);
     created.volume = Some(volume.clone());
     println!("created container {container} and volume {volume} through {host}");

@@ -8867,8 +8867,6 @@ async function handleRuntimeSignalCore(
               payload: {
                 type: "SystemExternalFailed",
                 operation,
-                // For a cleanup, an unclassified cause is the project's own
-                // command exiting with an error.
                 reason: publicFailureReason(
                   operation === "clean_worktree" && signal.cause === "unknown"
                     ? "cleanup_command_failed"

@@ -8,6 +8,7 @@ use crate::timing::{ExitedLeader, LeaderExit, PIPE_DRAIN_GRACE};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 /// How much raw stderr is kept in memory to report a failure from.
 const STDERR_CAPTURE_BYTES: usize = 64 * 1024;
@@ -68,24 +69,13 @@ impl Capture {
         }
     }
 
-    /// The text to report. A line that lost its start is left out, because a
-    /// secret or URL cut there can no longer be recognized.
-    fn report(&mut self, passthrough: Option<&crate::redaction::Redactor>) -> String {
-        let Some(passthrough) = passthrough else {
-            return String::new();
-        };
+    /// The text to report, with every match of `redactors` masked.
+    fn report(&mut self, redactors: &[&crate::redaction::Redactor]) -> String {
         self.cut();
-        let start = match self.overflowed {
-            false => 0,
-            true => self
-                .bytes
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(self.bytes.len(), |newline| newline + 1),
-        };
         crate::types::captured_output_diagnostic(
-            &self.bytes[start..],
-            passthrough,
+            &self.bytes,
+            self.overflowed,
+            redactors,
             STDERR_REPORT_BYTES,
         )
     }
@@ -96,7 +86,8 @@ pub(super) struct CleanChild {
     child: tokio::process::Child,
     exits: LeaderExit,
     pub pgid: i32,
-    capture: Arc<StdMutex<Capture>>,
+    /// `None` once nothing can be reported from it any more.
+    capture: Arc<StdMutex<Option<Capture>>>,
     drained: tokio::task::JoinHandle<()>,
 }
 
@@ -131,15 +122,17 @@ impl CleanChild {
             .id()
             .ok_or_else(|| std::io::Error::other("child has no pid"))? as i32;
         let mut stderr = child.stderr.take().expect("piped stderr");
-        let capture = Arc::new(StdMutex::new(Capture::default()));
+        let capture = Arc::new(StdMutex::new(Some(Capture::default())));
         let sink = capture.clone();
-        // Reads until the pipe closes, also after the command was reported: a
-        // background job it left behind must not die writing to a closed pipe.
+        // Reads until the pipe closes, also when the output is only discarded:
+        // a background job left behind must not die writing to a closed pipe.
         let drained = tokio::spawn(async move {
             use tokio::io::AsyncReadExt;
             let mut chunk = [0; 8192];
             while let Ok(n @ 1..) = stderr.read(&mut chunk).await {
-                sink.lock().unwrap().push(&chunk[..n]);
+                if let Some(capture) = sink.lock().unwrap().as_mut() {
+                    capture.push(&chunk[..n]);
+                }
             }
         });
         Ok(Self {
@@ -159,18 +152,19 @@ impl CleanChild {
     /// `PIPE_DRAIN_GRACE`: a background job can hold the pipe open.
     async fn stderr_report(&mut self) -> String {
         let _ = tokio::time::timeout(PIPE_DRAIN_GRACE, &mut self.drained).await;
-        let passthrough = crate::agent_env::passthrough_redactor();
-        self.capture.lock().unwrap().report(passthrough.as_ref())
+        let Some(mut capture) = self.capture.lock().unwrap().take() else {
+            return String::new();
+        };
+        // Output that may hold a value nothing can recognize is not shown.
+        crate::agent_env::passthrough_redactor().map_or_else(String::new, |passthrough| {
+            capture.report(&[crate::redaction::global(), &passthrough])
+        })
     }
+}
 
-    /// Report a leader that failed, then reap it. In this order, because a
-    /// canceller may signal its pgid until the reservation is gone.
-    async fn reap_failed(mut self) -> Failure {
-        let stderr = self.stderr_report().await;
-        match self.child.wait().await {
-            Ok(status) => Failure::exited(status, &stderr),
-            Err(error) => Failure::unobservable(error, &stderr),
-        }
+impl Drop for CleanChild {
+    fn drop(&mut self) {
+        self.capture.lock().unwrap().take();
     }
 }
 
@@ -209,7 +203,7 @@ pub(super) struct CleanJob {
     pub target: Target,
     pub limit: Duration,
     pub deadline: Instant,
-    pub cancelled: Arc<AtomicBool>,
+    pub cancelled: CancellationToken,
     pub cleaning: Arc<RwLock<HashMap<AgentId, CleanReservation>>>,
     pub recovery: Arc<dyn Recovery>,
 }
@@ -223,9 +217,9 @@ impl CleanJob {
         // The leader is still unreaped here, so its pgid stays reserved and a
         // canceller can go on signalling it while the scan runs.
         if !self.has_reclaimable_directory().await || !self.stop_group(&failed).await {
-            return Err(failed.reap_failed().await);
+            return Err(self.reap_failed(failed).await);
         }
-        let failure = Err(failed.reap_failed().await);
+        let failure = Err(self.reap_failed(failed).await);
         if !self.take_back().await {
             return failure;
         }
@@ -238,7 +232,7 @@ impl CleanJob {
             )),
             Some(Ok(second)) => match self.settle(second).await {
                 Settled::Done(outcome) => outcome,
-                Settled::Failed(child) => Err(child.reap_failed().await),
+                Settled::Failed(child) => Err(self.reap_failed(child).await),
             },
         }
     }
@@ -253,6 +247,7 @@ impl CleanJob {
         Settled::Done(match exited.await {
             Ok(Ok(ExitedLeader::Unreaped { success: false })) => return Settled::Failed(child),
             Ok(Ok(ExitedLeader::Unreaped { success: true })) => {
+                self.withdraw_pgid().await;
                 let _ = child.child.wait().await;
                 Ok(())
             }
@@ -270,6 +265,7 @@ impl CleanJob {
             Err(_) => {
                 child.kill_group();
                 let stderr = child.stderr_report().await;
+                self.withdraw_pgid().await;
                 // Reap, or the child stays a zombie and the reservation's
                 // waiters never learn it is gone.
                 let _ = child.child.wait().await;
@@ -279,7 +275,18 @@ impl CleanJob {
         })
     }
 
-    /// The leader was reaped, so its pgid may come to name another group.
+    /// Report a leader that failed, then reap it. Until its output is read a
+    /// canceller can still signal the group.
+    async fn reap_failed(&self, mut failed: CleanChild) -> Failure {
+        let stderr = failed.stderr_report().await;
+        self.withdraw_pgid().await;
+        match failed.child.wait().await {
+            Ok(status) => Failure::exited(status, &stderr),
+            Err(error) => Failure::unobservable(error, &stderr),
+        }
+    }
+
+    /// Once its leader is reaped, a pgid may come to name another group.
     async fn withdraw_pgid(&self) {
         if let Some(reservation) = self.cleaning.write().await.get_mut(&self.owner) {
             reservation.pgid = None;
@@ -288,7 +295,7 @@ impl CleanJob {
 
     async fn has_reclaimable_directory(&self) -> bool {
         let found = self
-            .unless_over(|recovery, target| recovery.find(target))
+            .unless_over(Step::ReadOnly, |recovery, target| recovery.find(target))
             .await;
         match found {
             Some(Ok(Some(foreign))) => {
@@ -322,7 +329,7 @@ impl CleanJob {
 
     async fn take_back(&self) -> bool {
         match self
-            .unless_over(|recovery, target| recovery.take_back(target))
+            .unless_over(Step::Changes, |recovery, target| recovery.take_back(target))
             .await
         {
             Some(Ok(())) => true,
@@ -338,24 +345,50 @@ impl CleanJob {
         }
     }
 
-    /// Run one recovery step on the blocking lane, unless the job was over when
-    /// its turn came. Always awaited to its end: the worktree stays reserved
-    /// for as long as something may be changing it.
+    /// Run one recovery step on the blocking lane. `None` when the job was over
+    /// before the step ran, also while it waited for its turn, and for a
+    /// [`Step::ReadOnly`] also while it runs. A [`Step::Changes`] that started
+    /// is awaited to its end: the worktree stays reserved for as long as
+    /// something may be changing it.
     async fn unless_over<T: Send + 'static>(
         &self,
+        kind: Step,
         step: impl FnOnce(&dyn Recovery, &Target) -> T + Send + 'static,
     ) -> Option<T> {
         let recovery = self.recovery.clone();
         let target = self.target.clone();
         let (cancelled, deadline) = (self.cancelled.clone(), self.deadline);
-        git_blocking_phase(move || {
-            Ok((!is_over(&cancelled, deadline)).then(|| step(recovery.as_ref(), &target)))
-        })
-        .await
-        .unwrap_or_else(|error| {
+        // Set by whichever comes first: the step starting, or the job ending.
+        let settled = Arc::new(AtomicBool::new(false));
+        let starting = settled.clone();
+        let run = git_blocking_phase(move || {
+            let over = is_over(&cancelled, deadline) || starting.swap(true, Ordering::SeqCst);
+            Ok((!over).then(|| step(recovery.as_ref(), &target)))
+        });
+        tokio::pin!(run);
+        let outcome = tokio::select! {
+            biased;
+            outcome = &mut run => outcome,
+            () = self.over() => {
+                let started = settled.swap(true, Ordering::SeqCst);
+                if !started || matches!(kind, Step::ReadOnly) {
+                    return None;
+                }
+                run.await
+            }
+        };
+        outcome.unwrap_or_else(|error| {
             tracing::warn!(%error, "CleanWorktree: recovery step failed");
             None
         })
+    }
+
+    /// Resolves once [`Self::is_over`] holds.
+    async fn over(&self) {
+        tokio::select! {
+            () = self.cancelled.cancelled() => {}
+            () = tokio::time::sleep_until(self.deadline) => {}
+        }
     }
 
     /// `None` when the job was cancelled or ran out of time. A canceller takes
@@ -374,8 +407,14 @@ impl CleanJob {
     }
 }
 
-fn is_over(cancelled: &AtomicBool, deadline: Instant) -> bool {
-    cancelled.load(Ordering::SeqCst) || Instant::now() >= deadline
+fn is_over(cancelled: &CancellationToken, deadline: Instant) -> bool {
+    cancelled.is_cancelled() || Instant::now() >= deadline
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    ReadOnly,
+    Changes,
 }
 
 enum Settled {
@@ -389,17 +428,23 @@ mod tests {
     use super::*;
     use crate::redaction::Redactor;
 
-    fn report(chunks: &[&[u8]], passthrough: &[&str]) -> String {
-        let redactor = Redactor::default().with_min_secret_bytes(1);
+    /// `secrets` stand for the process registry, `passthrough` for the
+    /// operator's values. Neither touches the registry other tests share.
+    fn report(chunks: &[&[u8]], secrets: &[&str], passthrough: &[&str]) -> String {
+        let registry = Redactor::default();
+        for value in secrets {
+            registry.register(value.as_bytes()).unwrap();
+        }
+        let own = Redactor::default().with_min_secret_bytes(1);
         for value in passthrough {
-            redactor.register(value.as_bytes()).unwrap();
+            own.register(value.as_bytes()).unwrap();
         }
         let mut capture = Capture::default();
         for chunk in chunks {
             capture.push(chunk);
             assert!(capture.bytes.len() <= 2 * STDERR_CAPTURE_BYTES);
         }
-        capture.report(Some(&redactor))
+        capture.report(&[&registry, &own])
     }
 
     #[test]
@@ -410,33 +455,35 @@ mod tests {
             chunks.extend([&line[..], b"\n"]);
         }
         chunks.push(b"cannot remove 'target/tmp'\n");
-        let text = report(&chunks, &[]);
+        let text = report(&chunks, &[], &[]);
         assert!(text.len() <= STDERR_REPORT_BYTES);
         assert!(text.ends_with("cannot remove 'target/tmp'"), "{text}");
-        assert_eq!(report(&[], &[]), "");
+        assert_eq!(report(&[], &[], &[]), "");
     }
 
     #[test]
     fn a_secret_split_by_a_read_or_the_end_of_the_output_is_masked() {
         let secret = "cleanup-split-credential-51c7";
-        crate::redaction::register(secret.as_bytes()).unwrap();
         let (head, tail) = secret.split_at(17);
-        let text = report(&[b"key ", head.as_bytes(), tail.as_bytes(), b" end"], &[]);
+        let text = report(
+            &[b"key ", head.as_bytes(), tail.as_bytes(), b" end"],
+            &[secret],
+            &[],
+        );
         assert_eq!(text, "key [redacted] end");
-        let text = report(&[b"key ", head.as_bytes()], &[]);
+        let text = report(&[b"key ", head.as_bytes()], &[secret], &[]);
         assert_eq!(text, "key [redacted]");
     }
 
     #[test]
     fn a_line_that_lost_its_start_is_left_out() {
         let secret = "cleanup-boundary-credential-9d2e";
-        crate::redaction::register(secret.as_bytes()).unwrap();
         // The capture starts inside the secret, so no needle matches the rest.
         let after = vec![b'x'; STDERR_CAPTURE_BYTES - 10 - "\nlast".len()];
-        let text = report(&[secret.as_bytes(), &after, b"\nlast"], &[]);
+        let text = report(&[secret.as_bytes(), &after, b"\nlast"], &[secret], &[]);
         assert_eq!(text, "last");
         let endless = vec![b'x'; STDERR_CAPTURE_BYTES];
-        assert_eq!(report(&[secret.as_bytes(), &endless], &[]), "");
+        assert_eq!(report(&[secret.as_bytes(), &endless], &[secret], &[]), "");
     }
 
     /// The report limit falls inside each secret. Masking comes first, so no
@@ -444,12 +491,11 @@ mod tests {
     #[test]
     fn a_secret_crossing_the_report_limit_is_masked_whole() {
         let secret = "cleanup-limit-credential-77ab";
-        crate::redaction::register(secret.as_bytes()).unwrap();
         let url = "https://files.example/a?signature=Zm9vYmFyLXNpZ25lZA";
         for value in [secret, url] {
             let half = value.len() / 2;
             let after = "y".repeat(STDERR_REPORT_BYTES - half - 1);
-            let text = report(&[format!("{value} {after}").as_bytes()], &[]);
+            let text = report(&[format!("{value} {after}").as_bytes()], &[secret], &[]);
             assert!(text.ends_with(&after));
             assert!(!text.contains(&value[half..]), "{text}");
             assert!(!text.contains(&value[value.len() - 8..]), "{text}");
@@ -459,13 +505,16 @@ mod tests {
     #[test]
     fn passthrough_values_of_any_length_are_masked_without_exposing_longer_ones() {
         assert_eq!(
-            report(&[b"pin 4711 used"], &["4711"]),
+            report(&[b"pin 4711 used"], &[], &["4711"]),
             "pin [redacted] used"
         );
 
         let token = "cleanup-outer-4711-credential";
-        crate::redaction::register(token.as_bytes()).unwrap();
-        let text = report(&[format!("token {token} used").as_bytes()], &["4711"]);
+        let text = report(
+            &[format!("token {token} used").as_bytes()],
+            &[token],
+            &["4711"],
+        );
         assert!(text.starts_with("token [redacted]") && text.ends_with("[redacted] used"));
         assert!(
             !text.contains("cleanup-outer") && !text.contains("credential"),
@@ -474,6 +523,7 @@ mod tests {
 
         let text = report(
             &[b"get https://files.example/a?signature=Zm9vYmFy now"],
+            &[],
             &["https"],
         );
         assert!(text.starts_with("get [redacted]") && text.ends_with("[redacted] now"));
@@ -483,10 +533,42 @@ mod tests {
         );
     }
 
+    /// The capture starts inside the value, whose later lines no needle matches
+    /// any more. Escape bytes are not shown, so the report reaches that far.
     #[test]
-    fn output_is_withheld_when_a_passthrough_value_cannot_be_masked() {
-        let mut capture = Capture::default();
-        capture.push(b"token");
-        assert_eq!(capture.report(None), "");
+    fn the_rest_of_a_multiline_secret_that_lost_its_start_is_left_out() {
+        let secret = "cleanup-pem-first\ncleanup-pem-second\ncleanup-pem-third";
+        for printed in [secret.to_owned(), secret.replace('\n', "\r\r\n")] {
+            for (secrets, passthrough) in [(&[secret][..], &[][..]), (&[][..], &[secret][..])] {
+                let end = format!("\n{secret} last");
+                let after = vec![0x1b; STDERR_CAPTURE_BYTES - (printed.len() - 10) - end.len()];
+                let text = report(
+                    &[printed.as_bytes(), &after, end.as_bytes()],
+                    secrets,
+                    passthrough,
+                );
+                assert_eq!(text, "[redacted] last");
+            }
+        }
+    }
+
+    /// The bytes left out still show that what follows them is a secret.
+    #[test]
+    fn a_secret_reaching_out_of_the_omitted_start_is_masked() {
+        let secret = "s-0123456789-0123456789-0123456789-end";
+        let start = "\nabcdefgh";
+        let after = vec![0x1b; STDERR_CAPTURE_BYTES - start.len() - secret.len() - " last".len()];
+        let text = report(
+            &[
+                b"lost",
+                start.as_bytes(),
+                secret.as_bytes(),
+                &after,
+                b" last",
+            ],
+            &[secret],
+            &[],
+        );
+        assert_eq!(text, "[redacted] last");
     }
 }

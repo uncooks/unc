@@ -179,20 +179,13 @@ impl RuntimeOperationFailure {
 
 const URL_PATTERN: &str = r#"(?i)[a-z][a-z0-9+.-]*://[^\s"'<>]+"#;
 
-/// The last `max_bytes` of a command's captured output, with registered
-/// secrets, the needles of `extra` and URLs masked before the cut.
+/// The last `max_bytes` of a command's captured output, with every match of
+/// `redactors` and every URL masked before the cut. `lost_start` says that
+/// `bytes` is only the tail of what the command printed.
 pub(crate) fn captured_output_diagnostic(
     bytes: &[u8],
-    extra: &crate::redaction::Redactor,
-    max_bytes: usize,
-) -> String {
-    captured_output_diagnostic_with(crate::redaction::global(), bytes, extra, max_bytes)
-}
-
-fn captured_output_diagnostic_with(
-    registry: &crate::redaction::Redactor,
-    bytes: &[u8],
-    extra: &crate::redaction::Redactor,
+    lost_start: bool,
+    redactors: &[&crate::redaction::Redactor],
     max_bytes: usize,
 ) -> String {
     use std::sync::LazyLock;
@@ -200,7 +193,8 @@ fn captured_output_diagnostic_with(
         LazyLock::new(|| regex::bytes::Regex::new(URL_PATTERN).expect("URL diagnostic pattern"));
     let clean = crate::redaction::Redactor::redact_capture(
         bytes,
-        &[registry, extra],
+        lost_start,
+        redactors,
         URL.find_iter(bytes).map(|url| url.range()),
     );
     let text: String = String::from_utf8_lossy(&clean)
