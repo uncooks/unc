@@ -89,20 +89,33 @@ export async function expectRowLockWait(
 }
 
 /**
- * Run one `... NOWAIT` statement in autocommit and report whether it got its
- * lock. Any error other than 55P03 (lock_not_available) fails the test.
+ * Report whether one `... NOWAIT` statement got its lock, after releasing any
+ * locks it took. PostgreSQL can send 55P03 before abort releases the tuple
+ * lock, so the error response alone is not a barrier for the next contender.
  */
 export async function nowaitProbe(
   session: PostgresSession,
   statement: string,
   params: QueryParam[] = [],
 ): Promise<"acquired" | "locked"> {
+  const client = await session.db.$client.connect();
+  let discard = false;
   try {
-    await session.query(statement, params);
-    return "acquired";
+    await client.query("BEGIN");
+    try {
+      await client.query(statement, params);
+      return "acquired";
+    } catch (error) {
+      if (error instanceof Error && pgErrorInfo(error).code === "55P03") return "locked";
+      throw error;
+    } finally {
+      await client.query("ROLLBACK");
+    }
   } catch (error) {
-    if (error instanceof Error && pgErrorInfo(error).code === "55P03") return "locked";
+    discard = true;
     throw error;
+  } finally {
+    client.release(discard);
   }
 }
 

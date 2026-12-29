@@ -243,7 +243,37 @@ describePostgres("real-Postgres concurrency harness", () => {
     await Promise.all([holder.end(), waiter.end()]);
   });
 
-  it("refreshes PID witnesses after NOWAIT errors on raw and Drizzle reconnects", async () => {
+  it("releases NOWAIT probe locks without replacing its backend", async () => {
+    const keeper = await env.session("nowait-keeper");
+    const prober = await env.session("nowait-prober", { eager: true });
+    const pid = prober.pid;
+    const statement = "SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE NOWAIT";
+    const assertReleased = async () => {
+      const locks = await env.readCommitted<{ pid: number }>(
+        `SELECT pid FROM pg_locks
+          WHERE pid = $1 AND (relation = 'tasks'::regclass OR locktype = 'transactionid')`,
+        [pid],
+      );
+      expect(locks).toEqual([]);
+      expect(await prober.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).toEqual([
+        { pid },
+      ]);
+    };
+    try {
+      await keeper.query("BEGIN");
+      await keeper.query("SELECT id FROM tasks WHERE id = 'task-1' FOR NO KEY UPDATE");
+      expect(await nowaitProbe(prober, statement, ["task-1"])).toBe("locked");
+      await assertReleased();
+
+      expect(await nowaitProbe(prober, statement, ["task-2"])).toBe("acquired");
+      await assertReleased();
+    } finally {
+      await keeper.query("ROLLBACK");
+      await Promise.all([keeper.end(), prober.end()]);
+    }
+  });
+
+  it("refreshes PID witnesses after raw NOWAIT errors and Drizzle reconnects", async () => {
     const keeper = await env.session("reconnect-keeper");
     const holder = await env.session("reconnect-holder", { eager: true });
     const waiter = await env.session("reconnect-waiter");
@@ -255,17 +285,14 @@ describePostgres("real-Postgres concurrency harness", () => {
       await keeper.query("BEGIN");
       await keeper.query("SELECT id FROM tasks WHERE id = 'task-1' FOR UPDATE");
       const initialPid = holder.pid;
-      expect(
-        await nowaitProbe(holder, "SELECT id FROM tasks WHERE id = 'task-1' FOR UPDATE NOWAIT"),
-      ).toBe("locked");
+      const conflict = "SELECT id FROM tasks WHERE id = 'task-1' FOR UPDATE NOWAIT";
+      await expect(holder.query(conflict)).rejects.toMatchObject({ code: "55P03" });
 
       // The next raw query reconnects without changing the session's identity.
       const [rawBackend] = await holder.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
       expect(rawBackend?.pid).not.toBe(initialPid);
       expect(holder.pid).toBe(rawBackend?.pid);
-      expect(
-        await nowaitProbe(holder, "SELECT id FROM tasks WHERE id = 'task-1' FOR UPDATE NOWAIT"),
-      ).toBe("locked");
+      await expect(holder.query(conflict)).rejects.toMatchObject({ code: "55P03" });
 
       await keeper.query("ROLLBACK");
       // A Drizzle transaction must refresh the same PID witness on checkout.
