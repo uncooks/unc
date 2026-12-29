@@ -34,7 +34,7 @@ export function devServerNudgeTaskAllows(task: PreviewTask): boolean {
   );
 }
 
-/** Reads the same exact owner that the notification mutation locks. */
+/** @public Downstream review notifications read the exact owner that their mutation locks. */
 export async function readReviewReadiness(
   db: AppDb | Tx,
   taskId: string,
