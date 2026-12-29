@@ -8876,7 +8876,11 @@ async function handleRuntimeSignalCore(
               payload: {
                 type: "SystemExternalFailed",
                 operation,
-                reason: publicFailureReason(signal.cause),
+                reason: publicFailureReason(
+                  operation === "clean_worktree" && signal.cause === "unknown"
+                    ? "cleanup_command_failed"
+                    : signal.cause,
+                ),
               },
               dedupeKey: `runtime-failure:${runtimeId}:${signal.failureId}`,
             });
