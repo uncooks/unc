@@ -184,12 +184,14 @@ import { handleRuntimeSignal } from "@/server/runtime/signals";
 import { lockExternalCauseMutation } from "@/server/external-failure/mutation-fence";
 import { actionCredentials, taskActionsContext } from "../helpers/action-envelope";
 import { withSpentContentionBudget, useFakeContentionClock } from "../helpers/contention-clock";
+import { installAttemptCounter, isTaskRowLock } from "../helpers/postgres-lock-probes";
 import { awaitGateBeforeSettle, makeGate } from "../helpers/db-gate";
 import {
   assertSessionConnectionFree,
   createPostgresTestEnv,
   describePostgres,
   gateBeforeCommit,
+  instrumentPostgresPool,
   pgErrorInfo,
   type PostgresSession,
   type PostgresTestEnv,
@@ -4626,7 +4628,8 @@ describePostgres("account Git PAT authority races", () => {
       const pending = withSpentContentionBudget(() => executeMachine(job, item));
       let before: Awaited<ReturnType<typeof f.read>>;
       try {
-        await awaitGateBeforeSettle(retry, pending, "unfinished CI release");
+        await awaitGateBeforeSettle(retry, pending, "interrupted CI settlement");
+        expect(f.sends).toEqual(["readCommitChecks"]);
         expect(pause).toHaveBeenCalledOnce();
         snapshot.release();
         expect(await reconnect).toMatchObject({ accepted: true });
@@ -4653,7 +4656,7 @@ describePostgres("account Git PAT authority races", () => {
         retry.release();
         await Promise.all([pending, reconnect]);
       }
-      expect(f.sends).toEqual([]);
+      expect(f.sends).toEqual(["readCommitChecks"]);
       const released = await f.read();
       if (lease !== "live") {
         expect(released).toEqual(before);
@@ -4676,38 +4679,309 @@ describePostgres("account Git PAT authority races", () => {
       await recoverMachineFacts(f.db);
       expect(await f.read()).toEqual(settled);
       expect(await job.claim(reader.db, { limit: 1 })).toEqual([]);
-      expect(f.sends).toEqual(["readCommitChecks"]);
+      expect(f.sends).toEqual(["readCommitChecks", "readCommitChecks"]);
     },
   );
 
+  async function lockFixtureTask(f: Fixture) {
+    await holder.query("select id from tasks where id=$1 for no key update", [f.taskId]);
+  }
+
   it.each(["ci", "delivery"] as const)(
-    "bounded Forge finishes %s in the same run once a colliding lane frees the task",
+    "pinned %s dispatches with its task held, then retries locked settlement",
     async (lane) => {
       const f = await pinnedFixture();
       const id = lane === "ci" ? f.id : await armFixtureRequest(f);
       await writer.query("update forge_ci_head_states set due_at=to_timestamp(1) where id=$1", [
         f.id,
       ]);
-      const job = createForgeMachineJobs(reader.db, machine()).jobs.find(
-        (j) => j.name === "forge-pinned-" + lane,
+      const m = machine();
+      const job = must(
+        createForgeMachineJobs(reader.db, m).jobs.find((j) => j.name === "forge-pinned-" + lane),
+        lane,
       );
-      if (!job) throw Error(lane);
       const [item] = await job.claim(reader.db, { limit: 1 });
-      expect(item).toMatchObject({ id });
       if (!item) throw Error("missing item");
+      expect(item).toMatchObject({ id });
+      const retry = makeGate();
       using pause = vi.spyOn(contentionRetryClock, "sleep").mockImplementation(async () => {
-        await holder.query("rollback");
+        retry.arrive();
+        await retry.released;
       });
-      await holder.query("begin");
+      const expected = lane === "ci" ? "readCommitChecks" : "getPullRequest";
+      const hold = async () => {
+        await holder.query("begin");
+        await lockFixtureTask(f);
+      };
+      const run = m.ci.run;
+      using ci = vi.spyOn(m.ci, "run").mockImplementationOnce(async (...args) => {
+        expect((await f.read()).claimToken).toBe(args[0].fence.claimToken);
+        await hold();
+        return run(...args);
+      });
       try {
-        await holder.query("select id from tasks where id=$1 for update", [f.taskId]);
-        expect(await executeMachine(job, item)).toEqual({ next: null });
+        if (lane === "delivery") await hold();
+        const pending = executeMachine(job, item);
+        try {
+          await awaitGateBeforeSettle(retry, pending, "settlement contention");
+          expect(f.sends).toEqual([expected]);
+          expect(await f.pr()).not.toHaveProperty(lane === "ci" ? "ci_build" : "merge_conflict");
+        } finally {
+          await holder.query("rollback");
+          retry.release();
+          await Promise.allSettled([pending]);
+        }
+        expect(await pending).toEqual({ next: null });
       } finally {
         await holder.query("rollback");
       }
       expect(pause).toHaveBeenCalled();
-      expect(f.sends).toEqual([lane === "ci" ? "readCommitChecks" : "getPullRequest"]);
+      if (lane === "ci") expect(ci).toHaveBeenCalledOnce();
+      expect(f.sends).toEqual([expected]);
       expect(await job.claim(reader.db, { limit: 1 })).toEqual([]);
+    },
+  );
+
+  it("pinned CI records its unavailable runtime while the target task is held", async () => {
+    const f = await pinnedFixture();
+    const claim = await f.claim();
+    await writer.query("update runtimes set status='disconnected' where account_id=$1", [
+      accountId,
+    ]);
+    await holder.query("begin");
+    try {
+      await lockFixtureTask(f);
+      const outcome = await withSpentContentionBudget(() => f.job.run(claim, true));
+      expect(outcome).toMatchObject({ next: null, preserveRetry: true });
+      expect(await f.read()).toMatchObject({
+        runtimeUnplaceableSince: expect.any(Date) as Date,
+        eligibleCheckedAt: null,
+        claimToken: claim.fence.claimToken,
+      });
+      expect(f.sends).toEqual([]);
+    } finally {
+      await holder.query("rollback");
+    }
+  });
+
+  it("pinned CI reads failed job details while its task is held", async () => {
+    const f = await pinnedFixture();
+    await f.attempt();
+    const claim = await f.claim();
+    f.replies.push(inventory("failure"));
+    const log = makeGate();
+    const remote = await import("@/server/git/remote-credentials");
+    const prepare = remote.pinnedCiProvider;
+    using inventoryRead = vi
+      .spyOn(remote, "pinnedCiProvider")
+      .mockImplementationOnce(async (...args) => {
+        const client = await prepare(...args);
+        const readChecks = client.readCommitChecks.bind(client);
+        vi.spyOn(client, "readCommitChecks").mockImplementationOnce(async (input) => {
+          const response = await readChecks(input);
+          expect(f.sends).toEqual(["readCommitChecks"]);
+          await holder.query("begin");
+          await lockFixtureTask(f);
+          return response;
+        });
+        return client;
+      });
+    f.hooks.after = async () => {
+      if (f.sends.at(-1) !== "readFailedJobDetails") return;
+      log.arrive();
+      await log.released;
+    };
+    const pending = withSpentContentionBudget(() => f.job.run(claim, true));
+    try {
+      await awaitGateBeforeSettle(log, pending, "diagnostic dispatch");
+      expect(f.sends).toContain("readFailedJobDetails");
+      expect(await f.pr()).not.toHaveProperty("ci_build");
+      expect(await f.db.select().from(uploads)).toHaveLength(0);
+    } finally {
+      await holder.query("rollback");
+      log.release();
+      await Promise.allSettled([pending]);
+    }
+    expect(inventoryRead).toHaveBeenCalled();
+    await f.job.scheduledComplete(claim, await pending);
+    expect(await f.pr()).toMatchObject({ ci_build: "failure" });
+  });
+
+  async function closePinnedTask(f: Fixture) {
+    await writer.db.transaction(async (tx) => {
+      await tx.execute(sql`select id from tasks where id=${f.taskId} for no key update nowait`);
+      await tx
+        .update(taskStates)
+        .set({
+          phase: "closed",
+          outcome: "abandoned",
+          closureCause: "user",
+          finishedAt: sql`date_trunc('milliseconds', now())`,
+        })
+        .where(eq(taskStates.taskId, f.taskId));
+    });
+  }
+
+  it.each(["before check", "after check before send", "after diagnostic send"] as const)(
+    "pinned CI discards a closed task's evidence (%s)",
+    async (stage) => {
+      const remote = await import("@/server/git/remote-connection");
+      const finish = remote.finishRemoteFence;
+      using fence = vi.spyOn(remote, "finishRemoteFence");
+      const f = await pinnedFixture();
+      const attempt = await f.attempt();
+      const claim = await f.claim();
+      if (stage === "before check") await closePinnedTask(f);
+      else if (stage === "after check before send") {
+        f.hooks.before = () => {
+          fence.mockImplementationOnce(async (...args) => {
+            const result = await finish(...args);
+            expect(f.sends).toEqual([]);
+            await closePinnedTask(f);
+            return result;
+          });
+          return Promise.resolve();
+        };
+      } else {
+        f.replies.push(inventory("failure"));
+        f.hooks.after = async () => {
+          if (f.sends.at(-1) === "readFailedJobDetails") await closePinnedTask(f);
+        };
+      }
+
+      await f.job.scheduledComplete(claim, await f.job.run(claim, true));
+      if (stage === "before check") expect(f.sends).toEqual([]);
+      else if (stage === "after check before send") expect(f.sends).toEqual(["readCommitChecks"]);
+      else expect(f.sends).toContain("readFailedJobDetails");
+      expect(await f.pr()).not.toHaveProperty("ci_build");
+      expect(await f.read()).toMatchObject({ generation: 0, inventoryStatus: null });
+      expect(await f.db.select().from(integrationInbox)).toHaveLength(0);
+      expect(await f.db.select().from(uploads)).toHaveLength(0);
+      expect(
+        await f.db.select().from(resultAttempts).where(eq(resultAttempts.id, attempt.attemptId)),
+      ).toMatchObject([{ state: "submitted" }]);
+    },
+  );
+
+  async function observePinnedPollResponse(
+    inspect: (status: import("@/server/git/provider-types").PullRequestStatus) => Promise<void>,
+  ) {
+    const remote = await import("@/server/git/remote-credentials");
+    const prepare = remote.pinnedCiProvider;
+    return vi.spyOn(remote, "pinnedCiProvider").mockImplementationOnce(async (...args) => {
+      const client = await prepare(...args);
+      const getStatus = client.getPullRequestStatus.bind(client);
+      vi.spyOn(client, "getPullRequestStatus").mockImplementationOnce(async (input) => {
+        const status = await getStatus(input);
+        await inspect(status);
+        return status;
+      });
+      return client;
+    });
+  }
+
+  it.each(["task closes", "head moves"] as const)(
+    "pinned MR retires its obsolete delivery when the %s after the response",
+    async (change) => {
+      const f = await pinnedFixture();
+      const id = await armFixtureRequest(f);
+      const response = makeGate();
+      using read = await observePinnedPollResponse(async (status) => {
+        expect(status).toMatchObject({ headSha: sha, state: "open", mergeable: true });
+        response.arrive();
+        await response.released;
+      });
+      f.hooks.mergeable = true;
+      const { pollRequest } = await import("@/server/integrations/forge/request-work");
+      const pending = pollRequest(reader.db, id, true);
+      try {
+        await awaitGateBeforeSettle(response, pending, "MR status");
+        if (change === "task closes") await closePinnedTask(f);
+        else
+          await writer.db
+            .update(artifacts)
+            .set({ refData: { ...f.data, headSha: later } })
+            .where(eq(artifacts.id, f.artifactId));
+      } finally {
+        response.release();
+        await Promise.allSettled([pending]);
+      }
+      expect(read).toHaveBeenCalledOnce();
+      expect(await pending).toBe(false);
+      expect(f.sends).toEqual(["getPullRequest"]);
+      expect(await pollState(id)).toMatchObject({ status: "settled", token: null, due: null });
+      expect(await f.pr()).toMatchObject({ headSha: change === "head moves" ? later : sha });
+      expect(await f.pr()).not.toHaveProperty("merge_conflict");
+    },
+  );
+
+  it("pinned CI releases covered scheduled work at its safety deadline with the task held", async () => {
+    const f = await pinnedFixture("github", { pushOnly: true });
+    const claim = await f.claim();
+    const outcome = await f.job.run(claim, true);
+    if (!("next" in outcome)) throw Error("missing covered verdict");
+    expect(outcome.next).toBeInstanceOf(Date);
+    const covered = await f.read();
+    expect(covered).toMatchObject({
+      inventoryStatus: "passed",
+      coveredDemandRevision: claim.row.demandRevision,
+      claimToken: claim.fence.claimToken,
+      dueAt: null,
+    });
+
+    await holder.query("begin");
+    try {
+      await lockFixtureTask(f);
+      expect(await withSpentContentionBudget(() => f.job.scheduledComplete(claim, outcome))).toBe(
+        true,
+      );
+      expect(await f.read()).toMatchObject({
+        claimToken: null,
+        claimUntil: null,
+        dueAt: outcome.next,
+        demandRevision: covered.demandRevision,
+      });
+    } finally {
+      await holder.query("rollback");
+    }
+    expect(f.sends).toEqual(["readCommitChecks"]);
+  });
+
+  it.each(["closed owner", "new demand"] as const)(
+    "pinned CI rechecks scheduled coverage with locks for %s",
+    async (change) => {
+      const f = await pinnedFixture("github", { pushOnly: true });
+      const claim = await f.claim();
+      const outcome = await f.job.run(claim, true);
+      if (!("next" in outcome)) throw Error("missing covered verdict");
+      expect(outcome.next).toBeInstanceOf(Date);
+      const covered = await f.read();
+      expect(covered.inventoryStatus).toBe("passed");
+      if (change === "closed owner") await closePinnedTask(f);
+      else expect(await f.demand()).toBe(true);
+      const before = await f.read();
+      if (change === "new demand") {
+        expect(before.demandRevision).toBeGreaterThan(covered.demandRevision);
+        expect(before.dueAt).toBeInstanceOf(Date);
+        await holder.query("begin");
+        try {
+          await lockFixtureTask(f);
+          await expect(
+            withSpentContentionBudget(() => f.job.scheduledComplete(claim, outcome)),
+          ).rejects.toMatchObject({ cause: { code: "55P03" } });
+          expect(await f.read()).toEqual(before);
+        } finally {
+          await holder.query("rollback");
+        }
+      }
+      await f.job.scheduledComplete(claim, outcome);
+      expect(await f.read()).toMatchObject({
+        claimToken: null,
+        claimUntil: null,
+        dueAt: change === "closed owner" ? null : before.dueAt,
+        demandRevision: before.demandRevision,
+      });
+      expect(f.sends).toEqual(["readCommitChecks"]);
     },
   );
 
@@ -5009,6 +5283,237 @@ describePostgres("account Git PAT authority races", () => {
     expect(before.verdict).toBe("mergeable");
     return { f, id, before };
   }
+
+  function locksPolledTask(statement: string) {
+    // The receipt fence has a task-liveness EXISTS, but its FOR UPDATE only locks receipt rows.
+    return /\bfrom\s+"([^"]+)"/i.exec(statement)?.[1] === "tasks" && isTaskRowLock(statement);
+  }
+
+  async function pollCardCursor(projectId: string) {
+    return writer.query<{ seq: string }>(
+      "select seq::text from project_task_card_counters where project_id=$1",
+      [projectId],
+    );
+  }
+
+  it("pinned MR refreshes unchanged mergeability without touching a held task or its card", async () => {
+    const { f, id, before } = await mergeableAppPoll();
+    expect(before.observed).toBeTruthy();
+    expect(await f.pr()).toMatchObject({ merge_conflict: "false" });
+    const cursor = await pollCardCursor(f.projectId);
+    expect(cursor).toHaveLength(1);
+    const task = await installAttemptCounter(writer, "tasks", "UPDATE", `new.id = '${f.taskId}'`);
+    const state = await installAttemptCounter(
+      writer,
+      "task_states",
+      "UPDATE",
+      `new.task_id = '${f.taskId}'`,
+    );
+    const { pollRequest } = await import("@/server/integrations/forge/request-work");
+    const trace = instrumentPostgresPool(reader.db.$client);
+    await holder.query("begin");
+    try {
+      await lockFixtureTask(f);
+      await reader.query("SET lock_timeout = '1s'");
+      trace.start();
+      expect(await withSpentContentionBudget(() => pollRequest(reader.db, id, true))).toBe(true);
+      trace.stop();
+      expect(f.sends).toEqual(["getPullRequest"]);
+      expect(
+        trace.queries.filter(({ sql, errorCode }) => locksPolledTask(sql) || errorCode === "55P03"),
+      ).toEqual([]);
+      const updated = await pollState(id);
+      expect(updated).toMatchObject({
+        token: null,
+        lease: null,
+        status: "pending",
+        verdict: "mergeable",
+        future: true,
+      });
+      expect(updated.observed).not.toBe(before.observed);
+      expect(await task.count()).toBe(0);
+      expect(await state.count()).toBe(0);
+      expect(await pollCardCursor(f.projectId)).toEqual(cursor);
+    } finally {
+      trace.restore();
+      await holder.query("rollback");
+      await reader.query("RESET lock_timeout");
+      await state.drop();
+      await task.drop();
+    }
+  });
+
+  it("pinned MR rolls back the refreshed observation when the lease expires before release", async () => {
+    const { f, id, before } = await mergeableAppPoll();
+    expect(before.observed).toBeTruthy();
+    const [clock] = await writer.query<{ now: Date }>("select clock_timestamp() as now");
+    if (!clock) throw Error("missing database clock");
+    const advanceClock = await installReadClock(clock.now.getTime());
+    const remote = await import("@/server/git/remote-connection");
+    const finish = remote.finishRemoteFence;
+    using settle = vi.spyOn(remote, "finishRemoteFence");
+    const expired = vi.fn(async (...args: Parameters<typeof finish>) => {
+      const current = await pollState(id);
+      expect(current.verdict).toBe("mergeable");
+      const [staged] = await args[0]
+        .select({ observed: sql<string>`${integrationInbox.accessTarget}#>>'{frozen,observedAt}'` })
+        .from(integrationInbox)
+        .innerJoin(
+          integrationInboxDeliveries,
+          eq(integrationInbox.id, integrationInboxDeliveries.inboxId),
+        )
+        .where(eq(integrationInboxDeliveries.id, id));
+      expect(staged?.observed).toBeTruthy();
+      expect(staged?.observed).not.toBe(before.observed);
+      await advanceClock(Date.parse(must(current.lease, "poll lease")) + 1_000);
+      return finish(...args);
+    });
+    f.hooks.after = () => {
+      settle.mockImplementationOnce(expired);
+      return Promise.resolve();
+    };
+    try {
+      const { pollRequest } = await import("@/server/integrations/forge/request-work");
+      expect(await pollRequest(reader.db, id, true)).toBe(false);
+      expect(expired).toHaveBeenCalledOnce();
+      expect(f.sends).toEqual(["getPullRequest"]);
+      const updated = await pollState(id);
+      expect(updated).toMatchObject({
+        observed: before.observed,
+        token: null,
+        lease: null,
+        status: "pending",
+      });
+      expect(Date.parse(must(updated.due, "retry deadline"))).toBeGreaterThan(clock.now.getTime());
+    } finally {
+      await reader.query("reset search_path");
+    }
+  });
+
+  it("pinned MR keeps an urgent rearm committed during an otherwise unchanged read", async () => {
+    const { f, id, before } = await mergeableAppPoll();
+    const reply = makeGate();
+    f.hooks.after = async () => {
+      reply.arrive();
+      await reply.released;
+    };
+    const { pollRequest } = await import("@/server/integrations/forge/request-work");
+    const pending = pollRequest(reader.db, id, true);
+    let urgent: string | null = null;
+    let trace: ReturnType<typeof instrumentPostgresPool> | undefined;
+    try {
+      await awaitGateBeforeSettle(reply, pending, "poll response");
+      expect(f.sends).toEqual(["getPullRequest"]);
+      expect((await pollState(id)).verdict).toBe(before.verdict);
+      expect(await armFixtureRequest(f)).toBe(id);
+      const armed = await pollState(id);
+      expect(armed.verdict).toBe("checking");
+      urgent = must(armed.due, "urgent deadline");
+      trace = instrumentPostgresPool(reader.db.$client);
+      trace.start();
+      reply.release();
+      expect(await pending).toBe(true);
+    } finally {
+      reply.release();
+      await Promise.allSettled([pending]);
+      trace?.stop();
+      trace?.restore();
+    }
+    expect(trace.queries.some(({ sql }) => locksPolledTask(sql))).toBe(true);
+    expect(await pollState(id)).toMatchObject({ due: urgent, verdict: "mergeable", token: null });
+  });
+
+  it("pinned MR re-reads the artifact after its owner sample to preserve a confirmed conflict", async () => {
+    const { f, id, before } = await mergeableAppPoll();
+    const owners = await import("@/server/integrations/forge/ci-pinned-owners");
+    const { pollRequest } = await import("@/server/integrations/forge/request-work");
+    const { mergeabilityEpisode } = await import("@/server/engine/mergeability-state");
+    const { applyMergeabilityStatus } = await import("../helpers/forge-state");
+    const artifact = must(
+      (await f.db.select().from(artifacts).where(eq(artifacts.id, f.artifactId)))[0],
+      "poll artifact",
+    );
+    const observation = must(
+      mergeabilityEpisode(artifact.refData),
+      "mergeability episode",
+    ).observation;
+    const sampled = makeGate();
+    const load = owners.lockedCiTask;
+    using response = await observePinnedPollResponse(async (status) => {
+      expect(status).toMatchObject({
+        state: "open",
+        mergeable: true,
+        mergeabilityState: "settled",
+        headSha: sha,
+        targetBranch: "main",
+      });
+      expect(await pollState(id)).toMatchObject({
+        verdict: "mergeable",
+        observed: before.observed,
+      });
+      vi.spyOn(owners, "lockedCiTask").mockImplementationOnce(async (...params) => {
+        const owner = must(await load(...params), "sampled owner");
+        expect(owner.displaced).toBeFalsy();
+        const pr = must(
+          owner.prs.find((a) => a.id === f.artifactId),
+          "sampled artifact",
+        );
+        expect(pr.adoptedFromHost).toBeUndefined();
+        expect(pr.refData.merge_conflict).toBe("false");
+        expect(mergeabilityEpisode(pr.refData)?.observation).toBe(observation);
+        sampled.arrive();
+        await sampled.released;
+        return owner;
+      });
+    });
+    const pending = pollRequest(reader.db, id, true);
+    let confirmed: Awaited<ReturnType<Fixture["pr"]>>;
+    try {
+      await awaitGateBeforeSettle(sampled, pending, "pre-delivery owner sample");
+      await writer.query("SET lock_timeout = '1s'");
+      try {
+        expect(
+          await applyMergeabilityStatus(
+            writer.db,
+            {
+              id: f.projectId,
+              accountId,
+              nudgeOnMergeConflict: true,
+              repoUrl: REPO,
+              gitProvider: "github",
+              forgeRepoId: "41",
+            },
+            artifact,
+            "conflict",
+            { prNumber: 7, headSha: sha, targetBranch: "main", evidence: "git" },
+          ),
+        ).toBe("applied");
+      } finally {
+        await writer.query("RESET lock_timeout");
+      }
+      expect(await pollState(id)).toMatchObject({
+        verdict: "mergeable",
+        observed: before.observed,
+      });
+      confirmed = await f.pr();
+      expect(confirmed).toMatchObject({
+        merge_conflict: "true",
+        mergeabilityEpisode: { verifiedConflict: true },
+      });
+    } finally {
+      sampled.release();
+      await Promise.allSettled([pending]);
+    }
+    expect(response).toHaveBeenCalledOnce();
+    expect(await pending).toBe(false);
+    expect(await f.pr()).toEqual(confirmed);
+    expect(await pollState(id)).toMatchObject({
+      observed: before.observed,
+      token: null,
+      lease: null,
+      verdict: "checking",
+    });
+  });
 
   it.each(["first dispatch", "settlement"])(
     "bounded Forge request App receipt contention at %s",
@@ -11502,6 +12007,41 @@ describePostgres("account Git PAT authority races", () => {
                     )
                   ).map((o) => o.proof),
                 ).toMatchObject([{ mr: 3, status: "failed" }]);
+              if (gh) {
+                const [request] = await writer.query<{ id: string; artifact: string | null }>(
+                  "select d.id, i.payload->>'artifactId' as artifact from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id where i.task_id=$1 and i.connection_key='forge_machine:request:v1'",
+                  [taskId],
+                );
+                if (!request) throw Error("missing linked request");
+                expect(request.artifact).toBeNull();
+                expect(status.mergeable).toBe(false);
+                await readyPoll(request.id);
+                expect((await pollState(request.id)).verdict).toBe("checking");
+                const { pollRequest } = await import("@/server/integrations/forge/request-work");
+                const trace = instrumentPostgresPool(db.$client);
+                using response = await observePinnedPollResponse((status) => {
+                  expect(status).toMatchObject({
+                    state: "open",
+                    mergeabilityState: "checking",
+                  });
+                  trace.start();
+                  return Promise.resolve();
+                });
+                try {
+                  expect(await pollRequest(db, request.id, true)).toBe(true);
+                } finally {
+                  trace.stop();
+                  trace.restore();
+                }
+                expect(response).toHaveBeenCalledOnce();
+                expect(trace.queries.some(({ sql }) => locksPolledTask(sql))).toBe(true);
+                expect(await pollState(request.id)).toMatchObject({
+                  verdict: "checking",
+                  observed: expect.any(String) as string,
+                  token: null,
+                  future: true,
+                });
+              }
               status.mergeable = true;
               await writer.query(
                 "update integration_inbox_deliveries set due_at='2001-01-01' where status='pending'",

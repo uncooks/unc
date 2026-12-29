@@ -322,8 +322,60 @@ describePostgres("notification episodes and sender claims", () => {
       ),
     ).toEqual([{ state: "acked", pushed_at: null, push_claim_token: null }]);
   });
+  it.each(["current goal", "stale goal", "merge-blocked"] as const)(
+    "repairs a %s notification subject with the appropriate owner fence",
+    async (kind) => {
+      const f = await fixture();
+      await updateTaskPolicy(seeder.db, f.taskId, { kind: "goal" });
+      const subjectRef =
+        kind === "merge-blocked"
+          ? "merge-blocked:missing"
+          : `goal-progress:${kind === "current goal" ? f.taskId : "missing"}`;
+      const card = await raiseTestNotification(seeder.db, f, { subjectRef });
+      const queries: string[] = [];
+      const receiptReads = () => queries.filter((q) => /\bfrom "provider_event_receipts"/i.test(q));
+      const repairer = await env.session("subject repair", { onQuery: (q) => queries.push(q) });
+      const holder = await env.session("subject owner");
+      await holder.query("BEGIN");
+      try {
+        await holder.query("SELECT id FROM tasks WHERE id=$1 FOR NO KEY UPDATE", [f.taskId]);
+        if (kind === "current goal") await repairer.query("SET lock_timeout = '1s'");
+        const repairing = repairTaskNotificationCandidate(repairer.db, {
+          taskId: f.taskId,
+          cursor: card.id,
+          notificationId: card.id,
+        });
+        void Promise.allSettled([repairing]);
+        try {
+          if (kind === "current goal") {
+            expect(await repairing).toBeNull();
+            expect(queries.some((q) => /for no key update/i.test(q))).toBe(false);
+          } else {
+            expect(await env.waitUntilBlocked(repairer, { operation: repairing })).toContain(
+              holder.pid,
+            );
+            if (kind === "merge-blocked") expect(receiptReads()).toEqual([]);
+          }
+        } finally {
+          await holder.query("ROLLBACK");
+          await Promise.allSettled([repairing]);
+        }
+        expect(await repairing).toBeNull();
+        if (kind === "merge-blocked") expect(receiptReads().length).toBeGreaterThan(0);
+        expect(
+          await env.readCommitted("SELECT state FROM user_notifications WHERE id=$1", [card.id]),
+        ).toEqual([{ state: kind === "current goal" ? "pending" : "resolved" }]);
+      } finally {
+        await holder.query("ROLLBACK");
+        await holder.end();
+        await repairer.end();
+      }
+    },
+  );
+
   it("a condition repair waiting on the task lock reads the committed degraded writer and keeps its marker", async () => {
     const f = await scaffoldTask(seeder.db, { taskStatus: "running", withWorker: false });
+    await seeder.db.update(tasks).set({ redNotifiedAt: dbNow() }).where(eq(tasks.id, f.taskId));
     const writer = await env.session("degraded writer");
     const repairer = await env.session("condition repair");
     const claimed = barrier();
@@ -365,6 +417,10 @@ describePostgres("notification episodes and sender claims", () => {
   });
   it("a condition repair waiting on the task lock keeps a review alert its writer raised with markers unchanged", async () => {
     const f = await scaffoldTask(seeder.db, { taskStatus: "running", withWorker: false });
+    const stale = await raiseTestNotification(seeder.db, f, {
+      category: "taskErrored",
+      subjectRef: `red:${f.taskId}`,
+    });
     const writer = await env.session("review writer");
     const repairer = await env.session("condition repair");
     const raised = barrier();
@@ -411,6 +467,9 @@ describePostgres("notification episodes and sender claims", () => {
         `review:${f.taskId}`,
       ]),
     ).toEqual([{ state: "pending" }]);
+    expect(
+      await env.readCommitted("SELECT state FROM user_notifications WHERE id = $1", [stale.id]),
+    ).toEqual([{ state: "resolved" }]);
   });
   describe("failed child owner pushes", () => {
     /** A goal whose coordinator cannot take input, and its closed child's armed notice. */

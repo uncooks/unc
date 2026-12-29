@@ -15,6 +15,7 @@ export async function linkedRequestNumber(
     repoUrl: string;
     forgeRepoId: string | null;
   },
+  { lock = true }: { lock?: boolean } = {},
 ) {
   const target = task.codeTarget;
   if (
@@ -27,7 +28,7 @@ export async function linkedRequestNumber(
     target.baseBranch !== task.baseBranch
   )
     return null;
-  const [delivery] = await db
+  const query = db
     .select({ inbox: integrationInbox })
     .from(integrationInboxDeliveries)
     .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
@@ -40,8 +41,8 @@ export async function linkedRequestNumber(
         eq(integrationInboxDeliveries.accountId, repo.accountId),
         eq(integrationInbox.accountId, repo.accountId),
       ),
-    )
-    .for("share");
+    );
+  const [delivery] = await (lock ? query.for("share") : query);
   if (!delivery) return null;
   const frozen = inboxForgeRoutingAuthority(delivery.inbox);
   const event = forgePayloadSchema.safeParse(delivery.inbox.payload).data;
