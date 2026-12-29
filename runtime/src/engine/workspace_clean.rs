@@ -217,7 +217,7 @@ pub(super) struct CleanJob {
 
 impl CleanJob {
     pub async fn run(self, first: CleanChild) -> std::result::Result<(), Failure> {
-        let failed = match self.settle(first).await {
+        let mut failed = match self.settle(first).await {
             Settled::Done(outcome) => return outcome,
             Settled::Failed(child) => child,
         };
@@ -226,12 +226,17 @@ impl CleanJob {
         if !self.has_reclaimable_directory().await {
             return Err(self.reap_failed(failed).await);
         }
-        let (failure, recovered) = self.take_back(failed).await;
-        if !recovered {
-            return Err(failure);
-        }
-        match self.start_again().await {
-            None => Err(failure),
+        let Some((status, recovered)) = self.take_back(&mut failed).await else {
+            return Err(self.reap_failed(failed).await);
+        };
+        let second = match recovered {
+            true => self.start_again().await,
+            false => None,
+        };
+        match second {
+            // Reading the output can take a while, so it does not come before
+            // the second run, which has to start in time.
+            None => Err(Failure::reaped(status, &failed.stderr_report().await)),
             Some(Err(error)) => Err(Failure::new(
                 RuntimeFailureCause::Unknown,
                 format!("could not start the cleanup command again: {error}"),
@@ -346,11 +351,17 @@ impl CleanJob {
     }
 
     /// Reap the failed command and take the directories back, if the helper pass
-    /// can run. The pass gets its blocking slot first and then waits for
-    /// `start`: while it only queues, nothing is killed. Once started it is
-    /// awaited to its end, so the worktree stays reserved for as long as
-    /// something may be changing it.
-    async fn take_back(&self, mut failed: CleanChild) -> (Failure, bool) {
+    /// can run: its exit status, and whether the pass succeeded. `None` when the
+    /// pass did not run and the command is not reaped.
+    ///
+    /// The pass gets its blocking slot first and then waits for `start`: while
+    /// it only queues, nothing is killed. Once started it is awaited to its end,
+    /// so the worktree stays reserved for as long as something may be changing
+    /// it.
+    async fn take_back(
+        &self,
+        failed: &mut CleanChild,
+    ) -> Option<(std::io::Result<std::process::ExitStatus>, bool)> {
         let recovery = self.recovery.clone();
         let target = self.target.clone();
         let (has_slot, slot) = tokio::sync::oneshot::channel();
@@ -370,18 +381,10 @@ impl CleanJob {
             _ = &mut pass => false,
             () = self.over() => false,
         };
-        let status = match admitted {
-            true => self.begin_recovery(&mut failed, start).await,
-            false => {
-                drop(start);
-                None
-            }
-        };
-        let Some(status) = status else {
-            return (self.reap_failed(failed).await, false);
-        };
-        let stderr = failed.stderr_report().await;
-        let failure = Failure::reaped(status, &stderr);
+        if !admitted {
+            return None;
+        }
+        let status = self.begin_recovery(failed, start).await?;
         let recovered = match pass.await {
             Ok(Some(Ok(()))) => true,
             Ok(Some(Err(error))) => {
@@ -398,7 +401,7 @@ impl CleanJob {
                 false
             }
         };
-        (failure, recovered)
+        Some((status, recovered))
     }
 
     /// Resolves once [`Self::is_over`] holds.
@@ -508,6 +511,19 @@ mod tests {
             assert!(!text.contains(&value[half..]), "{text}");
             assert!(!text.contains(&value[value.len() - 8..]), "{text}");
         }
+    }
+
+    #[test]
+    fn a_url_with_an_apostrophe_is_masked_whole() {
+        let url = "https://files.example/O'Reilly.tar.gz?signature=Zm9vYmFy";
+        let line = format!("get '{url}' failed");
+        let text = report(&[line.as_bytes()], &[], &[]);
+        assert_eq!(text, "get '[redacted]' failed");
+        // The text of every other failure takes this path.
+        assert_eq!(
+            crate::types::failure_diagnostic(&line, 200),
+            "get '[url]' failed"
+        );
     }
 
     #[test]

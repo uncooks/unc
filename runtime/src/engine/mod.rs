@@ -16518,40 +16518,48 @@ esac
         }
     }
 
-    /// A process outside the group keeps stderr open. The clock stands still, so
-    /// the pass can only start if it does not wait for that output: otherwise
-    /// the deadline could pass between the kill and the recovery.
+    /// A process outside the group keeps stderr open and the clock stands still,
+    /// so neither the pass nor the second run can start if they wait for that
+    /// output: the deadline could pass meanwhile.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn clean_worktree_starts_recovery_before_it_reads_the_error_output() {
+    async fn clean_worktree_recovers_and_retries_before_it_reads_the_error_output() {
         crate::test_clock::frozen(async {
-            let repos = tempfile::tempdir().unwrap();
-            let (mut engine, wt) = clean_worktree_fixture(&repos, "agent-1");
-            let gate = Arc::new(crate::blocking::DelayGate::default());
-            let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
-            let mut recovery = FakeRecovery::new(true, |_| Ok(()));
-            recovery.gate = Some(gate.clone());
-            let recovery = recovery.install(&mut engine);
-            let mut hold = cleanup_fifo(&wt.join("hold"));
-            let mut outside = cleanup_fifo(&wt.join("outside"));
-            engine
-                .handle_command(clean_command(
-                    &wt,
-                    "agent-1",
-                    "echo run >> runs; setsid sh -c 'echo > outside; read x < hold' & \
-                     read x < outside; exit 3",
-                    30,
-                ))
-                .await
-                .unwrap();
-            gate.wait_for_entries(1).await;
-            tokio::time::advance(Duration::from_secs(31)).await;
-            gate.release();
-            await_clean_finished(&engine, "agent-1").await;
-            assert_eq!(recovery.passes.load(Ordering::SeqCst), 1);
-            assert_eq!(cleanup_runs(&wt), 1, "the second run started too late");
-            std::io::Write::write_all(&mut hold, b"go\n").unwrap();
-            std::io::Write::flush(&mut outside).unwrap();
+            for expires in [true, false] {
+                let repos = tempfile::tempdir().unwrap();
+                let (mut engine, wt) = clean_worktree_fixture(&repos, "agent-1");
+                let gate = Arc::new(crate::blocking::DelayGate::default());
+                let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
+                let mut recovery = FakeRecovery::new(true, |_| Ok(()));
+                recovery.gate = Some(gate.clone());
+                let recovery = recovery.install(&mut engine);
+                let mut hold = cleanup_fifo(&wt.join("hold"));
+                let _outside = cleanup_fifo(&wt.join("outside"));
+                engine
+                    .handle_command(clean_command(
+                        &wt,
+                        "agent-1",
+                        "echo run >> runs; [ $(wc -l < runs) = 1 ] || exit 0; \
+                         setsid sh -c 'echo > outside; read x < hold' & \
+                         read x < outside; exit 3",
+                        30,
+                    ))
+                    .await
+                    .unwrap();
+                gate.wait_for_entries(1).await;
+                if expires {
+                    // The first failure is reported, so its output is read.
+                    std::io::Write::write_all(&mut hold, b"go\n").unwrap();
+                    tokio::time::advance(Duration::from_secs(31)).await;
+                }
+                gate.release();
+                await_clean_finished(&engine, "agent-1").await;
+                assert_eq!(recovery.passes.load(Ordering::SeqCst), 1);
+                assert_eq!(cleanup_runs(&wt), if expires { 1 } else { 2 });
+                if !expires {
+                    std::io::Write::write_all(&mut hold, b"go\n").unwrap();
+                }
+            }
         })
         .await;
     }

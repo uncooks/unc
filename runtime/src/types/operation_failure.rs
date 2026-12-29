@@ -177,7 +177,9 @@ impl RuntimeOperationFailure {
     }
 }
 
-const URL_PATTERN: &str = r#"(?i)[a-z][a-z0-9+.-]*://[^\s"'<>]+"#;
+/// An apostrophe is valid inside a URL. One at the end is left out, so that a
+/// quoted URL keeps its closing quote.
+const URL_PATTERN: &str = r#"(?i)[a-z][a-z0-9+.-]*://[^\s"<>]*[^\s"'<>]"#;
 
 /// The last `max_bytes` of a command's captured output, with every match of
 /// `redactors` and every URL masked before the cut. `lost_start` says that
