@@ -1,3 +1,4 @@
+import { seedSlackRateLimitFact } from "../helpers/slack-rate-limit-fact";
 import { directoryRouter } from "@/server/trpc/routers/directory";
 import { runtimeRouter } from "@/server/trpc/routers/runtime";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
@@ -25,7 +26,6 @@ import {
   rearmSlackRosterBindings,
   recordSlackAppId,
   recordSlackInboundTelemetry,
-  recordSlackRateLimit,
   rotateSlackInstallationStorage,
   setSlackInstallationPolicy,
 } from "@/server/integrations/slack/provider-storage";
@@ -252,6 +252,7 @@ describePostgres("Slack provider storage authority", () => {
       accessRevision: integration.accessRevision,
     };
 
+    const applyRateLimit = await seedSlackRateLimitFact(second.db, installationFence, 123);
     const rotationReady = barrier();
     const releaseRotation = barrier();
     const rotation = first.db.transaction(async (tx) => {
@@ -274,10 +275,7 @@ describePostgres("Slack provider storage authority", () => {
         eventType: "message",
         channelId: "C_STALE",
       }),
-      recordSlackRateLimit(second.db, installationFence, {
-        at: new Date("2026-09-01T11:00:01.000Z"),
-        minute: 123,
-      }),
+      applyRateLimit(second.db),
       recordSlackAppId(second.db, installationFence, "A_STALE"),
       persistSlackInstallationHealth(second.db, installationFence, {
         checkedAt: new Date("2026-09-01T11:00:01.000Z"),
@@ -302,7 +300,14 @@ describePostgres("Slack provider storage authority", () => {
     await env.waitUntilBlocked(second);
     releaseRotation.release();
     await expect(rotation).resolves.not.toBeNull();
-    await expect(staleWrites).resolves.toEqual([false, false, false, false, null, false]);
+    await expect(staleWrites).resolves.toEqual([
+      false,
+      { decision: "ignored", reason: "stale_state_fact" },
+      false,
+      false,
+      null,
+      false,
+    ]);
 
     const [storage] = await first.db
       .select({

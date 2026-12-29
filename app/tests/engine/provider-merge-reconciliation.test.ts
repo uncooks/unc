@@ -1,3 +1,4 @@
+import { runResultCardProjectionRefreshBatch } from "../helpers/result-card-projection-refresh";
 import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { agentDataRemovals } from "@/server/db/schema";
@@ -185,7 +186,6 @@ import { admitEvidence } from "@/server/integrations/forge/ci-demand";
 import { createForgeMachine } from "@/server/integrations/forge/machine";
 import { createForgeMachineJobs } from "@/server/integrations/forge/machine-jobs";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
-import { runResultCardProjectionRefreshSweep } from "@/server/integrations/slack/result-card-projections";
 import { setSlackRoutingClientFactory } from "@/server/integrations/slack/routing-provider";
 import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
 
@@ -3537,9 +3537,9 @@ describe("provider receipt Result reconciliation", () => {
 
         return [];
       });
-      await runResultCardProjectionRefreshSweep(db);
+      await runResultCardProjectionRefreshBatch(db);
       await runCoreResultCardPass(db);
-      await runResultCardProjectionRefreshSweep(db);
+      await runResultCardProjectionRefreshBatch(db);
       await runCoreResultCardPass(db);
       const projections = await db
         .select()

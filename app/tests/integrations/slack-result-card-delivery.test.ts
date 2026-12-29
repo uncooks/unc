@@ -1,3 +1,4 @@
+import { runResultCardProjectionRefreshBatch } from "../helpers/result-card-projection-refresh";
 import { slackCardCompletion } from "../helpers/slack-card-completion";
 import { type SlackCardCompletionTarget } from "../helpers/slack-card-completion";
 import { readSlackResultCardCompletionEvidence } from "@/server/integrations/slack/e2e-result-card-assertions";
@@ -88,10 +89,7 @@ import {
   createIntegrationOutboxDispatchJob,
   createIntegrationOutboxReconcileJob,
 } from "@/server/integrations/outbound/processor";
-import {
-  createDisclosedResultCardProjections,
-  runResultCardProjectionRefreshSweep,
-} from "@/server/integrations/slack/result-card-projections";
+import { createDisclosedResultCardProjections } from "@/server/integrations/slack/result-card-projections";
 import { createIntegrationDeliveryFailuresJob } from "@/server/integrations/outbound/delivery-failures";
 import { enqueueOutboxOp } from "@/server/integrations/outbound/enqueue";
 import { armChannelTerminalResult } from "@/server/integrations/outbound/lifecycle";
@@ -896,7 +894,7 @@ describe("core Result card projections", () => {
       commandId: "publish-demand",
       documentPublication: prepared.choices[0].documentPublication,
     });
-    await runResultCardProjectionRefreshSweep(db);
+    await runResultCardProjectionRefreshBatch(db);
     for (let i = 0; i < 3; i += 1) await pass();
     const [before] = await db
       .select()
@@ -927,8 +925,8 @@ describe("core Result card projections", () => {
       )[0];
     expect(await read()).toMatchObject({ generation: before.generation, refreshRequested: true });
     // Simulate losing every accelerator after the publication transaction commits.
-    await runResultCardProjectionRefreshSweep(db);
-    await runResultCardProjectionRefreshSweep(db);
+    await runResultCardProjectionRefreshBatch(db);
+    await runResultCardProjectionRefreshBatch(db);
     expect(await read()).toMatchObject({
       generation: before.generation + 1,
       refreshRequested: false,

@@ -1,3 +1,4 @@
+import { requestCanvasSync } from "@/server/integrations/slack/canvas-sync-requests";
 import { grantDocumentAttachmentAsHuman } from "@/server/engine/document-attachments";
 import { recoverExpiredEffectLeases } from "@/server/task-state/effects/recovery";
 import { deadlockCount, expectRowLockWait, nowaitProbe } from "../helpers/postgres-lock-probes";
@@ -41,7 +42,6 @@ import {
   upsertProviderEntity,
 } from "@/server/integrations/provider-entities";
 import { ownedBindingId } from "@/server/integrations/provider-sync-storage";
-import { markCanvasBindingDirty } from "@/server/integrations/slack/canvas-binding-state";
 
 import { killEffect } from "@/server/task-state/effects/lease";
 import { claimEffects } from "@/server/task-state/effects/claim";
@@ -151,10 +151,9 @@ describePostgres("Result gate vs Canvas document writers", () => {
         agentAccess: "edit",
       });
     }
-    await markCanvasBindingDirty(seed.db, {
-      projectId: task.scaffold.projectId,
-      documentId: document.id,
-    });
+    await requestCanvasSync(seed.db, [
+      { projectId: task.scaffold.projectId, documentId: document.id, access: false },
+    ]);
     const bindingId = ownedBindingId(document.id, 1);
     const [binding] = await seed.db
       .select({ id: documentBindings.id })

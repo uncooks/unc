@@ -1,3 +1,4 @@
+import { seedSlackRateLimitFact } from "../helpers/slack-rate-limit-fact";
 import { createSqlStatementCounter } from "../helpers/sql-budget";
 import { instrumentPgliteStatements } from "../helpers/db";
 import { contentionRetryClock } from "@/server/db/retry";
@@ -301,7 +302,6 @@ describe("runDueRoster", () => {
       const {
         persistSlackInstallationHealth,
         recordSlackInboundTelemetry,
-        recordSlackRateLimit,
         recordSlackAppId,
         updateSlackBindingPolicy,
       } = await import("@/server/integrations/slack/provider-storage");
@@ -343,7 +343,8 @@ describe("runDueRoster", () => {
           channelId: "C_OBSERVATION",
         }),
       ).toBe(true);
-      expect(await recordSlackRateLimit(db, fence, { at: new Date(), minute: 12 })).toBe(true);
+      const applyRateLimit = await seedSlackRateLimitFact(db, fence, 12);
+      expect(await applyRateLimit(db)).toEqual({ decision: "action", reason: null });
       expect(await recordSlackAppId(db, fence, "A_OBSERVATION")).toBe(true);
       await clean();
       for (const enabled of [false, true]) {
