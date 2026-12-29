@@ -26,6 +26,7 @@ import {
   publishInPublicationBatch,
 } from "@/server/replica/publication-batch";
 import { requestHardDeletion } from "@/server/engine/hard-deletion";
+import { setGitPatAccess } from "@/server/git/pat-lifecycle";
 import { dispatchSpawnFenced, executeSpawnWorker } from "@/server/engine/lifecycle";
 import {
   settleAgentDataRemoval,
@@ -49,6 +50,7 @@ import { connectTestRuntime } from "../helpers/runtime-fixtures";
 import { afterAll, beforeAll, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import type { AppDb } from "@/server/db/client";
 import {
+  accountIntegrations,
   projectGitRemotes,
   agentDataRemovals,
   forkSpawnAttempts,
@@ -86,6 +88,7 @@ import {
   checkedSpyOn,
   runSendBoundary,
 } from "../helpers/runtime-command-mocks";
+import { must } from "../helpers/assert";
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import {
   barrier,
@@ -1036,6 +1039,57 @@ describePostgres("agent spawn claim uniqueness", () => {
     );
     return { spawnIncarnationId, gitConfig };
   }
+  it.each([
+    ["narrows", { mode: "selected_projects", projectIds: [] }],
+    ["widens", { mode: "all_projects" }],
+  ] as const)(
+    "refuses a prepared direct spawn when the access of its credential %s",
+    async (_change, access) => {
+      const task = await sendFixture("account");
+      const agentId = must(task.worker, "spawn worker").id;
+      const [credential] = await first.db
+        .select()
+        .from(accountIntegrations)
+        .where(eq(accountIntegrations.accountId, task.accountId));
+      const { id, lifecycleRevision, accessRevision } = must(credential, "account credential");
+      let sends = 0;
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        await setGitPatAccess(second.db, {
+          accountId: task.accountId,
+          actorUserId: task.userId,
+          integrationId: id,
+          lifecycleRevision,
+          accessRevision,
+          access,
+        });
+        await runSendBoundary(args, () => {
+          sends += 1;
+        });
+        return acceptRuntimeCommand(...args);
+      });
+      await expect(
+        executeSpawnWorker({
+          ...(await workerGit(agentId)),
+          db: first.db,
+          coordinatorRuntimeId: `spawn-repair-runtime-${taskNumber}`,
+          workerAgentId: agentId,
+          executionGeneration: 0,
+          initialPrompt: "direct spawn",
+          mcpSessionToken: "test-jwt",
+          adapterType: "claude",
+          model: "sonnet",
+          autoResumeOnQuota: false,
+          authority: sessionAuthority(
+            `spawn-repair-runtime-${taskNumber}`,
+            "spawn-repair-connection",
+            1,
+          ),
+        }),
+      ).rejects.toMatchObject({ name: "CoverageChangedError" });
+      expect(sends).toBe(0);
+    },
+  );
+
   for (const scope of ["account", "project"] as const) {
     for (const mode of ["generic", "durable"] as const) {
       it(`${scope} deletion admitted before ${mode} send refuses prompt publication and completes`, async () => {

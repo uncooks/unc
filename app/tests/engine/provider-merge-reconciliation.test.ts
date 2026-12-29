@@ -9637,6 +9637,78 @@ describe("member merge effect admission and recovery", () => {
         .where(eq(artifacts.id, id));
     }
 
+    it.each([
+      {
+        read: "conflict",
+        reason: "GitHub refused the merge: the pull request has conflicts with `main`",
+        mergeConflict: "true",
+        notices: 1,
+      },
+      {
+        read: "mergeable",
+        reason: "The forge refused the merge. Resolve the reason it gave, then retry",
+        mergeConflict: "false",
+        notices: 0,
+      },
+    ] as const)(
+      "a refused merge meets the first $read read of its pull request",
+      async ({ read, reason, mergeConflict, notices }) => {
+        const { db, pglite } = await createTestDatabase();
+        try {
+          const f = await seedPublishedResult(db, 147);
+          const { taskId } = f.seeded;
+          await insertPublishedPr(db, f);
+          const published = await publishedPr(db, taskId);
+          // Publication stores the head without a mergeability episode.
+          const refData = { ...published.refData };
+          delete refData.mergeabilityEpisode;
+          delete refData.merge_conflict;
+          await db.update(artifacts).set({ refData }).where(eq(artifacts.id, published.id));
+          const { applyMergeabilityStatus } = await import("../helpers/forge-state");
+          vi.mocked(pinnedProvider).mockReturnValue({
+            getPullRequestStatus: vi.fn().mockResolvedValue({
+              ...statusFor(f, "open"),
+              mergeable: false,
+              mergeabilityState: "settled",
+            }),
+            // A poll records its own read while the forge answers the merge request.
+            mergePullRequest: vi.fn(async () => {
+              await applyMergeabilityStatus(
+                db,
+                { ...f.project, nudgeOnMergeConflict: true },
+                await publishedPr(db, taskId),
+                read,
+                {
+                  prNumber: f.prNumber,
+                  targetBranch: "main",
+                  headSha: f.submittedHeadSha,
+                  evidence: "provider",
+                  mergeabilityState: "settled",
+                },
+              );
+              throw refused(405, "Pull Request is not mergeable");
+            }),
+          } as never);
+
+          await expect(
+            acceptAndMergeResult(db, memberMergeInput(f, "first-read-merge")),
+          ).rejects.toThrow("GitHub refused the merge");
+          expect(await memberCommand(db, f.attempt.attemptId)).toMatchObject({ state: "rejected" });
+          expect(
+            failures(await mergeDecisions(db, taskId, "first-read-merge")).map(
+              (failure) => failure.reason,
+            ),
+          ).toEqual([reason]);
+          expect((await publishedPr(db, taskId)).refData.merge_conflict).toBe(mergeConflict);
+          expect(
+            await db.select().from(events).where(eq(events.eventType, "WebhookMergeConflict")),
+          ).toHaveLength(notices);
+        } finally {
+          await destroyTestDatabase(pglite);
+        }
+      },
+    );
+
     async function ambiguousMerge(db: AppDb) {
       const f = await seedPublishedResult(db, 114);
       const { taskId } = f.seeded;

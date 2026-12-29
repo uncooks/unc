@@ -365,7 +365,10 @@ export function behavioralReview(fixture: Pick<BehavioralRuntime, "seeded" | "ta
   };
 }
 
-/** Select a rendered finding card by its title. */
+/**
+ * Select a rendered finding card by its title. Keys, not clicks: a transcript row arriving above
+ * the card moves its layout until the transcript follows, and a click aimed in between misses.
+ */
 export async function answerFindingOption(
   page: Page,
   title: string,
@@ -378,13 +381,14 @@ export async function answerFindingOption(
     .first();
   await expect(card).toBeVisible({ timeout: 20_000 });
   const expand = card.locator("button[aria-expanded]").first();
-  if ((await expand.getAttribute("aria-expanded")) === "false") await expand.click();
-  await card
-    .getByTestId("finding-decision-option")
-    .nth(option - 1)
-    .click();
+  if ((await expand.getAttribute("aria-expanded")) === "false") await expand.press("Enter");
+  const choice = card.getByTestId("finding-decision-option").nth(option - 1);
+  await expect(choice).toBeEnabled();
+  await choice.press("Enter");
   if (note) await card.getByRole("textbox").fill(note);
-  await card.getByTestId("finding-decision-send").click();
+  const send = card.getByTestId("finding-decision-send");
+  await expect(send).toBeEnabled();
+  await send.press("Enter");
 }
 export async function actOnFinding(
   page: Page,

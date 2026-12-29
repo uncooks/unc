@@ -4,6 +4,14 @@ import { allocateMcpRevision } from "@/server/runtime/mcp-config-revision";
 import { executionGitRepository } from "@/server/git/verified-repository-owner";
 import { sameRepositoryUrl } from "@/server/git/repo-url";
 import { lockExecutionCredentialCoverage } from "@/server/git/remote-credentials";
+import { checkRetainedAccess } from "@/server/git/remote-connection";
+import { limitLockWaits, withLimitedLockWaits } from "@/server/runtime/authority-gate";
+import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
+import {
+  contentionDelayMs,
+  createSendWitness,
+  withUnsentDispatchContention,
+} from "@/server/task-state/effects/lock-contention";
 import {
   spawnCoverageSchema,
   spawnRepoExpiriesSchema,
@@ -62,7 +70,7 @@ import { isQuotaBlockingNowSql, quotaAutoResumeForAgent } from "@/server/db/agen
 import { lockNormalWorkAccounts, lockNormalWorkProjects } from "@/server/db/normal-work-authority";
 import { withTaskTerminalLeaseRetry } from "@/server/db/retry";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
-import { dbNow } from "@/server/db/sql-clock";
+import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
 import { credentialRepoIdentity } from "@/server/engine/credential-expiry";
 import { agentManagerAuthoritySql } from "@/server/engine/manager-authority";
 import { retryContinuationPrecedesInitialIdle } from "@/server/engine/retry-continuation";
@@ -2879,6 +2887,9 @@ export async function dispatchForkAgentSpawn(
     incarnation: claim.spawnIncarnationId,
   };
   const hint = registerForkContextHint(captureOwner);
+  // A busy lock ends the preparation and the fence early, and the fork is queued again.
+  const spawnDb = withLimitedLockWaits(db);
+  const witness = createSendWitness();
   const waitForCapture = () =>
     waitForForkContext(db, captureOwner, hint.settled, deadline)
       .then(
@@ -2890,131 +2901,145 @@ export async function dispatchForkAgentSpawn(
       });
 
   try {
-    const token = await signMcpJwt(
-      {
-        sub: fork.wireName,
-        task: formatTaskSessionClaim(task.number),
-        projectId: project.id,
-        role: "worker",
-        executionGeneration: fork.executionGeneration,
-      },
-      getMcpJwtSecret(),
-    );
-
-    const taskUserRows = await db.select().from(users).where(eq(users.id, task.createdBy)).limit(1);
-    const taskUser = taskUserRows[0];
-
-    // System prompt only — the assignment is already queued and drains on first idle.
-    const initialPrompt = await buildInitialPrompt(db, {
-      taskId: task.id,
-      projectId: project.id,
-      roleId: fork.roleId,
-      adapterType: fork.agentConfig.type,
-      model: fork.agentConfig.model,
-      executionTarget,
-      wireName: fork.wireName,
-    });
-
-    let renew;
-    if (claim.reuseCapture && executionTarget.pinnedRepository) {
-      const [original] = await db
-        .select()
-        .from(forkSpawnAttempts)
-        .where(
-          and(
-            eq(forkSpawnAttempts.attemptId, claim.rootAttemptId),
-            eq(forkSpawnAttempts.rootAttemptId, claim.rootAttemptId),
-            eq(forkSpawnAttempts.taskId, task.id),
-            eq(forkSpawnAttempts.agentId, fork.id),
-            eq(forkSpawnAttempts.runtimeId, rt.id),
-            eq(forkSpawnAttempts.generation, fork.executionGeneration),
-            eq(forkSpawnAttempts.sourceSessionId, claim.sourceSessionId),
-            eq(forkSpawnAttempts.state, "superseded"),
-            eq(forkSpawnAttempts.reissued, true),
-          ),
-        );
-      const [expiry] = original?.repoExpiries ?? [];
-      if (
-        original?.repoExpiries.length !== 1 ||
-        !expiry ||
-        original.captureId !== claim.captureId ||
-        original.incarnation === claim.spawnIncarnationId
-      )
-        throw new SessionSupersededError("Original fork credential evidence is missing");
-      renew = restoreSpawnRepoCredential(executionTarget, expiry);
-    }
-
-    await executeSpawnWorker({
-      db,
-      coordinatorRuntimeId: rt.id,
-      workerAgentId: fork.id,
-      executionGeneration: fork.executionGeneration,
-      initialPrompt,
-      mcpSessionToken: token,
-      adapterType: fork.agentConfig.type,
-      model: fork.agentConfig.model,
-      effort: resolveSpawnEffort(fork.agentConfig, rt.availableAdapters),
-      sessionId: fork.sessionId ?? undefined,
-      // forkFrom.agentId mirrors what spawnAgentCommand uses for agentId: String(source.id)
-      forkFrom: {
-        sessionId: claim.sourceSessionId,
-        agentId: String(claim.sourceAgentId),
-        attemptId,
-        ...(claim.captureId === null
-          ? {}
-          : { captureId: claim.captureId, reuseCapture: claim.reuseCapture }),
-      },
-      runtimeCommandId: claim.runtimeCommandId,
-      spawnIncarnationId: claim.spawnIncarnationId,
-      gitConfig: await buildExecutionSpawnGitConfig(db, executionTarget, {
-        worktree: (repo) => ({
-          type: "Branch",
-          parentBranch: taskBaseBranch(task, repo),
-          branch: claim.branchName,
-        }),
-        user: taskUser,
-        wireName: fork.wireName,
-        fresh: claim.reuseCapture,
-        renew,
-      }),
-      autoResumeOnQuota: project.autoResumeOnQuota,
-      authority: claim.authority ?? undefined,
-      spawnDispatchPolicyForLaunch: (launch) =>
-        forkDispatchPolicy.descriptor({
-          agentId: fork.id,
-          taskId: task.id,
-          executionGeneration: fork.executionGeneration,
-          expectedRuntimeId: rt.id,
-          expectedSpawnIncarnationId: launch.spawnIncarnationId,
-          coverageFences: [...(launch.coverageFences ?? [])],
-          repoExpiries: launch.repoExpiries ?? [],
-          gitRepoOwner: launch.gitRepoOwner,
-          attemptId,
-          sourceSessionId: claim.sourceSessionId,
-          reuseCapture: claim.reuseCapture,
-          claimToken: claim.claimToken,
-        }),
-      spawnDispatchFenceForLaunch: (dispatch, launch) =>
-        runForkDispatch(
-          db,
-          claim.authority ?? undefined,
+    await withUnsentDispatchContention(
+      "fork preparation",
+      async () => {
+        const token = await signMcpJwt(
           {
-            agentId: fork.id,
-            taskId: task.id,
+            sub: fork.wireName,
+            task: formatTaskSessionClaim(task.number),
+            projectId: project.id,
+            role: "worker",
             executionGeneration: fork.executionGeneration,
-            expectedRuntimeId: rt.id,
-            expectedSpawnIncarnationId: launch.spawnIncarnationId,
-            coverageFences: [...(launch.coverageFences ?? [])],
-            repoExpiries: launch.repoExpiries ?? [],
-            gitRepoOwner: launch.gitRepoOwner,
-            attemptId,
-            sourceSessionId: claim.sourceSessionId,
-            reuseCapture: claim.reuseCapture,
-            claimToken: claim.claimToken,
           },
-          dispatch,
-        ),
-    });
+          getMcpJwtSecret(),
+        );
+
+        const taskUserRows = await spawnDb
+          .select()
+          .from(users)
+          .where(eq(users.id, task.createdBy))
+          .limit(1);
+        const taskUser = taskUserRows[0];
+
+        // System prompt only — the assignment is already queued and drains on first idle.
+        const initialPrompt = await buildInitialPrompt(spawnDb, {
+          taskId: task.id,
+          projectId: project.id,
+          roleId: fork.roleId,
+          adapterType: fork.agentConfig.type,
+          model: fork.agentConfig.model,
+          executionTarget,
+          wireName: fork.wireName,
+        });
+
+        let renew;
+        if (claim.reuseCapture && executionTarget.pinnedRepository) {
+          const [original] = await spawnDb
+            .select()
+            .from(forkSpawnAttempts)
+            .where(
+              and(
+                eq(forkSpawnAttempts.attemptId, claim.rootAttemptId),
+                eq(forkSpawnAttempts.rootAttemptId, claim.rootAttemptId),
+                eq(forkSpawnAttempts.taskId, task.id),
+                eq(forkSpawnAttempts.agentId, fork.id),
+                eq(forkSpawnAttempts.runtimeId, rt.id),
+                eq(forkSpawnAttempts.generation, fork.executionGeneration),
+                eq(forkSpawnAttempts.sourceSessionId, claim.sourceSessionId),
+                eq(forkSpawnAttempts.state, "superseded"),
+                eq(forkSpawnAttempts.reissued, true),
+              ),
+            );
+          const [expiry] = original?.repoExpiries ?? [];
+          if (
+            original?.repoExpiries.length !== 1 ||
+            !expiry ||
+            original.captureId !== claim.captureId ||
+            original.incarnation === claim.spawnIncarnationId
+          )
+            throw new SessionSupersededError("Original fork credential evidence is missing");
+          renew = restoreSpawnRepoCredential(executionTarget, expiry);
+        }
+
+        await executeSpawnWorker({
+          db: spawnDb,
+          coordinatorRuntimeId: rt.id,
+          workerAgentId: fork.id,
+          executionGeneration: fork.executionGeneration,
+          initialPrompt,
+          mcpSessionToken: token,
+          adapterType: fork.agentConfig.type,
+          model: fork.agentConfig.model,
+          effort: resolveSpawnEffort(fork.agentConfig, rt.availableAdapters),
+          sessionId: fork.sessionId ?? undefined,
+          // forkFrom.agentId mirrors what spawnAgentCommand uses for agentId: String(source.id)
+          forkFrom: {
+            sessionId: claim.sourceSessionId,
+            agentId: String(claim.sourceAgentId),
+            attemptId,
+            ...(claim.captureId === null
+              ? {}
+              : { captureId: claim.captureId, reuseCapture: claim.reuseCapture }),
+          },
+          runtimeCommandId: claim.runtimeCommandId,
+          spawnIncarnationId: claim.spawnIncarnationId,
+          gitConfig: await buildExecutionSpawnGitConfig(spawnDb, executionTarget, {
+            worktree: (repo) => ({
+              type: "Branch",
+              parentBranch: taskBaseBranch(task, repo),
+              branch: claim.branchName,
+            }),
+            user: taskUser,
+            wireName: fork.wireName,
+            fresh: claim.reuseCapture,
+            renew,
+          }),
+          autoResumeOnQuota: project.autoResumeOnQuota,
+          authority: claim.authority ?? undefined,
+          spawnDispatchPolicyForLaunch: (launch) => {
+            // From here on only the fence, on either replica, can prove that nothing was sent.
+            witness.sendStarted = true;
+            return forkDispatchPolicy.descriptor({
+              agentId: fork.id,
+              taskId: task.id,
+              executionGeneration: fork.executionGeneration,
+              expectedRuntimeId: rt.id,
+              expectedSpawnIncarnationId: launch.spawnIncarnationId,
+              coverageFences: [...(launch.coverageFences ?? [])],
+              repoExpiries: launch.repoExpiries ?? [],
+              gitRepoOwner: launch.gitRepoOwner,
+              attemptId,
+              sourceSessionId: claim.sourceSessionId,
+              reuseCapture: claim.reuseCapture,
+              claimToken: claim.claimToken,
+            });
+          },
+          spawnDispatchFenceForLaunch: (dispatch, launch) =>
+            runForkDispatch(
+              spawnDb,
+              claim.authority ?? undefined,
+              {
+                agentId: fork.id,
+                taskId: task.id,
+                executionGeneration: fork.executionGeneration,
+                expectedRuntimeId: rt.id,
+                expectedSpawnIncarnationId: launch.spawnIncarnationId,
+                coverageFences: [...(launch.coverageFences ?? [])],
+                repoExpiries: launch.repoExpiries ?? [],
+                gitRepoOwner: launch.gitRepoOwner,
+                attemptId,
+                sourceSessionId: claim.sourceSessionId,
+                reuseCapture: claim.reuseCapture,
+                claimToken: claim.claimToken,
+              },
+              dispatch,
+            ),
+        });
+      },
+      undefined,
+      witness,
+    );
     const verification = await verifySpawnExecutionGeneration(db, {
       agentId: fork.id,
       runtimeId: rt.id,
@@ -3030,7 +3055,8 @@ export async function dispatchForkAgentSpawn(
     return { claim, outcome: waitForCapture() };
   } catch (err) {
     hint.release();
-    if (isAgentDataRemovalPendingError(err)) {
+    const busy = err instanceof UnsentDispatchContentionError;
+    if (busy || isAgentDataRemovalPendingError(err)) {
       const queuedOutcome = await commitOptionalTaskCardMutation(
         db,
         {
@@ -3040,7 +3066,7 @@ export async function dispatchForkAgentSpawn(
         },
         async (tx) => {
           const [owner] = await tx
-            .select({ id: agents.id })
+            .select({ id: agents.id, unconfirmed: agents.processUnconfirmedIncarnationId })
             .from(agents)
             .where(
               and(
@@ -3060,7 +3086,12 @@ export async function dispatchForkAgentSpawn(
             .update(forkSpawnAttempts)
             .set({
               state: claim.reuseCapture ? "reissue_pending" : "waiting_slot",
-              dueAt: removal.kind === "wait" ? removal.until : dbNow(),
+              dueAt:
+                removal.kind === "wait"
+                  ? removal.until
+                  : busy
+                    ? dbNowPlus(sql`${contentionDelayMs()}::int * interval '1 millisecond'`)
+                    : dbNow(),
             })
             .where(
               and(
@@ -3071,11 +3102,27 @@ export async function dispatchForkAgentSpawn(
             )
             .returning({ id: forkSpawnAttempts.attemptId });
           if (!queued) return { changed: false, value: undefined };
-          await tx.update(agents).set(claim.beforeAdmission).where(eq(agents.id, owner.id));
+          await tx
+            .update(agents)
+            .set({
+              ...claim.beforeAdmission,
+              // Nothing was sent, so the marker that the first fence committed for this start is void.
+              ...(owner.unconfirmed === claim.spawnIncarnationId
+                ? { processUnconfirmedAt: null, processUnconfirmedIncarnationId: null }
+                : {}),
+            })
+            .where(eq(agents.id, owner.id));
           await declareTaskEntitySources(tx, task.id, ["agents", "fork_spawn_attempts"]);
           return { changed: true, value: undefined };
         },
       );
+      if (busy && queuedOutcome.changed)
+        console.warn("[fork-spawn] contention_waiting", {
+          attemptId,
+          agentId: fork.id,
+          site: err.site,
+          contentionKind: err.contentionKind,
+        });
       if (!queuedOutcome.value) return { claim, outcome: Promise.resolve({ kind: "stale" }) };
       await rejectForkContext(db, captureOwner, queuedOutcome.value.message);
       return { claim, outcome: Promise.resolve({ kind: "failed", error: queuedOutcome.value }) };
@@ -4944,27 +4991,42 @@ export async function resumeInterruptedAgents(
  * sees a live agent row and stops it). Rows are locked task-then-agent, the
  * order the kernel and `transitionAgentToLiveAtomically` use.
  */
-export async function dispatchSpawnFenced(
+export function dispatchSpawnFenced(
   db: AppDb,
-  opts: {
-    agentId: number;
-    taskId: string;
-    executionGeneration: number;
-    /** Session that selected this spawn; locked first, through the send. */
-    authority?: SessionAuthority;
-    coverageFences?: readonly CoverageFence[];
-    lockOwners?: (tx: AppDbOrTx) => Promise<void>;
-    expectedSpawnIncarnationId?: string;
-    expectedRuntimeId?: string;
-    expectedManagerAuthority?: boolean;
-    linkedRepoOwners?: readonly LinkedRepoOwner[];
-    requireCurrentLinkedSlug?: boolean;
-    gitRepoOwner?: LinkedRepoOwner;
-    repoExpiries?: readonly SpawnRepoExpiry[];
-  },
+  opts: SpawnFenceOptions,
+  dispatch: () => void,
+): Promise<void> {
+  return withUnsentDispatchContention(
+    "agent spawn fence",
+    (send) => sendSpawnFenced(db, opts, () => send?.()),
+    dispatch,
+  );
+}
+
+interface SpawnFenceOptions {
+  agentId: number;
+  taskId: string;
+  executionGeneration: number;
+  /** Session that selected this spawn; locked first, through the send. */
+  authority?: SessionAuthority;
+  coverageFences?: readonly CoverageFence[];
+  lockOwners?: (tx: AppDbOrTx) => Promise<void>;
+  expectedSpawnIncarnationId?: string;
+  expectedRuntimeId?: string;
+  expectedManagerAuthority?: boolean;
+  linkedRepoOwners?: readonly LinkedRepoOwner[];
+  requireCurrentLinkedSlug?: boolean;
+  gitRepoOwner?: LinkedRepoOwner;
+  repoExpiries?: readonly SpawnRepoExpiry[];
+}
+
+async function sendSpawnFenced(
+  db: AppDb,
+  opts: SpawnFenceOptions,
   dispatch: () => void,
 ): Promise<void> {
   await db.transaction(async (tx) => {
+    await limitLockWaits(tx);
     const [scope] = await tx
       .select({ projectId: tasks.projectId, accountId: projects.accountId })
       .from(tasks)
@@ -5082,6 +5144,10 @@ export async function dispatchSpawnFenced(
       expiries,
       opts.linkedRepoOwners,
       opts.requireCurrentLinkedSlug,
+    );
+    await checkRetainedAccess(
+      tx,
+      remoteAccounts.map(({ anchor }) => anchor),
     );
     dispatch();
   });

@@ -49,6 +49,7 @@ import { effectiveEffectDueSql } from "./eligibility";
 import { settleEffectOwnerMutations } from "./settlement";
 import { rearmEffect, wakeEffectRecipients } from "./rearm";
 import { armDeadEffectRepair } from "./lease";
+import { ExternalCauseBusyError } from "@/server/external-failure/mutation-busy";
 
 export interface ClaimEffectsOptions {
   signal?: AbortSignal;
@@ -273,6 +274,37 @@ function probedKinds(rows: readonly ClaimProbeRow[]): TaskEffectKind[] {
  */
 export interface PreparedEffectClaims {
   probed: readonly ClaimProbeRow[] | null;
+  /** Effects whose account cause fence was busy; the lease of this pass skips them. */
+  deferred: ReadonlySet<string>;
+}
+
+/**
+ * Settle each candidate in its own transaction. A busy cause fence rolls back
+ * only its own candidate, which stays pending and joins `deferred`; every
+ * other error fails the pass.
+ */
+async function settleCandidates(
+  db: AppDb,
+  candidates: readonly TaskEffectRow[],
+  deferred: Set<string>,
+  site: string,
+  settle: Parameters<typeof settleEffectOwnerMutations>[2],
+  signal?: AbortSignal,
+): Promise<void> {
+  for (const candidate of candidates) {
+    signal?.throwIfAborted();
+    try {
+      await settleEffectOwnerMutations(db, [candidate], settle);
+    } catch (error) {
+      if (!(error instanceof ExternalCauseBusyError)) throw error;
+      deferred.add(candidate.id);
+      console.warn("[task-effect] contention_waiting", {
+        effectId: candidate.id,
+        effectKind: candidate.effectKind,
+        site,
+      });
+    }
+  }
 }
 
 /** Settle exhausted candidates, wake foreign recipients, then lease up to `limit` due effects. */
@@ -323,13 +355,15 @@ export async function prepareEffectClaims(
   options: ClaimEffectsOptions,
 ): Promise<PreparedEffectClaims> {
   options.signal?.throwIfAborted();
-  if (!claimable(options)) return { probed: null };
+  const deferred = new Set<string>();
+  if (!claimable(options)) return { probed: null, deferred };
   // The foreign wake for explicit ids keeps future deadlines, so its probe does too.
   const futureInclusive = options.effectIds !== undefined;
   const probed = await probeEffectClaims(db, options, { futureInclusive, exclude: false });
   options.signal?.throwIfAborted();
   const prepared = {
     probed: futureInclusive || options.excludeEffectIds?.length ? null : probed,
+    deferred,
   };
   ensureExternalEffectsRegistered();
   const externalKinds = probedKinds(probed.filter((row) => row.externalSlow)).filter(
@@ -338,7 +372,7 @@ export async function prepareEffectClaims(
   if (externalKinds.length) {
     const candidates = await externalEffectCandidatesQuery(db, options, externalKinds);
     options.signal?.throwIfAborted();
-    await settleEffectOwnerMutations(db, candidates, async (tx, candidate) => {
+    const settleBlocked = async (tx: Tx, candidate: TaskEffectRow) => {
       const [row] = await tx
         .select()
         .from(taskEffects)
@@ -368,11 +402,19 @@ export async function prepareEffectClaims(
         await emitEffectFailureNotice(tx, settled, admission);
       }
       return settled ? { outcome: "applied", effect: settled } : { outcome: "lost_lease" };
-    });
+    };
+    await settleCandidates(
+      db,
+      candidates,
+      deferred,
+      "external_admission",
+      settleBlocked,
+      options.signal,
+    );
   }
   options.signal?.throwIfAborted();
   const exhaustible = probedKinds(probed.filter((row) => row.dueNow && row.failed));
-  if (exhaustible.length > 0) await settleExhaustedEffects(db, options, exhaustible);
+  if (exhaustible.length > 0) await settleExhaustedEffects(db, options, exhaustible, deferred);
 
   if (options.lane === "db") return prepared;
   options.signal?.throwIfAborted();
@@ -420,8 +462,10 @@ function exhaustedEffectCandidatesQuery(
   options: ClaimEffectsOptions,
   kinds: readonly TaskEffectKind[],
   id?: string,
+  deferred: ReadonlySet<string> = new Set(),
 ) {
-  const exhaustionFilter = effectExhaustionFilter(options, kinds);
+  const { excludeFilter } = claimFilters({ ...options, excludeEffectIds: [...deferred] });
+  const exhaustionFilter = sql`${effectExhaustionFilter(options, kinds)} ${excludeFilter}`;
   const query = db
     .select()
     .from(taskEffects)
@@ -435,11 +479,12 @@ async function settleExhaustedEffects(
   db: AppDb,
   options: ClaimEffectsOptions,
   kinds: readonly TaskEffectKind[],
+  deferred: Set<string>,
 ): Promise<void> {
   const { stamp } = claimFilters(options, kinds);
-  const exhausted = await exhaustedEffectCandidatesQuery(db, options, kinds);
+  const exhausted = await exhaustedEffectCandidatesQuery(db, options, kinds, undefined, deferred);
   options.signal?.throwIfAborted();
-  await settleEffectOwnerMutations(db, exhausted, async (tx, candidate) => {
+  const settleExhausted = async (tx: Tx, candidate: TaskEffectRow) => {
     const [row] = await exhaustedEffectCandidatesQuery(tx, options, kinds, candidate.id);
     if (!row) return { outcome: "lost_lease" };
     const exhaustedAt = await dueWorkTime(tx, options.now);
@@ -489,7 +534,15 @@ async function settleExhaustedEffects(
     await armDeadEffectRepair(tx, settled, options.now);
     await emitEffectFailureNotice(tx, settled, external?.blocked ? external : undefined);
     return { outcome: "applied" };
-  });
+  };
+  await settleCandidates(
+    db,
+    exhausted,
+    deferred,
+    "retry_exhaustion",
+    settleExhausted,
+    options.signal,
+  );
 }
 
 function leaseEffectCandidatesQuery(
@@ -610,10 +663,16 @@ export async function leaseEffects(
 ): Promise<ClaimedTaskEffect[]> {
   options.signal?.throwIfAborted();
   if (!claimable(options)) return [];
+  const claim: ClaimEffectsOptions = prepared?.deferred.size
+    ? {
+        ...options,
+        excludeEffectIds: [...(options.excludeEffectIds ?? []), ...prepared.deferred],
+      }
+    : options;
   const probed =
     prepared?.probed && !options.excludeEffectIds?.length
       ? prepared.probed
-      : await probeEffectClaims(db, options, { futureInclusive: false, exclude: true });
+      : await probeEffectClaims(db, claim, { futureInclusive: false, exclude: true });
   options.signal?.throwIfAborted();
   const kinds = probedKinds(probed);
   if (kinds.length === 0) return [];
@@ -622,7 +681,7 @@ export async function leaseEffects(
   const lease = async (writer: AppDb | Tx): Promise<ClaimedTaskEffect[]> => {
     options.signal?.throwIfAborted();
     // Once the write starts, report every committed lease even if the caller times out.
-    const rows = await leaseEffectCandidatesQuery(writer, options, kinds, failed, token);
+    const rows = await leaseEffectCandidatesQuery(writer, claim, kinds, failed, token);
     return rows.filter(
       (row): row is ClaimedTaskEffect => row.leaseToken === token && isClaimedEffect(row),
     );

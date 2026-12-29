@@ -208,7 +208,7 @@ import {
   FAKE_GITHUB_APP_CREDENTIALS,
   stubFakeGithubAppEnv,
 } from "../helpers/fake-github-app";
-import { installTriggerGate } from "../helpers/postgres-lock-probes";
+import { heldDelivery, installTriggerGate } from "../helpers/postgres-lock-probes";
 import { confirmTestAgentDataRemoval, createTestRuntime } from "../helpers/runtime-fixtures";
 import {
   testSignalContext,
@@ -7050,6 +7050,8 @@ describePostgres("remote webhook transport", () => {
     it.each([
       ["lateReply", "github"],
       ["lateUnsent", "gitlab"],
+      ["liveReply", "github"],
+      ["liveReply", "gitlab"],
     ] as const)("deletion %s on %s", (mode, provider) => exerciseDrain(provider, mode));
     it("reconciles an interrupted agent reply on gitlab", async () => {
       await exerciseDrain("gitlab", "reply");
@@ -7107,6 +7109,7 @@ describePostgres("remote webhook transport", () => {
         | "revokedGrant"
         | "lateReply"
         | "lateUnsent"
+        | "liveReply"
         | "overlap"
         | "rearm"
         | "exhaustedReceipt"
@@ -7131,6 +7134,7 @@ describePostgres("remote webhook transport", () => {
         mode === "revokedGrant" ||
         mode === "lateReply" ||
         mode === "lateUnsent" ||
+        mode === "liveReply" ||
         mode === "reply" ||
         mode === "overlap";
       const edited = mode.startsWith("edit");
@@ -7508,6 +7512,22 @@ describePostgres("remote webhook transport", () => {
           expect(await first.db.$count(integrationOutbox)).toBe(1);
           expect(await job.claim(first.db, { limit: 1 })).toEqual([]);
           expect(posts()).toHaveLength(1);
+          return;
+        }
+        if (mode === "liveReply") {
+          acknowledgePost = true;
+          const deliveries = await env.session("overlapping delivery");
+          const held = heldDelivery(deliveries, row.target);
+          await held.ready;
+          try {
+            // The delivery outlives the send and its settlement.
+            await job.complete(claimed, await job.run(claimed));
+            expect(await journal()).toMatchObject({ status: "sent", providerMessageId: "851" });
+            expect(await first.db.$count(forgeChannelComments)).toBe(1);
+          } finally {
+            await held.end();
+          }
+          expect(operations.filter((x) => x.op.type === "findCommentByMarker")).toHaveLength(0);
           return;
         }
         if (mode === "lateReply" || mode === "lateUnsent") {

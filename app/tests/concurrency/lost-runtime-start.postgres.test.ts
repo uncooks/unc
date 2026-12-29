@@ -20,6 +20,7 @@ import {
 import { setTestDb } from "@/server/db/client";
 import type { JsonValue } from "@/lib/json-value";
 import {
+  accountIntegrations,
   agents,
   pendingAgentInputs,
   runtimes,
@@ -56,7 +57,10 @@ import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import type { RawData } from "ws";
-import { waitFor } from "../helpers/assert";
+import { setGitPatAccess } from "@/server/git/pat-lifecycle";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import { must, waitFor } from "../helpers/assert";
+import { heldDelivery } from "../helpers/postgres-lock-probes";
 import {
   barrier,
   createPostgresTestEnv,
@@ -450,6 +454,77 @@ async function seedFirstStart(db: Db) {
   return { ...scaffold, ...runtime };
 }
 
+/** Commit one start of this kind for a connected process, without sending it. */
+async function seedUnsentStart(
+  db: Db,
+  port: number,
+  kind: "first start" | "restart" | "wake",
+  idle: () => Promise<void>,
+) {
+  const s = kind === "first start" ? await seedFirstStart(db) : await seedDormantCoordinator(db);
+  const peer = await startProcess(port, db, s, { instanceId: crypto.randomUUID(), autoAck: true });
+  await db
+    .update(runtimes)
+    .set({ lastUsageProbeAt: new Date() })
+    .where(eq(runtimes.id, s.runtimeId));
+  if (kind === "first start")
+    await deferredPostCommitWork.run([], () =>
+      startFixtureTask(db, { taskId: s.taskId, runtimeId: s.runtimeId }),
+    );
+  else await insertLaterStart(db, s, kind);
+  const starts = await db
+    .select()
+    .from(taskEffects)
+    .where(
+      and(
+        eq(taskEffects.taskId, s.taskId),
+        eq(taskEffects.effectKind, kind === "wake" ? "runtime_wake" : "runtime_spawn"),
+      ),
+    );
+  expect(starts).toMatchObject([{ state: "pending" }]);
+  await idle();
+  return { s, peer, start: must(starts[0], kind) };
+}
+
+/** Production sends a later start as soon as it is armed, so arm this one by hand. */
+async function insertLaterStart(
+  db: Db,
+  s: Awaited<ReturnType<typeof seedDormantCoordinator>>,
+  kind: "restart" | "wake",
+) {
+  const agent = await agentRow(db, s.coordinator.id);
+  const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
+  const owner = {
+    runtimeId: s.runtimeId,
+    executionGeneration: agent.executionGeneration,
+    spawnIncarnationId: crypto.randomUUID(),
+  };
+  const id = ulid();
+  await db.transaction(async (tx) => {
+    await appendAndProjectAgentLifecycle(tx, {
+      previousLifecycleEventId: agent.lastLifecycleEventId,
+      taskId: s.taskId,
+      agentId: agent.id,
+      dedupeKey: ulid(),
+      source: "system",
+      payload: { type: "AgentLifecycleSpawnRequested", agentId: agent.id, ...owner },
+    });
+    await tx.insert(taskEffects).values({
+      id,
+      taskId: s.taskId,
+      effectKind: kind === "wake" ? "runtime_wake" : "runtime_spawn",
+      target: String(agent.id),
+      agentId: String(agent.id),
+      ...owner,
+      originCycle: must(state, "task state").cycle,
+      payload: kind === "wake" ? { reason: "test" } : { requestId: id },
+    });
+  });
+}
+
+const spawnsSent = (peer: Peer) =>
+  peer.commands.filter(({ command }) => command.type === "SpawnAgent");
+
 /** Commit canonical first start and dispatch it to the connected process. */
 async function dispatchFirstStart(db: Db, s: Awaited<ReturnType<typeof seedFirstStart>>) {
   await db
@@ -512,37 +587,22 @@ describePostgres("lost runtime commands", () => {
   }
 
   it.each([
-    ["runtimes", "before markDispatched"],
-    ["runtimes", "after markDispatched"],
-    ["accounts", "before markDispatched"],
-    ["accounts", "after markDispatched"],
+    ["first start", "runtimes", "before markDispatched"],
+    ["first start", "runtimes", "after markDispatched"],
+    ["first start", "accounts", "before markDispatched"],
+    ["first start", "accounts", "after markDispatched"],
+    ["restart", "accounts", "before markDispatched"],
+    ["restart", "accounts", "after markDispatched"],
+    ["wake", "accounts", "before markDispatched"],
+    ["wake", "accounts", "after markDispatched"],
   ] as const)(
-    "retries first-start contention on %s %s without a terminal failure",
-    async (table, phase) => {
-      await withHarness(`first start contention ${table} ${phase}`, async (db, port, idle) => {
-        const s = await seedFirstStart(db);
-        const peer = await startProcess(port, db, s, {
-          instanceId: crypto.randomUUID(),
-          autoAck: true,
-        });
-        await db
-          .update(runtimes)
-          .set({ lastUsageProbeAt: new Date() })
-          .where(eq(runtimes.id, s.runtimeId));
-        await deferredPostCommitWork.run([], () =>
-          startFixtureTask(db, { taskId: s.taskId, runtimeId: s.runtimeId }),
-        );
-        const [spawn] = await db
-          .select()
-          .from(taskEffects)
-          .where(
-            and(eq(taskEffects.taskId, s.taskId), eq(taskEffects.effectKind, "runtime_spawn")),
-          );
-        if (!spawn) throw new Error("missing first start");
-        await idle();
-        const worker = await env.session("contended first-start worker");
-        const holder = await env.session("contended first-start holder");
-        const auditSession = await env.session("first-start audit");
+    "retries %s contention on %s %s without a terminal failure",
+    async (kind, table, phase) => {
+      await withHarness(`${kind} contention ${table} ${phase}`, async (db, port, idle) => {
+        const { s, peer, start: spawn } = await seedUnsentStart(db, port, kind, idle);
+        const worker = await env.session("contended start worker");
+        const holder = await env.session("contended start holder");
+        const auditSession = await env.session("contended start audit");
         const audit = await installAgentErrorAudit(auditSession, s.taskId, s.coordinator.id);
         // Without a session limit, only the spawn's own cap can end its account wait.
         const observed = await observeShortLockTimeout(
@@ -570,9 +630,7 @@ describePostgres("lost runtime commands", () => {
                 (await effectRow(db, spawn.id)).attemptState ===
                   (phase === "after markDispatched" ? "dispatched" : "claimed")
               ) {
-                expect(
-                  peer.commands.filter(({ command }) => command.type === "SpawnAgent"),
-                ).toEqual([]);
+                expect(spawnsSent(peer)).toEqual([]);
                 await hold();
               }
               return result as T;
@@ -597,7 +655,7 @@ describePostgres("lost runtime commands", () => {
           expect(await contentionAccounting(auditSession, spawn.id, s.coordinator.id)).toEqual(
             baseline,
           );
-          expect(peer.commands.filter(({ command }) => command.type === "SpawnAgent")).toEqual([]);
+          expect(spawnsSent(peer)).toEqual([]);
           await audit.assertClean(env);
           await holder.query("ROLLBACK");
           const now = await contentionRetryTime(auditSession, spawn.id);
@@ -607,9 +665,7 @@ describePostgres("lost runtime commands", () => {
             .where(eq(runtimes.id, s.runtimeId));
           await runEffectSweep(worker.db, { effectIds: [spawn.id], now });
           const sent = await effectRow(db, spawn.id);
-          expect(peer.commands.filter(({ command }) => command.type === "SpawnAgent")).toHaveLength(
-            1,
-          );
+          expect(spawnsSent(peer)).toHaveLength(1);
           peer.ordered({
             type: "AgentSpawned",
             agentId: String(s.coordinator.id),
@@ -619,7 +675,7 @@ describePostgres("lost runtime commands", () => {
             turnEpoch: 0,
           });
           await waitFor(async () => (await effectRow(db, spawn.id)).state === "succeeded", {
-            message: "retried first start did not settle from AgentSpawned",
+            message: "retried start did not settle from AgentSpawned",
           });
           await idle();
           await audit.assertClean(env);
@@ -630,6 +686,80 @@ describePostgres("lost runtime commands", () => {
           await audit.drop();
           await Promise.all([worker.end(), holder.end(), auditSession.end()]);
         }
+      });
+    },
+  );
+
+  it.each(["first start", "restart", "wake"] as const)(
+    "sends a %s while overlapping deliveries hold its account",
+    async (kind) => {
+      await withHarness(`${kind} under deliveries`, async (db, port, idle) => {
+        const { s, peer, start } = await seedUnsentStart(db, port, kind, idle);
+        const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+        const repository = { ...s, remoteId: must(task?.remoteId, "task remote") };
+        const worker = await env.session("start under deliveries");
+        const sessions = [await env.session("one delivery"), await env.session("next delivery")];
+        const deliveries = sessions.map((session) => heldDelivery(session, repository));
+        try {
+          await Promise.all(deliveries.map(({ ready }) => ready));
+          expect(await runEffectSweep(worker.db, { effectIds: [start.id] })).toMatchObject({
+            claimed: 1,
+            failed: 0,
+          });
+          expect(spawnsSent(peer)).toHaveLength(1);
+          expect(await effectRow(db, start.id)).toMatchObject({ attemptState: "dispatched" });
+        } finally {
+          await Promise.allSettled(deliveries.map(({ end }) => end()));
+          await Promise.all([worker, ...sessions].map((session) => session.end()));
+        }
+      });
+    },
+  );
+
+  it.each([
+    ["restart", "narrows", { mode: "selected_projects", projectIds: [] }],
+    ["restart", "widens", { mode: "all_projects" }],
+    ["wake", "narrows", { mode: "selected_projects", projectIds: [] }],
+    ["wake", "widens", { mode: "all_projects" }],
+  ] as const)(
+    "refuses the send of a %s when the access of its credential %s after its mark",
+    async (kind, change, access) => {
+      await withHarness(`${kind} access ${change}`, async (db, port, idle) => {
+        const { s, peer, start } = await seedUnsentStart(db, port, kind, idle);
+        const changeAccess = async () => {
+          const [pat] = await db
+            .select()
+            .from(accountIntegrations)
+            .where(eq(accountIntegrations.accountId, s.accountId));
+          const saved = must(pat, "account credential");
+          await setGitPatAccess(db, {
+            accountId: s.accountId,
+            actorUserId: s.userId,
+            integrationId: saved.id,
+            lifecycleRevision: saved.lifecycleRevision,
+            accessRevision: saved.accessRevision,
+            access,
+          });
+        };
+        let changed = false;
+        const changing = new Proxy(db, {
+          get(source, property, receiver) {
+            // eslint-disable-next-line @typescript-eslint/no-unsafe-return -- transparent database proxy.
+            if (property !== "transaction") return Reflect.get(source, property, receiver);
+            return async <T>(body: Parameters<Db["transaction"]>[0]): Promise<T> => {
+              const result = await source.transaction(body);
+              if (!changed && (await effectRow(db, start.id)).attemptState === "dispatched") {
+                changed = true;
+                await changeAccess();
+              }
+              return result as T;
+            };
+          },
+        });
+        await runEffectSweep(changing, { effectIds: [start.id] });
+        expect(changed).toBe(true);
+        expect(spawnsSent(peer)).toEqual([]);
+        expect(await effectRow(db, start.id)).toMatchObject({ state: "dead" });
       });
     },
   );

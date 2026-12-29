@@ -1,5 +1,7 @@
 import { beforeTagOwnerChange } from "@/server/integrations/forge/tag-owner";
 import { withUnsentDispatchContention } from "@/server/task-state/effects/lock-contention";
+import { hasLimitedLockWaits, withLimitedLockWaits } from "@/server/runtime/authority-gate";
+import { withoutSchedulerAdmission } from "@/server/scheduler/admission-context";
 import type { Tx } from "@/server/task-state/tx";
 import type { ArtifactInsertReservation } from "./artifacts";
 import { recordTaskCardUpsert } from "@/server/task-state/card-publication";
@@ -429,6 +431,8 @@ export async function recordBranchPushArtifact(
     return { event, publication };
   });
   if (typeof inserted === "string") return inserted;
+  // Committed: no later attempt repeats what follows, so it does not limit its lock waits.
+  db = withoutSchedulerAdmission(db);
   if (inserted.publication) {
     await boundary.settle(Promise.resolve(inserted.publication), [input.taskId]);
   }
@@ -677,6 +681,8 @@ async function recordPullRequestArtifact(
   if (inserted === "not-owned") return "not-owned";
   if (!inserted) return "recorded";
 
+  // Committed: no later attempt repeats what follows, so it does not limit its lock waits.
+  db = withoutSchedulerAdmission(db);
   if ("publication" in inserted) {
     await boundary.settle(Promise.resolve(inserted.publication), [input.taskId]);
     return "recorded";
@@ -689,12 +695,16 @@ async function recordPullRequestArtifact(
   return "recorded";
 }
 
-/** @public Explicit post-landing integration seam. Result owns its later designation transaction. */
+/**
+ * @public Explicit post-landing integration seam. Result owns its later designation transaction.
+ * A lock busy for 2 s throws as contention; the caller's effect runs the whole step again.
+ */
 export async function continuePinnedPublication(
-  db: AppDb,
+  root: AppDb,
   source: PublicationSource,
   prepared?: PinnedFence,
 ): Promise<PinnedOutcome> {
+  const db = hasLimitedLockWaits(root) ? root : withLimitedLockWaits(root);
   const prepare = <T>(run: () => Promise<T>) =>
     withUnsentDispatchContention("pinned request preparation", run);
   const mode = await prepare(() => db.transaction((tx) => pinnedGoalMode(tx, source)));

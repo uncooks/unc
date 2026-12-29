@@ -1,4 +1,4 @@
-import { lockRemoteCoverage } from "@/server/git/remote-connection";
+import { lockProjectCoverage } from "@/server/git/remote-connection";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
 import {
   prepareExecutionFetchCredential,
@@ -242,7 +242,7 @@ async function handleRepositoryLineageProbeInner(
   };
   const lineage = await verify();
   return db.transaction(async (tx) => {
-    await lockRemoteCoverage(tx, credential.anchor.accountId);
+    await lockProjectCoverage(tx, credential.anchor.accountId, [owner.projectId]);
     await tx
       .select({ id: tasks.id })
       .from(tasks)

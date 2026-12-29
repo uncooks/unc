@@ -112,7 +112,7 @@ import { currentHistoricalRepositorySource } from "@/server/git/source-authority
 import { getForgeTokenMinter, InAppForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { executeDispatchPolicy, validateDispatchPolicy } from "@/server/runtime/dispatch-policy";
 import { registerStubRuntimeSocket, runtimeHasCapability } from "@/server/runtime/connection";
-import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
+import { proveBotWriteAccess, seedGitlabBot } from "../helpers/fake-gitlab-bot";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { gitTokenBinding, sshKeyBinding } from "@/lib/sealed-secret";
@@ -1576,7 +1576,6 @@ describePostgres("SSH final permission against repository replacement and signed
       }),
     ]);
     const args = permissionArgs(f, push.pushId);
-    const ackGate = makeGate();
     const replyGate = gateBeforeCommit(request);
     atPermissionBoundary = (boundary) => physicalBoundary(boundary, replyGate.db, true);
 
@@ -1599,23 +1598,13 @@ describePostgres("SSH final permission against repository replacement and signed
         },
       ]);
 
-      if (refresh) ackGate.release();
-      else refresh = publishRule(f); // With no row, reservation itself must refuse.
-      const denied = await settleWithoutLockWait(
-        writer,
-        refresh.then(
-          () => {
-            throw new Error("Publisher committed before the socket transaction released");
-          },
-          (error: Error) => pgErrorInfo(error),
-        ),
-      );
-      expect(denied.code).toBe("55P03");
+      // The branch has no rule row yet, and its reservation still waits for the send.
+      refresh = publishRule(f);
+      expect(await env.waitUntilBlocked(writer, { operation: refresh })).toContain(request.pid);
       expect(await readRule(f)).toBe(undefined);
       replyGate.release();
       await allow;
-      atRuleAck = undefined;
-      await expect(publishRule(f)).resolves.toBe(true);
+      expect(await refresh).toBe(true);
       expect(await readRule(f)).toBe(true);
 
       const readLease = async () => {
@@ -1647,7 +1636,6 @@ describePostgres("SSH final permission against repository replacement and signed
       expect(settled).toMatchObject({ state: "succeeded", head_sha: landedHeadSha });
       expect(await readLease()).toBe(newerHeadSha);
     } finally {
-      ackGate.release();
       replyGate.release();
       await Promise.allSettled([allow, refresh]);
     }
@@ -1679,19 +1667,22 @@ describePostgres("SSH final permission against repository replacement and signed
 
   it("settles a certified-unsent SSH start under publisher contention for a current checkout", async () => {
     const f = await sshFixture();
+    await seedRule(f, "false");
     const push = await admit(f);
     const held = makeGate();
-    // This is the project's lock mode in both reservation and settlement.
-    // Hold only that lock so contention cannot come from credential or runtime rows.
+    // The row lock of a rule reservation and of its settlement. Hold only that
+    // lock so contention cannot come from credential or runtime rows.
     const holding = writer.db.transaction(async (tx) => {
-      await tx.execute(sql`SELECT id FROM projects WHERE id = ${f.projectId} FOR SHARE`);
+      await tx.execute(
+        sql`SELECT 1 FROM project_branch_rules WHERE remote_id = ${f.remote.id} FOR NO KEY UPDATE`,
+      );
       held.arrive();
       await held.released;
     });
     let driving: ReturnType<typeof drive> | undefined;
     let effects: ReturnType<typeof runOwnerEffects> | undefined;
     try {
-      await awaitGateBeforeSettle(held, holding, "publisher's project SHARE");
+      await awaitGateBeforeSettle(held, holding, "publisher's rule row");
       atStartBoundary = async (args) => {
         try {
           await physicalBoundary(args, seed.db, false);
@@ -14380,12 +14371,7 @@ describePostgres("account Git PAT authority races", () => {
       botUserId: "100",
       memberships: [{ kind: "group", path: "team", accessLevel: 30, membershipExpiresAt: null }],
     });
-    await writer.query(
-      `UPDATE account_integrations i SET config=i.config||jsonb_build_object('writeEvidence',
- jsonb_build_object('canPush',true,'secretId',s.id,'updatedAt',to_char(s.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')))
- FROM secrets s WHERE i.id=$1 AND s.scope_id=i.id`,
-      [bot],
-    );
+    await proveBotWriteAccess(writer.db, bot);
     const { runtimeId } = await createTestRuntime(writer.db, { accountId });
     await connectTestRuntime(writer.db, runtimeId, {
       session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),

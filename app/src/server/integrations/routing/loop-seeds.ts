@@ -2,6 +2,8 @@ import { listRemoteForgeSeedTargets, remoteForgeSeedTargetsQuery } from "../forg
 import { forgeConnectionKey } from "../forge/contracts";
 import { lockForgeRemoteAuthority } from "../forge/remote-authority";
 import { lockRemoteCoverage } from "@/server/git/remote-connection";
+import { limitLockWaits } from "@/server/runtime/authority-gate";
+import { isLockContention } from "@/server/task-state/effects/lock-contention";
 import { slackSeedTargetsQuery } from "../slack/loop-seeds";
 import type {
   TasklessExpiryCandidate,
@@ -288,7 +290,10 @@ export async function reconcileIntegrationLoopSeeds(
               if (!check.rows[0]?.pending) return false;
             }
             options.signal?.throwIfAborted();
-            if (target.remoteAuthority) await lockRemoteCoverage(tx, target.connection.accountId);
+            if (target.remoteAuthority) {
+              await limitLockWaits(tx);
+              await lockRemoteCoverage(tx, target.connection.accountId);
+            }
             await prepareLoopSeed(tx, target);
             options.signal?.throwIfAborted();
             await seedLoopsForBinding(tx, target);
@@ -301,11 +306,12 @@ export async function reconcileIntegrationLoopSeeds(
         options.signal?.throwIfAborted();
         attempted++;
         failed++;
-        // Deferred authority can recover on the next tick without another semantic change.
+        // Deferred authority or a busy lock can recover on the next tick without another change.
         // Keep its outstanding demand and applied versions entirely untouched.
         if (
           provider.seedCatalogVersion !== undefined &&
-          !(error instanceof SeedPublicationDeferredError)
+          !(error instanceof SeedPublicationDeferredError) &&
+          !(error instanceof Error && isLockContention(error))
         ) {
           // Failure never acknowledges demand or advances an applied version.
           await db

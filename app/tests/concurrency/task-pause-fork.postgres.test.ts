@@ -16,9 +16,12 @@ import { fixtureCodePin } from "../helpers/fixtures";
 import { jsonValueSchema } from "@/lib/json-value";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { setTestDb, type AppDb } from "@/server/db/client";
 import {
+  accountIntegrationProjects,
+  accountIntegrations,
+  accounts,
   agentDataRemovals,
   agents,
   events,
@@ -84,6 +87,11 @@ import {
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
+
+import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
+import { holdLocks } from "../helpers/postgres-lock-probes";
+import { observeShortLockTimeout } from "../helpers/postgres-task-state";
 
 vi.mock("@/server/runtime/commands", { spy: true });
 
@@ -190,6 +198,88 @@ describePostgres("paused accepted fork ownership", () => {
     if (!item) throw new Error("missing leased fork admission");
     expect(item.taskId, "fork admission claimed another test's task").toBe(f.taskId);
     return { job, item };
+  }
+  /** Give the repository a GitHub App credential, the only kind that a reissue can renew. */
+  async function installAppCredential(f: Fixture) {
+    await seed.db
+      .delete(accountIntegrationProjects)
+      .where(eq(accountIntegrationProjects.projectId, f.projectId));
+    await seed.db.insert(accountIntegrations).values({
+      id: ulid(),
+      accountId: f.accountId,
+      provider: "github_app",
+      externalId: String(f.sourceId),
+      displayName: "Fork installation",
+      config: {
+        targetLogin: "o",
+        targetType: "Organization",
+        repositorySelection: "selected",
+        suspendedAt: null,
+        boundByUserId: null,
+        coverageSyncedAt: null,
+        capabilities: {
+          events: null,
+          appPermissions: null,
+          permissions: GITHUB_APP_OPERATION_PERMISSIONS.push,
+          checkedAt: new Date().toISOString(),
+        },
+      },
+      coverage: [{ repoId: "123", key: "o/r", fullName: "o/r" }],
+    });
+    return vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockImplementation(() =>
+      Promise.resolve({
+        token: "installation token",
+        expiresAt: new Date(Date.now() + 3_600_000),
+        permissions: { contents: "read", metadata: "read" },
+        repositoryIds: [123],
+        repositorySelection: "selected",
+      }),
+    );
+  }
+  /** Start the fork, then report that its captured start died of an expired credential. */
+  async function expireForkCredential(f: Fixture) {
+    const { job, item } = await ready(f);
+    await job.run(item);
+    const [root] = await seed.db
+      .select()
+      .from(forkSpawnAttempts)
+      .where(eq(forkSpawnAttempts.attemptId, item.attemptId));
+    if (!root) throw new Error("missing captured root");
+    expect(root.state).toBe("captured");
+    await seed.db.transaction(async (tx) => {
+      await lockRuntimeCapacity(tx, f.runtimeId);
+      await tx.select().from(tasks).where(eq(tasks.id, f.taskId)).for("update");
+      const [a] = await tx.select().from(agents).where(eq(agents.id, root.agentId)).for("update");
+      await tx
+        .select()
+        .from(forkSpawnAttempts)
+        .where(eq(forkSpawnAttempts.attemptId, root.attemptId))
+        .for("update");
+      if (!a) throw new Error("missing replacement target");
+      const failed = await appendAndProjectAgentLifecycle(tx, {
+        taskId: f.taskId,
+        agentId: a.id,
+        previousLifecycleEventId: a.lastLifecycleEventId,
+        subjectAlreadyLocked: true,
+        dedupeKey: `expired-fork:${ulid()}`,
+        source: "runtime",
+        payload: {
+          type: "AgentLifecycleSpawnFailed",
+          agentId: a.id,
+          runtimeId: f.runtimeId,
+          executionGeneration: root.generation,
+          spawnIncarnationId: root.incarnation,
+          error: "expired installation token",
+        },
+      });
+      await rearmForkAfterCredentialExpiry(tx, {
+        attempt: root,
+        spawnFailed: failed.event,
+        signalId: ulid(),
+        now: new Date(),
+      });
+    });
+    return root;
   }
   it("settles a permanent fork failure only once when reconciliation races dispatch settlement", async () => {
     const f = await fixture(1);
@@ -1295,47 +1385,7 @@ describePostgres("paused accepted fork ownership", () => {
 
   it("pause cancels a leased credential replacement once per logical root", async () => {
     const f = await fixture(1);
-    const { job, item } = await ready(f);
-    await job.run(item);
-    const [root] = await seed.db
-      .select()
-      .from(forkSpawnAttempts)
-      .where(eq(forkSpawnAttempts.attemptId, item.attemptId));
-    if (!root) throw new Error("missing captured root");
-    expect(root.state).toBe("captured");
-    await seed.db.transaction(async (tx) => {
-      await lockRuntimeCapacity(tx, f.runtimeId);
-      await tx.select().from(tasks).where(eq(tasks.id, f.taskId)).for("update");
-      const [a] = await tx.select().from(agents).where(eq(agents.id, root.agentId)).for("update");
-      await tx
-        .select()
-        .from(forkSpawnAttempts)
-        .where(eq(forkSpawnAttempts.attemptId, root.attemptId))
-        .for("update");
-      if (!a) throw new Error("missing replacement target");
-      const failed = await appendAndProjectAgentLifecycle(tx, {
-        taskId: f.taskId,
-        agentId: a.id,
-        previousLifecycleEventId: a.lastLifecycleEventId,
-        subjectAlreadyLocked: true,
-        dedupeKey: `expired-fork:${ulid()}`,
-        source: "runtime",
-        payload: {
-          type: "AgentLifecycleSpawnFailed",
-          agentId: a.id,
-          runtimeId: f.runtimeId,
-          executionGeneration: root.generation,
-          spawnIncarnationId: root.incarnation,
-          error: "expired installation token",
-        },
-      });
-      await rearmForkAfterCredentialExpiry(tx, {
-        attempt: root,
-        spawnFailed: failed.event,
-        signalId: ulid(),
-        now: new Date(),
-      });
-    });
+    const root = await expireForkCredential(f);
     const reissue = createForkSpawnReissueJob(worker.db);
     const [leased] = await reissue.claim(worker.db, { limit: 1 });
     if (!leased) throw new Error("missing leased credential replacement");
@@ -1375,6 +1425,115 @@ describePostgres("paused accepted fork ownership", () => {
     ).toHaveLength(1);
     expect(await reissue.claim(worker.db, { limit: 1 })).toEqual([]);
   });
+
+  const FORK_CONTENTION = "[fork-spawn] contention_waiting";
+  it.each(["before its preparation", "before its first fence", "between its fences"] as const)(
+    "queues a fork reissue again when its account is held %s",
+    async (stage) => {
+      const f = await fixture(1);
+      const mint = await installAppCredential(f);
+      const warn = vi.spyOn(console, "warn");
+      onTestFinished(() => {
+        mint.mockRestore();
+        warn.mockRestore();
+      });
+      const root = await expireForkCredential(f);
+      const readAttempt = async (attemptId: string) =>
+        must(
+          (
+            await seed.db
+              .select()
+              .from(forkSpawnAttempts)
+              .where(eq(forkSpawnAttempts.attemptId, attemptId))
+          )[0],
+          "fork attempt",
+        );
+      let holder: { ready: Promise<void>; end: () => Promise<void> } | undefined;
+      const hold = () => {
+        holder ??= holdLocks(pauser, async (tx) => {
+          await tx.select().from(accounts).where(eq(accounts.id, f.accountId)).for("update");
+        });
+        return holder.ready;
+      };
+      const contended = new Proxy(worker.db, {
+        get(source, property, receiver) {
+          // eslint-disable-next-line @typescript-eslint/no-unsafe-return -- transparent database proxy.
+          if (property !== "transaction") return Reflect.get(source, property, receiver);
+          return async <T>(
+            body: Parameters<PostgresSession["db"]["transaction"]>[0],
+          ): Promise<T> => {
+            const result = await source.transaction(body);
+            const agent = await dreamAgent(seed.db, root.agentId);
+            const attempt = await readAttempt(leased.attemptId);
+            if (
+              (stage === "before its preparation" && attempt.state === "dispatching") ||
+              (stage === "between its fences" &&
+                agent.processUnconfirmedIncarnationId === leased.incarnation)
+            )
+              await hold();
+            return result as T;
+          };
+        },
+      });
+      const reissue = createForkSpawnReissueJob(contended);
+      const [claimed] = await reissue.claim(worker.db, { limit: 1 });
+      const leased = must(claimed, "leased credential replacement");
+      const accept = must(vi.mocked(sendRuntimeCommand).getMockImplementation(), "fork transport");
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        if (stage === "before its first fence" && args[1].type === "SpawnAgent") await hold();
+        return accept(...args);
+      });
+      sent.length = 0;
+      const limits = await observeShortLockTimeout(worker.db.$client, "0");
+      const spawns = () => sent.filter((c) => c.type === "SpawnAgent");
+      try {
+        const running = executeDueWorkItem(reissue, leased);
+        await env.waitUntilBlocked(worker, { operation: running });
+        expect(await running).not.toHaveProperty("retryable");
+        expect(limits.timeouts().length).toBeGreaterThan(0);
+        expect(spawns()).toEqual([]);
+        const queued = await readAttempt(leased.attemptId);
+        expect(queued).toMatchObject({
+          state: "reissue_pending",
+          captureId: root.captureId,
+          rootAttemptId: root.attemptId,
+          captureError: null,
+          retryAttempts: 0,
+          claimToken: null,
+        });
+        expect(queued.dueAt).not.toBeNull();
+        expect(await dreamAgent(seed.db, root.agentId)).toMatchObject({
+          processUnconfirmedAt: null,
+          processUnconfirmedIncarnationId: null,
+        });
+        expect((await dreamAgent(seed.db, root.agentId)).state).not.toBe("errored");
+        expect(warn.mock.calls.filter(([message]) => message === FORK_CONTENTION)).toEqual([
+          [
+            FORK_CONTENTION,
+            {
+              attemptId: leased.attemptId,
+              agentId: root.agentId,
+              site: expect.any(String) as string,
+              contentionKind: "55P03",
+            },
+          ],
+        ]);
+      } finally {
+        await holder?.end();
+        await limits.restore();
+      }
+      vi.mocked(sendRuntimeCommand).mockImplementation(accept);
+      await seed.db
+        .update(forkSpawnAttempts)
+        .set({ dueAt: new Date(Date.now() - 1_000) })
+        .where(eq(forkSpawnAttempts.attemptId, leased.attemptId));
+      const next = createForkSpawnReissueJob(worker.db);
+      const [again] = await next.claim(worker.db, { limit: 1 });
+      await executeDueWorkItem(next, must(again, "queued credential replacement"));
+      expect(spawns()).toHaveLength(1);
+      expect(await readAttempt(leased.attemptId)).toMatchObject({ state: "captured" });
+    },
+  );
 
   it.each(["pause_first", "capture_first"] as const)(
     "mixed started/waiting batch preserves ordinary owners through %s capture fan-in",

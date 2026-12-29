@@ -18,13 +18,13 @@ These are observed driver costs (S/T/C) on the real PostgreSQL fixtures. The con
 | ------------------------------------------------------------ | --------- | --------- | ------ |
 | `AgentExited` at ACK                                         | 42/1/3    | 40/1/2    | 7/1/1  |
 | `AgentExited` settled socket lane                            | 54/3/5    | 52/3/4    | 7/1/1  |
-| First start, request to settled                              | 329/24/68 | 322/23/66 | 8/0/7  |
-| First start, closed total                                    | 411/36/96 | 404/35/94 | 8/0/7  |
-| First start with unrelated-owner scaling, request to settled | —         | 323/23/66 | —      |
+| First start, request to settled                              | 312/22/64 | 305/21/62 | 8/0/7  |
+| First start, closed total                                    | 394/34/92 | 387/33/90 | 8/0/7  |
+| First start with unrelated-owner scaling, request to settled | —         | 301/21/61 | —      |
 
 An exact `AgentExited` receipt scans for dispatched stop effects under the journal's existing owner locks. Receipt replay does not run the scan. The separate `effectRuntimeAgentExit` background repair costs **18/1/4** for its claimed batch and **19/1/5** through the empty poll; this fixture measures after the exit receipt commits.
 
-First start extends its effect lease before sending `SpawnAgent`. The warm scaling sample costs 323/23/66 with either assignment claimant and with 0 or 100 unrelated owners. These totals count all SQL; the regression ceilings charge verified lock-control and admission statements separately.
+First start extends its effect lease before sending `SpawnAgent`. The warm scaling sample costs 301/21/61 with either assignment claimant and with 0 or 100 unrelated owners. These totals count all SQL; the regression ceilings charge verified lock-control and admission statements separately.
 
 ### Durable removal in closed product flows
 
@@ -34,7 +34,7 @@ The terminal writer commits one batched removal request for the task's agents. T
 | --------------------------------------------------- | --------------------- | --------------------- | ---------- | --------------------- |
 | Accept without a round                              | 246/21/52             | 239/20/50             | 51/9/18    | 75/7/22               |
 | Accept with a round, either validator recycle order | 783–791/67/206–207    | 776–784/66/204–205    | 263/30/74  | 288–296/25/101–102    |
-| Accept+Merge, either validator recycle order        | 1251–1259/103/298–299 | 1244–1252/102/296–297 | 472/47/103 | 293–301/25/106–107    |
+| Accept+Merge, either validator recycle order        | 1257–1265/103/298–299 | 1250–1258/102/296–297 | 472/47/103 | 293–301/25/106–107    |
 | Accept with three validator sets                    | —                     | 1041–1049/86/267–268  | 265/30/76  | 397–405/33/124–125    |
 | Goalie Accept with exit-first freeze                | 716/57/148            | 716/57/148            | 205/20/50  | 71/7/18               |
 | Cancel with one coordinator                         | —                     | 250/24/71             | 82/11/27   | 70/7/17               |
@@ -65,12 +65,12 @@ The goalie's single-removal service pass breaks down as follows. Its independent
 
 Warm; frame and settled are cumulative from request entry. Mention frame/recipient delivery can overlap spawn recovery and remain report-only; its exact claim/fence and combined/total limits remain binding.
 
-| flow    | C1a frame                 | final frame S/T/C | C1a settled               | final settled S/T/C | C1a total                 | final total S/T/C |
-| ------- | ------------------------- | ----------------- | ------------------------- | ------------------- | ------------------------- | ----------------- |
-| plain   | 134 / 11 · 39             | 40/3/10           | 139 / 12 · 42             | 52/5/14             | 167 / 18 · 51             | 80/11/23          |
-| doc     | 221–249 / 20–22 · 65–76   | 66/3/10           | 289–305 / 27–28 · 85–91   | 104/8/19            | 317–333 / 33–34 · 94–100  | 132/14/28         |
-| assess  | 287 / 24 · 74             | 42/3/10           | 292 / 25 · 77             | 54/5/14             | 329 / 32 · 88             | 79/10/22          |
-| mention | 635–654 / 45–48 · 230–238 | 435/35/125        | 867–881 / 73–75 · 303–306 | 479/38/135          | 951–965 / 85–87 · 341–344 | 548/50/158        |
+| flow    | C1a frame                 | final frame S/T/C  | C1a settled               | final settled S/T/C | C1a total                 | final total S/T/C  |
+| ------- | ------------------------- | ------------------ | ------------------------- | ------------------- | ------------------------- | ------------------ |
+| plain   | 134 / 11 · 39             | 40/3/10            | 139 / 12 · 42             | 52/5/14             | 167 / 18 · 51             | 80/11/23           |
+| doc     | 221–249 / 20–22 · 65–76   | 66/3/10            | 289–305 / 27–28 · 85–91   | 104/8/19            | 317–333 / 33–34 · 94–100  | 132/14/28          |
+| assess  | 287 / 24 · 74             | 42/3/10            | 292 / 25 · 77             | 54/5/14             | 329 / 32 · 88             | 79/10/22           |
+| mention | 635–654 / 45–48 · 230–238 | 493–501/35/130–131 | 867–881 / 73–75 · 303–306 | 550–558/40/139–140  | 951–965 / 85–87 · 341–344 | 627–635/51/163–164 |
 
 All four final warm flows have zero rollbacks and zero lazy publication groups. The assess chat keeps the Result review, so it carries no resume commit. Mention pre-frame publications remain separately charged; do not infer zero pre-frame publication from plain/doc/assess. Replay is 7/0/7 and emits no duplicate input. Auth is 4/0/0 in the in-process chat trace; HTTP auth is separately exercised.
 

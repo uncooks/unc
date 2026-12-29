@@ -413,7 +413,7 @@ export async function prepareOutboxAccountAuthority(
   if (await prelockOutboundNoticeRoot(tx, op, noticeEvidence)) {
     await assertAccountDeletionAuthorityHeld(tx, op.accountId);
   } else {
-    await lockAccountDeletionAuthority(tx, op.accountId, stagedOperation(op) ? "update" : "share");
+    await lockAccountDeletionAuthority(tx, op.accountId);
   }
 }
 
@@ -1323,7 +1323,7 @@ async function settleDispatchTransaction(
   evidence: boolean,
 ) {
   await db.transaction(async (tx) => {
-    // A late reply takes the account exclusively; a shared key first would be an upgrade.
+    // It shares the account and the projects, as the settlement below does.
     if (evidence) {
       if (await acceptLateReply(tx, op, outcome)) return;
     }

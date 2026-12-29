@@ -57,7 +57,7 @@ import { createSqlStatementCounter } from "../helpers/sql-budget";
 import { must } from "../helpers/assert";
 import type { DueWorkOutcome } from "@/server/scheduler/due-work";
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, beforeEach, expect, it, type Mock } from "vitest";
+import { afterAll, beforeAll, beforeEach, expect, it, vi, type Mock } from "vitest";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { pgTable, text, timestamp } from "drizzle-orm/pg-core";
 import {
@@ -87,6 +87,7 @@ import {
   lockOwnersSkipLocked,
   markUnblockPending,
   recordExternalFailure,
+  registerExternalEffectAdmission,
   registerExternalWorkKind,
   type ExternalCauseKey,
   type ExternalAdmission,
@@ -1990,6 +1991,88 @@ describePostgres("external cause real-owner hooks", () => {
     expect(await claimEffects(seed.db, { effectIds: [f.effectId], limit: 1, lane: "db" })).toEqual(
       [],
     );
+  });
+
+  it.each(["due", "exhausted"] as const)(
+    "a busy account cause fence defers only its own %s effect",
+    async (retry) => {
+      const busy = await fixture();
+      const free = await fixture();
+      for (const f of [busy, free]) {
+        await recordExternalFailure(seed.db, externalFailureReport(f.admission, unavailable), {
+          now: f.now,
+        });
+        // The shared cause started later than the exhausted effect, so admission decides its fate.
+        const failure =
+          f === busy && retry === "exhausted" ? new Date(f.now.getTime() - 25 * 3_600_000) : f.now;
+        await seed.db
+          .update(taskEffects)
+          .set({
+            retryAttempts: 1,
+            retryFirstFailedAt: failure,
+            retryLastError: "external_operation:commit_artifact_reconcile:ListBranchCommits",
+          })
+          .where(eq(taskEffects.id, f.effectId));
+      }
+      const before = await effect(busy.effectId);
+      const options = {
+        effectIds: [busy.effectId, free.effectId],
+        limit: 4,
+        lane: "db" as const,
+      };
+      const held = barrier();
+      const release = barrier();
+      const holder = ownerSession.db.transaction(async (tx) => {
+        await lockExternalCauseMutation(tx, busy.accountId);
+        held.release();
+        await release.wait;
+      });
+      const drained = Promise.allSettled([holder]);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      try {
+        await Promise.race([held.wait, holder]);
+        const claimed = await claimEffects(claimant.db, options);
+        expect(claimed.map(({ id }) => id)).toEqual([free.effectId]);
+        expect(warn.mock.calls).toEqual([
+          [
+            "[task-effect] contention_waiting",
+            {
+              effectId: busy.effectId,
+              effectKind: "commit_artifact_reconcile",
+              site: "external_admission",
+            },
+          ],
+        ]);
+        expect(error).not.toHaveBeenCalled();
+        expect(await effect(busy.effectId)).toEqual(before);
+      } finally {
+        release.release();
+        await drained;
+        warn.mockRestore();
+        error.mockRestore();
+      }
+      await holder;
+      const after = await claimEffects(claimant.db, options);
+      expect(after.map(({ id }) => id)).toEqual([busy.effectId]);
+      expect(after[0]).toMatchObject({ attempts: 1, retryAttempts: 1 });
+    },
+  );
+
+  it("a genuine admission failure still rejects the claim pass", async () => {
+    const f = await fixture();
+    await recordExternalFailure(seed.db, externalFailureReport(f.admission, unavailable));
+    const restore = registerExternalEffectAdmission("commit_artifact_reconcile", () =>
+      Promise.reject(new Error("synthetic admission failure")),
+    );
+    try {
+      await expect(
+        claimEffects(claimant.db, { effectIds: [f.effectId], limit: 1, lane: "db" }),
+      ).rejects.toThrow("synthetic admission failure");
+    } finally {
+      restore();
+    }
+    expect(await effect(f.effectId)).toMatchObject({ state: "pending", leaseToken: null });
   });
 
   it("leases at most the batch limit while skipping locked due effects", async () => {

@@ -9,6 +9,7 @@ import {
   beginProviderDispatchLease,
   prepareProviderDispatchAccount,
 } from "@/server/db/provider-dispatch-lease";
+import { withoutSchedulerAdmission } from "@/server/scheduler/admission-context";
 import type { Tx } from "@/server/task-state/tx";
 import { lockEffectLeaseForSend, type EffectLeaseRef } from "./lease";
 
@@ -23,9 +24,17 @@ export function withProviderEffectDispatch<T>(db: AppDb, ref: EffectLeaseRef, wo
   return providerEffect.run({ db, ref }, work);
 }
 
+/** A handle that limits its lock waits is its root; a transaction never is. */
+function ownsRoot(scope: ProviderEffectScope | undefined, db: AppDb | Tx): boolean {
+  return (
+    scope !== undefined &&
+    withoutSchedulerAdmission(scope.db) === withoutSchedulerAdmission(db as AppDb)
+  );
+}
+
 /** The dispatcher's exact effect can re-arm a certified-unsent send. */
 export function providerEffectOwnsDispatch(db: AppDb | Tx): boolean {
-  return providerEffect.getStore()?.db === db;
+  return ownsRoot(providerEffect.getStore(), db);
 }
 
 /** No lease is allocated for bookkeeping, local handlers, or providers outside this exact effect. */
@@ -33,9 +42,10 @@ export async function leaseCurrentEffectProviderAttempt(db: AppDb | Tx, maxCallM
   const scope = providerEffect.getStore();
   if (!scope) return undefined;
   // Provider I/O cannot nest inside an owner transaction or use another root's effect authority.
-  if (scope.db !== db)
+  if (!ownsRoot(scope, db))
     throw new Error("Provider effect dispatch requires its standalone database root");
-  return leaseEffectProviderAttempt(scope.db, scope.ref, maxCallMs);
+  // The caller's handle, so that work which limits its lock waits limits this one too.
+  return leaseEffectProviderAttempt(db as AppDb, scope.ref, maxCallMs);
 }
 
 /** Explicit current effect identity for read-only reconciliation outside implicit provider scope. */

@@ -18,7 +18,7 @@ import { runtimeInAccountSql } from "@/server/runtime/ownership";
 import { repositoryServingRuntimeSql } from "@/server/runtime/repository-reach";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, sql, inArray } from "drizzle-orm";
+import { and, asc, eq, sql, inArray } from "drizzle-orm";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import type { Tx } from "@/server/task-state/tx";
 import type { AppDb } from "@/server/db/client";
@@ -205,13 +205,17 @@ export async function acceptLateReply(tx: Tx, op: OutboxRow, outcome: DispatchOu
   if (!c || !op.claimToken) return false;
   // Serialize deletion ownership, not credential selection: this is evidence
   // from a completed attempt and requires no new provider authorization.
-  const account = await lockAccountDeletionAuthority(tx, op.accountId, "update");
-  const owners = [c.authority.anchor.projectId, c.sourceAuthority.anchor.projectId];
-  const [project] = await tx
-    .select({ id: projects.id })
+  // Shared locks exclude the start and the worker of a deletion, but not deliveries.
+  const account = await lockAccountDeletionAuthority(tx, op.accountId);
+  const owners = await tx
+    .select({ id: projects.id, deletion: projects.canvasDeletionStartedAt })
     .from(projects)
-    .where(and(inArray(projects.id, owners), sql`${projects.canvasDeletionStartedAt} is not null`));
-  const request = account.deletionStartedAt ? op.accountId : project?.id;
+    .where(inArray(projects.id, [c.authority.anchor.projectId, c.sourceAuthority.anchor.projectId]))
+    .orderBy(asc(projects.id))
+    .for("share");
+  const request = account.deletionStartedAt
+    ? op.accountId
+    : owners.find(({ deletion }) => deletion)?.id;
   if (!request) {
     const [active] = await tx
       .select({ id: journal.id })

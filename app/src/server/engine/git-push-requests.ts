@@ -14,7 +14,7 @@ import {
   requireRemoteSelection,
   observeRemoteAutomationAnchor,
   currentRemoteSelection,
-  lockRemoteCoverage,
+  lockProjectCoverage,
   finishRemoteFence,
   type RemoteAnchor,
 } from "@/server/git/remote-connection";
@@ -24,6 +24,7 @@ import {
   pinnedPushProbeCredential,
 } from "@/server/git/remote-credentials";
 import { convertedPushOwner, latestRequest } from "./converted-push-owner";
+import { lockPinnedBranch } from "./results/pinned-publication-fence";
 import { effectiveGitRepoUrl } from "@/server/git/repo-url";
 import {
   canonicalVerifiedForgeOrigin,
@@ -34,6 +35,7 @@ import { idleClaimProbe, readIdleCandidate } from "@/server/scheduler/idle-claim
 import { publicationConnectionChangedReason } from "@/server/engine/results/publication-fence";
 import { lockAccountKeyGenerations } from "@/server/kbs/account-custody";
 import { describeLockContention } from "@/server/db/error";
+import { withLimitedLockWaits } from "@/server/runtime/authority-gate";
 import { LOCK_TIMEOUT_CONTENTION_RETRY, withDbRetry } from "@/server/db/retry";
 import {
   createSendWitness,
@@ -103,6 +105,7 @@ import {
   signedCommitsBaseMessage,
 } from "@/lib/connection-label";
 import {
+  holdSigningRules,
   recheckRecordedSigningRules,
   type RecordedSigningRules,
 } from "@/server/git/remote-branch-rules";
@@ -816,19 +819,30 @@ async function checkoutOwnerMatches(
   )
     return false;
 
-  const [signed] = await db
-    .select({ remoteId: projectBranchRules.remoteId })
-    .from(projectBranchRules)
-    .where(
-      and(
-        eq(projectBranchRules.projectId, row.projectId),
-        eq(projectBranchRules.remoteId, route.remoteId),
-        eq(projectBranchRules.gitProvider, route.gitProvider),
-        eq(projectBranchRules.branch, route.defaultBranch),
-        eq(projectBranchRules.requiresSignedCommits, true),
-      ),
-    );
-  if (signed) {
+  const { remoteId, gitProvider, defaultBranch } = route;
+  const rules = !remoteId
+    ? []
+    : lock
+      ? await holdSigningRules(db, {
+          anchor: {
+            projectId: row.projectId,
+            remoteId,
+            repoUrl: effectiveGitRepoUrl(route.repoUrl),
+            provider: gitProvider,
+          },
+          branches: [defaultBranch],
+          nonWaiting: options.nonWaiting,
+        })
+      : await db
+          .select()
+          .from(projectBranchRules)
+          .where(
+            and(
+              eq(projectBranchRules.remoteId, remoteId),
+              eq(projectBranchRules.branch, defaultBranch),
+            ),
+          );
+  if (rules.some((rule) => rule.gitProvider === gitProvider && rule.requiresSignedCommits)) {
     if (options.reportSignedPolicy)
       throw new RepoNotReadyError(project.slug, [
         {
@@ -1930,9 +1944,9 @@ async function driveGitPushInner(
     .transaction(async (tx) => {
       const expectedProbe = preparedProbe ?? row.command?.probeAuthority;
       if (anchor) {
-        await lockRemoteCoverage(tx, anchor.accountId, { nonWaiting: true });
+        await lockProjectCoverage(tx, anchor.accountId, [row.projectId], { nonWaiting: true });
         await lockWriterChoice(tx, row, anchor);
-        await lockProjectRow(tx, row.projectId, "no key update", { nonWaiting: true });
+        await lockProjectRow(tx, row.projectId, "share", { nonWaiting: true });
         if (
           !(await gitPushOwnerMatches(tx, row, true, {
             nonWaiting: true,
@@ -3608,14 +3622,36 @@ async function releaseConvertedClaim(
 }
 
 /**
+ * A busy lock is not a failed push attempt: the effect waits uncharged and runs
+ * again. The push row and the pull request journal keep what was already sent.
+ * The dispatcher itself defers contention that certifies an unsent call.
+ */
+async function deferBusyPush(
+  run: () => Promise<EffectHandlerResult>,
+): Promise<EffectHandlerResult> {
+  try {
+    return await run();
+  } catch (error) {
+    if (
+      !(error instanceof Error) ||
+      error instanceof UnsentDispatchContentionError ||
+      !isLockContention(error)
+    )
+      throw error;
+    return { outcome: "contention_waiting", site: describeLockContention(error, "git push") };
+  }
+}
+
+/**
  * The `git_push` effect: drive the row, wait for its outcome, run the
  * follow-ups. An auto push that failed with a transient error is retried by
  * the same effect, see {@link admitAutoPushRetry}.
  */
-export async function handleGitPushEffect(
-  db: AppDb,
-  effect: TaskEffectRow,
-): Promise<EffectHandlerResult> {
+export function handleGitPushEffect(db: AppDb, effect: TaskEffectRow) {
+  return deferBusyPush(() => runGitPush(db, effect));
+}
+
+async function runGitPush(db: AppDb, effect: TaskEffectRow): Promise<EffectHandlerResult> {
   const payload = (effect.payload ?? {}) as GitPushEffectPayload;
   const { pushId } = payload;
   if (typeof pushId !== "string") {
@@ -3966,12 +4002,8 @@ export async function startCoordinatorPush(
   try {
     outcome = await boundary.settle(
       db.transaction(async (tx) => {
-        // Take the SSH policy barrier (or the retry's project lock) before the task lock.
-        await lockProjectRow(
-          tx,
-          task.projectId,
-          input.origin === "ssh" || task.remoteId ? "no key update" : "share",
-        );
+        // The owner checks read the project; take it before the task lock.
+        await lockProjectRow(tx, task.projectId, "share");
         return boundary.mutateInTransaction<InsertAndArmOutcome>(
           tx,
           input.taskId,
@@ -4156,7 +4188,7 @@ async function readGoalSigningRules(
   const head = row?.branch ?? (await getCoordinatorAgentForTask(db, goalTaskId))?.branchName;
   const base = row?.defaultBranch ?? task.baseBranch;
   return recheckRecordedSigningRules(
-    db,
+    withLimitedLockWaits(db),
     { accountId: task.accountId, projectId: task.projectId, remoteId: task.remoteId },
     [base, head].flatMap((branch) => branch ?? []),
   );
@@ -4199,7 +4231,11 @@ async function refuseGoalSigning(
  * is retried with a fresh push and an uncertain start re-sends the same one.
  * Redaction registry admission refusal terminates the owner.
  */
-export async function runGoalPush(
+export function runGoalPush(db: AppDb, effect: TaskEffectRow, goalTaskId: string) {
+  return deferBusyPush(() => driveGoalPush(db, effect, goalTaskId));
+}
+
+async function driveGoalPush(
   db: AppDb,
   effect: TaskEffectRow,
   goalTaskId: string,
@@ -4532,12 +4568,11 @@ async function resolveGitPushRenewal(
   };
   return db
     .transaction(async (tx) => {
-      await lockRemoteCoverage(tx, anchor.accountId, { nonWaiting: true });
+      await lockProjectCoverage(tx, anchor.accountId, [row.projectId], { nonWaiting: true });
       await lockWriterChoice(tx, row, anchor);
-      await lockProjectRow(tx, row.projectId, "no key update", { nonWaiting: true });
+      await lockProjectRow(tx, row.projectId, "share", { nonWaiting: true });
       await finishRemoteFence(tx, anchor, undefined, "read", { branchIndependent: true });
       await assertUserCredentialFence(tx, credential.principal, credential.userFence);
-      if (reply.probeAuthority) await lockProjectRow(tx, row.projectId, "share");
       const [locked] = await tx
         .select()
         .from(gitPushRequests)
@@ -4677,6 +4712,7 @@ const sshPermissionOwnerPolicy = defineDispatchOwnerPolicy(
       !sshPermissionPending(row, request)
     )
       throw new GitPushFenceError(GIT_PUSH_OBSOLETE_REASON);
+    if (allowed) await lockPushBranch(tx, row);
     const [runtime] = await tx
       .select({
         id: runtimes.id,
@@ -4896,6 +4932,20 @@ async function assertPinnedSendOwner(
   if (await recordedCauseBlocked(tx, row, row.credentialIdentity)) throw new CoverageChangedError();
 }
 
+/**
+ * The branch lock of the pull request fence, taken by every send of a push, so
+ * tasks attached to one repository never write the same branch side by side.
+ */
+async function lockPushBranch(
+  tx: AppDbOrTx,
+  row: Pick<GitPushRequestRow, "gitProvider" | "repoUrl" | "forgeRepoId" | "branch">,
+) {
+  const { gitProvider: provider, forgeRepoId, branch } = row;
+  if (!forgeRepoId) return;
+  const repoUrl = effectiveGitRepoUrl(row.repoUrl);
+  await lockPinnedBranch(tx, { provider, repoUrl, forgeRepoId }, branch, { nonWaiting: true });
+}
+
 async function lockGitPushStartOwner(
   tx: AppDbOrTx,
   expected: z.infer<typeof pushStartOwnerSchema>,
@@ -4904,6 +4954,7 @@ async function lockGitPushStartOwner(
   leaseToken?: string,
 ) {
   const nonWaiting = expected.origin === "ssh" ? true : undefined;
+  await lockPushBranch(tx, expected);
   const [locked] = await tx
     .select()
     .from(gitPushRequests)
@@ -5050,6 +5101,7 @@ const gitPushRenewalOwnerPolicy = defineDispatchOwnerPolicy(
     )
       throw new GitPushFenceError("push is no longer awaiting this credential");
     if (!input.refusal) {
+      await lockPushBranch(tx, locked);
       await assertPinnedSendOwner(tx, locked, "renewal");
       if (
         !locked.renewalCommand ||

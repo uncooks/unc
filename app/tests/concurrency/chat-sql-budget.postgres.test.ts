@@ -1448,9 +1448,22 @@ describePostgres("chat delivery SQL budgets", () => {
       queries.filter((q) => /set_config\('lock_timeout',\s*CASE/.test(q.sql)).length;
     assertOrdinaryReadiness(m);
     const total = must(m.buckets.total, "total bucket").queries;
-    expect(capCount(total), "one effective-min cap per authority gate acquisition").toBe(
-      total.filter((q) => /from\s+"?runtime_authority_gates"?/i.test(q.sql)).length,
+    // A start caps its waits before the account lock, once in its reservation and once in its send.
+    const startCaps = total.filter(
+      (q, i) =>
+        capCount([q]) === 1 &&
+        total
+          .slice(i + 1)
+          .find((next) => next.client === q.client)
+          ?.sql.startsWith('select "tasks"."project_id", "tasks"."goal_task_id"'),
+    ).length;
+    expect(startCaps, "two caps ahead of the account lock per started agent").toBe(
+      m.flow === "mention" && m.run !== "replay" ? 2 : 0,
     );
+    expect(
+      capCount(total) - startCaps,
+      "one effective-min cap per authority gate acquisition",
+    ).toBe(total.filter((q) => /from\s+"?runtime_authority_gates"?/i.test(q.sql)).length);
     const ownership = m.ownership;
     const finalizers =
       m.flow === "mention" && m.run !== "replay" && ownership

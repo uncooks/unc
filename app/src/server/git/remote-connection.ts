@@ -792,31 +792,21 @@ async function lockCredentialRows(tx: Tx, accountId: string) {
 /**
  * One statement for the credential owners a spawn needs. Each stage completes
  * before the next acquires, including empty inventories. The held access gates
- * or account UPDATE exclude inserts. This acquires owners only: spawn
+ * exclude inserts. This acquires owners only: spawn
  * separately reads the current key and credential winner.
  */
-async function lockSpawnCredentialRows(
-  tx: Tx,
-  accountId: string,
-  projectIds: readonly string[] | null,
-) {
-  const grants = projectIds
-    ? sql`SELECT p.id FROM locked_integrations i
-        CROSS JOIN jsonb_array_elements_text(${JSON.stringify(projectIds)}::jsonb) p(id)
-        CROSS JOIN LATERAL (${selectedGrantSql(sql`i.id`, sql`p.id`, true)}) g
-        WHERE i.access_mode='selected_projects'
-          AND (SELECT count(*) FROM locked_integrations) >= 0`
-    : sql`SELECT g.project_id FROM account_integration_projects g
-        JOIN locked_integrations i ON i.id=g.account_integration_id
-        WHERE (SELECT count(*) FROM locked_integrations) >= 0
-        FOR SHARE OF g NOWAIT`;
+async function lockSpawnCredentialRows(tx: Tx, accountId: string, projectIds: readonly string[]) {
   await tx.execute(sql`
     WITH locked_integrations AS MATERIALIZED (
       SELECT id,access_mode FROM account_integrations WHERE account_id=${accountId}
         AND provider IN ('github_app','gitlab_bot','git_pat') ORDER BY id
-        ${projectIds ? sql`FOR KEY SHARE` : sql`FOR UPDATE`} NOWAIT
+        FOR KEY SHARE NOWAIT
     ), locked_grants AS MATERIALIZED (
-      ${grants}
+      SELECT p.id FROM locked_integrations i
+        CROSS JOIN jsonb_array_elements_text(${JSON.stringify(projectIds)}::jsonb) p(id)
+        CROSS JOIN LATERAL (${selectedGrantSql(sql`i.id`, sql`p.id`, true)}) g
+        WHERE i.access_mode='selected_projects'
+          AND (SELECT count(*) FROM locked_integrations) >= 0
     ), locked_secrets AS MATERIALIZED (
       SELECT id FROM secrets WHERE account_id=${accountId} AND scope='account'
         AND name IN (${SECRET_NAMES.gitPatToken},${SECRET_NAMES.gitlabBotToken})
@@ -924,21 +914,21 @@ export async function lockLiveRemoteCoverage(tx: Tx, accountId: string, projectI
   return true;
 }
 
-export async function lockRemoteCoverage(tx: Tx, accountId: string, options: CoverageOptions = {}) {
+export async function lockRemoteCoverage(
+  tx: Tx,
+  accountId: string,
+  options: Omit<CoverageOptions, "batchSpawnCredentialLocks"> = {},
+) {
   const account = await lockAccountDeletionAuthority(tx, accountId, "update", {
     noWait: options.nonWaiting ?? (restarting() ? true : undefined),
   });
   if (!options.deletionOwned) assertAccountNotDeleting(account);
   await options.sessionGate?.();
-  if (options.batchSpawnCredentialLocks) {
-    await lockSpawnCredentialRows(tx, accountId, null);
-  } else {
-    await tx.execute(sql`SELECT id FROM account_integrations WHERE account_id=${accountId}
+  await tx.execute(sql`SELECT id FROM account_integrations WHERE account_id=${accountId}
  AND provider IN ('github_app','gitlab_bot','git_pat') ORDER BY id FOR UPDATE NOWAIT`);
-    await tx.execute(sql`SELECT g.project_id FROM account_integration_projects g JOIN account_integrations i ON i.id=g.account_integration_id
+  await tx.execute(sql`SELECT g.project_id FROM account_integration_projects g JOIN account_integrations i ON i.id=g.account_integration_id
  WHERE i.account_id=${accountId} AND i.provider IN ('github_app','gitlab_bot','git_pat') FOR SHARE OF g NOWAIT`);
-    await lockCredentialRows(tx, accountId);
-  }
+  await lockCredentialRows(tx, accountId);
   const held = coverageLocks.get(tx) ?? new Set<string>();
   held.add(accountId);
   coverageLocks.set(tx, held);

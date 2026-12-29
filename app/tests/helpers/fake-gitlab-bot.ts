@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import type { GitlabBotMembership } from "@/server/db/json-types";
 import { accountIntegrationProjects, accountIntegrations } from "@/server/db/schema";
@@ -134,6 +135,15 @@ export function sealBotToken(
   token = "glpat-bot-token",
 ) {
   return sealTestSecret(db, accountId, token, gitTokenBinding(`https://${host}`));
+}
+
+/** Record that the current token of the bot can push, as a refresh of its coverage does. */
+export async function proveBotWriteAccess(db: AppDbOrTx, botId: string): Promise<void> {
+  await db.execute(sql`update account_integrations i
+    set config = i.config || jsonb_build_object('writeEvidence', jsonb_build_object(
+      'canPush', true, 'secretId', s.id,
+      'updatedAt', to_char(s.updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')))
+    from secrets s where i.id = ${botId} and s.scope_id = i.id`);
 }
 
 /** Inserts a stored bot row and its sealed token, as `accountGitlabBot.create` writes them. */

@@ -15,6 +15,7 @@ import { GitProviderError, GitProviderRateLimitedError } from "@/server/git/erro
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import { ProviderDispatchLeaseExpired } from "@/server/db/provider-dispatch-contract";
 import type { AppDb } from "@/server/db/client";
+import { LOCK_TIMEOUT_CONTENTION_RETRY, withDbRetry } from "@/server/db/retry";
 import type { PullRequestOperationEvidence } from "@/server/db/json-types";
 import { forgeSelfOperations, tasks, taskStates } from "@/server/db/schema";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -319,8 +320,9 @@ export async function pinnedEvidence(
   return { kind: "create", operation };
 }
 
-/** Direct CREATE acknowledgments survive lost publication ownership. Recovery
- * without an ACK must prove the live reader before binding the original row. */
+/** Direct CREATE acknowledgments survive lost publication ownership and a busy
+ * lock. Recovery without an ACK must prove the live reader before binding the
+ * original row. */
 export async function settlePinnedRequest(
   db: AppDb,
   f: PinnedFence,
@@ -330,23 +332,28 @@ export async function settlePinnedRequest(
 ) {
   const request = prRequestIdentity(pr, f.repository.forgeRepoId);
   if (!request?.id || !operation.prEvidence) throw new Error("Missing request evidence");
-  await db.transaction(async (tx) => {
-    if (recovery) {
-      const live = await lockPinnedPublication(tx, f);
-      if (live.mode === "skip_goal_owner" || live.mode === "defer_goal_owner")
-        throw new PinnedGoalOwnerRefusal(live.mode);
-      if (live.mode === "cleanup") return;
-    } else if (!(await lockPrTask(tx, f.owner.taskId))) throw new Error("Publication task missing");
-    await settleJournalProof(tx, f, operation.id, pr);
-    if (!recovery) {
-      const locked = await lockPrTask(tx, f.owner.taskId);
-      const [current] = await tx
-        .select()
-        .from(forgeSelfOperations)
-        .where(eq(forgeSelfOperations.id, operation.id));
-      if (locked && current) await armLatePrCleanup(tx, locked, current);
-    }
-  });
+  await withDbRetry(
+    () =>
+      db.transaction(async (tx) => {
+        if (recovery) {
+          const live = await lockPinnedPublication(tx, f);
+          if (live.mode === "skip_goal_owner" || live.mode === "defer_goal_owner")
+            throw new PinnedGoalOwnerRefusal(live.mode);
+          if (live.mode === "cleanup") return;
+        } else if (!(await lockPrTask(tx, f.owner.taskId)))
+          throw new Error("Publication task missing");
+        await settleJournalProof(tx, f, operation.id, pr);
+        if (!recovery) {
+          const locked = await lockPrTask(tx, f.owner.taskId);
+          const [current] = await tx
+            .select()
+            .from(forgeSelfOperations)
+            .where(eq(forgeSelfOperations.id, operation.id));
+          if (locked && current) await armLatePrCleanup(tx, locked, current);
+        }
+      }),
+    { extraRetryableCodes: new Set(["55P03"]), ...LOCK_TIMEOUT_CONTENTION_RETRY },
+  );
 }
 
 /** Also used by terminal owners inside their receipt or cleanup transaction. */
