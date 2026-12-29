@@ -51,7 +51,6 @@ import {
   FOREIGN_OWNER_ID,
   planState,
   projectTaskStateToCard,
-  TRANSITION_ULID,
 } from "./fixtures/state";
 
 function dtoFrom(state: TaskState, actions: AvailableAction[] = []): TaskStateDto {

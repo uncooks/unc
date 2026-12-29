@@ -74,12 +74,11 @@ describe("task-state gallery catalog", () => {
 
   it("rejects entity-local contradictions", () => {
     const closed = caseById("closed_success").state;
-    expect(taskStateSchema.safeParse({ ...closed, activity: ["working"] }).error?.issues).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          message: expect.stringContaining("closed_forbids_live_activity"),
-        }),
-      ]),
-    );
+    const result = taskStateSchema.safeParse({ ...closed, activity: ["working"] });
+    expect(
+      result.error?.issues.some((issue) =>
+        issue.message.startsWith("closed_forbids_live_activity:"),
+      ),
+    ).toBe(true);
   });
 });
