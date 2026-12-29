@@ -10,6 +10,7 @@ import {
   lockLiveProjects,
   bindClaim,
   settleResponse,
+  withForgeOwnerCheck,
   RetiredOwner,
 } from "@/server/git/forge-recovery";
 import { randomUUID } from "node:crypto";
@@ -470,8 +471,8 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
   let committed = false;
   let responded = false;
   try {
-    const { owner, row } = await machineTransaction(db, (tx) =>
-      assertRequest(tx, undefined, fence),
+    const { owner, row } = await withForgeOwnerCheck((phase) =>
+      machineTransaction(db, (tx) => assertRequest(tx, undefined, fence, phase)),
     );
     const provider = await pinnedCiProvider(
       db,
