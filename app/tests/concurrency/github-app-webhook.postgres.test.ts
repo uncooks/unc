@@ -1,4 +1,5 @@
 import { claimTestWebhookDelivery } from "../helpers/webhook-delivery-claim";
+import { provisionTestAccountKeysForPostgres } from "../helpers/secrets";
 import type { RemoteHookConsumer } from "@/server/git/remote-hook-contracts";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
@@ -594,6 +595,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     );
     it("keeps an in-flight refused mint separate from the new credential epoch", async () => {
       const integrationId = await seedTargetFence();
+      await provisionTestAccountKeysForPostgres(keeper, "gh-account");
       const { getForgeTokenMinter } = await import("@/server/git/forge-token-minter");
       vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockImplementation(
         github.minter.mintInstallationToken.bind(github.minter),
@@ -635,9 +637,12 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         const fresh = issueAppCredential(second.db, await freeze("b-target"), "readCommitChecks");
         await Promise.race([join.wait, fresh]);
         resume.release();
-        expect((await Promise.allSettled([old, fresh])).map((r) => r.status)).toEqual([
-          "rejected",
-          "fulfilled",
+        await Promise.all([
+          expect(old).rejects.toBeInstanceOf(CoverageChangedError),
+          expect(fresh).resolves.toMatchObject({
+            authScheme: "github_token",
+            principal: "github_app",
+          }),
         ]);
         expect(probes).toBe(2);
         expect(await snapshot()).toEqual(state);
