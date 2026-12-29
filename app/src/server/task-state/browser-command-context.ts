@@ -27,19 +27,6 @@ export function browserCommandMetadata(commandId: string): BrowserCommandMetadat
     : undefined;
 }
 
-export function recordBrowserCommandVersion(taskId: string, version: number): void {
-  const command = browserCommandContext.getStore();
-  if (command?.taskId === taskId) {
-    command.lastVersion = version;
-    command.lastVersionRef = undefined;
-    if (command.admissionRecorded && !command.versionAfterAdmission) {
-      command.committedVersion = version;
-      command.committedVersionRef = undefined;
-      command.versionAfterAdmission = true;
-    }
-  }
-}
-
 export function recordBrowserCommandAdmission(metadata: BrowserCommandMetadata | undefined): void {
   const command = browserCommandContext.getStore();
   if (

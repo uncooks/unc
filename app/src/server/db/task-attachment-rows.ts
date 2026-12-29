@@ -47,38 +47,6 @@ export function asDocumentTaskAttachment(row: TaskAttachmentRow) {
 
 export type DocumentTaskAttachmentRow = ReturnType<typeof asDocumentTaskAttachment>;
 
-/** Narrow identity and revision attachments without conflating citations with local usage. */
-export function asWireframeTaskAttachment(row: TaskAttachmentRow) {
-  if (
-    row.wireframeId === null ||
-    row.wireframeRole === null ||
-    (row.kind !== "wireframe" && row.kind !== "wireframeRevision")
-  ) {
-    throw new Error("Expected a complete wireframe attachment row");
-  }
-  if (row.kind === "wireframeRevision") {
-    if (row.wireframeRevisionId === null || row.wireframeRole !== "citation")
-      throw new Error("Expected an exact wireframe revision citation");
-    return {
-      ...row,
-      kind: row.kind,
-      wireframeId: row.wireframeId,
-      wireframeRevisionId: row.wireframeRevisionId,
-      wireframeRole: row.wireframeRole,
-    };
-  }
-  if (row.wireframeRevisionId !== null) throw new Error("Expected a wireframe identity attachment");
-  return {
-    ...row,
-    kind: row.kind,
-    wireframeId: row.wireframeId,
-    wireframeRevisionId: row.wireframeRevisionId,
-    wireframeRole: row.wireframeRole,
-  };
-}
-
-export type WireframeTaskAttachmentRow = ReturnType<typeof asWireframeTaskAttachment>;
-
 /** Document read, sync, and consumption authority excludes generic citations and migration staging. */
 export function activeDocumentTaskAttachmentSql(table: AttachmentPredicateColumns) {
   return sql`${taskAttachmentConflictWhereSql(table, "document")} AND NOT ${table.originPending}`;

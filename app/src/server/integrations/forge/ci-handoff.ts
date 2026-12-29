@@ -85,51 +85,6 @@ async function linkedTaskIds(
   return linked.rows.map((r) => r.task_id);
 }
 
-export function ciHandoffTaskIdsForHeadsQuery(db: AppDbOrTx, headIds: readonly string[]) {
-  // Select the affected PRs by repo/head before joining owners; otherwise
-  // PostgreSQL can enumerate tasks and walk their latest-PR index.
-  const owners = sql`(
-    SELECT head_pr.task_id
-    FROM (
-      SELECT ${artifacts.taskId}
-      FROM ${artifacts}
-      WHERE ${artifacts.type} = 'pr'
-        AND ${artifacts.refData}->'repository'->>'provider' = ${forgeCiHeadStates.provider}::text
-        AND ${artifactCiHostSql(sql`artifacts`)} = ${forgeCiHeadStates.host}
-        AND ${artifacts.refData}->'repository'->>'forgeRepoId' = ${forgeCiHeadStates.forgeRepoId}
-        AND lower(${artifacts.refData}->>'headSha') = lower(${forgeCiHeadStates.headSha})
-      OFFSET 0
-    ) head_pr
-    JOIN LATERAL (
-      SELECT 1 FROM ${tasks}
-      WHERE ${tasks.id} = head_pr.task_id
-        AND (SELECT ${projects.accountId} FROM ${projects}
-          WHERE ${projects.id} = ${tasks.projectId} LIMIT 1) = ${forgeCiHeadStates.accountId}
-        AND EXISTS (SELECT 1 FROM ${taskStates} WHERE ${taskStates.taskId} = ${tasks.id}
-          AND ${taskStates.phase} <> 'closed' OFFSET 0)
-      OFFSET 0
-    ) live_owner ON true
-    OFFSET 0
-  ) ci_owner`;
-  const taskId = sql<string>`ci_owner.task_id`;
-  return db
-    .selectDistinct({ taskId })
-    .from(forgeCiHeadStates)
-    .crossJoinLateral(owners)
-    .where(inArray(forgeCiHeadStates.id, [...headIds]))
-    .orderBy(asc(taskId));
-}
-
-/** {@link ciHandoffTaskIds} for many heads by id, in one statement; sorted and distinct. */
-export async function ciHandoffTaskIdsForHeads(
-  db: AppDbOrTx,
-  headIds: readonly string[],
-): Promise<string[]> {
-  if (headIds.length === 0) return [];
-  const rows = await ciHandoffTaskIdsForHeadsQuery(db, headIds);
-  return rows.map((row) => row.taskId);
-}
-
 /** Tasks whose handoff reads the head that admitted this delivery. */
 export async function ciHandoffTaskIdsForDelivery(
   db: AppDbOrTx,

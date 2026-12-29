@@ -45,10 +45,6 @@ function parseEnvelope(envelope: string): { kid: string; bytes: Buffer } {
   return { kid, bytes };
 }
 
-export function appSecretKid(envelope: string): string {
-  return parseEnvelope(envelope).kid;
-}
-
 export function encryptAppSecret(ref: AppSecretRef, plaintext: string): string {
   return withAppSecretsKeyring((keys) => {
     const key = activeAppSecretKey(keys);

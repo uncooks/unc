@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use tokio::sync::{broadcast, watch};
 
 use unc_runtime::adapter::{
-    Adapter, AdapterCapabilities, ComposerGeometry, ComposerState, InterruptMethod, PromptPattern,
-    ScreenParser, StopMethod,
+    Adapter, AdapterCapabilities, ComposerGeometry, ComposerState, InterruptMethod, ScreenParser,
+    StopMethod,
 };
 use unc_runtime::engine::agent_supervisor::{run_supervisor, SupervisorMsg};
 use unc_runtime::engine::RuntimeEngine;
@@ -78,14 +78,6 @@ impl ScreenParser for WinchScreenParser {
     fn composer_state(&self, _screen: &vt100::Screen) -> ComposerState {
         ComposerState::Text(String::new(), ComposerGeometry::unmeasured())
     }
-
-    fn clean_content_lines(&self, content: &str) -> Vec<String> {
-        content
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect()
-    }
 }
 
 struct WinchAdapter;
@@ -115,11 +107,6 @@ impl Adapter for WinchAdapter {
             "/bin/bash".to_string(),
             vec!["-c".to_string(), WINCH_SCRIPT.to_string()],
         )
-    }
-    fn prompt_patterns(&self) -> Vec<PromptPattern> {
-        vec![PromptPattern {
-            line_substring: "ready>".to_string(),
-        }]
     }
     fn format_input(&self, text: &str) -> String {
         format!("{text}\n")
@@ -157,9 +144,16 @@ async fn spawn_winch_supervisor() -> (
     };
     let scratch = tempfile::TempDir::new().unwrap();
     let (program, args) = adapter.build_command(&spawn_cfg, scratch.path(), None);
-    let (session, output_rx) = PtySession::spawn(&program, &args, Some(dir.path()), &[])
-        .await
-        .unwrap();
+    let (session, output_rx) = PtySession::spawn_recorded(
+        &program,
+        &args,
+        Some(dir.path()),
+        &[],
+        None,
+        &unc_runtime::sandbox::Restriction::None,
+    )
+    .await
+    .unwrap();
 
     let initial_record = AgentRecord {
         id: agent_id.clone(),

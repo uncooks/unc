@@ -19,7 +19,8 @@ import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { WebSocket } from "ws";
 import type { AppDb } from "@/server/db/client";
-import { parseUserSignalJson, type UserSignal } from "@/lib/user-event-wire";
+import { type UserSignal } from "@/lib/user-event-wire";
+import { parseUserSignalJson } from "../helpers/user-signals";
 import { setUserSignalFanoutAdmissionForTests } from "@/server/ui/membership-authority";
 import {
   registerUserSubscriber as registerUserSubscriberWithIdentity,

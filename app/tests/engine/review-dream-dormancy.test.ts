@@ -1,6 +1,6 @@
 import { armDreamWakeInTransaction, recoverDreamWake } from "@/server/engine/dream-wake";
 import { updateTaskPolicy } from "../helpers/fixtures";
-import { drainTaskQuiescenceJobs } from "@/server/engine/task-quiescence-job";
+import { runQuiescenceForTask } from "../helpers/quiescence-job";
 import { getDb } from "@/server/db/client";
 import { and, eq, isNull } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -953,7 +953,7 @@ describe("review dream and live Result rounds", () => {
       expect(await dreamStarts(db, fixture.taskId)).toHaveLength(0);
 
       for (const work of store) await work.run(db);
-      expect(await drainTaskQuiescenceJobs(db, { taskId: fixture.taskId })).toMatchObject({
+      expect(await runQuiescenceForTask(db, { taskId: fixture.taskId })).toMatchObject({
         claimed: 1,
         failed: 0,
       });
@@ -1036,7 +1036,7 @@ describe("review dream and live Result rounds", () => {
       // The goalie gets the notice; the child coordinator's durable job starts
       // its dream without requiring an input turn on the child.
       expect(await reviewInputs(db, fixture.taskId)).toHaveLength(0);
-      expect(await drainTaskQuiescenceJobs(db, { taskId: fixture.taskId })).toMatchObject({
+      expect(await runQuiescenceForTask(db, { taskId: fixture.taskId })).toMatchObject({
         claimed: 1,
         failed: 0,
       });
@@ -1145,7 +1145,7 @@ describe("AgentExited quiescence demand", () => {
       expect(await dreamStarts(db, fixture.taskId)).toHaveLength(0);
       expect(await quiescenceDueAt(db, fixture.taskId)).toBeInstanceOf(Date);
 
-      expect(await drainTaskQuiescenceJobs(db, { taskId: fixture.taskId })).toMatchObject({
+      expect(await runQuiescenceForTask(db, { taskId: fixture.taskId })).toMatchObject({
         claimed: 1,
         failed: 0,
       });
@@ -1172,7 +1172,7 @@ describe("AgentExited quiescence demand", () => {
       expect(await quiescenceDueAt(db, fixture.taskId)).toBeInstanceOf(Date);
 
       // The scheduler wins the race: the receipt's demand completes first.
-      expect(await drainTaskQuiescenceJobs(db, { taskId: fixture.taskId })).toMatchObject({
+      expect(await runQuiescenceForTask(db, { taskId: fixture.taskId })).toMatchObject({
         claimed: 1,
         failed: 0,
       });
@@ -1185,7 +1185,7 @@ describe("AgentExited quiescence demand", () => {
         .where(eq(taskEffects.id, exitRepair?.id ?? "missing-exit-repair"));
       expect(settled?.state).toBe("succeeded");
       expect(await quiescenceDueAt(db, fixture.taskId)).toBeInstanceOf(Date);
-      expect(await drainTaskQuiescenceJobs(db, { taskId: fixture.taskId })).toMatchObject({
+      expect(await runQuiescenceForTask(db, { taskId: fixture.taskId })).toMatchObject({
         claimed: 1,
         failed: 0,
       });
@@ -1267,7 +1267,7 @@ describe("deferred solo Result round", () => {
       await agentState(fixture, "working");
       await seedCoordinatorMemory(db, fixture, "Dream-curated fact");
       await agentState(fixture, "idle");
-      expect(await drainTaskQuiescenceJobs(db, { taskId: fixture.taskId })).toMatchObject({
+      expect(await runQuiescenceForTask(db, { taskId: fixture.taskId })).toMatchObject({
         failed: 0,
       });
       const passes = await resultPasses(db, fixture.attemptId);
@@ -1300,7 +1300,7 @@ describe("deferred solo Result round", () => {
         permitSocketAuthorityFallback: true,
       });
       await agentState(fixture, "working");
-      await drainTaskQuiescenceJobs(db, { taskId: fixture.taskId });
+      await runQuiescenceForTask(db, { taskId: fixture.taskId });
       const [drained] = await db.select().from(tasks).where(eq(tasks.id, fixture.taskId));
       expect(drained?.quiescenceDueAt).toBeNull();
 
@@ -1315,7 +1315,7 @@ describe("deferred solo Result round", () => {
       const [armed] = await db.select().from(tasks).where(eq(tasks.id, fixture.taskId));
       expect(armed?.quiescenceDueAt).toBeInstanceOf(Date);
 
-      expect(await drainTaskQuiescenceJobs(db, { taskId: fixture.taskId })).toMatchObject({
+      expect(await runQuiescenceForTask(db, { taskId: fixture.taskId })).toMatchObject({
         claimed: 1,
         failed: 0,
       });

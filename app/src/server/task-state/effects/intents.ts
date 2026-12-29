@@ -53,7 +53,6 @@ import {
   cloneInertInput,
   MAX_EFFECT_INTENTS,
   type InertInputValue,
-  type RuntimeInputValue,
 } from "@/server/task-state/inert-input";
 
 export const goalAnswerPropagationPayloadSchema = z
@@ -1125,14 +1124,6 @@ export function decodeTaskEffectIntentsFromInert(
       ...(validated.runtimeOwner === null ? {} : { runtimeOwner: validated.runtimeOwner }),
     } as TaskEffectIntent;
   });
-}
-
-/** Strictly decode effect data before a transition performs any database work. */
-export function decodeTaskEffectIntents(value: RuntimeInputValue): readonly TaskEffectIntent[] {
-  const inert = cloneInertInput(value, "effects");
-  const decoded = decodeTaskEffectIntentsFromInert(inert);
-  assertExactJsonBytes(decoded, "effects");
-  return decoded;
 }
 
 /** Revalidate a kernel-preallocated intent without accepting caller-supplied ids at decode. */

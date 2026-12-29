@@ -193,15 +193,6 @@ export function readManifestState(
   return valid ? { public: decoded.data.public } : null;
 }
 
-/** True only for an untampered, unexpired state minted for this user and session. */
-export function verifyManifestState(
-  state: string,
-  binding: ManifestStateBinding,
-  options: { nowMs?: number; secret?: string } = {},
-): boolean {
-  return readManifestState(state, binding, options) !== null;
-}
-
 /* ——— Code conversion ——— */
 
 const conversionSchema = z.object({

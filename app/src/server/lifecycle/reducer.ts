@@ -1256,26 +1256,12 @@ const AGENT_PROJECTION_FIELDS = Object.keys(
   AGENT_PROJECTION_FIELD_COMPARATORS,
 ) as AgentLifecycleProjectionField[];
 
-/**
- * Which projection fields differ. `agentLifecycleProjectionsEqual` is defined in
- * terms of this so the "did anything move" answer and the "what moved" answer
- * cannot drift apart: the publication decision reads the field list, the row
- * write and `verifyAgentLifecycleProjection` read the boolean.
- */
+/** Which projection fields changed, for exact publication and row updates. */
 export function changedAgentProjectionFields(
   left: AgentLifecycleProjection,
   right: AgentLifecycleProjection,
 ): AgentLifecycleProjectionField[] {
   return AGENT_PROJECTION_FIELDS.filter(
     (field) => !AGENT_PROJECTION_FIELD_COMPARATORS[field](left, right),
-  );
-}
-
-export function agentLifecycleProjectionsEqual(
-  left: AgentLifecycleProjection,
-  right: AgentLifecycleProjection,
-): boolean {
-  return AGENT_PROJECTION_FIELDS.every((field) =>
-    AGENT_PROJECTION_FIELD_COMPARATORS[field](left, right),
   );
 }

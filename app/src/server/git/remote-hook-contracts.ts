@@ -79,7 +79,6 @@ export const remoteHookCleanupFenceSchema = z.strictObject({
   deletionClaim: z.union([z.uuid(), z.ulid()]).optional(),
   credentialWitness: remoteHookCredentialWitnessSchema,
 });
-export type RemoteHookCleanupFence = z.infer<typeof remoteHookCleanupFenceSchema>;
 
 export const remoteHookDispatchFenceSchema = z.discriminatedUnion("kind", [
   remoteHookRegistrationFenceSchema,

@@ -10,7 +10,7 @@ use super::claude_reset_parse;
 use super::error_classify;
 use super::{
     Adapter, AdapterCapabilities, ComposerGeometry, ComposerState, DialogHandler, InterruptMethod,
-    PromptPattern, ScreenParser, SessionTailer, StopMethod,
+    ScreenParser, SessionTailer, StopMethod,
 };
 use crate::types::{
     write_owned_atomic, AdapterError, AgentError, AgentErrorKind, FeedbackOption, FeedbackRequest,
@@ -608,8 +608,6 @@ impl Adapter for ClaudeAdapter {
 
     fn capabilities(&self) -> AdapterCapabilities {
         AdapterCapabilities {
-            supports_context_length: false,
-            supports_messages: false,
             supports_guardrails: true,
         }
     }
@@ -981,14 +979,6 @@ impl Adapter for ClaudeAdapter {
         env
     }
 
-    fn prompt_patterns(&self) -> Vec<PromptPattern> {
-        // Validated against real Claude CLI v2.1.87 terminal recordings.
-        // The idle prompt renders as: ❯  (U+276F HEAVY RIGHT-POINTING ANGLE QUOTATION MARK)
-        vec![PromptPattern {
-            line_substring: "❯".to_string(),
-        }]
-    }
-
     fn interrupt_method(&self) -> InterruptMethod {
         // ESC-only interrupt: the control plane sends the next user message via
         // SendInput *before* calling InterruptAgent. `format_input` appends `\r`
@@ -1027,14 +1017,6 @@ impl Adapter for ClaudeAdapter {
         // input and may trigger other TUI behavior. The supervisor re-checks the
         // composer after this and repeats (capped) until it is empty.
         Some(&[0x15])
-    }
-
-    fn response_marker(&self) -> Option<String> {
-        // Claude's TUI prefixes assistant responses with a filled-circle
-        // glyph (`⏺` or `●`, depending on CLI version). We only return the
-        // newer `●` here for documentation; the real detector code uses the
-        // broader `RESPONSE_MARKER_CHARS` set.
-        Some("●".to_string())
     }
 
     fn format_input(&self, text: &str) -> String {
@@ -3904,27 +3886,6 @@ impl ScreenParser for ClaudeScreenParser {
         } else {
             ComposerState::Text(text, composer_geometry(screen, &rows, lower))
         }
-    }
-
-    fn clean_content_lines(&self, content: &str) -> Vec<String> {
-        let mut clean = Vec::new();
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if Self::starts_with_prompt(trimmed) {
-                break;
-            }
-            if Self::is_spinner_noise(trimmed)
-                || Self::is_separator(trimmed)
-                || trimmed.starts_with('⎿')
-            {
-                continue;
-            }
-            clean.push(trimmed.to_string());
-        }
-        clean
     }
 }
 

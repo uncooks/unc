@@ -2,8 +2,6 @@ use std::sync::Arc;
 
 use crate::adapter::AdapterCatalog;
 
-pub use crate::adapter::AdapterInfo;
-
 /// Configuration for the WebSocket client that connects to the control plane.
 #[derive(Debug, Clone)]
 pub struct WsClientConfig {
@@ -13,7 +11,6 @@ pub struct WsClientConfig {
     pub runtime_id: String,
     /// Pre-shared API key for authentication.
     pub api_key: crate::kbs::SecretString,
-    pub attestation_mode: crate::kbs::attester::AttestationMode,
     pub kbs_url: Option<url::Url>,
     /// Runtime version string.
     pub version: String,

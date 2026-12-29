@@ -4,9 +4,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
 import { getTaskSliceFreshness, taskDetailQueryKey } from "@/lib/task-slice-freshness";
-import { clearAllClientCache, readTaskEvents, readTaskSliceVersions } from "@/lib/client-db/db";
+import {
+  clearAllClientCache,
+  openJournalSnapshot,
+  readTaskSliceVersions,
+} from "@/lib/client-db/db";
 import { startClientCacheWriter, type ClientCacheWriter } from "@/lib/client-cache/writer";
-import { resetClientCacheGeneration } from "@/lib/client-cache/generation";
+import { clientCacheGeneration, resetClientCacheGeneration } from "@/lib/client-cache/generation";
 import type { TaskDetailQueryPath } from "@/lib/client-cache/policy";
 import {
   TaskWarmupController,
@@ -160,6 +164,25 @@ async function slicePaths(taskId: string): Promise<string[]> {
   return [...(await readTaskSliceVersions(taskId)).keys()].sort();
 }
 
+async function journalSnapshot(taskId: string, verbosity: "verbose" | "concise" = "concise") {
+  const meta = await taskMeta(taskId);
+  expect(meta?.verbosity).toBe(verbosity);
+  return openJournalSnapshot(taskId, verbosity, {
+    visit: false,
+    generation: clientCacheGeneration(),
+  });
+}
+
+async function persistedJournalRowCount(taskId: string) {
+  const db = new Dexie("unc-client-cache");
+  await db.open();
+  try {
+    return await db.table("taskEvents").where("taskId").equals(taskId).count();
+  } finally {
+    db.close();
+  }
+}
+
 async function taskMeta(taskId: string) {
   const db = new Dexie("unc-client-cache");
   await db.open();
@@ -204,7 +227,7 @@ describe("TaskWarmupController", () => {
     const expected = taskPageDetailPaths(false).sort();
     await waitFor(async () => {
       expect(await slicePaths("b")).toEqual(expected);
-      expect(await readTaskEvents("b")).toHaveLength(1);
+      expect((await journalSnapshot("b"))?.rows).toHaveLength(1);
     });
     expect(await slicePaths("a")).toEqual([]);
     expect(await slicePaths("mgr")).toEqual([]);
@@ -246,7 +269,7 @@ describe("TaskWarmupController", () => {
 
     client.setQueryData(listKey, [entity("b")]);
     await waitFor(async () => {
-      expect(await readTaskEvents("b")).toHaveLength(1);
+      expect((await journalSnapshot("b"))?.rows).toHaveLength(1);
     });
     expect(await slicePaths("b")).toEqual(taskPageDetailPaths(false).sort());
   });
@@ -298,12 +321,12 @@ describe("TaskWarmupController", () => {
     await waitFor(() => {
       expect(fetchEvents).toHaveBeenCalled();
     });
-    expect(await readTaskEvents("b")).toEqual([]);
+    expect(await persistedJournalRowCount("b")).toBe(0);
 
     // Recovery needs no new card revision: the retry timer schedules a pass.
     failing = false;
     await waitFor(async () => {
-      expect(await readTaskEvents("b")).toHaveLength(1);
+      expect((await journalSnapshot("b"))?.rows).toHaveLength(1);
     });
   });
 
@@ -317,7 +340,7 @@ describe("TaskWarmupController", () => {
     client.setQueryData(listKey, [entity("b")]);
     controller.start();
     await waitFor(async () => {
-      expect(await readTaskEvents("b")).toHaveLength(1);
+      expect((await journalSnapshot("b"))?.rows).toHaveLength(1);
     });
     expect(await slicePaths("b")).not.toContain("task.todoSlice");
 
@@ -373,14 +396,14 @@ describe("TaskWarmupController", () => {
     controller.start();
     await waitFor(async () => {
       expect(await taskMeta("b")).toMatchObject({ verbosity: "concise" });
-      expect(await readTaskEvents("b")).toHaveLength(1);
+      expect((await journalSnapshot("b"))?.rows).toHaveLength(1);
     });
     expect(fetchEvents).toHaveBeenCalledTimes(WARMUP_MAX_ATTEMPTS);
 
     controller.setVerbosity("verbose");
     await waitFor(async () => {
       expect(await taskMeta("b")).toMatchObject({ verbosity: "verbose" });
-      expect(await readTaskEvents("b")).toHaveLength(1);
+      expect((await journalSnapshot("b", "verbose"))?.rows).toHaveLength(1);
     });
     expect(fetchEvents.mock.calls.filter(([url]) => url.includes("verbose=1"))).toHaveLength(2);
   });
@@ -401,12 +424,12 @@ describe("TaskWarmupController", () => {
     await waitFor(() => {
       expect(fetchEvents).toHaveBeenCalledTimes(WARMUP_MAX_ATTEMPTS);
     });
-    expect(await readTaskEvents("b")).toEqual([]);
+    expect(await persistedJournalRowCount("b")).toBe(0);
 
     controller.setVerbosity("verbose");
     await waitFor(async () => {
       expect(await taskMeta("b")).toMatchObject({ verbosity: "verbose" });
-      expect(await readTaskEvents("b")).toHaveLength(1);
+      expect((await journalSnapshot("b", "verbose"))?.rows).toHaveLength(1);
     });
   });
 
@@ -450,8 +473,8 @@ describe("TaskWarmupController", () => {
       }
       expect(await taskMeta("b")).toMatchObject({ verbosity: "verbose" });
       expect(await taskMeta("c")).toMatchObject({ verbosity: "verbose" });
-      expect(await readTaskEvents("b")).toHaveLength(1);
-      expect(await readTaskEvents("c")).toHaveLength(1);
+      expect((await journalSnapshot("b", "verbose"))?.rows).toHaveLength(1);
+      expect((await journalSnapshot("c", "verbose"))?.rows).toHaveLength(1);
     });
     expect(fetchEvents.mock.calls.some(([url]) => url.includes("verbose=0"))).toBe(true);
   });
@@ -471,7 +494,7 @@ describe("TaskWarmupController", () => {
     const { controller, fetchEvents } = warmup({ verbosity: "concise" });
     controller.start();
     await waitFor(async () => {
-      expect(await readTaskEvents("b")).toHaveLength(1);
+      expect((await journalSnapshot("b"))?.rows).toHaveLength(1);
     });
     expect(fetchEvents.mock.calls[0]?.[0]).toBe(
       "/api/task-events/b?verbose=0&boundFeedback=1&crossTaskKinds=1",
@@ -559,7 +582,7 @@ describe("TaskWarmupController", () => {
         { taskId: "b", cursor: cursorOf("b-e1") },
         { taskId: "empty", cursor: null },
       ]);
-      expect(await readTaskEvents("b")).toHaveLength(1);
+      expect((await journalSnapshot("b"))?.rows).toHaveLength(1);
     });
 
     it("fetches a stale journal with ?after= and skips the current one", async () => {
@@ -577,13 +600,13 @@ describe("TaskWarmupController", () => {
       });
       controller.start();
       await waitFor(async () => {
-        expect(await readTaskEvents("b")).toHaveLength(2);
+        expect((await journalSnapshot("b"))?.rows).toHaveLength(2);
       });
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(fetchEvents.mock.calls.map(([url]) => url)).toEqual([
         `/api/task-events/b?verbose=0&boundFeedback=1&crossTaskKinds=1&after=${cursorOf("b-e1")}`,
       ]);
-      expect(await readTaskEvents("c")).toHaveLength(1);
+      expect((await journalSnapshot("c"))?.rows).toHaveLength(1);
     });
 
     it("fetches every journal when the heads request has no answer", async () => {
@@ -612,7 +635,7 @@ describe("TaskWarmupController", () => {
       });
       rolledBack.controller.start();
       await waitFor(async () => {
-        expect(await readTaskEvents("rb")).toHaveLength(2);
+        expect((await journalSnapshot("rb"))?.rows).toHaveLength(2);
       });
       rolledBack.controller.stop();
       expect((await taskMeta("rb"))?.resumeAfter).toBe(cursorOf("rb-e1"));
@@ -629,7 +652,7 @@ describe("TaskWarmupController", () => {
       expect(upgraded.fetchEvents.mock.calls[0]?.[0]).toBe(
         `/api/task-events/rb?verbose=0&boundFeedback=1&crossTaskKinds=1&after=${cursorOf("rb-e1")}`,
       );
-      expect(await readTaskEvents("rb")).toHaveLength(3);
+      expect((await journalSnapshot("rb"))?.rows).toHaveLength(3);
     });
 
     it("keeps the resume cursor when a warm-up response carries no horizon", async () => {
@@ -639,7 +662,7 @@ describe("TaskWarmupController", () => {
       });
       controller.start();
       await waitFor(async () => {
-        expect(await readTaskEvents("nh")).toHaveLength(1);
+        expect((await journalSnapshot("nh"))?.rows).toHaveLength(1);
       });
       controller.stop();
       expect((await taskMeta("nh"))?.resumeAfter).toBeUndefined();
@@ -671,8 +694,8 @@ describe("TaskWarmupController", () => {
 
       controller.setVerbosity("verbose");
       await waitFor(async () => {
-        expect(await readTaskEvents("vb")).toHaveLength(1);
-        expect(await readTaskEvents("vc")).toHaveLength(1);
+        expect((await journalSnapshot("vb", "verbose"))?.rows).toHaveLength(1);
+        expect((await journalSnapshot("vc", "verbose"))?.rows).toHaveLength(1);
       });
       const verboseCall = checkJournalHeads.mock.calls.find(([v]) => v === "verbose");
       expect(verboseCall?.[1].map((c) => c.cursor)).toEqual([null, null]);
@@ -705,8 +728,8 @@ describe("TaskWarmupController", () => {
       controller.setVerbosity("verbose");
       release();
       await waitFor(async () => {
-        expect(await readTaskEvents("mb")).toHaveLength(1);
-        expect(await readTaskEvents("mc")).toHaveLength(1);
+        expect((await journalSnapshot("mb", "verbose"))?.rows).toHaveLength(1);
+        expect((await journalSnapshot("mc", "verbose"))?.rows).toHaveLength(1);
       });
       const verboseCalls = checkJournalHeads.mock.calls.filter(([v]) => v === "verbose");
       expect(verboseCalls).toHaveLength(1);

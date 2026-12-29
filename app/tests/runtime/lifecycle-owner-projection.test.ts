@@ -7,10 +7,8 @@ import {
   appendRuntimeAgentLifecycleWithMutations,
   prepareRuntimeLifecyclePublication,
 } from "@/server/runtime/signals/lifecycle";
-import {
-  appendAndProjectAgentLifecycle,
-  verifyAgentLifecycleProjection,
-} from "@/server/lifecycle/projector";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import { verifyAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import { committedTaskCard } from "@/server/engine/user-signals";
 import { collectPostcommitPublication } from "@/server/scheduler/dispatch-collection";

@@ -2,12 +2,7 @@ import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { assertFinalCardStatementScope } from "@/server/db/transaction-scope";
 import type { CardCursorIntent, CursorRef } from "./card-cursor-intents";
-export {
-  bindCardCursor,
-  registerTaskCardDelete,
-  registerCardFloor,
-  type CursorRef,
-} from "./card-cursor-intents";
+export { bindCardCursor, registerTaskCardDelete, type CursorRef } from "./card-cursor-intents";
 import {
   registerTaskCardUpsert as registerUpsertIntent,
   mergeCardCursorOptions,

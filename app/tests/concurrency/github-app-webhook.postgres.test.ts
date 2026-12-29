@@ -1,3 +1,5 @@
+import { claimTestWebhookDelivery } from "../helpers/webhook-delivery-claim";
+import { provisionTestAccountKeysForPostgres } from "../helpers/secrets";
 import type { RemoteHookConsumer } from "@/server/git/remote-hook-contracts";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
@@ -35,7 +37,6 @@ import {
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
 import { createGithubAppInstallationReconcileJob } from "@/server/scheduler/due-work-jobs";
 import {
-  claimWebhookDelivery,
   type IncomingWebhookDelivery,
   WEBHOOK_CLAIM_LEASE_MS,
 } from "@/server/git/webhook-deliveries";
@@ -207,6 +208,33 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       secretId: null,
       secretUpdatedAt: null,
     };
+  }
+
+  async function issueAppCredential(
+    database: AppDb,
+    frozen: ForgeFrozenAuthority,
+    operation: "readCommitChecks" | "branch_rules",
+  ) {
+    if (
+      frozen.config.via !== "installation" ||
+      frozen.lifecycleRevision === null ||
+      frozen.accessRevision === null
+    )
+      throw Error("Missing frozen installation authority");
+    const { githubAppCoverageSource } = await import("@/server/git/github-app/coverage-source");
+    return githubAppCoverageSource.issueCredential(
+      database,
+      {
+        kind: "github_app",
+        integrationId: frozen.config.integrationId,
+        forgeRepoId: frozen.repository.id,
+        specificity: 1,
+        labelParts: { kind: "github_app", account: "acme" },
+        lifecycleRevision: frozen.lifecycleRevision,
+        accessRevision: frozen.accessRevision,
+      },
+      { op: "provider_read", operation },
+    );
   }
 
   async function installationRow() {
@@ -495,12 +523,10 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       expect(github.requests).toHaveLength(count);
     });
     it.each(["current", "rebound", "removed"] as const)(
-      "fences a delayed operation probe at the %s installation",
+      "fences delayed credential issuance at the %s installation",
       async (mode) => {
         const { getForgeTokenMinter } = await import("@/server/git/forge-token-minter");
         const { GithubAppApiError } = await import("@/server/git/github-app/client");
-        const { probeGithubInstallationOperation } =
-          await import("@/server/git/github-app/coverage-source");
         await seedTargetFence();
         const original = await freeze("b-target");
         const entered = barrier(),
@@ -512,7 +538,8 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
             throw new GithubAppApiError("mint", 422);
           },
         );
-        const operation = probeGithubInstallationOperation(first.db, original, "readCommitChecks");
+        const operation = issueAppCredential(first.db, original, "readCommitChecks");
+        const settled = Promise.allSettled([operation]);
         await Promise.race([entered.wait, operation]);
         if (mode === "removed")
           await accountGithubAppRouter.createCaller(context(second.db)).remove(await selected());
@@ -520,6 +547,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         const before = await snapshot();
         release.release();
         await expect(operation).rejects.toThrow();
+        await settled;
         if (mode === "current") {
           expect(await snapshot()).not.toEqual(before);
           expect(await runReconcileJob(third)).toEqual(["42"]);
@@ -532,8 +560,6 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         await seedTargetFence();
         const { getForgeTokenMinter } = await import("@/server/git/forge-token-minter");
         const { GithubAppTokenRefusedError } = await import("@/server/git/errors");
-        const { probeGithubInstallationOperation } =
-          await import("@/server/git/github-app/coverage-source");
         const entered = barrier(),
           resume = barrier();
         const minter = getForgeTokenMinter();
@@ -550,11 +576,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
             ? new Response("{}", { status: 422 })
             : undefined,
         );
-        const operation = probeGithubInstallationOperation(
-          first.db,
-          await freeze("b-target"),
-          "branch_rules",
-        );
+        const operation = issueAppCredential(first.db, await freeze("b-target"), "branch_rules");
         try {
           await Promise.race([entered.wait, operation]);
           if (mode === "rebound") await bindSeed();
@@ -573,9 +595,8 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     );
     it("keeps an in-flight refused mint separate from the new credential epoch", async () => {
       const integrationId = await seedTargetFence();
+      await provisionTestAccountKeysForPostgres(keeper, "gh-account");
       const { getForgeTokenMinter } = await import("@/server/git/forge-token-minter");
-      const { probeGithubInstallationOperation: probe } =
-        await import("@/server/git/github-app/coverage-source");
       vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockImplementation(
         github.minter.mintInstallationToken.bind(github.minter),
       );
@@ -594,7 +615,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         }
         return undefined;
       });
-      const old = probe(first.db, await freeze("b-target"), "readCommitChecks");
+      const old = issueAppCredential(first.db, await freeze("b-target"), "readCommitChecks");
       try {
         await Promise.race([entered.wait, old]);
         await bindSeed();
@@ -613,12 +634,15 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
           join.release();
           return result;
         });
-        const fresh = probe(second.db, await freeze("b-target"), "readCommitChecks");
+        const fresh = issueAppCredential(second.db, await freeze("b-target"), "readCommitChecks");
         await Promise.race([join.wait, fresh]);
         resume.release();
-        expect((await Promise.allSettled([old, fresh])).map((r) => r.status)).toEqual([
-          "rejected",
-          "fulfilled",
+        await Promise.all([
+          expect(old).rejects.toBeInstanceOf(CoverageChangedError),
+          expect(fresh).resolves.toMatchObject({
+            authScheme: "github_token",
+            principal: "github_app",
+          }),
         ]);
         expect(probes).toBe(2);
         expect(await snapshot()).toEqual(state);
@@ -771,7 +795,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         const body = lifecycle("suspend");
         const send = (id: string) => deliver(second, body, { id, event: "installation" });
         for (const id of ["live", "stale"]) {
-          await claimWebhookDelivery(db(first), incoming(id, body.sha));
+          await claimTestWebhookDelivery(db(first), incoming(id, body.sha));
         }
         const proof = () =>
           keeper.query(
@@ -1345,7 +1369,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
   }
 
   async function inline(id: string, connection = db(first)) {
-    const claim = await claimWebhookDelivery(db(keeper), incoming(id, lifecycle("added").sha));
+    const claim = await claimTestWebhookDelivery(db(keeper), incoming(id, lifecycle("added").sha));
     if (claim.kind !== "claimed") throw new Error("expected a claim");
     return processInstallationDelivery(connection, {
       claim,
@@ -2041,9 +2065,9 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
   it("lets one of two concurrent claims win and reports a live lease as in_progress", async () => {
     const message = lifecycle("suspend");
     const gated = gateBeforeCommit(first);
-    const winner = claimWebhookDelivery(gated.db, incoming("race-1", message.sha));
+    const winner = claimTestWebhookDelivery(gated.db, incoming("race-1", message.sha));
     await gated.entered;
-    const loser = claimWebhookDelivery(db(second), incoming("race-1", message.sha));
+    const loser = claimTestWebhookDelivery(db(second), incoming("race-1", message.sha));
     await env.waitUntilBlocked(second);
     gated.release();
     expect((await winner).kind).toBe("claimed");
@@ -2210,12 +2234,12 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
 
   it("takes over expired and failed claims and fences the stale claimer", async () => {
     const message = lifecycle("suspend");
-    const stale = await claimWebhookDelivery(db(first), incoming("lease-1", message.sha));
+    const stale = await claimTestWebhookDelivery(db(first), incoming("lease-1", message.sha));
     if (stale.kind !== "claimed") throw new Error("expected a claim");
     await keeper.query(
       `UPDATE webhook_deliveries SET lease_until = now() - interval '1 second' WHERE delivery_id = 'lease-1'`,
     );
-    const takeover = await claimWebhookDelivery(db(second), incoming("lease-1", message.sha));
+    const takeover = await claimTestWebhookDelivery(db(second), incoming("lease-1", message.sha));
     expect(takeover).toMatchObject({ kind: "claimed", reason: "retry" });
     expect(await finishWithoutEffect(db(first), stale.receiptId, stale.claimToken)).toBe(
       "lost_claim",
@@ -2225,7 +2249,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       `UPDATE webhook_deliveries SET status = 'failed', claim_token = NULL, lease_until = NULL
        WHERE delivery_id = 'lease-1'`,
     );
-    const retry = await claimWebhookDelivery(db(third), incoming("lease-1", message.sha));
+    const retry = await claimTestWebhookDelivery(db(third), incoming("lease-1", message.sha));
     expect(retry).toMatchObject({ kind: "claimed", reason: "retry" });
     expect(await finishWithoutEffect(db(second), takeover.receiptId, takeover.claimToken)).toBe(
       "lost_claim",
@@ -2252,7 +2276,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     await bindSeed();
     github.installations.get(42)?.repos.push(C);
     const message = lifecycle("added", { repositories_added: [C] });
-    const claim = await claimWebhookDelivery(
+    const claim = await claimTestWebhookDelivery(
       db(keeper),
       incoming("lock-1", message.sha, "installation_repositories"),
     );
@@ -2448,7 +2472,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     await bindSeed();
     unregister.push(registerWebhookRedeliverer("installation", () => Promise.resolve(new Map())));
     for (const id of ["expired", "failed"])
-      await claimWebhookDelivery(keeper.db, incoming(id, lifecycle("x").sha, "push"));
+      await claimTestWebhookDelivery(keeper.db, incoming(id, lifecycle("x").sha, "push"));
     await keeper.query(`
       update webhook_deliveries set lease_until=now()-interval '1 second' where delivery_id='expired';
       update webhook_deliveries set status='failed',claim_token=null,lease_until=null,
@@ -2488,7 +2512,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         ),
       );
       const guid = "original";
-      await claimWebhookDelivery(keeper.db, incoming(guid, lifecycle("x").sha, "push"));
+      await claimTestWebhookDelivery(keeper.db, incoming(guid, lifecycle("x").sha, "push"));
       await keeper.query(
         "update webhook_deliveries set status='failed',claim_token=null,lease_until=null,next_attempt_at=now()-interval '1 second',retry_attempts=1,retry_first_failed_at=now()",
       );
@@ -2559,7 +2583,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         }),
       );
       const guid = "lease";
-      await claimWebhookDelivery(keeper.db, incoming(guid, lifecycle("x").sha, "push"));
+      await claimTestWebhookDelivery(keeper.db, incoming(guid, lifecycle("x").sha, "push"));
       await keeper.query(
         "update webhook_deliveries set status='failed',claim_token=null,lease_until=null,retry_attempts=1,retry_first_failed_at=now()",
       );
@@ -2635,7 +2659,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     const original = signed({ installation: { id: 42 } });
     for (const id of [42, 43]) {
       const guid = "takeover-" + id;
-      await claimWebhookDelivery(keeper.db, {
+      await claimTestWebhookDelivery(keeper.db, {
         ...incoming(guid, signed({ installation: { id } }).sha, "ping"),
         installationId: String(id),
       });
@@ -2685,7 +2709,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       }),
     );
     const message = lifecycle("suspend");
-    const claim = await claimWebhookDelivery(db(keeper), incoming("rec-1", message.sha));
+    const claim = await claimTestWebhookDelivery(db(keeper), incoming("rec-1", message.sha));
     if (claim.kind !== "claimed") throw new Error("expected a claim");
     await keeper.query(
       `UPDATE webhook_deliveries SET status = 'failed', claim_token = NULL, lease_until = NULL,
@@ -2725,7 +2749,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
        WHERE delivery_id = 'rec-1'`,
     );
     const claimGate = gateBeforeCommit(second);
-    const held = claimWebhookDelivery(claimGate.db, incoming("rec-1", message.sha));
+    const held = claimTestWebhookDelivery(claimGate.db, incoming("rec-1", message.sha));
     await claimGate.entered;
     expect(await claimWebhookRecoveries(db(third))).toEqual([]);
     claimGate.release();

@@ -1,6 +1,6 @@
 import { TaskEntityCache } from "@/lib/task-entity-cache";
 import { taskEntitySchema } from "@/lib/task-state/entity";
-import { parseUserSignalJson } from "@/lib/user-event-wire";
+import { parseUserSignalJson } from "../helpers/user-signals";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
 import { registerUiTaskSubscriber } from "@/server/ui/hub";
 import type { WebSocket } from "ws";

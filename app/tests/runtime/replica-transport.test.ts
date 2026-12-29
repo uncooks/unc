@@ -1398,8 +1398,8 @@ describe("transient runtime completions", () => {
 
 it("restores typed relay refusals from the native global router into the calling module", async () => {
   const { sendCommandWithAck } = await import("@/server/runtime/connection");
-  const { registerRuntimePolicyError, restoreRuntimeRelayError } =
-    await import("@/server/replica/runtime");
+  const { restoreRuntimeRelayError } = await import("@/server/replica/runtime");
+  const { registerRuntimePolicyError } = await import("@/server/replica/runtime-policy-errors");
   class NativeRefusal extends Error {}
   class CallerRefusal extends Error {}
   registerRuntimePolicyError("SharedPolicyRefusal", NativeRefusal.prototype);

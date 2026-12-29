@@ -2708,13 +2708,6 @@ async fn apply_native_wait_decisions(
             }
             interrupted
         }
-        InterruptMethod::ProcessSignal(_) => {
-            tracing::warn!(
-                agent = %agent_id,
-                "native wait interrupt skipped: signal-based interrupt would kill the turn owner"
-            );
-            false
-        }
     }
 }
 
@@ -4942,17 +4935,6 @@ async fn run_supervisor_with_git(
                                 }
                                 Ok(())
                             }
-                            InterruptMethod::ProcessSignal(sig) => {
-                                if let Some(pid) = session.child.id() {
-                                    nix::sys::signal::kill(
-                                        nix::unistd::Pid::from_raw(pid as i32),
-                                        sig,
-                                    ).map_err(|e| e.to_string())?;
-                                    Ok(())
-                                } else {
-                                    Err("agent process has no pid".into())
-                                }
-                            }
                             InterruptMethod::CustomBytes(bytes) => {
                                 // Write the adapter-supplied byte sequence directly.
                                 // For Claude this is a single ESC (0x1b): the control
@@ -5283,9 +5265,6 @@ async fn run_supervisor_with_git(
                                         sig,
                                     );
                                 }
-                            }
-                            StopMethod::QuitSequence(seq) => {
-                                let _ = session.write_all(seq.as_bytes()).await;
                             }
                         }
                         let _ = session.child.start_kill();
@@ -7081,7 +7060,7 @@ mod tests {
         h.detector.note_delivery_confirmed(Instant::now());
         h.tailer = Some(Box::new(AsyncSessionTailer::with_executor(
             Box::new(log),
-            BlockingExecutor::new(1).with_gate(gate.clone()),
+            BlockingExecutor::named("custom", 1).with_gate(gate.clone()),
         )));
         assert_eq!(super::definitive_tail_turn(&mut h.tailer), Some(true));
         let old = Instant::now() - StallPolicy::default().turn_quiet - Duration::from_secs(5);
@@ -7169,7 +7148,7 @@ mod tests {
         let gate = Arc::new(DelayGate::default());
         let mut tailer = AsyncSessionTailer::with_executor(
             Box::new(log),
-            BlockingExecutor::new(1).with_gate(gate.clone()),
+            BlockingExecutor::named("custom", 1).with_gate(gate.clone()),
         );
         tailer.request_poll();
         while gate.entered() == 0 {
@@ -7255,7 +7234,7 @@ mod tests {
             let gate = Arc::new(DelayGate::default());
             let mut tailer = AsyncSessionTailer::with_executor(
                 Box::new(log),
-                BlockingExecutor::new(1).with_gate(gate.clone()),
+                BlockingExecutor::named("custom", 1).with_gate(gate.clone()),
             );
             tailer.sync_identity(1, Some(1));
             tailer.request_poll();
@@ -7363,7 +7342,7 @@ mod tests {
         ];
         let mut tailer = AsyncSessionTailer::with_executor(
             Box::new(StubTailer(script)),
-            BlockingExecutor::new(1).with_gate(gate.clone()),
+            BlockingExecutor::named("custom", 1).with_gate(gate.clone()),
         );
         tailer.sync_identity(1, Some(1));
         tailer.request_poll();
@@ -7426,7 +7405,7 @@ mod tests {
         ];
         let mut tailer = AsyncSessionTailer::with_executor(
             Box::new(StubTailer(script)),
-            BlockingExecutor::new(1),
+            BlockingExecutor::named("custom", 1),
         );
         tailer.sync_identity(1, Some(1));
         tailer.request_poll();
@@ -9442,12 +9421,14 @@ mod tests {
     fn composer_ownership_survives_a_token_the_renderer_had_to_break() {
         const DELIVERED: &str = "[answer] from ab_1 (todo #11): Updated locally with sample/demo at 012345678. The worksheet log on demo contains `20000101000000_blue_book`, and `20000101000000_example_draft_template_collection/metadata.json` again refers to this log, so no verification exception appeared. I ran `demo xx:validate` after the update and it returned no sample updates; `demo check:worksheets` is ready.";
 
-        let mut detector = StateDetector::with_size(
-            48,
-            46,
-            crate::adapter::ClaudeAdapter.screen_parser(),
-            Duration::ZERO,
-        );
+        let mut detector = {
+            let mut detector = StateDetector::new(
+                crate::adapter::ClaudeAdapter.screen_parser(),
+                Duration::ZERO,
+            );
+            detector.resize(48, 46);
+            detector
+        };
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/claude_narrow_hard_wrap/0000.bin");
         detector.on_bytes(&std::fs::read(fixture).unwrap());
@@ -10835,8 +10816,7 @@ mod tests {
     async fn stop_with_session_tailer_publishes_terminal_under_saturated_git() {
         use super::{run_supervisor_with_git, GitExecution, SupervisorMsg};
         use crate::adapter::{
-            AdapterCapabilities, InterruptMethod, PromptPattern, ScreenParser, SessionTailer,
-            StopMethod,
+            AdapterCapabilities, InterruptMethod, ScreenParser, SessionTailer, StopMethod,
         };
         use crate::types::{McpConfig, Result, Signal, SpawnConfig};
         use std::path::Path;
@@ -10863,9 +10843,6 @@ mod tests {
                 session: Option<&str>,
             ) -> (String, Vec<String>) {
                 MockAdapter.build_command(config, dir, session)
-            }
-            fn prompt_patterns(&self) -> Vec<PromptPattern> {
-                MockAdapter.prompt_patterns()
             }
             fn format_input(&self, text: &str) -> String {
                 MockAdapter.format_input(text)
@@ -10913,10 +10890,16 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let adapter: Arc<dyn Adapter> = Arc::new(TailerAdapter);
         let (program, args) = adapter.build_command(&SpawnConfig::default(), root.path(), None);
-        let (session, output) =
-            crate::pty::PtySession::spawn(&program, &args, Some(root.path()), &[])
-                .await
-                .unwrap();
+        let (session, output) = crate::pty::PtySession::spawn_recorded(
+            &program,
+            &args,
+            Some(root.path()),
+            &[],
+            None,
+            &crate::sandbox::Restriction::None,
+        )
+        .await
+        .unwrap();
         let pid = session.child.id().unwrap();
         let claim = crate::mcp_proxy::McpProxyClaim::capture(
             Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
@@ -11016,7 +10999,7 @@ mod tests {
         use std::sync::Arc;
 
         const COUNT: usize = 4;
-        let executor = BlockingExecutor::new(COUNT);
+        let executor = BlockingExecutor::named("custom", COUNT);
         let root = tempfile::tempdir().unwrap();
         let sender = crate::engine::SignalSender::new(4096);
         let store = Arc::new(
@@ -11101,10 +11084,16 @@ mod tests {
             let adapter: Arc<dyn Adapter> = Arc::new(MockAdapter);
             let cfg = crate::types::SpawnConfig::default();
             let (program, args) = adapter.build_command(&cfg, dir.path(), None);
-            let (session, output) =
-                crate::pty::PtySession::spawn(&program, &args, Some(dir.path()), &[])
-                    .await
-                    .unwrap();
+            let (session, output) = crate::pty::PtySession::spawn_recorded(
+                &program,
+                &args,
+                Some(dir.path()),
+                &[],
+                None,
+                &crate::sandbox::Restriction::None,
+            )
+            .await
+            .unwrap();
             let claim = crate::mcp_proxy::McpProxyClaim::capture(
                 Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
                 id.clone(),
@@ -11254,10 +11243,16 @@ mod tests {
             let adapter: Arc<dyn Adapter> = Arc::new(MockAdapter);
             let (program, args) =
                 adapter.build_command(&crate::types::SpawnConfig::default(), dir.path(), None);
-            let (session, output) =
-                crate::pty::PtySession::spawn(&program, &args, Some(dir.path()), &[])
-                    .await
-                    .unwrap();
+            let (session, output) = crate::pty::PtySession::spawn_recorded(
+                &program,
+                &args,
+                Some(dir.path()),
+                &[],
+                None,
+                &crate::sandbox::Restriction::None,
+            )
+            .await
+            .unwrap();
             let claim = crate::mcp_proxy::McpProxyClaim::capture(
                 Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
                 id.clone(),
@@ -11414,7 +11409,7 @@ mod tests {
         const COMMAND_DEADLINE: Duration = Duration::from_millis(200);
         const TEST_TICK: Duration = Duration::from_millis(1);
         const HANG_GUARD: Duration = Duration::from_secs(10);
-        let executor = crate::blocking::BlockingExecutor::new(1);
+        let executor = crate::blocking::BlockingExecutor::named("custom", 1);
         let mut tick = tokio::time::interval(TEST_TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut jobs = tokio::task::JoinSet::new();
@@ -12209,11 +12204,13 @@ mod claude_mcp_barrier_tests {
   paint()
 "#
             .replace("\n ", "\n");
-            let (pty, output) = PtySession::spawn(
+            let (pty, output) = PtySession::spawn_recorded(
                 "python3",
                 &["-u".into(), "-c".into(), script],
                 Some(dir.path()),
                 &[],
+                None,
+                &crate::sandbox::Restriction::None,
             )
             .await
             .unwrap();

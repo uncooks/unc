@@ -1,3 +1,4 @@
+import { seedSlackRateLimitFact } from "../helpers/slack-rate-limit-fact";
 import { directoryRouter } from "@/server/trpc/routers/directory";
 import { runtimeRouter } from "@/server/trpc/routers/runtime";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
@@ -5,7 +6,7 @@ import { projectIntegrations, runtimes, members, workflows } from "@/server/db/s
 import { lockAccountNotDeleting } from "@/server/db/account-deletion-authority";
 import { taskChannels } from "@/server/db/schema";
 import { decryptSlackBotToken } from "@/server/app-secrets";
-import { startAccountHardDeletion } from "@/server/engine/hard-delete";
+import { markAccountHardDeletionStarted } from "@/server/engine/hard-delete";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import {
@@ -14,10 +15,11 @@ import {
   slackInstallationSecrets,
   slackProjectBindingSettings,
 } from "@/server/db/schema";
+import { loadSlackBindingContext } from "@/server/integrations/slack/access";
 import {
-  loadSlackBindingContext,
-  lockSlackBindingContext,
-} from "@/server/integrations/slack/access";
+  SlackCanvasAuthorityError,
+  slackCanvasInstallationFence,
+} from "@/server/integrations/slack/canvas-authority";
 import {
   disconnectSlackInstallationStorage,
   loadSlackAccountIntegration,
@@ -25,7 +27,6 @@ import {
   rearmSlackRosterBindings,
   recordSlackAppId,
   recordSlackInboundTelemetry,
-  recordSlackRateLimit,
   rotateSlackInstallationStorage,
   setSlackInstallationPolicy,
 } from "@/server/integrations/slack/provider-storage";
@@ -184,7 +185,7 @@ describePostgres("Slack provider storage authority", () => {
 
     // Account deletion starts its clock, then revokes, as the deletion pipeline does.
     const deletion = (async () => {
-      await startAccountHardDeletion(second.db, scaffold.accountId);
+      await second.db.transaction((tx) => markAccountHardDeletionStarted(tx, scaffold.accountId));
       return revokeSlackAccountInstallationsForDeletion(second.db, scaffold.accountId);
     })();
     await env.waitUntilBlocked(second);
@@ -252,6 +253,7 @@ describePostgres("Slack provider storage authority", () => {
       accessRevision: integration.accessRevision,
     };
 
+    const applyRateLimit = await seedSlackRateLimitFact(second.db, installationFence, 123);
     const rotationReady = barrier();
     const releaseRotation = barrier();
     const rotation = first.db.transaction(async (tx) => {
@@ -274,10 +276,7 @@ describePostgres("Slack provider storage authority", () => {
         eventType: "message",
         channelId: "C_STALE",
       }),
-      recordSlackRateLimit(second.db, installationFence, {
-        at: new Date("2026-09-01T11:00:01.000Z"),
-        minute: 123,
-      }),
+      applyRateLimit(second.db),
       recordSlackAppId(second.db, installationFence, "A_STALE"),
       persistSlackInstallationHealth(second.db, installationFence, {
         checkedAt: new Date("2026-09-01T11:00:01.000Z"),
@@ -302,7 +301,14 @@ describePostgres("Slack provider storage authority", () => {
     await env.waitUntilBlocked(second);
     releaseRotation.release();
     await expect(rotation).resolves.not.toBeNull();
-    await expect(staleWrites).resolves.toEqual([false, false, false, false, null, false]);
+    await expect(staleWrites).resolves.toEqual([
+      false,
+      { decision: "ignored", reason: "stale_state_fact" },
+      false,
+      false,
+      null,
+      false,
+    ]);
 
     const [storage] = await first.db
       .select({
@@ -381,16 +387,15 @@ describePostgres("Slack provider storage authority", () => {
     };
     await expect(
       first.db.transaction((tx) =>
-        lockSlackBindingContext(tx, {
-          accountIntegrationId: stale.integration.id,
-          bindingId: stale.binding.id,
+        slackCanvasInstallationFence({
+          ...staleFence,
+          externalWorkspaceId: stale.integration.externalWorkspaceId,
+          projectIntegrationId: stale.binding.id,
           projectId: stale.project.id,
-          integrationRevision: stale.integration.lifecycleRevision,
-          accessRevision: stale.integration.accessRevision,
           bindingRevision: stale.binding.bindingRevision,
-        }),
+        }).acquire(tx),
       ),
-    ).resolves.toBeNull();
+    ).rejects.toBeInstanceOf(SlackCanvasAuthorityError);
 
     expect(
       (await first.db.select().from(taskChannels).where(eq(taskChannels.id, ref.id)))[0]

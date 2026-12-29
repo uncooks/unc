@@ -92,20 +92,6 @@ export const taskEntityDependencySourceEnum = [
 ] as const;
 export type TaskEntityDependencySource = (typeof taskEntityDependencySourceEnum)[number];
 
-/**
- * Sources whose tables are written outside the entity boundary. Their writers
- * call `declareTaskEntitySources` after each write instead, so the
- * owner-write lint does not treat these tables as boundary-only.
- */
-export const TASK_ENTITY_DECLARED_SOURCES = [
-  "pending_agent_inputs",
-  "integration_inbox_deliveries",
-  "task_channels",
-  "task_participants",
-  "slack_result_card_projections.provider_warnings",
-  "project_webhook_destinations.name",
-] as const satisfies readonly TaskEntityDependencySource[];
-
 /** Owner-derived fields whose values disappear when the reducer closes. */
 export interface TaskEntityLiveRecomputeFields {
   agentWorking: boolean;
@@ -564,7 +550,7 @@ export type AgentColumn = keyof typeof agents.$inferSelect;
  * `executionGeneration` because `validationRunning` joins the validator agent on
  * it. `agents.detail` covers the identity fields of the rows returned by
  * `task.agentSlice`, and `agents.status` its per-agent status fields, which a
- * frame patches in place (`AGENT_SLICE_STATUS_FIELDS`); `turnIncarnationId` and
+ * frame patches in place; `turnIncarnationId` and
  * `runtimeSpawnTerminalIncarnationId` feed its `startPending`. `agents.roster` covers the identity columns that say which
  * agents and roles are on the task, read by the validation and joinable-role
  * slices (the validation slice also names each pass's validator, goal-owned

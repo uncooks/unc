@@ -52,7 +52,6 @@ export * from "./registry";
 export * from "./effects";
 
 export * from "./locking";
-export * from "./unblock-sweep";
 
 export * from "./predicates";
 export * from "./attempt-cache";

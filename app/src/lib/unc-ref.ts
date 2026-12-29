@@ -136,9 +136,6 @@ export interface ValidationFindingUncRef {
 /** One entry per provider-backed observation type segment. */
 const OBSERVATION_PROVIDER_TABLE = { slack: true } as const;
 export type UncRefObservationProvider = keyof typeof OBSERVATION_PROVIDER_TABLE;
-export const UNC_REF_OBSERVATION_PROVIDERS = Object.freeze(
-  Object.keys(OBSERVATION_PROVIDER_TABLE),
-) as readonly UncRefObservationProvider[];
 
 export interface ObservationUncRef {
   kind: "observation";

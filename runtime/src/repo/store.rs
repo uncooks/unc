@@ -1030,9 +1030,15 @@ mod tests {
             .unwrap();
 
             let binding = gitlab(URL, "11");
+            let config_lock = bare.join("config.lock");
+            fs::write(&config_lock, b"held by another writer").unwrap();
             let store = open(&root);
             assert!(!private.join("quarantine").exists());
             let resolved = reuse(&store, &binding);
+            assert_eq!(
+                fs::read(&config_lock).expect("reuse preserves the Git config lock"),
+                b"held by another writer"
+            );
             assert_eq!(resolved.bucket(), BUCKET);
             assert_eq!(resolved.marker().origin_url, URL);
             let pinned = store.open_workspace(&resolved, &cwd).unwrap();
@@ -1102,6 +1108,63 @@ mod tests {
             .unwrap();
         assert!(store.lookup_bucket("broken").unwrap().is_none());
         assert_eq!(fs::read(broken.join("notes")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn initialize_refuses_a_symlink_at_the_bare_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let store = open(&root);
+        let binding = gitlab(URL, "11");
+        let layout = store.provisional(&binding).unwrap();
+        let destination = layout.bare_path();
+
+        let outside = tempfile::tempdir().unwrap();
+        let target = bare_clone(&outside, "outside", URL);
+        let sentinel = target.join("notes");
+        fs::write(&sentinel, b"outside store data").unwrap();
+        let config = fs::read(target.join("config")).unwrap();
+        std::os::unix::fs::symlink(&target, &destination).unwrap();
+
+        let mut clones = 0;
+        let result = store.initialize(&layout, &binding, |stage| {
+            clones += 1;
+            init_empty(stage, &binding)
+        });
+        result.expect_err("the symlink must not be used as a bare store");
+        assert_eq!(clones, 0, "a symlink must block allocation before cloning");
+        assert_eq!(fs::read_link(&destination).unwrap(), target);
+        assert_eq!(fs::read(sentinel).unwrap(), b"outside store data");
+        assert_eq!(fs::read(target.join("config")).unwrap(), config);
+    }
+
+    #[test]
+    fn initialize_preserves_registrations_and_local_refs_of_a_damaged_store() {
+        let root = tempfile::tempdir().unwrap();
+        let store = open(&root);
+        let binding = gitlab(URL, "11");
+        let layout = store.provisional(&binding).unwrap();
+        let bare = bare_clone(&root, layout.bucket(), URL);
+        add_checkout(&root, &bare, layout.bucket(), "agent-7", "wip");
+        let registration = bare.join("worktrees/agent-7/gitdir");
+        let local_ref = bare.join("refs/heads/wip");
+        let backlink = fs::read(&registration).unwrap();
+        let tip = fs::read(&local_ref).unwrap();
+        fs::remove_file(bare.join("HEAD")).unwrap();
+
+        let mut clones = 0;
+        let error = store
+            .initialize(&layout, &binding, |stage| {
+                clones += 1;
+                init_empty(stage, &binding)
+            })
+            .expect_err("the damaged store must not be initialized again");
+        assert!(
+            error.to_string().contains("Git store has no HEAD"),
+            "{error}"
+        );
+        assert_eq!(clones, 0, "a damaged store must block cloning");
+        assert_eq!(fs::read(registration).unwrap(), backlink);
+        assert_eq!(fs::read(local_ref).unwrap(), tip);
     }
 
     #[test]
@@ -1381,6 +1444,24 @@ mod tests {
             assert_eq!(git(bare, &["config", "--get", key]), value);
         }
         let cwd = add_checkout(&volume, bare, layout.bucket(), "17", "agent");
+        for (key, value) in [
+            ("core.fsync", "committed,index"),
+            ("core.logAllRefUpdates", "true"),
+        ] {
+            assert_eq!(git(&cwd, &["config", "--get", key]), value, "{key}");
+        }
+        let identity = "Linked Checkout Identity";
+        git(&cwd, &["config", "--worktree", "user.name", identity]);
+        assert_eq!(
+            git(&cwd, &["config", "--worktree", "--get", "user.name"]),
+            identity
+        );
+        assert!(
+            !git(bare, &["config", "--get-all", "user.name"])
+                .lines()
+                .any(|value| value == identity),
+            "the linked checkout identity must not enter the bare store configuration"
+        );
         assert_eq!(git(&cwd, &["status", "--porcelain"]), "");
         assert_eq!(
             git(&cwd, &["rev-parse", "HEAD"]),

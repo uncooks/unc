@@ -38,7 +38,8 @@ import {
   productionTaskEntityMutationBoundary,
   publishCommittedTaskMutationWithoutPreImage,
 } from "@/server/engine/user-signals";
-import { uiEventWireFromRowOrNull, uiEventWireSchema } from "@/server/ui/event-wire";
+import { uiEventWireFromRowOrNull } from "@/server/ui/event-wire";
+import { uiEventWireSchema } from "@/lib/ui-event-wire";
 import { latestWorkingActivityFromUiEvents } from "@/lib/working-activity-from-ui-events";
 import { stripSupersededDeltasFromWireEvents } from "@/lib/ui-event-wire-dedupe";
 import { displayedWorkingActivity } from "@/components/agent-status-line";

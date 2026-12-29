@@ -32,7 +32,7 @@ import { seedAutomaticPlanRound } from "../helpers/scheduler-queue";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { sessionAuthority } from "@/server/runtime/session-authority";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { registerUiTaskSubscriber, resetUiHubForTests } from "@/server/ui/hub";
 import { registerUserSubscriber } from "@/server/ui/user-hub";
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";

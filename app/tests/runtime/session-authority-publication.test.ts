@@ -21,7 +21,6 @@ import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { testSignalContext, TEST_RUNTIME_INSTANCE_ID } from "../helpers/runtime-signal";
 
 vi.mock("@/server/engine/user-signals", () => ({
-  getProjectAndAccountForTask: vi.fn().mockResolvedValue(null),
   publishCommittedTaskMutationWithoutPreImage: vi.fn().mockResolvedValue(undefined),
   publishDocumentChanged: vi.fn().mockResolvedValue(undefined),
   publishForRuntime: vi.fn().mockResolvedValue(undefined),

@@ -24,11 +24,7 @@ import {
   isCompatibleAgentLaunchSessionAdvance,
   prepareAgentLaunch,
 } from "@/server/engine/agent-launch";
-import {
-  classifyAgentAudience,
-  loadAgentRuleContext,
-  loadAgentAudience,
-} from "@/server/engine/agent-rule-prompts";
+import { classifyAgentAudience, loadAgentRuleContext } from "@/server/engine/agent-rule-prompts";
 import { buildCoordinatorInitialPrompt } from "@/server/engine/lifecycle";
 import { removalPending, requestAgentDataRemoval } from "@/server/engine/agent-data-removal";
 import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
@@ -86,9 +82,7 @@ describe("agent prompt snapshots", () => {
         position: 1,
       },
     ]);
-    expect(await loadAgentAudience(db, s.coordinator.id)).toBe("manager");
     expect(await loadAgentManagerAuthority(db, s.coordinator.id)).toBe(true);
-    expect(await loadAgentAudience(db, s.worker.id)).toBe("worker");
     expect(await loadAgentManagerAuthority(db, s.worker.id)).toBe(false);
     const config = { type: "claude" as const, model: "opus" };
     const first = await prepareAgentLaunch(db, {
@@ -131,10 +125,26 @@ describe("agent prompt snapshots", () => {
       .update(tasks)
       .set({ kind: "regular", workflowId: s.workflowId })
       .where(eq(tasks.id, s.taskId));
-    expect(await loadAgentAudience(db, s.coordinator.id)).toBe("worker");
+    await db
+      .update(agents)
+      .set({ sessionId: null, promptSnapshot: null, promptSnapshotFingerprint: null })
+      .where(eq(agents.id, s.coordinator.id));
+    const workerLaunch = await prepareAgentLaunch(db, {
+      agentId: s.coordinator.id,
+      executionGeneration: 0,
+      agentConfig: config,
+      renderPrompt: () => Promise.resolve("Worker prompt"),
+    });
+    expect(workerLaunch.fingerprint.audience).toBe("worker");
     expect(await loadAgentManagerAuthority(db, s.coordinator.id)).toBe(false);
     await db.update(roles).set({ isValidator: true }).where(eq(roles.id, s.coordinatorRoleId));
-    expect(await loadAgentAudience(db, s.worker.id)).toBe("validator");
+    const validatorLaunch = await prepareAgentLaunch(db, {
+      agentId: s.worker.id,
+      executionGeneration: 0,
+      agentConfig: config,
+      renderPrompt: () => Promise.resolve("Validator prompt"),
+    });
+    expect(validatorLaunch.fingerprint.audience).toBe("validator");
     expect(await loadAgentManagerAuthority(db, s.worker.id)).toBe(false);
   });
 

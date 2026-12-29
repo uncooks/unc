@@ -1,5 +1,9 @@
-import { TASK_EFFECT_KIND_STATE_STATISTICS_SQL } from "@/server/db/task-effect-statistics";
-import { AGENT_EXECUTION_STATUS_SQL } from "@/server/db/agent-execution-status";
+import {
+  TASK_EFFECT_KIND_STATE_STATISTICS_SQL,
+  AGENT_EXECUTION_STATUS_SQL,
+  LOOP_SEED_INVALIDATION_SQL,
+  TEXT_SEARCH_BOOTSTRAP_SQL,
+} from "./db-bootstrap-sql";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { readSchemaShape } from "./pglite-reset";
@@ -9,8 +13,6 @@ import { vector } from "@electric-sql/pglite-pgvector";
 import { pushSchema } from "drizzle-kit/api-postgres";
 import * as schema from "@/server/db/schema";
 import { createPgliteDb } from "./pglite-db";
-import { LOOP_SEED_INVALIDATION_SQL } from "@/server/db/loop-seed-invalidation";
-import { TEXT_SEARCH_BOOTSTRAP_SQL } from "@/server/db/text-search";
 
 /**
  * The default `shared_buffers=128MB` makes each instance's wasm heap 189 MB;

@@ -44,7 +44,7 @@ import * as resultReview from "@/server/engine/results/review";
 import { maybeNotifyGoalieOfResultAttempt } from "@/server/engine/results/review";
 import { listIdleTaskWorkers } from "@/server/engine/delegated-work";
 import * as review from "@/server/engine/review";
-import { drainTaskQuiescenceJobs } from "@/server/engine/task-quiescence-job";
+import { runQuiescenceForTask } from "../helpers/quiescence-job";
 import { handleTaskQuiescence } from "@/server/engine/review";
 import { armDreamWakeInTransaction, readDreamWakeOwners } from "@/server/engine/dream-wake";
 import * as delivery from "@/server/engine/delivery";
@@ -1044,7 +1044,7 @@ describe("reviewed rested worker and the goalie notice (task #1293)", () => {
     });
     await runEffectSweep(db, { kinds: ["db_repair"] });
     await flushBackgroundWork();
-    expect((await drainTaskQuiescenceJobs(db, { taskId: s.taskId })).failed).toBe(0);
+    expect((await runQuiescenceForTask(db, { taskId: s.taskId })).failed).toBe(0);
   }
 
   async function requireRunningOwnValidation(s: Seeded): Promise<string> {
@@ -1313,7 +1313,7 @@ describe("reviewed rested worker and the goalie notice (task #1293)", () => {
       );
       await runEffectSweep(db, { kinds: ["db_repair"] });
       await flushBackgroundWork();
-      expect((await drainTaskQuiescenceJobs(db, { taskId: s.taskId })).failed).toBe(0);
+      expect((await runQuiescenceForTask(db, { taskId: s.taskId })).failed).toBe(0);
       // Authoritative absence settles the exact stop even after socket disconnection.
       for (const id of [s.worker.id, s.coordinator.id]) {
         const owner = await dreamAgent(db, id);
@@ -1364,7 +1364,7 @@ describe("reviewed rested worker and the goalie notice (task #1293)", () => {
       await signal(s, replay);
       await runEffectSweep(db, { kinds: ["db_repair"] });
       await flushBackgroundWork();
-      expect((await drainTaskQuiescenceJobs(db, { taskId: s.taskId })).failed).toBe(0);
+      expect((await runQuiescenceForTask(db, { taskId: s.taskId })).failed).toBe(0);
       expect(await blocker(s)).toBeNull();
       expect(await goalieNoticeQueued(s.attemptId)).toBe(true);
       expect(
@@ -1440,7 +1440,7 @@ describe("reviewed rested worker and the goalie notice (task #1293)", () => {
         await runEffectSweep(db, { kinds: ["db_repair"] });
         await flushBackgroundWork();
         const firstRunAt = new Date(Date.now() + 60_000);
-        const failed = await drainTaskQuiescenceJobs(db, { taskId: s.taskId, now: firstRunAt });
+        const failed = await runQuiescenceForTask(db, { taskId: s.taskId, now: firstRunAt });
         expect(failed).toMatchObject({ claimed: 1, failed: 1 });
         expect(failed.errors.map((error) => error.message)).toEqual(["transient database failure"]);
         expect(quiescence).toHaveBeenCalled();
@@ -1473,12 +1473,12 @@ describe("reviewed rested worker and the goalie notice (task #1293)", () => {
         expect(retry?.quiescenceDueAt).toBeInstanceOf(Date);
         expect(retry?.quiescenceRetryNotBefore).toBeInstanceOf(Date);
         // The backoff gate owns the retry, independent of the completed repair.
-        expect(
-          await drainTaskQuiescenceJobs(db, { taskId: s.taskId, now: firstRunAt }),
-        ).toMatchObject({ claimed: 0, failed: 0 });
+        expect(await runQuiescenceForTask(db, { taskId: s.taskId, now: firstRunAt })).toMatchObject(
+          { claimed: 0, failed: 0 },
+        );
         if (!retry?.quiescenceRetryNotBefore) throw new Error("quiescence backoff missing");
         expect(
-          await drainTaskQuiescenceJobs(db, {
+          await runQuiescenceForTask(db, {
             taskId: s.taskId,
             now: retry.quiescenceRetryNotBefore,
           }),

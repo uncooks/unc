@@ -1,3 +1,4 @@
+import { requestCanvasSync } from "@/server/integrations/slack/canvas-sync-requests";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { runCanvasMirrorLanes, runCanvasSyncDrainLane } from "../helpers/canvas-due-work";
 import { and, count, eq, isNotNull } from "drizzle-orm";
@@ -12,14 +13,13 @@ import {
 import { mcpCreateDocument } from "@/server/engine/documents";
 import {
   BindingWorkLeaseLostError,
-  claimDueBindingWork,
+  claimDueBindingWorkWithDocument,
   dispatchSystemOp,
   markBindingWork,
   ownedBindingId,
   readSystemOps,
   retireBinding,
 } from "@/server/integrations/provider-sync-storage";
-import { markCanvasBindingDirty } from "@/server/integrations/slack/canvas-binding-state";
 
 import { canvasTitleText } from "@/server/integrations/slack/canvas-mirror";
 import type { SlackClient } from "@/server/integrations/slack/client";
@@ -82,10 +82,9 @@ describePostgres("provider sync work races", () => {
       },
     );
     await runCanvasSyncDrainLane(first.db);
-    await markCanvasBindingDirty(first.db, {
-      projectId: scaffold.projectId,
-      documentId: document.id,
-    });
+    await requestCanvasSync(first.db, [
+      { projectId: scaffold.projectId, documentId: document.id, access: false },
+    ]);
     const bindingId = ownedBindingId(document.id, 1);
     await first.db
       .update(slackCanvasBindingState)
@@ -115,15 +114,17 @@ describePostgres("provider sync work races", () => {
     const claimedIds: string[] = [];
     const claimedDocuments: string[] = [];
     for (let index = 0; index < seeded.length; index++) {
-      const claimed = await claimDueBindingWork(first.db, {
-        token: `one-work-claim-${index}`,
-        workKinds: ["reconcile"],
-        now: new Date(Date.now() + 120_000),
-        debounceMs: 2_000,
-        maxWaitMs: 10_000,
-        excludeWorkIds: claimedIds,
-        excludeDocumentIds: claimedDocuments,
-      });
+      const claimed = (
+        await claimDueBindingWorkWithDocument(first.db, {
+          token: `one-work-claim-${index}`,
+          workKinds: ["reconcile"],
+          now: new Date(Date.now() + 120_000),
+          debounceMs: 2_000,
+          maxWaitMs: 10_000,
+          excludeWorkIds: claimedIds,
+          excludeDocumentIds: claimedDocuments,
+        })
+      )?.work;
       expect(claimed).not.toBeNull();
       if (!claimed) throw new Error("expected one claim");
       claimedIds.push(claimed.id);
@@ -229,10 +230,9 @@ describePostgres("provider sync work races", () => {
       .update(accountIntegrations)
       .set({ disabledAt: new Date(), disabledReason: "uninstalled" })
       .where(eq(accountIntegrations.id, seeded.slack.integration.id));
-    await markCanvasBindingDirty(first.db, {
-      projectId: seeded.scaffold.projectId,
-      documentId: seeded.document.id,
-    });
+    await requestCanvasSync(first.db, [
+      { projectId: seeded.scaffold.projectId, documentId: seeded.document.id, access: false },
+    ]);
 
     const client = createFakeSlackClient();
     for (let index = 0; index < 3; index += 1) {

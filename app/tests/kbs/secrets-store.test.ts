@@ -43,6 +43,7 @@ import {
 } from "@/server/kbs/secrets-store";
 import { gitTokenBinding, mcpSecretBinding } from "@/lib/sealed-secret";
 import { LocalKbsBroker } from "@/server/kbs/key-broker";
+import { rotateTestAccountKey } from "../helpers/kbs-rotation";
 import { accounts, secrets, accountKeys, members, users } from "@/server/db/schema";
 import { type PGlite } from "@electric-sql/pglite";
 import { eq, sql } from "drizzle-orm";
@@ -262,7 +263,7 @@ describe("secrets-store", () => {
 
     it("keeps retiring-key reads and refuses writes sealed to the retiring generation", async () => {
       const old = await stored();
-      await db.transaction((tx) => new LocalKbsBroker(tx).rotateAccountKey(tx, "owner"));
+      await db.transaction((tx) => rotateTestAccountKey(tx, "owner"));
       expect(await openTestSecret(db, "owner", old.envelope)).toBe(plaintext);
       await expect(
         putSealedSecret(db, { ...identity, accountId: "owner", ...old }),
@@ -272,7 +273,7 @@ describe("secrets-store", () => {
 
     it("arms retiring-key writes without bypassing backoff or replacing a claim", async () => {
       const old = await stored();
-      await db.transaction((tx) => new LocalKbsBroker(tx).rotateAccountKey(tx, "owner"));
+      await db.transaction((tx) => rotateTestAccountKey(tx, "owner"));
       const retryAt = new Date(Date.now() + 60_000);
       await db
         .update(accountKeys)
@@ -356,8 +357,7 @@ describe("secrets-store", () => {
       "refuses %s keys even for retiring-allowed writes and git credentials",
       async (phase) => {
         const old = await stored();
-        const broker = new LocalKbsBroker(db);
-        await db.transaction((tx) => broker.rotateAccountKey(tx, "owner"));
+        await db.transaction((tx) => rotateTestAccountKey(tx, "owner"));
         await db
           .update(accountKeys)
           .set(
@@ -534,7 +534,7 @@ describe("broker", () => {
       const before = await db.select().from(accountKeys);
       await expect(
         db.transaction(async (tx) => {
-          await new LocalKbsBroker(tx).rotateAccountKey(tx, account.id);
+          await rotateTestAccountKey(tx, account.id);
           throw new Error("synthetic caller rollback");
         }),
       ).rejects.toThrow("caller rollback");
@@ -547,19 +547,16 @@ describe("broker", () => {
       await expect(db.transaction((tx) => broker.provisionAccount(tx, "missing"))).rejects.toThrow(
         "Account not found",
       );
-      await expect(db.transaction((tx) => broker.rotateAccountKey(tx, "missing"))).rejects.toThrow(
-        "Account not found",
-      );
       await expect(broker.publicKey("missing")).rejects.toThrow("not provisioned");
       expect(await db.select().from(accountKeys)).toEqual([]);
     });
 
-    it("refuses rotation and release with a missing root without changing stored keys", async () => {
+    it("refuses provisioning and release with a missing root without changing stored keys", async () => {
       const account = await seedAccount(db, { slug: "owner" });
       const before = await db.select().from(accountKeys);
       const broker = new LocalKbsBroker(db);
       vi.stubEnv("LOCAL_KBS_MASTER_KEY", undefined);
-      await expect(db.transaction((tx) => broker.rotateAccountKey(tx, account.id))).rejects.toThrow(
+      await expect(db.transaction((tx) => broker.provisionAccount(tx, account.id))).rejects.toThrow(
         "LOCAL_KBS_MASTER_KEY",
       );
       await expect(releaseTestAccountKeys(db, account.id)).rejects.toThrow("LOCAL_KBS_MASTER_KEY");
@@ -617,9 +614,8 @@ describe("account-public-key", () => {
   describe("account.publicKey", () => {
     it("returns exactly the active public key, including after rotation and without an available root", async () => {
       const { organizationId, caller } = await authenticated();
-      const broker = new LocalKbsBroker(db);
       const before = await caller.publicKey({ accountId: organizationId });
-      const next = await db.transaction((tx) => broker.rotateAccountKey(tx, organizationId));
+      const next = await db.transaction((tx) => rotateTestAccountKey(tx, organizationId));
       expect(next.kid).not.toBe(before.kid);
       vi.stubEnv("LOCAL_KBS_MASTER_KEY", undefined);
       expect(await caller.publicKey({ accountId: organizationId })).toEqual({
@@ -723,7 +719,7 @@ describe("runtime-key-set", () => {
       const initial = encoded([[key.kid, "active"]]);
       expect(await read(accountRuntime.runtimeId)).toBe(initial);
       expect(await read(userRuntime.runtimeId)).toBe(initial);
-      const rotated = await db.transaction((tx) => broker.rotateAccountKey(tx, "account"));
+      const rotated = await db.transaction((tx) => rotateTestAccountKey(tx, "account"));
       const generations: [string, string][] = [key.kid, rotated.kid]
         .sort()
         .map((kid) => [kid, kid === key.kid ? "retiring" : "active"]);

@@ -1,3 +1,4 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { eq } from "drizzle-orm";
@@ -15,10 +16,7 @@ import { createHash } from "node:crypto";
 import { ulid } from "ulid";
 import { beforeEach, describe, expect, it } from "vitest";
 import { userApiTokens } from "@/server/db/schema";
-import {
-  ensureManagerTask,
-  insertClientMcpManagerAgent,
-} from "@/server/engine/manager-provisioning";
+import { ensureManagerTask } from "@/server/engine/manager-provisioning";
 import { getMcpJwtSecret, signMcpJwt } from "@/server/mcp/auth";
 import { authenticateMcpSession } from "@/server/mcp/auth-request";
 import {
@@ -103,7 +101,7 @@ describe("private document invocation request scope", () => {
         userId: task.userId,
         projectId: task.projectId,
       });
-      const managerAgent = await insertClientMcpManagerAgent(db, {
+      const managerAgent = await seedClientMcpAgent(db, {
         taskId: managerTask.id,
         roleId: task.coordinatorRoleId,
         agentConfig: { type: "claude", model: "none" },

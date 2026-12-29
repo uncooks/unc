@@ -11,10 +11,9 @@ import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
 import { claimDueRows, completeDueRow, type DueRowColumns } from "@/server/scheduler/due-work";
 import {
   conversationRetentionColumns,
-  reviewNotifyColumns,
-  taskConditionColumns,
   taskDataRetentionColumns,
 } from "@/server/scheduler/due-work-jobs";
+import { reviewNotifyColumns, taskConditionColumns } from "@/server/scheduler/due-work-columns";
 import {
   armTaskDataRetention,
   armTaskDueWork,

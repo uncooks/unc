@@ -15,7 +15,7 @@ import type {
 import {
   SlackApiError,
   isSlackResponseUrl,
-  isSlackUnfurlNothingToDoCode,
+  createSlackClient,
   slackMessageMetadataParam,
 } from "@/server/integrations/slack/client";
 import { SLACK_MESSAGE_METADATA_MAX_BYTES } from "@/server/integrations/slack/block-text";
@@ -1067,13 +1067,13 @@ export function createFakeSlackClient(options: FakeSlackOptions = {}): FakeSlack
         args: { channel: opts.channel, ts: opts.ts, unfurls: opts.unfurls },
       });
       if (options.unfurlError) {
-        // Through the same normalization as the real client: a code in the
-        // nothing-to-do set has to come back `{ unfurled: false }` here too, or
-        // a test would prove the caller handles a throw that production never
-        // produces.
-        return isSlackUnfurlNothingToDoCode(options.unfurlError)
-          ? Promise.resolve({ unfurled: false })
-          : Promise.reject(new SlackApiError("chat.unfurl", options.unfurlError));
+        const client = createSlackClient({
+          token: "fixture-token",
+          maxRetries: 0,
+          fetchImpl: () =>
+            Promise.resolve(Response.json({ ok: false, error: options.unfurlError })),
+        });
+        return client.chatUnfurl(opts);
       }
       return Promise.resolve({ unfurled: true });
     },

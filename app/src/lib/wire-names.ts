@@ -24,18 +24,6 @@ export function formatProjectWire(slug: string): string {
   return `${PROJECT_P}${slug}`;
 }
 
-export function parseProjectWire(wire: string): string | null {
-  if (!wire.startsWith(PROJECT_P)) return null;
-  const slug = wire.slice(PROJECT_P.length);
-  const p = wireSlugPartSchema.safeParse(slug);
-  return p.success ? slug : null;
-}
-
-/** Wire ID for an agent is its wire_name — this is a no-op identity for call-site consistency. */
-export function formatAgentWire(wireName: string): string {
-  return wireName;
-}
-
 /** Validates a wire name (role-based, e.g. "coordinator", "ts", "test_2"). Returns null if invalid.
  *  Explicitly rejects the old numeric agent_<n> format (e.g. "agent_47") to prevent confusion. */
 export function parseAgentWire(wire: string): string | null {

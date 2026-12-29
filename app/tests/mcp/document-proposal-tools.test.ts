@@ -1,3 +1,4 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { buildMcpSession } from "../helpers/fixtures";
@@ -29,10 +30,7 @@ import { documentProposals, documents, events, userApiTokens } from "@/server/db
 import { grantDocumentAttachmentAsHuman } from "@/server/engine/document-attachments";
 import { resolveBrowserDocumentProposalContext } from "@/server/engine/document-diff-reads";
 import { createDocumentAsHuman } from "@/server/engine/documents";
-import {
-  ensureManagerTask,
-  insertClientMcpManagerAgent,
-} from "@/server/engine/manager-provisioning";
+import { ensureManagerTask } from "@/server/engine/manager-provisioning";
 import { getMcpJwtSecret, signMcpJwt } from "@/server/mcp/auth";
 import { handleMcpRequest } from "@/server/mcp/handler";
 import { uiEventWireFromRow } from "@/server/ui/event-wire";
@@ -501,7 +499,7 @@ describe("registered document proposal tools", () => {
         userId: conversation.userId,
         projectId: conversation.projectId,
       });
-      const manager = await insertClientMcpManagerAgent(db, {
+      const manager = await seedClientMcpAgent(db, {
         taskId: managerTask.id,
         roleId: conversation.coordinatorRoleId,
         agentConfig: { type: "claude", model: "none" },

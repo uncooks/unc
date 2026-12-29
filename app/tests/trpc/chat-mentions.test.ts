@@ -79,7 +79,7 @@ import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 import { McpToolError } from "@/server/engine/delivery";
 import { requestValidation } from "@/server/engine/validation";
 import { mcpAskUser } from "@/server/engine/todo-create";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { toTaskAvailableAction } from "@/lib/task-state/presentation-dto";
 import {
   admitTextMentions,

@@ -18,7 +18,6 @@ import {
   tasks,
   type EventSource,
 } from "@/server/db/schema";
-import { dbNow } from "@/server/db/sql-clock";
 import { stripNullBytes } from "@/server/engine/events";
 import { taskEventIdSql } from "@/server/engine/event-id";
 import {
@@ -62,12 +61,10 @@ import {
 } from "./owner-locks";
 import {
   agentLifecycleBaselineState,
-  agentLifecycleProjectionsEqual,
   changedAgentProjectionFields,
   LifecycleCorruptionError,
   reduceAgentLifecycleEvent,
   reduceTaskLifecycleEvent,
-  replayAgentLifecycleChain,
   replayTaskLifecycleChain,
   taskLifecycleProjectionOf,
   taskLifecycleProjectionsEqual,
@@ -115,13 +112,6 @@ export class LifecycleDedupeConflictError extends Error {
   constructor(readonly dedupeKey: string) {
     super(`Lifecycle dedupe key ${dedupeKey} belongs to a different fact`);
     this.name = "LifecycleDedupeConflictError";
-  }
-}
-
-export class LifecycleProjectionMismatchError extends LifecycleCorruptionError {
-  constructor(subject: string, detail: string) {
-    super(subject, `stored projection mismatch: ${detail}`);
-    this.name = "LifecycleProjectionMismatchError";
   }
 }
 
@@ -296,20 +286,6 @@ export async function loadTaskLifecycleReplay(db: AppDb | Tx, taskId: string) {
     taskId,
     state.head,
   );
-}
-
-async function agentRows(tx: Tx, taskId: string, agentId: number): Promise<EventRow[]> {
-  return tx
-    .select()
-    .from(events)
-    .where(
-      and(
-        eq(events.lifecycleSubjectKind, "agent"),
-        eq(events.lifecycleTaskId, taskId),
-        eq(events.lifecycleAgentId, agentId),
-      ),
-    )
-    .orderBy(asc(events.id));
 }
 
 function sameWinner(
@@ -554,18 +530,6 @@ async function loadTaskAppendFacts(
   return row;
 }
 
-async function loadDormantEpisodeOwner(
-  tx: Tx,
-  taskId: string,
-): Promise<typeof taskDormantEpisodeOwners.$inferSelect | undefined> {
-  const [owner] = await tx
-    .select()
-    .from(taskDormantEpisodeOwners)
-    .where(eq(taskDormantEpisodeOwners.taskId, taskId))
-    .limit(1);
-  return owner;
-}
-
 async function projectDormantEpisodeOwner(
   tx: Tx,
   taskId: string,
@@ -626,36 +590,6 @@ function agentProjectionFromRow(row: typeof agents.$inferSelect): AgentLifecycle
     runningMs: row.runningMs,
     runningSince: row.runningSince,
   };
-}
-
-function taskProjectionDetail(
-  stored: TaskLifecycleProjection,
-  replayed: TaskLifecycleProjection,
-): string {
-  const fields = Object.keys(stored) as (keyof TaskLifecycleProjection)[];
-  const different = fields.filter((field) => {
-    const left = stored[field];
-    const right = replayed[field];
-    return left instanceof Date && right instanceof Date
-      ? left.getTime() !== right.getTime()
-      : left !== right;
-  });
-  return different.join(", ") || "unknown fields";
-}
-
-function agentProjectionDetail(
-  stored: AgentLifecycleProjection,
-  replayed: AgentLifecycleProjection,
-): string {
-  const fields = Object.keys(stored) as (keyof AgentLifecycleProjection)[];
-  const different = fields.filter((field) => {
-    const left = stored[field];
-    const right = replayed[field];
-    return left instanceof Date && right instanceof Date
-      ? left.getTime() !== right.getTime()
-      : left !== right;
-  });
-  return different.join(", ") || "unknown fields";
 }
 
 function throwDuplicate(taskId: string, dedupeKey: string): never {
@@ -728,34 +662,6 @@ export function loadTaskLifecycleDedupeWinner(
     input.dedupeKey,
     input.source,
     input.payload,
-  );
-}
-
-export function loadAgentLifecycleDedupeWinner(
-  db: AppDb | Tx,
-  input: Pick<
-    AppendAgentLifecycleInput,
-    "taskId" | "agentId" | "dedupeKey" | "source" | "payload" | "preclassifiedObsoleteReason"
-  >,
-): Promise<EventRow> {
-  const payload = input.preclassifiedObsoleteReason
-    ? agentLifecycleEventPayloadSchema.parse({
-        ...input.payload,
-        streamObsoleteReason: input.preclassifiedObsoleteReason,
-      })
-    : input.payload;
-  if (payload.agentId !== input.agentId) {
-    throw new LifecycleCorruptionError(
-      `agent ${String(input.agentId)} in task ${input.taskId}`,
-      `payload names agent ${String(payload.agentId)}`,
-    );
-  }
-  return loadDedupeWinner(
-    db,
-    { kind: "agent", taskId: input.taskId, agentId: input.agentId },
-    input.dedupeKey,
-    input.source,
-    payload,
   );
 }
 
@@ -1516,151 +1422,6 @@ export async function appendAgentCreatedBaseline(
       executionGeneration: input.executionGeneration,
     },
   });
-}
-
-export async function verifyTaskLifecycleProjection(tx: Tx, taskId: string): Promise<void> {
-  const [stored] = await tx
-    .select()
-    .from(taskStates)
-    .where(eq(taskStates.taskId, taskId))
-    .for("update")
-    .limit(1);
-  if (!stored) throw new LifecycleSubjectNotFoundError(`task ${taskId}`);
-  if (!stored.lastLifecycleEventId) {
-    throw new LifecycleCorruptionError(`task ${taskId}`, "projection cursor is null");
-  }
-  const replay = replayTaskLifecycleChain(
-    (await taskRows(tx, taskId)).map(eventRecord),
-    taskId,
-    stored.lastLifecycleEventId,
-  );
-  const expected = taskLifecycleProjectionOf(replay.state);
-  const actual = taskProjectionFromRow(stored);
-  if (!taskLifecycleProjectionsEqual(actual, expected)) {
-    throw new LifecycleProjectionMismatchError(
-      `task ${taskId}`,
-      taskProjectionDetail(actual, expected),
-    );
-  }
-  const owner = dormantEpisodeFromOwner(await loadDormantEpisodeOwner(tx, taskId));
-  if (!isDeepStrictEqual(owner, replay.state.dormantEpisode)) {
-    throw new LifecycleProjectionMismatchError(`task ${taskId}`, "dormant episode owner");
-  }
-}
-
-export async function verifyAgentLifecycleProjection(
-  tx: Tx,
-  taskId: string,
-  agentId: number,
-): Promise<void> {
-  const [stored] = await tx
-    .select()
-    .from(agents)
-    .where(and(eq(agents.taskId, taskId), eq(agents.id, agentId)))
-    .for("update")
-    .limit(1);
-  if (!stored) {
-    throw new LifecycleSubjectNotFoundError(`agent ${String(agentId)} in task ${taskId}`);
-  }
-  if (!stored.lastLifecycleEventId) {
-    throw new LifecycleCorruptionError(
-      `agent ${String(agentId)} in task ${taskId}`,
-      "projection cursor is null",
-    );
-  }
-  const replay = replayAgentLifecycleChain(
-    (await agentRows(tx, taskId, agentId)).map(eventRecord),
-    taskId,
-    agentId,
-    stored.lastLifecycleEventId,
-  );
-  const actual = agentProjectionFromRow(stored);
-  if (!agentLifecycleProjectionsEqual(actual, replay.state)) {
-    throw new LifecycleProjectionMismatchError(
-      `agent ${String(agentId)} in task ${taskId}`,
-      agentProjectionDetail(actual, replay.state),
-    );
-  }
-}
-
-export async function rebuildTaskLifecycleProjection(
-  tx: Tx,
-  taskId: string,
-): Promise<TaskLifecycleProjection> {
-  const stored = (await lockLifecycleTaskPrefixState(tx, taskId))?.state;
-  if (!stored) throw new LifecycleSubjectNotFoundError(`task ${taskId}`);
-  const replay = replayTaskLifecycleChain(
-    (await taskRows(tx, taskId)).map(eventRecord),
-    taskId,
-    stored.lastLifecycleEventId,
-  );
-  const projection = taskLifecycleProjectionOf(replay.state);
-  await tx
-    .update(taskStates)
-    .set({
-      ...projection,
-      lastLifecycleSubjectKind: "task",
-      lastLifecycleEventId: replay.head.id,
-      projectionUpdatedAt: dbNow(),
-    })
-    .where(eq(taskStates.taskId, taskId));
-  if (replay.state.dormantEpisode === null) {
-    await tx.delete(taskDormantEpisodeOwners).where(eq(taskDormantEpisodeOwners.taskId, taskId));
-  } else {
-    await tx
-      .insert(taskDormantEpisodeOwners)
-      .values({
-        taskId,
-        dormantEventId: replay.state.dormantEpisode.eventId,
-        returnPhase: replay.state.dormantEpisode.phase,
-      })
-      .onConflictDoUpdate({
-        target: taskDormantEpisodeOwners.taskId,
-        set: {
-          dormantEventId: replay.state.dormantEpisode.eventId,
-          returnPhase: replay.state.dormantEpisode.phase,
-          createdAt: dbNow(),
-        },
-      });
-  }
-  await armTaskRowDeadlines(tx, taskId, ["taskDataRetention", "conversationRetention"]);
-  await requestChannelStatusRefresh(tx, taskId);
-  return projection;
-}
-
-export async function rebuildAgentLifecycleProjection(
-  tx: Tx,
-  taskId: string,
-  agentId: number,
-): Promise<AgentLifecycleProjection> {
-  if (!(await lockLifecycleTaskPrefix(tx, taskId)))
-    throw new LifecycleSubjectNotFoundError(`task ${taskId}`);
-  const [stored] = await tx
-    .select()
-    .from(agents)
-    .where(and(eq(agents.taskId, taskId), eq(agents.id, agentId)))
-    .for("update")
-    .limit(1);
-  if (!stored) {
-    throw new LifecycleSubjectNotFoundError(`agent ${String(agentId)} in task ${taskId}`);
-  }
-  const replay = replayAgentLifecycleChain(
-    (await agentRows(tx, taskId, agentId)).map(eventRecord),
-    taskId,
-    agentId,
-    stored.lastLifecycleEventId ?? undefined,
-  );
-  await tx
-    .update(agents)
-    .set({
-      ...replay.state,
-      ...(agentProcessChanged(stored, replay.state) ? { resourceUsage: null } : {}),
-      lastLifecycleEventId: replay.head.id,
-      projectionUpdatedAt: dbNow(),
-    })
-    .where(and(eq(agents.taskId, taskId), eq(agents.id, agentId)));
-  if (stored.state !== replay.state.state) await requestChannelStatusRefresh(tx, taskId);
-  return replay.state;
 }
 
 export interface AgentStopBatchInput {

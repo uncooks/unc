@@ -37,10 +37,8 @@ import { sessionAuthority } from "@/server/runtime/session-authority";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 
-import {
-  advanceRuntimeSignalPrefix,
-  installActiveAgentsSnapshot,
-} from "@/server/runtime/state-stream-order";
+import { advanceRuntimeSignalPrefix } from "@/server/runtime/state-stream-order";
+import { seedRuntimeSnapshotCursor } from "../helpers/runtime-snapshot";
 
 const postgresUrl = process.env.UNC_TEST_POSTGRES_URL;
 
@@ -957,7 +955,7 @@ describe.skipIf(!postgresUrl)("isolated state-stream cursor lock", () => {
           snapshotSequence: 0,
         });
         expect(
-          await installActiveAgentsSnapshot(tx, authority, {
+          await seedRuntimeSnapshotCursor(tx, authority, {
             type: "ActiveAgents",
             snapshotDigest: "0".repeat(64),
             connectionId: "connection-old",
@@ -965,7 +963,7 @@ describe.skipIf(!postgresUrl)("isolated state-stream cursor lock", () => {
             streamEpoch: "epoch-1",
             stateSequenceHighWater: 3,
           }),
-        ).toBe(true);
+        ).toEqual({ installed: true });
       });
       const holder = await first.connect();
       try {

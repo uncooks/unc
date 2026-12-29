@@ -7937,7 +7937,7 @@ mod tests {
                     RUNTIME_ID,
                     root_path.join(TEST_CODEX_HOME),
                     None,
-                    crate::blocking::BlockingExecutor::new(1),
+                    crate::blocking::BlockingExecutor::named("custom", 1),
                     #[cfg(feature = "test-support")]
                     None,
                     Some(gate),
@@ -8004,7 +8004,7 @@ mod tests {
             root.path(),
             RUNTIME_ID,
             root.path().join("codex-home"),
-            crate::blocking::BlockingExecutor::new(1),
+            crate::blocking::BlockingExecutor::named("custom", 1),
             Some(guard.clone()),
         )
         .await

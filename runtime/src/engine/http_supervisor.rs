@@ -51,7 +51,6 @@ pub struct HttpProtocolCtx {
     pub mcp_readiness: Option<crate::adapter::mcp_readiness::StartupBarrier>,
     pub agent_id: AgentId,
     pub execution_generation: Option<u64>,
-    pub adapter_name: String,
     /// e.g. `http://127.0.0.1:54321` — no trailing slash, no path.
     pub base_url: String,
     /// Spawn-time model identifier (already in `SpawnConfig.model`).
@@ -725,7 +724,6 @@ pub async fn run_http_supervisor(
                 mcp_readiness: proxy_claim.startup_barrier(),
                 agent_id: agent_id.clone(),
                 execution_generation,
-                adapter_name: adapter.name().to_string(),
                 base_url: base_url.clone(),
                 spawn_model,
                 spawn_effort,

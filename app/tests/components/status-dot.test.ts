@@ -5,7 +5,7 @@ import { StatusDot } from "@/components/status-dot";
 import { TASK_STATE_GALLERY_CASES } from "@/components/task-state/fixtures/gallery-cases";
 import { type TaskItem } from "@/lib/task-status";
 import { taskEntityPreset } from "../helpers/task-entity";
-import { TaskStatusTranscriptRow } from "@/components/chat-transcript";
+import { TaskStatusTranscriptRow } from "@/components/chat/task-status-row";
 import { type ChatTranscriptEvent } from "@/lib/chat-transcript-events";
 import { TaskPageSkeleton } from "@/components/task-page-skeleton";
 

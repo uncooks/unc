@@ -193,11 +193,3 @@ export function registerExternalWorkKind(
 ): void {
   Object.assign(externalWorkRegistration(kind), hooks);
 }
-export function externalWorkRegistryComplete(): boolean {
-  return Object.values(EXTERNAL_WORK_KINDS).every(
-    (work) =>
-      work.settleOutstanding !== unimplemented &&
-      work.unblock !== unimplemented &&
-      work.lockUnblockOwners !== unimplemented,
-  );
-}

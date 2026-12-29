@@ -7,8 +7,8 @@ import { z } from "zod";
 import { spawn } from "node:child_process";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { appSecretFingerprint } from "@/server/app-secrets/aead";
 import {
-  appSecretFingerprint,
   decryptAppSecret,
   decryptGithubAppSecret,
   encryptAppSecret,

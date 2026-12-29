@@ -151,7 +151,7 @@ async fn record_claude_terminal_output() {
         .output()
         .unwrap();
 
-    let (mut session, mut rx) = PtySession::spawn(
+    let (mut session, mut rx) = PtySession::spawn_recorded(
         "claude",
         &[
             "--permission-mode".to_string(),
@@ -159,6 +159,8 @@ async fn record_claude_terminal_output() {
         ],
         Some(dir.path()),
         &[],
+        None,
+        &unc_runtime::sandbox::Restriction::None,
     )
     .await
     .expect("failed to spawn claude CLI — is it on PATH and authenticated?");
@@ -286,9 +288,16 @@ async fn record_claude_interactive() {
     let dir = tempfile::tempdir().unwrap();
     // let dir = std::env::current_dir().unwrap();
 
-    let (mut session, mut rx) = PtySession::spawn("claude", &[], Some(dir.path()), &[])
-        .await
-        .expect("failed to spawn claude CLI — is it on PATH and authenticated?");
+    let (mut session, mut rx) = PtySession::spawn_recorded(
+        "claude",
+        &[],
+        Some(dir.path()),
+        &[],
+        None,
+        &unc_runtime::sandbox::Restriction::None,
+    )
+    .await
+    .expect("failed to spawn claude CLI — is it on PATH and authenticated?");
 
     use std::io::Write;
 
@@ -420,7 +429,7 @@ async fn drive_multiselect_ask_submits() {
         .output()
         .unwrap();
 
-    let (mut session, mut rx) = PtySession::spawn(
+    let (mut session, mut rx) = PtySession::spawn_recorded(
         "claude",
         &[
             "--permission-mode".to_string(),
@@ -428,6 +437,8 @@ async fn drive_multiselect_ask_submits() {
         ],
         Some(dir.path()),
         &[],
+        None,
+        &unc_runtime::sandbox::Restriction::None,
     )
     .await
     .expect("failed to spawn claude CLI — is it on PATH and authenticated?");

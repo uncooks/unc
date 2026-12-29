@@ -470,9 +470,6 @@ async fn claude_worktree_lifecycle() {
     .await
     .expect("spawn with worktree");
 
-    // Resolve the worktree path the engine created.
-    let wt_path = unc_runtime::repo::worktree_dir_for(repos_dir.path(), &repo_url, "claude_wt");
-
     // 1. Wait for Idle
     let idle = wait_for_signal(
         &mut sig,
@@ -495,6 +492,14 @@ async fn claude_worktree_lifecycle() {
         panic!("timed out waiting for initial Idle");
     }
     eprintln!("[{:.1}s] Idle (startup)", start.elapsed().as_secs_f64());
+
+    let wt_path = eng
+        .active_agents()
+        .await
+        .into_iter()
+        .find(|agent| agent.id == id)
+        .and_then(|agent| agent.worktree_path)
+        .expect("running agent has a worktree");
 
     // 2. First work cycle: create README.md
     eng.handle_command(Command::SendInput {

@@ -48,7 +48,6 @@ import {
   type BindingWorkFence,
   type SyncDb,
 } from "@/server/integrations/provider-sync-storage";
-import { requestCanvasSync } from "./canvas-sync-requests";
 
 /**
  * Slack Canvas state of an owned binding, on top of the generic provider
@@ -203,21 +202,6 @@ async function attachedCanvasBindings(db: SyncDb, documentIds: readonly string[]
       sql`${slackCanvasBindingState.generation} DESC NULLS LAST`,
       desc(documentBindings.createdAt),
     );
-}
-
-/**
- * Arm Canvas mirror work for a document through a sync request, inserted only
- * when the document has a non-removed owned binding. The sweep drain turns it
- * into `reconcile` work. Creates no binding. The drain reads the version under
- * the document lock. The request keeps failure backoff (`access: false`).
- */
-export async function markCanvasBindingDirty(
-  db: SyncDb,
-  input: Readonly<{ projectId: string; documentId: string }>,
-): Promise<void> {
-  await requestCanvasSync(db, [
-    { projectId: input.projectId, documentId: input.documentId, access: false },
-  ]);
 }
 
 /**

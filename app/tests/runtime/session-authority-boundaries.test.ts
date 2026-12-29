@@ -76,7 +76,7 @@ import {
   mcpSubmitPlan,
   recordPlanApproval,
   releaseApprovedPlan,
-  releaseApprovedPlanWithDurableWake,
+  releaseApprovedPlanAttempt,
 } from "@/server/engine/plan";
 import { registerUiTaskSubscriber } from "@/server/ui/hub";
 import {
@@ -1925,28 +1925,21 @@ describe("session-authority-post-boundary-tails", () => {
         oldB.commands.length = 0;
 
         const gate = makeGate();
-        let pauseFirstTargetAttempt = true;
-        const recovery = releaseApprovedPlanWithDurableWake(
+        const current = authorityForRuntime(runtimeB.runtimeId);
+        if (!current) throw new Error("missing original B authority");
+        const recovery = releaseApprovedPlanAttempt(
           db,
+          { taskId: seeded.taskId },
           {
-            taskId: seeded.taskId,
-            targetRuntimeId: runtimeB.runtimeId,
-          },
-          (runtimeId) => {
-            const current = authorityForRuntime(runtimeId);
-            if (!current || !pauseFirstTargetAttempt) return current;
-            pauseFirstTargetAttempt = false;
-            return {
-              runtimeId: current.runtimeId,
-              connectionId: current.connectionId,
-              activeConnectionSeq: current.activeConnectionSeq,
-              assertHeld: (tx) => current.assertHeld(tx),
-              async runFenced(innerDb, fn) {
-                gate.arrive();
-                await gate.released;
-                return current.runFenced(innerDb, fn);
-              },
-            };
+            runtimeId: current.runtimeId,
+            connectionId: current.connectionId,
+            activeConnectionSeq: current.activeConnectionSeq,
+            assertHeld: (tx) => current.assertHeld(tx),
+            async runFenced(innerDb, fn) {
+              gate.arrive();
+              await gate.released;
+              return current.runFenced(innerDb, fn);
+            },
           },
         );
         await awaitGateBeforeSettle(
@@ -1974,7 +1967,12 @@ describe("session-authority-post-boundary-tails", () => {
         peers.push(newB.ws);
         await waitForAuthority(db, runtimeB.runtimeId, newB.connectionId);
         gate.release();
-        await recovery;
+        expect(await recovery).toBe("superseded");
+        const replacement = authorityForRuntime(runtimeB.runtimeId);
+        if (!replacement) throw new Error("missing replacement B authority");
+        await expect(
+          releaseApprovedPlanAttempt(db, { taskId: seeded.taskId }, replacement),
+        ).resolves.toBe("complete");
         await waitFor(
           () => newB.commands.filter((command) => command.type === "SendInput").length === 1,
           {

@@ -1,4 +1,5 @@
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { projectRouter } from "@/server/trpc/routers/project";
 import { getMcpJwtSecret, signMcpJwt } from "@/server/mcp/auth";
 import { handleMcpRequest } from "@/server/mcp/handler";
@@ -451,7 +452,7 @@ describe("GET /api/task-events/[taskId]", () => {
           expect(messages.join("\n").includes("PRIVATE-HANDOFF-SENTINEL")).toBe(true);
           expect(messages.join("\n").includes(privateRef)).toBe(true);
         }
-        await createRepositoryDeletion(db).remove({
+        await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
           target: { kind: "project", accountId: f.source.accountId, projectId: f.target.projectId },
           actorUserId: f.source.userId,
           forceAbandonSlackCanvases: false,

@@ -1,10 +1,11 @@
+import { runMailboxJobPass } from "../helpers/routing-fixtures";
 import { listLoopOperations } from "../helpers/db";
 import { enqueueLifecycleOutboxOp, enqueueOutboxOp } from "@/server/integrations/outbound/enqueue";
 import { integrationOutboxRouter } from "@/server/trpc/routers/integration-outbox";
 import { SlackApiError } from "@/server/integrations/slack/client";
 import { closeTaskChannel } from "@/server/integrations/outbound/channels";
 import { createIntegrationOutboxDispatchJob } from "@/server/integrations/outbound/processor";
-import { drainTaskInputMailbox } from "@/server/integrations/routing/mailbox";
+
 import * as admission from "@/server/integrations/routing/admission";
 import { jsonStringField } from "@/lib/json-value";
 import { and, eq } from "drizzle-orm";
@@ -667,7 +668,7 @@ describe("generic side-channel recipients", () => {
         text,
       });
       await f.inboxPass();
-      await drainTaskInputMailbox(f.task.id, f.db);
+      await runMailboxJobPass(f.task.id, f.db);
       const rows = await f.db
         .select()
         .from(pendingAgentInputs)

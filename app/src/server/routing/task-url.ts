@@ -1,8 +1,8 @@
-import { and, eq } from "drizzle-orm";
-import { documentPath, projectPath, taskPath } from "@/lib/entity-urls";
+import { eq } from "drizzle-orm";
+import { projectPath, taskPath } from "@/lib/entity-urls";
 import { externalUrlFor, type EntityTarget } from "@/lib/tenant-host";
 import type { AppDb } from "@/server/db/client";
-import { accounts, documents, projects, tasks } from "@/server/db/schema";
+import { accounts, projects, tasks } from "@/server/db/schema";
 import { resolveUsableExternalPublicOrigin } from "@/server/lib/external-origin";
 import { getUrlPolicy } from "./url-policy";
 
@@ -56,24 +56,8 @@ export async function buildTaskTarget(db: RoutingDb, taskId: string): Promise<En
   };
 }
 
-export async function buildProjectPath(db: RoutingDb, projectId: string): Promise<string | null> {
-  return (await buildProjectTarget(db, projectId))?.canonicalPath ?? null;
-}
-
 export async function buildTaskPath(db: RoutingDb, taskId: string): Promise<string | null> {
   return (await buildTaskTarget(db, taskId))?.canonicalPath ?? null;
-}
-
-/** Canonical document path for an internal document id, or null if unknown. */
-export async function buildDocumentPath(db: RoutingDb, documentId: string): Promise<string | null> {
-  const [row] = await db
-    .select({ accountSlug: accounts.slug, projectSlug: projects.slug, seq: documents.seq })
-    .from(documents)
-    .innerJoin(projects, eq(projects.id, documents.projectId))
-    .innerJoin(accounts, eq(accounts.id, projects.accountId))
-    .where(and(eq(documents.id, documentId), eq(documents.state, "live")))
-    .limit(1);
-  return row ? documentPath(row.accountSlug, row.projectSlug, row.seq) : null;
 }
 
 /** Prefix a root-relative path with an origin (trailing slash trimmed). */

@@ -81,7 +81,6 @@ import type { TaskEntityCache, TaskCacheValue } from "@/lib/task-entity-cache";
 import type { AppRouter } from "@/server/trpc/router";
 import { invalidateTaskUploads, invalidateUploadLinks } from "@/lib/upload-link-authority";
 import { bumpRepositorySignal } from "@/lib/repository-signal-generation";
-export { getAppliedCardCursors, seedAppliedCardCursors } from "@/lib/client-cache/card-cursors";
 
 export interface ProjectChange {
   projectId: string;

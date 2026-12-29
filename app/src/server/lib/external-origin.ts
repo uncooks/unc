@@ -72,11 +72,6 @@ function normalizeUsableExternalOrigin(value: string): string | null {
   return url.origin;
 }
 
-/** Whether `value` is a strict, externally usable http(s) origin. */
-export function isUsableExternalOrigin(value: string): boolean {
-  return normalizeUsableExternalOrigin(value) !== null;
-}
-
 /**
  * The configured public origin in canonical form, or `null` when it is absent,
  * malformed, non-origin-shaped, or points at a loopback/unspecified address.

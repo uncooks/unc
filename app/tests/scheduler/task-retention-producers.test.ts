@@ -25,7 +25,6 @@ import { terminallyRemovePendingInput } from "@/server/engine/pending-input-outb
 import { runConversationRetention } from "@/server/engine/retention/conversation-retention";
 import { runTaskDataRetention } from "@/server/engine/retention/task-data-retention";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
-import { rebuildTaskLifecycleProjection } from "@/server/lifecycle/projector";
 import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
 import {
   conversationRetentionColumns,
@@ -70,7 +69,6 @@ import {
   RETENTION_NOW as now,
   prepareRetentionPark,
   seedArchivedRetentionTask,
-  seedParkedRetentionTask,
   shifted,
 } from "../helpers/task-retention-due-work";
 
@@ -160,29 +158,6 @@ describe("task retention demand from real writers", () => {
     });
     expect((await loadRetentionTask(db, s.taskId)).taskDataRetentionDueAt).toBeInstanceOf(Date);
   });
-
-  it.each(["task-data", "conversation"] as const)(
-    "%s rebuild re-arms its lifecycle projection in the replay transaction",
-    async (family) => {
-      const s =
-        family === "task-data"
-          ? await seedArchivedRetentionTask(db)
-          : await seedParkedRetentionTask(db);
-      const before = await loadRetentionState(db, s.taskId);
-      const due = async () =>
-        family === "task-data"
-          ? (await loadRetentionTask(db, s.taskId)).taskDataRetentionDueAt
-          : (await loadRetentionTask(db, s.taskId)).conversationRetentionDueAt;
-      await expectRetentionRollback(db, (tx) => rebuildTaskLifecycleProjection(tx, s.taskId));
-      expect(await due()).toBeNull();
-      expect(await loadRetentionState(db, s.taskId)).toEqual(before);
-      await db.transaction((tx) => rebuildTaskLifecycleProjection(tx, s.taskId));
-      expect(await due()).toBeInstanceOf(Date);
-      expect((await loadRetentionState(db, s.taskId)).phase).toBe(
-        family === "task-data" ? "closed" : "assess",
-      );
-    },
-  );
 
   it("archive-failure stamps the archive marker and demand atomically", async () => {
     const s = await seedArchivedRetentionTask(db, "failed");

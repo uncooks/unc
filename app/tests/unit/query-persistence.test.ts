@@ -9,7 +9,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { isNonPersistedQuery } from "@/components/providers";
+import { isNonPersistedQuery } from "@/lib/client-cache/policy";
 
 /** A tRPC query key: `[[...path], { input, type }]`. */
 function key(path: string, input?: Record<string, string>) {

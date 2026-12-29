@@ -25,7 +25,7 @@ import type { TaskClosure } from "@/lib/task-state/axes";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { runGuardedTerminalCommand } from "@/server/task-state/terminal-writers";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { chatRoutingContext, ChatRoutingRefused } from "@/server/engine/chat-routing-context";
 import { requestUserValidation } from "@/server/engine/task-colleagues";
 import { browserCommandContext } from "@/server/task-state/browser-command-context";

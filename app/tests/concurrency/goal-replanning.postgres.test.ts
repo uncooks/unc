@@ -25,7 +25,7 @@ import {
 } from "@/server/db/schema";
 import { requestTaskReplanning } from "@/server/engine/replanning";
 import { mcpSubmitPlan, recordPlanApproval, releaseApprovedPlan } from "@/server/engine/plan";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { startRoutedTask } from "@/server/engine/routed-task-start";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { scaffoldTask, buildMcpSession, createValidatorTopology } from "../helpers/fixtures";

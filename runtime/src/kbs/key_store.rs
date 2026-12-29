@@ -62,10 +62,6 @@ impl AccountKeyStore {
     pub fn get(&self, kid: &str) -> Option<&AccountKey> {
         self.keys.get(kid)
     }
-    /// Synthetic key insertion for local fixtures and interoperability probes.
-    pub fn insert(&mut self, kid: String, key: Zeroizing<[u8; 32]>) -> Result<(), String> {
-        self.insert_released(kid.clone(), kid, KeyStatus::Active, key)
-    }
     pub fn insert_released(
         &mut self,
         account_id: String,
@@ -123,12 +119,6 @@ impl AccountKeyStore {
             redactor: self.redactor.clone(),
         })
     }
-    pub fn len(&self) -> usize {
-        self.keys.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
-    }
     pub fn clear(&mut self) {
         self.keys.clear();
     }
@@ -177,7 +167,13 @@ mod tests {
         let r = crate::redaction::Redactor::with_capacity(1, 64);
         let mut keys = AccountKeyStore::default();
         keys.redactor = Some(r.clone());
-        keys.insert("key".into(), Zeroizing::new([13; 32])).unwrap();
+        keys.insert_released(
+            "key".into(),
+            "key".into(),
+            crate::kbs::client::KeyStatus::Active,
+            Zeroizing::new([13; 32]),
+        )
+        .unwrap();
         let context = keys.sealing_context("key").unwrap();
         let binding = SecretBinding::new("runtime-env", "", "API_KEY");
         let env = context.seal(binding.clone(), b"registered").unwrap();
@@ -278,7 +274,13 @@ mod tests {
         )
         .unwrap();
         let mut keys = AccountKeyStore::default();
-        keys.insert("key".into(), private).unwrap();
+        keys.insert_released(
+            "key".into(),
+            "key".into(),
+            crate::kbs::client::KeyStatus::Active,
+            private,
+        )
+        .unwrap();
         assert_eq!(keys.open(&env).unwrap().as_str(), "opened-value-sentinel");
         assert_eq!(
             crate::redaction::redact_bytes(b"opened-value-sentinel"),

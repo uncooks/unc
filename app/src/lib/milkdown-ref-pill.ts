@@ -47,8 +47,6 @@ import {
  * - A bare ref in prose parses to a pill with `bare: true`
  *   and serializes back to the same bare text.
  */
-export { REF_PILL };
-
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 /** The parts of an mdast node this module reads or writes. */

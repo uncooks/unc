@@ -13,7 +13,6 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import {
-  isUsableExternalOrigin,
   resolveExternalPublicOrigin,
   resolveUsableExternalPublicOrigin,
 } from "@/server/lib/external-origin";
@@ -107,6 +106,7 @@ describe("external-origin", () => {
       "ftp://public.example",
       "file:///etc/passwd",
       "http://.",
+      "http://..",
       "https://user@public.example",
       "https://user:password@public.example",
       "https://public.example/path",
@@ -135,7 +135,10 @@ describe("external-origin", () => {
       "http://0.0.0.0:3000",
       "http://[::]:3000",
     ])("rejects %j", (origin) => {
-      expect(isUsableExternalOrigin(origin)).toBe(false);
+      vi.stubEnv("UNC_PUBLIC_URL", origin);
+      if (origin === "") vi.stubEnv("NODE_ENV", "production");
+      if (origin === "http://..") expect(resolvePublicOrigin()).toBe(origin);
+      expect(resolveUsableExternalPublicOrigin()).toBeNull();
     });
 
     it.each([
@@ -145,7 +148,6 @@ describe("external-origin", () => {
       ["https://[2001:db8::1]/", "https://[2001:db8::1]"],
     ])("accepts and normalizes %s", (origin, normalized) => {
       vi.stubEnv("UNC_PUBLIC_URL", origin);
-      expect(isUsableExternalOrigin(origin)).toBe(true);
       expect(resolveUsableExternalPublicOrigin()).toBe(normalized);
     });
 

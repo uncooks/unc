@@ -1,7 +1,6 @@
 import type { JsonValue } from "@/lib/json-value";
 import type { RenderedField, RenderedSegment } from "@/server/db/json-types";
 
-export type { RenderedSegment } from "@/server/db/json-types";
 import { fenceUntrusted, withUntrustedNotice } from "@/server/engine/messages/untrusted-input";
 import { resolvePath, type TemplateEnvironment } from "./paths";
 import { parsePlaceholders } from "./placeholders";

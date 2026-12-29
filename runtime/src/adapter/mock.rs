@@ -2,10 +2,7 @@ use std::path::Path;
 
 use async_trait::async_trait;
 
-use super::{
-    Adapter, AdapterCapabilities, InterruptMethod, PromptPattern, ScreenParser, SpawnMode,
-    StopMethod,
-};
+use super::{Adapter, AdapterCapabilities, InterruptMethod, ScreenParser, StopMethod};
 use crate::types::{McpConfig, Result, SpawnConfig};
 
 /// Bash-backed adapter for **local dev and automated tests** (via [`super::adapter_by_name`] with name `mock`).
@@ -52,12 +49,6 @@ impl Adapter for MockAdapter {
         )
     }
 
-    fn prompt_patterns(&self) -> Vec<PromptPattern> {
-        vec![PromptPattern {
-            line_substring: "ready> ".to_string(),
-        }]
-    }
-
     fn format_input(&self, text: &str) -> String {
         format!("{text}\n")
     }
@@ -68,10 +59,6 @@ impl Adapter for MockAdapter {
 
     fn stop_method(&self) -> StopMethod {
         StopMethod::Signal(nix::sys::signal::Signal::SIGTERM)
-    }
-
-    fn response_marker(&self) -> Option<String> {
-        Some("working: ".to_string())
     }
 
     fn screen_parser(&self) -> Box<dyn ScreenParser> {
@@ -113,75 +100,5 @@ impl ScreenParser for SimpleScreenParser {
             }
         }
         blocks
-    }
-
-    fn clean_content_lines(&self, content: &str) -> Vec<String> {
-        content
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect()
-    }
-}
-
-/// HTTP-mode stub adapter used by the http_supervisor integration tests.
-/// Builds whichever command the test injects via `program` / `args` and
-/// declares the listen-URL pattern + health path the supervisor will probe.
-///
-/// Not registered in `adapter_by_name` — test-only.
-#[derive(Debug, Clone)]
-pub struct HttpStubAdapter {
-    pub program: String,
-    pub args: Vec<String>,
-}
-
-#[async_trait]
-impl Adapter for HttpStubAdapter {
-    fn name(&self) -> &str {
-        "http-stub"
-    }
-
-    fn capabilities(&self) -> AdapterCapabilities {
-        AdapterCapabilities::default()
-    }
-
-    fn spawn_mode(&self) -> SpawnMode {
-        SpawnMode::Http {
-            listen_url_pattern: r"test server listening on (http://[\d.]+:\d+)",
-            health_path: "/health",
-        }
-    }
-
-    async fn configure_mcp(&self, _scratch_dir: &Path, _config: &McpConfig) -> Result<()> {
-        Ok(())
-    }
-
-    fn build_command(
-        &self,
-        _config: &SpawnConfig,
-        _scratch_dir: &Path,
-        _session_id: Option<&str>,
-    ) -> (String, Vec<String>) {
-        (self.program.clone(), self.args.clone())
-    }
-
-    // PTY-shaped stubs — unreachable in Http mode.
-    fn prompt_patterns(&self) -> Vec<PromptPattern> {
-        vec![]
-    }
-    fn format_input(&self, text: &str) -> String {
-        text.to_string()
-    }
-    fn interrupt_method(&self) -> InterruptMethod {
-        InterruptMethod::PtyInterrupt
-    }
-    fn stop_method(&self) -> StopMethod {
-        StopMethod::Signal(nix::sys::signal::Signal::SIGTERM)
-    }
-    fn screen_parser(&self) -> Box<dyn ScreenParser> {
-        Box::new(SimpleScreenParser {
-            prompt: String::new(),
-            response_marker: String::new(),
-        })
     }
 }

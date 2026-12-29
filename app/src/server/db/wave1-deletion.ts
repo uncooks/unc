@@ -683,14 +683,6 @@ export async function preDeleteTaskRetentionResults(tx: Tx, taskIds: string[]) {
   return { validatedTaskIds };
 }
 
-/** Recheck the retention fence before runtime and upload cleanup starts. */
-export async function hasWave1TaskRetentionPin(db: AppDb, taskId: string): Promise<boolean> {
-  const result = await db.execute<{ unpinned: boolean }>(sql`
-    SELECT (${wave1TaskRetentionUnpinnedSql(sql`${taskId}`)}) AS unpinned
-  `);
-  return result.rows[0]?.unpinned !== true;
-}
-
 /**
  * A proposal pins its document only while it belongs to a live task. Retention
  * nulls `task_id` on an expiring task's proposals, and a group deletion passes

@@ -5,7 +5,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { bucketDashboardTasks } from "@/lib/task-dashboard";
 import { HomeDashboard } from "@/components/home-dashboard";
 import { type TaskEntity } from "@/lib/task-state/entity";
-import { type TaskStateCardProjection } from "@/lib/task-state/dto";
+import type { taskStateCardProjectionSchema } from "@/lib/task-state/dto";
+import type { z } from "zod";
 import {
   agentFilterForTask,
   agentFilterOnTaskSwitch,
@@ -39,7 +40,9 @@ vi.mock("@/hooks/use-sidebar-task-view", () => ({
 }));
 
 describe("task-dashboard", () => {
-  function state(overrides: Partial<TaskStateCardProjection> = {}): TaskStateCardProjection {
+  function state(
+    overrides: Partial<z.output<typeof taskStateCardProjectionSchema>> = {},
+  ): z.output<typeof taskStateCardProjectionSchema> {
     return {
       revision: 1,
       cycle: 1,
@@ -60,7 +63,7 @@ describe("task-dashboard", () => {
 
   function task(
     number: number,
-    overrides: Partial<TaskStateCardProjection> = {},
+    overrides: Partial<z.output<typeof taskStateCardProjectionSchema>> = {},
     errorArchived = false,
   ) {
     const presentation = state(overrides);

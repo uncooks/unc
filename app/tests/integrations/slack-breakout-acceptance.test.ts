@@ -1,3 +1,4 @@
+import { runMailboxJobPass } from "../helpers/routing-fixtures";
 /** W11 cross-cutting acceptance: the private continuation works without the web UI. */
 import { and, desc, eq } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -26,7 +27,7 @@ import {
   requireFixtureValue as required,
   SLACK_CORE,
 } from "../helpers/slack-core";
-import { drainTaskInputMailbox } from "@/server/integrations/routing/mailbox";
+
 import { hasRuntimeDueWork } from "@/server/runtime/idle";
 import { refreshChannelStatusSnapshots } from "@/server/integrations/outbound/status-snapshot";
 import * as runtimeCommands from "@/server/runtime/commands";
@@ -209,7 +210,7 @@ describe("W11 breakout acceptance", () => {
       ).status,
     ).toBe(200);
     await f.inboxPass();
-    await drainTaskInputMailbox(f.task.id, db);
+    await runMailboxJobPass(f.task.id, db);
   }
 
   it("continues from a channel offer through a signed click, DM delivery and agent answer without web-app interaction", async () => {

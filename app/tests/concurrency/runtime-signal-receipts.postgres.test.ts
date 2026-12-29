@@ -47,12 +47,10 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import * as eventPublisher from "@/server/engine/events";
 import * as publicationBatches from "@/server/replica/publication-batch";
 import * as liveMcpConfig from "@/server/mcp/live-config";
-import { drainTaskQuiescenceJobs } from "@/server/engine/task-quiescence-job";
+import { runQuiescenceForTask } from "../helpers/quiescence-job";
 import { drainTaskTelemetryPublications } from "@/server/engine/task-telemetry-publication";
-import {
-  appendAndProjectAgentLifecycle,
-  verifyAgentLifecycleProjection,
-} from "@/server/lifecycle/projector";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import { verifyAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import { localReadySessions, resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
 import { pauseTaskExecution } from "@/server/engine/task-pause";
@@ -6188,7 +6186,7 @@ describePostgres("runtime socket SQL round-trip baseline", () => {
           // Future scheduler work is not part of socket settle. Account for
           // claiming, policy reads, effects and completion in its own window.
           trace.start();
-          const quiescence = await drainTaskQuiescenceJobs(db, { taskId: f.taskId });
+          const quiescence = await runQuiescenceForTask(db, { taskId: f.taskId });
           await drainTaskTelemetryPublications();
           await server.settle();
           trace.stop();

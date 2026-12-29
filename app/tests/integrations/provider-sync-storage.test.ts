@@ -1,3 +1,5 @@
+import { detachDocumentBindings } from "@/server/integrations/provider-binding-detach";
+import { requestCanvasSync } from "@/server/integrations/slack/canvas-sync-requests";
 import { createSqlStatementCounter } from "../helpers/sql-budget";
 import { instrumentPgliteStatements } from "../helpers/db";
 import { slackExternalCall } from "@/server/integrations/slack/external-work";
@@ -23,7 +25,6 @@ import {
   tasks,
 } from "@/server/db/schema";
 import {
-  BINDING_CAPABILITY_REPROBE_MS,
   BINDING_WORK_MAX_BACKOFF_MS,
   BindingWorkLeaseLostError,
   allocateSystemOp,
@@ -31,12 +32,10 @@ import {
   canvasAccessKey,
   canvasOpKey,
   claimBindingWork,
-  claimDueBindingWork,
+  claimDueBindingWorkWithDocument,
   confirmSystemOp,
-  detachDocumentBindings,
   dispatchSystemOp,
   restoreUnsentSystemOp,
-  documentBindingPinsDocument,
   grantedPrincipals,
   markBindingWork,
   ownedBindingId,
@@ -44,11 +43,8 @@ import {
   readSystemOps,
   releaseBindingWork,
   deleteBindingWork,
-  releaseBindingWorkForReprobe,
   releaseFailedBindingWork,
-  renewBindingWorkLease,
 } from "@/server/integrations/provider-sync-storage";
-import { markCanvasBindingDirty } from "@/server/integrations/slack/canvas-binding-state";
 
 import { createDocumentAsHuman, promoteDocumentAsHuman } from "@/server/engine/documents";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
@@ -205,7 +201,7 @@ describe("provider sync storage", () => {
     });
   });
 
-  it("claims one row through debounce or max wait and renews its lease", async () => {
+  it("claims one row through debounce or max wait", async () => {
     const first = await seedFixture(db, "main");
     const second = await seedFixture(db, "other");
     const now = new Date();
@@ -238,16 +234,18 @@ describe("provider sync storage", () => {
       },
     ]);
 
-    const claimed = await claimDueBindingWork(db, {
-      token: "claim-one",
-      workKinds: ["reconcile"],
-      now,
-      debounceMs: 10_000,
-      maxWaitMs: 60_000,
-    });
+    const claimed = (
+      await claimDueBindingWorkWithDocument(db, {
+        token: "claim-one",
+        workKinds: ["reconcile"],
+        now,
+        debounceMs: 10_000,
+        maxWaitMs: 60_000,
+      })
+    )?.work;
     expect(claimed?.bindingId).toBe(second.binding.binding.id);
     expect(
-      await claimDueBindingWork(db, {
+      await claimDueBindingWorkWithDocument(db, {
         token: "claim-two",
         workKinds: ["reconcile"],
         now,
@@ -255,15 +253,41 @@ describe("provider sync storage", () => {
         maxWaitMs: 60_000,
       }),
     ).toBeNull();
-    expect(
-      await renewBindingWorkLease(db, {
-        workId: claimed?.id ?? "missing",
-        token: "claim-one",
-      }),
-    ).toBe(true);
     expect((await readCanvasWorkRow(db, second.binding.binding.id))?.leaseExpiresAt).toBeInstanceOf(
       Date,
     );
+    const continuation = new Date(now.getTime() + 70_000);
+    const firstWork = await claimBindingWork(db, {
+      token: "schedule-continuation",
+      bindingId: first.binding.binding.id,
+      workKind: "reconcile",
+    });
+    if (!firstWork) throw new Error("Missing binding work");
+    await expect(
+      releaseBindingWork(
+        db,
+        { workId: firstWork.id, token: "schedule-continuation" },
+        { nextAttemptAt: continuation },
+      ),
+    ).resolves.toBe("released");
+    expect(await readCanvasWorkRow(db, first.binding.binding.id)).toMatchObject({
+      nextAttemptAt: continuation,
+      leaseToken: null,
+    });
+    const claimContinuation = (at: Date) =>
+      claimDueBindingWorkWithDocument(db, {
+        token: "claim-continuation",
+        workKinds: ["reconcile"],
+        now: at,
+        debounceMs: 10_000,
+        maxWaitMs: 60_000,
+        excludeWorkIds: claimed ? [claimed.id] : [],
+      });
+    await expect(claimContinuation(new Date(continuation.getTime() - 1))).resolves.toBeNull();
+    await expect(claimContinuation(continuation)).resolves.toMatchObject({
+      work: { bindingId: first.binding.binding.id },
+      documentId: first.document.id,
+    });
   });
 
   it.each(["release", "clear", "delete", "failure", "superseded"] as const)(
@@ -595,7 +619,7 @@ describe("provider sync storage", () => {
       }),
     ).toBeNull();
     expect(
-      await claimDueBindingWork(db, {
+      await claimDueBindingWorkWithDocument(db, {
         token: "due",
         workKinds: ["reconcile"],
         now,
@@ -614,7 +638,7 @@ describe("provider sync storage", () => {
       }),
     ).not.toBeNull();
   });
-  it("caps failed-work backoff and schedules capability reprobe", async () => {
+  it("caps failed-work backoff", async () => {
     const f = await seedFixture(db);
     const now = new Date("2026-09-29T10:00:00Z");
     await markBindingWork(db, {
@@ -645,19 +669,6 @@ describe("provider sync storage", () => {
       nextAttemptAt: new Date(now.getTime() + BINDING_WORK_MAX_BACKOFF_MS),
       lastErrorCode: "provider_error",
     });
-
-    const reprobe = await claimBindingWork(db, {
-      token: "reprobe-token",
-      bindingId: f.binding.binding.id,
-      workKind: "reconcile",
-    });
-    expect(
-      await releaseBindingWorkForReprobe(
-        db,
-        { workId: reprobe?.id ?? "missing", token: "reprobe-token" },
-        now,
-      ),
-    ).toEqual(new Date(now.getTime() + BINDING_CAPABILITY_REPROBE_MS));
   });
 
   it("releases a failed pass due now when a mark landed during its lease, keeping the failure count", async () => {
@@ -914,74 +925,71 @@ describe("provider sync storage", () => {
     ).toEqual(["C_REVOKE", "C_UNKNOWN", "U_SUPERSEDED"]);
   });
 
-  it("pins imported and converted bindings while detaching and arming unpinned owned work", async () => {
-    const f = await seedFixture(db);
-    expect(documentBindingPinsDocument({ origin: "owned", conversionPhase: null })).toBe(false);
-    expect(documentBindingPinsDocument({ origin: "imported", conversionPhase: null })).toBe(true);
-    expect(documentBindingPinsDocument({ origin: "owned", conversionPhase: "grant_pending" })).toBe(
-      true,
-    );
-
-    await seedProviderDocumentBinding(db, {
-      integration: f.slack.integration,
-      projectId: f.scaffold.projectId,
-      projectIntegrationId: f.slack.binding.id,
-      documentId: f.document.id,
-      externalId: "F_PINNED_IMPORTED",
-      entity: { id: "entity-pinned-imported" },
-      binding: {
-        id: "binding-pinned-imported",
-        state: "removed",
-        origin: "imported",
-        removedAt: new Date(),
-        creationProvenance: "storage_test",
-      },
-    });
-    await seedProviderDocumentBinding(db, {
-      integration: f.slack.integration,
-      projectId: f.scaffold.projectId,
-      projectIntegrationId: f.slack.binding.id,
-      documentId: f.document.id,
-      externalId: "F_PINNED_CONVERTED",
-      entity: { id: "entity-pinned-converted" },
-      binding: {
-        id: "binding-pinned-converted",
-        state: "removed",
-        origin: "owned",
-        removedAt: new Date(),
-        creationProvenance: "storage_test",
-      },
-    });
-    await db.insert(slackCanvasBindingState).values({
-      bindingId: "binding-pinned-converted",
-      projectId: f.scaffold.projectId,
-      generation: 2,
-      mirrorStatus: "active",
-      conversionPhase: "editable",
-    });
-
-    const result = await db.transaction((tx) =>
-      detachDocumentBindings(tx, {
+  it.each(["grant_pending", "editable"] as const)(
+    "pins imported and %s bindings while detaching and arming unpinned owned work",
+    async (conversionPhase) => {
+      const f = await seedFixture(db);
+      await seedProviderDocumentBinding(db, {
+        integration: f.slack.integration,
         projectId: f.scaffold.projectId,
+        projectIntegrationId: f.slack.binding.id,
         documentId: f.document.id,
-        targetVersion: f.document.version,
+        externalId: "F_PINNED_IMPORTED",
+        entity: { id: "entity-pinned-imported" },
+        binding: {
+          id: "binding-pinned-imported",
+          state: "removed",
+          origin: "imported",
+          removedAt: new Date(),
+          creationProvenance: "storage_test",
+        },
+      });
+      await seedProviderDocumentBinding(db, {
+        integration: f.slack.integration,
+        projectId: f.scaffold.projectId,
+        projectIntegrationId: f.slack.binding.id,
+        documentId: f.document.id,
+        externalId: "F_PINNED_CONVERTED",
+        entity: { id: "entity-pinned-converted" },
+        binding: {
+          id: "binding-pinned-converted",
+          state: "removed",
+          origin: "owned",
+          removedAt: new Date(),
+          creationProvenance: "storage_test",
+        },
+      });
+      await db.insert(slackCanvasBindingState).values({
+        bindingId: "binding-pinned-converted",
+        projectId: f.scaffold.projectId,
+        generation: 2,
+        mirrorStatus: "active",
+        conversionPhase,
+      });
+
+      const result = await db.transaction((tx) =>
+        detachDocumentBindings(tx, {
+          projectId: f.scaffold.projectId,
+          documentId: f.document.id,
+          targetVersion: f.document.version,
+          abandon: true,
+        }),
+      );
+      expect(result).toEqual({
+        detached: [f.binding.binding.id],
+        pinned: ["binding-pinned-converted", "binding-pinned-imported"],
+      });
+      expect((await readCanvasBindingRow(db, f.binding.binding.id))?.binding).toMatchObject({
+        documentId: null,
+        desiredDocumentRevisionId: null,
+        appliedDocumentRevisionId: null,
+      });
+      expect(await readCanvasWorkRow(db, f.binding.binding.id)).toMatchObject({
         abandon: true,
-      }),
-    );
-    expect(result).toEqual({
-      detached: [f.binding.binding.id],
-      pinned: ["binding-pinned-converted", "binding-pinned-imported"],
-    });
-    expect((await readCanvasBindingRow(db, f.binding.binding.id))?.binding).toMatchObject({
-      documentId: null,
-      desiredDocumentRevisionId: null,
-      appliedDocumentRevisionId: null,
-    });
-    expect(await readCanvasWorkRow(db, f.binding.binding.id)).toMatchObject({
-      abandon: true,
-      targetVersion: f.document.version,
-    });
-  });
+        targetVersion: f.document.version,
+      });
+    },
+  );
 
   it("creates binding state and work only when the cheap mark check is eligible", async () => {
     const scaffold = await scaffoldTask(db, {
@@ -1032,10 +1040,9 @@ describe("provider sync storage", () => {
       .set({ canvasDeletionStartedAt: fence })
       .where(eq(projects.id, scaffold.projectId));
     expect(await readCanvasDeletionFence(db, scaffold.projectId)).toEqual(fence);
-    await markCanvasBindingDirty(db, {
-      projectId: scaffold.projectId,
-      documentId: ineligible.id,
-    });
+    await requestCanvasSync(db, [
+      { projectId: scaffold.projectId, documentId: ineligible.id, access: false },
+    ]);
     expect(await readCanvasBindingRow(db, `canvas_binding_${ineligible.id}_1`)).toBeNull();
   });
 

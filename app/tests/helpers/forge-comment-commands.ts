@@ -5,10 +5,7 @@ import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
 import { credentialAccounts, workflows } from "@/server/db/schema";
 import { defaultProjectRemote } from "@/server/git/project-remotes";
-import type {
-  ProjectWebhookIngestInput,
-  ProjectWebhookSnapshot,
-} from "@/server/git/webhook-ingest";
+import type { ProjectWebhookIngestInput, ProjectWebhookSnapshot } from "./forge-routing";
 import { scaffoldTask } from "./fixtures";
 
 export async function seedCommentCommandProject(

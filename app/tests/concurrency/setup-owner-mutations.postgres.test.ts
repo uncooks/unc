@@ -1,3 +1,4 @@
+import { HOST_RUNTIME_CAPABILITIES } from "../helpers/runtime-capabilities";
 import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
 import { mockFixtureGitProbe } from "../helpers/verified-git-execution";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -74,7 +75,6 @@ import {
 } from "../helpers/runtime-command-mocks";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import {
-  HOST_RUNTIME_CAPABILITIES,
   REPOSITORY_BOUND_BRANCHES_CAPABILITY,
   type RuntimeCommandBody,
 } from "@/server/runtime/protocol";

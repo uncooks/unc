@@ -3,34 +3,6 @@ import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { accounts, documents, members, projects, tasks } from "@/server/db/schema";
 
-/**
- * Slug/number → internal row resolvers for the human-readable URL scheme. Each
- * enforces that `userId` is a member of the owning account and returns `null`
- * (never throws) when the slug/number is unknown or the caller lacks access, so
- * route pages can uniformly `notFound()`.
- */
-
-export interface ResolvedAccount {
-  id: string;
-  slug: string;
-}
-
-/** Resolve `/<accountSlug>` → account, membership-checked. */
-export async function resolveAccountRoute(
-  db: AppDb,
-  userId: string,
-  accountSlug: string,
-): Promise<ResolvedAccount | null> {
-  const [row] = await db
-    .select({ id: accounts.id, slug: accounts.slug, memberUserId: members.userId })
-    .from(accounts)
-    .leftJoin(members, and(eq(members.organizationId, accounts.id), eq(members.userId, userId)))
-    .where(eq(accounts.slug, accountSlug))
-    .limit(1);
-  if (row?.memberUserId == null) return null;
-  return { id: row.id, slug: row.slug };
-}
-
 /** Resolve `/<accountSlug>/<projectSlug>` → project row, membership-checked. */
 export async function resolveProjectRoute(
   db: AppDb,
@@ -95,10 +67,5 @@ export async function resolveDocumentRoute(
   return row ?? null;
 }
 
-/**
- * The two segment parsers live in `lib/entity-urls.ts`, beside the builders
- * they invert, so the route pages, `wire-names.ts` and the Slack unfurl
- * resolver share one length rule. They are re-exported here for the route
- * pages.
- */
-export { parseDocumentWireSegment, parseTaskNumber } from "@/lib/entity-urls";
+/** Re-export the canonical document segment parser for route pages. */
+export { parseDocumentWireSegment } from "@/lib/entity-urls";

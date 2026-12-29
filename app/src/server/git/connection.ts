@@ -1,5 +1,5 @@
 import { CoverageChangedError } from "./coverage-changed-error";
-export { CONNECTION_CHANGED_MESSAGE, CoverageChangedError } from "./coverage-changed-error";
+export { CoverageChangedError } from "./coverage-changed-error";
 import { githubAppCoverageSource } from "./github-app/coverage-source";
 import { sql, type SQL } from "drizzle-orm";
 import {
@@ -17,8 +17,6 @@ import type { GitCredentialIssueInput, ResolvedGitCredential } from "@/server/gi
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { ConnectionTargetSql } from "@/server/git/connection-target";
 import { gitlabBotCoverageSource } from "./gitlab-bot/coverage";
-
-export type { ConnectionTargetSql } from "@/server/git/connection-target";
 
 export interface CoverageCandidate {
   kind: CoverageSourceKind;

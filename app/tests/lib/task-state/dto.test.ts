@@ -1,11 +1,4 @@
-/**
- * The task-state DTO, the card projection, and revision ordering.
- *
- * Three properties are load-bearing and each has its own block below:
- * every action is bound to the DTO's revision (proof the DTO came from one
- * read); the card projection carries no exact owner ref and no date; and an
- * older or equal-revision payload can never regress rendered state.
- */
+/** Revision-bound actions, task-state refinements, and card replay decoding. */
 import { describe, expect, it } from "vitest";
 import type { JsonValue } from "@/lib/json-value";
 import {
@@ -15,38 +8,29 @@ import {
   TASK_STATE_ACTION_OWNER_BINDING_MESSAGE,
   TASK_STATE_ACTION_OWNER_MESSAGE,
   TASK_STATE_ACTION_REVISION_MESSAGE,
-  TASK_STATE_CARD_FIELDS,
-  TASK_STATE_REVISION_SKEW_MESSAGE,
   TaskStateActionRevisionError,
-  actionOwnerIdRule,
-  actionOwnerKinds,
-  applyTaskStateEnvelope,
   assertActionsBoundToRevision,
   availableActionSchema,
-  projectTaskStateToCard,
   taskActionKindEnum,
   taskActionOwnerKindEnum,
   taskActionOwnerSourceEnum,
   taskStateCardProjectionSchema,
   taskStateDtoSchema,
-  taskViewsStateEnvelopeSchema,
   type AvailableAction,
   type TaskActionKind,
   type TaskActionOwnerKind,
   type TaskStateDto,
 } from "@/lib/task-state/dto";
-import { trpcTaskStateSchema } from "@/lib/task-state/external";
-import { toTaskPresentation } from "@/lib/task-state/presentation-dto";
 import {
-  checkTaskStateInvariants,
-  checkTaskStateStructuralInvariants,
-} from "@/lib/task-state/invariants";
+  taskPresentationStateFromEntity,
+  toTaskAvailableAction,
+} from "@/lib/task-state/presentation-dto";
+import { taskEntityFixture } from "../../helpers/task-entity";
+import { checkTaskStateStructuralInvariants } from "@/lib/task-state/invariants";
 import {
   TASK_STATE_OUTCOME_AGREEMENT_MESSAGE,
   outcomeMustAgreeWithClosure,
   taskStateBaseSchema,
-  taskStateJsonBaseSchema,
-  taskStateJsonSchema,
   taskStateSchema,
   type TaskState,
 } from "@/lib/task-state/state";
@@ -54,6 +38,7 @@ import { deriveTaskAvailableActions } from "@/lib/task-state/action-policy";
 import { assessModeEnum } from "@/lib/task-state/axes";
 import { must } from "../../helpers/assert";
 import {
+  actionOwnerKinds,
   assessState,
   baseState,
   BOUND_CODE_REVIEW_OWNER,
@@ -65,7 +50,7 @@ import {
   executeState,
   FOREIGN_OWNER_ID,
   planState,
-  TRANSITION_ULID,
+  projectTaskStateToCard,
 } from "./fixtures/state";
 
 function dtoFrom(state: TaskState, actions: AvailableAction[] = []): TaskStateDto {
@@ -95,9 +80,13 @@ function foreignOwnerKind(kind: TaskActionKind): TaskActionOwnerKind {
 const DELIVERABLE_KINDS = ["accept_deliverable", "reject_deliverable"] as const;
 
 /** Action kinds that name an exact row, and therefore have an id to misdirect. */
-const ROW_SCOPED_KINDS = taskActionKindEnum.filter((k) => actionOwnerIdRule(k) === "required");
+const ROW_SCOPED_KINDS = taskActionKindEnum.filter(
+  (k) => ACTION_OWNER_SOURCE_BINDING[ACTION_OWNER_REQUIREMENT[k].source].ownerId === "required",
+);
 /** Action kinds whose owner is the enclosing task itself. */
-const TASK_SCOPED_KINDS = taskActionKindEnum.filter((k) => actionOwnerIdRule(k) === "forbidden");
+const TASK_SCOPED_KINDS = taskActionKindEnum.filter(
+  (k) => ACTION_OWNER_SOURCE_BINDING[ACTION_OWNER_REQUIREMENT[k].source].ownerId === "forbidden",
+);
 
 const CANONICAL_STATES = [
   ["setup", baseState()],
@@ -199,14 +188,6 @@ describe("ACTION_OWNER_REQUIREMENT", () => {
     const source = ACTION_OWNER_REQUIREMENT[kind].source;
     expect(taskActionOwnerSourceEnum).toContain(source);
     expect(ACTION_OWNER_SOURCE_BINDING[source].label.length).toBeGreaterThan(0);
-  });
-
-  it.each(taskActionKindEnum)("%s draws its owner categories from that source", (kind) => {
-    const binding = ACTION_OWNER_SOURCE_BINDING[ACTION_OWNER_REQUIREMENT[kind].source];
-    // The categories belong to the SOURCE, not to the action: an action that
-    // could name its own source per category is one that can pick its own arm.
-    expect(actionOwnerKinds(kind)).toEqual(binding.ownerKinds);
-    expect(actionOwnerIdRule(kind)).toBe(binding.ownerId);
   });
 
   it("only the task-level actions may omit an exact owner id — and they must", () => {
@@ -547,11 +528,13 @@ describe("taskStateDtoSchema binds every action to the EXACT owner the state nam
     expect(result.error?.issues.map((i) => i.path)).toEqual([["availableActions", 0, "ownerKind"]]);
   });
 
-  it.each(DELIVERABLE_KINDS)("%s: the legal arm decodes through tRPC as well", (kind) => {
-    const legal = dtoFrom(boundState({ revision: 3 }), [
-      reviewAction(kind, "artifact", BOUND_OWNER_REFS.deliverableReviewOwner.id),
-    ]);
-    expect(trpcTaskStateSchema.safeParse(toTaskPresentation(legal)).success).toBe(true);
+  it.each(DELIVERABLE_KINDS)("%s exposes its exact artifact owner", (kind) => {
+    const id = BOUND_OWNER_REFS.deliverableReviewOwner.id;
+    expect(toTaskAvailableAction(reviewAction(kind, "artifact", id))).toEqual({
+      kind,
+      ownerKind: "artifact",
+      ownerId: id,
+    });
   });
 
   it.each(DELIVERABLE_KINDS)(
@@ -673,25 +656,11 @@ describe("taskStateDtoSchema binds every action to the EXACT owner the state nam
 // outcome and closure.outcome are one fact
 // ---------------------------------------------------------------------------
 
-/**
- * `outcome: "success"` beside `closure: { outcome: "error", … }` renders as a
- * failure and filters as a success, and both readers are correct. It used to
- * decode everywhere except MCP and the invariant checker; now it is a decode
- * failure at every codec, and this block pins the two BASE codecs. The
- * cross-surface matrix lives in `external.test.ts`.
- */
-describe("the base state codecs refuse a self-contradicting outcome/closure", () => {
+describe("state codecs require outcome and closure to agree", () => {
   const closed = closedState();
 
-  it("the honest closed state decodes on both variants", () => {
+  it("accepts a consistent closed state", () => {
     expect(taskStateSchema.safeParse(closed).success).toBe(true);
-    expect(
-      taskStateJsonSchema.safeParse({
-        ...closed,
-        phaseChangedAt: closed.phaseChangedAt.toISOString(),
-        finishedAt: closed.phaseChangedAt.toISOString(),
-      }).success,
-    ).toBe(true);
   });
 
   it("outcome success beside an error closure is refused", () => {
@@ -725,15 +694,6 @@ describe("the base state codecs refuse a self-contradicting outcome/closure", ()
     expect(result.success).toBe(false);
     expect(JSON.stringify(result.error?.issues)).toContain(TASK_STATE_OUTCOME_AGREEMENT_MESSAGE);
   });
-
-  it("and so does the /ws/ui envelope, which nests the refined state", () => {
-    const envelope = {
-      taskId: "task_1",
-      revision: closed.revision,
-      state: { ...closed, outcome: "abandoned" },
-    };
-    expect(taskViewsStateEnvelopeSchema.safeParse(envelope).success).toBe(false);
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -761,12 +721,9 @@ describe("schema derivation structure", () => {
     for (const schema of [
       taskStateBaseSchema,
       taskStateSchema,
-      taskStateJsonBaseSchema,
-      taskStateJsonSchema,
       availableActionSchema,
       taskStateDtoSchema,
       taskStateCardProjectionSchema,
-      taskViewsStateEnvelopeSchema,
     ]) {
       expect(typeof schema.safeParse).toBe("function");
     }
@@ -774,7 +731,6 @@ describe("schema derivation structure", () => {
 
   it("the bases are pickable and extendable — that is what makes them the bases", () => {
     expect(() => taskStateBaseSchema.pick({ revision: true })).not.toThrow();
-    expect(() => taskStateJsonBaseSchema.pick({ revision: true })).not.toThrow();
     expect(() =>
       taskStateBaseSchema.extend({ extra: taskStateBaseSchema.shape.revision }),
     ).not.toThrow();
@@ -782,7 +738,6 @@ describe("schema derivation structure", () => {
 
   it("the PUBLIC schemas are refined, and .pick() on them throws — never derive from these", () => {
     expect(() => taskStateSchema.pick({ revision: true })).toThrow(/refinements/);
-    expect(() => taskStateJsonSchema.pick({ revision: true })).toThrow(/refinements/);
   });
 
   it(".extend() KEEPS refinements — so re-applying one on top would double-report", () => {
@@ -966,7 +921,7 @@ describe("pause transport", () => {
   const pausedAt = new Date("2026-11-12T12:00:00.000Z");
 
   it.each([planState(), executeState(), assessState({ assessMode: "dormant" })])(
-    "round-trips orthogonal pause fields on $phase state and JSON transports",
+    "preserves orthogonal pause fields on $phase state and DTOs",
     (original) => {
       const paused = { ...original, pausedAt, pausedBy: "user-1" };
       expect(taskStateSchema.parse(paused)).toEqual(paused);
@@ -977,9 +932,7 @@ describe("pause transport", () => {
         phaseChangedAt: paused.phaseChangedAt.toISOString(),
         finishedAt: null,
       };
-      expect(taskStateJsonSchema.parse(wire)).toEqual(wire);
       expect(taskStateSchema.safeParse(wire).success).toBe(false);
-      expect(taskStateJsonSchema.safeParse(paused).success).toBe(false);
     },
   );
 
@@ -991,18 +944,16 @@ describe("pause transport", () => {
     const state = executeState(pause);
     expect(taskStateSchema.safeParse(state).success).toBe(false);
     expect(taskStateDtoSchema.safeParse(dtoFrom(state)).success).toBe(false);
-    expect(
-      taskStateJsonSchema.safeParse({
-        ...state,
-        pausedAt: state.pausedAt?.toISOString() ?? null,
-        phaseChangedAt: state.phaseChangedAt.toISOString(),
-      }).success,
-    ).toBe(false);
   });
 
   it("public presentation retains pause without converting phase or plan gate", () => {
-    const state = planState({ pausedAt, pausedBy: "user-1" });
-    expect(toTaskPresentation(dtoFrom(state))).toMatchObject({
+    const state = taskEntityFixture("paused-plan", {
+      phase: "plan",
+      planGate: "authoring",
+      pausedAt,
+      pausedBy: "user-1",
+    });
+    expect(taskPresentationStateFromEntity(state)).toMatchObject({
       pausedAt,
       pausedBy: "user-1",
       phase: "plan",
@@ -1014,14 +965,6 @@ describe("pause transport", () => {
     const closed = closedState({ pausedAt, pausedBy: "user-1" });
     expect(taskStateSchema.safeParse(closed).success).toBe(false);
     expect(taskStateDtoSchema.safeParse(dtoFrom(closed)).success).toBe(false);
-    expect(
-      taskStateJsonSchema.safeParse({
-        ...closed,
-        pausedAt: pausedAt.toISOString(),
-        phaseChangedAt: closed.phaseChangedAt.toISOString(),
-        finishedAt: closed.finishedAt?.toISOString(),
-      }).success,
-    ).toBe(false);
   });
 });
 
@@ -1029,63 +972,35 @@ describe("card projection", () => {
   it("carries pause as a date-free flag while canonical state keeps the timestamp", () => {
     const state = executeState({ pausedAt: new Date("2026-11-12T12:00:00Z"), pausedBy: "user-1" });
     const card = projectTaskStateToCard(state);
-    expect(card).toMatchObject({ paused: true, pausedBy: "user-1", phase: "execute" });
-    expect(card).not.toHaveProperty("pausedAt");
-    expect(taskStateCardProjectionSchema.parse(JSON.parse(JSON.stringify(card)))).toEqual(card);
-    expect(projectTaskStateToCard({ ...state, pausedAt: null, pausedBy: null })).toMatchObject({
+    const decoded = taskStateCardProjectionSchema.parse(JSON.parse(JSON.stringify(card)));
+    expect(decoded).toEqual(card);
+    expect(decoded).toMatchObject({ paused: true, pausedBy: "user-1", phase: "execute" });
+    expect(decoded).not.toHaveProperty("pausedAt");
+    expect(
+      taskStateCardProjectionSchema.parse({ ...card, paused: false, pausedBy: null }),
+    ).toMatchObject({
       paused: false,
       pausedBy: null,
     });
   });
-  it("carries exactly the frozen field list", () => {
+  it("declares exactly the legacy card fields", () => {
     expect(Object.keys(taskStateCardProjectionSchema.shape).sort()).toEqual(
-      [...TASK_STATE_CARD_FIELDS, "paused"].sort(),
+      [
+        "revision",
+        "cycle",
+        "phase",
+        "outcome",
+        "closure",
+        "planGate",
+        "assessMode",
+        "attention",
+        "activity",
+        "mode",
+        "health",
+        "pausedBy",
+        "paused",
+      ].sort(),
     );
-  });
-
-  it.each(CANONICAL_STATES)("projects the %s state to exactly those fields", (_name, state) => {
-    expect(Object.keys(projectTaskStateToCard(state)).sort()).toEqual(
-      [...TASK_STATE_CARD_FIELDS, "paused"].sort(),
-    );
-  });
-
-  it.each([
-    ["currentPlanId"],
-    ["activePlanValidationRoundId"],
-    ["activeResultValidationRoundId"],
-    ["deliverableReviewOwner"],
-    ["pendingUserQuestionIds"],
-    ["pendingRuntimeInputEffectIds"],
-  ] as const)("drops the exact owner ref %s", (field) => {
-    const card = projectTaskStateToCard(
-      executeState({
-        currentPlanId: "plan-1",
-        activePlanValidationRoundId: "val-1",
-        activeResultValidationRoundId: "val-2",
-        deliverableReviewOwner: { kind: "pr_artifact", id: "pr-1" },
-        pendingUserQuestionIds: ["q1"],
-        pendingRuntimeInputEffectIds: ["eff-1"],
-      }),
-    );
-    expect(Object.hasOwn(card, field)).toBe(false);
-  });
-
-  it.each([
-    ["transitionId"],
-    ["commandId"],
-    ["initializedBy"],
-    ["initializationVersion"],
-    ["closedFromPhase"],
-    ["healthDiagnostics"],
-  ] as const)("drops the non-card field %s", (field) => {
-    expect(Object.hasOwn(projectTaskStateToCard(closedState()), field)).toBe(false);
-  });
-
-  it.each(CANONICAL_STATES)("copies %s values verbatim — it never re-derives", (_name, state) => {
-    const card = projectTaskStateToCard(state);
-    for (const field of TASK_STATE_CARD_FIELDS) {
-      expect(card[field]).toEqual(state[field]);
-    }
   });
 
   it.each(CANONICAL_STATES)("the %s projection parses through its schema", (_name, state) => {
@@ -1105,12 +1020,6 @@ describe("card projection", () => {
     expect(Object.keys(taskStateCardProjectionSchema.shape)).not.toContain("finishedAt");
   });
 
-  it.each(CANONICAL_STATES)("the %s projection holds no Date value", (_name, state) => {
-    for (const value of Object.values(projectTaskStateToCard(state))) {
-      expect(value).not.toBeInstanceOf(Date);
-    }
-  });
-
   it.each(CANONICAL_STATES)(
     "the %s projection survives JSON.stringify/parse unchanged — that is what makes /ws/user work",
     (_name, state) => {
@@ -1120,128 +1029,6 @@ describe("card projection", () => {
       expect(taskStateCardProjectionSchema.parse(roundTripped)).toEqual(card);
     },
   );
-});
-
-describe("taskViewsStateEnvelopeSchema", () => {
-  it("accepts a Date-bearing envelope (the post-SuperJSON.parse shape)", () => {
-    const envelope = { taskId: "task_1", revision: 4, state: executeState({ revision: 4 }) };
-    expect(taskViewsStateEnvelopeSchema.parse(envelope)).toEqual(envelope);
-  });
-
-  it("rejects a plain-JSON envelope with string dates", () => {
-    const envelope = {
-      taskId: "task_1",
-      revision: 4,
-      state: JSON.parse(JSON.stringify(executeState({ revision: 4 }))) as Record<string, never>,
-    };
-    expect(taskViewsStateEnvelopeSchema.safeParse(envelope).success).toBe(false);
-  });
-
-  it("is strict", () => {
-    expect(
-      taskViewsStateEnvelopeSchema.safeParse({
-        taskId: "task_1",
-        revision: 1,
-        state: baseState(),
-        projectId: "p1",
-      }).success,
-    ).toBe(false);
-  });
-
-  it("requires a positive revision", () => {
-    expect(
-      taskViewsStateEnvelopeSchema.safeParse({ taskId: "t", revision: 0, state: baseState() })
-        .success,
-    ).toBe(false);
-  });
-
-  it("rejects a revision-skewed envelope — the SCHEMA enforces it, not a helper", () => {
-    // {envelope 5, body 3} would be ordered as 5 and then applied over a cached
-    // revision 4, regressing the rendered state to a revision-3 body.
-    const skewed = { taskId: "task_1", revision: 5, state: executeState({ revision: 3 }) };
-    const result = taskViewsStateEnvelopeSchema.safeParse(skewed);
-    expect(result.success).toBe(false);
-    expect(JSON.stringify(result.error?.issues)).toContain(TASK_STATE_REVISION_SKEW_MESSAGE);
-  });
-
-  it("rejects skew in the other direction too", () => {
-    const skewed = { taskId: "task_1", revision: 3, state: executeState({ revision: 5 }) };
-    expect(taskViewsStateEnvelopeSchema.safeParse(skewed).success).toBe(false);
-  });
-
-  it("a skewed envelope can never reach applyTaskStateEnvelope", () => {
-    const cached = { revision: 4 };
-    const skewed = { taskId: "task_1", revision: 5, state: executeState({ revision: 3 }) };
-    const parsed = taskViewsStateEnvelopeSchema.safeParse(skewed);
-    expect(parsed.success).toBe(false);
-    // The only value the receiver could hand to the ordering function is the
-    // PARSED envelope, and there is none — so the stale body is dropped and the
-    // cached revision stands.
-    const applied = parsed.success ? applyTaskStateEnvelope(cached, parsed.data) : "ignore_stale";
-    expect(applied).toBe("ignore_stale");
-  });
-
-  it("carries the transitionId that produced the revision", () => {
-    const parsed = taskViewsStateEnvelopeSchema.parse({
-      taskId: "task_1",
-      revision: 1,
-      state: baseState(),
-    });
-    expect(parsed.state.transitionId).toBe(TRANSITION_ULID);
-  });
-});
-
-describe("applyTaskStateEnvelope", () => {
-  it.each([
-    ["nothing cached", null, 1, "apply"],
-    ["strictly newer", 4, 5, "apply"],
-    ["much newer", 4, 99, "apply"],
-    ["equal", 4, 4, "ignore_equal"],
-    ["one behind", 4, 3, "ignore_stale"],
-    ["far behind", 40, 1, "ignore_stale"],
-  ] as const)("%s: cached=%s incoming=%s -> %s", (_name, cached, incoming, expected) => {
-    const current = cached === null ? null : { revision: cached };
-    expect(applyTaskStateEnvelope(current, { revision: incoming })).toBe(expected);
-  });
-
-  it("an equal revision is idempotent, not an error — duplicate publication is allowed by design", () => {
-    expect(applyTaskStateEnvelope({ revision: 7 }, { revision: 7 })).toBe("ignore_equal");
-  });
-
-  it("state cannot regress when two patches arrive reversed", () => {
-    // The server committed 5 then 6, but the socket delivered 6 then 5.
-    let held = { revision: 4 };
-    const delivery = [{ revision: 6 }, { revision: 5 }];
-    for (const incoming of delivery) {
-      if (applyTaskStateEnvelope(held, incoming) === "apply") held = incoming;
-    }
-    expect(held.revision).toBe(6);
-  });
-
-  it("a long out-of-order burst converges on the highest revision", () => {
-    let held: { revision: number } | null = null;
-    for (const incoming of [
-      { revision: 3 },
-      { revision: 9 },
-      { revision: 1 },
-      { revision: 9 },
-      { revision: 7 },
-    ]) {
-      if (applyTaskStateEnvelope(held, incoming) === "apply") held = incoming;
-    }
-    expect(must(held, "expected some payload to apply").revision).toBe(9);
-  });
-
-  it("a reconnect full-snapshot heal wins over an older buffered patch", () => {
-    let held = { revision: 12 };
-    // buffered patch from before the disconnect
-    expect(applyTaskStateEnvelope(held, { revision: 10 })).toBe("ignore_stale");
-    // the heal
-    const heal = { revision: 15 };
-    expect(applyTaskStateEnvelope(held, heal)).toBe("apply");
-    held = heal;
-    expect(held.revision).toBe(15);
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1264,7 +1051,7 @@ describe("every DTO state fixture satisfies the invariants", () => {
   });
 
   it.each(CANONICAL_STATES)("%s: the entity contract is clean", (_name, state) => {
-    expect(checkTaskStateInvariants(state)).toEqual([]);
+    expect(taskStateSchema.safeParse(state).success).toBe(true);
   });
 });
 

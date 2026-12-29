@@ -1,11 +1,5 @@
 export { AppSecretError, assertAppSecretsKeyring } from "./keyring";
-export {
-  appSecretFingerprint,
-  appSecretFingerprints,
-  appSecretKid,
-  decryptAppSecret,
-  encryptAppSecret,
-} from "./aead";
+export { appSecretFingerprints, decryptAppSecret, encryptAppSecret } from "./aead";
 export {
   encryptSlackInstallationSecrets,
   decryptSlackBotToken,

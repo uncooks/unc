@@ -2189,7 +2189,6 @@ export const directoryRouter = router({
           accountIntegrationId: integration.id,
           provider: "slack",
           externalWorkspaceId: integration.externalWorkspaceId,
-          selfServeClaimEnabled: integration.selfServeClaimEnabled,
         },
         slackUser,
         authTest,

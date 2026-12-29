@@ -170,17 +170,6 @@ import {
   sweepReleasedDocuments,
 } from "@/server/engine/documents";
 
-export {
-  followupRepairColumns,
-  notificationConditionColumns,
-  nullRuntimeRepairColumns,
-  ownerMaterializeColumns,
-  pollRetentionColumns,
-  reviewNotifyColumns,
-  runtimeSafetyColumns,
-  taskConditionColumns,
-  validationRepairColumns,
-} from "./due-work-columns";
 export { dueWorkTime } from "./due-work-time";
 
 export const providerMergeRepairColumns = {
@@ -871,9 +860,6 @@ export async function checkRuntimeSafety(db: AppDb, runtimeId: string, now?: Dat
 }
 
 let installedJobsDisposer: (() => void) | undefined;
-
-/** Custom jobs pending explicit claim/sweep plan cases. */
-export const PENDING_PLAN_CASES = new Set<string>();
 
 export interface SchedulerDueWorkRegistrationOptions {
   includeRetention?: boolean;

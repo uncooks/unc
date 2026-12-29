@@ -2,10 +2,8 @@ import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
   collectNotificationPublicationKeys,
   resolveNotificationSubjects,
-  withNotificationPublicationTransaction,
 } from "@/server/notifications/notifications";
 import { and, eq } from "drizzle-orm";
-import type { AppDb } from "@/server/db/client";
 import { plans, taskStates, tasks } from "@/server/db/schema";
 import { ensureTaskPlanCycleClaimTx, nextTaskPlanRevisionTx } from "@/server/engine/plan-serial";
 import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
@@ -22,18 +20,9 @@ export interface ExactCurrentPlanSnapshotInput {
 /**
  * Atomically install an explicitly identified plan as a task's cycle-owned
  * current plan. This is deliberately a setup seam for dev/test/E2E fixtures;
- * live lifecycle writers must append typed facts through the projector. It never chooses a
- * plan by recency and refuses to overwrite an existing current owner.
+ * live lifecycle writers must append typed facts through the projector. It never
+ * chooses a plan by recency and refuses to overwrite an existing current owner.
  */
-export async function installExactCurrentPlanSnapshot(
-  db: AppDb,
-  input: ExactCurrentPlanSnapshotInput,
-): Promise<void> {
-  await withNotificationPublicationTransaction(db, (tx) =>
-    installExactCurrentPlanSnapshotTx(tx, input),
-  );
-}
-
 export async function installExactCurrentPlanSnapshotTx(
   tx: Tx,
   input: ExactCurrentPlanSnapshotInput,
