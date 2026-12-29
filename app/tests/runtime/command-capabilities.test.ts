@@ -1,3 +1,4 @@
+import { HOST_RUNTIME_CAPABILITIES } from "../helpers/runtime-capabilities";
 import {
   markProjectHardDeletionStarted,
   startProjectHardDeletion,
@@ -72,7 +73,6 @@ import {
   controlPlaneToRuntimeMessageSchema,
   type CommandAckMessage,
   type ControlPlaneToRuntimeMessage,
-  HOST_RUNTIME_CAPABILITIES,
   TOOLCHAINS_CAPABILITY,
   configureToolchainsAckResultSchema,
   OPENCODE_AUTH_CAPABILITY,

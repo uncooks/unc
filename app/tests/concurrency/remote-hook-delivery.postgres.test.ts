@@ -1,3 +1,4 @@
+import { seedRuntimeSnapshotCursor } from "../helpers/runtime-snapshot";
 import { FOLLOWUP_REMOVAL_WAIT_CODE } from "@/server/engine/agent-data-removal-state";
 import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
@@ -4638,13 +4639,14 @@ describePostgres("remote webhook transport", () => {
     ) {
       const { handleRuntimeSignal } = await import("@/server/runtime/signals");
       const { activeAgentsSignal, TEST_STREAM_EPOCH } = await import("../helpers/runtime-signal");
-      const { installActiveAgentsSnapshot } = await import("@/server/runtime/state-stream-order");
       const authority = must(authorityForRuntime(runtimeId), "runtime");
       const connectionId = authority.connectionId;
       if (!offset)
-        await first.db.transaction((tx) =>
-          installActiveAgentsSnapshot(tx, authority, activeAgentsSignal([], connectionId)),
-        );
+        expect(
+          await first.db.transaction((tx) =>
+            seedRuntimeSnapshotCursor(tx, authority, activeAgentsSignal([], connectionId)),
+          ),
+        ).toEqual({ installed: true });
       const agent = must(
         (await first.db.select().from(agents).where(eq(agents.taskId, taskId)))[0],
         "reopened agent",
@@ -8285,16 +8287,15 @@ describePostgres("remote webhook transport", () => {
       if (race) {
         const authority = must(authorityForRuntime(runtimeId), "runtime");
         const { activeAgentsSignal } = await import("../helpers/runtime-signal");
-        const { installActiveAgentsSnapshot } = await import("@/server/runtime/state-stream-order");
         expect(
           await first.db.transaction((tx) =>
-            installActiveAgentsSnapshot(
+            seedRuntimeSnapshotCursor(
               tx,
               authority,
               activeAgentsSignal([], authority.connectionId),
             ),
           ),
-        ).toBe(true);
+        ).toEqual({ installed: true });
         const id = randomUUID(),
           deliveryId = randomUUID();
         await first.db.insert(pendingAgentInputs).values({

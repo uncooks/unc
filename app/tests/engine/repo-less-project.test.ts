@@ -1,3 +1,4 @@
+import { HOST_RUNTIME_CAPABILITIES } from "../helpers/runtime-capabilities";
 import { agentDataRemovals } from "@/server/db/schema";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import {
@@ -14,7 +15,6 @@ import { updateTaskPolicy } from "../helpers/fixtures";
 
 import { flushBackgroundWork } from "@/server/engine/background";
 import {
-  HOST_RUNTIME_CAPABILITIES,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
   RUNTIME_PROTOCOL_VERSION,
 } from "@/server/runtime/protocol";

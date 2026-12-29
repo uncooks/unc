@@ -137,7 +137,7 @@ import {
   markRuntimeUnready,
   registerStubRuntimeSocket,
 } from "@/server/runtime/connection";
-import { HOST_RUNTIME_CAPABILITIES } from "@/server/runtime/protocol";
+import { HOST_RUNTIME_CAPABILITIES } from "../helpers/runtime-capabilities";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import {
   admitPreparedInboxOccurrence,

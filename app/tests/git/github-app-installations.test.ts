@@ -16,7 +16,7 @@ import {
 import { githubAppPublicFields } from "@/server/git/github-app/projection";
 import type { GithubAppCapabilities } from "@/server/db/json-types";
 import { parseGithubAppInstallation } from "@/server/git/github-app/client";
-import { GITLAB_HOST_OPERATION_TYPES } from "@/server/runtime/protocol";
+import type { ProviderOperationType } from "@/server/runtime/protocol";
 import { githubAppCapabilitiesSchema, githubAppCoverageEntrySchema } from "@/server/db/json-types";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -46,6 +46,14 @@ import {
   signGithubWebhook,
   signGitlabWebhook,
 } from "../helpers/fake-forge-webhooks";
+
+/** Provider operations that run against a bare GitLab origin. */
+const GITLAB_HOST_OPERATION_TYPES = [
+  "gitlabBotIdentity",
+  "gitlabBotCoverage",
+  "gitlabBotProjects",
+  "gitlabProjectLookup",
+] as const satisfies readonly ProviderOperationType[];
 
 async function verifyGitHubSignature(body: string, secret: string, signature: string) {
   const key = await crypto.subtle.importKey(
