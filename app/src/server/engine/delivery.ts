@@ -521,49 +521,6 @@ async function reminderPhaseDenied(
   return !facts || !nudgePhaseAllows(kind, facts.phase, facts);
 }
 
-/**
- * Why a message ended up in `pending_agent_inputs` instead of a live PTY.
- *
- * `{queued: true}` alone is not enough to talk to a human with: it covers both
- * an agent that is mid-turn and will drain this within the second, and a task
- * whose runtime is gone. Every branch that queues names its own case here.
- *
- *  * `busy` — the agent is alive and working; the flush/idle drain picks this
- *    up on its current or next turn;
- *  * `dreaming` — a memory-review prompt owns the PTY right now;
- *  * `shutting_down` — a stop has been requested (`shutdownRequestedAt`) and the
- *    process is on its way out, so nothing is going to read this before it dies;
- *  * `respawning` — no live process: the agent exited or errored and a respawn
- *    is being attempted, or a dormant/parked task is being woken for it;
- *  * `disconnected` — the runtime is not connected at all;
- *  * `forced` — the caller demanded a durable row and never wanted a live send;
- *  * `lock_lost` — the agent looked deliverable, then the row-locked recheck
- *    disagreed and the EXECUTION moved (a reset, or the runtime went away). A
- *    recheck that only caught the agent starting a turn is `busy` instead —
- *    same generation, same live runtime, drained within the second;
- *  * `send_failed` — the send itself threw after the target validated.
- *
- * The last two matter most and are the easiest to get wrong: the agent was
- * live a moment earlier, so nothing else on any surface tells the reader that
- * their message is now sitting in a queue.
- */
-
-/**
- * Which queue outcomes owe the human a sentence.
- *
- * Not every wait is worth saying out loud. `busy` means the agent is mid-turn
- * and reads the message on this turn or the next. In that case the eyes
- * reaction on the message is the complete story, and queued prose would be
- * immediately stale.
- *
- * Everything else is a wait no other surface reports: no live process, no
- * runtime, a blocker somebody else has to resolve, a process being killed, an
- * execution that moved between the read and the send, a send that threw.
- *
- * Lives here rather than with the Slack transports because it is a property of
- * the reason.
- */
-
 export interface DeliverOpts {
   taskId: string;
   targetAgentId: number;
