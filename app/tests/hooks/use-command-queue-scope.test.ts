@@ -3,7 +3,7 @@ import type { Context, EffectCallback, Provider, ReactElement } from "react";
 import type { CommandOutbox } from "@/lib/command-outbox";
 
 const hooks = vi.hoisted(() => ({
-  contexts: new Map<object, CommandOutbox | string>(),
+  contexts: new Map<object, CommandOutbox>(),
   enqueue: vi.fn<CommandOutbox["enqueue"]>(() => Promise.resolve({ ok: true, id: "command-1" })),
   effects: [] as EffectCallback[],
   forget: vi.fn(),
@@ -16,10 +16,10 @@ vi.mock("react", async (original) => ({
   useState: <T>(initial: T) => [
     initial,
     () => {
-      /* State changes are outside queue stamping. */
+      /* No render is needed to observe enqueue calls. */
     },
   ],
-  // Effects are collected; scope tests leave outbox startup to its own tests.
+  // Collect effects without starting the provider's outbox.
   useEffect: (effect: EffectCallback) => {
     hooks.effects.push(effect);
   },
@@ -72,7 +72,7 @@ afterEach(() => {
   hooks.contexts.clear();
 });
 
-describe("command queue scope stamping", () => {
+describe("command submission", () => {
   it("submits both commands to their default task queue", () => {
     void useSubmitCommand()({
       kind: "answerUserQuestion",
@@ -96,7 +96,9 @@ describe("command queue scope stamping", () => {
       "Stopping",
       "command-2",
     );
-    expect(hooks.enqueue.mock.calls.map(([row]) => row.queueKey)).toEqual([undefined, undefined]);
+    for (const [command] of hooks.enqueue.mock.calls) {
+      expect(command).not.toHaveProperty("queueKey");
+    }
     expect(hooks.enqueue.mock.calls.map(([row]) => row.taskId)).toEqual([
       "manager-task",
       "manager-task",

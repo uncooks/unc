@@ -7,7 +7,7 @@ import type { BrowserCommandKind } from "@/lib/command-transport";
 import type { CommandSurface } from "@/lib/command-contract";
 import { jsonValueSchema, isJsonObject, type JsonObject } from "@/lib/json-value";
 import { browserCommandRequestHash } from "@/lib/browser-command";
-import { useCommandOutbox, useCommandQueueScope } from "@/components/command-outbox-provider";
+import { useCommandOutbox } from "@/components/command-outbox-provider";
 
 import { commandDraftOwner, useCommandDraftStore } from "@/components/command-draft-provider";
 import type { EnqueueResult } from "@/lib/command-outbox";
@@ -36,7 +36,6 @@ export function jsonPayload(input: object): JsonObject {
 export function useSubmitCommand() {
   const outbox = useCommandOutbox();
   const drafts = useCommandDraftStore();
-  const queueKey = useCommandQueueScope();
   return useCallback(
     <Kind extends BrowserCommandKind>(
       request: SubmitCommandRequest<Kind>,
@@ -55,7 +54,6 @@ export function useSubmitCommand() {
       return outbox
         .enqueue({
           commandId,
-          queueKey,
           kind: request.kind,
           projectId: request.projectId,
           taskId: request.taskId,
@@ -73,6 +71,6 @@ export function useSubmitCommand() {
           return result;
         });
     },
-    [outbox, queueKey, drafts],
+    [outbox, drafts],
   );
 }
