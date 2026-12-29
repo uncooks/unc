@@ -1,7 +1,16 @@
 import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import { getAuth } from "@/server/auth/auth";
-import { agents, members, runtimes, validationRounds, validations } from "@/server/db/schema";
+import {
+  agents,
+  members,
+  runtimes,
+  tasks,
+  validationRounds,
+  validations,
+} from "@/server/db/schema";
+import { findNextWorkerDreamCandidate } from "@/server/engine/lifecycle";
+import { loadResultAssessmentSafetyFacts } from "@/server/engine/results/assessment-safety";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
@@ -65,6 +74,82 @@ describe("runtime deletion repair demand", () => {
       });
       expect(agent?.strandedRepairAt).toBeInstanceOf(Date);
       expect(await db.select().from(runtimes).where(eq(runtimes.id, runtimeId))).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("releases the review of a disconnected worker whose runtime is deleted", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const owner = await ownerCaller();
+      const lost = await createTestRuntime(db, { accountId: owner.organizationId });
+      const connected = await createTestRuntime(db, { accountId: owner.organizationId });
+      const task = await scaffoldTask(db, {
+        accountId: owner.organizationId,
+        userId: owner.userId,
+        withRuntime: {
+          coordinatorRuntimeId: connected.runtimeId,
+          workerRuntimeId: lost.runtimeId,
+        },
+      });
+      const reviewerId = task.worker?.id;
+      if (reviewerId === undefined) throw new Error("missing worker");
+      const at = new Date(Date.now() - 60_000);
+      const [reviewer] = await db
+        .update(agents)
+        .set({
+          state: "unknown",
+          pid: null,
+          processUnconfirmedAt: at,
+          shutdownRequestedAt: at,
+          dreamingRequestedAt: at,
+        })
+        .where(eq(agents.id, reviewerId))
+        .returning();
+      if (!reviewer) throw new Error("missing reviewer");
+      const [queued] = await db
+        .insert(agents)
+        .values({
+          taskId: task.taskId,
+          runtimeId: connected.runtimeId,
+          roleId: reviewer.roleId,
+          state: "idle",
+          pid: 4600,
+          agentConfig: reviewer.agentConfig,
+          worktreePath: "/queued",
+          branchName: "main",
+          wireName: "worker_2",
+          instanceIndex: 2,
+          turnIncarnationId: crypto.randomUUID(),
+          dreamingQueuedAt: at,
+        })
+        .returning({ id: agents.id });
+      await db.update(tasks).set({ quiescenceDueAt: null }).where(eq(tasks.id, task.taskId));
+      expect(await findNextWorkerDreamCandidate(db, task.taskId)).toBeUndefined();
+      expect(
+        (await loadResultAssessmentSafetyFacts(db, task.taskId, task.coordinator.id))
+          .liveUnstoppedWorkerCount,
+      ).toBe(2);
+
+      await owner.caller.runtime.delete({ id: lost.runtimeId });
+
+      const [released] = await db.select().from(agents).where(eq(agents.id, reviewerId));
+      expect(released).toMatchObject({
+        runtimeId: null,
+        dreamingRequestedAt: null,
+        dreamingQueuedAt: null,
+      });
+      const [row] = await db
+        .select({ due: tasks.quiescenceDueAt })
+        .from(tasks)
+        .where(eq(tasks.id, task.taskId));
+      expect(row?.due).toBeInstanceOf(Date);
+      expect((await findNextWorkerDreamCandidate(db, task.taskId))?.id).toBe(queued?.id);
+      expect(
+        (await loadResultAssessmentSafetyFacts(db, task.taskId, task.coordinator.id))
+          .liveUnstoppedWorkerCount,
+      ).toBe(1);
     } finally {
       await destroyTestDatabase(pglite);
     }

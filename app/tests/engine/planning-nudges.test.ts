@@ -223,6 +223,8 @@ describe("planning nudge eligibility", () => {
       observedState: "idle",
       observedIncarnationId: "inc-a",
       observedTurnEpoch: 0,
+      turnEpoch: 0,
+      processUnconfirmedAt: null,
     };
     expect(nudgeIdleIsCurrent(resting, idle)).toBe(true);
     // A turn the runtime started before the server read this Idle.
@@ -231,6 +233,18 @@ describe("planning nudge eligibility", () => {
     ).toBe(false);
     expect(nudgeIdleIsCurrent({ ...resting, observedTurnEpoch: 1 }, idle)).toBe(false);
     expect(nudgeIdleIsCurrent({ ...resting, observedState: "unknown" }, idle)).toBe(false);
+    // A lost socket erases the observation; the process may still rest on this Idle.
+    const disconnected = {
+      ...resting,
+      observedState: "unknown",
+      observedTurnEpoch: null,
+      processUnconfirmedAt: new Date(),
+    };
+    expect(nudgeIdleIsCurrent(disconnected, idle)).toBe(true);
+    expect(nudgeIdleIsCurrent(disconnected, { ...idle, turnEpoch: null })).toBe(true);
+    expect(nudgeIdleIsCurrent({ ...disconnected, turnEpoch: 1 }, idle)).toBe(false);
+    expect(nudgeIdleIsCurrent({ ...disconnected, turnIncarnationId: "inc-b" }, idle)).toBe(false);
+    expect(nudgeIdleIsCurrent({ ...disconnected, executionGeneration: 3 }, idle)).toBe(false);
     expect(
       nudgeIdleIsCurrent(
         { ...resting, turnIncarnationId: "inc-b", observedIncarnationId: "inc-b" },

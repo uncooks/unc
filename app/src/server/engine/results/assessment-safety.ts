@@ -19,7 +19,7 @@ import {
   type SQL,
 } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { alias, QueryBuilder } from "drizzle-orm/pg-core";
+import { alias, QueryBuilder, type AnyPgColumn } from "drizzle-orm/pg-core";
 import {
   agents,
   artifacts,
@@ -360,6 +360,27 @@ function workerGapSql(owner: GateOwner): SQL<boolean> {
   return sql<boolean>`exists (${workerGap})`;
 }
 
+/**
+ * A worker state Result assessment still counts. A disconnected worker counts
+ * only while it owes a review or a queued stop: its process may still be alive,
+ * and accepting now would skip that review.
+ */
+function countedWorkerState(
+  worker: Record<
+    "state" | "stopReason" | "processUnconfirmedAt" | "dreamingRequestedAt" | "dreamingQueuedAt",
+    AnyPgColumn
+  >,
+): SQL | undefined {
+  return or(
+    notInArray(worker.state, ["unknown", "errored"]),
+    eq(worker.stopReason, "idle_ttl"),
+    and(
+      isNotNull(worker.processUnconfirmedAt),
+      or(isNotNull(worker.dreamingRequestedAt), isNotNull(worker.dreamingQueuedAt)),
+    ),
+  );
+}
+
 /** The task's non-validator workers that Result assessment still counts. */
 function assessedWorkerFilter(
   worker: ReturnType<typeof alias<typeof agents, string>>,
@@ -369,7 +390,7 @@ function assessedWorkerFilter(
     eq(worker.taskId, owner.taskId),
     ne(worker.id, owner.coordinatorAgentId),
     eq(roles.isValidator, false),
-    or(notInArray(worker.state, ["unknown", "errored"]), eq(worker.stopReason, "idle_ttl")),
+    countedWorkerState(worker),
   );
 }
 
@@ -605,7 +626,7 @@ async function loadLiveUnstoppedWorkerRows(
         eq(agents.taskId, taskId),
         ne(agents.id, coordinatorAgentId),
         eq(roles.isValidator, false),
-        or(notInArray(agents.state, ["unknown", "errored"]), eq(agents.stopReason, "idle_ttl")),
+        countedWorkerState(agents),
       ),
     );
   // Sequential: a transaction handle is pinned to one connection.

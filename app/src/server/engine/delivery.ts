@@ -1,10 +1,9 @@
 import {
   AgentDataRemovalPendingError,
+  closureReviewHoldOpen,
   isAgentDataRemovalPendingError,
-  removalHoldOpen,
   removalPending,
 } from "./agent-data-removal-state";
-import { CLOSURE_REVIEW_DREAM_HOLD_MS } from "./closure-review-dream-config";
 import {
   applyPriorVerdict,
   blockedByEarlierInput,
@@ -421,6 +420,8 @@ async function reminderPhaseDenied(
           observedState: agents.runtimeObservedState,
           observedIncarnationId: agents.runtimeObservedSpawnIncarnationId,
           observedTurnEpoch: agents.runtimeObservedTurnEpoch,
+          turnEpoch: agents.turnEpoch,
+          processUnconfirmedAt: agents.processUnconfirmedAt,
         })
         .from(agents)
         .where(eq(agents.id, row.targetAgentId))
@@ -3600,18 +3601,12 @@ async function pendingInputFinalDispatchFence(
     if (
       removal &&
       !(
-        removal.scope === "checkout" &&
-        agent.wireName === "coordinator" &&
         current.row.kind === "memory_review" &&
-        states.some(
-          (state) =>
-            state.taskId === agent.taskId &&
-            state.phase === "closed" &&
-            state.outcome === "success",
-        ) &&
-        (await removalHoldOpen(
+        (await closureReviewHoldOpen(
           tx,
-          new Date(removal.createdAt.getTime() + CLOSURE_REVIEW_DREAM_HOLD_MS),
+          agent,
+          states.find((state) => state.taskId === agent.taskId),
+          removal,
         ))
       )
     )

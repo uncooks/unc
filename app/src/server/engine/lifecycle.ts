@@ -197,6 +197,7 @@ import {
   isNotNull,
   isNull,
   ne,
+  not,
   notInArray,
   or,
   sql,
@@ -3947,6 +3948,22 @@ export async function findNextWorkerDreamCandidate(
   return { ...candidate, dreamingQueuedAt: candidate.dreamingQueuedAt };
 }
 
+/**
+ * The task's one review slot is taken. A disconnected reviewer keeps it: the
+ * lost socket is not evidence that its process ended. A reviewer whose process
+ * is known to be gone does not, so a marker some abnormal exit left behind
+ * cannot pin the queue.
+ */
+function workerDreamSlotHeldSql(taskId: string) {
+  return sql`EXISTS (
+        SELECT 1 FROM ${agents} ${sql.raw("d")}
+        WHERE ${sql.raw("d.task_id")} = ${taskId}
+          AND ${sql.raw("d.dreaming_requested_at")} IS NOT NULL
+          AND (${sql.raw("d.state")} NOT IN ('unknown', 'errored')
+            OR ${sql.raw("d.process_unconfirmed_at")} IS NOT NULL)
+      )`;
+}
+
 /** The next queued worker dream read, composable into a caller's single statement. */
 export function nextWorkerDreamCandidateQuery(db: AppDbOrTx, taskId: string) {
   return db
@@ -3992,12 +4009,7 @@ export function nextWorkerDreamCandidateQuery(db: AppDbOrTx, taskId: string) {
               AND (r.payload->'dreamWake'->>'witness')::timestamptz = ${agents.dreamingQueuedAt}
           ))
         )`,
-        sql`NOT EXISTS (
-        SELECT 1 FROM ${agents} ${sql.raw("d")}
-        WHERE ${sql.raw("d.task_id")} = ${taskId}
-          AND ${sql.raw("d.dreaming_requested_at")} IS NOT NULL
-          AND ${sql.raw("d.state")} NOT IN ('unknown', 'errored')
-      )`,
+        not(workerDreamSlotHeldSql(taskId)),
       ),
     )
     .orderBy(asc(agents.dreamingQueuedAt), asc(agents.id))
@@ -4125,17 +4137,7 @@ async function dispatchWorkerDreamCandidate(
             isNull(agents.intentionalStopAt),
             startupOwned ? eq(agents.state, "idle") : undefined,
             sql`${agents.state} NOT IN ('unknown', 'errored')`,
-            // Only a *live* dreamer holds the slot. A dreamer that died mid-dream
-            // (state → unknown/errored on crash, heartbeat-timeout kill, or runtime
-            // disconnect) must not pin the queue forever: scoping the guard to live
-            // states lets the next queued worker proceed even if some abnormal-exit
-            // path failed to clear the dead dreamer's marker.
-            sql`NOT EXISTS (
-        SELECT 1 FROM ${agents} ${sql.raw("d")}
-        WHERE ${sql.raw("d.task_id")} = ${taskId}
-          AND ${sql.raw("d.dreaming_requested_at")} IS NOT NULL
-          AND ${sql.raw("d.state")} NOT IN ('unknown', 'errored')
-      )`,
+            not(workerDreamSlotHeldSql(taskId)),
           ),
         )
         .returning();

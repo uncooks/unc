@@ -2,7 +2,20 @@ import { drainTaskQuiescenceJobs } from "@/server/engine/task-quiescence-job";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { agents, artifacts, pendingAgentInputs, runtimes, tasks } from "@/server/db/schema";
+import {
+  agents,
+  artifacts,
+  events,
+  pendingAgentInputs,
+  runtimes,
+  taskEffects,
+  tasks,
+} from "@/server/db/schema";
+import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
+import {
+  ABANDONED_WORKER_DREAM_GRACE_MS,
+  settleAbandonedWorkerDream,
+} from "@/server/engine/lifecycle";
 import {
   PENDING_INPUT_CLAIM_TTL_MS,
   PENDING_INPUT_IDLE_GRACE_MS,
@@ -12,10 +25,12 @@ import { armTaskQuiescence } from "@/server/scheduler/due-work-producers";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { authorityForRuntime } from "@/server/runtime/connection";
 import { sessionAuthority } from "@/server/runtime/session-authority";
-import { handleRuntimeSignal } from "@/server/runtime/signals";
+import { handleRuntimeSignal, handleRuntimeSocketClosed } from "@/server/runtime/signals";
+import type { RuntimeSignal } from "@/server/runtime/protocol";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { seedDreamReview } from "../helpers/dream-review";
 import { scaffoldTask } from "../helpers/fixtures";
+import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import {
   activeAgentsSignal,
   TEST_CONNECTION_ID,
@@ -461,4 +476,395 @@ describe("ActiveAgents idle snapshot and an in-flight review dream", () => {
       await destroyTestDatabase(pglite);
     }
   });
+});
+
+type ReportedAgent = Extract<RuntimeSignal, { type: "ActiveAgents" }>["agents"][number];
+
+/** The control plane loses the socket; no agent process ends. */
+async function closeSocket(runtimeId: string) {
+  await handleRuntimeSocketClosed(runtimeId, sessionAuthority(runtimeId, TEST_CONNECTION_ID, 0));
+}
+
+/** The runtime connects again and reports exactly these processes. */
+async function reconnectWith(db: Db, runtimeId: string, reported: ReportedAgent[]) {
+  await db
+    .update(runtimes)
+    .set({
+      status: "connected",
+      activeConnectionId: TEST_CONNECTION_ID,
+      activeConnectionSeq: 0,
+      connectionLeaseAt: new Date(),
+    })
+    .where(eq(runtimes.id, runtimeId));
+  await handleRuntimeSignal(
+    activeAgentsSignal(reported),
+    testSignalContext({
+      runtimeId,
+      connectionId: TEST_CONNECTION_ID,
+      sessionAuthority: sessionAuthority(runtimeId, TEST_CONNECTION_ID, 0),
+      signalId: crypto.randomUUID(),
+    }),
+  );
+}
+
+function reportedCoordinator(
+  fixture: Awaited<ReturnType<typeof seedDreamReview>>,
+  overrides: Partial<ReportedAgent> = {},
+): ReportedAgent {
+  return {
+    agentId: String(fixture.coordinator.id),
+    state: "idle",
+    pid: 4400,
+    executionGeneration: fixture.coordinator.executionGeneration,
+    spawnIncarnationId: TEST_SPAWN_INCARNATION_ID,
+    ...overrides,
+  };
+}
+
+async function agentRow(db: Db, agentId: number) {
+  const [row] = await db.select().from(agents).where(eq(agents.id, agentId));
+  if (!row) throw new Error("missing agent");
+  return row;
+}
+
+async function inputIds(db: Db, agentId: number) {
+  const rows = await db
+    .select({ id: pendingAgentInputs.id })
+    .from(pendingAgentInputs)
+    .where(eq(pendingAgentInputs.targetAgentId, agentId));
+  return rows.map(({ id }) => id).sort();
+}
+
+async function suppressedInputs(db: Db, taskId: string) {
+  return db
+    .select({ id: events.id })
+    .from(events)
+    .where(and(eq(events.taskId, taskId), eq(events.eventType, "SystemInputSuppressed")));
+}
+
+const WORKER_INCARNATION_ID = "00000000-0000-4000-8000-0000000000a1";
+
+/** A review task with one worker process beside its idle coordinator, both on one runtime. */
+async function seedReviewWithWorker(db: Db, values: Partial<typeof agents.$inferInsert>) {
+  const fixture = await seedDreamReview(db, { workerState: "idle" });
+  const workerId = fixture.worker?.id;
+  if (workerId === undefined) throw new Error("missing worker");
+  await db
+    .update(agents)
+    .set({ runtimeId: fixture.runtimeId, pid: 4500, turnIncarnationId: WORKER_INCARNATION_ID })
+    .where(eq(agents.id, workerId));
+  await seedAgentLifecycleProjection(db, workerId);
+  await db.insert(artifacts).values({
+    seq: 2,
+    id: crypto.randomUUID(),
+    taskId: fixture.taskId,
+    agentId: fixture.coordinator.id,
+    type: "commit",
+    title: "work",
+    refData: { branch: fixture.coordinator.branchName, sha: "a".repeat(40), message: "work" },
+    createdAt: new Date(Date.now() - 60 * 60 * 1000),
+  });
+  await db.update(agents).set(values).where(eq(agents.id, workerId));
+  const worker = await agentRow(db, workerId);
+  const reportedWorker = (overrides: Partial<ReportedAgent> = {}): ReportedAgent => ({
+    agentId: String(workerId),
+    state: "idle",
+    pid: 4500,
+    executionGeneration: worker.executionGeneration,
+    spawnIncarnationId: WORKER_INCARNATION_ID,
+    ...overrides,
+  });
+  return { fixture, worker, reportedWorker };
+}
+
+function dreamGuard(agent: typeof agents.$inferSelect, requestedAt: Date) {
+  return {
+    kind: "dream" as const,
+    executionGeneration: agent.executionGeneration,
+    spawnIncarnationId: agent.turnIncarnationId ?? "",
+    dreamingRequestedAt: requestedAt.toISOString(),
+  };
+}
+
+describe("a control-plane disconnect keeps queued system inputs", () => {
+  it("delivers a coordinator review that was queued before the disconnect", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const seeded = await seedSentReviewDream(db);
+      const { fixture } = seeded;
+      const coordinatorId = fixture.coordinator.id;
+      await db
+        .update(pendingAgentInputs)
+        .set({ dispatchClaimedAt: null, deliveryAttemptId: null, sentSpawnIncarnationId: null })
+        .where(eq(pendingAgentInputs.id, seeded.promptId));
+
+      await closeSocket(fixture.runtimeId);
+      expect(await agentRow(db, coordinatorId)).toMatchObject({
+        state: "unknown",
+        pid: null,
+        dreamingRequestedAt: seeded.requestedAt,
+      });
+      expect(await inputIds(db, coordinatorId)).toEqual([seeded.promptId]);
+
+      vi.mocked(sendRuntimeCommand).mockClear();
+      await reconnectWith(db, fixture.runtimeId, [reportedCoordinator(fixture)]);
+      await dispatchPendingInputsForAgent(db, coordinatorId, {
+        permitSocketAuthorityFallback: true,
+      });
+
+      const [prompt] = await db
+        .select()
+        .from(pendingAgentInputs)
+        .where(eq(pendingAgentInputs.id, seeded.promptId));
+      expect(prompt?.deliveryAttemptId).not.toBeNull();
+      expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command)).toContainEqual(
+        expect.objectContaining({
+          type: "SendInput",
+          deliveryAttemptId: prompt?.deliveryAttemptId,
+        }),
+      );
+      expect(await dreamRequestedAt(db, coordinatorId)).toEqual(seeded.requestedAt);
+      expect(await suppressedInputs(db, fixture.taskId)).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("completes a coordinator review that was running at the disconnect", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const seeded = await seedSentReviewDream(db);
+      const { fixture } = seeded;
+      await db.delete(pendingAgentInputs).where(eq(pendingAgentInputs.id, seeded.promptId));
+
+      await closeSocket(fixture.runtimeId);
+      await reconnectWith(db, fixture.runtimeId, [reportedCoordinator(fixture)]);
+
+      const after = await agentRow(db, fixture.coordinator.id);
+      expect(after.dreamingRequestedAt).toBeNull();
+      expect(after.lastDreamCompletedAt?.getTime()).toBeGreaterThanOrEqual(
+        seeded.requestedAt?.getTime() ?? Infinity,
+      );
+      expect(await inputIds(db, fixture.coordinator.id)).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("leaves a finished worker shutdown review to the abandoned-review sweep", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const requestedAt = new Date(Date.now() - 1_000);
+      const { fixture, worker, reportedWorker } = await seedReviewWithWorker(db, {
+        shutdownRequestedAt: requestedAt,
+        dreamingRequestedAt: requestedAt,
+      });
+
+      await closeSocket(fixture.runtimeId);
+      await reconnectWith(db, fixture.runtimeId, [reportedCoordinator(fixture), reportedWorker()]);
+      const back = await agentRow(db, worker.id);
+      expect(back).toMatchObject({
+        state: "idle",
+        dreamingRequestedAt: requestedAt,
+        shutdownRequestedAt: requestedAt,
+      });
+
+      expect(
+        await settleAbandonedWorkerDream(db, back, {
+          now: new Date(requestedAt.getTime() + ABANDONED_WORKER_DREAM_GRACE_MS),
+        }),
+      ).toBe(true);
+      const settled = await agentRow(db, worker.id);
+      expect(settled.dreamingRequestedAt).toBeNull();
+      expect(settled.lastDreamCompletedAt).toBeInstanceOf(Date);
+      expect(
+        await db
+          .select({ id: taskEffects.id })
+          .from(taskEffects)
+          .where(
+            and(
+              eq(taskEffects.agentId, String(worker.id)),
+              eq(taskEffects.effectKind, "runtime_stop"),
+            ),
+          ),
+      ).toHaveLength(1);
+      expect(await inputIds(db, worker.id)).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("keeps every input queued for a worker in its shutdown review", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const requestedAt = new Date(Date.now() - 1_000);
+      const { fixture, worker, reportedWorker } = await seedReviewWithWorker(db, {
+        shutdownRequestedAt: requestedAt,
+        dreamingRequestedAt: requestedAt,
+      });
+      const review = ulid();
+      const other = ulid();
+      await db.insert(pendingAgentInputs).values([
+        {
+          id: review,
+          taskId: fixture.taskId,
+          targetAgentId: worker.id,
+          kind: "memory_review",
+          payload: "Session ending.",
+          dispatchGuard: dreamGuard(worker, requestedAt),
+        },
+        {
+          id: other,
+          taskId: fixture.taskId,
+          targetAgentId: worker.id,
+          kind: "review_notice",
+          payload: "A notice queued behind the review",
+        },
+      ]);
+
+      await closeSocket(fixture.runtimeId);
+      expect(await inputIds(db, worker.id)).toEqual([review, other].sort());
+      await reconnectWith(db, fixture.runtimeId, [reportedCoordinator(fixture), reportedWorker()]);
+
+      expect(await agentRow(db, worker.id)).toMatchObject({
+        shutdownRequestedAt: requestedAt,
+        dreamingRequestedAt: requestedAt,
+      });
+      expect(await inputIds(db, worker.id)).toEqual([review, other].sort());
+      expect(await suppressedInputs(db, fixture.taskId)).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("keeps a worker's place in the stop queue", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const queuedAt = new Date(Date.now() - 1_000);
+      const { fixture, worker, reportedWorker } = await seedReviewWithWorker(db, {
+        dreamingQueuedAt: queuedAt,
+      });
+
+      await closeSocket(fixture.runtimeId);
+      expect((await agentRow(db, worker.id)).dreamingQueuedAt).toEqual(queuedAt);
+      await reconnectWith(db, fixture.runtimeId, [reportedCoordinator(fixture), reportedWorker()]);
+      expect(await agentRow(db, worker.id)).toMatchObject({
+        state: "idle",
+        dreamingQueuedAt: queuedAt,
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each(["absent", "errored"] as const)(
+    "releases a worker review and resumes assessment when the snapshot reports it %s",
+    async (report) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const requestedAt = new Date(Date.now() - 1_000);
+        const { fixture, worker, reportedWorker } = await seedReviewWithWorker(db, {
+          shutdownRequestedAt: requestedAt,
+          dreamingRequestedAt: requestedAt,
+        });
+        await closeSocket(fixture.runtimeId);
+        // Assessment looks once while the worker is unconfirmed and spends its demand.
+        await db.update(tasks).set({ quiescenceDueAt: null }).where(eq(tasks.id, fixture.taskId));
+
+        await reconnectWith(db, fixture.runtimeId, [
+          reportedCoordinator(fixture),
+          ...(report === "errored"
+            ? [reportedWorker({ state: "errored", errorType: "network_error" })]
+            : []),
+        ]);
+
+        expect(await agentRow(db, worker.id)).toMatchObject({
+          dreamingRequestedAt: null,
+          lastDreamCompletedAt: null,
+        });
+        const [task] = await db
+          .select({ due: tasks.quiescenceDueAt })
+          .from(tasks)
+          .where(eq(tasks.id, fixture.taskId));
+        expect(task?.due).toBeInstanceOf(Date);
+        await drainTaskQuiescenceJobs(db, { taskId: fixture.taskId });
+        expect(await dreamRequestedAt(db, fixture.coordinator.id)).toBeInstanceOf(Date);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each([
+    { name: "a queued live worker", rested: false },
+    { name: "a queued idle-rested worker", rested: true },
+  ])("settles the stop queue of $name that the snapshot omits", async ({ rested }) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const queuedAt = new Date(Date.now() - 1_000);
+      const { fixture, worker } = await seedReviewWithWorker(db, {
+        dreamingQueuedAt: queuedAt,
+        ...(rested ? { stopReason: "idle_ttl", intentionalStopAt: queuedAt } : {}),
+      });
+      await closeSocket(fixture.runtimeId);
+      await reconnectWith(db, fixture.runtimeId, [reportedCoordinator(fixture)]);
+      expect((await agentRow(db, worker.id)).dreamingQueuedAt).toEqual(rested ? queuedAt : null);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each(["present", "absent"] as const)(
+    "settles a reminder bound to the interrupted Idle when the process is %s",
+    async (report) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const fixture = await seedDreamReview(db);
+        const agentId = fixture.coordinator.id;
+        await db
+          .update(agents)
+          .set({
+            runtimeObservedState: "idle",
+            runtimeObservedSpawnIncarnationId: TEST_SPAWN_INCARNATION_ID,
+            runtimeObservedTurnEpoch: 0,
+          })
+          .where(eq(agents.id, agentId));
+        const reminder = ulid();
+        await db.insert(pendingAgentInputs).values({
+          id: reminder,
+          taskId: fixture.taskId,
+          targetAgentId: agentId,
+          kind: "run_dev_server_nudge",
+          payload: "reminder",
+          dispatchGuard: {
+            kind: "nudge",
+            nudgeKind: "run_dev_server_nudge",
+            idle: {
+              executionGeneration: fixture.coordinator.executionGeneration,
+              spawnIncarnationId: TEST_SPAWN_INCARNATION_ID,
+              turnEpoch: 0,
+            },
+          },
+        });
+        await db.update(tasks).set({ runDevServer: true }).where(eq(tasks.id, fixture.taskId));
+
+        await closeSocket(fixture.runtimeId);
+        await dispatchPendingInputsForAgent(db, agentId);
+        expect(await inputIds(db, agentId)).toEqual([reminder]);
+
+        await reconnectWith(
+          db,
+          fixture.runtimeId,
+          report === "present" ? [reportedCoordinator(fixture, { turnEpoch: 0 })] : [],
+        );
+        const left = await db
+          .select({ id: pendingAgentInputs.id })
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.id, reminder));
+        expect(left).toEqual(report === "present" ? [{ id: reminder }] : []);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 });

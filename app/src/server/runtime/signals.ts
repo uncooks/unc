@@ -6574,9 +6574,9 @@ async function handleRuntimeSignalCore(
                 state === "errored" ? null : fencedAgent.dreamingRequestedAt;
               if (state === "errored") {
                 // A dream that errored did not complete. Clearing the marker here
-                // matches what `AgentExited` and `handleRuntimeSocketClosed` already
-                // do for their own flavours of "the dream is over" — this was the one
-                // path that left it set. It matters twice over: the dormancy sweep
+                // matches what `AgentExited` and an `ActiveAgents` snapshot that
+                // omits the process or reports it errored do for their own flavours
+                // of "the dream is over". It matters twice over: the dormancy sweep
                 // would otherwise wait out its dream timeout on an agent that is
                 // never coming back to idle, and `deliverOrQueueToAgent`'s mid-dream
                 // branch would keep queueing for an `errored`-with-live-PTY agent
@@ -9443,8 +9443,15 @@ async function closeRuntimeSessionSteps(
               devServerId: null,
               devServerUrl: null,
               playwrightSessions: null,
-              dreamingRequestedAt: pauseOwned ? a.dreamingRequestedAt : null,
-              dreamingQueuedAt: pauseOwned ? a.dreamingQueuedAt : null,
+              // A lost socket does not prove the process ended, so its review
+              // and stop-queue markers wait for the reconnect snapshot or the
+              // exit. A user-recovery fence stops the process either way.
+              ...(!pauseOwned && nextState === "errored"
+                ? { dreamingRequestedAt: null, dreamingQueuedAt: null }
+                : {
+                    dreamingRequestedAt: a.dreamingRequestedAt,
+                    dreamingQueuedAt: a.dreamingQueuedAt,
+                  }),
               resumeNudgePending: pauseOwned
                 ? a.resumeNudgePending
                 : executionInvalidated
@@ -9534,9 +9541,9 @@ async function closeRuntimeSessionSteps(
       await dispatchPendingInputsForAgent(db, snapshot.id, { authority, signal });
     }
   }
-  // Release any worker queued behind a now-disconnected dreamer. Dispatch needs
-  // a still-connected runtime for the next worker, so this is a no-op unless a
-  // sibling lives on a different (connected) runtime — harmless otherwise.
+  // A disconnected dreamer keeps the review slot until its process is confirmed.
+  // Only a fenced dreamer releases it here, for a worker queued on another
+  // (connected) runtime.
   const affectedTasks = [...new Set(rows.map((a) => a.taskId))];
   for (const tid of affectedTasks) {
     if (pausedDisconnectTasks.has(tid) || (await readTaskExecutionPaused(db, { taskId: tid })))

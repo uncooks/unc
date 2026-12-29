@@ -1,5 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
-import { agentDataRemovals, type agents } from "@/server/db/schema";
+import { CLOSURE_REVIEW_DREAM_HOLD_MS } from "./closure-review-dream-config";
+import { agentDataRemovals, type agents, type taskStates } from "@/server/db/schema";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
 import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
@@ -45,6 +46,25 @@ export async function removalPending(
     .from(agentDataRemovals)
     .where(and(eq(agentDataRemovals.runtimeId, runtimeId), eq(agentDataRemovals.agentId, agentId)));
   return row;
+}
+
+/** A successfully closed task's checkout teardown still waits for its coordinator's review. */
+export async function closureReviewHoldOpen(
+  tx: AppDbOrTx,
+  agent: Pick<typeof agents.$inferSelect, "wireName">,
+  state: Pick<typeof taskStates.$inferSelect, "phase" | "outcome"> | undefined,
+  removal: Pick<RemovalRow, "scope" | "createdAt">,
+): Promise<boolean> {
+  return (
+    removal.scope === "checkout" &&
+    agent.wireName === "coordinator" &&
+    state?.phase === "closed" &&
+    state.outcome === "success" &&
+    (await removalHoldOpen(
+      tx,
+      new Date(removal.createdAt.getTime() + CLOSURE_REVIEW_DREAM_HOLD_MS),
+    ))
+  );
 }
 
 export function noAgentDataRemovalSql(
