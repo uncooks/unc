@@ -79,7 +79,7 @@ import {
   StaleCiRead,
 } from "./ci-settle";
 
-type Preflight = "offline" | "access" | "refresh" | "rearm" | "claim" | "scheduled";
+type Preflight = "offline" | "access" | "refresh" | "claim" | "scheduled";
 const table = "forge_ci_head_states";
 export interface Claim {
   row: ForgeCiHeadState;
@@ -769,8 +769,6 @@ export function pinnedCiJob(db: AppDb, write: PinnedCiReceiptWriter) {
   }
   return {
     refresh: (id: string) => machineTransaction(db, (tx) => preflight(tx, id, "refresh")),
-    rearm: (id: string) => db.transaction((tx) => preflight(tx, id, "rearm")),
-    access: (tx: Tx, id: string) => preflight(tx, id, "access"),
     offline: (id: string) => machineTransaction(db, (tx) => preflight(tx, id, "offline")),
     scheduledClaim: (id: string) => machineTransaction(db, (tx) => preflight(tx, id, "scheduled")),
     claim: (id: string, now?: Date) =>

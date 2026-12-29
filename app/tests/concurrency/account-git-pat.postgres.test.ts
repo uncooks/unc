@@ -13,6 +13,8 @@ import {
   seedGitlabHistory,
   armLinkedPublication,
 } from "../helpers/machine-plans";
+import { accessChanged, placeableAccount } from "@/server/integrations/forge/machine-access";
+import { runtimeRepositoryDemandSql } from "@/server/runtime/repository-reach";
 import { createForgeMachineJobs } from "@/server/integrations/forge/machine-jobs";
 import { executeDueWorkItem as executeMachine } from "@/server/scheduler/due-work";
 import { proofOwners, signedHints } from "@/server/integrations/forge/ci-gitlab";
@@ -4171,19 +4173,18 @@ describePostgres("account Git PAT authority races", () => {
         "create index probe_blocked_repo on forge_ci_head_states(account_id,provider,host,forge_repo_id,id) where retry_last_error='external_cause_blocked' and due_at is null and claim_token is null; analyze forge_ci_head_states",
       );
       expect(await machineTick("ci")).toEqual([]);
-      const api = createForgeMachineJobs(b.db, machine());
       const cost = await machinePlans(writer, () =>
         b.db.transaction(async (tx) => {
           await tx
             .update(accountIntegrations)
             .set({ config: row.config })
             .where(eq(accountIntegrations.id, row.id));
-          await api.accessChanged(tx, { ...blocked, projectId: b.projectId, remoteId: b.remoteId });
+          await accessChanged(tx, { ...blocked, projectId: b.projectId, remoteId: b.remoteId });
         }),
       );
       expect(cost.blocked).toBeLessThan(200);
       expect((await b.read()).dueAt).not.toBeNull();
-      expect(await machineTick("ci")).toHaveLength(1);
+      expect(await machineTick("ci")).toMatchObject([{ id: blocked.id }]);
       expect(await a.read()).toMatchObject({ inventoryStatus: "passed" });
       expect(
         (await b.db.select().from(externalFailureCauses)).some((c) => c.blockedAt !== null),
@@ -5664,10 +5665,9 @@ describePostgres("account Git PAT authority races", () => {
       expect((await a.read()).dueAt).toBeNull();
       expect(await due(aPoll)).toBe(0);
       await change(a, [a.projectId]);
-      const api = createForgeMachineJobs(a.db, machine());
       const head = await a.read();
       await a.db.transaction((tx) =>
-        api.accessChanged(tx, { ...head, projectId: a.projectId, remoteId: a.remoteId }),
+        accessChanged(tx, { ...head, projectId: a.projectId, remoteId: a.remoteId }),
       );
       expect((await a.read()).dueAt).not.toBeNull();
       expect(await due(aPoll)).toBe(1);
@@ -5733,8 +5733,7 @@ describePostgres("account Git PAT authority races", () => {
       from forge_ci_head_states cross join generate_series(1,33)n where id=$1`,
         [f.id],
       );
-      const api = createForgeMachineJobs(f.db, machine());
-      await f.db.transaction((tx) => api.placeable(tx, accountId));
+      await f.db.transaction((tx) => placeableAccount(tx, accountId));
       const due = () =>
         writer.query("select id from forge_ci_head_states where due_at is not null");
       expect(await due()).toHaveLength(34);
@@ -5975,12 +5974,11 @@ describePostgres("account Git PAT authority races", () => {
           accountId,
         ]);
         await writer.query("analyze forge_ci_head_states;analyze runtimes");
-        const api = createForgeMachineJobs(reader.db, machine());
         const mixed = await machinePlans(reader, async () => {
           expect(await machineTick("parked")).toEqual([]);
           await reader.db.transaction(async (tx) => {
             await tx.execute(sql`update runtimes set status='connected' where id=${f.compatible}`);
-            await api.placeable(tx, accountId);
+            await placeableAccount(tx, accountId);
           });
         });
         console.info("Forge mixed placement", JSON.stringify(mixed));
@@ -12161,7 +12159,7 @@ describePostgres("account Git PAT authority races", () => {
               const wake = async (mode: "candidate" | "exact" = "exact") =>
                 (
                   await db.execute(
-                    sql`select ${machine().demand(runtimeId, new Date("2002-01-01"), mode)} as demand`,
+                    sql`select ${runtimeRepositoryDemandSql(runtimeId, new Date("2002-01-01"), mode)} as demand`,
                   )
                 ).rows[0]?.demand;
               await writer.query(

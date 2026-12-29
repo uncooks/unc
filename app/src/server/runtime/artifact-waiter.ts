@@ -13,7 +13,7 @@
  */
 
 export interface ArtifactHint {
-  /** Settles when the local signal handler resolves or rejects this id, or on timeout. */
+  /** Settles when the local signal handler resolves this id, on release, or on timeout. */
   settled: Promise<void>;
   /** Resize the hint from the original dispatch clock after the ACK reports file size. */
   setDeadline: (deadline: number) => void;
@@ -70,9 +70,6 @@ export function createArtifactWaiter() {
     },
     resolve(presentId: string): void {
       pending.get(presentId)?.resolve();
-    },
-    reject(presentId: string, error: string): void {
-      pending.get(presentId)?.reject(new Error(error));
     },
     count(): number {
       return pending.size;

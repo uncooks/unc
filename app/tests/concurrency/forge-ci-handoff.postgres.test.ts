@@ -156,10 +156,8 @@ describePostgres("CI outcome handoff commits", () => {
     return createForgeMachine(db, { upgrade: () => Promise.reject(new Error("No CI hooks")) });
   }
 
-  const placeable = (accountId: string) => {
-    const api = createForgeMachineJobs(reader.db, machineFor(reader.db));
-    return reader.db.transaction((tx) => api.placeable(tx, accountId));
-  };
+  const placeable = (accountId: string) =>
+    reader.db.transaction((tx) => placeableAccount(tx, accountId));
   async function headId(accountId: string) {
     const [row] = await reader.db
       .select({ id: forgeCiHeadStates.id })

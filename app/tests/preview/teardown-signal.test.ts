@@ -4,13 +4,11 @@ import { agents } from "@/server/db/schema";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { scaffoldTask } from "../helpers/fixtures";
-import {
-  registerTunnel,
-  getTunnelForAgent,
-  resetTunnelRegistryForTests,
-  removeTunnel,
-} from "@/server/preview/tunnel-registry";
+import { tunnelRegistry } from "@/server/preview/tunnel-registry";
 import { WebSocket } from "ws";
+
+const { registerTunnel, getTunnelForAgent, resetTunnelRegistryForTests, removeTunnel } =
+  tunnelRegistry;
 
 /**
  * Mock WebSocket for testing. Provides a minimal test double that can be
