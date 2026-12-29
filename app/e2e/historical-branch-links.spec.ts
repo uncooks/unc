@@ -279,7 +279,8 @@ async function scenario(
 type ResolverReply =
   | { status: number; data: string | null }
   | { status: number; error: string }
-  | { status: null };
+  | { status: number; unreadableBody: string }
+  | { status: null; missingResponse: string };
 
 /** Every request to the resolver, as the browser sent it, with its reply. */
 function captureResolver(page: Page, resolver = RESOLVER) {
@@ -295,26 +296,31 @@ function captureResolver(page: Page, resolver = RESOLVER) {
     if (!url.pathname.startsWith("/api/trpc/")) return;
     const path = decodeURIComponent(url.pathname.slice("/api/trpc/".length));
     if (!path.split(",").includes(resolver)) return;
-    const reply = request
-      .response()
-      .then(async (response): Promise<ResolverReply> => {
-        if (!response) return { status: null };
-        const body = (await response.json()) as {
-          result?: { data: Parameters<typeof superjson.deserialize>[0] };
-          error?: Parameters<typeof superjson.deserialize>[0];
-        };
-        if (body.result) {
+    const reply = request.response().then(
+      async (response): Promise<ResolverReply> => {
+        if (!response)
           return {
-            status: response.status(),
-            data: superjson.deserialize<string | null>(body.result.data),
+            status: null,
+            missingResponse: request.failure()?.errorText ?? "No response received",
           };
+        const status = response.status();
+        try {
+          const body = (await response.json()) as {
+            result?: { data: Parameters<typeof superjson.deserialize>[0] };
+            error?: Parameters<typeof superjson.deserialize>[0];
+          };
+          if (body.result)
+            return { status, data: superjson.deserialize<string | null>(body.result.data) };
+          const error = body.error
+            ? superjson.deserialize<{ data?: { code?: string } }>(body.error)
+            : null;
+          return { status, error: error?.data?.code ?? "unknown" };
+        } catch (error) {
+          return { status, unreadableBody: String(error) };
         }
-        const error = body.error
-          ? superjson.deserialize<{ data?: { code?: string } }>(body.error)
-          : null;
-        return { status: response.status(), error: error?.data?.code ?? "unknown" };
-      })
-      .catch((): ResolverReply => ({ status: null }));
+      },
+      (error: Error): ResolverReply => ({ status: null, missingResponse: String(error) }),
+    );
     calls.push({
       path,
       batched: url.searchParams.has("batch"),
@@ -922,21 +928,32 @@ for (const mobile of [false, true]) {
           }
         };
         // A rendered drawer can precede server-side user subscription. Only
-        // accept the authenticated snapshot of the current connection.
+        // accept signals from the current connection.
         let current: WebSocket | undefined;
         let subscribed = false;
+        let grantProjectChanges = 0;
+        let sawGrantCoverage = false;
         page.on("websocket", (socket) => {
           if (new URL(socket.url()).pathname !== "/ws/user") return;
           current = socket;
           subscribed = false;
           socket.on("framereceived", ({ payload }) => {
+            if (socket !== current) return;
             const signal = parseUserSignalJson(String(payload));
-            if (
-              socket === current &&
-              signal?.type === "noticesChanged" &&
-              signal.accountId === owner.accountId
-            )
+            if (signal?.type === "noticesChanged" && signal.accountId === owner.accountId)
               subscribed = true;
+            if (
+              signal?.type === "repositoryCoverageChanged" &&
+              signal.accountId === owner.accountId &&
+              signal.patId === integrationId
+            )
+              sawGrantCoverage = true;
+            if (
+              sawGrantCoverage &&
+              signal?.type === "projectChanged" &&
+              signal.projectId === projectId
+            )
+              grantProjectChanges++;
           });
         });
         const waitForSubscription = () =>
@@ -1066,6 +1083,8 @@ for (const mobile of [false, true]) {
                   if (!route.request().failure()) throw error;
                 });
               });
+              sawGrantCoverage = false;
+              grantProjectChanges = 0;
               await grant([]);
               expect(
                 (
@@ -1088,7 +1107,28 @@ for (const mobile of [false, true]) {
           if (change === "gap") {
             await expectCopyOnly(sha);
           } else {
+            // Revocation publishes grant loss and then the covered remote's hook
+            // reconciliation. Drain both before starting the next grant change.
+            await expect
+              .poll(() => grantProjectChanges, {
+                message: "revoke and hook reconciliation signals",
+              })
+              .toBeGreaterThanOrEqual(2);
+            sawGrantCoverage = false;
+            grantProjectChanges = 0;
+            // Regrant also reconciles the hook. Its project signal cancels any
+            // open in flight. Wait for the drawer's read started by that signal
+            // so the test clicks after the browser has handled the change.
+            const refreshed = page.waitForRequest((request) => {
+              const url = new URL(request.url());
+              return (
+                grantProjectChanges > 0 &&
+                url.pathname.includes("task.artifactSlice") &&
+                url.searchParams.get("input")?.includes(taskId) === true
+              );
+            });
             await grant([projectId]);
+            await refreshed;
             expect(await activateSha(destination)).toEqual([A.repoUrl]);
           }
           return;
@@ -2139,6 +2179,7 @@ test.describe("historical branch links — desktop lifecycle", () => {
     await expect(transcriptBranch(page, v35.eventId)).toBeVisible();
     const ssh = await s.push("ssh", "c");
     await expect(transcriptBranch(page, ssh.eventId)).toBeVisible();
+    await expect(sidebarBranch(page)).toHaveAttribute("data-artifact-id", ssh.artifactId);
     await expect(sidebarBranch(page)).toBeVisible();
     keepAlive();
     await expectStallThenRetry(page, hold, forge, sidebarBranch(page), {
