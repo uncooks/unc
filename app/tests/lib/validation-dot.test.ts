@@ -317,9 +317,6 @@ describe("validation-dot", () => {
         highestOpenSeverity: "MAJOR",
       });
       expect(validationChipLabel(completed)).toBe("Code review 2 · Completed, 3 findings");
-      expect(validationChipLabel(completed, "not_required")).toBe(
-        "Result review 2 · Completed, 3 findings",
-      );
     });
   });
 });

@@ -50,7 +50,6 @@ export interface CommentPopoverState {
 export function toggleCommentPopover(
   current: CommentPopoverState | null,
   id: string,
-  mode: CommentPopoverState["mode"] = "read",
 ): CommentPopoverState | null {
-  return current?.id === id ? null : { id, mode };
+  return current?.id === id ? null : { id, mode: "read" };
 }

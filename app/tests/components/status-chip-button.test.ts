@@ -12,13 +12,12 @@ const { StatusChipButton } = await import("@/components/status-chip-button");
  * covered against the real drawer in `e2e/sidebar-plans-validations.spec.ts`;
  * this pins the markup those tones resolve to.
  */
-function render(v: Parameters<typeof validationChipLabel>[0], selected = false): string {
+function render(v: Parameters<typeof validationChipLabel>[0]): string {
   return renderToStaticMarkup(
     createElement(StatusChipButton, {
       state: validationDotState(v),
       label: validationChipLabel(v),
       onClick: () => undefined,
-      selected,
       testId: `chip-${String(v.attempt)}`,
     }),
   );
@@ -53,20 +52,6 @@ describe("StatusChipButton", () => {
     });
     expect(html).toContain("Validation 2 · Running");
     expect(html).toContain("animate-pulse");
-  });
-
-  it("rings the chip whose findings are open", () => {
-    const v = {
-      kind: "result",
-      attempt: 3,
-      status: "completed",
-      roundStatus: "settled",
-      roundCancelledByMember: false,
-      openFindingCount: 0,
-      highestOpenSeverity: null,
-    } as const;
-    expect(render(v, true)).toContain("ring-1");
-    expect(render(v, false)).not.toContain("ring-1");
   });
 });
 

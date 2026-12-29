@@ -3,12 +3,6 @@
 import { useCallback, useMemo, type Dispatch, type SetStateAction } from "react";
 import type { PlanComment } from "@/components/plan-review";
 
-function newCommentId(): string {
-  return typeof crypto !== "undefined" && "randomUUID" in crypto
-    ? crypto.randomUUID()
-    : `c_${String(Date.now())}`;
-}
-
 /**
  * Add / edit / remove over a region-comment draft held by the caller. The
  * setters may be lifted state (the chat's plan panel), so they are deps rather
@@ -37,11 +31,5 @@ export function useRegionCommentActions(
     },
     [setComments],
   );
-  // An excerpt-less comment (no region), opened straight in the editor.
-  const addBlank = useCallback(() => {
-    const id = newCommentId();
-    setComments((prev) => [...prev, { id, quote: "", body: "" }]);
-    setEditingId(id);
-  }, [setComments, setEditingId]);
-  return useMemo(() => ({ add, remove, edit, addBlank }), [add, remove, edit, addBlank]);
+  return useMemo(() => ({ add, remove, edit }), [add, remove, edit]);
 }

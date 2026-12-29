@@ -59,7 +59,6 @@ import {
 } from "@/components/comments/comment-layers";
 import { useFocusRootOnEntry, useReviewRoot } from "@/hooks/use-review-root";
 import { isBlankMarkdown } from "@/lib/blank-markdown";
-import { cn } from "@/lib/utils";
 import { planValidationSummary, type ValidationDotInput } from "@/lib/validation-dot";
 import { validationAttemptHint } from "@/lib/validation-effort";
 import type { PlanApprovalStatus, ValidationEffort } from "@/server/db/schema";
@@ -153,7 +152,6 @@ export function PlanApprovalView({
   onOpenValidation,
   onCommentsSent,
   approveTestIdPrefix = "plan-approve-full",
-  className,
   draftReopen = false,
 }: {
   projectId: string;
@@ -193,7 +191,6 @@ export function PlanApprovalView({
   /** Distinguishes this instance's approve controls when two are mounted at
    *  once — the chat panel and the sidebar drawer can both be open. */
   approveTestIdPrefix?: string;
-  className?: string;
 }) {
   const readiness = useTaskDetailReadiness(projectId, taskId);
   const utils = trpc.useUtils();
@@ -608,7 +605,7 @@ export function PlanApprovalView({
         onKeyDown={note.onRootKeyDown}
         data-plan-owner-id={plan.id}
         data-decision-pending={pendingDecision?.kind}
-        className={cn("flex min-h-0 flex-1 flex-col overflow-hidden outline-none", className)}
+        className="flex min-h-0 flex-1 flex-col overflow-hidden outline-none"
       >
         {heavySlices.error ? (
           <div className="flex items-center justify-between gap-2 px-4 py-2 text-xs text-danger">

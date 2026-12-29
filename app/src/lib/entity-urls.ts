@@ -22,11 +22,6 @@ import { parseStoredSeq } from "@/lib/pg-limits";
 import { isUncRefNumberSegment } from "@/lib/unc-ref";
 import { hrefFor, type TenantHost } from "@/lib/tenant-host";
 
-/** Org (account) page. */
-export function orgPath(accountSlug: string): string {
-  return `/${accountSlug}`;
-}
-
 /** Project home (manager view). */
 export function projectPath(accountSlug: string, projectSlug: string): string {
   return `/${accountSlug}/${projectSlug}`;
@@ -99,13 +94,11 @@ export function createEntityUrls(tenant: TenantHost) {
       hrefFor({ accountSlug, canonicalPath: builder(accountSlug, ...args) }, tenant);
   }
   return {
-    orgPath: bind(orgPath),
     projectPath: bind(projectPath),
     taskPath: bind(taskPath),
     taskMessagePath: bind(taskMessagePath),
     documentCreatePath: bind(documentCreatePath),
     documentPath: bind(documentPath),
-    documentRevisionPath: bind(documentRevisionPath),
   };
 }
 

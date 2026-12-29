@@ -81,7 +81,6 @@ export interface TextCommentAnchors {
   remove: (id: string) => void;
   /** The live Range registered for `id`, or null. */
   rangeOf: (id: string) => Range | null;
-  clear: () => void;
   invalidate: () => void;
   /** Point is in scroll-root content coordinates. */
   hitTest: (point: Point) => string | null;

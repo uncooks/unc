@@ -46,12 +46,6 @@ export class CommandOverlayStore {
   private attempts = new Map<string, AgentCommandEvidence>();
   private settlementListeners = new Set<(entry: CommandOverlayEntry, failure?: string) => void>();
 
-  constructor(
-    private readonly settled: (entry: CommandOverlayEntry, failure?: string) => void = () => {
-      /* Optional settlement callback. */
-    },
-  ) {}
-
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -206,7 +200,6 @@ export class CommandOverlayStore {
 
   private finish(entry: CommandOverlayEntry, failure?: string): void {
     this.remove(entry.commandId);
-    this.settled(entry, failure);
     for (const listener of this.settlementListeners) listener(entry, failure);
   }
 

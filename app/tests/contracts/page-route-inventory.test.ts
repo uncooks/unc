@@ -290,9 +290,7 @@ describe("page-route-inventory", () => {
         .map((file) => pageRoute(file, appDir))
         .sort();
 
-      // Existing issue: orgPath(accountSlug) emits /:accountSlug, but there is no
-      // corresponding filesystem page. This inventory records reality and does
-      // not silently bless or repair that bare-account routing drift.
+      // A bare account path (/:accountSlug) has no filesystem page.
       expect(routes).toEqual(Object.keys(ROUTE_PROOFS).sort());
     });
 

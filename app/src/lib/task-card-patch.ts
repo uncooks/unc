@@ -1,6 +1,4 @@
 import type { TaskCardWire } from "@/lib/user-event-wire";
-import { matchesTaskStateFilter, type TaskStateFilterInput } from "@/lib/task-state/external";
-import type { TaskActivity, TaskAttention, TaskMode } from "@/lib/task-state/sets";
 
 // ---------------------------------------------------------------------------
 // Reconnect page merge (`task.listCardChanges`, Step 5) — see
@@ -33,38 +31,6 @@ export interface TaskListFilterInput {
   relatedTaskId?: string | null;
   includeArchived?: boolean;
   kinds?: ListableTaskKind[];
-  /** Interactive state filter applied to entities already resident in the client cache. */
-  state?: TaskStateFilterInput;
-}
-
-function entityFilterState(card: TaskCardWire) {
-  const attention: TaskAttention[] = [];
-  if (card.openUserQuestion) attention.push("user_question");
-  if (card.findingDecisionNeeded) attention.push("finding_decision");
-  if (card.reviewTargetId !== null) attention.push("deliverable_review");
-  if (card.degraded || card.hasAmbiguousRuntimeInputEffect || card.codeTargetPushRefused)
-    attention.push("recovery");
-  const activity: TaskActivity[] = [];
-  if (card.agentWorking) activity.push("working");
-  if (card.agentDreaming) activity.push("dreaming");
-  if (card.planValidationRunning) activity.push("plan_validation");
-  if (card.codeValidationRunning) activity.push("code_validation");
-  if (card.ciRunning) activity.push("ci");
-  const mode: TaskMode[] = [];
-  if (card.quotaPausedUntil !== null && card.quotaPausedUntil.getTime() > Date.now()) {
-    mode.push("quota_paused");
-  }
-  if (card.followup) mode.push("followup");
-  return {
-    phase: card.phase,
-    outcome: card.outcome,
-    planGate: card.planGate,
-    assessMode: card.assessMode,
-    attention,
-    activity,
-    mode,
-    health: card.degraded ? ("degraded" as const) : ("healthy" as const),
-  };
 }
 
 /**
@@ -91,7 +57,6 @@ export function taskMatchesListInput(card: TaskCardWire, input: TaskListFilterIn
   } else if (input.relatedTaskId !== undefined) {
     if (card.relatedTaskId !== input.relatedTaskId) return false;
   }
-  if (input.state && !matchesTaskStateFilter(entityFilterState(card), input.state)) return false;
   return true;
 }
 
@@ -126,7 +91,7 @@ export type MergeTaskListDeltaResult =
  * instance is routed to a targeted refetch instead of the pure merge below.
  * An absent card has no prior `relatedTaskId` to compare. Treating it as
  * harmless misses the common filtered case: a child is absent under
- * a narrowed state filter, but the server still counts it when deciding whether
+ * a narrowed list filter, but the server still counts it when deciding whether
  * its archived parent remains visible.
  */
 export function mergeTaskListDelta(

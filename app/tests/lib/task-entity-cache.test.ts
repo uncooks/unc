@@ -527,23 +527,26 @@ describe("TaskEntityCache", () => {
     expect(cache.materialize("list")).toEqual([]);
   });
 
-  it("moves tasks across state-filtered list membership", () => {
+  it("moves a failed task out of and back into the list when its archive flag changes", () => {
     const cache = new TaskEntityCache();
-    const task = entity("question", { agentWorking: false });
-    cache.hydrate(
-      "questions",
-      "list",
-      { projectId: task.projectId, state: { attention: ["user_question"] } },
-      [],
-    );
+    const task = entity("failed", {
+      phase: "closed",
+      outcome: "error",
+      closure: { outcome: "error", cause: "runtime" },
+      finishedAt: new Date(),
+      version: 1,
+    });
+    const input = { projectId: task.projectId, kinds: ["regular"] };
+    cache.hydrate("list", "list", input, [task]);
     cache.hydrate("detail", "snapshot", {}, snapshot(task));
 
-    cache.apply(task.id, { openUserQuestion: true, version: 2 });
-    expect((cache.materialize("questions") as TaskEntity[]).map((row) => row.id)).toEqual([
-      task.id,
-    ]);
-    cache.apply(task.id, { openUserQuestion: false, version: 3 });
-    expect(cache.materialize("questions")).toEqual([]);
+    cache.apply(task.id, { errorArchived: true, version: 2 });
+    expect(cache.materialize("list")).toEqual([]);
+    expect(cache.get(task.id)?.errorArchived).toBe(true);
+
+    cache.apply(task.id, { errorArchived: false, version: 3 });
+    expect((cache.materialize("list") as TaskEntity[]).map((row) => row.id)).toEqual([task.id]);
+    expect(cache.get(task.id)?.errorArchived).toBe(false);
   });
 
   it("keeps goal children and non-user sources out of the User archive as they close", () => {

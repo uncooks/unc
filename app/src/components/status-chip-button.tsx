@@ -19,15 +19,12 @@ export function StatusChipButton({
   state,
   label,
   onClick,
-  selected = false,
   testId,
 }: {
   state: DotState;
   /** The chip's visible text, and its accessible name. */
   label: string;
   onClick: () => void;
-  /** Marks the item this chip points at as the one currently open. */
-  selected?: boolean;
   testId?: string;
 }) {
   return (
@@ -44,7 +41,6 @@ export function StatusChipButton({
         // to say "Pending approval" in words — so both animations land on the
         // pulse here and the urgency is carried by the label.
         markAnimation(state.mark) !== "none" && "animate-pulse",
-        selected && "ring-1 ring-current",
       )}
     >
       {label}
