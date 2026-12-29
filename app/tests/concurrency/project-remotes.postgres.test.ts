@@ -179,7 +179,6 @@ import {
   defaultProjectRemote,
   insertProjectRemote,
   readProjectRemote,
-  repairProjectRemote,
   retireProjectRemote,
   setDefaultProjectRemote,
 } from "@/server/git/project-remotes";
@@ -3484,17 +3483,20 @@ describePostgres("project remote storage", () => {
       isDefault: true,
     };
     expect(await db.transaction((tx) => insertProjectRemote(tx, target))).toMatchObject(expected);
-    const known = await db.transaction((tx) =>
-      insertProjectRemote(tx, { ...target, projectId: "two", state: "quarantined" }),
+    const quarantined = await db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        ...target,
+        projectId: "two",
+        state: "quarantined",
+        forgeRepoId: null,
+      }),
     );
-    for (const page of pages) {
-      await expect(db.transaction((tx) => repairProjectRemote(tx, known, page))).rejects.toThrow(
-        invalid,
-      );
-    }
-    expect(await readProjectRemote(db, known)).toEqual(known);
-    await db.transaction((tx) => repairProjectRemote(tx, known, target));
-    expect(await defaultProjectRemote(db, known)).toMatchObject({ ...expected, id: known.id });
+    expect(await readProjectRemote(db, quarantined)).toMatchObject({
+      ...expected,
+      state: "quarantined",
+      isDefault: false,
+    });
+    expect(await defaultProjectRemote(db, quarantined)).toBeNull();
   });
 
   it("reserves GitLab path case variants even when quarantine has no forge ID", async () => {
@@ -3532,40 +3534,26 @@ describePostgres("project remote storage", () => {
     expect(await readProjectRemote(db, row)).toEqual(row);
   });
 
-  it("keeps quarantine reserved, refuses path reuse and repairs only a known identity", async () => {
+  it("reserves quarantined remotes without making them defaults and validates remote inserts", async () => {
     const { db } = first;
     const legacy = await db.transaction((tx) =>
       insertProjectRemote(tx, { ...repo, state: "quarantined", forgeRepoId: null }),
     );
     expect(await defaultProjectRemote(db, owner)).toBeNull();
-    await expect(db.transaction((tx) => repairProjectRemote(tx, legacy, repo))).rejects.toThrow(
-      "identity",
-    );
     await expect(db.transaction((tx) => setDefaultProjectRemote(tx, legacy))).rejects.toThrow(
       "not attached",
     );
     await expect(
       db.transaction((tx) => insertProjectRemote(tx, { ...other, name: "origin" })),
     ).rejects.toMatchObject({ cause: { code: "23505" } });
-    expect(await db.transaction((tx) => insertProjectRemote(tx, other))).toMatchObject({
-      isDefault: true,
-      name: "another",
-    });
-    const known = await db.transaction((tx) =>
-      insertProjectRemote(tx, { ...repo, projectId: "two", state: "quarantined" }),
-    );
-    await expect(db.transaction((tx) => repairProjectRemote(tx, known, other))).rejects.toThrow(
-      "identity",
-    );
+    const attached = await db.transaction((tx) => insertProjectRemote(tx, other));
+    expect(attached).toMatchObject({ isDefault: true, name: "another" });
     for (const repoUrl of invalidUrls) {
       for (const state of ["attached", "quarantined"] as const) {
         await expect(
           db.transaction((tx) => insertProjectRemote(tx, { ...repo, state, repoUrl })),
         ).rejects.toThrow(/^Expected a credential-free repository clone URL$/);
       }
-      await expect(
-        db.transaction((tx) => repairProjectRemote(tx, known, { ...repo, repoUrl })),
-      ).rejects.toThrow(/^Expected a credential-free repository clone URL$/);
     }
     for (const mismatch of [
       { ...repo, origin: "https://other.example" },
@@ -3574,19 +3562,11 @@ describePostgres("project remote storage", () => {
       await expect(db.transaction((tx) => insertProjectRemote(tx, mismatch))).rejects.toThrow(
         "authority mismatch",
       );
-      await expect(
-        db.transaction((tx) => repairProjectRemote(tx, known, mismatch)),
-      ).rejects.toThrow("authority mismatch");
     }
-    await db.transaction((tx) => repairProjectRemote(tx, known, repo));
-    expect(await defaultProjectRemote(db, known)).toMatchObject({
-      id: known.id,
-      state: "attached",
-    });
     const spec = APP_SECRET_COLUMNS.find((col) => col.table === "project_git_remotes");
     if (!spec) throw new Error("Missing rotation entry");
-    const ref = appSecretColumnRef(spec, known.id);
-    const old = encryptAppSecret({ ...ref, table: "projects", rowId: known.projectId }, "hook");
+    const ref = appSecretColumnRef(spec, attached.id);
+    const old = encryptAppSecret({ ...ref, table: "projects", rowId: attached.projectId }, "hook");
     expect(() => decryptAppSecret(ref, old)).toThrow();
     expect(decryptAppSecret(ref, encryptAppSecret(ref, "hook"))).toBe("hook");
   });
@@ -3623,17 +3603,14 @@ describePostgres("project remote storage", () => {
     return pat;
   }
 
-  it("attaches and repairs GitHub repositories with punctuation without invalidating mixed PAT coverage", async () => {
+  it("attaches GitHub repositories with punctuation without invalidating mixed PAT coverage", async () => {
     const { db } = first;
     const dot = { ...repo, repoUrl: "https://github.com/octo-org/.github" };
     const privateDot = { ...other, repoUrl: "https://github.com/octo-org/.github-private.git" };
     const attached = await db.transaction((tx) => insertProjectRemote(tx, dot));
-    const quarantined = await db.transaction((tx) =>
-      insertProjectRemote(tx, { ...privateDot, state: "quarantined" }),
-    );
-    await db.transaction((tx) => repairProjectRemote(tx, quarantined, privateDot));
+    const attachedPrivate = await db.transaction((tx) => insertProjectRemote(tx, privateDot));
     expect(attached.repoUrlKey).toBe("github.com/octo-org/.github");
-    expect(await readProjectRemote(db, quarantined)).toMatchObject({
+    expect(await readProjectRemote(db, attachedPrivate)).toMatchObject({
       state: "attached",
       repoUrlKey: "github.com/octo-org/.github-private",
     });
