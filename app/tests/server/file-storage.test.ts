@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { Readable } from "node:stream";
 import { createServer } from "node:http";
 import { Socket } from "node:net";
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LocalFileStorage } from "@/server/storage/local";
 import { S3_BODY_IDLE_TIMEOUT_MS, S3FileStorage } from "@/server/storage/s3";
