@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from "crypto";
+import { createHash, randomBytes } from "crypto";
 
 export const PAT_PREFIX = "unc_pat_";
 
@@ -32,16 +32,4 @@ export function hashPat(raw: string): string {
 /** Returns true when the bearer token looks like a PAT (has the PAT prefix). */
 export function isPat(token: string): boolean {
   return token.startsWith(PAT_PREFIX);
-}
-
-/**
- * Constant-time comparison of two equal-length hex digest strings.
- * Returns false immediately when lengths differ (no timing information is
- * leaked because the length itself is deterministic from the hash function).
- */
-export function safeEqualHash(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  const bufA = Buffer.from(a, "hex");
-  const bufB = Buffer.from(b, "hex");
-  return timingSafeEqual(bufA, bufB);
 }

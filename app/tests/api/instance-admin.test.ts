@@ -33,30 +33,6 @@ import { appRouter } from "@/server/trpc/router";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { signUpAndCreateOrganization } from "../helpers/fixtures";
 
-const page = vi.hoisted(() => ({
-  session: null as { user: { id: string; email: string } } | null,
-}));
-
-vi.mock("@/server/auth/session", () => ({
-  getSessionCached: () => Promise.resolve(page.session),
-}));
-
-// The proxy stamps the page a signed-out visit asked for; the gate returns there.
-vi.mock("next/headers", () => ({
-  headers: () => Promise.resolve(new Headers({ "x-unc-return-path": "/admin?tab=hosts" })),
-}));
-
-vi.mock("next/navigation", () => ({
-  redirect: (to: string) => {
-    throw new Error(`redirect:${to}`);
-  },
-  forbidden: () => {
-    throw new Error("forbidden");
-  },
-}));
-
-const { requireInstanceAdminPage } = await import("@/server/auth/instance-admin-page");
-
 const PEM = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({
   type: "pkcs1",
   format: "pem",
@@ -137,7 +113,6 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   resetServerEnvCache();
   vi.unstubAllGlobals();
-  page.session = null;
   await destroyTestDatabase(pglite);
 });
 
@@ -304,18 +279,6 @@ describe("instance admin", () => {
       member.caller.instanceAdmin.githubApp.startManifest({ type: "user" }),
     ).rejects.toMatchObject(forbidden);
     await expect(member.caller.instanceAdmin.githubApp.remove()).rejects.toMatchObject(forbidden);
-  });
-
-  it("page gate redirects without a session and answers 403 to non-admins", async () => {
-    const admin = await signIn(db, "admin@example.com", "admin");
-    const member = await signIn(db, "member@example.com", "member");
-    await expect(requireInstanceAdminPage()).rejects.toThrow(
-      "redirect:/login?next=%2Fadmin%3Ftab%3Dhosts",
-    );
-    page.session = { user: { id: member.userId, email: member.email } };
-    await expect(requireInstanceAdminPage()).rejects.toThrow("forbidden");
-    page.session = { user: { id: admin.userId, email: admin.email } };
-    await expect(requireInstanceAdminPage()).resolves.toBeUndefined();
   });
 });
 

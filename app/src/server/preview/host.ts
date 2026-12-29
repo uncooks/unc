@@ -92,19 +92,6 @@ export function parsePreviewHost(
   return { agentId, service: "dev-server" };
 }
 
-/**
- * Given an HTTP `Host` header value (may include port), return the agentId
- * string if this is a valid preview subdomain (any service), otherwise null.
- *
- * Thin wrapper around `parsePreviewHost` that discards the service field.
- * Prefer `parsePreviewHost` when you also need the service discriminator.
- */
-export function isPreviewHost(host: string): string | null {
-  const parsed = parsePreviewHost(host);
-  if (!parsed) return null;
-  return parsed.agentId;
-}
-
 /** Build a preview origin with the canonical public origin protocol. */
 export function buildPreviewOrigin(
   agentId: string,

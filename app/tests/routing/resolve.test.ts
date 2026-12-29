@@ -3,22 +3,16 @@ import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
 import { accounts, documents } from "@/server/db/schema";
+import { parseTaskNumber } from "@/lib/entity-urls";
 import {
   parseDocumentWireSegment,
-  parseTaskNumber,
-  resolveAccountRoute,
   resolveDocumentRoute,
   resolveProjectRoute,
   resolveTaskRoute,
 } from "@/server/routing/resolve";
 import { GET as goTask } from "@/app/api/go/task/[taskId]/route";
 import { GET as goProject } from "@/app/api/go/project/[projectId]/route";
-import {
-  buildDocumentPath,
-  buildProjectPath,
-  buildTaskPath,
-  externalTaskUrl,
-} from "@/server/routing/task-url";
+import { buildTaskPath, externalTaskUrl } from "@/server/routing/task-url";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
 import { insertDocumentFixtures } from "../helpers/document-fixtures";
@@ -100,22 +94,15 @@ describe("route resolvers", () => {
     }
   });
 
-  it("resolves account / project / task for a member; misses return null", async () => {
+  it("resolves project, task and document routes; misses return null", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { withWorker: false, taskNumber: 7, taskSlug: "task-7" });
       const acctSlug = await accountSlug(db, s.accountId);
 
-      // Account
-      expect(await resolveAccountRoute(db, s.userId, acctSlug)).toMatchObject({ id: s.accountId });
-      expect(await resolveAccountRoute(db, s.userId, "no-such-org")).toBeNull();
-      expect(await resolveAccountRoute(db, "someone-else", acctSlug)).toBeNull();
-
       // Project
       const project = await resolveProjectRoute(db, s.userId, acctSlug, s.projectSlug);
       expect(project?.id).toBe(s.projectId);
-      expect(await buildProjectPath(db, s.projectId)).toBe(`/${acctSlug}/${s.projectSlug}`);
-      expect(await buildProjectPath(db, "missing-project")).toBeNull();
       expect(await resolveProjectRoute(db, s.userId, acctSlug, "no-such-project")).toBeNull();
       expect(await resolveProjectRoute(db, "someone-else", acctSlug, s.projectSlug)).toBeNull();
 
@@ -138,9 +125,6 @@ describe("route resolvers", () => {
         body: "",
       });
       expect(await resolveDocumentRoute(db, s.projectId, 12)).toMatchObject({ id: document?.id });
-      expect(await buildDocumentPath(db, document?.id ?? "missing")).toBe(
-        `/${acctSlug}/${s.projectSlug}/documents/doc_12`,
-      );
       await db.insert(documents).values({
         id: "reserved-route-document",
         projectId: s.projectId,
@@ -149,7 +133,6 @@ describe("route resolvers", () => {
         seq: 13,
       });
       expect(await resolveDocumentRoute(db, s.projectId, 13)).toBeNull();
-      expect(await buildDocumentPath(db, "reserved-route-document")).toBeNull();
       expect(await resolveDocumentRoute(db, s.projectId, 999)).toBeNull();
     } finally {
       await destroyTestDatabase(pglite);

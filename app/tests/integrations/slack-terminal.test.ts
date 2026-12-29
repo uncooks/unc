@@ -1,5 +1,6 @@
 import { externalFailureFromError } from "@/server/external-failure/cause";
-import { appSecretFingerprint, encryptAppSecret } from "@/server/app-secrets";
+import { encryptAppSecret } from "@/server/app-secrets";
+import { appSecretFingerprint } from "@/server/app-secrets/aead";
 /** Administrative channel teardown and account-owned token revocation. */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";

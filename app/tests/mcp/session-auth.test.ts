@@ -28,7 +28,7 @@ import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers
 import { scaffoldTask } from "../helpers/fixtures";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import { handleMcpRequest } from "@/server/mcp/handler";
-import { generatePat, hashPat, isPat, safeEqualHash } from "@/server/mcp/pat";
+import { generatePat, hashPat, isPat } from "@/server/mcp/pat";
 import {
   ensureManagerTask,
   insertClientMcpManagerAgent,
@@ -880,15 +880,6 @@ describe("pat-helpers", () => {
       expect(isPat(pat.raw)).toBe(true);
       expect(isPat("some-jwt-token")).toBe(false);
       expect(isPat("unc_pat_xyz")).toBe(true);
-    });
-
-    it("safeEqualHash compares hashes", () => {
-      const pat1 = generatePat();
-      const pat2 = generatePat();
-
-      expect(safeEqualHash(pat1.hash, pat1.hash)).toBe(true);
-      expect(safeEqualHash(pat1.hash, pat2.hash)).toBe(false);
-      expect(safeEqualHash("", "")).toBe(true);
     });
   });
 });
