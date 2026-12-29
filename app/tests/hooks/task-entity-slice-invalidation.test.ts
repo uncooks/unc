@@ -91,7 +91,9 @@ describe("task-entity-slice-invalidation", () => {
     beforeEach(() => {
       coalescer = getTaskSliceInvalidationCoalescer(new QueryClient());
     });
-    afterEach(() => coalescer.stop());
+    afterEach(() => {
+      coalescer.stop();
+    });
     it("maps agents plus usage to one shared agentSlice invalidation", async () => {
       const utils = utilsFixture();
       await flushFrame(coalescer, utils, "agents", "usage");

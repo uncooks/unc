@@ -6,6 +6,7 @@ import {
   renderUncAppIconSvg,
   uncAppIconDataUrl,
   uncAppIconFilename,
+  type UncAppIconTheme,
 } from "@/lib/unc-app-icon";
 
 const UNC_APP_ICON_THEMES: readonly UncAppIconTheme[] = ["light", "dark"];

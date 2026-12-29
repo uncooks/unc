@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { patchStanza, type PatchInputFile } from "@/lib/commit-patch";
+import { patchStanza } from "@/lib/commit-patch";
 import { sortCommitsChronologically } from "@/lib/commit-order";
 import { getRepoBlobUrl, resolveFileLinkUrl } from "@/lib/repo-blob-url";
 import { expandFromRawCode, parseDiff, type HunkData, type TokenNode } from "react-diff-view";

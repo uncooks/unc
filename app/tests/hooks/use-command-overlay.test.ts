@@ -106,7 +106,7 @@ describe("task Result overlay", () => {
       healEntity: vi.fn(() => Promise.resolve()),
     };
     let unsubscribe: (() => void) | undefined;
-    let cleanup: void | (() => void) = undefined;
+    let cleanup: (() => void) | undefined;
     try {
       expect(useTaskCommandOverlay("result", "task-1", reconciliation)).toEqual([]);
       const [subscribe, snapshot, serverSnapshot] = must(
@@ -151,7 +151,8 @@ describe("task Result overlay", () => {
           (row) => row.commandId,
         ),
       ).toEqual(["command-1", "rendered"]);
-      cleanup = hooks.effects.at(-1)?.();
+      const release = hooks.effects.at(-1)?.();
+      if (typeof release === "function") cleanup = release;
       for (const id of ["other-task", "command-1", "rendered"]) {
         commandOverlay.accept(id, outcome({ commandId: id }), Date.now());
       }

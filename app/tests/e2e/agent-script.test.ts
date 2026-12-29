@@ -5,7 +5,10 @@ import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { AGENT_ERROR_KINDS as PROVIDER_ERROR_KINDS } from "@/lib/agent-error-kind";
+import {
+  AGENT_ERROR_KINDS as PROVIDER_ERROR_KINDS,
+  type AgentErrorKind,
+} from "@/lib/agent-error-kind";
 import type { JsonObject } from "@/lib/json-value";
 import { renderRead } from "@/server/mcp/render/reads";
 import {
