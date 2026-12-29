@@ -133,6 +133,8 @@ export const BINDING_WORK_LEASE_MS = 10 * 60 * 1_000;
  */
 export const SYSTEM_STEP_DISPATCH_CLAIM_TTL_MS = BINDING_WORK_LEASE_MS;
 export const BINDING_WORK_MAX_BACKOFF_MS = 60 * 60 * 1_000;
+const DEFAULT_RELEASE_DELAY_MS = 1_000;
+
 export class BindingWorkLeaseLostError extends Error {
   constructor() {
     super("binding work lease lost");
