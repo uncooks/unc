@@ -92,8 +92,8 @@ async function callTool(
         "mcp-protocol-version": "2024-11-05",
         ...(asMem
           ? { "x-unc-client": "mem" }
-          : toolName === "assign"
-            ? { "x-unc-client": "workers" }
+          : ["assign", "create_todo", "get_todo", "list_todos"].includes(toolName)
+            ? { "x-unc-client": "todos" }
             : {}),
       },
       body: JSON.stringify({

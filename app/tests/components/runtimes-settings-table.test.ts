@@ -1238,7 +1238,7 @@ describe("runtime connect instructions", () => {
       install.some(
         (node) =>
           node.props.children ===
-          "git clone https://github.com/uncooks/unc.git && cd unc && cargo install --path runtime --locked --bin runtime --bin mem --bin doc --bin workers",
+          "git clone https://github.com/uncooks/unc.git && cd unc && cargo install --path runtime --locked --bin runtime --bin mem --bin doc --bin workers --bin todos",
       ),
     ).toBe(true);
     expect(

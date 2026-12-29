@@ -73,16 +73,26 @@ async function callTool(
   token: string,
   name: string,
   args: Record<string, JsonValue> = {},
-  client: "mem" | "doc" | "workers" | undefined = [
-    "assign",
+  client: "mem" | "doc" | "workers" | "todos" | undefined = [
     "add_worker",
     "fork_agent",
     "stop_agent",
-    "ask_agent",
     "list_agents",
   ].includes(name)
     ? "workers"
-    : undefined,
+    : [
+          "assign",
+          "create_todo",
+          "answer_question",
+          "resolve_blocker",
+          "complete_todo",
+          "finish_assignment",
+          "list_todos",
+          "get_todo",
+          "raise_blocker",
+        ].includes(name)
+      ? "todos"
+      : undefined,
 ): Promise<ToolResponse> {
   const response = await handleMcpRequest(
     new Request("http://localhost/mcp", {

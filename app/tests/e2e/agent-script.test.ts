@@ -1061,14 +1061,14 @@ describe("coordination steps", () => {
       ]);
       expect(mcp.clients).toEqual([
         "workers",
+        "todos",
+        "todos",
         "workers",
-        "workers",
-        "workers",
         undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
+        "todos",
+        "todos",
+        "todos",
+        "todos",
       ]);
     },
   );

@@ -797,7 +797,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
   );
   await expect(
     page.getByText(
-      "git clone https://github.com/uncooks/unc.git && cd unc && cargo install --path runtime --locked --bin runtime --bin mem --bin doc --bin workers",
+      "git clone https://github.com/uncooks/unc.git && cd unc && cargo install --path runtime --locked --bin runtime --bin mem --bin doc --bin workers --bin todos",
       { exact: true },
     ),
   ).toBeVisible();
