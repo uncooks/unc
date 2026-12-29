@@ -99,36 +99,39 @@ export function registerTodoTools(
   runTool: RunTool,
   runMutationTool: RunMutationTool = unfencedMutationRunner(db, runTool),
   runPhasedMutationTool: RunPhasedMutationTool = unfencedPhasedMutationRunner(db, runTool),
+  workersClient = false,
 ): void {
   const isCoordinator = session.role === "coordinator";
 
-  server.registerTool(
-    "ask_agent",
-    {
-      description:
-        "Ask another agent on this task a question. Creates a question todo on them. You need to be idle in order to receive the answer.",
-      inputSchema: {
-        agent_id: z.string().min(1).describe("Target agent id"),
-        content: z.string().min(1).max(32768),
-        parent_id: z
-          .number()
-          .int()
-          .positive()
-          .optional()
-          .describe("Optional: id of a blocker todo you hold, for cascade context"),
-      },
-    },
-    async (input: { agent_id: string; content: string; parent_id?: number }, extra) =>
-      runMutationTool(
-        "ask_agent",
-        input,
-        async (db) => {
-          const { id, queued } = await mcpAskAgent(db, session, input);
-          return { id, ...(queued !== undefined ? { queued } : {}) };
+  if (workersClient) {
+    server.registerTool(
+      "ask_agent",
+      {
+        description:
+          "Ask another agent on this task a question. Creates a question todo on them. You need to be idle in order to receive the answer.",
+        inputSchema: {
+          agent_id: z.string().min(1).describe("Target agent id"),
+          content: z.string().min(1).max(32768),
+          parent_id: z
+            .number()
+            .int()
+            .positive()
+            .optional()
+            .describe("Optional: id of a blocker todo you hold, for cascade context"),
         },
-        { invocationId: mcpToolCommandId(session, "ask_agent", extra.requestId) },
-      ),
-  );
+      },
+      async (input: { agent_id: string; content: string; parent_id?: number }, extra) =>
+        runMutationTool(
+          "ask_agent",
+          input,
+          async (db) => {
+            const { id, queued } = await mcpAskAgent(db, session, input);
+            return { id, ...(queued !== undefined ? { queued } : {}) };
+          },
+          { invocationId: mcpToolCommandId(session, "ask_agent", extra.requestId) },
+        ),
+    );
+  }
 
   if (!isCoordinator) {
     server.registerTool(
@@ -154,8 +157,8 @@ export function registerTodoTools(
   if (session.isValidator) return;
 
   const createTodoDesc = isCoordinator
-    ? "Create a self-tracking todo (progress note) on yourself. To assign work use `assign`; to ask a question use `ask_agent`/`ask_user`."
-    : "Create a self-tracking todo (progress note) on yourself. To ask a question use `ask_agent`; to escalate use `raise_blocker`.";
+    ? "Create a self-tracking todo (progress note) on yourself. Use `workers assign` to delegate, `workers ask` for colleagues, and `ask_user` for users."
+    : "Create a self-tracking todo (progress note) on yourself. To ask a colleague use `workers ask`; to escalate use `raise_blocker`.";
 
   server.registerTool(
     "create_todo",

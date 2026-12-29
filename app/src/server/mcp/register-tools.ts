@@ -24,6 +24,7 @@ import {
 import { planGateError } from "@/server/mcp/plan-gate";
 import { mcpPauseToolPolicy, mcpToolBlockedByPause, taskPausedToolError } from "./pause-gate";
 import { gateToolDiagrams } from "./diagram-gate";
+import { withRootCommitObserver } from "@/server/scheduler/dispatch-collection";
 import { readTaskExecutionPaused } from "@/server/task-state/pause-policy";
 import { publicErrorMessage, reportPublicFailure } from "@/server/public-error";
 import type { McpServer, ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -183,10 +184,30 @@ function assertRejectsUnknownKeys(toolName: string, schema: ClosedToolSchema): v
   }
 }
 
+const WORKERS_CLI_TOOLS = new Set([
+  "add_worker",
+  "ask_agent",
+  "assign",
+  "fork_agent",
+  "get_agent",
+  "list_agents",
+  "stop_agent",
+]);
+
+function isDeliberateRefusal(error: Error): error is McpToolError {
+  return isMcpToolError(error) && !error.failure;
+}
+
+function refusalText(message: string, presentation: McpPresentationMode, mark: boolean) {
+  const result = errText(message, presentation);
+  return mark ? { ...result, _meta: { "unc/refusal": true } } : result;
+}
+
 export function closeToolSchemas(
   server: McpServer,
   taskListPublicationPolicies = new Map<string, "committed_creation">(),
   presentation: McpPresentationMode = "machine",
+  workersClient = false,
 ): ToolRegistrar {
   const schemas = new Map<string, ClosedToolSchema | undefined>();
   if (presentation === "text" && "server" in server) {
@@ -201,9 +222,10 @@ export function closeToolSchemas(
         if (!call.success || !toolResult.success || !toolResult.data.isError) return result;
         const name = call.data.params.name;
         if (!schemas.has(name)) {
-          return errText(
+          return refusalText(
             `invalid arguments for ${name}\ntool: Tool ${name} not found`,
             presentation,
+            workersClient,
           );
         }
         const inputSchema = schemas.get(name);
@@ -212,25 +234,34 @@ export function closeToolSchemas(
           const issues = parsed.error.issues.map(
             (issue) => `${issue.path.map(String).join(".") || "arguments"}: ${issue.message}`,
           );
-          return errText(`invalid arguments for ${name}\n${issues.join("\n")}`, presentation);
+          return refusalText(
+            `invalid arguments for ${name}\n${issues.join("\n")}`,
+            presentation,
+            workersClient,
+          );
         }
         return result;
       });
     };
   }
-  const invoke = async (fn: () => ReturnType<ToolCallback>) => {
+  const invoke = async (name: string, fn: () => ReturnType<ToolCallback>) => {
     try {
       return await fn();
     } catch (error) {
       const normalized = error instanceof Error ? normalizeMcpToolError(error) : error;
       return tracer.startActiveSpan("mcp.callback.failure", (span) => {
         try {
-          if (normalized instanceof Error && isMcpToolError(normalized) && !normalized.failure) {
+          const refused = normalized instanceof Error && isDeliberateRefusal(normalized);
+          if (refused) {
             recordRejection(span, "mcp_tool_refusal", { "mcp.tool.error": normalized.message });
           } else {
             recordError(span, normalized as Error, "mcp callback failed before tool execution");
           }
-          return errText(publicErrorMessage(normalized), presentation);
+          return refusalText(
+            publicErrorMessage(normalized),
+            presentation,
+            refused && workersClient && WORKERS_CLI_TOOLS.has(name),
+          );
         } finally {
           span.end();
         }
@@ -245,7 +276,7 @@ export function closeToolSchemas(
       if (inputSchema === undefined) {
         schemas.set(name, undefined);
         server.registerTool(name, { ...sdkConfig, inputSchema: undefined }, (extra) =>
-          invoke(() => (cb as ToolCallback)(extra)),
+          invoke(name, () => (cb as ToolCallback)(extra)),
         );
         return;
       }
@@ -258,7 +289,7 @@ export function closeToolSchemas(
       }
       schemas.set(name, closed);
       server.registerTool(name, { ...sdkConfig, inputSchema: closed }, (input, extra) =>
-        invoke(() => (cb as ToolCallback<StrictToolSchema>)(input, extra)),
+        invoke(name, () => (cb as ToolCallback<StrictToolSchema>)(input, extra)),
       );
     },
   };
@@ -531,6 +562,8 @@ export interface RegisterMcpToolsOptions {
    * for non-manager tasks; the manager's document tools ignore it.
    */
   documentClient?: boolean;
+  /** Show the colleague commands to an authenticated runtime's `workers` CLI. */
+  workersClient?: boolean;
   /**
    * This process's positive cache of agent ids that already passed the
    * first-`save_memory` reflection gate; the durable claim is
@@ -773,8 +806,14 @@ export async function registerMcpTools(
 ): Promise<void> {
   const presentation = options.presentation ?? session.presentation ?? "text";
   session = { ...session, presentation };
+  const workersClient = options.workersClient === true && session.source === "runtime";
   const taskListPublicationPolicies = new Map<string, "committed_creation">();
-  const closedServer = closeToolSchemas(rawServer, taskListPublicationPolicies, presentation);
+  const closedServer = closeToolSchemas(
+    rawServer,
+    taskListPublicationPolicies,
+    presentation,
+    workersClient,
+  );
   const server: ToolRegistrar = gateToolDiagrams({
     registerTool(name, config, callback) {
       mcpPauseToolPolicy(name);
@@ -782,6 +821,7 @@ export async function registerMcpTools(
     },
   });
   const runTool: RunTool = async (toolName, input, fn, journalOwned = false) => {
+    const markRefusal = workersClient && WORKERS_CLI_TOOLS.has(toolName);
     let authority: Awaited<ReturnType<typeof loadActiveValidatorAuthority>> = null;
     let executionPaused = false;
     try {
@@ -791,7 +831,7 @@ export async function registerMcpTools(
         agentId: session.agentId,
       });
       if (executionPaused && mcpToolBlockedByPause(toolName))
-        return errText(taskPausedToolError(session), presentation);
+        return refusalText(taskPausedToolError(session), presentation, markRefusal);
       if (session.source === "runtime") await assertCurrentAgentGeneration(db, session);
       if (session.isValidator)
         authority = await loadActiveValidatorAuthority(
@@ -805,14 +845,18 @@ export async function registerMcpTools(
         );
       }
     } catch (error) {
-      return errText(reportPublicFailure(error, "mcp-authority"), presentation);
+      return refusalText(
+        reportPublicFailure(error, "mcp-authority"),
+        presentation,
+        markRefusal && error instanceof Error && isDeliberateRefusal(error),
+      );
     }
     const gateError = planGateError(toolName, {
       ...session,
       phase: session.taskState.phase,
       planGate: session.taskState.planGate,
     });
-    if (gateError) return errText(gateError, presentation);
+    if (gateError) return refusalText(gateError, presentation, markRefusal);
     // Poll-loop circuit breaker: an agent busy-polling read-only status tools
     // while awaiting its own reply is livelocked (polling keeps it `working`,
     // which is exactly what blocks reply delivery). Short-circuit the poll and
@@ -838,7 +882,11 @@ export async function registerMcpTools(
           );
       pollNudge = executionPaused ? null : await maybePollLoopNudge(db, session, toolName, input);
     } catch (error) {
-      return errText(reportPublicFailure(error, "mcp-poll-gate"), presentation);
+      return refusalText(
+        reportPublicFailure(error, "mcp-poll-gate"),
+        presentation,
+        markRefusal && error instanceof Error && isDeliberateRefusal(error),
+      );
     }
     if (pollNudge !== null) {
       await appendTaskEvent(db, {
@@ -854,7 +902,7 @@ export async function registerMcpTools(
           ...(options.client ? { client: options.client } : {}),
         },
       });
-      return errText(pollNudge, presentation);
+      return refusalText(pollNudge, presentation, markRefusal);
     }
     return tracer.startActiveSpan(
       `mcp.tool.${toolName}`,
@@ -866,6 +914,8 @@ export async function registerMcpTools(
         },
       },
       async (span) => {
+        const status = { committed: false };
+        let bodyReturned = false;
         try {
           const journal: SuccessfulJournal = async (writer, data, receipt) => {
             const { wireData, meta } = describeToolResult(data);
@@ -965,10 +1015,13 @@ export async function registerMcpTools(
               await ("$client" in writer ? writer.transaction(record) : record(writer));
             } else await appendTaskEvent(writer, event);
           };
-          const invoke = () => fn(journal);
+          // A fenced worker call may commit before its dispatch or audit fails.
+          const invoke = () =>
+            markRefusal ? withRootCommitObserver(status, () => fn(journal)) : fn(journal);
           const data = await (authority
             ? validatorRequestAuthority.run(authority, invoke)
             : invoke());
+          bodyReturned = true;
           const { wireData, meta, materialization, plainText } = describeToolResult(data);
           if (!journalOwned) {
             // Channel post prose is retained in the audit. Keep SQL parameters
@@ -1023,16 +1076,20 @@ export async function registerMcpTools(
           // A refusal (`McpToolError` with `failure` false) is the tool's
           // answer to the agent: the span records it and nothing is logged. A
           // failure `McpToolError` and every other error get one ERROR record.
-          if (e instanceof Error && isMcpToolError(e) && !e.failure) {
+          const refused = e instanceof Error && isDeliberateRefusal(e);
+          if (refused) {
             recordRejection(span, "mcp_tool_refusal", {
               "mcp.tool.error": msg,
               "exception.type": e.name,
             });
-            if (e.agentText !== undefined) return errText(e.agentText, presentation);
           } else {
             recordError(span, e as Error, `mcp tool ${toolName} failed`);
           }
-          return errText(publicErrorMessage(e), presentation);
+          return refusalText(
+            (refused ? e.agentText : undefined) ?? publicErrorMessage(e),
+            presentation,
+            markRefusal && refused && !status.committed && !bodyReturned,
+          );
         } finally {
           span.end();
         }
@@ -1190,6 +1247,7 @@ export async function registerMcpTools(
       runMutationTool,
       runResultMutationTool,
       runPhasedMutationTool,
+      workersClient,
     );
     if (mayRequestDocumentAccess(session)) {
       const coordinatorServer = composed?.coordinator ?? server;
@@ -1258,7 +1316,15 @@ export async function registerMcpTools(
     registerWireframeTools(server, db, session, runTool, runRuntimeIoMutationTool);
   }
   if (session.source === "runtime") {
-    registerTodoTools(server, db, session, runTool, runMutationTool, runPhasedMutationTool);
+    registerTodoTools(
+      server,
+      db,
+      session,
+      runTool,
+      runMutationTool,
+      runPhasedMutationTool,
+      workersClient,
+    );
   }
 
   if (session.source === "runtime") {

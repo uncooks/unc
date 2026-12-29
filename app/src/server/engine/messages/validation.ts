@@ -481,5 +481,5 @@ export function formatGoalAgentCapRefusal(input: {
   requested: number;
   cap: number;
 }): string {
-  return `goal concurrency cap: ${String(input.live)} live or reserved agent(s) on the goal + ${String(input.requested)} requested exceeds the goalie budget of ${String(input.cap)} (yourself + ${String(input.cap - 1)} concurrent validators). stop_agent a validator whose verdict you already have to free its slot`;
+  return `goal concurrency cap: ${String(input.live)} live or reserved agent(s) on the goal + ${String(input.requested)} requested exceeds the goalie budget of ${String(input.cap)} (yourself + ${String(input.cap - 1)} concurrent validators). use \`workers stop\` to free the slot of a validator whose verdict you already have`;
 }
