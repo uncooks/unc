@@ -5,6 +5,7 @@ import { resultDocumentProposalRef, resultDocumentRevisionDiff } from "@/compone
 import { formatDocumentProposalRef, formatResultAttemptRef } from "@/lib/unc-ref";
 import { getAuth } from "@/server/auth/auth";
 import {
+  documentChangelog,
   documentProposals,
   documents,
   members,
@@ -1121,6 +1122,15 @@ describe("browser document diff reads", () => {
       body: "Three.",
       rationale: "Patch task notes.",
     });
+    await db
+      .update(documentChangelog)
+      .set({ action: "patch" })
+      .where(
+        and(
+          eq(documentChangelog.documentIdSnapshot, created.id),
+          eq(documentChangelog.documentVersion, patched.version),
+        ),
+      );
     const saved = await saveDocumentAsHuman(
       db,
       { projectId: writer.projectId, userId: identity.userId },

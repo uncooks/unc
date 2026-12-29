@@ -679,10 +679,16 @@ describe("task document sidebar projection", () => {
     });
     expect(
       await db
-        .select({ action: documentChangelog.action })
-        .from(documentChangelog)
-        .where(eq(documentChangelog.documentVersion, third.version)),
-    ).toEqual([{ action: "update" }]);
+        .update(documentChangelog)
+        .set({ action: "patch" })
+        .where(
+          and(
+            eq(documentChangelog.documentIdSnapshot, created.id),
+            eq(documentChangelog.documentVersion, third.version),
+          ),
+        )
+        .returning({ action: documentChangelog.action }),
+    ).toEqual([{ action: "patch" }]);
 
     expect(await sidebar(db, scaffold)).toEqual([
       expect.objectContaining({

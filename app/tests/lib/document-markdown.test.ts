@@ -534,9 +534,15 @@ describe("authored task refs", () => {
     expect(human.at(-1)).toMatchObject({ canonicalRef: task, accountSlug: "other" });
 
     const exact = "unc://alpha/result/3-2/1";
+    const quote = "unc://alpha/plan/12";
     const agent = extractAgentTaskRefs(
       [
         `See: \`${exact}\` or [attempt](${exact}).`,
+        "",
+        `> Follow ${quote}.`,
+        "",
+        "An example: `Use unc://alpha/task/13 as a label`.",
+        "",
         "<<<provider-context",
         "unc://alpha/task/99",
         "provider-context>>>",
@@ -548,6 +554,7 @@ describe("authored task refs", () => {
     );
     expect(agent.map(({ value, ref }) => [value, ref.kind])).toEqual([
       [exact, "resultItem"],
+      [quote, "plan"],
       [task, "task"],
     ]);
   });
