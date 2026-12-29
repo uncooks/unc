@@ -51,7 +51,7 @@ export interface StartRuntimeProcessOptions {
   scenarioUser?: string;
   /** The spec start time used by the shared lane-log prefix. */
   startedAt?: number;
-  /** Test seam. Production e2e specs use ../target/debug/unc. */
+  /** Test seam. Production e2e specs use ../target/debug/runtime. */
   runtimeBinary?: string;
   /** Test seam. Normal callers use registryDir(). */
   registryDirectory?: string | null;
@@ -373,7 +373,7 @@ async function startRuntimeIncarnation(
   const startedAt = opts.startedAt ?? Date.now();
   const base = new URL(opts.baseURL);
   const runtimeBinary =
-    opts.runtimeBinary ?? path.resolve(process.cwd(), "..", "target", "debug", "unc");
+    opts.runtimeBinary ?? path.resolve(process.cwd(), "..", "target", "debug", "runtime");
   const wsProtocol = base.protocol === "https:" ? "wss:" : "ws:";
   const wsURL = opts.runtimeWsURL ?? `${wsProtocol}//${base.host}/ws/runtime`;
   const mcpURL = `${base.protocol}//${base.host}/mcp`;
