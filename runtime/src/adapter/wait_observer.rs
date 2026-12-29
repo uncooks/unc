@@ -18,7 +18,6 @@ use std::hash::Hash;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceState {
     Active,
-    Progressing,
     Terminal,
     Missing,
     Unknown,
@@ -82,7 +81,7 @@ impl<K: Clone + Eq + Hash, R: Clone + PartialEq> WaitObserver<K, R> {
             return WaitDecision::Continue;
         }
         match observation.state {
-            ResourceState::Active | ResourceState::Progressing | ResourceState::Unknown => {
+            ResourceState::Active | ResourceState::Unknown => {
                 self.episodes.remove(&observation.issuing_turn);
                 WaitDecision::Continue
             }

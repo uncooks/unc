@@ -232,10 +232,6 @@ impl StoreLock {
         }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     fn open(auth_path: &Path, name: &str) -> Result<(File, PathBuf), StoreError> {
         let parent = auth_path.parent().ok_or_else(|| {
             StoreError::io(

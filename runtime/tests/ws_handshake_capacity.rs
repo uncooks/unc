@@ -123,7 +123,7 @@ async fn one_fixture_recovery_does_not_delay_another_fixture() {
     let gate = Arc::new(DelayGate::default());
     let _release = ReleaseGate(gate.clone());
     let stalled = create_client(stalled_mock.port, stalled_engine, stalled_rx).with_boot_executor(
-        Some(unc_runtime::blocking::BlockingExecutor::new(1).with_gate(gate.clone())),
+        Some(unc_runtime::blocking::BlockingExecutor::named("custom", 1).with_gate(gate.clone())),
     );
     let stalled_task = tokio::spawn(async move { stalled.run().await });
     tokio::time::timeout(Duration::from_secs(60), gate.wait_for_entries(1))
@@ -159,7 +159,7 @@ async fn accepted_boot_recovery_retains_fixture_storage_after_abort() {
     let gate = Arc::new(DelayGate::default());
     let _release = ReleaseGate(gate.clone());
     let client = create_client(mock.port, engine, shutdown_rx).with_boot_executor(Some(
-        unc_runtime::blocking::BlockingExecutor::new(1).with_gate(gate.clone()),
+        unc_runtime::blocking::BlockingExecutor::named("custom", 1).with_gate(gate.clone()),
     ));
     let workdir = client.workdir_path();
     let task = tokio::spawn(async move { client.run().await });

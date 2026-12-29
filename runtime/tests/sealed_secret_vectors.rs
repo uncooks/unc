@@ -1,6 +1,5 @@
 use serde_json::Value;
 use unc_runtime::kbs::{
-    attester::SoftwareAttester,
     client::{ControlPlaneKbs, HandshakeAck, KbsClient},
     envelope,
     key_store::AccountKeyStore,
@@ -14,7 +13,6 @@ fn typescript_handshake_vectors_open_in_rust() {
     let v = vectors();
     let broker = ControlPlaneKbs::from_private_key(
         envelope::key_bytes(v["runtime"]["privateKey"].as_str().unwrap()).unwrap(),
-        Box::new(SoftwareAttester::new("fixture-api".into())),
     )
     .unwrap();
     let ack: HandshakeAck = serde_json::from_value(v["handshakeAck"].clone()).unwrap();
@@ -41,9 +39,9 @@ fn typescript_handshake_vectors_open_in_rust() {
     )
     .unwrap();
     assert_eq!(serde_json::to_value(proof).unwrap(), v["admissionProof"]);
-    assert_eq!(keys.len(), 2);
+    assert_eq!(keys.iter().count(), 2);
     keys.clear();
-    assert!(keys.is_empty());
+    assert!(keys.iter().next().is_none());
 }
 
 #[test]
@@ -103,7 +101,7 @@ fn typescript_secret_vectors_open_in_rust() {
     let debug = format!("{keys:?}");
     assert!(!debug.contains(v["account"]["privateKey"].as_str().unwrap()));
     keys.clear();
-    assert!(keys.is_empty());
+    assert!(keys.iter().next().is_none());
 }
 
 #[test]

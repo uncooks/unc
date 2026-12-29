@@ -741,9 +741,16 @@ mod tests {
 
     async fn scripted_probe(output: &str) -> ProbeOutcome {
         let script = format!("IFS= read -r cmd && [ \"$cmd\" = /usage ] || exit 1; {output}");
-        let (session, rx) = PtySession::spawn("/bin/sh", &["-c".into(), script], None, &[])
-            .await
-            .unwrap();
+        let (session, rx) = PtySession::spawn_recorded(
+            "/bin/sh",
+            &["-c".into(), script],
+            None,
+            &[],
+            None,
+            &crate::sandbox::Restriction::None,
+        )
+        .await
+        .unwrap();
         collect_probe(session, rx, Duration::ZERO).await
     }
 
@@ -848,9 +855,16 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
     #[tokio::test]
     async fn live_child_after_pty_closure_is_killed_and_reaped() {
         let script = "trap '' INT; IFS= read -r cmd; exec 0<&- 1>&- 2>&-; exec sleep 30";
-        let (session, rx) = PtySession::spawn("/bin/sh", &["-c".into(), script.into()], None, &[])
-            .await
-            .unwrap();
+        let (session, rx) = PtySession::spawn_recorded(
+            "/bin/sh",
+            &["-c".into(), script.into()],
+            None,
+            &[],
+            None,
+            &crate::sandbox::Restriction::None,
+        )
+        .await
+        .unwrap();
         let pid = nix::unistd::Pid::from_raw(i32::try_from(session.child.id().unwrap()).unwrap());
 
         let outcome = tokio::time::timeout(
@@ -1056,9 +1070,16 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
                 "trap '' INT; IFS= read -r cmd && [ \"$cmd\" = /usage ] || exit 1; printf '{TABS}{body}\\n'; exec sleep 30"
             );
             async move {
-                let (session, rx) = PtySession::spawn("/bin/sh", &["-c".into(), script], None, &[])
-                    .await
-                    .unwrap();
+                let (session, rx) = PtySession::spawn_recorded(
+                    "/bin/sh",
+                    &["-c".into(), script],
+                    None,
+                    &[],
+                    None,
+                    &crate::sandbox::Restriction::None,
+                )
+                .await
+                .unwrap();
                 let pid =
                     nix::unistd::Pid::from_raw(i32::try_from(session.child.id().unwrap()).unwrap());
                 let outcome = tokio::time::timeout(
@@ -1114,9 +1135,16 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
                  IFS= read -r cmd && [ \"$cmd\" = /usage ] || exit 1; \
                  printf '  Settings  Status   Config   Usage   Stats\\n  Session\\n  Estimated cost: SECRET\\n'; {ending}"
             );
-            let (session, rx) = PtySession::spawn("/bin/sh", &["-c".into(), script], None, &[])
-                .await
-                .unwrap();
+            let (session, rx) = PtySession::spawn_recorded(
+                "/bin/sh",
+                &["-c".into(), script],
+                None,
+                &[],
+                None,
+                &crate::sandbox::Restriction::None,
+            )
+            .await
+            .unwrap();
             let pid =
                 nix::unistd::Pid::from_raw(i32::try_from(session.child.id().unwrap()).unwrap());
             let started = Instant::now();

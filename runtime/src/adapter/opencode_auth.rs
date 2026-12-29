@@ -136,7 +136,6 @@ impl From<HelperError> for AuthError {
 /// of these is a fixed string, so no provider response can steer it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureReason {
-    AuthorizeFailed,
     CallbackFailed,
     CodeRejected,
     ProviderUnreachable,
@@ -148,7 +147,6 @@ pub enum FailureReason {
 impl FailureReason {
     fn as_str(self) -> &'static str {
         match self {
-            FailureReason::AuthorizeFailed => "authorize_failed",
             FailureReason::CallbackFailed => "callback_failed",
             FailureReason::CodeRejected => "code_rejected",
             FailureReason::ProviderUnreachable => "provider_unreachable",

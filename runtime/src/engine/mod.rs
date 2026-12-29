@@ -15588,7 +15588,7 @@ esac
         std::fs::write(arts_dir.join("shot.png"), b"png").unwrap();
         let recording = crate::pty::recorder::pty_recording_path_for(&arts_dir);
         std::fs::write(&recording, b"{\"version\":2}\n").unwrap();
-        let snapshot = crate::engine::spawn_snapshot::spawn_snapshot_dir_for(&arts_dir);
+        let snapshot = arts_dir.join(crate::engine::spawn_snapshot::SNAPSHOT_DIR_NAME);
         std::fs::create_dir_all(&snapshot).unwrap();
         std::fs::write(snapshot.join("config.json"), b"{}").unwrap();
 
@@ -17658,7 +17658,7 @@ esac
         let record_cast = |text| {
             let mut recorder =
                 crate::pty::recorder::PtyRecorder::create(&cast, 80, 24, "xterm", 4096).unwrap();
-            recorder.record(text);
+            recorder.record_at(text, std::time::Instant::now());
             recorder.flush();
         };
         record_cast(b"S");

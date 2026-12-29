@@ -13,7 +13,6 @@ use sha2::{Digest, Sha256};
 use crate::adapter::error_classify::{
     truncate_scalars, ERROR_MESSAGE_MAX_CHARS, PROVIDER_CODE_MAX_CHARS,
 };
-pub use crate::kbs::client::{AdmissionProof, HandshakeAck};
 pub use crate::kbs::envelope::SealedEnvelope;
 use crate::kbs::{key_store::AccountKeyStore, SecretMap, WireSecret};
 
@@ -3090,12 +3089,6 @@ impl From<&crate::types::DeliveryDispositionEntry> for DeliveryDispositionWire {
 #[serde(transparent)]
 pub struct SnapshotDigest(String);
 
-impl SnapshotDigest {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
 impl<'de> Deserialize<'de> for SnapshotDigest {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -3303,21 +3296,6 @@ pub fn agent_state_to_wire(state: &AgentState) -> WireAgentState {
         }
     }
 }
-
-/// The complete set of `errorType` tokens the runtime can emit. The control
-/// plane's vocabulary must match this exactly.
-pub const ERROR_TYPE_TOKENS: &[&str] = &[
-    "overloaded",
-    "rate_limited",
-    "quota_exceeded",
-    "auth_failure",
-    "network",
-    "context_exhausted",
-    "insufficient_credits",
-    "policy_refusal",
-    "permission_prompt",
-    "unknown",
-];
 
 /// Extract a plain state string from `WireAgentState` (for snapshots).
 pub fn wire_agent_state_str(state: &WireAgentState) -> &'static str {
@@ -6061,7 +6039,12 @@ impl std::fmt::Debug for WireCommand {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/error_type_tokens.rs"]
+mod error_type_tokens;
+
+#[cfg(test)]
 mod tests {
+    use super::error_type_tokens::ERROR_TYPE_TOKENS;
     use super::*;
     #[allow(dead_code)]
     mod test_kbs {
@@ -6069,8 +6052,13 @@ mod tests {
     }
     fn test_keys() -> AccountKeyStore {
         let mut keys = AccountKeyStore::default();
-        keys.insert(test_kbs::KID.into(), test_kbs::account_private())
-            .unwrap();
+        keys.insert_released(
+            test_kbs::KID.into(),
+            test_kbs::KID.into(),
+            crate::kbs::client::KeyStatus::Active,
+            test_kbs::account_private(),
+        )
+        .unwrap();
         // Fixture plaintexts are common words; keep them out of the process registry.
         keys.redactor = Some(crate::redaction::Redactor::default());
         keys
@@ -8387,7 +8375,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(json["connectionId"], test_uuid(6).to_string());
-        assert_eq!(json["snapshotDigest"], digest.as_str());
+        assert_eq!(json["snapshotDigest"], digest.0);
         assert_eq!(
             json["agents"][0]["worktreePath"],
             "/repos/agents/42/scratch"
@@ -8767,7 +8755,7 @@ mod tests {
         let json = serde_json::to_value(&sig).unwrap();
         assert_eq!(json["type"], "ActiveAgents");
         assert_eq!(json["connectionId"], test_uuid(5).to_string());
-        assert_eq!(json["snapshotDigest"], snapshot_digest.as_str());
+        assert_eq!(json["snapshotDigest"], snapshot_digest.0);
         assert_eq!(json["agents"][0]["agentId"], "42");
         assert_eq!(json["agents"][0]["executionGeneration"], 7);
         assert_eq!(json["agents"][0]["turnEpoch"], 1);
@@ -8838,7 +8826,7 @@ mod tests {
     fn snapshot_digest_deserialization_validates_lowercase_sha256() {
         let valid = "0123456789abcdef".repeat(4);
         let parsed: SnapshotDigest = serde_json::from_value(serde_json::json!(valid)).unwrap();
-        assert_eq!(parsed.as_str(), "0123456789abcdef".repeat(4));
+        assert_eq!(parsed.0, "0123456789abcdef".repeat(4));
 
         for invalid in [
             "A".repeat(64),
@@ -8939,10 +8927,10 @@ mod tests {
     fn empty_snapshot_digest_includes_stream_barrier() {
         let digest = active_agents_snapshot_digest(&[]);
         assert_eq!(
-            digest.as_str(),
+            digest.0,
             "4a3e5e4422a33a6ace8b979ad1cc963e9111185508153ee8012adb320e15cc02"
         );
-        assert_eq!(digest.as_str().len(), 64);
+        assert_eq!(digest.0.len(), 64);
         assert!(digest
             .as_str()
             .bytes()

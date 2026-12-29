@@ -138,6 +138,7 @@ impl RunningChild {
         let mut finished = self.finished.clone();
         let _ = finished.wait_for(|done| *done).await;
     }
+    #[cfg(test)]
     pub fn pid(&self) -> Option<u32> {
         self.control.lock().unwrap().pgid.map(|pid| pid as u32)
     }

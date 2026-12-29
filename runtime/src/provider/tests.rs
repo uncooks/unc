@@ -1721,7 +1721,7 @@ async fn gitlab_trace_and_reports_fail_independently_and_map_shared_suites() {
             assert!(value.get("failedTests").is_none());
         } else {
             let mut expected = json!([{"name":"bad","suite":"suite","file":"src/a.rs","message":"assertion failed token=[redacted]\ntrace","suiteJobCount":2}]);
-            crate::redaction::redact_json_strings(&mut expected);
+            crate::redaction::global().redact_json_strings(&mut expected);
             assert_eq!(value["failedTests"], expected);
         }
         task.abort();
