@@ -18,7 +18,7 @@ import {
   providerEventReceipts,
   taskStates,
 } from "@/server/db/schema";
-import { dbNowMinus } from "@/server/db/sql-clock";
+import { dbNowPlus } from "@/server/db/sql-clock";
 import {
   raiseNotification,
   subjectHolds,
@@ -73,7 +73,7 @@ export async function notificationRow(db: AppDb, id: string) {
 export async function makeNotificationDue(db: AppDb, id: string) {
   await db
     .update(userNotifications)
-    .set({ pushDueAt: dbNowMinus(sql`interval '1 second'`) })
+    .set({ pushDueAt: dbNowPlus(sql`interval '-1 second'`) })
     .where(eq(userNotifications.id, id));
 }
 export async function addNotificationSubscription(db: AppDb, userId: string, id = "device-a") {

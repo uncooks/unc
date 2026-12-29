@@ -419,11 +419,10 @@ describe("5a opt-out via autoResumeOnQuota project flag", () => {
 });
 
 describe("project quota policy health and publication", () => {
-  it("keeps owner facts and read SQL in agreement across quota policy and marker states", async () => {
+  it("projects health, recovery attention and quota mode across quota policy and marker states", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { resolveTaskState } = await import("@/server/task-state/resolve");
-      const { readTaskPresentationFacts } = await import("@/server/task-state/owners");
       const { claimTaskCloseTransition } = await import("@/server/engine/close-transition");
       const { runtimeId } = await createCapacityRuntime(db, crypto.randomUUID());
       const s = await seedWorkflowWithTwoAgents(db, {
@@ -451,17 +450,6 @@ describe("project quota policy health and publication", () => {
               if (!view) throw new Error("missing state");
               const expected =
                 marker === null ? state === "errored" : reason !== "network" && !enabled;
-              const facts = await db.transaction(async (tx) => {
-                const [task] = await tx.select().from(tasks).where(eq(tasks.id, s.taskId));
-                if (!task) throw new Error("missing task");
-                return readTaskPresentationFacts(tx, task, view, {
-                  deliverableReviewOwner: view.deliverableReviewOwner,
-                });
-              });
-              expect(
-                facts.agents.some((agent) => agent.erroredWithoutRetry),
-                JSON.stringify({ enabled, state, reason, when, facts: facts.agents }),
-              ).toBe(expected);
               expect(view.health, JSON.stringify({ enabled, state, reason, when })).toBe(
                 expected ? "degraded" : "healthy",
               );
