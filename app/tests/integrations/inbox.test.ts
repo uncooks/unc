@@ -9709,7 +9709,8 @@ describe("private channel follow-up authority", () => {
       for (const id of ids) await processIntegrationDelivery(db, id);
       expect(witnessedActors).toContain(outsider.userId);
       expect(await delivery(waiting.deliveryId)).toMatchObject({
-        decision: "refused",
+        status: "settled",
+        decision: "ignored",
         reason: "context_only",
       });
       await expectNoInput();

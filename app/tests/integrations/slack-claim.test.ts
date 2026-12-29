@@ -1524,32 +1524,38 @@ describe("self-serve claim", () => {
     }
   });
 
-  it("surfaces a disabled integration before an automatic or admin-issued landing page can submit", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const { integration, client } = await seedForClaim(db);
-      const token = await issueAdminAndExtractToken(db, integration, client);
-      const accountIntegrationId = integration.accountIntegrationId;
-      if (!accountIntegrationId) throw new Error("account integration not found");
-      await db
-        .update(accountIntegrations)
-        .set({ disabledAt: new Date(), disabledReason: "revoked" })
-        .where(eq(accountIntegrations.id, accountIntegrationId));
-      expect(await describeClaim(db, token)).toEqual({ state: "integration_disabled" });
-      const userId = await seedOutsideUser(db, CLAIM_EMAIL);
-      await expect(
-        redeemClaim(db, {
-          token,
-          userId,
-          userEmail: CLAIM_EMAIL,
-          slackClient: () => client,
-        }),
-      ).rejects.toThrow("integration_disabled");
-      expect(await db.select().from(externalIdentities)).toHaveLength(0);
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+  it.each(["automatic", "admin"] as const)(
+    "surfaces a disabled installation before a %s claim can submit",
+    async (issuance) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { integration, client } = await seedForClaim(db);
+        const token =
+          issuance === "admin"
+            ? await issueAdminAndExtractToken(db, integration, client)
+            : await issueAndExtractToken(db, integration);
+        const accountIntegrationId = integration.accountIntegrationId;
+        if (!accountIntegrationId) throw new Error("account integration not found");
+        await db
+          .update(accountIntegrations)
+          .set({ disabledAt: new Date(), disabledReason: "revoked" })
+          .where(eq(accountIntegrations.id, accountIntegrationId));
+        expect(await describeClaim(db, token)).toEqual({ state: "integration_disabled" });
+        const userId = await seedOutsideUser(db, CLAIM_EMAIL);
+        await expect(
+          redeemClaim(db, {
+            token,
+            userId,
+            userEmail: CLAIM_EMAIL,
+            slackClient: () => client,
+          }),
+        ).rejects.toThrow("integration_disabled");
+        expect(await db.select().from(externalIdentities)).toHaveLength(0);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("reports an unknown token as invalid", async () => {
     const { db, pglite } = await createTestDatabase();
