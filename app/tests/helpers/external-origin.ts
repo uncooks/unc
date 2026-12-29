@@ -13,6 +13,7 @@ export function isNonLoopbackOrigin(origin: string): boolean {
     url.hostname.replace(/\.+$/, "") !== "" &&
     url.hostname !== "0.0.0.0" &&
     url.hostname !== "[::]" &&
+    url.hostname !== "[::ffff:0:0]" &&
     !isLoopbackHostname(url.hostname)
   );
 }
