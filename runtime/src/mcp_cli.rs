@@ -1,10 +1,16 @@
-//! Transport shared by the shell-native agent CLIs (`mem`, `workers`): one
+//! Transport shared by shell-native agent CLIs: one
 //! stateless JSON-RPC `tools/call` per invocation through the agent's MCP
 //! proxy, tagged with an `x-unc-client` dialect.
 
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::Path;
+use std::process::ExitCode;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+
+use crate::http_timeouts::MCP_RPC_TIMEOUT;
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
 pub const CLIENT_HEADER: &str = "x-unc-client";
@@ -41,6 +47,144 @@ impl McpCliError {
             _ => true,
         }
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CommandError {
+    #[error("{0}")]
+    Usage(String),
+    #[error("{0}")]
+    Input(String),
+    #[error(transparent)]
+    Transport(#[from] McpCliError),
+    #[error("{error}\nOutcome unknown. Do not repeat this command right away; it may still go through. {check}")]
+    Unknown { error: McpCliError, check: String },
+    #[error("cannot write result: {0}")]
+    Output(#[from] io::Error),
+}
+
+pub struct Call {
+    name: &'static str,
+    arguments: Value,
+    timeout: Duration,
+    check: Option<String>,
+}
+
+impl Call {
+    pub fn read(name: &'static str, arguments: Value) -> Self {
+        Self {
+            name,
+            arguments,
+            timeout: MCP_RPC_TIMEOUT,
+            check: None,
+        }
+    }
+
+    pub fn mutation(name: &'static str, arguments: Value, check: impl Into<String>) -> Self {
+        Self {
+            check: Some(check.into()),
+            ..Self::read(name, arguments)
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+}
+
+/// Run a CLI command, checking proxy configuration before reading any inputs.
+pub async fn run(
+    client: &str,
+    url: Option<String>,
+    make_call: impl FnOnce() -> Result<Call, CommandError>,
+) -> Result<(), CommandError> {
+    let base = url
+        .or_else(|| env_url(&[PROXY_URL_ENV]))
+        .ok_or(McpCliError::MissingUrl)?;
+    let call = make_call()?;
+    let text = call_tool_text_with_timeout(
+        &mcp_endpoint(&base),
+        client,
+        call.name,
+        call.arguments,
+        call.timeout,
+    )
+    .await
+    .map_err(|error| match call.check {
+        Some(check) if error.outcome_unknown() => CommandError::Unknown { error, check },
+        _ => CommandError::Transport(error),
+    })?;
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(text.as_bytes())?;
+    if !text.ends_with('\n') {
+        stdout.write_all(b"\n")?;
+    }
+    stdout.flush()?;
+    Ok(())
+}
+
+pub fn parse_exit(client: &str, error: clap::Error, hint: Option<&str>) -> ExitCode {
+    if error.use_stderr() {
+        eprintln!("{client}: {error}");
+        if let Some(hint) = hint {
+            eprintln!("{hint}");
+        }
+        ExitCode::FAILURE
+    } else {
+        exit(client, error.print())
+    }
+}
+
+pub fn exit(client: &str, result: Result<(), impl std::fmt::Display>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{client}: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Read a bounded UTF-8 body from a regular file, or from stdin for `-`.
+pub fn read_body(path: &Path, max_bytes: usize) -> Result<String, CommandError> {
+    let stdin = path == Path::new("-");
+    let source = if stdin {
+        "stdin".to_string()
+    } else {
+        format!("file {}", path.display())
+    };
+    let input_error =
+        |error: io::Error| CommandError::Input(format!("cannot read {source}: {error}"));
+    let mut bytes = Vec::new();
+    let limit = max_bytes as u64 + 1;
+    if stdin {
+        io::stdin()
+            .lock()
+            .take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(input_error)?;
+    } else {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .map_err(input_error)?;
+        if !file.metadata().map_err(input_error)?.is_file() {
+            return Err(CommandError::Input(format!(
+                "{source} is not a regular file"
+            )));
+        }
+        file.take(limit)
+            .read_to_end(&mut bytes)
+            .map_err(input_error)?;
+    }
+    if bytes.len() > max_bytes {
+        return Err(CommandError::Input(format!(
+            "{source} exceeds the {max_bytes}-byte limit"
+        )));
+    }
+    String::from_utf8(bytes).map_err(|_| CommandError::Input(format!("{source} is not UTF-8")))
 }
 
 /// The first non-blank URL among `keys`.
