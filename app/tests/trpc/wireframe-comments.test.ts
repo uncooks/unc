@@ -136,6 +136,7 @@ describe("wireframe.submitComments", () => {
         taskId: scaffold.taskId,
         ref,
         commandId: crypto.randomUUID(),
+        comments: [],
         feedback: "Simplify this layout.",
       });
 
@@ -485,6 +486,7 @@ describe("wireframe.submitComments", () => {
         taskId: scaffold.taskId,
         ref: target.ref,
         commandId: crypto.randomUUID(),
+        comments: [],
         feedback: "Keep these controls visible.",
       }),
     ).resolves.toMatchObject({ ok: true });
