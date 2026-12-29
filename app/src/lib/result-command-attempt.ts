@@ -1,6 +1,5 @@
 import type { CommandOutcome } from "@/lib/browser-command";
 import type { CommandRow } from "@/lib/command-contract";
-import { isAmbiguousTaskActionFailure } from "@/lib/task-state/client-actions";
 
 export const RESULT_MERGE_IN_PROGRESS_MESSAGE =
   "Result merge is already in progress; retry the same action";
@@ -26,15 +25,6 @@ export function resolveResultCommandAttempt(
   return current?.payloadKey === payloadKey
     ? current
     : { payloadKey, commandId: createCommandId() };
-}
-
-export function resultCommandAttemptAfterFailure(
-  current: ResultCommandAttempt | null,
-  data: object | null | undefined,
-  shape: object | null | undefined,
-  retryable = false,
-): ResultCommandAttempt | null {
-  return retryable || isAmbiguousTaskActionFailure(data, shape) ? current : null;
 }
 
 /** The accept committed and handed its changes to the async apply effect. */

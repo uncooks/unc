@@ -1,3 +1,4 @@
+import { gitPushStatusResultSchema } from "../helpers/runtime-protocol-contract";
 import { readFileSync } from "node:fs";
 import { z } from "zod";
 import { describe, expect, it } from "vitest";
@@ -13,7 +14,6 @@ import {
 import { openSealedSecret } from "../helpers/secrets";
 import {
   commandAckSchema,
-  gitPushStatusResultSchema,
   controlPlaneToRuntimeMessageSchema,
   mcpOAuthRefreshResultSchema,
   providerOpErrorSchema,

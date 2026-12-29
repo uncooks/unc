@@ -927,12 +927,12 @@ fn replay_api_error_notice_fixtures() {
             fixture_path("claude_api_error_notice").join(format!("{status}.cast")),
         )
         .unwrap();
-        let mut detector = StateDetector::with_size(
-            50,
-            250,
-            ClaudeAdapter.screen_parser(),
-            Duration::from_secs(2),
-        );
+        let mut detector = {
+            let mut detector =
+                StateDetector::new(ClaudeAdapter.screen_parser(), Duration::from_secs(2));
+            detector.resize(50, 250);
+            detector
+        };
         let t0 = Instant::now();
         let (mut errors, mut previews) = (Vec::new(), Vec::new());
         let mut last = t0;
@@ -2271,7 +2271,11 @@ fn replay_source(input_dir: &Path) -> ReplaySource {
     chunks.sort();
     let parser = ClaudeAdapter.screen_parser();
     let detector = match geometry {
-        Some((rows, cols)) => StateDetector::with_size(rows, cols, parser, Duration::ZERO),
+        Some((rows, cols)) => {
+            let mut detector = StateDetector::new(parser, Duration::ZERO);
+            detector.resize(rows, cols);
+            detector
+        }
         None => StateDetector::new(parser, Duration::ZERO),
     };
     ReplaySource {
@@ -2343,8 +2347,11 @@ fn replay_claude_resume_not_logged_in_proves_auth_failure_by_its_footer() {
         (Some(50), Some(250))
     );
     let adapter = ClaudeAdapter;
-    let mut detector =
-        StateDetector::with_size(50, 250, adapter.screen_parser(), Duration::from_secs(600));
+    let mut detector = {
+        let mut detector = StateDetector::new(adapter.screen_parser(), Duration::from_secs(600));
+        detector.resize(50, 250);
+        detector
+    };
     let t0 = Instant::now();
     let mut previews = Vec::new();
     let mut prompt_behind_replay = false;
@@ -2401,9 +2408,12 @@ fn replay_claude_resume_not_logged_in_is_idle_until_its_footer() {
     let cast = fs::read_to_string(fixture_path("claude_resume_not_logged_in").join("session.cast"))
         .unwrap();
     let idle_threshold = Duration::from_secs(2);
-    let mut detector =
-        StateDetector::with_size(50, 250, ClaudeAdapter.screen_parser(), idle_threshold)
-            .with_banner_proof(true);
+    let mut detector = {
+        let mut detector = StateDetector::new(ClaudeAdapter.screen_parser(), idle_threshold);
+        detector.resize(50, 250);
+        detector
+    }
+    .with_banner_proof(true);
     let t0 = Instant::now();
     let mut states = Vec::new();
     let mut last = t0;
@@ -2439,12 +2449,12 @@ fn replay_claude_resume_quoted_footer_is_not_proof() {
     for (name, signed_out) in [("signed_in.cast", false), ("signed_out.cast", true)] {
         let cast =
             fs::read_to_string(fixture_path("claude_resume_quoted_footer").join(name)).unwrap();
-        let mut detector = StateDetector::with_size(
-            50,
-            250,
-            ClaudeAdapter.screen_parser(),
-            Duration::from_secs(2),
-        )
+        let mut detector = {
+            let mut detector =
+                StateDetector::new(ClaudeAdapter.screen_parser(), Duration::from_secs(2));
+            detector.resize(50, 250);
+            detector
+        }
         .with_banner_proof(true);
         let t0 = Instant::now();
         let mut states = Vec::new();
@@ -2493,8 +2503,12 @@ fn replay_claude_login_expired_holds_auth_failure_and_recovers() {
             (header["height"].as_u64(), header["width"].as_u64()),
             (Some(50), Some(250))
         );
-        let mut detector =
-            StateDetector::with_size(50, 250, adapter.screen_parser(), Duration::from_secs(600));
+        let mut detector = {
+            let mut detector =
+                StateDetector::new(adapter.screen_parser(), Duration::from_secs(600));
+            detector.resize(50, 250);
+            detector
+        };
         let t0 = Instant::now();
         let mut transitions = Vec::new();
         let mut previews = Vec::new();

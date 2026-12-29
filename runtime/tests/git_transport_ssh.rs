@@ -384,7 +384,9 @@ fn ssh_push_authenticates_from_memory_and_runs_no_repo_or_ssh_config_code() {
 
     // The transport cannot start a pinned SSH push without a final check.
     services.lock().unwrap().clear();
-    let ungated = repo::push_branch(&bare, &target, "feature", None, None, None, None).unwrap_err();
+    let ungated =
+        repo::push_branch_with_permission(&bare, &target, "feature", None, None, None, None, None)
+            .unwrap_err();
     assert_eq!(
         ungated.error_class(),
         unc_runtime::types::ErrorClass::PermissionDenied
@@ -618,9 +620,11 @@ fn ssh_push_authenticates_from_memory_and_runs_no_repo_or_ssh_config_code() {
         ],
     );
     write_hook(1);
-    let check = unc_runtime::pre_push_hook::prepare(&worktree, &bare, &target, "feature")
-        .expect("prepare over ssh")
-        .expect("hook found");
+    let check = unc_runtime::pre_push_hook::prepare_with_expected(
+        &worktree, &bare, &target, "feature", None,
+    )
+    .expect("prepare over ssh")
+    .expect("hook found");
     assert_eq!(check.pin.head.to_string(), next);
     assert_eq!(
         check.pin.remote.map(|oid| oid.to_string()),
@@ -644,9 +648,11 @@ fn ssh_push_authenticates_from_memory_and_runs_no_repo_or_ssh_config_code() {
     assert_eq!(git(&forge_repo, &["rev-parse", "refs/heads/feature"]), head);
 
     write_hook(0);
-    let check = unc_runtime::pre_push_hook::prepare(&worktree, &bare, &target, "feature")
-        .unwrap()
-        .unwrap();
+    let check = unc_runtime::pre_push_hook::prepare_with_expected(
+        &worktree, &bare, &target, "feature", None,
+    )
+    .unwrap()
+    .unwrap();
     unc_runtime::pre_push_hook::run(
         &check,
         &worktree,
@@ -708,9 +714,11 @@ read decision < '{}'
     )
     .unwrap();
     services.lock().unwrap().clear();
-    let check = unc_runtime::pre_push_hook::prepare(&worktree, &bare, &target, "absent")
-        .unwrap()
-        .unwrap();
+    let check = unc_runtime::pre_push_hook::prepare_with_expected(
+        &worktree, &bare, &target, "absent", None,
+    )
+    .unwrap()
+    .unwrap();
     assert!(check.pin.remote.is_none());
     std::thread::scope(|scope| {
         let held = scope.spawn(|| {
@@ -771,24 +779,34 @@ read decision < '{}'
     // A forge that accepts TCP but never sends an SSH banner must release
     // the in-process libssh2 call without a detached worker or helper process.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let stalled_url = format!("ssh://git@{}/repo.git", listener.local_addr().unwrap());
+    let authority = listener.local_addr().unwrap().to_string();
+    let stalled_url = format!("ssh://git@{authority}/repo.git");
+    let pins = set_pins(serde_json::json!({ authority: [fingerprint.to_string()] }));
+    let stalled_target = PushTarget::ssh_pinned_url(&stalled_url, &private, &pins, proof).unwrap();
     let (release, held) = std::sync::mpsc::channel();
     let stalled = std::thread::spawn(move || {
         listener.set_nonblocking(true).unwrap();
         let until = std::time::Instant::now() + Duration::from_secs(15);
+        let mut connections = Vec::new();
         loop {
+            // Keep every socket open without a banner, and count connections
+            // queued before the fetch completes, including any retries.
             match listener.accept() {
-                Ok((_socket, _)) => {
-                    let _ = held.recv_timeout(Duration::from_secs(15));
-                    break;
+                Ok((socket, _)) => connections.push(socket),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= until
+                        || !matches!(
+                            held.recv_timeout(Duration::from_millis(5)),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        )
+                    {
+                        while let Ok((socket, _)) = listener.accept() {
+                            connections.push(socket);
+                        }
+                        return connections.len();
+                    }
                 }
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        && std::time::Instant::now() < until =>
-                {
-                    std::thread::sleep(Duration::from_millis(5))
-                }
-                Err(_) => break,
+                Err(error) => panic!("stalled SSH listener failed: {error}"),
             }
         }
     });
@@ -797,19 +815,15 @@ read decision < '{}'
         .unwrap()
         .as_millis() as u64;
     let start = std::time::Instant::now();
-    let result = git_transport::fetch_bounded(
+    let result = stalled_target.fetch(
         &bare,
-        &stalled_url,
-        &git_transport::Credential::SshKey(private.clone().into()),
         Some("main"),
-        git_transport::NETWORK_RETRY,
-        git_transport::FetchDeadline::from_unix_ms(now_ms + 1_000),
+        Some(git_transport::FetchDeadline::from_unix_ms(now_ms + 1_000)),
     );
     let elapsed = start.elapsed();
     let _ = release.send(());
-    stalled.join().unwrap();
-    let error = result.result.unwrap_err();
-    assert_eq!(result.attempts, 1);
+    assert_eq!(stalled.join().unwrap(), 1);
+    let error = result.unwrap_err();
     assert!(error.to_string().contains("deadline elapsed"), "{error}");
     assert!(
         elapsed < Duration::from_secs(10),

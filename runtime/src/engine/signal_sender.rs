@@ -1437,7 +1437,6 @@ mod tests {
                 mcp_readiness: None,
                 agent_id,
                 execution_generation: Some(7),
-                adapter_name: "opencode".into(),
                 base_url: String::new(),
                 spawn_model: String::new(),
                 spawn_effort: None,

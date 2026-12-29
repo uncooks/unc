@@ -26,7 +26,7 @@ import {
 } from "../../src/components/wireframe/appearance";
 import {
   WIREFRAME_APPEARANCE_TARGETS,
-  parseWireframeDocument,
+  wireframeDocumentSchema,
 } from "../../src/components/wireframe/document-schema";
 
 import { wireframeElementLocalOffset, wireframeNoteCanvasPoint } from "@/lib/wireframe/notes";
@@ -399,7 +399,7 @@ describe("wireframe-appearance", () => {
     });
 
     it("validates image and table documents and rejects uneven table rows", () => {
-      const doc = parseWireframeDocument(example);
+      const doc = wireframeDocumentSchema.parse(example);
       expect(elementAppearance(node(doc.elements, "photo"), doc.theme).backgroundColor).toBe(
         "#eff6ff",
       );
@@ -411,7 +411,7 @@ describe("wireframe-appearance", () => {
       copiedTable.rows?.[0]?.splice(0, 1, "Changed");
       expect(node(doc.elements, "members").rows?.[0]?.[0]).toBe("Alex Morgan");
       expect(() =>
-        parseWireframeDocument({
+        wireframeDocumentSchema.parse({
           ...example,
           elements: example.elements.map((n) =>
             n.id === "members" ? { ...n, rows: [["Missing cells"]] } : n,
@@ -420,7 +420,7 @@ describe("wireframe-appearance", () => {
       ).toThrow("matching cell counts");
     });
     it("resolves component variants, tokens and element overrides", () => {
-      const doc = parseWireframeDocument(example);
+      const doc = wireframeDocumentSchema.parse(example);
       expect(elementAppearance(node(doc.elements, "save"), doc.theme)).toMatchObject({
         backgroundColor: "#2563eb",
         color: "#ffffff",
@@ -437,10 +437,10 @@ describe("wireframe-appearance", () => {
       ).toBe("#123456");
     });
     it("preserves styles through edits, duplication and document round trips", () => {
-      const doc = parseWireframeDocument(example);
+      const doc = wireframeDocumentSchema.parse(example);
       const moved = nudgeElement(doc.elements, "hint", 1, 0);
       const copy = duplicateElement(moved, "hint");
-      const roundTrip = parseWireframeDocument(
+      const roundTrip = wireframeDocumentSchema.parse(
         structuredClone(wireframeCopy(copy.elements, doc.theme)),
       );
       expect(roundTrip.theme).toEqual(doc.theme);
@@ -450,19 +450,19 @@ describe("wireframe-appearance", () => {
     });
     it("rejects unsupported style keys, missing tokens and invalid nesting", () => {
       expect(() =>
-        parseWireframeDocument({
+        wireframeDocumentSchema.parse({
           ...example,
           theme: { components: { input: { position: "fixed" } } },
         }),
       ).toThrow();
       expect(() =>
-        parseWireframeDocument({
+        wireframeDocumentSchema.parse({
           ...example,
           theme: { components: { input: { color: "$missing" } } },
         }),
       ).toThrow("Unknown color token");
       expect(() =>
-        parseWireframeDocument({
+        wireframeDocumentSchema.parse({
           ...example,
           elements: example.elements.map((n) =>
             n.id === "details" ? { ...n, parent: "details" } : n,
@@ -500,7 +500,7 @@ describe("wireframe-schema", () => {
       for (const type of Object.keys(elementTypes) as (keyof typeof elementTypes)[]) {
         const document = createWireframeDocument();
         document.elements.push(createElement(type, ROOT_ID, type));
-        expect(() => parseWireframeDocument(document), type).not.toThrow();
+        expect(() => wireframeDocumentSchema.parse(document), type).not.toThrow();
       }
       expect(createElement("divider", ROOT_ID, "divider")).not.toHaveProperty("text");
       expect(createElement("table", ROOT_ID, "table")).not.toHaveProperty("text");
@@ -515,7 +515,7 @@ describe("wireframe-schema", () => {
       ["link", { text: "Learn more", href: "#", disabled: false, textAlign: "left" }],
       ["badge", { text: "Badge", variant: "neutral" }],
     ] as const)("persists %s defaults", (type, defaults) => {
-      const parsed = parseWireframeDocument(documentWith({ type }));
+      const parsed = wireframeDocumentSchema.parse(documentWith({ type }));
       expect(parsed.elements[1]).toMatchObject(defaults);
     });
 
@@ -523,17 +523,17 @@ describe("wireframe-schema", () => {
       "round-trips a newly created %s through the strict saved-document schema",
       (type) => {
         const elements = [...createWireframe(), createElement(type, ROOT_ID, `new-${type}`)];
-        const parsed = parseWireframeDocument(wireframeCopy(elements));
+        const parsed = wireframeDocumentSchema.parse(wireframeCopy(elements));
         expect(parsed.elements[1]?.type).toBe(type);
       },
     );
 
     it("rejects fields that do not belong to the discriminated element type", () => {
       expect(() =>
-        parseWireframeDocument(documentWith({ type: "checkbox", href: "/settings" })),
+        wireframeDocumentSchema.parse(documentWith({ type: "checkbox", href: "/settings" })),
       ).toThrow();
       expect(() =>
-        parseWireframeDocument(documentWith({ type: "divider", text: "no label" })),
+        wireframeDocumentSchema.parse(documentWith({ type: "divider", text: "no label" })),
       ).toThrow();
     });
 
@@ -547,7 +547,9 @@ describe("wireframe-schema", () => {
       "?tab=profile",
       "#profile",
     ])("accepts safe link target %s", (href) => {
-      expect(() => parseWireframeDocument(documentWith({ type: "link", href }))).not.toThrow();
+      expect(() =>
+        wireframeDocumentSchema.parse(documentWith({ type: "link", href })),
+      ).not.toThrow();
     });
 
     it.each([
@@ -559,21 +561,23 @@ describe("wireframe-schema", () => {
       "//example.com",
       "bad\npath",
     ])("rejects unsafe link target %s", (href) => {
-      expect(() => parseWireframeDocument(documentWith({ type: "link", href }))).toThrow();
+      expect(() => wireframeDocumentSchema.parse(documentWith({ type: "link", href }))).toThrow();
     });
 
     it("enforces canonical title, integer geometry, and root bounds", () => {
       expect(() =>
-        parseWireframeDocument({ ...documentWith({ type: "badge" }), title: "Other" }),
+        wireframeDocumentSchema.parse({ ...documentWith({ type: "badge" }), title: "Other" }),
       ).toThrow("exactly match");
       const tooWide = documentWith({ type: "badge" });
       if (tooWide.elements[0]) tooWide.elements[0].w = 2049;
-      expect(() => parseWireframeDocument(tooWide)).toThrow("2048");
-      expect(() => parseWireframeDocument(documentWith({ type: "badge", x: 1.25 }))).toThrow();
+      expect(() => wireframeDocumentSchema.parse(tooWide)).toThrow("2048");
+      expect(() =>
+        wireframeDocumentSchema.parse(documentWith({ type: "badge", x: 1.25 })),
+      ).toThrow();
     });
 
     it("publishes every required state target and resolved neutral paint", () => {
-      const parsed = parseWireframeDocument({
+      const parsed = wireframeDocumentSchema.parse({
         ...documentWith({ type: "checkbox" }),
         elements: [
           ...documentWith({ type: "checkbox" }).elements,
@@ -659,10 +663,10 @@ describe("wireframe-schema", () => {
     it("allows only the bundled font token", () => {
       const base = documentWith({ type: "badge" });
       expect(() =>
-        parseWireframeDocument({ ...base, theme: { typography: { fontFamily: "inter" } } }),
+        wireframeDocumentSchema.parse({ ...base, theme: { typography: { fontFamily: "inter" } } }),
       ).not.toThrow();
       expect(() =>
-        parseWireframeDocument({ ...base, theme: { typography: { fontFamily: "Arial" } } }),
+        wireframeDocumentSchema.parse({ ...base, theme: { typography: { fontFamily: "Arial" } } }),
       ).toThrow();
     });
   });

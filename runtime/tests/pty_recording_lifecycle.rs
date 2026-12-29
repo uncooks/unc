@@ -10,7 +10,6 @@
 
 use std::time::Duration;
 
-use unc_runtime::agent_paths::runtime_dir_for;
 use unc_runtime::engine::RuntimeEngine;
 use unc_runtime::pty::recorder::pty_recording_path_for;
 use unc_runtime::types::{AgentId, Command, McpConfig, Signal, SpawnConfig};
@@ -84,7 +83,7 @@ async fn recording_is_written_outside_the_worktree_and_outlives_the_process() {
 
     spawn_scratch_agent(&eng, &mut sig, "1101").await;
 
-    let artifacts = runtime_dir_for(repos_dir.path(), "1101");
+    let artifacts = repos_dir.path().join("runtime/1101");
     let recording = pty_recording_path_for(&artifacts);
     assert!(
         recording.is_file(),

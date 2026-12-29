@@ -24,8 +24,6 @@ export const trpc = createTRPCReact<AppRouter>();
  *  it as a plain parameter instead of calling the hook themselves. */
 export type TrpcUtils = ReturnType<typeof trpc.useUtils>;
 
-export { isNonPersistedQuery } from "@/lib/client-cache/policy";
-
 const PublicOriginContext = createContext<string | undefined>(undefined);
 export function usePublicOrigin(): string | undefined {
   return useContext(PublicOriginContext);

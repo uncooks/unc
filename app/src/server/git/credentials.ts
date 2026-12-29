@@ -43,7 +43,6 @@ export interface GitCredentialIssueInput {
   requirePush?: boolean;
 }
 export type GitActor = { userId: string } | null;
-export type { GitCredentialPrincipal } from "@/lib/connection-label";
 export type GitAuthScheme = "github_token" | "gitlab_private_token" | "gitlab_oauth";
 export type GitCredentialAuthority =
   | Readonly<{ kind: "app"; integrationId: string; coverageFence: CoverageFence }>

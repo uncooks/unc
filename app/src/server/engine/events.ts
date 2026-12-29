@@ -10,7 +10,7 @@ import {
 import type { AppDb } from "@/server/db/client";
 import { dbCauseSuffix } from "@/server/db/error";
 import type { EventPayloadJson } from "@/server/db/json-types";
-import { agents, events, tasks, type EventSource } from "@/server/db/schema";
+import { events, tasks, type EventSource } from "@/server/db/schema";
 import type { TaskSlice } from "@/server/engine/task-views";
 import {
   entitySourcesForPublication,
@@ -40,7 +40,7 @@ import {
 import { browserPublications } from "@/server/replica/browser";
 import { isJournalOnlyTaskEvent, isUiHiddenJournalEvent } from "@/server/ui/event-wire";
 import { publishUiTaskEvent, publishUiTaskEventInTransaction } from "@/server/ui/hub";
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { monotonicFactory } from "ulid";
 import { taskEventIdSql } from "./event-id";
 import { publishTaskUsage } from "./user-signals";
@@ -702,42 +702,6 @@ export async function appendTaskEvent(
   const row = await insertTaskEventRow(db, opts);
   if (row) await publishInsertedTaskEvent(db, row);
   return row;
-}
-
-type AgentStateChangedPayload = Extract<EventPayloadJson, { type: "AgentStateChanged" }>;
-
-/** Persist one immutable legacy agent state boundary. */
-export async function appendAgentStateEvent(
-  db: AppDb,
-  opts: {
-    taskId: string;
-    agentId: number;
-    source: EventSource;
-    payload: AgentStateChangedPayload;
-  },
-): Promise<typeof events.$inferSelect | undefined> {
-  let inserted: typeof events.$inferSelect | undefined;
-
-  await db.transaction(async (tx) => {
-    const lockedAgent = await tx
-      .select({ id: agents.id })
-      .from(agents)
-      .where(and(eq(agents.id, opts.agentId), eq(agents.taskId, opts.taskId)))
-      .for("update")
-      .limit(1);
-    if (!lockedAgent[0]) return;
-
-    inserted = await insertTaskEventRow(tx, {
-      taskId: opts.taskId,
-      agentId: opts.agentId,
-      eventType: "AgentStateChanged",
-      source: opts.source,
-      payload: opts.payload,
-    });
-  });
-
-  if (inserted) await publishInsertedTaskEvent(db, inserted);
-  return inserted;
 }
 
 function isAutomaticallyPublishedTaskEvent(row: typeof events.$inferSelect): boolean {

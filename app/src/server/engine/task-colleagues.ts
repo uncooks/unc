@@ -5,7 +5,6 @@ import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { freezeDocumentAwareInput } from "@/server/engine/document-manifest";
 import { publishInsertedTaskEvent } from "@/server/engine/events";
 import { validatorMentionRefusal, chatMentionWitness } from "@/server/engine/validator-mention";
-export { validatorMentionRefusal } from "@/server/engine/validator-mention";
 import type { ChatMentionWitness } from "@/server/task-state/effects/intents";
 import {
   assertChatRoutingActive,

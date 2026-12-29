@@ -107,7 +107,7 @@ import {
 } from "../helpers/provider-proposal-fixtures";
 import { seedSubmittedResult, seedSubmittedGoalChildResult } from "../helpers/result-fixtures";
 import { withTaskExecutionPolicy, taskCreationPolicy } from "@/lib/task-policy";
-import { requestResultChanges } from "@/server/engine/results/review";
+import { requestResultChangesAs } from "@/server/engine/results/review";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { requestTaskReplanning } from "@/server/engine/replanning";
 import { releaseApprovedPlan } from "@/server/engine/plan";
@@ -197,7 +197,7 @@ import {
   runGuardedReopenCommand,
   runGuardedTerminalCommand,
 } from "@/server/task-state/terminal-writers";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { raiseNotification } from "@/server/notifications/notifications";
 import { childFailedSubjectRef } from "@/lib/notifications";
@@ -492,11 +492,11 @@ describePostgres("project-then-tasks lock order", () => {
     const before = await deadlockCount(env, [actor, batchLocker]);
     await gate.query("BEGIN");
     await gate.query("SELECT id FROM tasks WHERE id = $1 FOR SHARE", [collab.taskId]);
-    const review = requestResultChanges(actor.db, {
+    const review = requestResultChangesAs(actor.db, {
       taskId: collab.taskId,
       resultId: submitted.resultId,
       attemptId: submitted.attemptId,
-      actorUserId: collab.userId,
+      actor: { kind: "user", id: collab.userId },
       feedback: "Revise the collab result",
       commandId: `changes-${ulid()}`,
     });

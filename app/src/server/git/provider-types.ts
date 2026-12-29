@@ -5,7 +5,6 @@ import type {
   readCommitChecksValueSchema,
 } from "@/server/runtime/protocol";
 export type CommitChecks = z.infer<typeof readCommitChecksValueSchema>;
-import type { CiSettlement } from "@/server/git/ci-settlement";
 import type { CiFailedStep } from "@/server/git/log-sanitize";
 import type {
   CreatePullRequestInput,
@@ -21,39 +20,13 @@ import type {
 
 export type {
   CreatePullRequestInput,
-  CreatePullRequestResult,
   FindPullRequestsInput,
   PullRequestRef,
   PullRequestStatus,
   MergePullRequestInput,
   PushBranchInput,
-  PushBranchResult,
   UpdatePullRequestPatch,
 } from "@/server/git/schemas";
-
-export interface CreateWebhookInput {
-  deferActivation?: boolean;
-  registrationId?: string;
-  webhookUrl: string;
-  secret: string;
-  signingSecret?: string;
-}
-export interface CreateWebhookResult {
-  pendingActivation?: boolean;
-  id: string;
-  signed?: boolean;
-}
-export interface UpdateWebhookEventsInput {
-  disabled?: boolean;
-  webhookId: string;
-  /** GitLab event upgrades preserve the remote hook URL. GitHub ignores this field. */
-  webhookUrl: string;
-  /** Current GitLab legacy or signing token. GitHub ignores this field. */
-  secret: string;
-}
-export interface DeleteWebhookResult {
-  notFound: boolean;
-}
 export interface GetCollaboratorPermissionInput {
   expectedRepositoryId?: string;
   login: string;
@@ -106,7 +79,7 @@ export interface CheckRunDetails {
   logText?: string;
   /** The runtime kept the tail after its per-operation log limit. */
   logTruncated?: boolean;
-  /** The step that failed the job, when the log marks it (`splitCiLog`). */
+  /** The provider-reported step that failed the job, when available. */
   failedStep?: CiFailedStep;
   failedTests?: CiFailedTest[];
   componentErrors?: CiDetailComponentError[];
@@ -151,34 +124,12 @@ export interface CiArtifactsUpload {
   omitted: { id: string; name: string; reason: CiArtifactOmission }[];
 }
 
-/**
- * CI status of a PR's current head, for reconciling missed check webhooks.
- * `settlements` belong to `headSha`; a caller tracking an older head must
- * ignore them.
- */
-export interface PullRequestChecks {
-  state: PullRequestStatus["state"];
-  headSha: string;
-  settlements: CiSettlement[];
-}
-
-export type MergeabilityStatus = "mergeable" | "conflict" | "checking" | "unknown";
-
-export interface OpenMergeRequest {
-  /** GitHub PR number / GitLab MR IID. */
-  number: number;
-  targetBranch: string;
-  mergeStatus: MergeabilityStatus;
-}
-
 /** Remote Git operations for a single repository (GitHub pull requests / GitLab merge requests). */
 export type GitProvider = Readonly<{
   /** A null requirement means the automation credential could not establish the rules. */
   branchRules: (branch: string) => Promise<{ requiresSignedCommits: boolean | null }>;
   /** Look an origin branch up: for Loop settings, Git sync, and provisioning a missing base. */
   checkBranch: (branch: string) => Promise<{ exists: boolean }>;
-  /** Merge retries reconcile provider state; neither adapter offers remote request deduplication. */
-  mergeMutationSemantics: "state_reconciled";
   /** Create a branch tip pointing at the resolved base commit (REST ref create, not `git push`). */
   pushBranch: (input: PushBranchInput) => Promise<PushBranchResult>;
   requestReviewers: (input: { number: number; userId: string; login: string }) => Promise<void>;
@@ -200,25 +151,10 @@ export type GitProvider = Readonly<{
    * the PR body with the accepted summary.
    */
   updatePullRequest: (ref: PullRequestRef, patch: UpdatePullRequestPatch) => Promise<void>;
-  createWebhook: (
-    input: CreateWebhookInput,
-    options?: ForgeWebhookOptions,
-  ) => Promise<CreateWebhookResult>;
-  /** Subscribe an existing hook to every event `createWebhook` subscribes. */
-  updateWebhookEvents: (
-    input: UpdateWebhookEventsInput,
-    options?: ForgeWebhookOptions,
-  ) => Promise<void>;
-  deleteWebhook: (webhookId: string, options?: ForgeWebhookOptions) => Promise<DeleteWebhookResult>;
   getCollaboratorPermission: (
     input: GetCollaboratorPermissionInput,
   ) => Promise<CollaboratorPermission>;
   getMemberAccessLevel: (input: GetMemberAccessLevelInput) => Promise<MemberAccessLevel>;
-  /**
-   * Settled and running CI checks on the PR's current head: GitLab maps the
-   * MR's verified head pipeline, GitHub each latest check run on the head.
-   */
-  getPullRequestChecks: (ref: PullRequestRef) => Promise<PullRequestChecks>;
   readCommitChecks: (input: {
     sha: string;
     pullRequestNumber?: number;
@@ -232,14 +168,6 @@ export type GitProvider = Readonly<{
   getCheckRunDetails: (id: string) => Promise<CheckRunDetails>;
   /** List all files in the repo tree for the given ref. */
   listFiles: (input: ListFilesInput) => Promise<ListFilesResult>;
-  /**
-   * List open MRs/PRs whose target branch matches `targetBranch`. Used after a
-   * push to the target branch to detect sibling MRs that just became conflicted
-   * — GitLab does not emit per-MR hooks for that case. Implementations should
-   * return a mergeStatus of "checking" when the provider hasn't finished
-   * recomputing yet, so callers can skip rather than acting on stale data.
-   */
-  listOpenMergeRequests: (input: { targetBranch: string }) => Promise<OpenMergeRequest[]>;
 }>;
 
 /** Bounded forge transport operations. Options never enter the provider wire payload. */
@@ -254,5 +182,3 @@ export type ForgeRuntimeProvider = {
     options?: ForgeOperationOptions,
   ) => Promise<import("@/server/integrations/forge/contracts").ForgeRuntimeOperations[K]["result"]>;
 };
-
-export type ForgeWebhookOptions = ForgeOperationOptions;

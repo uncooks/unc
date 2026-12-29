@@ -26,8 +26,6 @@ import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { machineReviewReady, readReviewReadiness } from "./review-readiness";
 
-export { readReviewReadiness } from "./review-readiness";
-
 /**
  * Notify a task's creator that it's ready for review once its Result is fully
  * checked: no live Result validation round, a published PR when publication
@@ -38,8 +36,7 @@ export { readReviewReadiness } from "./review-readiness";
  *     episode returning to `assess`;
  *   - non-Manager provider conversations, goals and goalie-owned children claim `ciGreenNotifiedAt`
  *     silently and never notify;
- *   - `readReviewReadiness` (validation round, publication, CI on the published
- *     head, no-CI dwell) decides whether the notification may be raised.
+ *   - `machineReviewReady` checks whether the notification may be raised.
  *
  * The scheduler checks readiness before the claim. The claim checks it under
  * the task lock, so a validation round, publication or CI write cannot slip
@@ -128,7 +125,7 @@ export async function maybeNotifyTaskReview(
   }
 
   // Push claim: at most once per task. `ciGreenNotifiedAt` survives a
-  // review→running bounce (`resumeTaskFromReview` no longer clears it), so the
+  // review→running bounce, so the
   // same ready state is never re-announced. Only the caller that wins the
   // null→now flip actually sends.
   let sentPush = false;

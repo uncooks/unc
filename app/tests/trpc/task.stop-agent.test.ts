@@ -45,10 +45,8 @@ import { signUpAndCreateOrganization } from "../helpers/fixtures";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import { TEST_SPAWN_INCARNATION_ID } from "../helpers/runtime-signal";
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
-import {
-  appendAndProjectAgentLifecycle,
-  verifyAgentLifecycleProjection,
-} from "@/server/lifecycle/projector";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import { verifyAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 import { runRuntimeAgentExitFollowup } from "@/server/runtime/signals";
 import { lockTaskCardMutation, recordTaskCardUpsert } from "@/server/task-state/card-publication";
 import { resolveTaskState } from "@/server/task-state/resolve";

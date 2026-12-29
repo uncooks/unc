@@ -79,7 +79,7 @@ pub mod reclaim;
 pub mod fake;
 
 pub use claim::DockerClaim;
-pub use cleanup::{agent_exit_cleanup, startup_cleanup};
+pub use cleanup::startup_cleanup;
 pub use proxy::{DockerProxy, Labels};
 
 use std::path::{Path, PathBuf};

@@ -39,7 +39,7 @@ import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import { recomputeTaskEntityFields } from "@/server/task-state/entity-recompute";
 import { setFileStorageForTests } from "@/server/storage";
-import { MemoryFileStorage } from "@/server/storage/testing";
+import { MemoryFileStorage } from "../helpers/memory-file-storage";
 import { ciInventory, ciLanes, ciLoopFixture, LOOP_CI_HEAD } from "../helpers/ci-loop";
 import { scaffoldTask } from "../helpers/fixtures";
 import {

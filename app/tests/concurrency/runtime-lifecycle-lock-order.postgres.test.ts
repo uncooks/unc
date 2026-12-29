@@ -28,10 +28,8 @@ import {
   resumeTaskExecution,
   reconcileAdmittedTaskResumeOwner,
 } from "@/server/engine/task-pause";
-import {
-  appendAndProjectAgentLifecycle,
-  verifyAgentLifecycleProjection,
-} from "@/server/lifecycle/projector";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import { verifyAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 import { armLifecycleEffects, preallocateEffectIntents } from "@/server/task-state/effects/arm";
 import { claimEffects } from "@/server/task-state/effects/claim";
 import { markDispatched, markAmbiguous } from "@/server/task-state/effects/lease";

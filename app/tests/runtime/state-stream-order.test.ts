@@ -1,3 +1,4 @@
+import { reconcileActiveAgents } from "@/server/task-state/seams/runtime-reconciliation";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
@@ -10,9 +11,7 @@ import {
 } from "@/server/runtime/protocol";
 import {
   advanceOrderedStateSignal,
-  inspectActiveAgentsSnapshot,
   inspectOrderedStateSignal,
-  installActiveAgentsSnapshot,
 } from "@/server/runtime/state-stream-order";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { activeAgentsSignal } from "../helpers/runtime-signal";
@@ -107,10 +106,9 @@ async function install(
     streamEpoch: epoch,
     stateSequenceHighWater: highWater,
   });
-  expect(await inspectActiveAgentsSnapshot(db, authority, signal)).toEqual({ accepted: true });
-  expect(await db.transaction((tx) => installActiveAgentsSnapshot(tx, authority, signal))).toBe(
-    true,
-  );
+  expect(
+    await reconcileActiveAgents(db, { runtimeId: authority.runtimeId, authority, signal }),
+  ).toMatchObject({ accepted: true });
 }
 
 describe("runtime projection-state stream ordering", () => {
@@ -232,9 +230,17 @@ describe("runtime projection-state stream ordering", () => {
       streamEpoch: EPOCH_A,
       stateSequenceHighWater: 3,
     });
-    expect(await inspectActiveAgentsSnapshot(db, authority, older)).toEqual({
-      accepted: false,
-      reason: "stale_or_duplicate",
-    });
+    expect(
+      await reconcileActiveAgents(db, {
+        runtimeId: authority.runtimeId,
+        authority,
+        signal: older,
+      }),
+    ).toEqual({ accepted: false, reason: "high_water_regressed" });
+    const [cursor] = await db
+      .select()
+      .from(runtimeStateStreamCursors)
+      .where(eq(runtimeStateStreamCursors.runtimeId, authority.runtimeId));
+    expect(cursor).toMatchObject({ epoch: EPOCH_A, sequence: 4, snapshotSequence: 4 });
   });
 });

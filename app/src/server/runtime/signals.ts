@@ -410,9 +410,6 @@ import {
   type SessionAuthority,
 } from "@/server/runtime/session-authority";
 
-// Re-export for consumers that import from this module
-export { mapWireStateToDbAgentState } from "./signals/agent-state";
-
 const MIN_PROBE_INTERVAL_MS = 15 * 60 * 1000;
 const MIN_PROBE_EVENTS = 50;
 

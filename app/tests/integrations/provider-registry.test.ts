@@ -25,7 +25,6 @@ import type { IntegrationProvider } from "@/server/db/schema";
 import {
   ProviderRegistry,
   ProviderRegistryError,
-  issueProviderResultRef,
   mcpProviderAdapter,
   providerCapabilities,
   slackProviderAdapter,
@@ -104,37 +103,9 @@ describe("provider registry", () => {
     );
   });
 
-  it("refuses unknown providers and item types", () => {
+  it("refuses unknown providers", () => {
     expect(() => registry.adapter("notion" as IntegrationProvider)).toThrow(
       expect.objectContaining<Partial<ProviderRegistryError>>({ code: "unknown_provider" }),
-    );
-    expect(() => registry.resultItem("slack", "message")).toThrow(
-      expect.objectContaining<Partial<ProviderRegistryError>>({ code: "unknown_item" }),
-    );
-  });
-
-  it("derives stable refs and ignores a manufactured role", () => {
-    const input = {
-      provider: "slack" as const,
-      accountIntegrationId: "installation-a",
-      itemType: "provider_observation",
-      sourceId: "observation-a",
-      role: "supporting",
-    };
-    const first = issueProviderResultRef(input, registry);
-    const second = issueProviderResultRef(input, registry);
-    expect(first).toEqual(second);
-    expect(first.ref).toMatch(/^result_ref_/);
-    expect(first.registeredType).toBe("provider_observation");
-    expect(first.role).toBe("primary");
-    const manufacturedSupportingOverride = {
-      ...input,
-      itemType: "action_receipt",
-      sourceId: "receipt-a",
-      role: "primary",
-    };
-    expect(issueProviderResultRef(manufacturedSupportingOverride, registry).role).toBe(
-      "supporting",
     );
   });
 

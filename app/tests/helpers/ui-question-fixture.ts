@@ -1,8 +1,11 @@
 import { sqlProfileFixture } from "./sql-profile/context";
 import { prepareLoopSeed } from "@/server/integrations/routing/metadata-authority";
 import type { AppDb } from "@/server/db/client";
+import type { SlackModalPendingAnswerJson } from "@/server/db/json-types";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import type { Tx } from "@/server/task-state/tx";
 import { randomUUID } from "node:crypto";
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import {
   externalIdentities,
   integrationOutbox,
@@ -227,3 +230,60 @@ async function uiQuestionFixtureImpl(
   };
 }
 export type UiQuestionFixture = Awaited<ReturnType<typeof uiQuestionFixture>>;
+
+/** Install a stored Slack answer as input to question admission and projection tests. */
+export async function seedLegacyPendingAnswer(
+  db: AppDb | Tx,
+  opts: {
+    todoId: string;
+    answers: readonly string[];
+    byUserId: string;
+    byUserName: string;
+    submittedAt?: Date;
+  },
+): Promise<SlackModalPendingAnswerJson> {
+  const submittedAtMs = (opts.submittedAt ?? new Date()).getTime();
+  const answer: SlackModalPendingAnswerJson = {
+    answers: opts.answers,
+    byUserId: opts.byUserId,
+    byUserName: opts.byUserName,
+    submittedAtMs,
+    humanSubmittedAtMs: submittedAtMs,
+    via: "slack",
+  };
+  const [row] = await db
+    .update(todos)
+    .set({ pendingAnswer: answer })
+    .where(eq(todos.id, opts.todoId))
+    .returning({ id: todos.id });
+  if (!row) throw new Error("pending-answer fixture requires a todo");
+  return answer;
+}
+
+/** Stage a legacy ownership stamp while a browser action waits on the task owner. */
+export async function restampLegacyPendingAnswer(
+  db: AppDb,
+  opts: { taskId: string; todoId: string; observedAtMs: number; stamp: number },
+): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(eq(tasks.id, opts.taskId))
+      .for(TASK_ROW_LOCK);
+    const [row] = await tx
+      .update(todos)
+      .set({
+        pendingAnswer: sql`jsonb_set(${todos.pendingAnswer}, '{submittedAtMs}', ${String(opts.stamp)}::jsonb)`,
+      })
+      .where(
+        and(
+          eq(todos.id, opts.todoId),
+          eq(todos.taskId, opts.taskId),
+          sql`(${todos.pendingAnswer} ->> 'submittedAtMs')::bigint = ${opts.observedAtMs}`,
+        ),
+      )
+      .returning({ id: todos.id });
+    if (!row) throw new Error("pending-answer fixture requires the observed stamp");
+  });
+}

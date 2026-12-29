@@ -10,6 +10,7 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import {
   opencodeAuthBeginOauthResultSchema,
   opencodeAuthCancelResultSchema,
@@ -17,9 +18,20 @@ import {
   opencodeAuthListResultSchema,
   opencodeAuthMutationResultSchema,
   opencodeAuthOauthProgressResultSchema,
-  opencodeAuthRefreshResultSchema,
-  opencodeModelCarrierSchema,
 } from "@/server/runtime/protocol";
+
+const modelsSummarySchema = opencodeAuthMutationResultSchema.options[0].shape.models;
+
+const opencodeAuthRefreshResultSchema = z.strictObject({
+  status: z.literal("ok"),
+  models: modelsSummarySchema,
+});
+
+/** Read entries from either successful acknowledgement fixture. */
+const opencodeModelCarrierSchema = z.object({
+  status: z.literal("ok"),
+  models: z.object({ entries: modelsSummarySchema.shape.entries }),
+});
 
 const MODELS = {
   entries: [{ id: "zai-coding-plan/glm-4.7", contextLength: 204_800, efforts: [] }],
@@ -306,8 +318,7 @@ describe("opencode auth ack shapes", () => {
       expect(parsed.success).toBe(true);
       if (parsed.success) expect(parsed.data.models.entries).toHaveLength(1);
     }
-    // A blocked or pending result carries no models, and the refresh path has
-    // to leave the stored catalog alone rather than clear it.
+    // A blocked or pending result carries no replacement model catalog.
     expect(opencodeModelCarrierSchema.safeParse(BLOCKED_BY_OAUTH).success).toBe(false);
     expect(opencodeModelCarrierSchema.safeParse({ status: "pending" }).success).toBe(false);
   });

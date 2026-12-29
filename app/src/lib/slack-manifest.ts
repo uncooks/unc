@@ -220,14 +220,6 @@ export function createSlackManifest(externalPublicOrigin: string, accountIntegra
   } as const;
 }
 
-/** Stable, copy-ready JSON serialization of {@link createSlackManifest}. */
-export function renderSlackManifestJson(
-  externalPublicOrigin: string,
-  accountIntegrationId: string,
-): string {
-  return `${JSON.stringify(createSlackManifest(externalPublicOrigin, accountIntegrationId), null, 2)}\n`;
-}
-
 /**
  * The exact placeholder values `app/slack/manifest.yaml` hand-codes into its
  * two request URLs. An admin cannot obtain a real account-integration id before

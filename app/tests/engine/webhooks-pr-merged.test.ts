@@ -14,7 +14,7 @@ import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { ingestProviderTerminalEvent } from "@/server/engine/results/provider-terminal";
 import { readTaskRepositoryIdentity } from "@/server/git/task-repository";
 import { authorizesPrArtifactRepository } from "@/server/engine/pr-artifact-repository";
-import { verifyTaskLifecycleProjection } from "@/server/lifecycle/projector";
+import { verifyTaskLifecycleProjection } from "../helpers/lifecycle-projection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import * as runtimeCommands from "@/server/runtime/commands";
 

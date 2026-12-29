@@ -218,7 +218,6 @@ import {
 } from "./runtime-spawn-contract";
 import { settleExactRuntimeSpawnEffectFromEvidence } from "./runtime-spawn-settlement";
 import { noteEffectWaiting } from "@/server/logging/effect-waiting";
-export { FIRST_START_TRANSIENT_RETRY_LIMIT } from "./first-start-retry-policy";
 
 class RuntimeSpawnLeaseLostError extends Error {
   constructor() {

@@ -26,7 +26,6 @@ import { normalizeAccountSlug } from "@/lib/account-slug";
 import { slugFromRepositoryUrl, slugifyHandle } from "@/lib/slugify-handle";
 import {
   externalUrlFor,
-  GLOBAL_ROUTE_SEGMENTS,
   hrefFor,
   isDisabledTenantHost,
   isTenantOrigin,
@@ -35,6 +34,7 @@ import {
   subdomainsEnabled,
   toCanonicalPath,
 } from "@/lib/tenant-host";
+import { GLOBAL_ROUTE_SEGMENTS } from "@/lib/global-route-segments";
 import { getTenantHostBridge, setTenantHostBridge } from "@/lib/tenant-host-bridge";
 import { TenantHostProvider, useCanonicalPathname, useEntityUrls } from "@/contexts/tenant-host";
 

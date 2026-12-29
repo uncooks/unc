@@ -179,7 +179,7 @@ import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import {
   deleteDocumentAsHuman,
-  mcpPatchDocument,
+  mcpUpdateDocument,
   sweepReleasedDocuments,
 } from "@/server/engine/documents";
 import { createWireframe } from "@/server/engine/wireframes";
@@ -2706,13 +2706,13 @@ describe("drainRetentionJobs", () => {
       state: "pending",
     });
 
-    const updated = await mcpPatchDocument(
+    const updated = await mcpUpdateDocument(
       db,
       buildMcpSession(owner, "coordinator", { taskDeliveryCode: "not_required" }),
       {
         document_id: `unc://${owner.projectSlug}/document/88`,
-        old_string: "Native authority stays here.",
-        new_string: "Native authority still belongs to task A.",
+        version: 1,
+        body: "Native authority still belongs to task A.",
         rationale: "Prove the surviving owner can still edit.",
       },
     );

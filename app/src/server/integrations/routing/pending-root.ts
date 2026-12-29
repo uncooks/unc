@@ -3,7 +3,6 @@ import { claimProof } from "../forge/held-route";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { isStagedForgeDelivery, routingDeliveryLaneSql } from "./delivery-lane";
 import { readRoutingProfile } from "./claim-profile";
-import { createHash } from "node:crypto";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { jsonValueSchema } from "@/lib/json-value";
 import type { IntegrationScopedKey } from "@/server/db/json-types";
@@ -23,7 +22,6 @@ import { registerPendingRootHold, routeExistingClaims, type PendingRootHoldResul
 import { lockTaskRoutingKeys } from "./claim-lifecycle";
 import {
   getIntegrationProvider,
-  getAuthorityKind,
   readSendAuthorityProof,
   type SendAuthorityProof,
   scopedKey,
@@ -373,23 +371,6 @@ export interface PendingRootMarker {
   channelId?: string;
 }
 
-/** C2 calls before task locks: authority → task → sorted claim keys. No trigger identity is inferred. */
-export async function installPendingRootClaim(tx: Tx, task: RoutingTask, input: PendingRootMarker) {
-  const [channel] = input.channelId
-    ? await tx
-        .select()
-        .from(taskChannels)
-        .where(and(eq(taskChannels.id, input.channelId), eq(taskChannels.taskId, task.id)))
-        .limit(1)
-    : [];
-  return installRootClaim(
-    tx,
-    task,
-    input,
-    input.channelId ? (channel?.loopRevisionId ?? null) : task.loopRevisionId,
-  );
-}
-
 /** The destination's outbound authority is already held; inbound authority is not reacquired. */
 export async function installPendingRootClaimWithSendAuthority(
   tx: Tx,
@@ -406,7 +387,7 @@ export async function installPendingRootClaimWithSendAuthority(
     JSON.stringify(scope.outboxRow.destination.connection) !== JSON.stringify(input.connection)
   )
     throw new RoutingRefusal("pending_root_connection_mismatch");
-  return installRootClaim(tx, task, input, scope.channelRow.loopRevisionId, proof);
+  return installRootClaim(tx, task, input, scope.channelRow.loopRevisionId);
 }
 
 async function installRootClaim(
@@ -414,7 +395,6 @@ async function installRootClaim(
   task: RoutingTask,
   input: PendingRootMarker,
   loopRevisionId: string | null,
-  sendProof?: SendAuthorityProof,
 ) {
   const { connection: identity, marker } = input;
   if (!marker || marker.length > 512 || !loopRevisionId)
@@ -440,37 +420,6 @@ async function installRootClaim(
     types.some((candidate) => !candidate || candidate.authorityKind !== type.authorityKind)
   )
     throw new RoutingRefusal("pending_root_authority_unknown");
-  if (!sendProof) {
-    const kind = getAuthorityKind(type.authorityKind);
-    const now = await dueWorkTime(tx);
-    const authority = await kind.admit(tx, {
-      accountId: identity.accountId,
-      occurrence: {
-        ...identity,
-        occurrenceId: marker,
-        payloadHash: createHash("sha256").update("{}").digest("hex"),
-        eventClass: type.eventClass,
-        receivedAt: now,
-        routingKeys: [],
-        payload: {},
-        envelope: {
-          provider: identity.provider,
-          type: type.type,
-          receivedAt: now.toISOString(),
-          actor: { providerUserId: "pending-root", isBot: true, machine: true },
-          subject: {},
-        },
-      },
-    });
-    if ("refused" in authority) throw new RoutingRefusal(authority.refused);
-    const access = await kind.lockForDestination(tx, {
-      accountId: identity.accountId,
-      frozen: authority.frozen,
-      projectId: task.projectId,
-      stage: "pending_root_install",
-    });
-    if ("refused" in access) throw new RoutingRefusal(access.refused);
-  }
   const [live] = await tx
     .select()
     .from(tasks)

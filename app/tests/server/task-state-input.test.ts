@@ -5,307 +5,237 @@ import {
   type InertInputLimits,
 } from "@/server/task-state/inert-input";
 import {
-  decodeRunTransitionControls,
-  decodeTaskStateProposalText,
-  serializeTaskStateProposal,
-  type TaskStateProposal,
+  decodeProjectionMutationInputText,
+  serializeProjectionMutationInput,
 } from "@/server/task-state/transition-input";
-import { baseState } from "../lib/task-state/fixtures/state";
 import { describe, expect, it, vi } from "vitest";
-import { decodeTaskOwnerMutations } from "@/server/task-state/owner-mutations";
-import { decodeTaskEffectIntents } from "@/server/task-state/effects/intents";
-
-describe("task-state-transition-input", () => {
-  function decodeProposal(input: RuntimeInputValue) {
-    return decodeTaskStateProposalText(serializeTaskStateProposal(input as never));
+describe("strict projection mutation input decoding", () => {
+  function decodeInput(input: RuntimeInputValue) {
+    return decodeProjectionMutationInputText(serializeProjectionMutationInput(input as never));
   }
-
-  function proposal(overrides: Partial<TaskStateProposal> = {}): TaskStateProposal {
-    const state = baseState();
-    const {
-      revision: _revision,
-      transitionId: _transitionId,
-      phaseChangedAt: _phaseChangedAt,
-      finishedAt: _finishedAt,
-      pendingRuntimeInputEffectIds,
-      ...product
-    } = state;
-    void _revision;
-    void _transitionId;
-    void _phaseChangedAt;
-    void _finishedAt;
-    return {
-      ...product,
-      baseRevision: state.revision,
-      pendingRuntimeInputEffectIds,
-      pendingRuntimeInputEffectIndexes: [],
-      ...overrides,
-    };
-  }
-
-  describe("strict task-state transition input decoding", () => {
-    it.each([null, [], "options", 1])(
-      "rejects non-record direct options before DB work: %j",
-      (value) => {
-        expect(() => serializeTaskStateProposal(value as never)).toThrow(/must be an object/);
-      },
+  it.each([null, [], "options", 1])("rejects non-record wire envelopes: %j", (value) => {
+    expect(() => decodeProjectionMutationInputText(JSON.stringify(value))).toThrow(
+      /must be an object/,
     );
+  });
 
-    it("keeps direct and outer keys separate and rejects callback-era/unknown keys", () => {
-      const proposedState = proposal();
+  it("rejects unknown keys and requires both wire arrays", () => {
+    for (const key of ["publish", "nextState", "surprise"]) {
       expect(() =>
-        serializeTaskStateProposal({ proposedState, publish: vi.fn() } as never),
-      ).toThrow(/unrecognized.*publish/);
-      expect(() => decodeRunTransitionControls({ nextState: vi.fn() })).toThrow(
-        /unrecognized.*nextState/,
-      );
-      expect(() => decodeRunTransitionControls({ surprise: true })).toThrow(
-        /unrecognized.*surprise/,
-      );
-    });
+        decodeProjectionMutationInputText(
+          JSON.stringify({ ownerMutations: [], effects: [], [key]: true }),
+        ),
+      ).toThrow(/unrecognized/);
+    }
+    expect(() => decodeProjectionMutationInputText('{"ownerMutations":[]}')).toThrow(
+      /requires ownerMutations and effects/,
+    );
+  });
 
-    it("strictly rejects malformed and privilege-expanding owner mutations", () => {
-      const proposedState = proposal();
-      const invalid = [
-        { ownerKind: "task", ownerId: "task", changes: { dormantReleasedAt: null } },
-        { ownerKind: "agent", ownerId: "1", changes: { state: "idle" } },
-        { ownerKind: "task", ownerId: null, changes: {} },
-        { ownerKind: "task", ownerId: null, changes: { id: "foreign" } },
-        { ownerKind: "mystery", ownerId: null, changes: { dormantReleasedAt: null } },
-        { ownerKind: "task", ownerId: null, changes: { dormantReleasedAt: null }, extra: true },
-      ];
-      for (const mutation of invalid) {
-        expect(() => decodeProposal({ proposedState, ownerMutations: [mutation] })).toThrow();
-      }
-    });
+  it("strictly rejects malformed and privilege-expanding owner mutations", () => {
+    const invalid = [
+      { ownerKind: "task", ownerId: "task", changes: { dormantReleasedAt: null } },
+      { ownerKind: "agent", ownerId: "1", changes: { state: "idle" } },
+      { ownerKind: "task", ownerId: null, changes: {} },
+      { ownerKind: "task", ownerId: null, changes: { id: "foreign" } },
+      { ownerKind: "mystery", ownerId: null, changes: { dormantReleasedAt: null } },
+      { ownerKind: "task", ownerId: null, changes: { dormantReleasedAt: null }, extra: true },
+    ];
+    for (const mutation of invalid) {
+      expect(() => decodeInput({ ownerMutations: [mutation] })).toThrow();
+    }
+  });
 
-    it("requires exact expected-value keys and bounds PostgreSQL integer inputs", () => {
-      const proposedState = proposal();
-      expect(() =>
-        decodeProposal({
-          proposedState,
-          ownerMutations: [
-            {
-              ownerKind: "task",
-              ownerId: null,
-              expected: { dormantReleasedAt: null },
-              changes: { dormancyBlockedReason: "stale" },
-            },
-          ],
-        }),
-      ).toThrow(/expected keys must exactly match changes keys/);
-      expect(() =>
-        decodeProposal({
-          proposedState,
-          ownerMutations: [
-            {
-              ownerKind: "agent",
-              ownerId: 2_147_483_648,
-              expected: { executionGeneration: 0 },
-              changes: { executionGeneration: 1 },
-            },
-          ],
-        }),
-      ).toThrow();
-      expect(() =>
-        decodeProposal({
-          proposedState,
-          ownerMutations: [
-            {
-              ownerKind: "agent",
-              ownerId: 1,
-              expected: { runningMs: Number.MAX_SAFE_INTEGER + 1 },
-              changes: { runningMs: 1 },
-            },
-          ],
-        }),
-      ).toThrow();
-      expect(() =>
-        decodeProposal({ proposedState: { ...proposedState, cycle: 2_147_483_648 } }),
-      ).toThrow();
-    });
-
-    it("round-trips bounded lifecycle-owner creation and refuses queue ownership", () => {
-      const proposedState = proposal();
-      const decoded = decodeProposal({
-        proposedState,
+  it("requires exact expected-value keys and bounds PostgreSQL integer inputs", () => {
+    expect(() =>
+      decodeInput({
         ownerMutations: [
-          { ownerKind: "plan_cycle_claim", ownerId: 1 },
           {
-            ownerKind: "plan_create",
-            ownerId: "plan-exact",
-            values: {
-              content: "plan",
-              approvalStatus: "pending",
-              cycle: 1,
-              revision: 1,
-              isCurrent: true,
-            },
+            ownerKind: "task",
+            ownerId: null,
+            expected: { dormantReleasedAt: null },
+            changes: { dormancyBlockedReason: "stale" },
           },
         ],
-      });
-      expect(decoded.ownerMutations).toHaveLength(2);
-      for (const mutation of [
+      }),
+    ).toThrow(/expected keys must exactly match changes keys/);
+    expect(() =>
+      decodeInput({
+        ownerMutations: [
+          {
+            ownerKind: "agent",
+            ownerId: 2_147_483_648,
+            expected: { executionGeneration: 0 },
+            changes: { executionGeneration: 1 },
+          },
+        ],
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeInput({
+        ownerMutations: [
+          {
+            ownerKind: "agent",
+            ownerId: 1,
+            expected: { runningMs: Number.MAX_SAFE_INTEGER + 1 },
+            changes: { runningMs: 1 },
+          },
+        ],
+      }),
+    ).toThrow();
+  });
+
+  it("round-trips bounded lifecycle-owner creation and refuses queue ownership", () => {
+    const decoded = decodeInput({
+      ownerMutations: [
+        { ownerKind: "plan_cycle_claim", ownerId: 1 },
         {
-          ownerKind: "queue",
-          ownerId: "queue-exact",
-          expected: { haltedAt: null },
-          changes: { haltedAt: new Date() },
+          ownerKind: "plan_create",
+          ownerId: "plan-exact",
+          values: {
+            content: "plan",
+            approvalStatus: "pending",
+            cycle: 1,
+            revision: 1,
+            isCurrent: true,
+          },
         },
-        ...["queueId", "queuedAt", "queuePosition"].map((field) => ({
+      ],
+    });
+    expect(decoded.ownerMutations).toHaveLength(2);
+    for (const mutation of [
+      {
+        ownerKind: "queue",
+        ownerId: "queue-exact",
+        expected: { haltedAt: null },
+        changes: { haltedAt: new Date() },
+      },
+      ...["queueId", "queuedAt", "queuePosition"].map((field) => ({
+        ownerKind: "task",
+        ownerId: null,
+        expected: { [field]: null },
+        changes: { [field]: null },
+      })),
+      { ownerKind: "scheduler_claim_create", ownerId: "claim-exact", values: {} },
+    ]) {
+      expect(() => decodeInput({ ownerMutations: [mutation] })).toThrow();
+    }
+  });
+
+  it("covers first-spawn configuration, generation, and incarnation in canonical bytes", () => {
+    const mutation = (model: string, incarnation: string) => ({
+      ownerKind: "agent_create" as const,
+      ownerId: 41,
+      values: {
+        runtimeId: "runtime-1",
+        roleId: "role-1",
+        executionRepo: { kind: "scratch" as const, projectId: "project-1", readOnly: false },
+        executionProjectId: "project-1",
+        executionGeneration: 7,
+        state: "unknown" as const,
+        agentConfig: { type: "claude" as const, model },
+        worktreePath: "",
+        branchName: "unc/task/coordinator",
+        wireName: "coordinator",
+        instanceIndex: 1,
+        sessionId: null,
+        turnIncarnationId: incarnation,
+        turnEpoch: 0,
+        promptSnapshot: null,
+        promptSnapshotFingerprint: null,
+      },
+    });
+    const first = serializeProjectionMutationInput({
+      ownerMutations: [mutation("opus", "incarnation-a")],
+    });
+    expect(
+      serializeProjectionMutationInput({
+        ownerMutations: [mutation("sonnet", "incarnation-a")],
+      }),
+    ).not.toBe(first);
+    expect(
+      serializeProjectionMutationInput({
+        ownerMutations: [mutation("opus", "incarnation-b")],
+      }),
+    ).not.toBe(first);
+  });
+
+  it("returns a frozen canonical projection mutation and preserves valid Date values", () => {
+    const when = new Date("2026-01-02T03:04:05.000Z");
+    const decoded = decodeInput({
+      ownerMutations: [
+        {
           ownerKind: "task",
           ownerId: null,
-          expected: { [field]: null },
-          changes: { [field]: null },
-        })),
-        { ownerKind: "scheduler_claim_create", ownerId: "claim-exact", values: {} },
-      ]) {
-        expect(() => decodeProposal({ proposedState, ownerMutations: [mutation] })).toThrow();
-      }
-    });
-
-    it("covers first-spawn configuration, generation, and incarnation in canonical bytes", () => {
-      const proposedState = proposal();
-      const mutation = (model: string, incarnation: string) => ({
-        ownerKind: "agent_create" as const,
-        ownerId: 41,
-        values: {
-          runtimeId: "runtime-1",
-          roleId: "role-1",
-          executionRepo: { kind: "scratch" as const, projectId: "project-1", readOnly: false },
-          executionProjectId: "project-1",
-          executionGeneration: 7,
-          state: "unknown" as const,
-          agentConfig: { type: "claude" as const, model },
-          worktreePath: "",
-          branchName: "unc/task/coordinator",
-          wireName: "coordinator",
-          instanceIndex: 1,
-          sessionId: null,
-          turnIncarnationId: incarnation,
-          turnEpoch: 0,
-          promptSnapshot: null,
-          promptSnapshotFingerprint: null,
-        },
-      });
-      const first = serializeTaskStateProposal({
-        proposedState,
-        ownerMutations: [mutation("opus", "incarnation-a")],
-      });
-      expect(
-        serializeTaskStateProposal({
-          proposedState,
-          ownerMutations: [mutation("sonnet", "incarnation-a")],
-        }),
-      ).not.toBe(first);
-      expect(
-        serializeTaskStateProposal({
-          proposedState,
-          ownerMutations: [mutation("opus", "incarnation-b")],
-        }),
-      ).not.toBe(first);
-    });
-
-    it("validates effect indexes and canonical retained ids", () => {
-      expect(() =>
-        decodeProposal({
-          proposedState: proposal({ pendingRuntimeInputEffectIndexes: [0] }),
-        }),
-      ).toThrow(/out of range/);
-      expect(() =>
-        decodeProposal({
-          proposedState: proposal({ pendingRuntimeInputEffectIndexes: [0] }),
-          effects: [{ kind: "queue_hint", target: "q", payload: { queueId: "legacy-queue" } }],
-        }),
-      ).toThrow(/does not name a runtime_input/);
-      expect(() =>
-        decodeProposal({
-          proposedState: proposal({ pendingRuntimeInputEffectIds: ["b", "a"] }),
-        }),
-      ).toThrow(/canonical/);
-    });
-
-    it("returns a frozen canonical proposal and preserves valid Date values", () => {
-      const when = new Date("2026-01-02T03:04:05.000Z");
-      const decoded = decodeProposal({
-        proposedState: proposal(),
-        ownerMutations: [
-          {
-            ownerKind: "task",
-            ownerId: null,
-            expected: { dormantReleasedAt: null },
-            changes: { dormantReleasedAt: when },
-          },
-        ],
-      });
-      expect(Object.isFrozen(decoded)).toBe(true);
-      expect(Object.isFrozen(decoded.proposedState)).toBe(true);
-      expect(decoded.ownerMutations[0]).toMatchObject({ changes: { dormantReleasedAt: when } });
-    });
-
-    it("emits canonical key order and Date wire text and round-trips it exactly", () => {
-      const when = new Date("2026-01-02T03:04:05.000Z");
-      const text = serializeTaskStateProposal({
-        proposedState: proposal(),
-        ownerMutations: [
-          {
-            ownerKind: "task",
-            ownerId: null,
-            expected: { dormantReleasedAt: null },
-            changes: { dormantReleasedAt: when },
-          },
-        ],
-      });
-      expect(text).toMatch(/^\{"effects":\[\],"ownerMutations":\[/);
-      expect(text).toContain('"dormantReleasedAt":"2026-01-02T03:04:05.000Z"');
-      expect(serializeTaskStateProposal(decodeTaskStateProposalText(text))).toBe(text);
-    });
-
-    it.each([
-      ["whitespace", (text: string) => ` ${text}`],
-      [
-        "duplicate key",
-        (text: string) => text.replace('{"effects":[]', '{"effects":[],"effects":[]'),
-      ],
-      [
-        "envelope order",
-        (text: string) => {
-          const parsed = JSON.parse(text) as {
-            effects: object;
-            ownerMutations: object;
-            proposedState: object;
-          };
-          return JSON.stringify({
-            ownerMutations: parsed.ownerMutations,
-            effects: parsed.effects,
-            proposedState: parsed.proposedState,
-          });
+          expected: { dormantReleasedAt: null },
+          changes: { dormantReleasedAt: when },
         },
       ],
-      [
-        "noncanonical number",
-        (text: string) => text.replace('"baseRevision":1', '"baseRevision":1.0'),
-      ],
-    ])("rejects %s even when it has the same parsed JSON meaning", (_name, mutate) => {
-      const canonical = serializeTaskStateProposal({ proposedState: proposal() });
-      expect(() => decodeTaskStateProposalText(mutate(canonical))).toThrow(/exact canonical JSON/);
     });
+    expect(Object.isFrozen(decoded)).toBe(true);
+    expect(Object.isFrozen(decoded.ownerMutations)).toBe(true);
+    expect(Object.isFrozen(decoded.effects)).toBe(true);
+    expect(decoded.ownerMutations[0]).toMatchObject({ changes: { dormantReleasedAt: when } });
+  });
 
-    it("checks serialized UTF-8 bytes before JSON.parse", () => {
-      const originalParse = JSON.parse;
-      let parseCalls = 0;
-      JSON.parse = (() => {
-        parseCalls += 1;
-        throw new Error("JSON.parse must not run");
-      }) as typeof JSON.parse;
-      try {
-        expect(() => decodeTaskStateProposalText("x".repeat(2_000_001))).toThrow(/byte limit/);
-        expect(() => decodeTaskStateProposalText("😀".repeat(600_000))).toThrow(/byte limit/);
-      } finally {
-        JSON.parse = originalParse;
-      }
-      expect(parseCalls).toBe(0);
+  it("emits canonical key order and Date wire text and round-trips it exactly", () => {
+    const when = new Date("2026-01-02T03:04:05.000Z");
+    const text = serializeProjectionMutationInput({
+      ownerMutations: [
+        {
+          ownerKind: "task",
+          ownerId: null,
+          expected: { dormantReleasedAt: null },
+          changes: { dormantReleasedAt: when },
+        },
+      ],
     });
+    expect(text).toMatch(/^\{"ownerMutations":\[/);
+    expect(text).toMatch(/,"effects":\[\]\}$/);
+    expect(text).toContain('"dormantReleasedAt":"2026-01-02T03:04:05.000Z"');
+    expect(serializeProjectionMutationInput(decodeProjectionMutationInputText(text))).toBe(text);
+  });
+
+  it.each([
+    ["whitespace", (text: string) => ` ${text}`],
+    ["duplicate key", (text: string) => text.replace('"effects":[]', '"effects":[],"effects":[]')],
+    [
+      "envelope order",
+      (text: string) => {
+        const parsed = JSON.parse(text) as {
+          effects: object;
+          ownerMutations: object;
+        };
+        return JSON.stringify({
+          effects: parsed.effects,
+          ownerMutations: parsed.ownerMutations,
+        });
+      },
+    ],
+    ["noncanonical number", (text: string) => text.replace('"ownerId":1', '"ownerId":1.0')],
+  ])("rejects %s even when it has the same parsed JSON meaning", (_name, mutate) => {
+    const canonical = serializeProjectionMutationInput({
+      ownerMutations: [{ ownerKind: "plan_cycle_claim", ownerId: 1 }],
+    });
+    expect(() => decodeProjectionMutationInputText(mutate(canonical))).toThrow(
+      /canonical serialization/,
+    );
+  });
+
+  it("checks serialized UTF-8 bytes before JSON.parse", () => {
+    const originalParse = JSON.parse;
+    let parseCalls = 0;
+    JSON.parse = (() => {
+      parseCalls += 1;
+      throw new Error("JSON.parse must not run");
+    }) as typeof JSON.parse;
+    try {
+      expect(() => decodeProjectionMutationInputText("x".repeat(2_000_001))).toThrow(/byte limit/);
+      expect(() => decodeProjectionMutationInputText("😀".repeat(600_000))).toThrow(/byte limit/);
+    } finally {
+      JSON.parse = originalParse;
+    }
+    expect(parseCalls).toBe(0);
   });
 });
 
@@ -413,17 +343,25 @@ describe("task-state-inert-input", () => {
       expect(cloned.when.toISOString()).toBe("1970-01-01T00:00:00.000Z");
     });
 
-    it("applies the same inert safety to standalone effect and mutation decoders", () => {
+    it("rejects accessors and proxies in projection effects and owner mutations", () => {
       const getter = vi.fn(() => "queue_hint");
       const effect = Object.defineProperty({}, "kind", { enumerable: true, get: getter });
       const mutation = Object.defineProperty({}, "ownerKind", { enumerable: true, get: getter });
-      expect(() => decodeTaskEffectIntents([effect] as never)).toThrow(/data propert/);
-      expect(() => decodeTaskOwnerMutations([mutation] as never)).toThrow(/data propert/);
+      expect(() => serializeProjectionMutationInput({ effects: [effect] as never })).toThrow(
+        /data propert/,
+      );
+      expect(() =>
+        serializeProjectionMutationInput({ ownerMutations: [mutation] as never }),
+      ).toThrow(/data propert/);
       expect(getter).not.toHaveBeenCalled();
 
       const proxy = new Proxy({}, { get: getter });
-      expect(() => decodeTaskEffectIntents([proxy] as never)).toThrow(/Proxy/);
-      expect(() => decodeTaskOwnerMutations([proxy] as never)).toThrow(/Proxy/);
+      expect(() => serializeProjectionMutationInput({ effects: [proxy] as never })).toThrow(
+        /Proxy/,
+      );
+      expect(() => serializeProjectionMutationInput({ ownerMutations: [proxy] as never })).toThrow(
+        /Proxy/,
+      );
       expect(getter).not.toHaveBeenCalled();
     });
 

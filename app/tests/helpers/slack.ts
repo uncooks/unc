@@ -1,3 +1,4 @@
+import type { IntegrationRow, SlackUser } from "@/server/integrations/slack/client";
 import { notDetachedTombstone } from "@/server/db/task-channel-identity";
 import { updateTaskPolicy } from "./fixtures";
 import { encryptSlackInstallationSecrets } from "@/server/app-secrets";
@@ -602,3 +603,92 @@ import {
   fileBlobs,
   uploads,
 } from "@/server/db/schema";
+
+/** Seed the delivery checkpoint that the self-serve claim allocator consumes. */
+export async function seedSlackClaimHold(
+  db: AppDb,
+  integration: Pick<
+    IntegrationRow,
+    | "accountId"
+    | "accountIntegrationId"
+    | "lifecycleRevision"
+    | "accessRevision"
+    | "externalWorkspaceId"
+  >,
+  sender: SlackUser,
+  channel = "C1",
+) {
+  const occurrenceId = ulid();
+  const scope = {
+    accountId: integration.accountId,
+    provider: "slack",
+    connectionKey: integration.accountIntegrationId,
+    occurrenceId,
+    payloadHash: "0".repeat(64),
+  };
+  const [receipt] = await db.insert(integrationReceipts).values(scope).returning();
+  if (!receipt) throw new Error("receipt missing");
+  const actor = { providerUserId: sender.id, isBot: false, machine: false };
+  const [inbox] = await db
+    .insert(integrationInbox)
+    .values({
+      ...scope,
+      eventClass: "fresh",
+      eventType: "slack.mention",
+      actor,
+      envelope: {
+        provider: "slack",
+        type: "slack.mention",
+        actor,
+        subject: { channel },
+        receivedAt: new Date().toISOString(),
+      },
+      conversationKey: `${channel}:1`,
+      payload: {},
+      receivedAt: new Date(),
+      accessTarget: { kind: "slack_installation", frozen: {} },
+    })
+    .returning();
+  if (!inbox) throw new Error("inbox missing");
+  const expiresAt = new Date(Date.now() + 86_400_000);
+  const [delivery] = await db
+    .insert(integrationInboxDeliveries)
+    .values({
+      inboxId: inbox.id,
+      accountId: integration.accountId,
+      receiptId: receipt.id,
+      status: "awaiting_identity",
+      identityHoldActive: true,
+      identityKey: `${integration.accountIntegrationId}:${sender.id}:${channel}`,
+      identityExpiresAt: expiresAt,
+    })
+    .returning();
+  if (!delivery) throw new Error("delivery missing");
+  const witness = {
+    installationId: integration.accountIntegrationId,
+    accountId: integration.accountId,
+    lifecycleRevision: integration.lifecycleRevision,
+    accessRevision: integration.accessRevision,
+    workspaceId: integration.externalWorkspaceId,
+    providerUserId: sender.id,
+    channelId: channel,
+    member: true,
+    authTest: { user_id: "U_BOT", team_id: integration.externalWorkspaceId },
+  };
+  const { armIdentityPending, resolveHoldClaimLink } =
+    await import("@/server/integrations/slack/claim");
+  const { slackPermissionWitnessSchema } =
+    await import("@/server/integrations/slack/witness-schema");
+  const arm = (user: SlackUser = sender) =>
+    db.transaction((tx) =>
+      armIdentityPending(tx, {
+        inbox,
+        delivery,
+        holdId: delivery.id,
+        generation: 0,
+        expiresAt,
+        witness: slackPermissionWitnessSchema.parse({ ...witness, user }),
+      }),
+    );
+  return { delivery, inbox, arm, link: () => resolveHoldClaimLink(db, delivery.id) };
+}

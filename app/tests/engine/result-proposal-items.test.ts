@@ -1,4 +1,5 @@
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import {
@@ -40,7 +41,7 @@ import { createDocumentAsHuman, saveDocumentAsHuman } from "@/server/engine/docu
 import { collectResultItems } from "@/server/engine/results/items";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { loadResultAttemptView } from "@/server/engine/results/view";
-import { acceptResultAttempt, requestResultChanges } from "@/server/engine/results/review";
+import { acceptResultAttempt, requestResultChangesAs } from "@/server/engine/results/review";
 import type { ResultPolicy } from "@/server/engine/results/types";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { buildMcpSession, scaffoldTask } from "../helpers/fixtures";
@@ -198,11 +199,11 @@ describe("Result document proposal items", () => {
       expect(
         await db.select().from(taskAttachments).where(eq(taskAttachments.documentId, document.id)),
       ).toEqual(before);
-      await requestResultChanges(db, {
+      await requestResultChangesAs(db, {
         taskId: child.taskId,
         resultId: submitted.resultId,
         attemptId: submitted.attemptId,
-        actorUserId: child.userId,
+        actor: { kind: "user", id: child.userId },
         feedback: "Recheck evidence",
         commandId: "recheck-inherited-evidence",
       });
@@ -1113,15 +1114,15 @@ describe("Result document proposal items", () => {
         repository: null,
       });
     const first = await submit("first");
-    await requestResultChanges(db, {
+    await requestResultChangesAs(db, {
       taskId: target.taskId,
       resultId: first.resultId,
       attemptId: first.attemptId,
-      actorUserId: target.userId,
+      actor: { kind: "user", id: target.userId },
       feedback: "Revise the code.",
       commandId: "changes",
     });
-    await createRepositoryDeletion(db).remove({
+    await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
       target: { kind: "project", accountId: source.accountId, projectId: source.projectId },
       actorUserId: source.userId,
       forceAbandonSlackCanvases: false,

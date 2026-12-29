@@ -1748,7 +1748,7 @@ mod tests {
     fn spawn_snapshot_collector_takes_the_whole_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let arts = tmp.path().join("arts");
-        let snapshot = crate::engine::spawn_snapshot::spawn_snapshot_dir_for(&arts);
+        let snapshot = arts.join(crate::engine::spawn_snapshot::SNAPSHOT_DIR_NAME);
         std::fs::create_dir_all(&snapshot).unwrap();
         std::fs::write(snapshot.join("config.json"), b"{}").unwrap();
         std::fs::write(snapshot.join("prompt.md"), b"you are a worker").unwrap();

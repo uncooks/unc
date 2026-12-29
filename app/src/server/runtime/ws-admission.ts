@@ -1,12 +1,10 @@
 import { RuntimeWsReservation, type RuntimeWsAdmissionRefusal } from "./source-admission";
 export {
-  normalizeIpAddress,
   parseTrustedProxyCidrs,
   resolveRuntimeSource,
   RuntimeWsAdmission,
   RuntimeWsReservation,
 } from "./source-admission";
-export type { RuntimeWsAdmissionRefusal } from "./source-admission";
 
 import type { Duplex } from "node:stream";
 

@@ -1,3 +1,4 @@
+import { drainGitPushDeadlines } from "../helpers/git-push-deadlines";
 import { hasLimitedLockWaits } from "@/server/runtime/authority-gate";
 import { withoutSchedulerAdmission } from "@/server/scheduler/admission-context";
 import { ulid } from "ulid";
@@ -53,7 +54,7 @@ import {
   setDefaultProjectRemote,
 } from "@/server/git/project-remotes";
 import { resolveRepoRuntimeTarget } from "@/server/engine/repo-runtime";
-import { CONNECTION_CHANGED_MESSAGE } from "@/server/git/connection";
+import { CONNECTION_CHANGED_MESSAGE } from "@/server/git/coverage-changed-error";
 import { bumpFakeAccessRevision } from "../helpers/fake-coverage";
 import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
 import {
@@ -238,7 +239,6 @@ import {
   sendGitPushCredentialRenewal,
   settleGitPush,
   startCoordinatorPush,
-  sweepGitPushDeadlines,
 } from "@/server/engine/git-push-requests";
 import {
   pushCoordinatorWithSshKey,
@@ -841,7 +841,7 @@ describe("git push requests", () => {
         .update(gitPushRequests)
         .set({ deadlineAt: new Date(0), dispatchInstanceId: null })
         .where(eq(gitPushRequests.id, row.id));
-      await sweepGitPushDeadlines(db);
+      await drainGitPushDeadlines(db);
       await runDueEffects(db, ["git_push"]);
       expect(await onlyRow(db)).toMatchObject({
         state: "failed",
@@ -1931,13 +1931,13 @@ describe("git push requests", () => {
       expect(row.deadlineAt.getTime() - row.createdAt.getTime()).toBeGreaterThanOrEqual(
         (600 + 600) * 1000 - 1000,
       );
-      expect(await sweepGitPushDeadlines(db)).toEqual([]);
+      expect(await drainGitPushDeadlines(db)).toEqual([]);
       await db
         .update(gitPushRequests)
         .set({ deadlineAt: new Date(Date.now() - 1_000) })
         .where(eq(gitPushRequests.id, row.id));
-      const woken = await sweepGitPushDeadlines(db);
-      expect(woken).toEqual([row.ownerEffectId]);
+      expect(await drainGitPushDeadlines(db)).toEqual([row.id]);
+      expect(await ownerEffect(db, row.ownerEffectId)).toMatchObject({ state: "pending" });
       expect(await onlyRow(db)).toMatchObject({
         state: "failed",
         error: GIT_PUSH_DEADLINE_REASON,
@@ -2473,7 +2473,7 @@ describe("git push requests", () => {
             .update(gitPushRequests)
             .set({ deadlineAt: new Date(Date.now() - 1_000) })
             .where(eq(gitPushRequests.id, first.id));
-          await sweepGitPushDeadlines(db);
+          await drainGitPushDeadlines(db);
         }
         await runDueEffects(db, ["goal_reached_publish"]);
         const rows = await db
@@ -2566,7 +2566,7 @@ describe("terminal push preparation", () => {
         await runDueEffects(db, ["git_push"]);
         expect(await dirty(db, s.taskId)).toBe(true);
         const deadline = new Date(Date.now() + 3600_000);
-        expect(await sweepGitPushDeadlines(db, { now: deadline })).toEqual([]);
+        expect(await drainGitPushDeadlines(db, deadline)).toEqual([]);
         const notices = await taskEvents(db, s.taskId, "SystemPushFailed");
         expect(
           notices.map((event) => uiEventWireSchema.parse(uiEventWireFromRow(event))),
@@ -2732,7 +2732,7 @@ describe("terminal push preparation", () => {
               ? "runtime_no_report"
               : "push_not_started";
         await db.update(gitPushRequests).set({ deadlineAt: new Date(Date.now() - 1000) });
-        await sweepGitPushDeadlines(db);
+        await drainGitPushDeadlines(db);
         expect(await onlyRow(db)).toMatchObject({
           state: "failed",
           failureCause: cause,

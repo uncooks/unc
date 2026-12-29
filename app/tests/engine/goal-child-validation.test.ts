@@ -23,7 +23,7 @@ import {
   taskStates,
   type AgentState,
 } from "@/server/db/schema";
-import { drainTaskQuiescenceJobs } from "@/server/engine/task-quiescence-job";
+import { runQuiescenceForTask } from "../helpers/quiescence-job";
 import { openRound, settleRoundIfTerminal } from "@/server/engine/validation-rounds";
 import {
   completeValidationPass,
@@ -325,7 +325,7 @@ describe("goal-validation-path", () => {
               eq(pendingAgentInputs.notificationId, `validation-round:${round.roundId}:settlement`),
             ),
         ).toEqual([expect.objectContaining({ targetAgentId: goal.coordinator.id })]);
-        expect(await drainTaskQuiescenceJobs(db, { taskId: child.taskId })).toMatchObject({
+        expect(await runQuiescenceForTask(db, { taskId: child.taskId })).toMatchObject({
           claimed: 1,
           failed: 0,
         });

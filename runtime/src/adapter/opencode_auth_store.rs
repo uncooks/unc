@@ -198,6 +198,7 @@ pub fn write_store(path: &Path, store: &AuthStore) -> Result<(), StoreError> {
 #[derive(Debug)]
 pub struct StoreLock {
     file: File,
+    #[allow(dead_code, reason = "included in the derived Debug representation")]
     path: PathBuf,
 }
 
@@ -230,10 +231,6 @@ impl StoreLock {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(e) => Err(StoreError::io(&path, e)),
         }
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     fn open(auth_path: &Path, name: &str) -> Result<(File, PathBuf), StoreError> {

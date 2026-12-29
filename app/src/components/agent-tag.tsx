@@ -35,20 +35,6 @@ export function senderColorStyle(color: string): React.CSSProperties {
   return { backgroundColor: color };
 }
 
-/** Compact, legible initials for an agent role or wire name. */
-export function senderInitials(name: string): string {
-  const parts = name
-    .trim()
-    .split(/[^a-zA-Z0-9]+/)
-    .filter(Boolean);
-  if (parts.length === 0) return "??";
-  if (parts.length === 1) return parts[0]?.slice(0, 2).toUpperCase() ?? "??";
-  return parts
-    .slice(0, 2)
-    .map((part) => part[0]?.toUpperCase() ?? "")
-    .join("");
-}
-
 /**
  * Human-facing role label — the agent's wire name, verbatim.
  *

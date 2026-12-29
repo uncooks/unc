@@ -27,8 +27,6 @@ export interface WireframeCaptureRequest {
 export type CaptureWireframePngInput = WireframeCaptureRequest;
 export type WireframeCaptureService = (request: WireframeCaptureRequest) => Promise<Buffer>;
 
-export { WIREFRAME_RENDERER_BUILD } from "@/server/engine/wireframe-source";
-
 const CAPTURE_TIMEOUT_MS = 15_000;
 const ADMISSION_TIMEOUT_MS = 2_000;
 const MAX_CAPTURE_SLOTS = 2;

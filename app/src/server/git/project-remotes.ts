@@ -100,28 +100,6 @@ async function lockedRemote(tx: Tx, target: Target) {
   return row;
 }
 
-export async function repairProjectRemote(tx: Tx, target: Target, evidence: Evidence) {
-  const repo = coordinates(evidence);
-  const row = await lockedRemote(tx, target);
-  if (
-    row.state !== "quarantined" ||
-    !row.forgeRepoId ||
-    row.forgeRepoId !== evidence.forgeRepoId ||
-    row.gitProvider !== repo.gitProvider ||
-    row.origin !== repo.origin
-  )
-    throw new Error("Cannot verify original remote identity");
-  await tx
-    .update(remotes)
-    .set({
-      ...repo,
-      state: "attached",
-      isDefault: !(await defaultProjectRemote(tx, target)),
-      updatedAt: dbNow(),
-    })
-    .where(eq(remotes.id, row.id));
-}
-
 export async function setDefaultProjectRemote(tx: Tx, target: Target) {
   const row = await lockedRemote(tx, target);
   if (row.state !== "attached") throw new Error("Remote is not attached");

@@ -1,8 +1,9 @@
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
 import {
   registerStubRuntimeSocket,
   resetRuntimeConnectionsForTests,
 } from "@/server/runtime/connection";
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { appRouter } from "@/server/trpc/router";
 import type { PullRequestStatus } from "@/server/git/schemas";
 import { pinnedKey, prMarker } from "@/server/engine/results/pinned-pr-key";
@@ -1148,7 +1149,11 @@ describePostgres("provider dispatch leases and hard deletion", () => {
     }
   });
 
-  function holdProviderRead(hold = true, leaseId?: string, value: object = { allowed: true }) {
+  function holdProviderRead(
+    hold = true,
+    leaseId?: string,
+    value: object = { requiresSignedCommits: false },
+  ) {
     const entered = barrier();
     const release = barrier();
     const sent: string[] = [];
@@ -1186,7 +1191,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
   }
 
   const deleteProject = (db: AppDb, s: { accountId: string; projectId: string; userId: string }) =>
-    createRepositoryDeletion(db).remove({
+    createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
       target: { kind: "project", accountId: s.accountId, projectId: s.projectId },
       actorUserId: s.userId,
       forceAbandonSlackCanvases: false,
@@ -1224,15 +1229,6 @@ describePostgres("provider dispatch leases and hard deletion", () => {
     if (!effect?.leaseToken) throw new Error("effect missing");
     return { id: effect.id, leaseToken: effect.leaseToken };
   }
-
-  /** One provider read under a Forge effect's identity, as an effect handler makes it. */
-  const effectRead = (db: AppDb, remote: RemoteRef, ref: { id: string; leaseToken: string }) =>
-    withProviderEffectDispatch(db, ref, async () =>
-      (await createRemoteProvider(db, remote)).checkUserPushAccess({
-        userId: "123",
-        login: "reviewer",
-      }),
-    );
 
   /** The signing-rule read a publication effect makes before it pushes. */
   const effectRuleRead = (db: AppDb, remote: RemoteRef, ref: { id: string; leaseToken: string }) =>
@@ -1276,7 +1272,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
     const ref = await leasedEffect(s.taskId);
     await beginLease(s, { kind: "effect", ...ref }, 200_000, "task_effects");
     const runtime = holdProviderRead(true, ref.id);
-    const read = effectRead(first.db, s.ref, ref);
+    const read = effectRuleRead(first.db, s.ref, ref);
     await Promise.race([runtime.entered, read]);
     // The lease committed before the op reached the runtime.
     expect(runtime.leases).toEqual([expect.any(String)]);
@@ -1286,7 +1282,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
     expect(await storedPat(s.integrationId)).toHaveLength(1);
 
     runtime.release();
-    await expect(read).resolves.toEqual({ allowed: true });
+    await expect(read).resolves.toEqual({ requiresSignedCommits: false });
     // The call returned, but its high-water still covers it.
     expect(
       await drainDueJob(seed.db, "hard-deletion-completion", new Date(Date.now() + LATER), {
@@ -1315,10 +1311,10 @@ describePostgres("provider dispatch leases and hard deletion", () => {
     const s = await fixture();
     const ref = await leasedEffect(s.taskId);
     const runtime = holdProviderRead();
-    const read = effectRead(first.db, s.ref, ref);
+    const read = effectRuleRead(first.db, s.ref, ref);
     await Promise.race([runtime.entered, read]);
     await expect(
-      createRepositoryDeletion(second.db).remove({
+      createRemoteDeletion(second.db, repositoryDeletionOwner(second.db)).remove({
         target: { kind: "project", accountId: s.accountId, projectId: s.projectId },
         actorUserId: s.userId,
         forceAbandonSlackCanvases: true,
@@ -1331,7 +1327,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
     ]);
     const memberId = ulid();
     const replay = () =>
-      createRepositoryDeletion(second.db).remove({
+      createRemoteDeletion(second.db, repositoryDeletionOwner(second.db)).remove({
         target: { kind: "project", accountId: s.accountId, projectId: s.projectId },
         actorUserId: `member-${s.projectId}`,
         forceAbandonSlackCanvases: false,
@@ -1374,15 +1370,15 @@ describePostgres("provider dispatch leases and hard deletion", () => {
     const s = await fixture();
     const held = await leasedEffect(s.taskId);
     const runtime = holdProviderRead();
-    const read = effectRead(first.db, s.ref, held);
+    const read = effectRuleRead(first.db, s.ref, held);
     await Promise.race([runtime.entered, read]);
     await expect(deleteProject(second.db, s)).resolves.toEqual({ status: "deleting" });
 
     const late = await leasedEffect(s.taskId);
-    await expect(effectRead(seed.db, s.ref, late)).rejects.toThrow(
+    await expect(effectRuleRead(seed.db, s.ref, late)).rejects.toThrow(
       /Connection changed|Project is being deleted/i,
     );
-    expect(runtime.sent).toEqual(["checkUserPushAccess"]);
+    expect(runtime.sent).toEqual(["branch_rules"]);
     expect(
       await env.readCommitted(
         "SELECT provider_dispatch_lease_until FROM task_effects WHERE id = $1 AND provider_dispatch_lease_until IS NOT NULL",
@@ -1437,16 +1433,16 @@ describePostgres("provider dispatch leases and hard deletion", () => {
     const s = await fixture();
     const runtime = holdProviderRead(false);
     const ref = await leasedEffect(s.taskId);
-    await expect(seed.db.transaction((tx) => effectRead(tx as never, s.ref, ref))).rejects.toThrow(
-      "Provider dispatch requires its standalone database root",
-    );
+    await expect(
+      seed.db.transaction((tx) => effectRuleRead(tx as never, s.ref, ref)),
+    ).rejects.toThrow("Provider dispatch requires its standalone database root");
     expect(runtime.sent).toEqual([]);
   });
 
   it("retires the owning account PAT when account deletion completes", async () => {
     const s = await fixture();
     await expect(
-      createRepositoryDeletion(second.db).remove({
+      createRemoteDeletion(second.db, repositoryDeletionOwner(second.db)).remove({
         target: { kind: "account", accountId: s.accountId },
         actorUserId: s.userId,
         forceAbandonSlackCanvases: false,

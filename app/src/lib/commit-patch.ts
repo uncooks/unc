@@ -13,8 +13,6 @@ export interface PatchInputFile {
   binary?: boolean;
 }
 
-export type PatchScope = "commit" | "uncommitted" | "task";
-
 /**
  * One file's `diff --git` stanza, or `null` when there is nothing to write.
  *
@@ -49,85 +47,4 @@ export function patchStanza(file: PatchInputFile): string | null {
 
 function withTrailingNewline(text: string): string {
   return text.endsWith("\n") ? text : `${text}\n`;
-}
-
-/**
- * The whole patch: a commented preamble, then one stanza per file.
- *
- * `git apply` scans for the first `diff --git` and ignores everything above it,
- * which is what makes the preamble safe — and `#` on every line keeps it
- * readable as a comment rather than as a fragment of some other patch. The
- * comment prefix matters for the commit message specifically: it is arbitrary
- * user text that could otherwise open with `--- ` or `diff --git`.
- *
- * Returns `""` when no file produced a stanza, so the caller can refuse the
- * download instead of handing over a file with only a header in it.
- */
-export function buildPatch(input: {
-  preamble?: string[];
-  files: readonly PatchInputFile[];
-}): string {
-  const stanzas = input.files.map(patchStanza).filter((s): s is string => s !== null);
-  if (stanzas.length === 0) return "";
-  const preamble = (input.preamble ?? []).map((line) => (line ? `# ${line}` : "#"));
-  // Stanzas already end in a newline, so they concatenate; only the preamble
-  // needs line joining.
-  const head = preamble.length > 0 ? `${preamble.join("\n")}\n` : "";
-  return head + stanzas.join("");
-}
-
-/** Paths excluded from the body because they carry no diff to write. */
-export function binaryPaths(files: readonly PatchInputFile[]): string[] {
-  return files.filter((f) => f.binary === true).map((f) => f.path);
-}
-
-/**
- * The preamble lines: what this diff is, and what was left out of it.
- *
- * Deliberately not a `git am` mailbox. The commit artifact carries sha, branch
- * and message and nothing else — there is no author and no date to write a
- * `From ` header with, and a mailbox missing those applies as a commit by
- * whoever ran `git am`.
- */
-export function patchPreamble(input: {
-  scope: PatchScope;
-  sha: string;
-  branch: string;
-  message: string;
-  base: string | null;
-  head: string | null;
-  binaries: readonly string[];
-}): string[] {
-  const lines: string[] = [];
-  if (input.scope === "commit") {
-    lines.push(`${input.sha} on ${input.branch}`, ...input.message.split("\n"));
-  } else if (input.scope === "uncommitted") {
-    lines.push(`uncommitted changes on ${input.branch}`);
-  } else {
-    lines.push(`${input.base ?? "base"}…${input.head ?? input.branch}`);
-  }
-  if (input.binaries.length > 0) {
-    lines.push("", "binary files, not included in this patch:");
-    lines.push(...input.binaries.map((p) => `  ${p}`));
-  }
-  lines.push("");
-  return lines;
-}
-
-/**
- * Filesystem-safe stem. Branch names carry slashes (`unc/slug-509/coordinator`)
- * which a download filename must not.
- */
-function slug(value: string): string {
-  const cleaned = value
-    .replaceAll(/[^A-Za-z0-9._-]+/g, "-")
-    .replaceAll(/-{2,}/g, "-")
-    .replace(/^[-.]+/, "")
-    .replace(/[-.]+$/, "");
-  return cleaned.slice(0, 60) || "diff";
-}
-
-export function patchFilename(input: { scope: PatchScope; sha: string; branch: string }): string {
-  if (input.scope === "commit") return `${slug(input.sha.slice(0, 7))}.patch`;
-  return `${slug(input.branch)}-${input.scope}.patch`;
 }

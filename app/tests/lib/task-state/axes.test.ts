@@ -18,16 +18,8 @@ import {
   taskStateHealthSchema,
   type TaskOutcome,
 } from "@/lib/task-state/axes";
-import { type JsonValue } from "@/lib/json-value";
 import { taskCreationPolicy } from "@/lib/task-policy";
-import {
-  fromTaskStateJson,
-  taskStateContextSchema,
-  taskStateJsonSchema,
-  taskStateSchema,
-  toTaskStateJson,
-  type TaskState,
-} from "@/lib/task-state/state";
+import { taskStateContextSchema, taskStateSchema, type TaskState } from "@/lib/task-state/state";
 import {
   assessState,
   baseState,
@@ -38,20 +30,13 @@ import {
   FIXED_NOW,
 } from "./fixtures/state";
 import {
-  TASK_STATE_INVARIANT_RULES,
-  TaskStateInvariantError,
-  assertTaskStateValid,
   checkTaskStateEntityInvariants,
-  checkTaskStateInvariants,
   checkTaskStateStructuralInvariants,
   taskStateViolationCodeEnum,
   type TaskStateEntityInvariantInput,
   type TaskStateViolationCode,
 } from "@/lib/task-state/invariants";
-import {
-  codeValidationCoversArtifact,
-  codeValidationTopologyIsEligible,
-} from "@/lib/task-state/validation-freshness";
+import { codeValidationTopologyIsEligible } from "@/lib/task-state/validation-freshness";
 
 describe("axes", () => {
   /**
@@ -363,63 +348,29 @@ describe("state", () => {
     });
   });
 
-  describe("JSON variant round-trip", () => {
-    it.each(CANONICAL_STATES)(
-      "%s survives toTaskStateJson -> fromTaskStateJson",
-      (_name, state) => {
-        expect(fromTaskStateJson(toTaskStateJson(state))).toEqual(state);
-      },
-    );
-
-    it.each(CANONICAL_STATES)("%s serializes its timestamps as ISO-8601", (_name, state) => {
-      const json = toTaskStateJson(state);
-      expect(json.phaseChangedAt).toBe(state.phaseChangedAt.toISOString());
-      expect(json.finishedAt).toBe(
-        state.finishedAt === null ? null : state.finishedAt.toISOString(),
-      );
-    });
-
-    it.each(CANONICAL_STATES)("%s parses through taskStateJsonSchema", (_name, state) => {
-      const json = toTaskStateJson(state);
-      expect(taskStateJsonSchema.parse(json)).toEqual(json);
-    });
-
-    it("survives an actual JSON.stringify/parse trip", () => {
-      const state = closedState({ pendingUserQuestionIds: ["q1", "q2"] });
-      const wire = JSON.parse(JSON.stringify(toTaskStateJson(state))) as JsonValue;
-      expect(fromTaskStateJson(taskStateJsonSchema.parse(wire))).toEqual(state);
-    });
-  });
-
-  describe("the two variants reject each other's payloads", () => {
+  describe("in-process dates", () => {
     it("taskStateSchema rejects a plain-JSON frame with string dates", () => {
-      const json = toTaskStateJson(closedState());
+      const state = closedState();
+      const json = {
+        ...state,
+        phaseChangedAt: FIXED_NOW.toISOString(),
+        finishedAt: FIXED_NOW.toISOString(),
+      };
       expect(taskStateSchema.safeParse(json).success).toBe(false);
     });
 
-    it("taskStateJsonSchema accepts that same plain-JSON frame", () => {
-      const json = toTaskStateJson(closedState());
-      expect(taskStateJsonSchema.safeParse(json).success).toBe(true);
-    });
-
-    it("taskStateJsonSchema rejects a Date-bearing snapshot", () => {
-      expect(taskStateJsonSchema.safeParse(closedState()).success).toBe(false);
-    });
-
-    it("taskStateSchema accepts that same Date-bearing snapshot", () => {
+    it("taskStateSchema accepts a Date-bearing snapshot", () => {
       expect(taskStateSchema.safeParse(closedState()).success).toBe(true);
-    });
-
-    it("taskStateJsonSchema rejects a non-ISO date string", () => {
-      const json = { ...toTaskStateJson(baseState()), phaseChangedAt: "2026-01-01" };
-      expect(taskStateJsonSchema.safeParse(json).success).toBe(false);
     });
   });
 });
 
 describe("invariants", () => {
   function codes(state: TaskState): TaskStateViolationCode[] {
-    return checkTaskStateInvariants(state).map((violation) => violation.code);
+    return [
+      ...checkTaskStateStructuralInvariants(state),
+      ...checkTaskStateEntityInvariants(state),
+    ].map((violation) => violation.code);
   }
 
   const INVALID: Record<TaskStateViolationCode, TaskState> = {
@@ -456,25 +407,13 @@ describe("invariants", () => {
     id_list_not_canonical: executeState({ pendingUserQuestionIds: ["q2", "q1"] }),
   };
 
-  describe("task-state invariant registry", () => {
-    it("has one rule and one failing example for every code", () => {
-      expect(Object.keys(TASK_STATE_INVARIANT_RULES).sort()).toEqual(
-        [...taskStateViolationCodeEnum].sort(),
-      );
+  describe("task-state invariant findings", () => {
+    it("reports each invariant violation for its failing example", () => {
       for (const code of taskStateViolationCodeEnum) expect(codes(INVALID[code])).toContain(code);
     });
 
     it("accepts a quiet state", () => {
-      expect(checkTaskStateInvariants(baseState())).toEqual([]);
-      expect(() => {
-        assertTaskStateValid(baseState());
-      }).not.toThrow();
-    });
-
-    it("throws the typed error with structural findings", () => {
-      expect(() => {
-        assertTaskStateValid(INVALID.closed_forbids_live_activity);
-      }).toThrow(TaskStateInvariantError);
+      expect(taskStateSchema.safeParse(baseState()).success).toBe(true);
     });
   });
 
@@ -523,16 +462,6 @@ describe("validation-freshness", () => {
   const advisory = { executionRepo: { readOnly: true } };
 
   describe("code validation freshness", () => {
-    it("is anchored only to code-producing artifacts, not later PR metadata", () => {
-      const commitAt = new Date("2026-08-18T01:00:00Z");
-      const validationAt = new Date("2026-08-18T01:01:00Z");
-      const laterPrMetadataAt = new Date("2026-08-18T01:02:00Z");
-
-      expect(codeValidationCoversArtifact(validationAt, commitAt)).toBe(true);
-      // The PR timestamp is intentionally not an input to the shared predicate.
-      expect(laterPrMetadataAt > validationAt).toBe(true);
-    });
-
     it.each([
       ["coordinator is advisory", advisory, host, 1, true, false],
       ["validator is advisory", host, advisory, 1, true, false],

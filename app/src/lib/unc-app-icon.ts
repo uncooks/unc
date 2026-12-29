@@ -18,8 +18,6 @@ import { UNC_INTERLOCK_BOX, UNC_INTERLOCK_PATHS } from "@/components/brand-mark"
 
 export type UncAppIconTheme = "light" | "dark";
 
-export const UNC_APP_ICON_THEMES: readonly UncAppIconTheme[] = ["light", "dark"];
-
 const INK: Record<UncAppIconTheme, { mark: string; ground: string }> = {
   light: { mark: "#1b1f24", ground: "#ffffff" },
   dark: { mark: "#f2f1ec", ground: "#171717" },

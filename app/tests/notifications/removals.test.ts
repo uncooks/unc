@@ -1,4 +1,5 @@
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -73,7 +74,7 @@ describe("notification removal writers", () => {
           );
       },
     );
-    await createRepositoryDeletion(db).remove({
+    await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
       target: { kind: "project", accountId: deleted.accountId, projectId: deleted.projectId },
       actorUserId: deleted.userId,
       forceAbandonSlackCanvases: false,

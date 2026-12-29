@@ -227,14 +227,6 @@ impl Labels {
         }
     }
 
-    /// `["k=v", …]`, the shape docker's label filter wants.
-    pub fn as_filters(&self) -> Vec<String> {
-        self.entries
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect()
-    }
-
     /// Merge into a `Labels` object inside a create body, creating it when the
     /// caller sent none. Ours win over an agent-supplied key of the same name;
     /// every other label the agent set is preserved (testcontainers relies on
@@ -380,10 +372,6 @@ impl DockerProxy {
     /// Value for the agent's `DOCKER_HOST`.
     pub fn docker_host(&self) -> String {
         format!("unix://{}", self.socket_path.display())
-    }
-
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
     }
 
     pub fn incarnation(&self) -> u64 {
@@ -1137,7 +1125,7 @@ mod tests {
         }
 
         async fn client(&self) -> Client {
-            Client::connect(self.proxy.socket_path()).await
+            Client::connect(&self.proxy.socket_path).await
         }
     }
 
@@ -1296,7 +1284,7 @@ mod tests {
     #[tokio::test]
     async fn an_oversized_chunked_create_body_is_refused_not_buffered() {
         let h = Harness::start().await;
-        let stream = UnixStream::connect(h.proxy.socket_path()).await.unwrap();
+        let stream = UnixStream::connect(&h.proxy.socket_path).await.unwrap();
         let (mut read_half, mut write_half) = tokio::io::split(stream);
 
         // Write and read concurrently: the proxy answers as soon as the limit
@@ -1404,7 +1392,7 @@ mod tests {
     #[tokio::test]
     async fn upgraded_connections_are_spliced_both_ways() {
         let h = Harness::start().await;
-        let mut stream = UnixStream::connect(h.proxy.socket_path()).await.unwrap();
+        let mut stream = UnixStream::connect(&h.proxy.socket_path).await.unwrap();
         stream
             .write_all(
                 b"POST /_upgrade HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n",
@@ -1440,7 +1428,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut client = Client::connect(proxy.socket_path()).await;
+        let mut client = Client::connect(&proxy.socket_path).await;
         let res = client.get("/containers/json").await;
         assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
         let body = res.into_body().collect().await.unwrap().to_bytes();
@@ -1484,7 +1472,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_removes_the_socket_file() {
         let h = Harness::start().await;
-        let path = h.proxy.socket_path().to_path_buf();
+        let path = h.proxy.socket_path.to_path_buf();
         assert!(path.exists());
         h.proxy.shutdown().await;
         assert!(!path.exists());
@@ -1624,7 +1612,7 @@ mod tests {
     #[tokio::test]
     async fn a_chunked_create_body_is_buffered_labeled_and_forwarded() {
         let h = Harness::start().await;
-        let mut stream = UnixStream::connect(h.proxy.socket_path()).await.unwrap();
+        let mut stream = UnixStream::connect(&h.proxy.socket_path).await.unwrap();
         stream.write_all(CHUNKED_CREATE_HEAD).await.unwrap();
         let payload = br#"{"Image":"alpine"}"#;
         stream

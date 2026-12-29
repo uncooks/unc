@@ -137,13 +137,6 @@ export const PRUNE_BRANCHES_MAX_REPOS = 1_000;
 /** At most this many branch names across all repo entries of one `PruneBranches`. */
 export const PRUNE_BRANCHES_MAX_KEEP_BRANCHES = 50_000;
 
-/** Feature availability varies by runtime host. */
-export const HOST_RUNTIME_CAPABILITIES: readonly string[] = [
-  MCP_STDIO_CAPABILITY,
-  TOOLCHAINS_CAPABILITY,
-  OPENCODE_AUTH_CAPABILITY,
-];
-
 /**
  * Wall-clock cap the runtime clamps a cleanup command to. `rm -rf` over a large
  * `target/` is the realistic worst case; anything past this is a command that
@@ -1113,13 +1106,6 @@ export function providerOperationCapability(op: ProviderOperation) {
           op.expectedRepositoryId !== undefined;
   return required ? REPOSITORY_BOUND_READS_CAPABILITY : undefined;
 }
-/** Provider operations that run against a bare GitLab origin. */
-export const GITLAB_HOST_OPERATION_TYPES = [
-  "gitlabBotIdentity",
-  "gitlabBotCoverage",
-  "gitlabBotProjects",
-  "gitlabProjectLookup",
-] as const satisfies readonly ProviderOperationType[];
 export type ProviderOperationType = ProviderOperation["type"];
 
 function utf8Text(min: number, max: number) {
@@ -2711,19 +2697,11 @@ export const gitPushResultSchema = z
   })
   .strict();
 
-export const gitPushStatusResultSchema = z
-  .object({
-    pushId: gitPushIdSchema,
-    running: z.boolean(),
-  })
-  .strict();
-
 export const interruptAgentOutcomeSchema = z
   .object({
     status: z.enum(["applied", "no_active_turn", "incarnation_mismatch", "turn_mismatch"]),
   })
   .strict();
-export type InterruptAgentOutcome = z.infer<typeof interruptAgentOutcomeSchema>["status"];
 
 /**
  * Shape of `CommandAck.result` for a `CompactAgent` command. `queued` is not a
@@ -3043,23 +3021,6 @@ export const opencodeAuthOauthProgressResultSchema = z.discriminatedUnion("statu
   blockedByAuthContentSchema,
   blockedByLoginSchema,
 ]);
-
-/**
- * The models half of any successful credential result, for the one caller
- * that needs it without caring which op answered.
- *
- * Non-strict on purpose: it reads `models.entries` out of a result whose
- * other fields differ per op and have already been validated by that op's own
- * strict schema.
- */
-export const opencodeModelCarrierSchema = z.object({
-  status: z.literal("ok"),
-  models: z.object({ entries: z.array(modelEntrySchema).max(1024) }),
-});
-
-export const opencodeAuthRefreshResultSchema = z
-  .object({ status: z.literal("ok"), models: opencodeModelsSummarySchema })
-  .strict();
 
 export const opencodeAuthCancelResultSchema = z.object({ status: z.literal("ok") }).strict();
 
@@ -4351,8 +4312,6 @@ export const signalEnvelopeSchema = z
       }
     }
   });
-
-export type SignalEnvelope = z.infer<typeof signalEnvelopeSchema>;
 
 export const runtimeToControlPlaneMessageSchema = z.discriminatedUnion("kind", [
   admissionProofSchema,

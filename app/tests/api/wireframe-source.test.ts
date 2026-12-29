@@ -1,3 +1,4 @@
+import { WIREFRAME_RENDERER_BUILD } from "@/server/engine/wireframe-source";
 import { afterEach, describe, expect, it } from "vitest";
 import { GET as getJson } from "@/app/api/wireframe-source/json/route";
 import { GET as getPng } from "@/app/api/wireframe-source/png/route";
@@ -10,10 +11,7 @@ import {
 } from "@/server/engine/wireframes";
 import { resolveMcpWireframeReadAuthority } from "@/server/engine/wireframe-ref-ingress";
 import { createWireframe as neutralElements, wireframeCopy } from "@/lib/wireframe/model";
-import {
-  signWireframeSourceToken,
-  WIREFRAME_RENDERER_BUILD,
-} from "@/server/engine/wireframe-source";
+import { signWireframeSourceToken } from "@/server/engine/wireframe-source";
 import {
   resetWireframeCaptureForTests,
   setWireframeCaptureRendererForTests,

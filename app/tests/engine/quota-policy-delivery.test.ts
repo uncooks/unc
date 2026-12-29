@@ -25,10 +25,10 @@ import {
   resetCounterForUserActionInTransaction,
 } from "@/server/engine/system-input-counter";
 import {
-  agentSpawnRepairTarget,
   armAgentSpawnRepairInTransaction,
   dispatchManualAgentSpawn,
 } from "@/server/engine/spawn-repair";
+import { agentSpawnRepairTarget } from "@/server/task-state/effects/agent-spawn-identity";
 import { requestBrowserAgentRespawn } from "@/server/engine/browser-agent-actions";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import * as runtimeCommands from "@/server/runtime/commands";

@@ -109,24 +109,10 @@ interface PatAgentOptions {
   agentConfig: AgentConfig;
 }
 
-/** Provision an agent identity only; browser credential issuance uses issueClientMcpPat. */
-export async function insertClientMcpManagerAgent(db: AppDb, opts: PatAgentOptions) {
-  const boundary = productionTaskEntityMutationBoundary(db);
-  return boundary.settle(
-    db.transaction((tx) =>
-      boundary.mutateInTransaction(tx, opts.taskId, async (ownerTx) => ({
-        value: await insertPatAgent(ownerTx, opts),
-        sources: ["agents"],
-      })),
-    ),
-    [opts.taskId],
-  );
-}
-
 /** A dedicated, non-runnable agent isolates attribution and memory state for this credential. */
 async function insertPatAgent(tx: Tx, opts: PatAgentOptions) {
   const identity = await nextPatIdentity(tx, opts.taskId);
-  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Both callers hold the task mutation boundary and publish the agents source.
+  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Credential issuance holds the task mutation boundary and publishes the agents source.
   const [agent] = await tx
     .insert(agents)
     .values({

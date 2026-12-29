@@ -1721,7 +1721,7 @@ async fn gitlab_trace_and_reports_fail_independently_and_map_shared_suites() {
             assert!(value.get("failedTests").is_none());
         } else {
             let mut expected = json!([{"name":"bad","suite":"suite","file":"src/a.rs","message":"assertion failed token=[redacted]\ntrace","suiteJobCount":2}]);
-            crate::redaction::redact_json_strings(&mut expected);
+            crate::redaction::global().redact_json_strings(&mut expected);
             assert_eq!(value["failedTests"], expected);
         }
         task.abort();
@@ -3103,7 +3103,13 @@ async fn github_alias_ciphertext_admission_then_provider_execution() {
         ] {
             let (private, public) = generate_keypair();
             let mut keys = AccountKeyStore::default();
-            keys.insert("alias-key".into(), private).unwrap();
+            keys.insert_released(
+                "alias-key".into(),
+                "alias-key".into(),
+                crate::kbs::client::KeyStatus::Active,
+                private,
+            )
+            .unwrap();
             let envelope = SealedEnvelope::seal(
                 &public,
                 "alias-key",

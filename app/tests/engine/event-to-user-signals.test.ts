@@ -1,9 +1,8 @@
-import { projectTaskStateToCard } from "@/lib/task-state/dto";
 import type { EntityRefJson, EventPayloadJson } from "@/server/db/json-types";
 import { eventToUserSignals } from "@/server/engine/events";
 import { describe, expect, it } from "vitest";
 import { activeAgentsSignal, TEST_CONNECTION_ID } from "../helpers/runtime-signal";
-import { baseState } from "../lib/task-state/fixtures/state";
+import { baseState, projectTaskStateToCard } from "../lib/task-state/fixtures/state";
 
 describe("eventToUserSignals", () => {
   it("does not invalidate the parent task for a transcript-only child transition", () => {

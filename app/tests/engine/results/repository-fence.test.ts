@@ -382,7 +382,7 @@ describe("repository Result fence", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const seeded = await seed(db, 3107);
-      const { CommandAckTimeoutError } = await import("@/server/runtime/connection");
+      const { CommandAckTimeoutError } = await import("@/server/runtime/command-errors");
       probe = () =>
         Promise.reject(
           new CommandAckTimeoutError({

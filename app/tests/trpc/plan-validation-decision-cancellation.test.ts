@@ -17,7 +17,7 @@ import { resolveValidationState } from "@/server/engine/task-views";
 import * as lifecycle from "@/server/engine/lifecycle";
 import { requestValidation } from "@/server/engine/validation";
 import { resolveBrowserValidationGate } from "@/server/engine/browser-validation-gate";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask, updateTaskPolicy, createValidatorTopology } from "../helpers/fixtures";

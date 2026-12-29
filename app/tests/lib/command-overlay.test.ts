@@ -3,7 +3,7 @@ import { type AgentCommandEvidence, type CommandSurface } from "@/lib/command-co
 import { CommandOverlayStore, chatCommandHasEvidence } from "@/lib/command-overlay";
 import { entry, outcome } from "../helpers/client-commands";
 import { CommandDraftStore } from "@/lib/command-drafts";
-import { composerSendErrorMessage, mergeRestoredDraft } from "@/lib/composer-draft";
+import { mergeRestoredDraft } from "@/lib/composer-draft";
 
 describe("command-overlay", () => {
   const slices = ["question", "plan", "result", "task"] as const;
@@ -369,7 +369,7 @@ describe("command-overlay", () => {
       expect(notified).toHaveBeenCalledTimes(calls);
     });
 
-    it("filters and orders the exact surface owner with stable snapshots between changes", () => {
+    it("orders commands and keeps snapshots stable between changes", () => {
       const store = new CommandOverlayStore();
       const empty = store.getSnapshot();
       expect(store.getSnapshot()).toBe(empty);
@@ -381,8 +381,6 @@ describe("command-overlay", () => {
         store.put(entry({ commandId: surface, surface, createdAt }));
       }
       expect(store.getSnapshot().map((row) => row.commandId)).toEqual(["chat", "result", "plan"]);
-      expect(store.forSurface("plan", "plan-1").map((row) => row.commandId)).toEqual(["plan"]);
-      expect(store.forSurface("plan", "other-owner")).toEqual([]);
     });
   });
 });
@@ -476,38 +474,6 @@ describe("composer-draft", () => {
     it("never inserts anything but the two drafts", () => {
       // Guards the one thing this must never do: put error copy in the composer.
       expect(mergeRestoredDraft("a", "b")).toBe("a\n\nb");
-    });
-  });
-
-  describe("composerSendErrorMessage", () => {
-    it("names a fetch-level failure and says where the message went", () => {
-      for (const message of [
-        "Failed to fetch",
-        "NetworkError when attempting to fetch resource.",
-        "Load failed",
-        "network request failed",
-      ]) {
-        expect(composerSendErrorMessage(new TypeError(message))).toBe(
-          "Network error — message not sent. It's back in the composer, try again.",
-        );
-      }
-    });
-
-    it("falls back to the network copy when the error carries no message", () => {
-      expect(composerSendErrorMessage(new Error(""))).toContain("Network error");
-      expect(composerSendErrorMessage(null)).toContain("Network error");
-    });
-
-    it("keeps a server error's own message and adds the reassurance", () => {
-      expect(composerSendErrorMessage(new Error("Agent is not running"))).toBe(
-        "Agent is not running — your message is back in the composer.",
-      );
-    });
-
-    it("accepts a plain string error", () => {
-      expect(composerSendErrorMessage("Task is archived")).toBe(
-        "Task is archived — your message is back in the composer.",
-      );
     });
   });
 });

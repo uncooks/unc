@@ -1,11 +1,9 @@
-/** Slack question modal construction and answer extraction. */
+/** Slack question modal construction. */
 import type { UserQuestionItemsJson } from "@/server/db/json-types";
-import { isJsonObject, type JsonObject, type JsonValue } from "@/lib/json-value";
+import type { JsonObject, JsonValue } from "@/lib/json-value";
 import { markdownToMrkdwn, restoreSpans, truncateProtectedSpans } from "./mrkdwn";
 /** `callback_id` of the modal the button opens. */
 export const ASK_USER_CALLBACK_ID = "unc_ask_user";
-/** `private_metadata` schema version — an old modal left open must not be misread. */
-export const ASK_USER_METADATA_VERSION = 1;
 
 const SECTION_TEXT_MAX = 3_000;
 const OPTION_TEXT_MAX = 75;
@@ -128,71 +126,4 @@ export function buildAskUserModal(args: {
     close: plainText("Cancel", 24),
     blocks,
   };
-}
-
-/* ————————————————————————————————————————————————————————————————————————— */
-/*  Reading the submission                                                    */
-/* ————————————————————————————————————————————————————————————————————————— */
-
-function stateValue(
-  state: JsonValue | undefined,
-  block: string,
-  action: string,
-): JsonObject | null {
-  if (state === undefined || !isJsonObject(state)) return null;
-  const values: JsonValue | undefined = state.values;
-  if (values === undefined || !isJsonObject(values)) return null;
-  const blockValues: JsonValue | undefined = values[block];
-  if (blockValues === undefined || !isJsonObject(blockValues)) return null;
-  const actionValue: JsonValue | undefined = blockValues[action];
-  return actionValue !== undefined && isJsonObject(actionValue) ? actionValue : null;
-}
-
-/**
- * Turn `view.state.values` into the positional `answers[]` that
- * `answerQuestionCore` consumes.
- *
- * Returns null when the payload cannot be read as an answer to THIS todo, and
- * every narrowing below is load-bearing rather than defensive: the shape is
- * attacker-influenceable in principle, `answers.length` must match
- * `questions.length` or the core throws mid-delivery, and a free-text box that
- * arrives as `null` (Slack sends null, not "", for an untouched optional input)
- * must fall through to the choice rather than being read as an empty answer.
- *
- * Free text wins when non-empty — the panel's rule.
- */
-export function extractAskUserAnswers(
-  questions: UserQuestionItemsJson,
-  viewState: JsonValue | undefined,
-): string[] | null {
-  const answers: string[] = [];
-  for (const [index, question] of questions.entries()) {
-    const ids = blockId(index);
-    const choices = question.choices ?? [];
-
-    const freeRaw = stateValue(viewState, ids.text, "text")?.value;
-    const free = typeof freeRaw === "string" ? freeRaw.trim() : "";
-    if (free.length > 0) {
-      answers.push(free);
-      continue;
-    }
-
-    if (choices.length === 0) return null; // required input, so empty is malformed
-
-    const selected: JsonValue | undefined = stateValue(
-      viewState,
-      ids.choice,
-      "choice",
-    )?.selected_option;
-    if (selected === undefined || !isJsonObject(selected) || typeof selected.value !== "string")
-      return null;
-    // The value is an index we minted. Anything else — a non-integer, a
-    // negative, one past the end — is a payload we did not produce.
-    if (!/^\d+$/.test(selected.value)) return null;
-    const choiceIndex = Number(selected.value);
-    const choice = choices[choiceIndex];
-    if (choice === undefined) return null;
-    answers.push(choice);
-  }
-  return answers.length === questions.length ? answers : null;
 }

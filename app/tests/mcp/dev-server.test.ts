@@ -36,13 +36,13 @@ import type { RuntimeSignalContext } from "@/server/runtime/connection";
 import { CommandAckRejectedError } from "@/server/runtime/commands";
 import {
   pendingDevServerWaiterCount,
-  createDevServerWaiter,
   completeDevServerRequest,
   reserveDevServerRequest,
   waitForDevServer,
   DevServerStartFailedError,
   DevServerStartTimeoutError,
 } from "@/server/runtime/dev-server-waiter";
+import { createCompletionHints } from "@/server/runtime/completion-hints";
 
 // Mock sendRuntimeCommand to allow tests to simulate failures
 vi.mock("@/server/runtime/commands", async () => {
@@ -1203,8 +1203,8 @@ describe("transient dev-server startup", () => {
       const { db, pglite } = await createTestDatabase();
       const replicas = await completionTestReplicas();
       setCompletionStoreForTests(replicas.a);
-      const a = createDevServerWaiter(),
-        b = createDevServerWaiter();
+      const a = createCompletionHints(),
+        b = createCompletionHints();
       try {
         const task = await scaffoldTask(db, { taskNumber: 999, withWorker: false });
         const runtime = await createTestRuntime(db, {

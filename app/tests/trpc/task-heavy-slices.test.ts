@@ -45,7 +45,7 @@ import {
 } from "@/server/db/schema";
 import { listJoinableRoles } from "@/server/engine/task-colleagues";
 import { taskHeavySlicesRouter } from "@/server/trpc/routers/task-heavy-slices";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { ulid } from "ulid";
 import { competingSpawnOwnerIdSql } from "@/server/engine/spawn-owner-query";
 import { readSucceededWakeInputOwner } from "@/server/engine/spawn-repair";

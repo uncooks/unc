@@ -1,7 +1,8 @@
 import type { WebSocket } from "ws";
 import { expect, onTestFinished } from "vitest";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
-import { parseUserSignalJson, type UserSignal } from "@/lib/user-event-wire";
+import { type UserSignal } from "@/lib/user-event-wire";
+import { parseUserSignalJson } from "./user-signals";
 import { registerUserSubscriber } from "@/server/ui/user-hub";
 
 export function observeCreation(

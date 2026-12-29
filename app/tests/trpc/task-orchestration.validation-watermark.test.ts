@@ -18,7 +18,7 @@ import {
   validationRounds,
   validations,
 } from "@/server/db/schema";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { settleRoundIfTerminal } from "@/server/engine/validation-rounds";
 import { planPassesForTarget, requestValidation } from "@/server/engine/validation";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";

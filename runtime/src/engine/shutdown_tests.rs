@@ -17,7 +17,6 @@ async fn full_outbox_without_control_plane_reaches_drain_and_stops_client() {
                 .unwrap(),
             runtime_id: "01TEST00000000000000000000".into(),
             api_key: "test".into(),
-            attestation_mode: Default::default(),
             kbs_url: None,
             version: "test".into(),
             adapter_catalog: Arc::new(AdapterCatalog::empty()),

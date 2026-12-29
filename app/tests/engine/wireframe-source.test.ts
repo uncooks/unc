@@ -12,11 +12,11 @@ import {
 import {
   clearWireframePresentationWaitersForTest,
   pendingWireframePresentationCount,
-  createWireframeWaiter,
   reserveWireframePresentationRequest,
   completeWireframePresentation,
   waitForWireframePresentation,
 } from "@/server/runtime/wireframe-waiter";
+import { createCompletionHints } from "@/server/runtime/completion-hints";
 import { wireframeRevisions, agents, taskAttachments } from "@/server/db/schema";
 import { eq } from "drizzle-orm";
 import {
@@ -175,8 +175,8 @@ describe("transient wireframe presentation", () => {
       const { db, pglite } = await createTestDatabase();
       const replicas = await completionTestReplicas();
       setCompletionStoreForTests(replicas.a);
-      const a = createWireframeWaiter(),
-        b = createWireframeWaiter();
+      const a = createCompletionHints(),
+        b = createCompletionHints();
       try {
         const task = await scaffoldTask(db, { taskNumber: 997, withWorker: false });
         const runtime = await createTestRuntime(db, {
@@ -334,7 +334,7 @@ describe("transient wireframe presentation", () => {
     const { db, pglite } = await createTestDatabase();
     const replicas = await completionTestReplicas();
     setCompletionStoreForTests(replicas.a);
-    const a = createWireframeWaiter();
+    const a = createCompletionHints();
     try {
       const task = await scaffoldTask(db, { taskNumber: 998, withWorker: false });
       const runtime = await createTestRuntime(db, {

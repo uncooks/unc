@@ -19,8 +19,6 @@ import { diffChangedBlocks, diffMarkdownDocs } from "@/lib/milkdown-diff";
 import { setRefPillContext } from "@/lib/milkdown-ref-pill";
 import "@/components/milkdown-editor.css";
 
-export type { MarkdownDiffPolicy };
-
 /** What a `changedOnly` diff had nothing to draw for. */
 export type MarkdownDiffOutcome = "no_visible_change";
 

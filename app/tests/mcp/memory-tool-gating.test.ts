@@ -1,3 +1,4 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import { attachFixtureRepository } from "../helpers/fixtures";
 import { seedProjectGitToken } from "../helpers/secrets";
 import { formatTaskSessionClaimForTest } from "../helpers/session-claims";
@@ -7,10 +8,7 @@ import { ulid } from "ulid";
 import { getMcpJwtSecret, signMcpJwt } from "@/server/mcp/auth";
 import { handleMcpRequest } from "@/server/mcp/handler";
 import { generatePat } from "@/server/mcp/pat";
-import {
-  ensureManagerTask,
-  insertClientMcpManagerAgent,
-} from "@/server/engine/manager-provisioning";
+import { ensureManagerTask } from "@/server/engine/manager-provisioning";
 import { memoryKinds, projectLinks, projects, userApiTokens } from "@/server/db/schema";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { buildMcpSession, makeWorkerValidator, scaffoldTask } from "../helpers/fixtures";
@@ -111,7 +109,7 @@ describe("memory tool visibility gating", () => {
         description: "Entity memories",
       });
       const managerTask = await ensureManagerTask(db, { userId: s.userId, projectId: s.projectId });
-      const agent = await insertClientMcpManagerAgent(db, {
+      const agent = await seedClientMcpAgent(db, {
         taskId: managerTask.id,
         roleId: s.coordinatorRoleId,
         agentConfig: { type: "claude", model: "none" },
@@ -340,7 +338,7 @@ describe("memory tool visibility gating", () => {
         description: "Host taxonomy",
       });
       const managerTask = await ensureManagerTask(db, { userId: s.userId, projectId: s.projectId });
-      const agent = await insertClientMcpManagerAgent(db, {
+      const agent = await seedClientMcpAgent(db, {
         taskId: managerTask.id,
         roleId: s.coordinatorRoleId,
         agentConfig: { type: "claude", model: "none" },
@@ -423,7 +421,7 @@ describe("memory tool visibility gating", () => {
       for (const t of MEMORY_CRUD) expect(normal.has(t)).toBe(false);
 
       const managerTask = await ensureManagerTask(db, { userId: s.userId, projectId: s.projectId });
-      const agent = await insertClientMcpManagerAgent(db, {
+      const agent = await seedClientMcpAgent(db, {
         taskId: managerTask.id,
         roleId: s.coordinatorRoleId,
         agentConfig: { type: "claude", model: "none" },

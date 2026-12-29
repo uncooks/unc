@@ -140,7 +140,6 @@ const READY_STEP_JOIN_RETRY = {
   baseDelayMs: DISPATCH_JOIN_POLL_MS,
   maxDelayMs: 1_000,
 } as const satisfies ContentionRetryOptions;
-export { CanvasPullBusyError };
 
 function waitFor(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));

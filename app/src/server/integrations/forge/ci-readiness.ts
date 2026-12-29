@@ -1,5 +1,5 @@
 import { currentProof, proofOwners, episodes } from "./ci-gitlab";
-import { lockedCiTask, pinnedSource, type PinnedOwner } from "./ci-pinned-owners";
+import { pinnedSource, type PinnedOwner } from "./ci-pinned-owners";
 import { deriveCiState, isCiAllGreen } from "@/lib/ci-status";
 import { and, eq, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -156,17 +156,6 @@ export async function readRemoteAuthoritativeCiReadiness(
     (status === "passed" ||
       (status === "empty" && now.getTime() - anchor.getTime() >= REVIEW_RELEASE_GRACE_MS))
   );
-}
-
-/** @public Exact pinned PR only. No fallback to a newer sibling or grace without coverage. */
-export async function readPinnedArtifactCi(
-  tx: Tx,
-  input: { taskId: string; artifactId: string; sha: string; anchor: Date; now: Date },
-) {
-  const owner = await lockedCiTask(tx, input.taskId, input.sha);
-  const artifact = owner?.prs.find((a) => a.id === input.artifactId);
-  if (!owner || !artifact) return false;
-  return pinnedPrCovered(tx, owner.pin, artifact, input.sha, input.anchor, input.now);
 }
 
 export function pinnedPrCovered(

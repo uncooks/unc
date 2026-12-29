@@ -2680,7 +2680,7 @@ export const tasks = pgTable(
      * non-conversation coordinators spend one review per task regardless of
      * the anchor. Validators never owe a dream.
      *
-     * Cleared on abort, on wake (`wakeConversationalTask` /
+     * Cleared on abort, on wake (`wakeConversationalTaskInTransaction` /
      * `reopenConversationalTaskForAgent`), and by the park itself.
      */
     dormancyStartedAt: timestamp("dormancy_started_at", { mode: "date", withTimezone: true }),
@@ -2702,7 +2702,7 @@ export const tasks = pgTable(
      * Set once the "task ready for review" push has actually been sent —
      * gated on CI (see `maybeNotifyTaskReview`), not on the raw status flip.
      * Null = not yet notified. Cleared on any flip back to `running`
-     * (resumeTaskFromReview / resumeTaskFromFailed / reopenCompletedTaskForAgent)
+     * (resumeTaskFromReviewInTransaction / resumeTaskFromFailed / reopenCompletedTaskForAgent)
      * so a later review cycle can notify again once CI settles.
      */
     ciGreenNotifiedAt: timestamp("ci_green_notified_at", { mode: "date", withTimezone: true }),
@@ -7559,8 +7559,9 @@ export const taskEffects = pgTable(
     effectKind: text("effect_kind").$type<TaskEffectKind>().notNull(),
     target: text("target").notNull(),
     /**
-     * Deliberately named `state`: EFFECT_LEASE_RULES.mutateCondition is pinned
-     * to the literal `state = 'leased'`; do not rename this column to status.
+     * Deliberately named `state`: raw SQL in the effect lanes, the
+     * runtime idle check and repository reach compares `state = 'leased'` as a
+     * literal, so type checking would not catch a rename to `status` there.
      */
     state: text("state").$type<TaskEffectStatus>().notNull().default("pending"),
     availableAt: timestamp("available_at", { mode: "date", withTimezone: true })

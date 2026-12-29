@@ -1,9 +1,7 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import { and, eq } from "drizzle-orm";
 import { agents, events, taskEffects, tasks } from "@/server/db/schema";
-import {
-  ensureManagerTask,
-  insertClientMcpManagerAgent,
-} from "@/server/engine/manager-provisioning";
+import { ensureManagerTask } from "@/server/engine/manager-provisioning";
 import {
   createPatHostRetirementJob,
   retirePatHostAgent,
@@ -82,7 +80,7 @@ describePostgres("scoped task creation identity under real concurrency", () => {
         .set({ runtimeId, turnIncarnationId: incarnation, pid: 1234 })
         .where(eq(agents.id, f.coordinator.id));
       await seedAgentLifecycleProjection(seeder.db, f.coordinator.id);
-      const token = await insertClientMcpManagerAgent(seeder.db, {
+      const token = await seedClientMcpAgent(seeder.db, {
         taskId: f.taskId,
         roleId: f.coordinatorRoleId,
         agentConfig: { type: "claude", model: "none" },

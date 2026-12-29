@@ -1,3 +1,6 @@
+import { startDueWorkRunner } from "@/server/scheduler/due-work";
+import { registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
+import * as recovery from "@/server/task-state/effects/recovery";
 import { EFFECT_HANDLERS } from "@/server/task-state/effects/routing";
 import { agents, runtimes, schedulerWakeups, taskEffects } from "@/server/db/schema";
 import { RUNTIME_CONNECTION_LEASE_TTL_SECONDS } from "@/server/runtime/connection-lease";
@@ -88,6 +91,71 @@ describe("affinity", () => {
       expect(errors).toEqual([]);
     },
   );
+
+  it("still dispatches when expired-lease recovery throws", async () => {
+    const session = await seedSchedulerRuntime(db, "recovery-isolation");
+    const { taskId, coordinator } = await scaffoldTask(db, {
+      withWorker: false,
+      withRuntime: { coordinatorRuntimeId: session.runtimeId },
+    });
+    const incarnation = randomUUID();
+    const [agent] = await db
+      .update(agents)
+      .set({ turnIncarnationId: incarnation })
+      .where(eq(agents.id, coordinator.id))
+      .returning({ executionGeneration: agents.executionGeneration });
+    const effectId = ulid();
+    await db.insert(taskEffects).values({
+      id: effectId,
+      taskId,
+      originCycle: 1,
+      effectKind: "runtime_stop",
+      target: String(coordinator.id),
+      agentId: String(coordinator.id),
+      executionGeneration: must(agent, "effect recipient").executionGeneration,
+      spawnIncarnationId: incarnation,
+      runtimeId: session.runtimeId,
+      availableAt: NOW,
+    });
+
+    const failed = new Error("expired lease recovery failed");
+    vi.spyOn(recovery, "recoverExpiredEffectLeases").mockRejectedValue(failed);
+    const recoveryError = Promise.withResolvers<Error>();
+    const dispatched = Promise.withResolvers<string>();
+    vi.spyOn(EFFECT_HANDLERS, "runtime_stop").mockImplementation((effect) => {
+      dispatched.resolve(effect.id);
+      return Promise.resolve({ outcome: "succeeded" });
+    });
+    const unregister = registerSchedulerDueWorkJobs(db);
+    const dueWork = startDueWorkRunner(db, {
+      now: () => NOW,
+      onError(name, error) {
+        if (name === "effect-lease-recovery") recoveryError.resolve(error);
+      },
+    });
+    const worker = startSchedulerWorker(db, {
+      now: () => NOW,
+      localSessions: () => [session],
+      onError(error) {
+        dispatched.reject(error);
+      },
+    });
+    try {
+      expect(await recoveryError.promise).toBe(failed);
+      await requestDispatch(db, session.runtimeId, { now: NOW });
+      await worker.poll();
+      expect(await dispatched.promise).toBe(effectId);
+    } finally {
+      await Promise.all([worker.stop(), dueWork.stop()]);
+      unregister();
+    }
+    expect(
+      (await db.select().from(taskEffects).where(eq(taskEffects.id, effectId)))[0],
+    ).toMatchObject({
+      state: "succeeded",
+      attempts: 1,
+    });
+  });
 
   describe("replica affinity across both scheduler lanes", () => {
     it("a local poll and DB sweep finish socket-free work without touching foreign demand", async () => {

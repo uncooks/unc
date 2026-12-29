@@ -4,11 +4,11 @@ import { eq } from "drizzle-orm";
 import { runtimes } from "@/server/db/schema";
 import { newWireCommandId } from "@/server/runtime/command-id";
 import {
-  CommandAckTimeoutError,
   authorityForRuntime,
   registerStubRuntimeSocket,
   resetRuntimeConnectionsForTests,
 } from "@/server/runtime/connection";
+import { CommandAckTimeoutError } from "@/server/runtime/command-errors";
 import { ptyInputCommand, sendRuntimeCommand } from "@/server/runtime/commands";
 import { SessionSupersededError } from "@/server/runtime/session-authority";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";

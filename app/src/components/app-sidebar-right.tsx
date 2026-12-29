@@ -269,16 +269,6 @@ export function sidebarTerminalActionAfterFailure<T extends { commandId: string 
   return isAmbiguousSidebarTransportFailure(data, shape) ? current : null;
 }
 
-/** The optimistic goal override map after the write of `failed` fails. Every
- * edit it built on has settled by then, so its own map is dropped and the view
- * shows the refetched stored map. A later edit keeps its map. */
-export function goalOverridesAfterFailure<T extends { overrides: object }>(
-  current: T | null,
-  failed: object,
-): T | null {
-  return current?.overrides === failed ? null : current;
-}
-
 /** How live an agent is, for the sidebar's coarse ordering buckets. Higher
  * sorts first. Deliberately coarse: a bucket an agent sits in for minutes is
  * what keeps the list still. */

@@ -69,12 +69,7 @@ import {
 import type { Tx } from "@/server/task-state/tx";
 import { IDLE_TTL_STOP_REASON, isIdleRestedAgent, isReversibleIdleRest } from "./idle-agent-rest";
 
-export {
-  IDLE_AGENT_PROCESS_TTL_MS,
-  IDLE_TTL_STOP_REASON,
-  isReversibleIdleRest,
-  publicAgentState,
-} from "./idle-agent-rest";
+export { IDLE_TTL_STOP_REASON } from "./idle-agent-rest";
 export interface IdleAgentParkDeps {
   db?: AppDb;
   runtimeId?: string;
