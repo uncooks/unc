@@ -78,6 +78,16 @@ meminfo_mib() {
   awk -v f="$1:" '$1 == f { print int($2 / 1024); exit }' "$PROC_ROOT/meminfo"
 }
 
+# default_route_mtu — the MTU of the interface that carries the IPv4 default route. Returns
+# non-zero when there is no such route or its MTU cannot be read. Reads /proc because the image
+# ships no `ip`.
+default_route_mtu() {
+  local iface
+  iface="$(awk '$2 == "00000000" && $8 == "00000000" { print $1; exit }' "$PROC_ROOT/net/route" 2>/dev/null)"
+  [ -n "$iface" ] || return 1
+  cat "$SYS_ROOT/class/net/$iface/mtu" 2>/dev/null
+}
+
 # reclaim_cache_once — drop clean page cache when at least CACHE_RECLAIM_MIN_MIB of it is cached.
 # Returns non-zero when there was too little to bother.
 reclaim_cache_once() {
