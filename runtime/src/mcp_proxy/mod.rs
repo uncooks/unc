@@ -746,6 +746,13 @@ async fn proxy_handler(
         .ok()
         .and_then(|value| value.get("id").cloned())
         .unwrap_or(Value::Null);
+    let retry_gateway = !matches!(
+        (rpc_meta.method.as_deref(), rpc_meta.tool.as_deref()),
+        (
+            Some("tools/call"),
+            Some("add_worker" | "ask_agent" | "assign" | "fork_agent" | "stop_agent")
+        )
+    );
     let started = std::time::Instant::now();
     let mut retired = state.catalog.retirement();
     let response = tokio::select! {
@@ -755,9 +762,7 @@ async fn proxy_handler(
         }
         response = state.forwarding.request(&state, forwarding::Request {
             method, url: &upstream_url, headers: &headers, body: forwarded_body,
-            call_id: call_id.as_deref(), flush,
-            retry_gateway: !(rpc_meta.method.as_deref() == Some("tools/call")
-                && matches!(rpc_meta.tool.as_deref(), Some("add_worker" | "fork_agent" | "stop_agent"))),
+            call_id: call_id.as_deref(), flush, retry_gateway,
         }) => response,
     };
     match response {
