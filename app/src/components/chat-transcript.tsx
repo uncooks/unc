@@ -53,10 +53,7 @@ import {
 } from "@/lib/chat-transcript-groups";
 import { useTaskResultView } from "@/hooks/use-task-result-view";
 
-export type {
-  SubagentTranscriptEvent,
-  ValidationTranscriptEvent,
-} from "@/components/chat/transcript-event-types";
+export type { SubagentTranscriptEvent } from "@/components/chat/transcript-event-types";
 import {
   humanBubbleAuthorId,
   opensWithSentence,
@@ -64,11 +61,6 @@ import {
   type SubagentTranscriptEvent,
   type ValidationTranscriptEvent,
 } from "@/components/chat/transcript-event-types";
-
-// Re-exported so importers and tests keep one entry point while the rows
-// themselves live in `components/chat/*`.
-export { DirectedMessageRow } from "@/components/chat/directed-message-row";
-export { TaskStatusTranscriptRow } from "@/components/chat/task-status-row";
 import { TranscriptMinimap, transcriptMarks } from "@/components/chat/transcript-minimap";
 import { MARK_ATTR } from "@/components/minimap/use-minimap-position";
 import { TranscriptScrollArea } from "@/components/chat/transcript-scroll-area";

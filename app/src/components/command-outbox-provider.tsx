@@ -24,16 +24,6 @@ import {
 
 const CommandQueueContext = createContext<string | undefined>(undefined);
 
-export function CommandQueueScope({
-  queueKey,
-  children,
-}: {
-  queueKey: string;
-  children: ReactNode;
-}) {
-  return <CommandQueueContext.Provider value={queueKey}>{children}</CommandQueueContext.Provider>;
-}
-
 export function useCommandQueueScope(): string | undefined {
   return useContext(CommandQueueContext);
 }

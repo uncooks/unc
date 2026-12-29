@@ -18,7 +18,7 @@ export interface KvRow {
 }
 
 /** One journal row per event; `value` is the superjson-serialized event
- * string (never the deserialized object — see `readTaskEvents`). */
+ * string (never the deserialized object — see `openJournalSnapshot`). */
 interface TaskEventRow {
   taskId: string;
   eventId: string;
@@ -523,7 +523,7 @@ export async function removeClientCacheRows(
 
 export interface TaskEventInput {
   eventId: string;
-  /** Superjson-serialized event string — see `readTaskEvents`. */
+  /** Superjson-serialized event string — see `openJournalSnapshot`. */
   value: string;
 }
 
@@ -597,15 +597,6 @@ export interface StoredTaskEventRow {
    * module has no dependency on the event wire shape (`ui-event-wire.ts`);
    * Step 3's consumer calls `superjson.parse` into whatever type it needs. */
   value: string;
-}
-
-/** Returns `taskId`'s stored event rows, ascending by `eventId` (ULID order
- * = chronological). See `StoredTaskEventRow` for why `value` is raw. */
-export async function readTaskEvents(taskId: string): Promise<StoredTaskEventRow[]> {
-  const db = getDb();
-  if (!db) return [];
-  const rows = await db.taskEvents.where("taskId").equals(taskId).sortBy("eventId");
-  return rows.map((row) => ({ eventId: row.eventId, value: row.value }));
 }
 
 /** Deletes stored events for `taskId` with `eventId <= floorId`

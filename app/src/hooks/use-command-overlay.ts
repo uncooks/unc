@@ -59,12 +59,6 @@ export function useQuestionCommandOverlay(
 export function usePlanCommandOverlay(ownerRef: string, reconciliation?: CommandReconciliation) {
   return useCommandOverlay("plan", ownerRef, reconciliation);
 }
-export function useResultCommandOverlay(ownerRef: string, reconciliation?: CommandReconciliation) {
-  return useCommandOverlay("result", ownerRef, reconciliation);
-}
-export function useAgentCommandOverlay(ownerRef: string, reconciliation?: CommandReconciliation) {
-  return useCommandOverlay("agent", ownerRef, reconciliation);
-}
 
 /** Keeps decisions visible when a frame removes their owner before the RPC outcome. */
 export function useTaskCommandOverlay(

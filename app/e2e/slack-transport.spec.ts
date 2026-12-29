@@ -26,7 +26,7 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { test, expect, type Locator, type Page } from "@playwright/test";
 import type { JsonValue } from "@/lib/json-value";
-import { createSlackManifest, renderSlackManifestJson } from "@/lib/slack-manifest";
+import { createSlackManifest, createSlackSettingsArtifacts } from "@/lib/slack-manifest";
 import { readInvitationToken, seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
 import { loginViaApi } from "./helpers/login";
@@ -831,7 +831,10 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
     const browserOrigin = new URL(projectBaseURL()).origin;
     const healthyPublicOrigin = browserOrigin;
     const expectedManifest = createSlackManifest(healthyPublicOrigin, neverIntegrationId);
-    const expectedJson = renderSlackManifestJson(healthyPublicOrigin, neverIntegrationId);
+    const expectedJson = createSlackSettingsArtifacts(
+      healthyPublicOrigin,
+      neverIntegrationId,
+    )?.manifestJson;
     const eventsUrl = `${healthyPublicOrigin}/api/integrations/slack/${neverIntegrationId}/events`;
     const interactivityUrl = `${healthyPublicOrigin}/api/integrations/slack/${neverIntegrationId}/interactivity`;
 

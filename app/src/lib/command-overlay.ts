@@ -69,12 +69,6 @@ export class CommandOverlayStore {
     return this.entries.get(commandId);
   }
 
-  forSurface(surface: CommandSurface, ownerRef: string): readonly CommandOverlayEntry[] {
-    return this.snapshot.filter(
-      (entry) => entry.surface === surface && entry.ownerRef === ownerRef,
-    );
-  }
-
   put(entry: CommandOverlayEntry): void {
     this.entries.set(entry.commandId, entry);
     this.publish();

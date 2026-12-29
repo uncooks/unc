@@ -1,16 +1,11 @@
 "use client";
 
-import type { ComponentProps, MouseEvent, ReactElement, ReactNode } from "react";
+import type { MouseEvent, ReactElement, ReactNode } from "react";
 import Link from "next/link";
-import { ArrowUpRight, Maximize2, Minimize2, MoreHorizontal, Shrink, X } from "lucide-react";
+import { ArrowUpRight, Maximize2, Minimize2, Shrink, X } from "lucide-react";
 import { CopyableRef } from "@/components/copyable-ref";
 import { DialogClose, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { DrawerClose, DrawerDescription, DrawerTitle } from "@/components/ui/drawer";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger, useCoarsePointer } from "@/components/ui/tooltip";
 import { REF_HEADER_KIND_ICON, type RefHeaderKind } from "@/lib/ref-header-kind";
 import { cn } from "@/lib/utils";
@@ -63,7 +58,7 @@ export interface RefHeaderProps {
   description?: ReactNode;
   /** Controls that change what the surface shows. In the strip when wide, under the ref line when narrow. */
   viewControls?: ReactNode;
-  /** `RefHeaderAction`s and a `RefHeaderMenu`. */
+  /** Header actions. */
   actions?: ReactNode;
   /** Wins over the drawer's own expand. `false` shows none. */
   expand?: RefHeaderExpand | false;
@@ -419,35 +414,5 @@ export function RefHeaderAction({
       </TooltipTrigger>
       <TooltipContent side="bottom">{label}</TooltipContent>
     </Tooltip>
-  );
-}
-
-/** The ⋯ menu for a header's secondary actions; children are `DropdownMenuItem`s. */
-export function RefHeaderMenu({
-  label = "More actions",
-  icon,
-  open,
-  onOpenChange,
-  children,
-  "data-testid": testId,
-}: {
-  label?: string;
-  icon?: ReactNode;
-  open?: boolean;
-  onOpenChange?: ComponentProps<typeof DropdownMenu>["onOpenChange"];
-  children?: ReactNode;
-  "data-testid"?: string;
-}) {
-  return (
-    <DropdownMenu open={open} onOpenChange={onOpenChange}>
-      <DropdownMenuTrigger
-        className="iconbtn size-7 shrink-0"
-        aria-label={label}
-        data-testid={testId}
-      >
-        {icon ?? <MoreHorizontal className="size-3.5" aria-hidden="true" />}
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end">{children}</DropdownMenuContent>
-    </DropdownMenu>
   );
 }

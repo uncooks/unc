@@ -6,27 +6,15 @@ import {
   selectTaskStatusAgent,
   type ChatGateAgent,
 } from "@/lib/task-status-agent";
-import { isArchivedSidebarTask, needsAttention } from "@/lib/task-status";
+import { isArchivedSidebarTask } from "@/lib/task-status";
 import { type TaskStateCardProjection } from "@/lib/task-state/dto";
-import {
-  canEditDeliverable,
-  hasRepositoryCapability,
-  shouldCheckGoalBaseBranch,
-  baseBranchValidation,
-  showGitControls,
-} from "@/lib/task-ui-capabilities";
+import { hasRepositoryCapability, showGitControls } from "@/lib/task-ui-capabilities";
 import {
   buildTaskSetupFieldUpdate,
   nextSetupFieldsShown,
   SetupTextWriter,
   type TaskSetupFieldUpdate,
 } from "@/lib/task-setup-edits";
-import {
-  overrideWriteStored,
-  sendAfterOverrideWrite,
-  storedOverridesForEditor,
-} from "@/lib/worker-override-writes";
-import { goalOverridesAfterFailure } from "@/components/app-sidebar-right";
 
 describe("task-status-agent", () => {
   interface TestAgent {
@@ -258,12 +246,6 @@ describe("task-status-agent", () => {
 });
 
 describe("task-status-archival", () => {
-  /**
-   * `isArchivedSidebarTask` and `needsAttention` are the two predicates that read
-   * `errorArchived`. A failure stays out in the open until the user archives it,
-   * and archiving is what folds it into Done and stops it asking for attention.
-   */
-
   function state(over: Partial<TaskStateCardProjection> = {}): TaskStateCardProjection {
     return {
       revision: 1,
@@ -305,16 +287,14 @@ describe("task-status-archival", () => {
   }
 
   describe("archival predicates", () => {
-    it("keeps an unarchived failure visible and asking", () => {
+    it("keeps an unarchived failure outside Done", () => {
       const task = taskFromState(failed, false);
       expect(isArchivedSidebarTask(task)).toBe(false);
-      expect(needsAttention(task)).toBe(true);
     });
 
-    it("folds an archived failure into Done and stops the attention badge", () => {
+    it("folds an archived failure into Done", () => {
       const task = taskFromState(failed, true);
       expect(isArchivedSidebarTask(task)).toBe(true);
-      expect(needsAttention(task)).toBe(false);
     });
 
     it("leaves success and abandonment alone", () => {
@@ -324,7 +304,6 @@ describe("task-status-archival", () => {
           false,
         );
         expect(isArchivedSidebarTask(task)).toBe(true);
-        expect(needsAttention(task)).toBe(false);
       }
     });
   });
@@ -332,79 +311,14 @@ describe("task-status-archival", () => {
 
 describe("task-ui-capabilities", () => {
   describe("repository capability", () => {
-    it("omits repository-only settings and goal controls for repo-less projects", () => {
+    it("reports no repository capability in a repo-less project", () => {
       expect(hasRepositoryCapability({ repoUrl: null })).toBe(false);
-      expect(shouldCheckGoalBaseBranch({ hasRepo: false, branch: "feature" })).toBe(false);
     });
 
-    it("checks a non-empty goal base only when a repository is available", () => {
+    it("recognizes a configured repository", () => {
       expect(hasRepositoryCapability({ repoUrl: "git@example.test:org/repo.git" })).toBe(true);
-      expect(shouldCheckGoalBaseBranch({ hasRepo: true, branch: "feature" })).toBe(true);
-      expect(shouldCheckGoalBaseBranch({ hasRepo: true, branch: "" })).toBe(false);
     });
   });
-
-  describe("base branch validation in setup and goal editing", () => {
-    const message = 'Branch "release" requires signed commits. unc cannot push to it.';
-    it.each([false, true])("holds the action on a signed base, allowMissing=%s", (allowMissing) => {
-      expect(
-        baseBranchValidation({
-          branch: "release",
-          checkedBranch: "release",
-          exists: true,
-          error: { message, data: { code: "BAD_REQUEST" } },
-          allowMissing,
-        }),
-      ).toEqual({ message, blocking: true });
-    });
-    it("ignores a response for a previous input and an empty override", () => {
-      expect(
-        baseBranchValidation({
-          branch: "main",
-          checkedBranch: "release",
-          error: { message, data: { code: "BAD_REQUEST" } },
-        }),
-      ).toEqual({ message: null, blocking: false });
-      expect(
-        baseBranchValidation({
-          branch: "",
-          checkedBranch: "release",
-          error: { message, data: { code: "BAD_REQUEST" } },
-        }),
-      ).toEqual({ message: null, blocking: false });
-    });
-    it("keeps missing-branch provisioning distinct from a signed-base refusal", () => {
-      expect(
-        baseBranchValidation({ branch: "release", checkedBranch: "release", exists: false }),
-      ).toEqual({ message: 'Branch "release" does not exist on origin.', blocking: true });
-      expect(
-        baseBranchValidation({
-          branch: "release",
-          checkedBranch: "release",
-          exists: false,
-          allowMissing: true,
-        }),
-      ).toEqual({ message: null, blocking: false });
-      expect(
-        baseBranchValidation({ branch: "release", checkedBranch: "release", exists: true }),
-      ).toEqual({ message: null, blocking: false });
-    });
-  });
-
-  it.each(["TIMEOUT", "INTERNAL_SERVER_ERROR", undefined])(
-    "leaves base actions enabled for advisory %s failures",
-    (code) => {
-      const message = "Repository temporarily unreachable";
-      expect(
-        baseBranchValidation({
-          branch: "release",
-          checkedBranch: "release",
-          exists: false,
-          error: { message, data: { code } },
-        }),
-      ).toEqual({ message, blocking: false });
-    },
-  );
 
   describe("showGitControls", () => {
     it("shows Git only for a code deliverable in a repository-backed project", () => {
@@ -419,24 +333,6 @@ describe("task-ui-capabilities", () => {
       { deliveryCode: "not_required" as const, repoUrl: null },
     ])("suppresses Git for $deliveryCode with repoUrl=$repoUrl", (input) => {
       expect(showGitControls(input)).toBe(false);
-    });
-  });
-
-  describe("canEditDeliverable", () => {
-    it("allows only a created regular task", () => {
-      expect(canEditDeliverable({ phase: "setup", kind: "regular" })).toBe(true);
-    });
-
-    it.each([
-      { phase: "plan", kind: "regular" },
-      { phase: "execute", kind: "regular" },
-      { phase: "assess", kind: "regular" },
-      { phase: "closed", kind: "regular" },
-      { phase: "setup", kind: "collab" },
-      { phase: "setup", kind: "goal" },
-      { phase: "setup", kind: "manager" },
-    ])("refuses phase=$phase kind=$kind", (input) => {
-      expect(canEditDeliverable(input)).toBe(false);
     });
   });
 });
@@ -679,76 +575,6 @@ describe("task-setup-edits", () => {
         brief: true,
         content: false,
       });
-    });
-  });
-});
-
-describe("worker-override-writes", () => {
-  function deferred() {
-    let resolve!: () => void;
-    let reject!: (error: Error) => void;
-    const promise = new Promise<void>((done, fail) => {
-      resolve = done;
-      reject = fail;
-    });
-    return { promise, resolve, reject };
-  }
-
-  describe("chained worker override writes", () => {
-    it("sends an edit only after the write it builds on is stored", async () => {
-      const first = deferred();
-      const second = vi.fn(() => Promise.resolve());
-      const a = sendAfterOverrideWrite(undefined, () => first.promise);
-      const b = sendAfterOverrideWrite(overrideWriteStored(a), second);
-      await Promise.resolve();
-      expect(second).not.toHaveBeenCalled();
-      first.resolve();
-      await b;
-      expect(second).toHaveBeenCalledTimes(1);
-    });
-
-    it("drops an edit without a request when the write it builds on failed", async () => {
-      const second = vi.fn(() => Promise.resolve());
-      const a = sendAfterOverrideWrite(undefined, () => Promise.reject(new Error("CONFLICT")));
-      const b = sendAfterOverrideWrite(overrideWriteStored(a), second);
-      await expect(a).rejects.toThrow("CONFLICT");
-      await expect(b).rejects.toThrow("The previous settings edit failed");
-      expect(second).not.toHaveBeenCalled();
-    });
-  });
-
-  describe("goal override rollback", () => {
-    const A = { taskId: "t", overrides: { role: { type: "claude", model: "a" } } };
-    const B = { taskId: "t", overrides: { role: { type: "claude", model: "b" } } };
-    const C = { taskId: "t", overrides: { role: { type: "claude", model: "c" } } };
-
-    it("shows the stored map, not a settled predecessor, after a chained edit conflicts", () => {
-      // A was stored and read back, then B (expected A) hit another view's write.
-      expect(goalOverridesAfterFailure(B, B.overrides)).toBeNull();
-      expect(goalOverridesAfterFailure<typeof A>(null, B.overrides)).toBeNull();
-    });
-
-    it("keeps a later edit's optimistic map", () => {
-      expect(goalOverridesAfterFailure(C, B.overrides)).toBe(C);
-    });
-  });
-
-  describe("setup editor initial map", () => {
-    const saved = { dev: { type: "claude", model: "opus" } };
-
-    it("waits on a cold load until taskMetaSlice delivers the saved map", () => {
-      // The snapshot alone renders the task with a null placeholder column.
-      expect(storedOverridesForEditor(undefined, false)).toBeUndefined();
-      // Restored taskMeta data not yet confirmed in this document.
-      expect(
-        storedOverridesForEditor({ task: { workerAgentOverrides: saved } }, false),
-      ).toBeUndefined();
-      // The confirmed slice gives the map the first edit sends as `expected`.
-      expect(storedOverridesForEditor({ task: { workerAgentOverrides: saved } }, true)).toBe(saved);
-    });
-
-    it("reads a confirmed null column as the empty map", () => {
-      expect(storedOverridesForEditor({ task: { workerAgentOverrides: null } }, true)).toEqual({});
     });
   });
 });

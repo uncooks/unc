@@ -47,22 +47,13 @@ import {
   COMMAND_LOCK_WAIT_NOTICE_MS,
   CommandLockWaitNotice,
   CommandOutboxProvider,
-  CommandQueueScope,
 } from "@/components/command-outbox-provider";
 import { commandOverlay } from "@/lib/command-overlay";
 import { entry } from "../helpers/client-commands";
 import { useSubmitCommand } from "@/hooks/use-submit-command";
 import { useTaskCommand } from "@/hooks/use-task-command";
 
-// Use the providers' real context identities without mounting their effects.
-function enterScope(queueKey: string) {
-  const provider = CommandQueueScope({ queueKey, children: null }) as ReactElement<
-    { value: string },
-    Provider<string | undefined>
-  >;
-  hooks.contexts.set(provider.type, provider.props.value);
-}
-
+// Use the provider’s real context identity without mounting its effects.
 beforeEach(() => {
   hooks.contexts.clear();
   hooks.effects.length = 0;
@@ -82,54 +73,37 @@ afterEach(() => {
 });
 
 describe("command queue scope stamping", () => {
-  it.each([undefined, "manager:project-1", "manager:project-2"])(
-    "stamps both submission hooks with scope %s",
-    (queueKey) => {
-      if (queueKey) enterScope(queueKey);
-      void useSubmitCommand()({
-        kind: "answerUserQuestion",
+  it("submits both commands to their default task queue", () => {
+    void useSubmitCommand()({
+      kind: "answerUserQuestion",
+      projectId: "project-1",
+      taskId: "manager-task",
+      ownerRef: "question-1",
+      surface: "question",
+      label: "Answering",
+      input: {
         projectId: "project-1",
         taskId: "manager-task",
-        ownerRef: "question-1",
-        surface: "question",
-        label: "Answering",
-        input: {
-          projectId: "project-1",
-          taskId: "manager-task",
-          todoSeq: 1,
-          action: { kind: "answer_question", ownerKind: "todo", ownerId: "question-1" },
-          answers: ["yes"],
-          commandId: "command-1",
-        },
-      });
-      void useTaskCommand("project-1", "manager-task", "agent", "agent-1").enqueue(
-        "stopAgent",
-        { agentId: "agent-1" },
-        "Stopping",
-        "command-2",
-      );
-      expect(hooks.enqueue.mock.calls.map(([row]) => row.queueKey)).toEqual([queueKey, queueKey]);
-      expect(hooks.enqueue.mock.calls.map(([row]) => row.taskId)).toEqual([
-        "manager-task",
-        "manager-task",
-      ]);
-      expect(hooks.enqueue.mock.calls.map(([row]) => row.kind)).toEqual([
-        "answerUserQuestion",
-        "stopAgent",
-      ]);
-    },
-  );
-
-  it("keeps a submitted key when the nearest scope changes", () => {
-    enterScope("manager:project-1");
-    const first = useTaskCommand("project-1", "manager-task", "agent", "agent-1");
-    enterScope("manager:project-2");
-    const second = useTaskCommand("project-2", "other-manager", "agent", "agent-2");
-    void first.enqueue("stopAgent", { agentId: "agent-1" }, "Stopping", "command-1");
-    void second.enqueue("stopAgent", { agentId: "agent-2" }, "Stopping", "command-2");
-    expect(hooks.enqueue.mock.calls.map(([row]) => row.queueKey)).toEqual([
-      "manager:project-1",
-      "manager:project-2",
+        todoSeq: 1,
+        action: { kind: "answer_question", ownerKind: "todo", ownerId: "question-1" },
+        answers: ["yes"],
+        commandId: "command-1",
+      },
+    });
+    void useTaskCommand("project-1", "manager-task", "agent", "agent-1").enqueue(
+      "stopAgent",
+      { agentId: "agent-1" },
+      "Stopping",
+      "command-2",
+    );
+    expect(hooks.enqueue.mock.calls.map(([row]) => row.queueKey)).toEqual([undefined, undefined]);
+    expect(hooks.enqueue.mock.calls.map(([row]) => row.taskId)).toEqual([
+      "manager-task",
+      "manager-task",
+    ]);
+    expect(hooks.enqueue.mock.calls.map(([row]) => row.kind)).toEqual([
+      "answerUserQuestion",
+      "stopAgent",
     ]);
   });
 });

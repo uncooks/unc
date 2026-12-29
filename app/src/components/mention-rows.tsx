@@ -87,36 +87,6 @@ export function filterAgents<T extends { wireName: string }>(
   return rankMatches(sorted, query, (a) => [a.wireName]);
 }
 
-/** Files wait for a query: the first blobs of a repository are not a suggestion. */
-export function filterFiles<T extends { path: string; type: string }>(
-  files: readonly T[],
-  query: string,
-): T[] {
-  if (!query) return [];
-  const blobs = files.filter((f) => f.type === "blob");
-  return rankMatches(blobs, query, (f) => [baseName(f.path), f.path]);
-}
-
-/**
- * The server matches titles and `12` / `#12`; this ranks and caps that page.
- * The number key comes first so `#12` keeps the task numbered 12 ahead of a
- * title that merely contains it.
- */
-export function filterTasks<T extends { number: number; title: string }>(
-  tasks: readonly T[],
-  query: string,
-): T[] {
-  return rankMatches(tasks, query, (t) => [`#${String(t.number)}`, t.title]);
-}
-
-/** The server matches titles by substring; this ranks and caps that page. */
-export function filterWireframes<T extends { title: string }>(
-  wireframes: readonly T[],
-  query: string,
-): T[] {
-  return rankMatches(wireframes, query, (w) => [w.title]);
-}
-
 export function baseName(path: string): string {
   return path.split("/").pop() ?? path;
 }

@@ -59,11 +59,11 @@ import { TEST_SEALED_ENVELOPE } from "../fixtures/sealed-envelope";
 import { sealSecret } from "@/lib/sealed-secret";
 import { RepoUrlRow, strictRepositoryUrl } from "@/components/repository-fields";
 import {
-  EMPTY_ONBOARDING_DRAFT,
   type OnboardingStagedToken,
   type OnboardingDraft,
   type OnboardingSources,
 } from "@/lib/onboarding";
+import { EMPTY_ONBOARDING_DRAFT } from "../helpers/onboarding-draft";
 import {
   GITHUB_APP_REAUTH_TOAST_MS,
   GithubAppDetailView,

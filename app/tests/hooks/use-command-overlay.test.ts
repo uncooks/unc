@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { EffectCallback } from "react";
 import type { CommandOverlayEntry } from "@/lib/command-contract";
 
 const hooks = vi.hoisted(() => ({
+  effects: [] as EffectCallback[],
   external: vi.fn<
     (
       subscribe: (listener: () => void) => () => void,
@@ -14,8 +16,8 @@ vi.mock("react", async (original) => ({
   ...(await original<typeof import("react")>()),
   useSyncExternalStore: hooks.external,
   useMemo: <T>(read: () => T) => read(),
-  useEffect: () => {
-    /* The store contract does not mount reconciliation. */
+  useEffect: (effect: EffectCallback) => {
+    hooks.effects.push(effect);
   },
 }));
 
@@ -24,8 +26,7 @@ import {
   useChatCommandOverlay,
   useQuestionCommandOverlay,
   usePlanCommandOverlay,
-  useResultCommandOverlay,
-  useAgentCommandOverlay,
+  useTaskCommandOverlay,
   unknownStartCommandIds,
 } from "@/hooks/use-command-overlay";
 import { commandOverlay } from "@/lib/command-overlay";
@@ -37,6 +38,7 @@ let box: CommandOutbox;
 beforeEach(() => {
   commandOverlay.reset();
   hooks.external.mockClear();
+  hooks.effects.length = 0;
   box = new CommandOutbox({
     userId: "user-1",
     storage: commandStorage().storage,
@@ -58,8 +60,7 @@ describe("command surface hook snapshots", () => {
     ["chat", useChatCommandOverlay],
     ["question", useQuestionCommandOverlay],
     ["plan", usePlanCommandOverlay],
-    ["result", useResultCommandOverlay],
-    ["agent", useAgentCommandOverlay],
+    ["agent", (owner: string) => useCommandOverlay("agent", owner)],
   ] as const)(
     "exposes saved %s commands through the subscribed snapshot",
     async (surface, useOverlay) => {
@@ -95,6 +96,76 @@ describe("command surface hook snapshots", () => {
       hash.resolve("hash-1");
     },
   );
+});
+
+describe("task Result overlay", () => {
+  it("subscribes to task Results and reconciles unrendered owners", async () => {
+    vi.useFakeTimers();
+    const reconciliation = {
+      refetch: vi.fn(() => Promise.resolve(undefined)),
+      healEntity: vi.fn(() => Promise.resolve()),
+    };
+    let unsubscribe: (() => void) | undefined;
+    let cleanup: void | (() => void) = undefined;
+    try {
+      expect(useTaskCommandOverlay("result", "task-1", reconciliation)).toEqual([]);
+      const [subscribe, snapshot, serverSnapshot] = must(
+        hooks.external.mock.calls[0],
+        "external-store hook missing",
+      );
+      expect(snapshot).toBe(commandOverlay.getSnapshot);
+      expect(serverSnapshot()).toEqual([]);
+      const observed = vi.fn();
+      unsubscribe = subscribe(observed);
+      expect(
+        await box.enqueue(
+          command({
+            commandId: "other-task",
+            surface: "result",
+            taskId: "task-2",
+            ownerRef: "result-other",
+          }),
+        ),
+      ).toEqual({ ok: true, id: "other-task" });
+      expect(
+        await box.enqueue(
+          command({
+            commandId: "command-1",
+            surface: "result",
+            ownerRef: "result-fallback",
+          }),
+        ),
+      ).toEqual({ ok: true, id: "command-1" });
+      expect(
+        await box.enqueue(
+          command({
+            commandId: "rendered",
+            surface: "result",
+            ownerRef: "result-rendered",
+          }),
+        ),
+      ).toEqual({ ok: true, id: "rendered" });
+      expect(observed).toHaveBeenCalled();
+      expect(
+        useTaskCommandOverlay("result", "task-1", reconciliation, "result-rendered").map(
+          (row) => row.commandId,
+        ),
+      ).toEqual(["command-1", "rendered"]);
+      cleanup = hooks.effects.at(-1)?.();
+      for (const id of ["other-task", "command-1", "rendered"]) {
+        commandOverlay.accept(id, outcome({ commandId: id }), Date.now());
+      }
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(reconciliation.refetch).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ commandId: "command-1" }),
+        expect.any(Number),
+      );
+    } finally {
+      cleanup?.();
+      unsubscribe?.();
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("unknownStartCommandIds", () => {
