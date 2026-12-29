@@ -177,6 +177,40 @@ impl RuntimeOperationFailure {
     }
 }
 
+/// An apostrophe is valid inside a URL. One at the end is left out, so that a
+/// quoted URL keeps its closing quote.
+const URL_PATTERN: &str = r#"(?i)[a-z][a-z0-9+.-]*://[^\s"<>]*[^\s"'<>]"#;
+
+/// The last `max_bytes` of a command's captured output, with every match of
+/// `redactors` and every URL masked before the cut. `lost_start` says that
+/// `bytes` is only the tail of what the command printed.
+pub(crate) fn captured_output_diagnostic(
+    bytes: &[u8],
+    lost_start: bool,
+    redactors: &[&crate::redaction::Redactor],
+    max_bytes: usize,
+) -> String {
+    use std::sync::LazyLock;
+    static URL: LazyLock<regex::bytes::Regex> =
+        LazyLock::new(|| regex::bytes::Regex::new(URL_PATTERN).expect("URL diagnostic pattern"));
+    let clean = crate::redaction::Redactor::redact_capture(
+        bytes,
+        lost_start,
+        redactors,
+        URL.find_iter(bytes).map(|url| url.range()),
+    );
+    let text: String = String::from_utf8_lossy(&clean)
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .collect();
+    let text = text.trim();
+    let mut start = text.len().saturating_sub(max_bytes);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_owned()
+}
+
 /// Redact registered secrets and omit URL tokens before diagnostics reach the
 /// observer ring, outbox, or logs. Preserve UTF-8 when applying the byte cap.
 pub(crate) fn failure_diagnostic(text: &str, max_bytes: usize) -> String {
@@ -189,9 +223,8 @@ pub(crate) fn failure_diagnostic_with_redactor(
     max_bytes: usize,
 ) -> String {
     use std::sync::LazyLock;
-    static URL: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://[^\s"'<>]+"#).expect("URL diagnostic pattern")
-    });
+    static URL: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(URL_PATTERN).expect("URL diagnostic pattern"));
     let redacted = redactor.redact_bytes(text.as_bytes());
     let text = String::from_utf8_lossy(&redacted);
     let text = URL.replace_all(&text, "[url]");

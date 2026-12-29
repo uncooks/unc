@@ -5,6 +5,7 @@
 //! opened with `O_NOFOLLOW`, and recursion and unlinking stay relative to held
 //! directory descriptors.
 
+use crate::docker::reclaim::{find_foreign, ForeignDir, ReclaimScope};
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags};
 use std::collections::BTreeMap;
@@ -655,6 +656,30 @@ impl PinnedRoot {
         })
     }
 
+    /// The first directory of a tree that stays which another uid owns, when
+    /// this runtime can take it back. Changes nothing.
+    pub(crate) fn find_reclaimable(
+        &self,
+        relative: &Path,
+        identity: (u64, u64),
+    ) -> io::Result<Option<ForeignDir>> {
+        if installed_reclaimer().is_none() {
+            return Ok(None);
+        }
+        find_foreign(self, relative, identity)
+    }
+
+    /// Take back only the directories of `relative` that another uid owns.
+    pub(crate) fn reclaim_foreign(
+        &self,
+        relative: &Path,
+        identity: (u64, u64),
+    ) -> Result<(), String> {
+        installed_reclaimer()
+            .ok_or("this runtime cannot take back container-owned directories")?
+            .reclaim(self, relative, identity, ReclaimScope::ForeignOnly)
+    }
+
     /// [`Self::remove_dir_all`] without the repair-and-reclaim retry: the bare
     /// walk, for tests that need to observe what the walk alone leaves.
     #[cfg(test)]
@@ -873,14 +898,15 @@ pub fn remove_dir_all_beneath(root: &Path, relative: &Path) -> io::Result<()> {
 /// runtime owns its docker daemon (`docker::reclaim::DaemonReclaimer`): that
 /// daemon is the only root the runtime can borrow.
 pub trait ForeignReclaimer: Send + Sync {
-    /// Give every directory below `parent/relative` to the runtime uid with
-    /// `u+rwx`, but only while that target is still the directory `expected`
+    /// Give the directories below `parent/relative` that `scope` covers to the
+    /// runtime uid with `u+rwx`, but only while that target is still the directory `expected`
     /// names. A different directory at the name is refused untouched.
     fn reclaim(
         &self,
         parent: &PinnedRoot,
         relative: &Path,
         expected: (u64, u64),
+        scope: ReclaimScope,
     ) -> Result<(), String>;
 }
 
@@ -898,6 +924,15 @@ pub fn install_foreign_reclaimer(reclaimer: Arc<dyn ForeignReclaimer>) -> bool {
 thread_local! {
     static TEST_FOREIGN_RECLAIMER: std::cell::OnceCell<Arc<dyn ForeignReclaimer>> =
         const { std::cell::OnceCell::new() };
+}
+
+/// The reclaimer removals and cleanups use, when this runtime has one.
+fn installed_reclaimer() -> Option<Arc<dyn ForeignReclaimer>> {
+    #[cfg(test)]
+    if let Some(reclaimer) = TEST_FOREIGN_RECLAIMER.with(|slot| slot.get().cloned()) {
+        return Some(reclaimer);
+    }
+    FOREIGN_RECLAIMER.get().cloned()
 }
 
 /// Install only on a test's dedicated temporary worker thread.
@@ -935,11 +970,7 @@ fn assisted(
     expected: Option<(u64, u64)>,
     attempt: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
-    #[cfg(test)]
-    let test_reclaimer = TEST_FOREIGN_RECLAIMER.with(|slot| slot.get().cloned());
-    let reclaimer = FOREIGN_RECLAIMER.get();
-    #[cfg(test)]
-    let reclaimer = test_reclaimer.as_ref().or(reclaimer);
+    let reclaimer = installed_reclaimer();
     assisted_with(
         root,
         relative,
@@ -948,7 +979,7 @@ fn assisted(
         &|root, relative, identity| {
             crate::docker::reclaim::repair_and_scan_if_identity(root, relative, Some(identity))
         },
-        reclaimer.map(|reclaimer| reclaimer.as_ref()),
+        reclaimer.as_deref(),
     )
 }
 
@@ -992,7 +1023,7 @@ fn assisted_with(
     let mut changed = scan.repaired > 0;
     if let (Some(foreign), Some(reclaimer)) = (scan.foreign.as_ref(), reclaimer) {
         let target = root.path().join(relative);
-        match reclaimer.reclaim(root, relative, identity) {
+        match reclaimer.reclaim(root, relative, identity, ReclaimScope::All) {
             Ok(()) => {
                 tracing::info!(
                     target = %target.display(),
@@ -2322,7 +2353,9 @@ mod tests {
             parent: &PinnedRoot,
             relative: &Path,
             expected: (u64, u64),
+            scope: ReclaimScope,
         ) -> Result<(), String> {
+            assert_eq!(scope, ReclaimScope::All);
             self.calls
                 .lock()
                 .unwrap()

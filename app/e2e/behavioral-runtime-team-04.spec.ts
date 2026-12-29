@@ -54,6 +54,7 @@ test("TEAM-04 Solo task", async ({ page }, info) => {
               PLAN_APPROVED,
               listsTools(),
               listsTools({ client: "workers", saveAs: "workerTools" }),
+              listsTools({ client: "todos", saveAs: "todoTools" }),
               awaitsRelease(ready, { busy: true, timeoutMs: 120_000 }),
               responds("Solo execution is ready."),
             )
@@ -120,30 +121,48 @@ test("TEAM-04 Solo task", async ({ page }, info) => {
           await expectTeamJoinLists(page, [devId, reviewerId]);
         });
         await test.step("TEAM-04-Solo-Tools", async () => {
-          const { tools, workerTools } = (
-            await readAgentSession<{ tools: string[]; workerTools: string[] }>(
-              fixture.fakeAgentDir,
-              fixture.branch("coordinator"),
-            )
+          const { tools, workerTools, todoTools } = (
+            await readAgentSession<{
+              tools: string[];
+              workerTools: string[];
+              todoTools: string[];
+            }>(fixture.fakeAgentDir, fixture.branch("coordinator"))
           ).bag;
           expect(tools).toEqual(expect.arrayContaining(["submit_plan", "submit_result"]));
           for (const name of [
-            "assign",
             "add_worker",
             "fork_agent",
-            "ask_agent",
             "list_agents",
             "get_agent",
             "stop_agent",
           ]) {
             expect(tools).not.toContain(name);
             expect(workerTools).toContain(name);
+            expect(todoTools).not.toContain(name);
+          }
+          for (const name of [
+            "assign",
+            "ask_agent",
+            "answer_question",
+            "complete_todo",
+            "create_todo",
+            "finish_assignment",
+            "get_todo",
+            "list_todos",
+            "raise_blocker",
+            "resolve_blocker",
+          ]) {
+            expect(tools).not.toContain(name);
+            expect(workerTools).not.toContain(name);
+            if (name === "raise_blocker") expect(todoTools).not.toContain(name);
+            else expect(todoTools).toContain(name);
           }
           const lists = (
             await readAgentAudit(fixture.fakeAgentDir, fixture.branch("coordinator"))
           ).filter((row) => row.path === "tools/list");
           expect(lists.find((row) => row.client === undefined)?.toolNames).toEqual(tools);
           expect(lists.find((row) => row.client === "workers")?.toolNames).toEqual(workerTools);
+          expect(lists.find((row) => row.client === "todos")?.toolNames).toEqual(todoTools);
         });
         await fixture.release(ready);
         await observer.waitForTurn("coordinator", PLAN_APPROVED);

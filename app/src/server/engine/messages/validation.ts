@@ -167,7 +167,7 @@ export function formatFrozenResultValidationAssignment(input: {
     `owner decisions: ${input.ownerDecisionRefs.length === 0 ? "none" : input.ownerDecisionRefs.join(", ")}`,
     "Read referenced bodies on demand with read(ref).",
     "Report each finding via report_finding. End your turn with complete_validation.",
-    "Use raise_blocker if blocked.",
+    "Use `todos raise --content TEXT` if blocked.",
   ].join("\n");
 }
 

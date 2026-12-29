@@ -671,6 +671,7 @@ mod tests {
                 parent: &PinnedRoot,
                 relative: &Path,
                 identity: (u64, u64),
+                _scope: crate::docker::reclaim::ReclaimScope,
             ) -> Result<(), String> {
                 assert_eq!(parent.path().join(relative), self.target);
                 assert_eq!(parent.directory_identity(relative).unwrap(), Some(identity));

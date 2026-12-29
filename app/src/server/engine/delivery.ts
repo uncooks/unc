@@ -1,10 +1,9 @@
 import {
   AgentDataRemovalPendingError,
+  closureReviewHoldsCoordinator,
   isAgentDataRemovalPendingError,
-  removalHoldOpen,
   removalPending,
 } from "./agent-data-removal-state";
-import { CLOSURE_REVIEW_DREAM_HOLD_MS } from "./closure-review-dream-config";
 import {
   applyPriorVerdict,
   blockedByEarlierInput,
@@ -421,6 +420,8 @@ async function reminderPhaseDenied(
           observedState: agents.runtimeObservedState,
           observedIncarnationId: agents.runtimeObservedSpawnIncarnationId,
           observedTurnEpoch: agents.runtimeObservedTurnEpoch,
+          turnEpoch: agents.turnEpoch,
+          processUnconfirmedAt: agents.processUnconfirmedAt,
         })
         .from(agents)
         .where(eq(agents.id, row.targetAgentId))
@@ -3551,24 +3552,13 @@ async function pendingInputFinalDispatchFence(
     // assignment against the commit checked out for it.
     if (!(await reviewCheckoutIsCurrent(tx, current.row, review)))
       throw new PendingInputPreDispatchStaleError("Review checkout no longer current");
-    const removal = await removalPending(tx, witness.runtimeId, agent.id);
+    // A closed task's review goes out only while its teardown still waits for it.
+    // The hold can expire between the claim and this send.
+    const targetState = states.find((state) => state.taskId === agent.taskId);
     if (
-      removal &&
-      !(
-        removal.scope === "checkout" &&
-        agent.wireName === "coordinator" &&
-        current.row.kind === "memory_review" &&
-        states.some(
-          (state) =>
-            state.taskId === agent.taskId &&
-            state.phase === "closed" &&
-            state.outcome === "success",
-        ) &&
-        (await removalHoldOpen(
-          tx,
-          new Date(removal.createdAt.getTime() + CLOSURE_REVIEW_DREAM_HOLD_MS),
-        ))
-      )
+      current.row.kind === "memory_review" && targetState?.phase === "closed"
+        ? !(await closureReviewHoldsCoordinator(tx, agent, targetState))
+        : await removalPending(tx, witness.runtimeId, agent.id)
     )
       throw new AgentDataRemovalPendingError(null);
     if (verify) {

@@ -113,7 +113,7 @@ describe("runTool span status for a tool result that carries a failure", () => {
       const scaffold = await scaffoldTask(db, { withWorker: true });
       const session = buildMcpSession(scaffold, "coordinator", { requirePlanApproval: false });
       const { server, handlers } = captureServer();
-      await registerMcpTools(server, db, session, undefined, { workersClient: true });
+      await registerMcpTools(server, db, session, undefined, { coordinationClient: "workers" });
       const addWorker = handlers.get("add_worker");
       if (!addWorker) throw new Error("add_worker was not registered");
 
@@ -158,7 +158,7 @@ describe("runTool span status for a tool result that carries a failure", () => {
       const scaffold = await scaffoldTask(db, { withWorker: true });
       const session = buildMcpSession(scaffold, "coordinator", { requirePlanApproval: false });
       const { server, handlers } = captureServer();
-      await registerMcpTools(server, db, session, undefined, { workersClient: true });
+      await registerMcpTools(server, db, session, undefined, { coordinationClient: "workers" });
       const addWorker = handlers.get("add_worker");
       if (!addWorker) throw new Error("add_worker was not registered");
 
@@ -196,7 +196,7 @@ describe("runTool logging for a thrown tool error", () => {
       const scaffold = await scaffoldTask(db, { withWorker: true });
       const session = buildMcpSession(scaffold, "coordinator", { requirePlanApproval: false });
       const { server, handlers } = captureServer();
-      await registerMcpTools(server, db, session, undefined, { workersClient: true });
+      await registerMcpTools(server, db, session, undefined, { coordinationClient: "workers" });
       const addWorker = handlers.get("add_worker");
       if (!addWorker) throw new Error("add_worker was not registered");
       vi.mocked(mcpAddWorker).mockRejectedValue(error);

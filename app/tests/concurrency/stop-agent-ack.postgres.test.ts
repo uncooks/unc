@@ -230,7 +230,7 @@ describePostgres("stop_agent commits before runtime ACK", () => {
         actor.db,
         buildMcpSession(s, "coordinator", { runtimeId: runtime.runtimeId }),
         undefined,
-        { workersClient: true },
+        { coordinationClient: "workers" },
       );
       const handler = handlers.get("stop_agent");
       if (!handler) throw new Error("stop_agent not registered");

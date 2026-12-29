@@ -187,6 +187,17 @@ where
             }
         }
     }
+
+    // Both decide how hyper frames the forwarded message. With the defaults a
+    // request without a body goes out chunked, and the daemon refuses a
+    // container start that announces one.
+    fn is_end_stream(&self) -> bool {
+        self.done || self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 /// The labels stamped onto everything created through one proxy.
@@ -1854,6 +1865,35 @@ mod tests {
             .post_json("/containers/abc/start", serde_json::json!({}))
             .await;
         assert_eq!(start.status(), StatusCode::OK);
+    }
+
+    /// Some clients send a bodyless POST without `Content-Length`. Docker
+    /// answers 400 to a container start that arrives chunked.
+    #[tokio::test]
+    async fn a_bodyless_post_is_not_forwarded_as_chunked() {
+        let (h, _repos, _worktree) = harness_with_worktree().await;
+        h.daemon
+            .respond(
+                "/containers/abc/json",
+                serde_json::json!({"HostConfig": {"Privileged": false}, "Mounts": []}),
+            )
+            .await;
+        let mut stream = UnixStream::connect(&h.proxy.socket_path).await.unwrap();
+        stream
+            .write_all(b"POST /containers/abc/start HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        assert!(
+            response.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        let requests = h.daemon.requests_to("/containers/abc/start").await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].header("transfer-encoding"), None);
+        assert!(requests[0].body.is_empty());
     }
 
     #[tokio::test]

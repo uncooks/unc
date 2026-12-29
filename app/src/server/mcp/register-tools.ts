@@ -183,15 +183,28 @@ function assertRejectsUnknownKeys(toolName: string, schema: ClosedToolSchema): v
   }
 }
 
-const WORKERS_CLI_TOOLS = new Set([
-  "add_worker",
-  "ask_agent",
-  "assign",
-  "fork_agent",
-  "get_agent",
-  "list_agents",
-  "stop_agent",
-]);
+const COORDINATION_CLI_TOOLS = {
+  workers: new Set(["add_worker", "fork_agent", "get_agent", "list_agents", "stop_agent"]),
+  todos: new Set([
+    "answer_question",
+    "ask_agent",
+    "assign",
+    "complete_todo",
+    "create_todo",
+    "finish_assignment",
+    "get_todo",
+    "list_todos",
+    "raise_blocker",
+    "resolve_blocker",
+  ]),
+};
+type CoordinationClient = keyof typeof COORDINATION_CLI_TOOLS;
+
+function coordinationClientForTool(name: string): CoordinationClient | null {
+  if (COORDINATION_CLI_TOOLS.todos.has(name)) return "todos";
+  if (COORDINATION_CLI_TOOLS.workers.has(name)) return "workers";
+  return null;
+}
 
 function isDeliberateRefusal(error: Error): error is McpToolError {
   return isMcpToolError(error) && !error.failure;
@@ -206,7 +219,10 @@ export function closeToolSchemas(
   server: McpServer,
   taskListPublicationPolicies = new Map<string, "committed_creation">(),
   presentation: McpPresentationMode = "machine",
-  workersClient = false,
+  {
+    coordinationClient = null,
+    runtimeSession = false,
+  }: { coordinationClient?: CoordinationClient | null; runtimeSession?: boolean } = {},
 ): ToolRegistrar {
   const schemas = new Map<string, ClosedToolSchema | undefined>();
   if (presentation === "text" && "server" in server) {
@@ -221,10 +237,18 @@ export function closeToolSchemas(
         if (!call.success || !toolResult.success || !toolResult.data.isError) return result;
         const name = call.data.params.name;
         if (!schemas.has(name)) {
+          const requiredClient = runtimeSession ? coordinationClientForTool(name) : null;
+          if (requiredClient !== null && requiredClient !== coordinationClient) {
+            return refusalText(
+              `Tool ${name} is available through the \`${requiredClient}\` CLI. Run \`${requiredClient} --help\` for syntax.`,
+              presentation,
+              coordinationClient !== null,
+            );
+          }
           return refusalText(
             `invalid arguments for ${name}\ntool: Tool ${name} not found`,
             presentation,
-            workersClient,
+            coordinationClient !== null,
           );
         }
         const inputSchema = schemas.get(name);
@@ -236,7 +260,7 @@ export function closeToolSchemas(
           return refusalText(
             `invalid arguments for ${name}\n${issues.join("\n")}`,
             presentation,
-            workersClient,
+            coordinationClient !== null,
           );
         }
         return result;
@@ -259,7 +283,9 @@ export function closeToolSchemas(
           return refusalText(
             publicErrorMessage(normalized),
             presentation,
-            refused && workersClient && WORKERS_CLI_TOOLS.has(name),
+            refused &&
+              coordinationClient !== null &&
+              coordinationClient === coordinationClientForTool(name),
           );
         } finally {
           span.end();
@@ -554,8 +580,8 @@ export interface RegisterMcpToolsOptions {
    * for non-manager tasks; the manager's document tools ignore it.
    */
   documentClient?: boolean;
-  /** Show the colleague commands to an authenticated runtime's `workers` CLI. */
-  workersClient?: boolean;
+  /** Show the requested CLI family to an authenticated runtime. */
+  coordinationClient?: CoordinationClient | null;
   /**
    * This process's positive cache of agent ids that already passed the
    * first-`save_memory` reflection gate; the durable claim is
@@ -798,14 +824,13 @@ export async function registerMcpTools(
 ): Promise<void> {
   const presentation = options.presentation ?? session.presentation ?? "text";
   session = { ...session, presentation };
-  const workersClient = options.workersClient === true && session.source === "runtime";
+  const runtimeSession = session.source === "runtime";
+  const coordinationClient = runtimeSession ? (options.coordinationClient ?? null) : null;
   const taskListPublicationPolicies = new Map<string, "committed_creation">();
-  const closedServer = closeToolSchemas(
-    rawServer,
-    taskListPublicationPolicies,
-    presentation,
-    workersClient,
-  );
+  const closedServer = closeToolSchemas(rawServer, taskListPublicationPolicies, presentation, {
+    coordinationClient,
+    runtimeSession,
+  });
   const server: ToolRegistrar = gateToolDiagrams({
     registerTool(name, config, callback) {
       mcpPauseToolPolicy(name);
@@ -813,7 +838,8 @@ export async function registerMcpTools(
     },
   });
   const runTool: RunTool = async (toolName, input, fn, journalOwned = false) => {
-    const markRefusal = workersClient && WORKERS_CLI_TOOLS.has(toolName);
+    const markRefusal =
+      coordinationClient !== null && coordinationClient === coordinationClientForTool(toolName);
     let authority: Awaited<ReturnType<typeof loadActiveValidatorAuthority>> = null;
     let executionPaused = false;
     try {
@@ -1007,7 +1033,7 @@ export async function registerMcpTools(
               await ("$client" in writer ? writer.transaction(record) : record(writer));
             } else await appendTaskEvent(writer, event);
           };
-          // A fenced worker call may commit before its dispatch or audit fails.
+          // A fenced call may commit before its dispatch or audit fails.
           const invoke = () =>
             markRefusal ? withRootCommitObserver(status, () => fn(journal)) : fn(journal);
           const data = await (authority
@@ -1239,7 +1265,7 @@ export async function registerMcpTools(
       runMutationTool,
       runResultMutationTool,
       runPhasedMutationTool,
-      workersClient,
+      coordinationClient === "workers",
     );
     if (mayRequestDocumentAccess(session)) {
       const coordinatorServer = composed?.coordinator ?? server;
@@ -1307,16 +1333,8 @@ export async function registerMcpTools(
   if (session.source === "runtime" && !session.isValidator) {
     registerWireframeTools(server, db, session, runTool, runRuntimeIoMutationTool);
   }
-  if (session.source === "runtime") {
-    registerTodoTools(
-      server,
-      db,
-      session,
-      runTool,
-      runMutationTool,
-      runPhasedMutationTool,
-      workersClient,
-    );
+  if (coordinationClient === "todos") {
+    registerTodoTools(server, db, session, runTool, runMutationTool, runPhasedMutationTool);
   }
 
   if (session.source === "runtime") {

@@ -1570,7 +1570,7 @@ describe("document MCP tools", () => {
         const own = await listTools(token, null);
         expect(own).toContain("read");
         for (const name of DOC_CLIENT_TOOLS) expect(own).not.toContain(name);
-        expect(own).toContain("list_todos");
+        expect(own).toContain("present_wireframe");
       }
 
       // The manager keeps its document tools on its own connection.

@@ -1,6 +1,7 @@
 //! Process-lifetime secret matching and execution-scoped streaming redaction.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -70,6 +71,8 @@ struct Registry {
     full: bool,
     full_announced: bool,
     min_secret_bytes: usize,
+    /// The longest spelling of any needle that a scan can match.
+    longest: usize,
     max_needles: usize,
     max_bytes: usize,
     matcher: Matcher,
@@ -83,6 +86,7 @@ impl Default for Registry {
             full: false,
             full_announced: false,
             min_secret_bytes: MIN_SECRET_BYTES,
+            longest: 0,
             max_needles: MAX_NEEDLES,
             max_bytes: MAX_NEEDLE_BYTES,
             matcher: Matcher::default(),
@@ -141,6 +145,7 @@ impl Redactor {
         let normalized = secret
             .contains(&b'\n')
             .then(|| normalized_newlines(secret).0);
+        let longest = secret.len().max(escaped.as_ref().map_or(0, Vec::len));
         let mut new_terminal = None;
         let mut new_escaped = None;
         let prepared = registry.matcher.exact.prepare(secret).and_then(|_| {
@@ -194,6 +199,7 @@ impl Redactor {
                 .unwrap_or(0),
         );
         registry.count += 1;
+        registry.longest = registry.longest.max(longest);
         registry.bytes = bytes.unwrap();
         if registry.count == registry.max_needles || registry.bytes == registry.max_bytes {
             registry.mark_full();
@@ -221,8 +227,8 @@ impl Redactor {
         }
     }
 
-    /// Matcher tests exercise short needles that production never admits.
-    #[cfg(test)]
+    /// The process registry never admits needles this short. Use it only for a
+    /// registry of its own, where masking ordinary text is acceptable.
     pub(crate) fn with_min_secret_bytes(self, min_secret_bytes: usize) -> Self {
         self.registry
             .write()
@@ -239,6 +245,51 @@ impl Redactor {
         let mut masked = vec![0; bytes.len()];
         self.mark(bytes, &mut masked);
         render(bytes, &masked)
+    }
+
+    /// Mask `spans` and every match of any of `redactors` in one captured
+    /// output, then render once. All of them see the original bytes, so masking
+    /// one match cannot hide another that overlaps it. A partial match at the
+    /// end is masked too: the writer may have been killed inside a value.
+    ///
+    /// With `lost_start`, `bytes` is the tail of a longer output and may begin
+    /// inside a value or URL that can no longer be recognized. What could belong
+    /// to one is left out: the first line, and as many bytes as the longest
+    /// needle has. Those bytes still count as context for what follows them.
+    pub(crate) fn redact_capture(
+        bytes: &[u8],
+        lost_start: bool,
+        redactors: &[&Redactor],
+        spans: impl IntoIterator<Item = Range<usize>>,
+    ) -> Vec<u8> {
+        let mut masked = vec![0; bytes.len()];
+        for span in spans {
+            masked[span.clone()].fill(MASKED);
+            masked[span.start] |= MASK_START;
+        }
+        let mut hold = 0;
+        for redactor in redactors {
+            hold = hold.max(redactor.mark(bytes, &mut masked));
+        }
+        masked[bytes.len() - hold..].fill(MASKED);
+        let mut shown = 0;
+        if lost_start {
+            let longest = redactors.iter().map(|r| r.matcher().longest).max();
+            // Newlines match any run of carriage returns before them, so those
+            // do not count towards a needle's length.
+            let past_needle = bytes
+                .iter()
+                .enumerate()
+                .filter(|(_, byte)| **byte != b'\r')
+                .nth(longest.unwrap_or(0))
+                .map_or(bytes.len(), |(index, _)| index);
+            let past_line = bytes
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(bytes.len(), |newline| newline + 1);
+            shown = past_needle.max(past_line);
+        }
+        render(&bytes[shown..], &masked[shown..])
     }
 
     // Reacquire for each bounded scan range, including inside one decoded JSON

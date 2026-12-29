@@ -66,7 +66,8 @@ describe("goalie prompt selection (kind='goal' coordinator)", () => {
         "In review, a `pct` below 100 reopens the goal: perform extra work",
       );
       expect(goalPrompt).toContain("`workers --help`");
-      expect(goalPrompt).toContain("`workers assign`");
+      expect(goalPrompt).toContain("`todos --help`");
+      expect(goalPrompt).toContain("`todos assign AGENT --content TEXT`");
       for (const moved of [
         "AskUserQuestion",
         "## Validation decisions",
@@ -76,7 +77,7 @@ describe("goalie prompt selection (kind='goal' coordinator)", () => {
         "The budget is five reviewed attempts per Result",
         "there is no separate",
         "If nothing is running",
-        "route through `answer_question`",
+        "route through `todos answer",
         "On pause/resume",
         "Memory conflicts return as",
         "Resolve publication conflicts",

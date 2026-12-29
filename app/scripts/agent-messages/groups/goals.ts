@@ -45,7 +45,8 @@ const CHILD = {
 };
 
 /** The goal-side mirror of the child's question, which the parent answers. */
-const QUESTION_REF = formatTodoRef("unc", 417, 3);
+const QUESTION_SEQ = 3;
+const QUESTION_REF = formatTodoRef("unc", 417, QUESTION_SEQ);
 
 const RESULT_HINT: GoalReviewIntegrationHint = {
   kind: "result",
@@ -228,7 +229,7 @@ export const GOALS_GROUP: Group = {
       symbol: "formatCollabChildQuestionNotice",
       module: "notices.ts",
       onBarrel: true,
-      what: "A collab child's question mirrored into a collab-owned question todo, which the collab answers with `answer_question`.",
+      what: "A collab child's question mirrored into a collab-owned question todo, which the collab answers with `todos answer`.",
       senders: ["server/engine/goal-bridge.ts"],
       recipient: "the collab coordinator",
       trigger: "a collab child asks its parent a question",
@@ -309,6 +310,7 @@ export const GOALS_GROUP: Group = {
             ...COLLAB_CHILD,
             reason: "escalation",
             questionRef: QUESTION_REF,
+            questionSeq: QUESTION_SEQ,
           }),
         },
       ],
@@ -396,7 +398,7 @@ export const GOALS_GROUP: Group = {
       trigger:
         "a goal child enters review, or its question is mirrored into a goalie-owned question todo",
       notes: [
-        "The escalation notice names the goal-side question todo that mirrors the child's question and directs the goalie to `answer_question`. That todo carries `formatGoalChildQuestionNotice`; answering it propagates the recorded answer to the child.",
+        "The escalation notice names the goal-side question todo that mirrors the child's question and directs the goalie to `todos answer ID --content TEXT`, using the goal-side todo number. That todo carries `formatGoalChildQuestionNotice`; answering it propagates the recorded answer to the child.",
         "A Result review names only the exact attempt: its summary, items, branch, head and frozen evidence come from `read` on the attempt and its item refs. Eligible validator roles and recorded scope changes stay inline because no read returns them.",
       ],
       branches: [
@@ -460,6 +462,7 @@ export const GOALS_GROUP: Group = {
             ...CHILD,
             reason: "escalation",
             questionRef: QUESTION_REF,
+            questionSeq: QUESTION_SEQ,
           }),
         },
       ],
@@ -542,7 +545,7 @@ export const GOALS_GROUP: Group = {
       symbol: "formatGoalChildQuestionNotice",
       module: "notices.ts",
       onBarrel: true,
-      what: "The content of the goalie-owned question todo mirrored from a child's user-targeted question. The goalie answers this todo with `answer_question`.",
+      what: "The content of the goalie-owned question todo mirrored from a child's user-targeted question. The goalie answers this todo with `todos answer`.",
       senders: ["server/engine/goal-bridge.ts"],
       recipient: "the goalie",
       trigger: "a goal child raises a question that routes to the goalie",

@@ -42,7 +42,7 @@ export const TODOS_GROUP: Group = {
   slug: "todo-delivery-lines",
   title: "Todo delivery lines",
   blurb:
-    "Every todo that crosses between two agents, or between a person and an agent, arrives as one bracketed line. The bracket tag is what the receiver routes on, and the parenthetical names the tool that closes the todo — an agent that gets a line without one tends to answer into the void.",
+    "Every todo that crosses between two agents, or between a person and an agent, arrives as one bracketed line. The bracket tag is what the receiver routes on, and the parenthetical names the command that closes the todo — an agent that gets a line without one tends to answer into the void.",
   entries: [
     {
       symbol: "formatChannelPrivacyMarker",
@@ -104,10 +104,10 @@ export const TODOS_GROUP: Group = {
       symbol: "formatAssignmentLine",
       module: "delivery.ts",
       onBarrel: true,
-      what: "A unit of work handed to another agent, with the tool that reports it finished.",
+      what: "A unit of work handed to another agent, with the command that reports it finished.",
       senders: ["server/engine/plan.ts", "server/engine/todo-create.ts"],
       recipient: "the assigned agent",
-      trigger: "`workers assign` creates an assignment todo",
+      trigger: "`todos assign` creates an assignment todo",
       branches: [],
       variants: [
         {
@@ -129,7 +129,7 @@ export const TODOS_GROUP: Group = {
       what: "A question from one agent to another.",
       senders: ["server/engine/todo-create.ts"],
       recipient: "the asked agent",
-      trigger: "`workers ask` creates a question todo",
+      trigger: "`todos ask` creates a question todo",
       branches: [],
       variants: [
         {
@@ -481,7 +481,7 @@ export const TODOS_GROUP: Group = {
       what: "A worker declaring it cannot proceed. Routes to whoever can unblock it.",
       senders: ["server/engine/todo-create.ts"],
       recipient: "the coordinator",
-      trigger: "`raise_blocker`",
+      trigger: "`todos raise`",
       branches: [],
       variants: [
         {
@@ -545,7 +545,7 @@ export const TODOS_GROUP: Group = {
         {
           covers: ["B1"],
           reachability: "degenerate",
-          why: "An agent's own `answer_question` and a goal-bridge propagation pass no provenance, since neither has a human surface behind it. The clause is then the empty string, which has no bytes to show.",
+          why: "An agent's own `todos answer` and a goal-bridge propagation pass no provenance, since neither has a human surface behind it. The clause is then the empty string, which has no bytes to show.",
           exactReturn: formatProvenanceClause(undefined),
         },
       ],
@@ -764,7 +764,7 @@ export const TODOS_GROUP: Group = {
       what: "A blocker closed by the agent that owned it.",
       senders: ["server/engine/todos.ts"],
       recipient: "the blocked agent",
-      trigger: "`resolve_blocker`",
+      trigger: "`todos resolve`",
       branches: [
         {
           id: "B1",
@@ -805,7 +805,7 @@ export const TODOS_GROUP: Group = {
       what: "A worker reporting its assignment done.",
       senders: ["server/engine/todos.ts"],
       recipient: "the assigning agent",
-      trigger: "`finish_assignment`",
+      trigger: "`todos finish`",
       branches: [
         {
           id: "B1",

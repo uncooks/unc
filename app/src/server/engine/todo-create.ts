@@ -693,12 +693,14 @@ export async function mcpAssign(
   input: { agent_id: string; content: string; parent_id?: number },
 ): Promise<{ id: number; todoId: string; queued?: boolean }> {
   if (session.role !== "coordinator") {
-    throw new McpToolError("workers assign is coordinator-only");
+    throw new McpToolError("todos assign is coordinator-only");
   }
   const target = await resolveAgentTarget(db, session, input.agent_id, true);
   const targetAgentId = target.id;
   if (targetAgentId === session.agentId) {
-    throw new McpToolError("cannot assign to yourself; use create_todo to track your own work");
+    throw new McpToolError(
+      "cannot assign to yourself; use `todos create --content TEXT` to track your own work",
+    );
   }
   await assertUnderCompactionCap(db, {
     projectId: session.projectId,
@@ -1658,7 +1660,9 @@ export async function mcpRaiseBlocker(
   input: { content: string },
 ): Promise<{ id: number; todoId: string; queued?: boolean }> {
   if (session.role === "coordinator") {
-    throw new McpToolError("coordinator cannot raise_blocker; use ask_user or workers assign");
+    throw new McpToolError(
+      "coordinator cannot raise a blocker; use ask_user or `todos assign AGENT --content TEXT`",
+    );
   }
   const coordinator = await getCoordinatorAgentForTask(db, session.taskId);
   if (!coordinator) {

@@ -801,32 +801,39 @@ describe("RuntimeOperationFailed signal", () => {
           },
         },
       ]);
-      const cleanupId = crypto.randomUUID();
-      await send({
-        ...execution,
-        failureId: cleanupId,
-        operation: "clean_worktree",
-        scope: {
-          kind: "cleanup",
-          agentId: String(agentId),
-          executionGeneration: 7,
-          commandId: "cleanup",
-        },
-      });
-      expect(await report()).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            taskId,
-            agentId,
-            dedupeKey: `runtime-failure:${runtimeId}:${cleanupId}`,
-            payload: {
-              type: "SystemExternalFailed",
-              operation: "clean_worktree",
-              reason: publicFailureReason("git_command_failed"),
-            },
-          }),
-        ]),
-      );
+      for (const [cause, reason] of [
+        ["git_command_failed", "git_command_failed"],
+        ["timeout", "timeout"],
+        ["unknown", "cleanup_command_failed"],
+      ] as const) {
+        const cleanupId = crypto.randomUUID();
+        await send({
+          ...execution,
+          failureId: cleanupId,
+          operation: "clean_worktree",
+          cause,
+          scope: {
+            kind: "cleanup",
+            agentId: String(agentId),
+            executionGeneration: 7,
+            commandId: "cleanup",
+          },
+        });
+        expect(await report()).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              taskId,
+              agentId,
+              dedupeKey: `runtime-failure:${runtimeId}:${cleanupId}`,
+              payload: {
+                type: "SystemExternalFailed",
+                operation: "clean_worktree",
+                reason: publicFailureReason(reason),
+              },
+            }),
+          ]),
+        );
+      }
       const snapshotUpload = {
         ...execution,
         failureId: `snapshot:${crypto.randomUUID()}:upload`,
@@ -852,7 +859,7 @@ describe("RuntimeOperationFailed signal", () => {
           }),
         ]),
       );
-      expect(reports).toHaveLength(3);
+      expect(reports).toHaveLength(5);
     } finally {
       await destroyTestDatabase(pglite);
     }

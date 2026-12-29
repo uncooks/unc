@@ -231,11 +231,11 @@ export function formatWireframeCommentsMessage(input: {
 // ---------------------------------------------------------------------------
 
 export function formatAssignmentLine(agentWire: string, content: string, seq: number): string {
-  return `[assignment #${String(seq)}] from ${agentWire}: ${content} (use finish_assignment)`;
+  return `[assignment #${String(seq)}] from ${agentWire}: ${content} (use \`todos finish ${String(seq)} --content TEXT\`)`;
 }
 
 export function formatQuestionLine(agentWire: string, content: string, seq: number): string {
-  return `[question #${String(seq)}] from ${agentWire}: ${content} (use answer_question)`;
+  return `[question #${String(seq)}] from ${agentWire}: ${content} (use \`todos answer ${String(seq)} --content TEXT\`)`;
 }
 
 // ---------------------------------------------------------------------------
@@ -250,7 +250,7 @@ export function formatParentQuestionLine(input: {
   /** `ask_child(return_to_planning)`: the same call returned this task to planning. */
   returnedToPlanning?: boolean;
 }): string {
-  const line = `[question #${String(input.seq)}] from parent task (${input.parentRef}) coordinator: ${input.content} (use answer_question)`;
+  const line = `[question #${String(input.seq)}] from parent task (${input.parentRef}) coordinator: ${input.content} (use \`todos answer ${String(input.seq)} --content TEXT\`)`;
   return input.returnedToPlanning
     ? `${line}\nYour parent task also returned this task to planning: answer this question, then submit a replacement Plan that reflects it.`
     : line;
@@ -338,7 +338,7 @@ export function formatValidationQuestionLine(
 }
 
 export function formatBlockerLine(agentWire: string, content: string, seq: number): string {
-  return `[blocker #${String(seq)}] from ${agentWire}: ${content} (use resolve_blocker)`;
+  return `[blocker #${String(seq)}] from ${agentWire}: ${content} (use \`todos resolve ${String(seq)} --content TEXT\`)`;
 }
 
 // ---------------------------------------------------------------------------
@@ -453,7 +453,7 @@ export function formatCascadeReadyLine(
   commitSha: string | undefined,
   parentSeq: number,
 ): string {
-  return `[assignment #${String(childSeq)} finished] by ${agentWire}${formatBlockerReference(parentSeq)}: ${outcome}${formatCommitClause(commitSha)} (use resolve_blocker on blocker #${String(parentSeq)})`;
+  return `[assignment #${String(childSeq)} finished] by ${agentWire}${formatBlockerReference(parentSeq)}: ${outcome}${formatCommitClause(commitSha)} (use \`todos resolve ${String(parentSeq)} --content TEXT\`)`;
 }
 
 export function formatChannelAttachmentReply(input: {

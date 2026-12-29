@@ -130,7 +130,7 @@ function goalResultReviewInstruction(hint: GoalReviewIntegrationHint | null): st
 export type ChildReviewNoticeInput = GoalChildNoticeData &
   (
     | { reason: "review"; reviewHint: GoalReviewIntegrationHint | null }
-    | { reason: "escalation"; questionRef: string }
+    | { reason: "escalation"; questionRef: string; questionSeq: number }
   );
 
 /** Status-only parent notification: never includes child content or review evidence. */
@@ -213,7 +213,7 @@ export function formatGoalChildStatusNotice(data: ChildReviewNoticeInput): strin
         ...formatReviewLines(data.reviewHint),
       ])
     : formatGoalNotice(
-        `A goal child escalated a question. Read ${data.questionRef} and use answer_question to unblock it.`,
+        `A goal child escalated a question. Read ${data.questionRef} and use \`todos answer ${String(data.questionSeq)} --content TEXT\` to unblock it.`,
         [formatChildLine(data)],
       );
 }
@@ -458,7 +458,7 @@ export function formatReverificationAssignment(
           ),
         ]),
     "Perform broader checks according to the criteria and file them with report_finding.",
-    "End your turn with complete_validation. Use raise_blocker if blocked.",
+    "End your turn with complete_validation. Use `todos raise --content TEXT` if blocked.",
   ].join("\n");
 }
 
@@ -494,7 +494,7 @@ export function formatColleagueJoinedNotice(input: ColleagueJoinedNoticeInput): 
   if (input.goalValidator) {
     return `${input.userWire} added validator ${who} to this goal. Its role \`${input.roleSlug}\` is now eligible in \`request_validation\` for child reviews.`;
   }
-  return `${input.userWire} added ${who} to this task. Start delegating work that fits its role. It is idle until it gets work. Use \`workers assign ${input.agentWire}\` or \`workers ask ${input.agentWire}\` when the work fits its role.`;
+  return `${input.userWire} added ${who} to this task. Start delegating work that fits its role. It is idle until it gets work. Use \`todos assign ${input.agentWire} --content TEXT\` or \`todos ask ${input.agentWire} --content TEXT\` when the work fits its role.`;
 }
 
 export interface UserMentionNoticeInput {
@@ -586,7 +586,7 @@ export function formatCollabChildReviewNotice(data: ChildReviewNoticeInput): str
         [formatChildLine(data), ...formatReviewLines(data.reviewHint)],
       )
     : formatGoalNotice(
-        `A child escalated a question. Read ${data.questionRef} and use answer_question to unblock it.`,
+        `A child escalated a question. Read ${data.questionRef} and use \`todos answer ${String(data.questionSeq)} --content TEXT\` to unblock it.`,
         [formatChildLine(data)],
       );
 }

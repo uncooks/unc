@@ -305,9 +305,9 @@ fn leader_exited(child: &mut Child, group: &mut ProcessGroup) -> io::Result<bool
     #[cfg(target_os = "linux")]
     {
         match unreaped_exit(child.id())? {
-            Some(true) => Ok(true),
-            Some(false) => Ok(false),
-            None => {
+            UnreapedExit::Exited { .. } => Ok(true),
+            UnreapedExit::Running => Ok(false),
+            UnreapedExit::NotWaitable => {
                 group.0 = None;
                 Ok(true)
             }
@@ -323,53 +323,78 @@ fn leader_exited(child: &mut Child, group: &mut ProcessGroup) -> io::Result<bool
     }
 }
 
-/// `Some(exited)` from a non-reaping `waitid`; `None` once the pid is no
-/// longer a waitable child.
+/// What a non-reaping `waitid` says about a child.
 #[cfg(target_os = "linux")]
-fn unreaped_exit(pid: u32) -> io::Result<Option<bool>> {
+enum UnreapedExit {
+    Running,
+    Exited {
+        success: bool,
+    },
+    /// The pid is no longer a waitable child.
+    NotWaitable,
+}
+
+#[cfg(target_os = "linux")]
+fn unreaped_exit(pid: u32) -> io::Result<UnreapedExit> {
     use nix::sys::wait::{waitid, Id, WaitPidFlag, WaitStatus};
     let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT | WaitPidFlag::WNOHANG;
     loop {
         match waitid(Id::Pid(nix::unistd::Pid::from_raw(pid as i32)), flags) {
-            Ok(WaitStatus::StillAlive) => return Ok(Some(false)),
-            Ok(_) => return Ok(Some(true)),
+            Ok(WaitStatus::StillAlive) => return Ok(UnreapedExit::Running),
+            Ok(status) => {
+                return Ok(UnreapedExit::Exited {
+                    success: matches!(status, WaitStatus::Exited(_, 0)),
+                })
+            }
             Err(nix::errno::Errno::EINTR) => continue,
-            Err(nix::errno::Errno::ECHILD) => return Ok(None),
+            Err(nix::errno::Errno::ECHILD) => return Ok(UnreapedExit::NotWaitable),
             Err(error) => return Err(error.into()),
         }
     }
 }
 
+/// How a process-group leader exited.
+pub(crate) enum ExitedLeader {
+    /// Not reaped yet, so its PGID cannot name another group (Linux).
+    Unreaped {
+        success: bool,
+    },
+    Reaped(ExitStatus),
+}
+
 /// Async leader-exit observation. Created before spawn so no SIGCHLD is missed.
-struct LeaderExit {
+pub(crate) struct LeaderExit {
     #[cfg(target_os = "linux")]
     signal: tokio::signal::unix::Signal,
 }
 impl LeaderExit {
-    fn new() -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
         Ok(Self {
             #[cfg(target_os = "linux")]
             signal: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?,
         })
     }
-    /// `None` when the leader exited and is still unreaped (Linux), else its
-    /// reaped status.
-    async fn wait(&mut self, child: &mut tokio::process::Child) -> io::Result<Option<ExitStatus>> {
+    pub(crate) async fn wait(
+        &mut self,
+        child: &mut tokio::process::Child,
+    ) -> io::Result<ExitedLeader> {
         #[cfg(target_os = "linux")]
         if let Some(pid) = child.id() {
             loop {
                 match unreaped_exit(pid)? {
-                    Some(true) => return Ok(None),
-                    Some(false) => {
+                    UnreapedExit::Exited { success } => {
+                        return Ok(ExitedLeader::Unreaped { success })
+                    }
+                    UnreapedExit::Running => {
                         if self.signal.recv().await.is_none() {
                             break;
                         }
                     }
-                    None => break,
+                    UnreapedExit::NotWaitable => break,
                 }
             }
         }
-        child.wait().await.map(Some)
+        child.wait().await.map(ExitedLeader::Reaped)
     }
 }
 
@@ -641,7 +666,8 @@ pub async fn run_with_deadline_async(
         }
     };
     let reaped = match exit {
-        Ok(reaped) => reaped,
+        Ok(ExitedLeader::Reaped(status)) => Some(status),
+        Ok(ExitedLeader::Unreaped { .. }) => None,
         Err(error) => {
             if let Some(pid) = group.0.take() {
                 kill_group(pid);

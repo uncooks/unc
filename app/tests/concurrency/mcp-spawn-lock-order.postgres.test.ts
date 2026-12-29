@@ -33,6 +33,7 @@ import {
 } from "@/server/mcp/register-tools";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
 import { registerCoordinatorTools } from "@/server/mcp/tools/coordinator";
+import { registerTodoTools } from "@/server/mcp/tools/todos";
 import { registerGoalieTools } from "@/server/mcp/tools/goalie";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { completeForkContext, resolveForkContext } from "@/server/runtime/fork-context-waiter";
@@ -294,6 +295,19 @@ describePostgres("MCP mutation fence and spawn lock order", () => {
     return handlers;
   }
 
+  function todoHandlers(session: ResolvedMcpSession): Map<string, Handler> {
+    const { server, handlers } = captureServer();
+    registerTodoTools(
+      server,
+      actor.db,
+      session,
+      passthroughRunTool,
+      fencedRunner(actor.db, session),
+      fencedPhasedRunner(actor.db, session),
+    );
+    return handlers;
+  }
+
   function handler(handlers: Map<string, Handler>, name: string): Handler {
     const found = handlers.get(name);
     if (!found) throw new Error(`${name} was not registered`);
@@ -534,7 +548,7 @@ describePostgres("MCP mutation fence and spawn lock order", () => {
 
   it("commits a fenced assign to a dead worker without touching the runtime row", async () => {
     const f = await fixture();
-    const assign = handler(coordinatorHandlers(f.session), "assign");
+    const assign = handler(todoHandlers(f.session), "assign");
 
     await holder.query("BEGIN");
     await holder.query("SELECT id FROM runtimes WHERE id = $1 FOR SHARE", [f.runtimeId]);
@@ -574,7 +588,7 @@ describePostgres("MCP mutation fence and spawn lock order", () => {
   it("commits a fenced assign on a collab task and revives the dead worker after commit", async () => {
     const f = await fixture();
     await updateTaskPolicy(seed.db, f.s.taskId, { kind: "collab" });
-    const assign = handler(coordinatorHandlers(f.session), "assign");
+    const assign = handler(todoHandlers(f.session), "assign");
 
     await holder.query("BEGIN");
     await holder.query("SELECT id FROM runtimes WHERE id = $1 FOR SHARE", [f.runtimeId]);
@@ -628,7 +642,7 @@ describePostgres("MCP mutation fence and spawn lock order", () => {
       .update(runtimes)
       .set({ status: "disconnected" })
       .where(eq(runtimes.id, f.runtimeId));
-    const assign = handler(coordinatorHandlers(f.session), "assign");
+    const assign = handler(todoHandlers(f.session), "assign");
     const repairKey = `conversation_revive:${String(f.worker.id)}:0`;
     const ownerWhere = "task_id = $1 AND effect_kind = 'db_repair' AND payload->>'repairKey' = $2";
 

@@ -3010,7 +3010,7 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
             Accept: "application/json, text/event-stream",
             Authorization: `Bearer ${token}`,
             "mcp-protocol-version": "2024-11-05",
-            ...(name === "assign" || name === "ask_agent" ? { "x-unc-client": "workers" } : {}),
+            ...(name === "assign" || name === "ask_agent" ? { "x-unc-client": "todos" } : {}),
           },
           body: JSON.stringify({
             jsonrpc: "2.0",

@@ -92,8 +92,8 @@ async function callTool(
         "mcp-protocol-version": "2024-11-05",
         ...(asMem
           ? { "x-unc-client": "mem" }
-          : toolName === "assign"
-            ? { "x-unc-client": "workers" }
+          : ["assign", "create_todo", "get_todo", "list_todos"].includes(toolName)
+            ? { "x-unc-client": "todos" }
             : {}),
       },
       body: JSON.stringify({
@@ -1281,20 +1281,11 @@ describe("MCP presentation foundation", () => {
       expect(getText(unknownTool)).toBe(
         "error: invalid arguments for not_an_unc_tool\ntool: Tool not_an_unc_tool not found",
       );
-      const machine = await callTool(
-        token,
-        "create_todo",
-        { content: "CLI keeps its wire format" },
-        true,
-      );
-      expect(getText(machine)).toBe(
-        JSON.stringify({
-          id: 1,
-          warning:
-            "Warning: no approved plan yet. Submit your plan with submit_plan and wait for approval before tracking execution todos.",
-        }),
-      );
-      const machineInvalid = await callTool(token, "create_todo", {}, true);
+      const machine = await callTool(token, "list_memory_projects", {}, true);
+      expect(JSON.parse(getText(machine))).toEqual({
+        projects: [{ slug: s.projectSlug, host: true, memory: "on" }],
+      });
+      const machineInvalid = await callTool(token, "get_memory", {}, true);
       expect(machineInvalid.result?.isError).toBe(true);
       expect(getText(machineInvalid)).toContain("Input validation error");
       const eventsWritten = await db.select().from(events).where(eq(events.taskId, s.taskId));
@@ -1303,7 +1294,7 @@ describe("MCP presentation foundation", () => {
           (event) =>
             event.eventType === "McpToolCall" &&
             event.payload.type === "McpToolCall" &&
-            event.payload.tool === "create_todo",
+            event.payload.tool === "list_memory_projects",
         ),
       ).toHaveLength(1);
     } finally {

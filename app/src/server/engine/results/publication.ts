@@ -1,3 +1,4 @@
+import { withDbRetry } from "@/server/db/retry";
 import { landingHoldForE2e } from "./publication-e2e-hold";
 import { resultCheckoutBinding } from "./publication-intent";
 import { continuePinnedPublication, upsertRequestArtifact } from "../push";
@@ -2162,7 +2163,7 @@ export async function retryResultPublication(
     replayed: boolean;
   } & ({ status: "queued"; reason: null } | { status: "blocked"; reason: string })
 > {
-  const outcome = await db.transaction(async (tx) => {
+  const attempt = async (tx: Tx) => {
     if (input.actorUserId)
       await lockProjectRow(tx, input.projectId, "no key update", { nonWaiting: true });
     const card = await lockTaskCardMutation(tx, {
@@ -2329,6 +2330,10 @@ export async function retryResultPublication(
       },
     );
     return commit.value;
+  };
+  // The project row is taken without waiting, so a passing writer refuses an attempt.
+  const outcome = await withDbRetry(() => db.transaction(attempt), {
+    extraRetryableCodes: new Set(["55P03"]),
   });
   if (outcome.changed && !input.actorUserId) {
     await publishCommittedTaskMutationWithoutPreImage(db, {

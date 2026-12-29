@@ -93,8 +93,6 @@ import { McpToolError } from "@/server/engine/mcp-tool-error";
 
 import { appendTaskEvent } from "@/server/engine/events";
 
-import { mcpAssign } from "@/server/engine/todo-create";
-
 import { registerAskUserTool } from "@/server/mcp/tools/ask-user";
 
 import { mcpAddWorker, mcpForkAgent, mcpStopAgent, mcpSubmitPlan } from "@/server/engine/plan";
@@ -706,7 +704,7 @@ export function registerCoordinatorTools(
       "list_agents",
       {
         description:
-          "List all agents on this task by wire name with their states, context percentage, completed compaction count and role description. Prefer workers with fewer compactions and context headroom. A stopped worker takes work again through workers assign, workers ask, or as a workers fork source. workers add always creates new instances.",
+          "List all agents on this task by wire name with their states, context percentage, completed compaction count and role description. Prefer workers with fewer compactions and context headroom. A stopped worker takes work again through todos assign, todos ask, or as a workers fork source. workers add always creates new instances.",
         inputSchema: {},
       },
       async () =>
@@ -1485,36 +1483,6 @@ export function registerCoordinatorTools(
       ),
   );
 
-  if (workersClient) {
-    server.registerTool(
-      "assign",
-      {
-        description:
-          "Creates an assignment todo on a worker. You need to be idle to receive their response.",
-        inputSchema: {
-          agent_id: z.string().min(1).describe("Worker agent id"),
-          content: z.string().min(1).max(32768).describe("What they should do"),
-          parent_id: z
-            .number()
-            .int()
-            .positive()
-            .optional()
-            .describe("Optional: id of an open blocker you hold"),
-        },
-      },
-      async (input: { agent_id: string; content: string; parent_id?: number }, extra) =>
-        runMutationTool(
-          "assign",
-          input,
-          async (db) => {
-            const { id, queued } = await mcpAssign(db, session, input);
-            return { id, ...(queued !== undefined ? { queued } : {}) };
-          },
-          { invocationId: mcpToolCommandId(session, "assign", extra.requestId) },
-        ),
-    );
-  }
-
   registerAskUserTool(server, session, runMutationTool);
 
   // A Manager task never takes colleagues, so its coordinator cannot spawn any.
@@ -1523,7 +1491,7 @@ export function registerCoordinatorTools(
       "fork_agent",
       {
         description:
-          "Fan an idle or eligible stopped worker into N parallel copies that resume its CLI session (reusing prompt cache). A stopped source is woken to capture its resumable session, even without source_assignment, and stays idle after capture. Each fork gets its own branch and assignment. Entries report spawned, waiting, or failed. Waiting commits the fork and assignment for automatic slot admission; its message explains capacity or a limit too small for the fork. Do not recreate waiting forks. Use `--source-file` or `--source-content` with `workers fork` to give the source a slice after the forks copy its session. A separate `workers assign` can race session capture.",
+          "Fan an idle or eligible stopped worker into N parallel copies that resume its CLI session (reusing prompt cache). A stopped source is woken to capture its resumable session, even without source_assignment, and stays idle after capture. Each fork gets its own branch and assignment. Entries report spawned, waiting, or failed. Waiting commits the fork and assignment for automatic slot admission; its message explains capacity or a limit too small for the fork. Do not recreate waiting forks. Use `--source-content TEXT` with `workers fork` to give the source a slice after the forks copy its session; use `--source-file PATH` for a body already in a file. A separate `todos assign` can race session capture.",
         inputSchema: {
           source_agent_id: z
             .string()
@@ -1561,7 +1529,7 @@ export function registerCoordinatorTools(
       "add_worker",
       {
         description:
-          "Add N new workers of an existing worker's role, each with a CLEAN context (new session, no inherited conversation), its own branch and assignment. Never reuses or revives stopped agents; use workers assign, workers ask, or workers fork with a stopped source to recover one. agent_id names any worker on this task, user-added ones included; the coordinator and validators are refused. Use this for self-contained work that does not need an existing agent's context; workers fork inherits the source conversation. The named worker and other instances keep running. A spawned entry commits the row, assignment and durable spawn owner, dispatched after commit and retried by the sweeper if needed. A failed entry commits nothing for that worker; error says why.",
+          "Add N new workers of an existing worker's role, each with a CLEAN context (new session, no inherited conversation), its own branch and assignment. Never reuses or revives stopped agents; use todos assign, todos ask, or workers fork with a stopped source to recover one. agent_id names any worker on this task, user-added ones included; the coordinator and validators are refused. Use this for self-contained work that does not need an existing agent's context; workers fork inherits the source conversation. The named worker and other instances keep running. A spawned entry commits the row, assignment and durable spawn owner, dispatched after commit and retried by the sweeper if needed. A failed entry commits nothing for that worker; error says why.",
         inputSchema: {
           agent_id: z
             .string()

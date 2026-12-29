@@ -242,7 +242,7 @@ async function seedMirroredQuestion(
   db: TestDb,
   goal: ScaffoldResult,
   child: ScaffoldResult,
-): Promise<{ questionTodoId: string; mirrorRef: string }> {
+): Promise<{ questionTodoId: string; mirrorRef: string; mirrorSeq: number }> {
   const nextSeq = async (taskId: string) =>
     ((
       await db
@@ -288,6 +288,7 @@ async function seedMirroredQuestion(
   return {
     questionTodoId,
     mirrorRef: formatTodoRef(goal.projectSlug, goal.taskNumber, mirrorSeq),
+    mirrorSeq,
   };
 }
 
@@ -2430,7 +2431,11 @@ describe("goal-bridge", () => {
         ).resolves.toBe("not_applicable");
         expect(await pending()).toEqual([]);
 
-        const { questionTodoId, mirrorRef } = await seedMirroredQuestion(db, goal, child);
+        const { questionTodoId, mirrorRef, mirrorSeq } = await seedMirroredQuestion(
+          db,
+          goal,
+          child,
+        );
         await notifyGoalieOfChild(db, {
           goalTaskId: goal.taskId,
           childTaskId: child.taskId,
@@ -2440,7 +2445,7 @@ describe("goal-bridge", () => {
         const [notice] = await pending();
         expect(notice?.payload).toMatch(
           new RegExp(
-            `^A goal child escalated a question\\. Read ${mirrorRef} and use answer_question to unblock it\\.\\nchild: ${formatTaskRef(goal.projectSlug, child.taskNumber)} \\(`,
+            `^A goal child escalated a question\\. Read ${mirrorRef} and use \`todos answer ${mirrorSeq} --content TEXT\` to unblock it\\.\\nchild: ${formatTaskRef(goal.projectSlug, child.taskNumber)} \\(`,
           ),
         );
       } finally {
@@ -2711,7 +2716,7 @@ describe("goal-bridge", () => {
             .where(eq(pendingAgentInputs.targetAgentId, goal.coordinator.id));
           expect(pending).toHaveLength(1);
           expect(pending[0]?.payload).toContain(
-            `Read ${formatTodoRef(goal.projectSlug, goal.taskNumber, goalTodo?.seq ?? 0)} and use answer_question`,
+            `Read ${formatTodoRef(goal.projectSlug, goal.taskNumber, goalTodo?.seq ?? 0)} and use \`todos answer ${goalTodo?.seq} --content TEXT\``,
           );
 
           // Human web-push suppressed — the goalie is the sole active responder.
@@ -3736,7 +3741,7 @@ describe("collab linked child content transport", () => {
         .where(eq(pendingAgentInputs.taskId, parent.taskId));
       expect(upward?.notificationId).toMatch(new RegExp(`^child-admission:${admission.id}:`));
       expect(upward?.payload).toContain(
-        `A child escalated a question. Read ${formatTodoRef(parent.projectSlug, parent.taskNumber, mirror.seq)} and use answer_question to unblock it.\nchild: ${formatTaskRef(child.projectSlug, child.taskNumber)} (`,
+        `A child escalated a question. Read ${formatTodoRef(parent.projectSlug, parent.taskNumber, mirror.seq)} and use \`todos answer ${mirror.seq} --content TEXT\` to unblock it.\nchild: ${formatTaskRef(child.projectSlug, child.taskNumber)} (`,
       );
       const transcript = await db.select().from(events).where(eq(events.taskId, parent.taskId));
       expect(

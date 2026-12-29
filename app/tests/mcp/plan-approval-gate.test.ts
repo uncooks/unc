@@ -58,9 +58,11 @@ async function callTool(
         Accept: "application/json, text/event-stream",
         Authorization: `Bearer ${token}`,
         "mcp-protocol-version": "2024-11-05",
-        ...(["assign", "stop_agent", "ask_agent"].includes(toolName)
+        ...(toolName === "stop_agent"
           ? { "x-unc-client": "workers" }
-          : {}),
+          : ["assign", "ask_agent", "create_todo", "finish_assignment"].includes(toolName)
+            ? { "x-unc-client": "todos" }
+            : {}),
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -436,7 +438,7 @@ describe("plan-approval MCP gate", () => {
       expect(isErrorResponse(body)).toBe(true);
       const text = body.result?.content[0]?.text ?? "";
       expect(text).toMatch(/plan must be approved/i);
-      expect(body.result?._meta?.["unc/refusal"]).toBeUndefined();
+      expect(body.result?._meta?.["unc/refusal"]).toBe(true);
     } finally {
       await destroyTestDatabase(pglite);
     }

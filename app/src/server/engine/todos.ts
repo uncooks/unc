@@ -488,17 +488,17 @@ export async function mcpCompleteTodo(
   if (t.completed) throw new McpToolError("todo already completed");
   if (t.kind === "assignment") {
     throw new McpToolError(
-      "this is an assignment — call finish_assignment with full description of your changes in outcome, don't print it to TTY",
+      `this is an assignment — use \`todos finish ${String(t.seq)} --content TEXT\` with the full outcome, don't print it to TTY`,
     );
   }
   if (t.kind === "question") {
     throw new McpToolError(
-      "this is a question — call answer_question with full answer, don't print it to TTY",
+      `this is a question — use \`todos answer ${String(t.seq)} --content TEXT\` with the full answer, don't print it to TTY`,
     );
   }
   if (t.kind === "blocker") {
     throw new McpToolError(
-      "this is a blocker — call resolve_blocker with full resolution, don't print it to TTY",
+      `this is a blocker — use \`todos resolve ${String(t.seq)} --content TEXT\` with the full resolution, don't print it to TTY`,
     );
   }
 
@@ -1233,7 +1233,7 @@ export async function answerQuestionCore(
   const t = opts.advisoryQuestion ?? (await readQuestionWithGoal(db, opts.todoId));
   if (t?.taskId !== opts.taskId || t.id !== opts.todoId) throw new McpToolError("todo not found");
   if (t.kind !== "question") {
-    throw new McpToolError("answer_question is only valid for kind=question todos");
+    throw new McpToolError("`todos answer` is only valid for questions");
   }
   if (t.completed && !opts.browserAction?.replay) {
     if (opts.browserAction !== undefined)
@@ -2165,7 +2165,7 @@ export async function mcpResolveBlocker(
   const t = rows[0];
   if (!t) throw new McpToolError("todo not found");
   if (t.kind !== "blocker") {
-    throw new McpToolError("resolve_blocker is only valid for kind=blocker todos");
+    throw new McpToolError("`todos resolve` is only valid for blockers");
   }
   if (t.completed) throw new McpToolError("todo already completed");
 
@@ -2303,7 +2303,7 @@ export async function mcpFinishAssignment(
   const t = rows[0];
   if (!t) throw new McpToolError("todo not found");
   if (t.kind !== "assignment") {
-    throw new McpToolError("finish_assignment is only valid for kind=assignment todos");
+    throw new McpToolError("`todos finish` is only valid for assignments");
   }
   if (t.completed) throw new McpToolError("todo already completed");
   if (t.targetAgentId !== session.agentId) {
@@ -2346,14 +2346,10 @@ export async function mcpFinishAssignment(
   );
   if (claimed.length === 0) throw new McpToolError("todo already completed");
 
-  // Cascade: if parent is a blocker todo, notify the parent's target to resolve_blocker.
-  //
-  // Only while the parent is still OPEN. A blocker whose raiser was retired is
-  // cancelled with it (`engine/agent-retire.ts`), and `mcpResolveBlocker` rejects
-  // an already-completed todo — so cascading here would hand the coordinator an
-  // instruction ("call resolve_blocker(#X)") that can only throw. A finished
-  // child of a dead blocker falls through to the ordinary forward-outcome path
-  // below, which is exactly what the assigner needs.
+  // Cascade only to an open parent blocker. The coordinator receives
+  // `todos resolve X --content TEXT`, where X is the parent blocker's todo number.
+  // If the blocker is closed, including when its raiser retires, forward the
+  // assignment outcome to the assigner instead.
   if (t.parentTodoId !== null) {
     const parentRows = await db.select().from(todos).where(eq(todos.id, t.parentTodoId)).limit(1);
     const parent = parentRows[0];
