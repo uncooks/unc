@@ -19,16 +19,39 @@ export const DEFAULT_DECISION_GROUP_POLICY: DecisionGroupPolicy = {
   maxBytes: 1_000_000,
 };
 
-export async function runMailboxJobPass(taskId: string, db: AppDb): Promise<void> {
+export async function runMailboxJobPass(
+  taskId: string,
+  db: AppDb,
+  { limit = 1 }: { limit?: number } = {},
+): Promise<void> {
   const job = createIntegrationMailboxJob(db);
-  const [entry] = await job.claim(db, { limit: 1 });
-  if (!entry) return;
-  if (entry.taskId !== taskId) throw new Error("unexpected mailbox head in fixture");
-  let failure: Error | undefined;
-  await executeDueWorkItem(job, entry, (error) => {
-    failure = error;
-  });
-  if (failure) throw failure;
+  const claims = await job.claim(db, { limit });
+  const entry = claims.find((claim) => claim.taskId === taskId);
+  try {
+    if (!entry) {
+      if (claims.length === limit)
+        throw new Error("fixture's mailbox head is outside the claim batch");
+      return;
+    }
+    let failure: Error | undefined;
+    await executeDueWorkItem(job, entry, (error) => {
+      failure = error;
+    });
+    if (failure) throw failure;
+  } finally {
+    // Shared fixtures can leave unrelated eligible tasks. Return those leases via
+    // the job's late-release path without running any of their inputs.
+    const releases = claims
+      .filter((claim) => claim !== entry)
+      .flatMap((claim) => {
+        if (!job.release) throw new Error("mailbox job needs a late-release handler");
+        return job.release(claim);
+      });
+    if (releases.length)
+      await db.transaction(async (tx) => {
+        for (const release of releases) await release(tx);
+      });
+  }
 }
 
 /** Seed the activation checkpoint consumed by the ordinary delivery job. */

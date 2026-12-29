@@ -1172,7 +1172,7 @@ describePostgres("core DM decision protocol", () => {
         runtimeInputs.length = 0;
         const agent = await f.startTask(reservedId);
         await seed.db.transaction((tx) => armTaskInputMailbox(tx, reservedId));
-        await runMailboxJobPass(reservedId, seed.db);
+        await runMailboxJobPass(reservedId, seed.db, { limit: 64 });
         const pending = await seed.db
           .select()
           .from(pendingAgentInputs)
@@ -1277,7 +1277,7 @@ describePostgres("core DM decision protocol", () => {
         expect(runtimeInputs.join("\n")).toContain("get your assignment");
         if (timing === "after ambiguous send") await deleteLeader();
         await seed.db.transaction((tx) => armTaskInputMailbox(tx, taskId));
-        await runMailboxJobPass(taskId, seed.db);
+        await runMailboxJobPass(taskId, seed.db, { limit: 64 });
         await left.end();
         left = await env.session("dm-initial-ack-restarted");
         f.restartIngress();
@@ -1384,7 +1384,7 @@ describePostgres("core DM decision protocol", () => {
       if (mode === "pending edit") {
         agent = await f.startTask(taskId);
         await seed.db.transaction((tx) => armTaskInputMailbox(tx, taskId));
-        await runMailboxJobPass(taskId, seed.db);
+        await runMailboxJobPass(taskId, seed.db, { limit: 64 });
       }
       let replacementId = first.id;
       if (mode !== "mailbox delete") {
@@ -1424,7 +1424,7 @@ describePostgres("core DM decision protocol", () => {
       f.restartIngress();
       agent ??= await f.startTask(taskId);
       await seed.db.transaction((tx) => armTaskInputMailbox(tx, taskId));
-      await runMailboxJobPass(taskId, seed.db);
+      await runMailboxJobPass(taskId, seed.db, { limit: 64 });
       const inputs = await seed.db
         .select()
         .from(pendingAgentInputs)
@@ -1519,7 +1519,7 @@ describePostgres("core DM decision protocol", () => {
           // The process never reports: the drained input stays undelivered through the close.
           const agent = await f.startTask(taskId, false);
           await seed.db.transaction((tx) => armTaskInputMailbox(tx, taskId));
-          await runMailboxJobPass(taskId, seed.db);
+          await runMailboxJobPass(taskId, seed.db, { limit: 64 });
           const [state] = await seed.db
             .select()
             .from(taskStates)
@@ -1593,7 +1593,7 @@ describePostgres("core DM decision protocol", () => {
       const { first, second, taskId, root } = await selectedExisting(f);
       const agent = await f.startTask(taskId);
       await seed.db.transaction((tx) => armTaskInputMailbox(tx, taskId));
-      await runMailboxJobPass(taskId, seed.db);
+      await runMailboxJobPass(taskId, seed.db, { limit: 64 });
       await dispatchPendingInputsForAgent(left.db, agent.id);
       const inputs = await seed.db
         .select()
@@ -1632,7 +1632,7 @@ describePostgres("core DM decision protocol", () => {
       const { first, taskId } = await selectedExisting(f);
       const agent = await f.startTask(taskId);
       await seed.db.transaction((tx) => armTaskInputMailbox(tx, taskId));
-      await runMailboxJobPass(taskId, seed.db);
+      await runMailboxJobPass(taskId, seed.db, { limit: 64 });
       await dispatchPendingInputsForAgent(left.db, agent.id);
       const [input] = await seed.db
         .select()
