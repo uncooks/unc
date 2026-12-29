@@ -10,6 +10,7 @@ import {
   lockLiveProjects,
   bindClaim,
   settleResponse,
+  withForgeOwnerCheck,
   RetiredOwner,
 } from "@/server/git/forge-recovery";
 import { randomUUID } from "node:crypto";
@@ -28,6 +29,7 @@ import {
   tasks,
 } from "@/server/db/schema";
 import { mergeabilityEpisode } from "@/server/engine/mergeability-state";
+import { authorizesPrArtifactRepository } from "@/server/engine/pr-artifact-repository";
 import {
   ingestInTransaction,
   providerStatusTerminalInput,
@@ -54,6 +56,7 @@ import {
   ciArtifactSource,
   availableCiReaders,
   ciReaderAuthority,
+  designationDisplaced,
   lockedCiTask,
   lockedCiEvidence,
   pinnedSource,
@@ -347,8 +350,12 @@ export async function recheckRequestAccess(tx: Tx, id: string) {
   await declareTaskEntitySources(tx, r.taskId, ["integration_inbox_deliveries"]);
 }
 
-export async function requestReady(tx: Tx, r: RequestProof) {
-  const [row] = await tx
+export async function requestReady(
+  tx: Tx,
+  r: RequestProof,
+  { lock = true }: { lock?: boolean } = {},
+) {
+  const query = tx
     .select({ id: inbox.id })
     .from(inbox)
     .where(
@@ -359,8 +366,8 @@ export async function requestReady(tx: Tx, r: RequestProof) {
         liveRequestOwnerSql(sql`${inbox}`),
         sql`${inbox.accessTarget}#>>'{frozen,status}'='mergeable'`,
       ),
-    )
-    .for("share");
+    );
+  const [row] = await (lock ? query.for("share") : query);
   return !!row;
 }
 
@@ -454,12 +461,13 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
   if (!claim) return false;
   const r = claim.request;
   const fence = { request: r, deliveryId: id, token: claim.token };
-  const owned = and(
+  const liveLease = and(
     eq(work.id, id),
-    eq(work.status, "pending"),
     eq(work.claimToken, claim.token),
     sql`${work.claimUntil}>clock_timestamp()`,
   );
+  const owned = and(liveLease, eq(work.status, "pending"));
+  const nextPoll = sql`coalesce(${work.dueAt},clock_timestamp()+interval '30 seconds')`;
   let terminalLock = false;
   const guard = async (tx: Tx) => {
     const [live] = await tx.select({ id: work.id }).from(work).where(owned);
@@ -470,8 +478,8 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
   let committed = false;
   let responded = false;
   try {
-    const { owner, row } = await machineTransaction(db, (tx) =>
-      assertRequest(tx, undefined, fence),
+    const { owner, row } = await withForgeOwnerCheck((phase) =>
+      machineTransaction(db, (tx) => assertRequest(tx, undefined, fence, phase)),
     );
     const provider = await pinnedCiProvider(
       db,
@@ -498,24 +506,102 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
       throw new CoverageChangedError();
     const retargeted = status.targetBranch !== r.base;
     const advanced = !retargeted && status.headSha.toLowerCase() !== r.sha;
+    const state = retargeted
+      ? "retargeted"
+      : advanced
+        ? "advanced"
+        : status.state !== "open"
+          ? status.state
+          : status.mergeabilityState === "checking" || status.mergeable === null
+            ? "checking"
+            : status.mergeable
+              ? "mergeable"
+              : "conflict";
     terminalLock = !retargeted && !advanced && status.state !== "open";
+    if (
+      state === "mergeable" &&
+      (await settleResponse(db, async (tx) => {
+        let current;
+        try {
+          current = await assertRequest(tx, owner.pin, fence, "check");
+          // oxlint-disable-next-line unc/no-swallowed-tx-catch -- An ownership refusal is not a SQL error and has no writes to settle.
+        } catch (error) {
+          if (error instanceof CoverageChangedError || error instanceof RetiredOwner) return false;
+          throw error;
+        }
+        const { frozen } = current.row.inbox.accessTarget;
+        if (
+          !frozen ||
+          typeof frozen !== "object" ||
+          Array.isArray(frozen) ||
+          frozen.status !== "mergeable" ||
+          current.owner.displaced
+        )
+          return false;
+        const original = owner.prs.find((a) => a.id === r.artifactId);
+        const checkDisplaced =
+          current.owner.linked && owner.pin.provider === "gitlab" && r.designationId
+            ? sql`NOT ${designationDisplaced(sql`${r.taskId}`, sql`${r.designationId}`, r.sha)}`
+            : undefined;
+        // The delivery and inbox are locked. Check liveness and the artifact's
+        // mergeability together after those locks, in the same statement.
+        const [live] = await tx
+          .select({
+            artifact: {
+              refData: artifacts.refData,
+              prNumber: artifacts.prNumber,
+              prUrl: artifacts.prUrl,
+            },
+          })
+          .from(inbox)
+          .leftJoin(artifacts, r.artifactId === null ? sql`false` : eq(artifacts.id, r.artifactId))
+          .where(
+            and(
+              eq(inbox.id, current.row.inbox.id),
+              liveRequestOwnerSql(sql`${inbox}`),
+              checkDisplaced,
+            ),
+          );
+        if (!live) return false;
+        if (r.artifactId !== null) {
+          const artifact = live.artifact;
+          if (
+            !original ||
+            original.adoptedFromHost ||
+            !artifact ||
+            !authorizesPrArtifactRepository(artifact, pinnedSource(owner.pin)) ||
+            artifact.refData.merge_conflict !== "false" ||
+            mergeabilityEpisode(original.refData)?.observation !==
+              mergeabilityEpisode(artifact.refData)?.observation
+          )
+            return false;
+        }
+        const observedAt = (await dueWorkTime(tx)).toISOString();
+        await tx
+          .update(inbox)
+          .set({
+            accessTarget: sql`jsonb_set(${inbox.accessTarget},'{frozen,observedAt}',${JSON.stringify(observedAt)}::jsonb)`,
+          })
+          .where(eq(inbox.id, current.row.inbox.id));
+        await finishRemoteFence(tx, owner.pin);
+        const [released] = await tx
+          .update(work)
+          .set({ claimToken: null, claimUntil: null, dueAt: nextPoll })
+          .where(liveLease)
+          .returning({ id: work.id });
+        if (!released) throw new CoverageChangedError();
+        return true;
+      }))
+    ) {
+      committed = true;
+      return true;
+    }
     const result = await settleResponse(db, async (tx) => {
       let successor: { id: string; request: RequestProof } | undefined;
       const current = await assertRequest(tx, owner.pin, fence);
       const artifact = current.owner.prs.find((a) => a.id === r.artifactId);
       const now = await dueWorkTime(tx);
       const source = pinnedSource(owner.pin);
-      const state = retargeted
-        ? "retargeted"
-        : advanced
-          ? "advanced"
-          : status.state !== "open"
-            ? status.state
-            : status.mergeabilityState === "checking" || status.mergeable === null
-              ? "checking"
-              : status.mergeable
-                ? "mergeable"
-                : "conflict";
       if (advanced && artifact && !owner.linked) {
         await updateWebhookArtifactInTransaction(
           tx,
@@ -702,18 +788,12 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
         .set({
           claimToken: null,
           claimUntil: null,
-          dueAt: done ? null : sql`coalesce(${work.dueAt},clock_timestamp()+interval '30 seconds')`,
+          dueAt: done ? null : nextPoll,
           ...(done
             ? { status: "settled" as const, settledAt: now, decision: "ignored" as const }
             : {}),
         })
-        .where(
-          and(
-            eq(work.id, id),
-            eq(work.claimToken, claim.token),
-            sql`${work.claimUntil}>clock_timestamp()`,
-          ),
-        )
+        .where(liveLease)
         .returning();
       if (!released) {
         // assertRequest holds this exact token's row through terminal

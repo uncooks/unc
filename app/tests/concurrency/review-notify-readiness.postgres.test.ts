@@ -6,7 +6,7 @@
  */
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import { taskStates } from "@/server/db/schema";
+import { tasks, taskStates } from "@/server/db/schema";
 import { maybeNotifyTaskReview } from "@/server/engine/review-notify";
 import { REVIEW_RELEASE_GRACE_MS } from "@/server/task-state/review-release-grace";
 import type { AppDb } from "@/server/db/client";
@@ -52,11 +52,60 @@ describePostgres("review notification readiness vs Result validation admission",
     await env.destroy();
   });
 
+  it("checks a not-ready scheduled review while its task is held", async () => {
+    const { runReviewNotificationJob } = await import("@/server/engine/review-notify");
+    const f = await seedReadyReviewTask(seeder.db);
+    const token = crypto.randomUUID();
+    const [clock] = await seeder.query<{ at: Date }>("SELECT clock_timestamp() AS at");
+    if (!clock) throw Error("missing database clock");
+    await seeder.db
+      .update(tasks)
+      .set({
+        reviewNotifyClaimToken: token,
+        reviewNotifyClaimUntil: new Date(clock.at.getTime() + 60_000),
+      })
+      .where(eq(tasks.id, f.taskId));
+    await seeder.db
+      .update(taskStates)
+      .set({ phaseChangedAt: clock.at })
+      .where(eq(taskStates.taskId, f.taskId));
+
+    await blocker.query("BEGIN");
+    try {
+      await blocker.query("SELECT id FROM tasks WHERE id=$1 FOR NO KEY UPDATE", [f.taskId]);
+      await notifier.query("SET lock_timeout = '1s'");
+      expect(
+        await runReviewNotificationJob(
+          notifier.db,
+          { id: f.taskId, reviewNotifyClaimToken: token },
+          clock.at,
+          true,
+        ),
+      ).toEqual(new Date(clock.at.getTime() + REVIEW_RELEASE_GRACE_MS));
+      expect(
+        await env.readCommitted("SELECT id FROM user_notifications WHERE task_id=$1", [f.taskId]),
+      ).toEqual([]);
+    } finally {
+      await blocker.query("ROLLBACK");
+      await notifier.query("RESET lock_timeout");
+    }
+  });
+
   it.each([
     ["a round committed under the lock holds the claim", true],
     ["no round lets the waiting claim notify", false],
   ] as const)("%s", async (_name, openRound) => {
     const f = await seedReadyReviewTask(seeder.db);
+    const token = crypto.randomUUID();
+    const [now] = await seeder.query<{ at: Date }>("SELECT clock_timestamp() AS at");
+    if (!now) throw Error("missing database clock");
+    await seeder.db
+      .update(tasks)
+      .set({
+        reviewNotifyClaimToken: token,
+        reviewNotifyClaimUntil: new Date(now.at.getTime() + 60_000),
+      })
+      .where(eq(tasks.id, f.taskId));
 
     await blocker.query("BEGIN");
     let notify: Promise<boolean>;
@@ -71,7 +120,10 @@ describePostgres("review notification readiness vs Result validation admission",
           [crypto.randomUUID(), f.projectId, f.taskId, f.resultId, f.attemptId],
         );
       }
-      notify = maybeNotifyTaskReview(notifier.db, f.taskId, new Date());
+      notify = maybeNotifyTaskReview(notifier.db, f.taskId, now.at, {
+        claimToken: token,
+        machine: true,
+      });
       expect(await env.waitUntilBlocked(notifier, { operation: notify })).toContain(blocker.pid);
     } finally {
       await blocker.query("COMMIT");

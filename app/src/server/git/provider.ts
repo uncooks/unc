@@ -1,7 +1,7 @@
 import { PROVIDER_COMMAND_ACK_SLACK_MS } from "@/server/runtime/command-timeouts";
 import { requestFenceSchema, type RequestFence } from "@/server/integrations/forge/request-schema";
 import { isDeepStrictEqual } from "node:util";
-import { restarting, boundWait } from "@/server/git/forge-recovery";
+import { restarting, boundWait, withForgeOwnerCheck } from "@/server/git/forge-recovery";
 import { withoutSchedulerAdmission } from "@/server/scheduler/admission-context";
 import {
   lockPublicationCoverage,
@@ -1777,8 +1777,9 @@ const remoteDispatchPolicy = defineDispatchPolicy(
         : null;
     return withUnsentDispatchContentionRetry(
       "remote provider dispatch",
-      (send) =>
-        withLockSite("remote provider dispatch", () =>
+      (send) => {
+        let checkingOwner = false;
+        const attempt = (phase: "check" | "reader") =>
           db.transaction(async (tx) => {
             if (restartRead) await boundWait(tx);
             else if (limitWaits) await limitLockWaits(tx);
@@ -1850,8 +1851,10 @@ const remoteDispatchPolicy = defineDispatchPolicy(
                 command.provider !== anchor.provider
               )
                 throw new CoverageChangedError();
-              await assertRequest(tx, anchor, ciRead);
-            } else if (ciRead)
+              checkingOwner = true;
+              await assertRequest(tx, anchor, ciRead, phase);
+            } else if (ciRead) {
+              checkingOwner = true;
               await assertCiRead(
                 tx,
                 anchor,
@@ -1862,7 +1865,10 @@ const remoteDispatchPolicy = defineDispatchPolicy(
                     ? op.pullRequestNumber
                     : undefined,
                 op.type === "readCommitChecks" ? op.expectedPullRequestId : undefined,
+                phase,
               );
+            }
+            checkingOwner = false;
             if (setupActor?.branchEdit)
               await lockBranchTarget(tx, anchor, setupActor.branchEdit.version, true);
             const selection = deletion ? await originalReplySelection(tx, anchor) : null;
@@ -1926,8 +1932,14 @@ const remoteDispatchPolicy = defineDispatchPolicy(
             if (Date.now() >= deadlineAt)
               throw unsentProviderDeadline("Repository operation deadline elapsed");
             if (send) send();
-          }),
-        ),
+          });
+        // Only the pre-send owner proof can request a second transaction.
+        return withLockSite("remote provider dispatch", () =>
+          ciRead && op.type !== "uploadCiArtifacts"
+            ? withForgeOwnerCheck(attempt, () => checkingOwner)
+            : attempt("reader"),
+        );
+      },
       dispatch,
       historicalRead && credentialOp(op) === "provider_read" && !restartRead
         ? "nowait_read"
