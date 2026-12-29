@@ -221,14 +221,14 @@ describe("task-state-effect-retry-exhaustion", () => {
     expect(await readOwner()).toEqual(before);
   });
 
-  it("leaves retry and dispatch evidence unchanged when the contention lease expired", async () => {
+  it("leaves the claim and retry evidence unchanged when the contention lease expired", async () => {
     const id = await seed();
     const claimed = await claim(id);
     await db
       .update(taskEffects)
       .set({
         leaseExpiresAt: new Date(0),
-        resultPublishStage: "create_dispatched",
+        retryLastError: "genuine prior failure",
         retryAttempts: 2,
       })
       .where(eq(taskEffects.id, id));
@@ -237,7 +237,7 @@ describe("task-state-effect-retry-exhaustion", () => {
       state: "leased",
       attempts: 1,
       leaseToken: claimed.leaseToken,
-      resultPublishStage: "create_dispatched",
+      retryLastError: "genuine prior failure",
       retryAttempts: 2,
     });
     expect(

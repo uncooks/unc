@@ -2,8 +2,8 @@ import { refreshChannelStatusSnapshots } from "@/server/integrations/outbound/st
 
 /**
  * Per-task owner settlement: card demand is registered at logical mutation time,
- * and one keyed preparation refreshes channel
- * snapshots after the root body; the root final statement assigns card numbers.
+ * and one keyed preparation refreshes channel snapshots after the root body.
+ * The root final statement assigns card numbers.
  */
 import {
   collectPrecommitPreparation,
