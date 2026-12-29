@@ -1,9 +1,9 @@
 import { AUTO_START_MAX } from "@/server/engine/auto-start-budget";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import {
-  appendAndProjectAgentLifecycle,
   rebuildAgentLifecycleProjection,
   verifyAgentLifecycleProjection,
-} from "@/server/lifecycle/projector";
+} from "../helpers/lifecycle-projection";
 import { maybeNotifyCoordinatorForWorkerSignal } from "@/server/runtime/signals/agent-state";
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import { eq, and } from "drizzle-orm";

@@ -26,7 +26,7 @@ import { openQuickCreate } from "./helpers/sidebar";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 import { gateCommandProcedure } from "./helpers/command-outbox";
 import { createTrpcClient } from "./helpers/trpc-client";
-import { parseUserSignalJson } from "../src/lib/user-event-wire";
+import { parseUserSignalJson } from "../tests/helpers/user-signals";
 import { HISTORICAL_BRANCH_OPEN_DEADLINE_MS } from "../src/lib/historical-branch-open";
 
 /**

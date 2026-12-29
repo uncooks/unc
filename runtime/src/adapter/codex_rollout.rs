@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_json::Value;
 
@@ -42,7 +42,7 @@ pub enum WaitResource {
 #[derive(Debug)]
 pub enum TailerItem {
     Json(Value),
-    ParserDrift { line: String, error: String },
+    ParserDrift { error: String },
 }
 
 /// A rollout line recording a finished history compaction:
@@ -136,10 +136,6 @@ impl CodexRolloutTailer {
         self.compactions
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     pub fn poll(&mut self) -> std::io::Result<Vec<TailerItem>> {
         let mut file = match File::open(&self.path) {
             Ok(file) => file,
@@ -181,7 +177,6 @@ impl CodexRolloutTailer {
                     TailerItem::Json(value)
                 }
                 Err(error) => TailerItem::ParserDrift {
-                    line: String::from_utf8_lossy(line).into_owned(),
                     error: error.to_string(),
                 },
             })
@@ -241,7 +236,7 @@ impl NativeWaitTracker {
         let state = collab_status(status);
         self.children
             .insert(thread_id.to_string(), (state, status.to_string()));
-        if matches!(state, ResourceState::Active | ResourceState::Progressing) {
+        if matches!(state, ResourceState::Active) {
             self.observer.reset_all();
         }
     }
@@ -508,7 +503,7 @@ fn aggregate_states(states: impl IntoIterator<Item = ResourceState>) -> Resource
         ResourceState::Unknown
     } else if states
         .iter()
-        .any(|state| matches!(state, ResourceState::Active | ResourceState::Progressing))
+        .any(|state| matches!(state, ResourceState::Active))
     {
         ResourceState::Active
     } else if states.contains(&ResourceState::Missing) {

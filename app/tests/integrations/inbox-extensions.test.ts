@@ -32,7 +32,7 @@ import { extractUploadIds, resolveUploadRefs } from "@/server/engine/uploads";
 import * as routingEligibility from "@/server/integrations/routing/eligibility";
 import { loopRouter } from "@/server/trpc/routers/loop";
 import { getFileStorage, setFileStorageForTests } from "@/server/storage";
-import { MemoryFileStorage } from "@/server/storage/testing";
+import { MemoryFileStorage } from "../helpers/memory-file-storage";
 import { readUploadText, reclaimStoredFiles } from "../helpers/upload-storage";
 import { prepareConnectionDefault } from "@/server/integrations/routing/metadata-authority";
 import { prepareInboxAdmissionAccount } from "@/server/integrations/routing/admission";

@@ -9,10 +9,9 @@ import { gotoResolved } from "./helpers/nav";
 /**
  * The chat transcript's agent status line, driven by REAL runtime signals.
  *
- * The status line folds `AgentStateChanged` off the `/ws/ui` event stream
- * (`latestAgentStateFromUiEvents` for the state word,
- * `latestWorkingActivityFromUiEvents` for the detail row and the elapsed
- * counter's anchor). When the signal handler stopped writing that UI row —
+ * The state word comes from the agent row. The detail row and the elapsed
+ * counter's anchor fold `AgentStateChanged` off the `/ws/ui` event stream
+ * (`latestWorkingActivityFromUiEvents`). When the signal handler stopped writing that UI row —
  * journaling a lifecycle fact instead, which `/ws/ui` drops by design — the
  * whole block went blank in production and nothing failed: there was no e2e
  * coverage of this surface at any level, and every unit test builds wire events

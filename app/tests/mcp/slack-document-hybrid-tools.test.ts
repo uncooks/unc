@@ -1,3 +1,4 @@
+import { grantDocumentAttachmentAsHuman } from "@/server/engine/document-attachments";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { seedSlackTaskChannel } from "../helpers/slack";
 import { createSlackCoreMention } from "../helpers/slack-core";
@@ -26,7 +27,6 @@ import {
 } from "@/server/engine/document-proposals";
 import {
   confirmProviderDocumentObservation,
-  attachDocumentAsHuman,
   createDocumentAsHuman,
   promoteDocumentAsHuman,
 } from "@/server/engine/documents";
@@ -479,7 +479,7 @@ describe("Slack hybrid document tools", () => {
         },
       );
       expect(promoted.placement).toBe("library");
-      await attachDocumentAsHuman(
+      await grantDocumentAttachmentAsHuman(
         db,
         { projectId: scaffold.projectId, userId: scaffold.userId },
         {

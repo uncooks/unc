@@ -199,9 +199,16 @@ async fn exercise(real: bool, multiline: bool) {
                 .to_string()],
         )
     };
-    let (mut session, mut output) = PtySession::spawn(program, &args, Some(dir.path()), &[])
-        .await
-        .unwrap();
+    let (mut session, mut output) = PtySession::spawn_recorded(
+        program,
+        &args,
+        Some(dir.path()),
+        &[],
+        None,
+        &unc_runtime::sandbox::Restriction::None,
+    )
+    .await
+    .unwrap();
     let mut cleanup = KillOnDrop(session.child.id());
     let mut detector = StateDetector::new(ClaudeAdapter.screen_parser(), Duration::ZERO);
     wait_empty(&mut session, &mut output, &mut detector, real).await;
@@ -254,9 +261,16 @@ async fn exercise(real: bool, multiline: bool) {
         std::fs::remove_file(dir.path().join("accepted.bin")).unwrap();
         std::fs::remove_file(dir.path().join("enters")).unwrap();
     }
-    (session, output) = PtySession::spawn(program, &args, Some(dir.path()), &[])
-        .await
-        .unwrap();
+    (session, output) = PtySession::spawn_recorded(
+        program,
+        &args,
+        Some(dir.path()),
+        &[],
+        None,
+        &unc_runtime::sandbox::Restriction::None,
+    )
+    .await
+    .unwrap();
     cleanup.0 = session.child.id();
     detector = StateDetector::new(ClaudeAdapter.screen_parser(), Duration::ZERO);
     wait_empty(&mut session, &mut output, &mut detector, real).await;
@@ -435,8 +449,11 @@ fn recorded_late_placeholder_is_recognized() {
         .unwrap_or_else(|| {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude_late_composer")
         });
-    let mut detector =
-        StateDetector::with_size(50, 250, ClaudeAdapter.screen_parser(), Duration::ZERO);
+    let mut detector = {
+        let mut detector = StateDetector::new(ClaudeAdapter.screen_parser(), Duration::ZERO);
+        detector.resize(50, 250);
+        detector
+    };
     for i in 0..11 {
         detector.on_bytes(&std::fs::read(dir.join(format!("{i:04}.bin"))).unwrap());
         if (6..10).contains(&i) {
@@ -464,7 +481,7 @@ async fn late_recorded_paste_consumes_once_and_releases_follower() {
     let jsonl = unc_runtime::adapter::claude_jsonl::jsonl_path_for(dir.path(), &sid);
     std::fs::create_dir_all(jsonl.parent().unwrap()).unwrap();
     std::fs::write(&jsonl, "").unwrap();
-    let (session, output) = PtySession::spawn(
+    let (session, output) = PtySession::spawn_recorded(
         "python3",
         &[
             fixture.join("peer.py").display().to_string(),
@@ -473,6 +490,8 @@ async fn late_recorded_paste_consumes_once_and_releases_follower() {
         ],
         Some(dir.path()),
         &[],
+        None,
+        &unc_runtime::sandbox::Restriction::None,
     )
     .await
     .unwrap();
@@ -672,7 +691,7 @@ async fn continue_behind_replayed_banner(
         ResumeAnswer::Immediate => "immediate",
         ResumeAnswer::Delayed => "delayed",
     };
-    let (session, output) = PtySession::spawn(
+    let (session, output) = PtySession::spawn_recorded(
         "/bin/bash",
         &[
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -684,6 +703,8 @@ async fn continue_behind_replayed_banner(
         ],
         Some(dir.path()),
         &[],
+        None,
+        &unc_runtime::sandbox::Restriction::None,
     )
     .await
     .unwrap();

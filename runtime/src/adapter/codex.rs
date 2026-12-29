@@ -40,8 +40,8 @@ use super::error_classify::{
 use super::mcp_readiness::StartupBarrier;
 use super::mock::SimpleScreenParser;
 use super::{
-    Adapter, AdapterCapabilities, HttpProtocol, HttpProtocolCtx, InterruptMethod, PromptPattern,
-    ScreenParser, SpawnMode, StopMethod,
+    Adapter, AdapterCapabilities, HttpProtocol, HttpProtocolCtx, InterruptMethod, ScreenParser,
+    SpawnMode, StopMethod,
 };
 use crate::engine::agent_supervisor::{CompactResult, InterruptResult, SupervisorMsg};
 use crate::engine::messages::NATIVE_WAIT_CORRECTION;
@@ -172,8 +172,6 @@ impl Adapter for CodexAdapter {
 
     fn capabilities(&self) -> AdapterCapabilities {
         AdapterCapabilities {
-            supports_context_length: true,
-            supports_messages: true,
             supports_guardrails: true,
         }
     }
@@ -299,10 +297,6 @@ impl Adapter for CodexAdapter {
     }
 
     // ---- PTY-shaped trait methods: stubs (unreachable in Http mode) ----
-
-    fn prompt_patterns(&self) -> Vec<PromptPattern> {
-        vec![]
-    }
 
     fn format_input(&self, text: &str) -> String {
         text.to_string()
@@ -2117,7 +2111,7 @@ async fn apply_rollout_result(
     for item in items {
         match item {
             TailerItem::Json(value) => actions.extend(state.wait_tracker.observe_rollout(&value)),
-            TailerItem::ParserDrift { error, .. } => tracing::warn!(
+            TailerItem::ParserDrift { error } => tracing::warn!(
                 agent = %ctx.agent_id,
                 %error,
                 "codex rollout parser drift; native wait correction failing open"
@@ -6959,7 +6953,6 @@ pub(crate) mod tests {
             mcp_readiness: None,
             agent_id,
             execution_generation: None,
-            adapter_name: "codex".into(),
             base_url: "http://127.0.0.1:0".into(),
             spawn_model: "gpt-5".into(),
             spawn_effort: None,

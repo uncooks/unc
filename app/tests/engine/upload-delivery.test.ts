@@ -1,7 +1,7 @@
 import { seedTaskOwners } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { describe, expect, it, vi, beforeAll, beforeEach } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { wireCommandIdSchema } from "@/server/runtime/protocol";
 import {
@@ -1227,7 +1227,7 @@ describe("memory conflict file prerequisites", () => {
         const { discardTaskMemoryHeads } = await import("@/server/engine/memory/stage-apply");
         const { terminallyRemovePendingInputsForTask } =
           await import("@/server/engine/pending-input-outbox");
-        const { hasWave1TaskRetentionPin } = await import("@/server/db/wave1-deletion");
+        const { wave1TaskRetentionUnpinnedSql } = await import("@/server/db/wave1-deletion");
         const { installLegacyTaskStatusPreset } = await import("../helpers/task-state-preset");
         if (status === "materialized") {
           expect(await handleMemoryConflictMaterialize(f.db, await f.effect())).toEqual({
@@ -1247,7 +1247,13 @@ describe("memory conflict file prerequisites", () => {
         expect((await f.db.select().from(pendingAgentInputs))[0]?.materialization?.status).toBe(
           status,
         );
-        expect(await hasWave1TaskRetentionPin(f.db, f.s.taskId)).toBe(true);
+        expect(
+          (
+            await f.db.execute<{ unpinned: boolean }>(
+              sql`select (${wave1TaskRetentionUnpinnedSql(sql`${f.s.taskId}`)}) as unpinned`,
+            )
+          ).rows[0]?.unpinned,
+        ).toBe(false);
         await f.db
           .update(projects)
           .set({ taskDataRetentionDays: 1 })
@@ -1277,7 +1283,13 @@ describe("memory conflict file prerequisites", () => {
             .filter((effect) => effect.effectKind === "memory_conflict_materialize")
             .every((effect) => effect.state === "succeeded" && effect.leaseToken === null),
         ).toBe(true);
-        expect(await hasWave1TaskRetentionPin(f.db, f.s.taskId)).toBe(false);
+        expect(
+          (
+            await f.db.execute<{ unpinned: boolean }>(
+              sql`select (${wave1TaskRetentionUnpinnedSql(sql`${f.s.taskId}`)}) as unpinned`,
+            )
+          ).rows[0]?.unpinned,
+        ).toBe(true);
         expect(
           (await f.db.select().from(tasks).where(eq(tasks.id, f.s.taskId)))[0]
             ?.taskDataRetentionDueAt,

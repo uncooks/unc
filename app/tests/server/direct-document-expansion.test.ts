@@ -13,10 +13,9 @@ import {
 import {
   activeTaskAttachmentSql,
   asDocumentTaskAttachment,
-  asWireframeTaskAttachment,
   taskAttachmentConflictWhereSql,
   type DocumentTaskAttachmentRow,
-  type WireframeTaskAttachmentRow,
+  type TaskAttachmentRow,
 } from "@/server/db/task-attachment-rows";
 import { describeDbError } from "@/server/db/error";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
@@ -25,6 +24,38 @@ import {
   insertDocumentFixtures,
   insertTaskDocumentAttachmentFixture,
 } from "../helpers/document-fixtures";
+
+/** Narrow identity and revision attachments without conflating citations with local usage. */
+function asWireframeTaskAttachment(row: TaskAttachmentRow) {
+  if (
+    row.wireframeId === null ||
+    row.wireframeRole === null ||
+    (row.kind !== "wireframe" && row.kind !== "wireframeRevision")
+  ) {
+    throw new Error("Expected a complete wireframe attachment row");
+  }
+  if (row.kind === "wireframeRevision") {
+    if (row.wireframeRevisionId === null || row.wireframeRole !== "citation")
+      throw new Error("Expected an exact wireframe revision citation");
+    return {
+      ...row,
+      kind: row.kind,
+      wireframeId: row.wireframeId,
+      wireframeRevisionId: row.wireframeRevisionId,
+      wireframeRole: row.wireframeRole,
+    };
+  }
+  if (row.wireframeRevisionId !== null) throw new Error("Expected a wireframe identity attachment");
+  return {
+    ...row,
+    kind: row.kind,
+    wireframeId: row.wireframeId,
+    wireframeRevisionId: row.wireframeRevisionId,
+    wireframeRole: row.wireframeRole,
+  };
+}
+
+type WireframeTaskAttachmentRow = ReturnType<typeof asWireframeTaskAttachment>;
 
 async function expectConstraint(promise: PromiseLike<object>, name: string): Promise<void> {
   try {

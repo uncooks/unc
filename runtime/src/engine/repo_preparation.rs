@@ -320,7 +320,7 @@ mod tests {
     #[tokio::test]
     async fn waiting_spawn_forwards_warm_clone_progress_with_own_identity() {
         let locks = RepoLockMap::new();
-        let _lock = locks.acquire("repo").await;
+        let _lock = locks.acquire_normalized("repo").await;
         let progress = locks.progress("repo").await;
         progress.send_replace(RepoProgress {
             epoch: 1,

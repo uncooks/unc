@@ -37,7 +37,7 @@ import { recordRecoveryContinue } from "@/server/engine/recovery-continue";
 import { GOALIE_RESUME_CONTINUE_NUDGE, RESUME_CONTINUE_NUDGE } from "@/server/engine/messages";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { releaseApprovedPlan } from "@/server/engine/plan";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import {
   confirmTestAgentDataRemoval,
   connectTestRuntime,
@@ -106,8 +106,8 @@ import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import {
   appendAndProjectAgentLifecycle,
   appendAndProjectTaskLifecycle,
-  verifyAgentLifecycleProjection,
 } from "@/server/lifecycle/projector";
+import { verifyAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 import { wakeConversationalTaskInTransaction } from "@/server/engine/dormancy-wake";
 
 vi.mock("@/server/runtime/connection", async () => {

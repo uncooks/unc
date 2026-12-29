@@ -37,8 +37,6 @@ import {
   mcpListDocuments,
   resolveMcpDocumentRead,
   saveDocumentAsHuman,
-  attachDocumentAsHuman,
-  detachDocumentAsHuman,
   loadDocumentAuthorityProjections,
 } from "@/server/engine/documents";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
@@ -1131,14 +1129,14 @@ describe("document-proposals", () => {
       if (secondRef?.kind !== "document") throw new Error("second document ref missing");
       const firstRef = parseUncRef(first.wire);
       if (firstRef?.kind !== "document") throw new Error("first document ref missing");
-      await attachDocumentAsHuman(db, human, {
+      await grantDocumentAttachmentAsHuman(db, human, {
         documentId: first.id,
         taskId: scaffold.taskId,
         revisionId: first.revision.id,
         role: "reference",
         agentAccess: "edit",
       });
-      await attachDocumentAsHuman(db, human, {
+      await grantDocumentAttachmentAsHuman(db, human, {
         documentId: second.id,
         taskId: scaffold.taskId,
         revisionId: second.revision.id,
@@ -1196,7 +1194,7 @@ describe("document-proposals", () => {
         ),
       ).rejects.toThrow(/proposal not found/i);
 
-      await detachDocumentAsHuman(db, human, {
+      await revokeDocumentAttachmentAsHuman(db, human, {
         documentId: first.id,
         taskId: scaffold.taskId,
       });
@@ -1245,7 +1243,7 @@ describe("document-proposals", () => {
         body: "Approved.",
         rationale: "Create a replay target.",
       });
-      await attachDocumentAsHuman(db, targetHuman, {
+      await grantDocumentAttachmentAsHuman(db, targetHuman, {
         documentId: library.id,
         taskId: scaffold.taskId,
         revisionId: library.revision.id,
@@ -1277,7 +1275,7 @@ describe("document-proposals", () => {
         ),
       ).rejects.toThrow(/already used with different arguments/i);
 
-      await detachDocumentAsHuman(db, targetHuman, {
+      await revokeDocumentAttachmentAsHuman(db, targetHuman, {
         documentId: library.id,
         taskId: scaffold.taskId,
       });

@@ -42,8 +42,8 @@ import { appendTaskEvent } from "@/server/engine/events";
 import {
   appendAndProjectAgentLifecycle,
   appendAndProjectTaskLifecycle,
-  verifyTaskLifecycleProjection,
 } from "@/server/lifecycle/projector";
+import { verifyTaskLifecycleProjection } from "../helpers/lifecycle-projection";
 import {
   findDormancyCandidates,
   findRuntimeDormancyCandidates,

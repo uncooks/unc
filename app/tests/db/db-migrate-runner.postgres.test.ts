@@ -19,7 +19,7 @@ import { legacyOriginId } from "@/server/git/legacy-authority";
 import { decryptAppSecret, encryptAppSecret } from "@/server/app-secrets/aead";
 import { appRelations, members, users, tasks } from "@/server/db/schema";
 import { provisionTestAccountKeys, sealTestSecret, seedSecret } from "../helpers/secrets";
-import { LOOP_SEED_INVALIDATION_SQL } from "@/server/db/loop-seed-invalidation";
+import { LOOP_SEED_INVALIDATION_SQL } from "../helpers/db-bootstrap-sql";
 import { TEST_APP_SECRETS_KEYRING } from "../fixtures/app-secrets";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";

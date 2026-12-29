@@ -2,7 +2,7 @@
 
 import { errorText } from "@/lib/error-text";
 import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
-import { useCommandOutbox, useCommandQueueScope } from "@/components/command-outbox-provider";
+import { useCommandOutbox } from "@/components/command-outbox-provider";
 import { useTaskCommandReconciliation } from "@/hooks/use-task-command-reconciliation";
 import { unknownStartCommandIds, useCommandOverlay } from "@/hooks/use-command-overlay";
 import type { CommandOverlayEntry } from "@/lib/command-contract";
@@ -29,7 +29,6 @@ export function useTaskCommand(
   const outbox = useCommandOutbox();
   const drafts = useCommandDraftStore();
   const [persisting, setPersisting] = useState(false);
-  const queueKey = useCommandQueueScope();
   const reconciliation = useTaskCommandReconciliation(projectId, taskId);
   const entries = useCommandOverlay(surface, ownerRef, reconciliation);
 
@@ -45,7 +44,6 @@ export function useTaskCommand(
     return outbox
       .enqueue({
         commandId,
-        queueKey,
         kind,
         projectId,
         taskId,

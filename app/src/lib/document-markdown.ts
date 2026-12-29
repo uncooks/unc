@@ -72,40 +72,6 @@ export function normalizeDocumentBody(body: string): string {
     .replace(/\n+$/, "");
 }
 
-export type LiteralPatchResult =
-  | { kind: "replaced"; body: string }
-  | { kind: "not_found" }
-  | { kind: "ambiguous"; count: number };
-
-/**
- * Replace exactly one literal occurrence of `oldString` (Edit-tool semantics,
- * the same contract as `patch_memory`). The content is the guard: a body in
- * which the text is absent or repeated is refused, and nothing is written.
- */
-export function applyLiteralPatch(
-  body: string,
-  oldString: string,
-  newString: string,
-): LiteralPatchResult {
-  if (oldString === "") return { kind: "not_found" };
-  const count = body.split(oldString).length - 1;
-  if (count === 0) return { kind: "not_found" };
-  if (count > 1) return { kind: "ambiguous", count };
-  // Function replacement: a string one would read `$&`, `` $` `` and `$1`
-  // inside `newString` as patterns.
-  return { kind: "replaced", body: body.replace(oldString, () => newString) };
-}
-
-/** The refusal an agent reads back; `patch_memory` wording with "document". */
-export function literalPatchRefusalMessage(
-  result: Exclude<LiteralPatchResult, { kind: "replaced" }>,
-): string {
-  if (result.kind === "not_found") {
-    return "old_string was not found in the document body. It must match the existing text exactly.";
-  }
-  return `old_string is ambiguous — it matches ${String(result.count)} times. Add surrounding context so it matches exactly once.`;
-}
-
 /** Detect upload and artifact references using the custom-link scheme boundary. */
 export function documentBodyHasAttachments(body: string): boolean {
   return (

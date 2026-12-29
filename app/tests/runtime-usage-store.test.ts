@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { RuntimeUsageStore, mergeRuntimeUsage } from "@/lib/runtime-usage-store";
 import { latestUsageCapturedAt } from "@/components/runtime-usage-indicator";
-import { parseUserSignalJson } from "@/lib/user-event-wire";
+import { parseUserSignalJson } from "./helpers/user-signals";
 import type { RuntimeUsageSnapshot } from "@/server/db/json-types";
 
 function snapshot(hour: number, pct = hour): RuntimeUsageSnapshot {

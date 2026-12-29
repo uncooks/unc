@@ -47,7 +47,7 @@ import {
   validationFindings,
   validationRounds,
 } from "@/server/db/schema";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask, buildMcpSession } from "../helpers/fixtures";
 import { attachedDocumentIds, citableDocument } from "../helpers/document-grant-fixtures";

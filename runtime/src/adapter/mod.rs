@@ -43,11 +43,9 @@ use async_trait::async_trait;
 pub use catalog::{AdapterCatalog, AdapterInfo};
 pub use claude::ClaudeAdapter;
 pub use codex::{codex_home, CodexAdapter};
-pub use mock::{HttpStubAdapter, MockAdapter};
+pub use mock::MockAdapter;
 pub use opencode::OpenCodeAdapter;
-pub use opencode_auth::{
-    models_from_provider_response, AuthError, OpencodeAuthState, OpencodeWriterGuard,
-};
+pub use opencode_auth::{models_from_provider_response, OpencodeAuthState, OpencodeWriterGuard};
 
 pub use crate::engine::http_supervisor::HttpProtocolCtx;
 
@@ -243,16 +241,8 @@ pub trait SessionTailer: Send {
     fn reset_turn_state(&mut self) {}
 }
 
-/// Declarative prompt match (substring on a single line).
-#[derive(Debug, Clone)]
-pub struct PromptPattern {
-    pub line_substring: String,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct AdapterCapabilities {
-    pub supports_context_length: bool,
-    pub supports_messages: bool,
     /// Whether this adapter has a native compiler for a non-empty command
     /// policy. Capability discovery is advisory; `configure_guardrails` is the
     /// fail-closed enforcement point.
@@ -498,8 +488,6 @@ impl DialogHandler {
 pub enum InterruptMethod {
     /// Send ETX / Ctrl-C style interrupt on the PTY.
     PtyInterrupt,
-    /// Send POSIX signal to process group.
-    ProcessSignal(nix::sys::signal::Signal),
     /// Write an exact byte sequence to the PTY (e.g. a single ESC). No
     /// Ctrl-C is sent; no `clear_input_sequence` follow-up is performed.
     /// Used by the Claude adapter, which queues the next user message in
@@ -512,8 +500,6 @@ pub enum InterruptMethod {
 #[derive(Debug, Clone)]
 pub enum StopMethod {
     Signal(nix::sys::signal::Signal),
-    /// Literal bytes sent to PTY before signal fallback.
-    QuitSequence(String),
 }
 
 /// How the engine should spawn and supervise this adapter.
@@ -707,8 +693,6 @@ pub trait Adapter: Send + Sync {
         value.to_string()
     }
 
-    fn prompt_patterns(&self) -> Vec<PromptPattern>;
-
     // format_initial_input removed — system context is injected via
     // configure_system_context before spawn, not typed into the REPL.
 
@@ -783,13 +767,6 @@ pub trait Adapter: Send + Sync {
     }
 
     fn stop_method(&self) -> StopMethod;
-
-    /// Optional line prefix that marks the start of an assistant response.
-    /// E.g. `"⏺"` for Claude Code. `None` disables message extraction.
-    /// When `None`, message parsing is disabled for this adapter.
-    fn response_marker(&self) -> Option<String> {
-        None
-    }
 
     /// Return the screen parser for this adapter. The detector delegates
     /// all screen interpretation to this parser.
@@ -945,11 +922,6 @@ pub trait ScreenParser: Send + Sync {
     fn latest_response_is_current_turn(&self, _content: &str) -> bool {
         true
     }
-
-    /// Given the content area lines (when no response marker is visible),
-    /// return cleaned lines that might continue a previous response.
-    /// Used for optimistic continuation when the marker scrolled off screen.
-    fn clean_content_lines(&self, content: &str) -> Vec<String>;
 
     /// Classify a response-marker line (text after `⏺` prefix).
     /// Returns `Some(activity)` for tool calls / subagents / MCP calls,

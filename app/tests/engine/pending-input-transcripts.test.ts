@@ -16,7 +16,6 @@ import {
   lockTaskOwner,
   lockTaskStateOwner,
   ownerEventType,
-  readTaskStateOwner,
   registerOwnerEvent,
 } from "@/server/task-state/owner-context";
 import { applyTaskOwnerMutations } from "@/server/task-state/owner-mutations";
@@ -638,7 +637,10 @@ describe("owner context contract", () => {
       await db.transaction(async (raw) => {
         const tx = raw as Tx;
         const owners = OwnerContext.open(tx);
-        const unlocked = await readTaskStateOwner(tx, owners, s.taskId);
+        const [unlocked] = await tx
+          .select()
+          .from(taskStates)
+          .where(eq(taskStates.taskId, s.taskId));
         if (!unlocked) throw new Error("expected a task state");
         expect("record" in owners).toBe(false);
         expect(

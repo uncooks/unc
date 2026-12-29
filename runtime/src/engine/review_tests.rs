@@ -1,3 +1,6 @@
+#[path = "../../tests/support/legacy_repo.rs"]
+mod legacy_repo;
+
 use super::*;
 use crate::git_transport::test_forge::git;
 use crate::ws_client::{
@@ -1155,8 +1158,8 @@ async fn checkout_removal_allows_a_normal_launch_after_a_legacy_review_park() {
     git(&origin, &["commit", "--allow-empty", "-m", "seed"]);
     let url = origin.to_str().unwrap();
     let agent_id = AgentId::new("4972");
-    let bare = repo::ensure_bare_clone(&repos, url, "", None).unwrap();
-    let checkout = repo::worktree_dir_for(&repos, url, &agent_id.0);
+    let bare = legacy_repo::seed_bare(&repos, &origin);
+    let checkout = legacy_repo::checkout_path(&repos, url, &agent_id.0);
     fs::create_dir_all(checkout.parent().unwrap()).unwrap();
     git(
         &bare,
@@ -1306,8 +1309,8 @@ async fn legacy_wake(kind: ParkedWake) {
             .ascii_serialization(),
     );
     let id = AgentId::new("4718");
-    let bare = repo::bare_clone_dir_for(&repos, &frozen);
-    let path = repo::worktree_dir_for(&repos, &frozen, &id.0);
+    let bare = legacy_repo::bare_path(&repos, &frozen);
+    let path = legacy_repo::checkout_path(&repos, &frozen, &id.0);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     git(
         &repos,
@@ -1621,8 +1624,8 @@ async fn legacy_review_transition(transition: Attempt) {
     let first = git(&origin, &["rev-parse", "HEAD"]);
     let url = origin.to_str().unwrap();
     let id = AgentId::new("4711");
-    let bare = repo::ensure_bare_clone(&repos, url, "", None).unwrap();
-    let path = repo::worktree_dir_for(&repos, url, &id.0);
+    let bare = legacy_repo::seed_bare(&repos, &origin);
+    let path = legacy_repo::checkout_path(&repos, url, &id.0);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     git(
         &bare,

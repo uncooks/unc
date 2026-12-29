@@ -17,7 +17,7 @@ import {
 } from "@/server/db/schema";
 import { audienceMaskFromNames } from "@/lib/guardrails";
 import { DEV_RUNTIME_ID, seedDevData } from "@/server/db/dev-seed";
-import { verifyAgentLifecycleProjection } from "@/server/lifecycle/projector";
+import { verifyAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 import { handleRuntimeSocketClosed } from "@/server/runtime/signals";
 import { readEntityNamesForIds } from "@/server/integrations/entity-names";
 import { listHumanTaskChannels } from "@/server/integrations/routing/channel-roster";

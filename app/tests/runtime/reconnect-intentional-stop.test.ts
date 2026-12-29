@@ -1,10 +1,8 @@
 import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { ulid } from "ulid";
 import { scaffoldTask } from "../helpers/fixtures";
-import {
-  appendAndProjectAgentLifecycle,
-  verifyAgentLifecycleProjection,
-} from "@/server/lifecycle/projector";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import { verifyAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 import { pauseTaskExecution, settlePauseStopProofInTransaction } from "@/server/engine/task-pause";
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 import { lockLifecycleTaskPrefixState } from "@/server/lifecycle/owner-locks";

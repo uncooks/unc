@@ -142,7 +142,7 @@ async fn runtime_main() {
         Cli::Connect(ConnectArgs {
             url,
             runtime_id,
-            attestation_mode,
+            attestation_mode: _,
             kbs_url,
             agent_env_passthrough,
             version,
@@ -345,7 +345,6 @@ async fn runtime_main() {
                 url: ws_url,
                 runtime_id,
                 api_key,
-                attestation_mode,
                 kbs_url,
                 version,
                 adapter_catalog: adapter_catalog.clone(),

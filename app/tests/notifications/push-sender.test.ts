@@ -21,7 +21,7 @@ import {
   userNotifications,
   userPushSubscriptions,
 } from "@/server/db/schema";
-import { dbNowMinus } from "@/server/db/sql-clock";
+import { dbNowPlus } from "@/server/db/sql-clock";
 import {
   ackTaskNotifications,
   subjectHolds,
@@ -366,7 +366,7 @@ describe("notification sender delivery boundaries", () => {
     await started.wait;
     await db
       .update(userNotifications)
-      .set({ pushClaimedUntil: dbNowMinus(sql`interval '1 second'`) })
+      .set({ pushClaimedUntil: dbNowPlus(sql`interval '-1 second'`) })
       .where(eq(userNotifications.id, n.id));
     expect(await claimDueNotificationPushes(db)).toEqual([]);
     const recovered = await notificationRow(db, n.id);

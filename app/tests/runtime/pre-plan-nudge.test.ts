@@ -39,7 +39,7 @@ import { ulid } from "ulid";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { actionCredentials } from "../helpers/action-envelope";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";

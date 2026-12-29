@@ -144,10 +144,8 @@ import {
   memoryChangeSides,
 } from "@/lib/memory-change-review";
 import { parseDiffFiles } from "@/lib/diff-tokenize";
-import {
-  DOCUMENT_DIFF_NO_CHANGES_COPY,
-  DocumentDiffReview,
-} from "@/components/document-diff-review";
+import { DocumentDiffReview } from "@/components/document-diff-review";
+import { DOCUMENT_DIFF_NO_CHANGES_COPY } from "@/lib/document-diff-copy";
 import {
   DocumentDiffReviewView,
   type DocumentDiffReviewSubmitter,

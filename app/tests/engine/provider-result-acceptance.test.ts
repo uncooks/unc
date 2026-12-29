@@ -1,3 +1,4 @@
+import { grantDocumentAttachmentAsHuman } from "@/server/engine/document-attachments";
 import { browserCommandRequestHash } from "@/server/task-state/command-outcome";
 import { createFakeSlackClient } from "../helpers/fake-slack";
 import { setSlackRoutingClientFactory } from "@/server/integrations/slack/routing-provider";
@@ -40,7 +41,7 @@ import {
   documentProposalMutationCommand,
   updateDocumentProposal,
 } from "@/server/engine/document-proposals";
-import { createDocumentAsHuman, attachDocumentAsHuman } from "@/server/engine/documents";
+import { createDocumentAsHuman } from "@/server/engine/documents";
 import {
   handleResultDocumentApplyEffect,
   prepareProviderResultDocumentApplicationInTransaction,
@@ -835,7 +836,7 @@ describe("result-accept-library-publish", () => {
       body: "Playbook v1.",
       rationale: "Seed a Library document.",
     });
-    await attachDocumentAsHuman(db, human, {
+    await grantDocumentAttachmentAsHuman(db, human, {
       documentId: libraryDoc.id,
       taskId: scaffold.taskId,
       revisionId: libraryDoc.revision.id,
@@ -858,7 +859,7 @@ describe("result-accept-library-publish", () => {
       body: "Sibling spec v1.",
       rationale: "Seed another task's document.",
     });
-    await attachDocumentAsHuman(db, human, {
+    await grantDocumentAttachmentAsHuman(db, human, {
       documentId: siblingDoc.id,
       taskId: scaffold.taskId,
       revisionId: siblingDoc.revision.id,

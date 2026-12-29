@@ -169,11 +169,6 @@ export function latestWorkingActivityFromUiEvents(
   return last;
 }
 
-function activeAgentsSnapshotNonEmpty(payload: { count: string }): boolean {
-  const n = Number.parseInt(payload.count, 10);
-  return Number.isFinite(n) && n > 0;
-}
-
 export type AgentStatusLabel =
   | "starting"
   | "idle"
@@ -184,118 +179,6 @@ export type AgentStatusLabel =
   | "disconnected"
   | "exited"
   | "exited-error";
-
-/**
- * Latest agent state from runtime UI events (chronological fold).
- * Covers states that `latestWorkingActivityFromUiEvents` and
- * `isTaskAgentDisconnectedFromUiEvents` do not surface on their own.
- *
- * Dreaming is sticky: once `AgentDreamingStarted` fires, subsequent
- * `working`/`starting` runtime states are ignored until the agent reaches
- * a non-working state (idle/errored/unknown) — at which point
- * dreaming ends and the new state takes effect.
- */
-export function latestAgentStateFromUiEvents(
-  events: UiEventWire[],
-  agentId?: number | null,
-): AgentStatusLabel | null {
-  let state: AgentStatusLabel | null = null;
-  let isDreaming = false;
-  // What the agent was doing immediately before a `RuntimeDisconnected`, so an
-  // `ActiveAgents` snapshot that proves it survived can put it back. See the
-  // `ActiveAgents` case below.
-  let preDisconnect: { state: AgentStatusLabel | null; isDreaming: boolean } = {
-    state: null,
-    isDreaming: false,
-  };
-  for (const ev of events) {
-    if (ev.payload.type === "ConversationReset") {
-      state = null;
-      isDreaming = false;
-      preDisconnect = { state: null, isDreaming: false };
-      continue;
-    }
-    if (ev.payload.type === "AgentDreamingStarted") {
-      if (agentId != null && ev.agentId !== agentId) continue;
-      state = "dreaming";
-      isDreaming = true;
-      continue;
-    }
-    // AgentStateChanged is accepted from both `runtime` (standard) and `system`
-    // (control-plane-initiated transitions such as the nudge_loop circuit
-    // breaker). Other event types are runtime-only.
-    if (ev.payload.type === "AgentStateChanged") {
-      if (ev.source !== "runtime" && ev.source !== "system") continue;
-    } else if (ev.source !== "runtime") continue;
-    // RuntimeDisconnected and ActiveAgents are runtime-wide: neither carries an
-    // agentId of its own (ActiveAgents names its agents in the payload instead),
-    // so the per-agent filter cannot apply to them.
-    if (
-      ev.payload.type !== "RuntimeDisconnected" &&
-      ev.payload.type !== "ActiveAgents" &&
-      agentId != null &&
-      ev.agentId !== agentId
-    )
-      continue;
-    switch (ev.payload.type) {
-      case "AgentStateChanged": {
-        const next = ev.payload.newState as AgentStatusLabel;
-        if (isDreaming && (next === "working" || next === "starting")) {
-          // Sticky dreaming — ignore in-flight working signals while the
-          // agent is processing the memory-review prompt.
-          break;
-        }
-        isDreaming = false;
-        state = next;
-        break;
-      }
-      case "AgentSpawned":
-        state = "starting";
-        isDreaming = false;
-        break;
-      case "SpawnFailed":
-        state = "errored";
-        isDreaming = false;
-        break;
-      case "AgentExited":
-        state = ev.payload.exitReason === "error" ? "exited-error" : "exited";
-        isDreaming = false;
-        break;
-      case "RuntimeDisconnected":
-        // Keep the first drop's snapshot: a second disconnect before any
-        // ActiveAgents must not overwrite it with "disconnected" itself.
-        if (state !== "disconnected") preDisconnect = { state, isDreaming };
-        state = "disconnected";
-        isDreaming = false;
-        break;
-      case "ActiveAgents": {
-        // A re-attached runtime's roster. `signalToPayload` flattens it to a
-        // count plus a comma-joined id list, so it says nothing about WHAT the
-        // agent is doing — only that its process is still there. That is enough
-        // to undo a `RuntimeDisconnected`, which is a transport event: the
-        // socket died, the agent did not. Without this the chat sits on a stale
-        // "Agent exited" until the next `AgentStateChanged`, which mid-turn can
-        // be many minutes away. `isTaskAgentDisconnectedFromUiEvents` already
-        // clears on this signal; the two folds must not disagree.
-        //
-        // Absence is deliberately NOT treated as an exit: the UI payload has no
-        // runtime id, so a snapshot from a sibling runtime cannot be told from
-        // the one this agent lives on, and a task's agents can span runtimes.
-        // A real exit arrives as `AgentExited`.
-        if (state !== "disconnected" || agentId == null) break;
-        if (preDisconnect.state === null) break;
-        if (!activeAgentsSnapshotNonEmpty(ev.payload)) break;
-        if (!ev.payload.agentIds.split(",").includes(String(agentId))) break;
-        state = preDisconnect.state;
-        isDreaming = preDisconnect.isDreaming;
-        break;
-      }
-      default:
-        break;
-    }
-  }
-  return state;
-}
 
 export function formatWorkingActivityLabel(activity: WireWorkingActivity): string {
   switch (activity.type) {

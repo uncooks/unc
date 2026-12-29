@@ -561,18 +561,6 @@ export function takeTaskAppendOwner(
   return facts;
 }
 
-/** Unlocked current task-state projection. */
-export async function readTaskStateOwner(
-  tx: Tx,
-  owners: OwnerContext | undefined,
-  taskId: string,
-): Promise<TaskStateOwner | null> {
-  const [row] = await tx.select().from(taskStates).where(eq(taskStates.taskId, taskId)).limit(1);
-  if (row) record(owners, tx, "taskState", taskId, row, "none");
-  return row ?? null;
-}
-
-/** The inserting writer holds the returned agent owner until this transaction ends. */
 export async function insertAgentOwner(tx: Tx, values: typeof agents.$inferInsert) {
   // eslint-disable-next-line unc/no-owner-write-outside-task-boundary -- The owner mutation kernel supplies its validated agent_create values; this writer records only its own exact-Tx INSERT RETURNING.
   const [row] = await tx.insert(agents).values(values).onConflictDoNothing().returning();

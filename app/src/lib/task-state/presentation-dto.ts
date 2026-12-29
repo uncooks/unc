@@ -99,23 +99,3 @@ export const taskPresentationSchema = taskPresentationBaseSchema
   .superRefine(outcomeMustAgreeWithClosure);
 
 export type TaskPresentation = z.infer<typeof taskPresentationSchema>;
-
-export function toTaskPresentation(state: TaskStateDto): TaskPresentation {
-  return taskPresentationSchema.parse({
-    cycle: state.cycle,
-    phase: state.phase,
-    outcome: state.outcome,
-    closure: state.closure,
-    planGate: state.planGate,
-    assessMode: state.assessMode,
-    attention: state.attention,
-    activity: state.activity,
-    mode: state.mode,
-    phaseChangedAt: state.phaseChangedAt,
-    finishedAt: state.finishedAt,
-    pausedAt: state.pausedAt,
-    pausedBy: state.pausedBy,
-    health: state.health,
-    availableActions: state.availableActions.map(toTaskAvailableAction),
-  });
-}

@@ -35,7 +35,6 @@ import {
   lockPendingBlob,
   PENDING_BLOB_TTL_MS,
   publishBlob,
-  refreshStagingBlob,
   reserveBlob,
   type FileBlob,
 } from "@/server/storage/blobs";
@@ -83,7 +82,8 @@ import { scaffoldTask, signUpAndCreateOrganization } from "../helpers/fixtures";
 import { resetServerEnvCache } from "@/env/server";
 import { transferLocalFiles } from "../../scripts/storage-migrate";
 import { seedProjectFixture, insertTaskWithBaselineState } from "../helpers/postgres-task-state";
-import { MemoryFileStorage } from "@/server/storage/testing";
+import { refreshStagingBlob } from "../helpers/blob-maintenance-fixtures";
+import { MemoryFileStorage } from "../helpers/memory-file-storage";
 import {
   createStorageMaintenanceJob,
   storageMaintenanceColumns,
@@ -245,7 +245,7 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
     expect(preserved[0]?.seq).toBe(9);
 
     await seed.db.update(fileBlobs).set({ createdAt: sql`clock_timestamp() - interval '1 hour'` });
-    await transitionStorageBlobs(seed.db, claim);
+    await runStorageMaintenance(seed.db, claim);
     const [live] = await seed.db
       .select()
       .from(fileBlobs)
@@ -255,7 +255,7 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
       .update(diffSnapshots)
       .set({ supersededAt: sql`clock_timestamp() - interval '11 minutes'` })
       .where(eq(diffSnapshots.taskId, taskId));
-    await transitionStorageBlobs(seed.db, claim);
+    await runStorageMaintenance(seed.db, claim);
     expect(
       await seed.db.select().from(diffSnapshots).where(eq(diffSnapshots.taskId, taskId)),
     ).toHaveLength(0);
@@ -365,7 +365,7 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
       },
       { presentId: fresh, taskId, agentId: identity.id, error: "Fresh failure" },
     ]);
-    await transitionStorageBlobs(seed.db, claim);
+    await runStorageMaintenance(seed.db, claim);
     expect(
       (await seed.db.select().from(presentedArtifactFailures)).map((row) => row.presentId),
     ).toEqual([fresh]);
@@ -496,12 +496,6 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
     for (const elapsed of [0, STORAGE_BACKLOG_MS, STORAGE_REFERENCE_RECHECK_MS - 1]) {
       workerQueries.length = 0;
       const now = new Date(clock.now.getTime() + elapsed);
-      expect(await transitionStorageBlobs(worker.db, { ...clock, now })).toMatchObject({
-        references: 0,
-        pending: 0,
-        staging: 0,
-      });
-      expect(blobUpdates()).toEqual([]);
       expect(await runStorageMaintenance(worker.db, { ...clock, now })).toEqual(
         new Date(now.getTime() + STORAGE_IDLE_MS),
       );
@@ -511,9 +505,7 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
 
     workerQueries.length = 0;
     const due = new Date(clock.now.getTime() + STORAGE_REFERENCE_RECHECK_MS);
-    expect(await transitionStorageBlobs(worker.db, { ...clock, now: due })).toMatchObject({
-      references: STORAGE_TRANSITION_LIMIT,
-    });
+    await runStorageMaintenance(worker.db, { ...clock, now: due });
     expect(blobUpdates()).toHaveLength(1);
     expect(blobUpdates()[0]).toContain('set "dedupe_key"');
     expect(blobUpdates()[0]).toContain('set "reference_checked_at"');
@@ -529,27 +521,22 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
     const blob = await pending();
     await seed.db.transaction((tx) => publishBlob(tx, blob.id, metadata));
     await seed.db.update(fileBlobs).set({ createdAt: new Date(clock.now.getTime() - 60_000) });
-    expect((await transitionStorageBlobs(worker.db, clock)).references).toBe(1);
-    expect((await state(blob.id))?.state).toBe("live");
+    await runStorageMaintenance(worker.db, clock);
+    const [checked] = await seed.db.select().from(fileBlobs).where(eq(fileBlobs.id, blob.id));
+    expect(checked).toMatchObject({ state: "live", referenceCheckedAt: clock.now });
     workerQueries.length = 0;
-    expect(
-      (
-        await transitionStorageBlobs(worker.db, {
-          ...clock,
-          now: new Date(clock.now.getTime() + STORAGE_REFERENCE_RECHECK_MS - 1),
-        })
-      ).references,
-    ).toBe(0);
+    await runStorageMaintenance(worker.db, {
+      ...clock,
+      now: new Date(clock.now.getTime() + STORAGE_REFERENCE_RECHECK_MS - 1),
+    });
     expect(blobUpdates()).toEqual([]);
-    expect(
-      (
-        await transitionStorageBlobs(worker.db, {
-          ...clock,
-          now: new Date(clock.now.getTime() + STORAGE_REFERENCE_RECHECK_MS),
-        })
-      ).references,
-    ).toBe(1);
-    expect((await state(blob.id))?.state).toBe("deleting");
+    expect((await state(blob.id))?.state).toBe("live");
+    await runStorageMaintenance(worker.db, {
+      ...clock,
+      now: new Date(clock.now.getTime() + STORAGE_REFERENCE_RECHECK_MS),
+    });
+    expect(await state(blob.id)).toBeUndefined();
+    expect(storage.deletes).toEqual([blob.objectKey]);
     expect(blobUpdates()).toHaveLength(1);
     expect(blobUpdates()[0]).toContain('set "dedupe_key"');
   });
@@ -630,14 +617,13 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
       await seed.db.update(fileBlobs).set({ expiresAt: clock.now }).where(eq(fileBlobs.id, id));
     }
     workerQueries.length = 0;
-    expect(await transitionStorageBlobs(worker.db, clock)).toMatchObject({
-      references: 0,
-      pending: 1,
-      staging: 2,
-    });
+    await runStorageMaintenance(worker.db, clock);
     expect((await state(recent.id))?.state).toBe("live");
-    expect((await state(expiredPending.id))?.state).toBe("deleting");
-    expect((await state(staging.id))?.state).toBe("deleting");
+    expect(await state(expiredPending.id)).toBeUndefined();
+    expect(await state(staging.id)).toBeUndefined();
+    expect(new Set(storage.deletes)).toEqual(
+      new Set([expiredPending.objectKey, staging.objectKey]),
+    );
     const [adopted] = await env.readCommitted<{
       state: string;
       kind: string;
@@ -683,19 +669,20 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
     });
     await linked.wait;
     try {
-      expect((await transitionStorageBlobs(worker.db, clock)).staging).toBe(0);
+      await runStorageMaintenance(worker.db, clock);
       await env.assertNotBlocked(worker);
       expect((await state(blob.id))?.state).toBe("live");
     } finally {
       release.release();
       await linking;
     }
-    expect((await transitionStorageBlobs(worker.db, clock)).staging).toBe(1);
+    await runStorageMaintenance(worker.db, clock);
     const [row] = await env.readCommitted<{ state: string; kind: string }>(
       `SELECT state, kind FROM file_blobs WHERE id = $1`,
       [blob.id],
     );
     expect(row).toEqual({ state: "live", kind: "upload" });
+    expect(storage.deletes).toEqual([]);
   });
 
   it("gives one singleton maintenance lease to two scheduler replicas", async () => {
@@ -925,42 +912,83 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
     expect((await claimBlobDeletes(rival.db, claim)).map((row) => row.id)).toEqual([lockedBlob.id]);
   });
 
+  async function takeOverDeleteLease(id: string) {
+    const nextClaim = { token: randomUUID() };
+    await seed.db.transaction(async (tx) => {
+      await tx
+        .update(storageMaintenance)
+        .set({
+          claimToken: nextClaim.token,
+          claimUntil: sql`clock_timestamp() + interval '10 minutes'`,
+        })
+        .where(eq(storageMaintenance.id, STORAGE_MAINTENANCE_ID));
+      await tx
+        .update(fileBlobs)
+        .set({ leaseExpiresAt: sql`clock_timestamp() - interval '1 second'` })
+        .where(eq(fileBlobs.id, id));
+    });
+    return nextClaim;
+  }
+
+  async function waitForDelete(entered: Promise<void>, running: Promise<Date>) {
+    await Promise.race([
+      entered,
+      running.then(() => {
+        throw new Error("maintenance finished without reaching the delete barrier");
+      }),
+    ]);
+  }
+
   it.each(["success", "failure"] as const)(
     "fences an expired deleter's late %s after another replica reclaims its lease",
     async (outcome) => {
       const blob = await deleting();
-      const original = one(await claimBlobDeletes(worker.db, claim));
-      const entered = barrier();
-      const release = barrier();
+      const entered = barrier(),
+        release = barrier();
+      const reclaimed = barrier(),
+        finish = barrier();
       const realDelete = storage.delete.bind(storage);
-      vi.spyOn(storage, "delete").mockImplementationOnce(async (key) => {
-        entered.release();
-        await release.wait;
-        if (outcome === "failure") throw new Error("late failure with a private URL");
-        await realDelete(key);
-      });
-      const oldWorker = deleteClaimedBlob(worker.db, original);
-      await entered.wait;
-      let replacement: FileBlob;
+      const send = vi
+        .spyOn(storage, "delete")
+        .mockImplementationOnce(async (key) => {
+          expect(key).toBe(blob.objectKey);
+          entered.release();
+          await release.wait;
+          if (outcome === "failure") throw new Error("late failure with a private URL");
+          await realDelete(key);
+        })
+        .mockImplementationOnce(async (key) => {
+          expect(key).toBe(blob.objectKey);
+          reclaimed.release();
+          await finish.wait;
+          await realDelete(key);
+        });
+      const first = runStorageMaintenance(worker.db, claim);
+      let second: Promise<Date> | undefined;
       try {
-        await seed.query(
-          "UPDATE file_blobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1",
-          [blob.id],
-        );
-        replacement = one(await claimBlobDeletes(rival.db, claim));
-        expect(replacement.leaseToken).not.toBe(original.leaseToken);
+        await waitForDelete(entered.wait, first);
+        const original = await state(blob.id);
+        expect(original?.lease_token).toBeTruthy();
+        const nextClaim = await takeOverDeleteLease(blob.id);
+        second = runStorageMaintenance(rival.db, nextClaim);
+        await waitForDelete(reclaimed.wait, second);
+        const replacement = await state(blob.id);
+        expect(replacement?.lease_token).toBeTruthy();
+        expect(replacement?.lease_token).not.toBe(original?.lease_token);
+        release.release();
+        await first;
+        expect(await state(blob.id)).toMatchObject({
+          state: "deleting",
+          lease_token: replacement?.lease_token,
+          attempts: 0,
+          last_error: null,
+        });
+        expect(send).toHaveBeenCalledTimes(2);
       } finally {
         release.release();
+        finish.release();
+        await Promise.all([first, second]);
       }
-      expect(await oldWorker).toBe(false);
-      expect(await state(blob.id)).toMatchObject({
-        state: "deleting",
-        lease_token: replacement.leaseToken,
-        attempts: 0,
-        last_error: null,
-      });
-      expect(await deleteClaimedBlob(worker.db, original)).toBe(false);
-      expect(await deleteClaimedBlob(rival.db, replacement)).toBe(true);
       expect(await state(blob.id)).toBeUndefined();
       expect(storage.objects.has(blob.objectKey)).toBe(false);
     },
@@ -969,38 +997,48 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
   it("finalizes a maintenance delete batch without removing a row reclaimed during its I/O", async () => {
     const reclaimed = await deleting();
     const healthy = await deleting();
-    const entered = barrier();
-    const release = barrier();
+    const entered = barrier(),
+      release = barrier();
+    const replaced = barrier(),
+      finish = barrier();
     const realDelete = storage.delete.bind(storage);
+    let reclaimedCalls = 0;
     vi.spyOn(storage, "delete").mockImplementation(async (key) => {
       if (key === reclaimed.objectKey) {
-        entered.release();
-        await release.wait;
+        reclaimedCalls += 1;
+        if (reclaimedCalls === 1) {
+          entered.release();
+          await release.wait;
+        } else {
+          replaced.release();
+          await finish.wait;
+        }
       }
       await realDelete(key);
     });
-    const running = runStorageMaintenance(worker.db, claim);
-    const settled = Promise.allSettled([running]);
-    await entered.wait;
-    let replacement: FileBlob;
+    const first = runStorageMaintenance(worker.db, claim);
+    let second: Promise<Date> | undefined;
     try {
-      await seed.query(
-        "UPDATE file_blobs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1",
-        [reclaimed.id],
-      );
-      replacement = one(await claimBlobDeletes(rival.db, claim));
-      expect(replacement.id).toBe(reclaimed.id);
+      await waitForDelete(entered.wait, first);
+      const nextClaim = await takeOverDeleteLease(reclaimed.id);
+      second = runStorageMaintenance(rival.db, nextClaim);
+      await waitForDelete(replaced.wait, second);
+      const replacement = await state(reclaimed.id);
+      expect(replacement?.lease_token).toBeTruthy();
+      release.release();
+      await first;
+      expect(await state(healthy.id)).toBeUndefined();
+      expect(await state(reclaimed.id)).toMatchObject({
+        state: "deleting",
+        lease_token: replacement?.lease_token,
+        attempts: 0,
+        last_error: null,
+      });
     } finally {
       release.release();
+      finish.release();
+      await Promise.all([first, second]);
     }
-    const [run] = await settled;
-    expect(run.status).toBe("fulfilled");
-    expect(await state(healthy.id)).toBeUndefined();
-    expect(await state(reclaimed.id)).toMatchObject({
-      state: "deleting",
-      lease_token: replacement.leaseToken,
-    });
-    expect(await deleteClaimedBlob(rival.db, replacement)).toBe(true);
     expect(await state(reclaimed.id)).toBeUndefined();
   });
 
@@ -1131,7 +1169,7 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
       unblockPendingAt: new Date(),
     });
     const send = vi.spyOn(storage, "delete");
-    expect(await claimBlobDeletes(worker.db, claim)).toEqual([]);
+    await runStorageMaintenance(worker.db, claim);
     expect(send).not.toHaveBeenCalled();
     const [pending] = await seed.db.select().from(fileBlobs).where(eq(fileBlobs.id, blob.id));
     expect(pending).toMatchObject({
@@ -1143,19 +1181,16 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
   });
   it("keeps a unit deletion failure terminal after an unrelated successful delete", async () => {
     const failed = await deleting();
-    const claimed = one(await claimBlobDeletes(worker.db, claim));
     const send = vi.spyOn(storage, "delete").mockRejectedValueOnce(
       Object.assign(new Error("private"), {
         name: "NoSuchBucket",
         $metadata: { httpStatusCode: 404 },
       }),
     );
-    expect(await deleteClaimedBlob(worker.db, claimed)).toBe(false);
+    await runStorageMaintenance(worker.db, claim);
     expect((await state(failed.id))?.state).toBe("delete_failed");
     const healthy = await deleting();
-    expect(await deleteClaimedBlob(worker.db, one(await claimBlobDeletes(worker.db, claim)))).toBe(
-      true,
-    );
+    await runStorageMaintenance(worker.db, claim);
     expect(await state(healthy.id)).toBeUndefined();
     expect((await state(failed.id))?.state).toBe("delete_failed");
     const [retained] = await seed.db.select().from(fileBlobs).where(eq(fileBlobs.id, failed.id));
@@ -1186,7 +1221,7 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
       .set({ deleteFirstFailedAt: sql`clock_timestamp() - interval '2 days'` })
       .where(eq(fileBlobs.id, old.id));
     const send = vi.spyOn(storage, "delete");
-    expect(await claimBlobDeletes(worker.db, claim)).toEqual([]);
+    await runStorageMaintenance(worker.db, claim);
     expect((await state(old.id))?.state).toBe("delete_failed");
     expect((await state(next.id))?.state).toBe("delete_failed");
     expect(send).not.toHaveBeenCalled();
@@ -1204,16 +1239,14 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
       vi.spyOn(storage, "delete").mockRejectedValue(
         Object.assign(new Error("denied"), { name: "AccessDenied" }),
       );
-      const first = one(await claimBlobDeletes(worker.db, claim));
-      await deleteClaimedBlob(worker.db, first);
+      await runStorageMaintenance(worker.db, claim);
       await seedStorageMaintenance(worker.db);
       expect((await state(blob.id))?.state).toBe("delete_failed");
       vi.stubEnv("AWS_SECRET_ACCESS_KEY", "secret-two");
       resetServerEnvCache();
       await seedStorageMaintenance(worker.db);
       expect((await state(blob.id))?.state).toBe("deleting");
-      const second = one(await claimBlobDeletes(worker.db, claim));
-      await deleteClaimedBlob(worker.db, second);
+      await runStorageMaintenance(worker.db, claim);
       vi.stubEnv("S3_FORCE_PATH_STYLE", "true");
       resetServerEnvCache();
       await seedStorageMaintenance(worker.db);
@@ -1279,13 +1312,13 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
 
   it("refuses a stale singleton token before transitions or delete claims", async () => {
     const blob = await deleting();
-    await expect(claimBlobDeletes(worker.db, { token: randomUUID() })).rejects.toThrow(
+    await expect(runStorageMaintenance(worker.db, { token: randomUUID() })).rejects.toThrow(
       "lease lost",
     );
     await seed.query(
       "UPDATE storage_maintenance SET claim_until = clock_timestamp() - interval '1 second'",
     );
-    await expect(transitionStorageBlobs(rival.db, claim)).rejects.toThrow("lease lost");
+    await expect(runStorageMaintenance(rival.db, claim)).rejects.toThrow("lease lost");
     expect((await state(blob.id))?.lease_token).toBeNull();
     expect(storage.deletes).toEqual([]);
   });
@@ -1297,8 +1330,6 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
       "UPDATE file_blobs SET created_at = clock_timestamp() - interval '1 hour' WHERE id = $1",
       [blob.id],
     );
-    await transitionStorageBlobs(worker.db, claim);
-    const deletingBlob = one(await claimBlobDeletes(worker.db, claim));
     const entered = barrier();
     const release = barrier();
     const realDelete = storage.delete.bind(storage);
@@ -1307,9 +1338,10 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
       await release.wait;
       await realDelete(key);
     });
-    const cleanup = deleteClaimedBlob(worker.db, deletingBlob);
-    await entered.wait;
+    const cleanup = runStorageMaintenance(worker.db, claim);
     try {
+      await waitForDelete(entered.wait, cleanup);
+      expect((await state(blob.id))?.state).toBe("deleting");
       await expect(
         rival.db.transaction(async (tx) => {
           await lockPendingBlob(tx, blob.id);
@@ -1366,16 +1398,16 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
     });
     await locked.wait;
     try {
-      expect((await transitionStorageBlobs(worker.db, claim)).references).toBe(0);
+      await runStorageMaintenance(worker.db, claim);
       await env.assertNotBlocked(worker);
       expect((await state(blob.id))?.state).toBe("pending");
     } finally {
       release.release();
       await publishing;
     }
-    await transitionStorageBlobs(worker.db, claim);
+    await runStorageMaintenance(worker.db, claim);
     expect((await state(blob.id))?.state).toBe("live");
-    expect(await claimBlobDeletes(worker.db, claim)).toEqual([]);
+    expect(storage.deletes).toEqual([]);
     expect(storage.objects.has(blob.objectKey)).toBe(true);
   });
 
@@ -1390,14 +1422,17 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
     const refreshing = refreshStagingBlob(refreshingTx.db, blob.dedupeKey ?? "", 4);
     await refreshingTx.entered;
     try {
-      expect((await transitionStorageBlobs(worker.db, claim)).staging).toBe(0);
+      await runStorageMaintenance(worker.db, claim);
       await env.assertNotBlocked(worker);
     } finally {
       refreshingTx.release();
     }
-    expect((await refreshing).status).toBe("refreshed");
-    expect((await transitionStorageBlobs(worker.db, claim)).staging).toBe(0);
+    await refreshing;
+    const [fresh] = await seed.db.select().from(fileBlobs).where(eq(fileBlobs.id, blob.id));
+    expect(fresh?.expiresAt?.getTime()).toBeGreaterThan(Date.now());
+    await runStorageMaintenance(worker.db, claim);
     expect((await state(blob.id))?.state).toBe("live");
+    expect(storage.deletes).toEqual([]);
     expect(storage.objects.has(blob.objectKey)).toBe(true);
   });
 
@@ -1418,11 +1453,10 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
       expiringTx.release();
       await expiry;
     }
-    expect((await refreshing).status).toBe("missing");
+    await refreshing;
     expect((await state(blob.id))?.state).toBe("deleting");
-    expect((await refreshStagingBlob(rival.db, blob.dedupeKey ?? "", 4)).status).toBe("missing");
-    const target = one(await claimBlobDeletes(worker.db, claim));
-    expect(await deleteClaimedBlob(worker.db, target)).toBe(true);
+    await runStorageMaintenance(worker.db, claim);
+    expect(await state(blob.id)).toBeUndefined();
     expect(storage.objects.has(blob.objectKey)).toBe(false);
   });
 
@@ -1486,8 +1520,8 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
     const transfer = transferLocalFiles(gated.db);
     await gated.entered;
     try {
-      expect((await transitionStorageBlobs(worker.db, claim)).references).toBe(0);
-      expect(await claimBlobDeletes(worker.db, claim)).toEqual([]);
+      await runStorageMaintenance(worker.db, claim);
+      expect(storage.deletes).toEqual([]);
       await env.assertNotBlocked(worker);
       const before = await env.readCommitted<{ blob_id: string }>(
         "SELECT blob_id FROM uploads WHERE id = $1",
@@ -1515,8 +1549,8 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
     );
     expect(refs[0]).toEqual({ blob_id: live.id, artifact_blob_id: live.id });
     await seed.query("UPDATE file_blobs SET created_at = clock_timestamp() - interval '1 hour'");
-    await transitionStorageBlobs(worker.db, claim);
-    expect(await claimBlobDeletes(worker.db, claim)).toEqual([]);
+    await runStorageMaintenance(worker.db, claim);
+    expect(destination.deletes).toEqual([]);
     expect(destination.objects.get(live.objectKey)?.bytes).toEqual(Buffer.from("test"));
     expect(storage.objects.has(blob.objectKey)).toBe(true);
   });
@@ -1552,8 +1586,7 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
     const [artifact] = await seed.db.select().from(artifacts).where(eq(artifacts.id, artifactId));
     expect(upload).toMatchObject({ blobId: blob.id });
     expect(artifact).toMatchObject({ blobId: blob.id });
-    for (const claimed of await claimBlobDeletes(worker.db, claim))
-      expect(await deleteClaimedBlob(worker.db, claimed)).toBe(true);
+    await runStorageMaintenance(worker.db, claim);
     expect(destination.objects.size).toBe(0);
     expect(storage.objects.get(blob.objectKey)?.bytes).toEqual(Buffer.from("test"));
     expect((await state(blob.id))?.state).toBe("live");
@@ -1639,8 +1672,7 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
     const ready = await getDownloadableExport(seed.db, fallback.exportId);
     expect(ready?.blobId).toBeTruthy();
     expect(ready?.blobId).not.toBe(blob.id);
-    for (const claimed of await claimBlobDeletes(worker.db, claim))
-      expect(await deleteClaimedBlob(worker.db, claimed)).toBe(true);
+    await runStorageMaintenance(worker.db, claim);
     expect(storage.objects.has(blob.objectKey)).toBe(false);
     expect(await seed.db.select().from(fileBlobs)).toHaveLength(1);
   });
@@ -1753,8 +1785,7 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
       state: "failed",
       blobId: null,
     });
-    for (const claimed of await claimBlobDeletes(rival.db, claim))
-      expect(await deleteClaimedBlob(rival.db, claimed)).toBe(true);
+    await runStorageMaintenance(rival.db, claim);
     expect(storage.objects.size).toBe(0);
     expect((await request()).status).toBe(204);
     expect(putting).toHaveBeenCalledTimes(1);
@@ -1807,8 +1838,7 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
       });
       expect((await state(blob.id))?.state).toBe("deleting");
       expect(storage.objects.has(blob.objectKey)).toBe(true);
-      for (const claimed of await claimBlobDeletes(rival.db, claim))
-        expect(await deleteClaimedBlob(rival.db, claimed)).toBe(true);
+      await runStorageMaintenance(rival.db, claim);
       expect(storage.objects.has(blob.objectKey)).toBe(false);
     } finally {
       controller.abort();
