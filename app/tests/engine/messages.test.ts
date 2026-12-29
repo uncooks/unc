@@ -130,7 +130,12 @@ describe("formatStaleBlockerNudge", () => {
     expect(text).toContain("These blockers have been waiting");
     expect(text).toContain(`${"x".repeat(160)}…`);
     expect(text).not.toContain("x".repeat(161));
-    expect(text).toContain("Then answer your open questions, oldest first: #7 from `ts_2`.");
+    expect(text).toContain(
+      "`todos resolve ID --file PATH`, or `todos assign AGENT --file PATH --blocker ID`",
+    );
+    expect(text).toContain(
+      "Then use `todos answer ID --file PATH` for your open questions, oldest first: #7 from `ts_2`.",
+    );
   });
 });
 

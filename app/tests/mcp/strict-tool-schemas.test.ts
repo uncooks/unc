@@ -142,6 +142,8 @@ const CLI_TOOLS = new Set([
   "resolve_blocker",
 ]);
 
+const isCliTool = (name: JsonValue | undefined) => typeof name === "string" && CLI_TOOLS.has(name);
+
 describe("coordination CLI dialects", () => {
   it("adds exactly the permitted CLI tools for each role and client", async () => {
     const { db, pglite } = await createTestDatabase();
@@ -151,7 +153,7 @@ describe("coordination CLI dialects", () => {
         const listed = (tools: typeof ordinary.tools) =>
           tools
             .map(({ name }) => name)
-            .filter((name) => CLI_TOOLS.has(name))
+            .filter(isCliTool)
             .sort();
         expect(listed(ordinary.tools), id).toEqual([]);
 
@@ -180,7 +182,7 @@ describe("coordination CLI dialects", () => {
           const { tools } = await listServerTools(server);
           expect(listed(tools), label).toEqual([...expected].sort());
           expect(
-            tools.filter(({ name }) => !CLI_TOOLS.has(name)),
+            tools.filter(({ name }) => !isCliTool(name)),
             label,
           ).toEqual(ordinary.tools);
         }

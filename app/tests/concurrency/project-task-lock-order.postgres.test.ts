@@ -4316,6 +4316,7 @@ describePostgres("goal child lock order", () => {
       childTitle: storedChild.title,
       reason: "escalation",
       questionRef: formatTodoRef(goal.session.projectSlug, goal.session.taskNumber, 1),
+      questionSeq: 1,
     });
     const pendingId = options.pending ? ulid() : null;
     if (pendingId)
