@@ -1788,6 +1788,7 @@ describe("core path sealed identity claims", () => {
   it.each([
     { reason: "missing email", user: slackMember({ profile: {} }) },
     { reason: "guest", user: slackMember({ is_restricted: true }) },
+    { reason: "foreign workspace", user: slackMember({ team_id: "T_OTHER" }) },
   ])("$reason produces admin-help and no token", async ({ user }) => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -1795,6 +1796,29 @@ describe("core path sealed identity claims", () => {
       const h = await hold(db, integration);
       expect(await h.arm(user)).toEqual({ expiresAt: null });
       expect(await h.link()).toEqual({ kind: "admin_help" });
+      expect(await db.select().from(externalIdentityClaims)).toHaveLength(0);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("does not allocate a claim when an identity is mapped after the hold is seeded", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { s, integration } = await seedForClaim(db);
+      const h = await hold(db, integration);
+      await db.insert(externalIdentities).values({
+        id: ulid(),
+        accountId: integration.accountId,
+        provider: "slack",
+        externalWorkspaceId: integration.externalWorkspaceId,
+        externalUserId: slackMember().id,
+        userId: s.userId,
+        provenance: "admin_mapping",
+        mappedByUserId: s.userId,
+      });
+
+      expect(await h.arm()).toEqual({ expiresAt: null });
       expect(await db.select().from(externalIdentityClaims)).toHaveLength(0);
     } finally {
       await destroyTestDatabase(pglite);

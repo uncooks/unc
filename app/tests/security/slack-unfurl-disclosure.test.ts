@@ -1548,49 +1548,16 @@ describe("a disabled binding unfurls nothing, and does not throw doing it", () =
     };
   });
 
-  /**
-   * Disconnecting the binding in unc does NOT uninstall the Slack app, so
-   * `link_shared` keeps arriving. `resolveSlackIntegration` does not filter
-   * disabled rows and `processor.event` has no guard, so the handler is the
-   * only thing standing between that traffic and
-   * `defaultSlackClientFactory`, which throws `SlackApiError` for a disabled
-   * binding — and it builds the client outside every `try` in the function.
-   *
-   * The REAL factory is used deliberately. A fake one cannot fail this test,
-   * which is why the throw survived the original suite.
-   */
-  it("returns silently instead of throwing out of the handler", async () => {
+  it("neither stores nor sends an unfurl for a disabled binding", async () => {
     if (!pglite) throw new Error("no database");
     const f = await seedAuthorized(db, pglite);
     await db
       .update(projectIntegrations)
       .set({ disabledAt: new Date(), disabledReason: "disconnected" })
       .where(eq(projectIntegrations.id, f.context.binding.id));
-    const [disabled] = await db
-      .select()
-      .from(projectIntegrations)
-      .where(eq(projectIntegrations.id, f.context.binding.id))
-      .limit(1);
-    if (!disabled) throw new Error("integration vanished");
-
-    await expect(
-      processTestLinkSharedFact(
-        { db: f.db, resolveOrigin: () => ORIGIN },
-        {
-          context: {
-            ...f.context,
-            binding: {
-              ...disabled,
-              ...f.context.binding,
-              disabledAt: disabled.disabledAt,
-              disabledReason: disabled.disabledReason,
-              bindingRevision: disabled.bindingRevision,
-            },
-          },
-          event: linkSharedEvent({ urls: [f.taskUrl] }),
-        },
-      ),
-    ).resolves.toBeUndefined();
+    const client = await share(f, linkSharedEvent({ urls: [f.taskUrl] }));
+    expect(await db.select().from(slackUnfurlProjections)).toHaveLength(0);
+    expect(client.callsTo("chat.unfurl")).toHaveLength(0);
   });
 
   it("cannot resolve a disabled binding into the validated handler context", async () => {

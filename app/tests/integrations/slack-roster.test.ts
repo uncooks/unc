@@ -50,7 +50,7 @@ import {
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { createFakeSlackClient } from "../helpers/fake-slack";
 import { scaffoldTask } from "../helpers/fixtures";
-import { seedSlackIntegration } from "../helpers/slack";
+import { seedSlackBinding, seedSlackIntegration } from "../helpers/slack";
 
 async function runDueRoster(db: AppDb, deps: RosterScanDeps = {}): Promise<{ scanned: number }> {
   const candidates = await db
@@ -662,6 +662,49 @@ describe("usergroup state facts", () => {
       expect(row?.rosterScanError).toBeNull();
       expect(row?.rosterScanTruncated).toBe(false);
       expect(row?.rosterScanStartedAt).toBeNull();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("rearms only the live project binding on a workspace group change", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false });
+      const other = await scaffoldTask(db, {
+        accountId: s.accountId,
+        userId: s.userId,
+        withWorker: false,
+      });
+      const completed = {
+        rosterScanState: "done",
+        rosterScanCompletedAt: new Date(),
+        rosterWarnings: [
+          { roleName: "qa", workspaceName: "qa", kind: "usergroup", match: "exact" },
+        ],
+      } satisfies Parameters<typeof seedSlackBinding>[3];
+      const { integration, binding: live } = await seedSlackIntegration(db, s, {
+        binding: completed,
+      });
+      const disabled = await seedSlackBinding(db, other, integration, {
+        ...completed,
+        disabledAt: new Date(),
+        disabledReason: "disconnected",
+      });
+      const settings = (id: string) =>
+        db
+          .select()
+          .from(slackProjectBindingSettings)
+          .where(eq(slackProjectBindingSettings.projectIntegrationId, id));
+      const before = await settings(disabled.id);
+      expect(before).toMatchObject([completed]);
+
+      await receiveUsergroupChange(db, integration);
+
+      expect(await settings(live.id)).toMatchObject([
+        { rosterScanState: "pending", rosterWarnings: [] },
+      ]);
+      expect(await settings(disabled.id)).toEqual(before);
     } finally {
       await destroyTestDatabase(pglite);
     }

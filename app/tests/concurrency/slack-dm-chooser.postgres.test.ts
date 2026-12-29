@@ -1231,6 +1231,26 @@ describePostgres("core DM decision protocol", () => {
     return { ...group, taskId: selected.taskId };
   }
 
+  async function expectDrainedInput(taskId: string, deliveryId: string) {
+    expect(
+      await seed.db
+        .select()
+        .from(pendingAgentInputs)
+        .where(
+          and(
+            eq(pendingAgentInputs.taskId, taskId),
+            eq(pendingAgentInputs.integrationDeliveryId, deliveryId),
+          ),
+        ),
+    ).toHaveLength(1);
+    const mailbox = await seed.db
+      .select({ drainedAt: taskInputMailbox.drainedAt })
+      .from(taskInputMailbox)
+      .where(and(eq(taskInputMailbox.taskId, taskId), eq(taskInputMailbox.deliveryId, deliveryId)));
+    expect(mailbox).toHaveLength(1);
+    expect(mailbox[0]?.drainedAt).toBeInstanceOf(Date);
+  }
+
   it.each(["before first start", "after ambiguous send"] as const)(
     "materialized leader deletion preserves an ambiguous assignment barrier: %s",
     async (timing) => {
@@ -1385,6 +1405,7 @@ describePostgres("core DM decision protocol", () => {
         agent = await f.startTask(taskId);
         await seed.db.transaction((tx) => armTaskInputMailbox(tx, taskId));
         await runMailboxJobPass(taskId, seed.db, { limit: 64 });
+        await expectDrainedInput(taskId, first.id);
       }
       let replacementId = first.id;
       if (mode !== "mailbox delete") {
@@ -1511,7 +1532,7 @@ describePostgres("core DM decision protocol", () => {
   it.each(["mailbox", "closed"] as const)(
     "terminally rearmed grouped deliveries retain their selected owner and predecessor order: %s",
     async (mode) => {
-      const f = await fixture(true, { preStart: mode === "mailbox" });
+      const f = await fixture(true, { preStart: true });
       try {
         await f.publishSeed("dm", { afterClose: { mode: "reopen", ttlDays: 7 } });
         const { first, second, taskId } = await selectedExisting(f);
@@ -1525,6 +1546,7 @@ describePostgres("core DM decision protocol", () => {
             .from(taskStates)
             .where(eq(taskStates.taskId, taskId));
           if (!state || state.phase === "closed") throw new Error("missing open state");
+          await expectDrainedInput(taskId, first.id);
           await runGuardedTerminalCommand(seed.db, {
             taskId,
             commandId: randomUUID(),

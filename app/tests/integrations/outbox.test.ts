@@ -1674,6 +1674,51 @@ describe("transactional integration outbox", () => {
       lastErrorCode: "ssrf_refused",
     });
   });
+  it("refuses a prepared root when its stored credential is revoked before send", async () => {
+    await profile();
+    channelId = await channel("root");
+    await post();
+    const job = createIntegrationOutboxDispatchJob(db);
+    const claimed = required(
+      (await job.claim(db, { limit: 32 })).find(
+        (op) => op.channelId === channelId && op.op === "create_root",
+      ),
+    );
+    const spec = required(getIntegrationProvider("fixture-outbound").channelKinds?.root?.outbound);
+    expect("prepareSend" in spec).toBe(false);
+    const revokedAt = new Date();
+    const prepareSend = vi.fn(async () => {
+      const prepared = { evidence: { generation: claimed.rootGeneration } };
+      await db
+        .update(fixtureCredentials)
+        .set({ deletedAt: revokedAt })
+        .where(eq(fixtureCredentials.id, key));
+      return prepared;
+    });
+    spec.prepareSend = prepareSend;
+    try {
+      await job.run(claimed);
+    } finally {
+      delete spec.prepareSend;
+    }
+
+    expect(prepareSend).toHaveBeenCalledOnce();
+    expect(
+      await db
+        .select({ deletedAt: fixtureCredentials.deletedAt })
+        .from(fixtureCredentials)
+        .where(eq(fixtureCredentials.id, key)),
+    ).toEqual([{ deletedAt: revokedAt }]);
+    expect(await row(claimed.id)).toMatchObject({
+      status: "failed",
+      lastErrorCode: "destination_unauthorized",
+      sentAt: null,
+    });
+    expect(
+      await db.select().from(taskSubscriptions).where(eq(taskSubscriptions.channelId, channelId)),
+    ).toHaveLength(0);
+    expect(fixtureOutboundControls.calls).toHaveLength(0);
+  });
   it("keeps an in-flight root channel closed while recording and confirming its receipt", async () => {
     await profile();
     channelId = await channel("root");
@@ -1705,17 +1750,6 @@ describe("transactional integration outbox", () => {
     const claimed = required(claims.find((op) => op.id === root.id));
     const input = await readOutboundDestination(db, claimed);
     const prepared = await prepareOutboxSendEvidence(db, claimed);
-    fixtureOutboundControls.revoked = true;
-    try {
-      await db.transaction(async (tx) => {
-        await prepareOutboxAccountAuthority(tx, claimed);
-        await expect(acquireOutboxSendAuthority(tx, input, prepared)).rejects.toThrow(
-          "destination_unauthorized",
-        );
-      });
-    } finally {
-      fixtureOutboundControls.revoked = false;
-    }
     await db.transaction(async (tx) => {
       await prepareOutboxAccountAuthority(tx, claimed);
       const proof = await acquireOutboxSendAuthority(tx, input, prepared);
