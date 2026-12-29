@@ -855,6 +855,7 @@ test.describe("@-mentions", () => {
             data: superjson.serialize({
               files: [
                 { path: "src/lazy-target.ts", type: "blob" },
+                { path: "src/lazy-target-directory", type: "tree" },
                 { path: "src/another-file.ts", type: "blob" },
               ],
             }),
@@ -895,6 +896,7 @@ test.describe("@-mentions", () => {
       await page.keyboard.type("lazy-target");
       release?.();
       await expect(page.getByTestId("mention-file-src/lazy-target.ts")).toBeVisible();
+      await expect(page.getByTestId("mention-file-src/lazy-target-directory")).toHaveCount(0);
       await expect(page.getByTestId("mention-file-src/another-file.ts")).toHaveCount(0);
       await expect(popover.getByText("Loading suggestions...")).toHaveCount(0);
       expect(files.calls).toHaveLength(1);
