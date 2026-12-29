@@ -4,7 +4,7 @@ import { taskEffects } from "@/server/db/schema";
 import {
   armOriginKeyEffects,
   EffectOriginConflictError,
-  loadOriginKeyEffect,
+  loadOriginKeyEffectSet,
   preallocateEffectIntents,
   stableTaskEffectOriginKey,
 } from "@/server/task-state/effects/arm";
@@ -94,13 +94,10 @@ describePostgres("stable task-effect origins under real concurrency", () => {
     });
     if (!claimed) throw new Error("expected one stable-origin lease");
     expect(claimed.id).toBe(firstIntent.id);
-    const loadedLease = await first.db.transaction((tx) =>
-      loadOriginKeyEffect(tx, origin, firstIntent),
-    );
-    expect(loadedLease).toMatchObject({
-      state: "leased",
-      leaseToken: claimed.leaseToken,
-    });
+    const loaded = await first.db.transaction((tx) => loadOriginKeyEffectSet(tx, origin));
+    expect(loaded).toMatchObject([
+      { id: firstIntent.id, state: "leased", leaseToken: claimed.leaseToken },
+    ]);
 
     await expect(
       completeEffect(seeder.db, { id: claimed.id, leaseToken: "not-the-owner" }),

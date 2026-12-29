@@ -106,8 +106,8 @@ import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import {
   appendAndProjectAgentLifecycle,
   appendAndProjectTaskLifecycle,
-  verifyAgentLifecycleProjection,
 } from "@/server/lifecycle/projector";
+import { verifyAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 import { wakeConversationalTaskInTransaction } from "@/server/engine/dormancy-wake";
 
 vi.mock("@/server/runtime/connection", async () => {

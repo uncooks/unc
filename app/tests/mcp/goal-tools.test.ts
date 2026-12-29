@@ -229,8 +229,8 @@ import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import {
   appendAndProjectAgentLifecycle,
   appendAndProjectTaskLifecycle,
-  rebuildAgentLifecycleProjection,
 } from "@/server/lifecycle/projector";
+import { rebuildAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 import { requestGoalChildResultChanges } from "@/server/engine/results/review";
 import { DORMANCY_PARK_STOP_REASON } from "@/server/engine/dormancy-wake";
 import {
