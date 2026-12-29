@@ -1,5 +1,5 @@
 import { signedCommitsBaseMessage } from "@/lib/connection-label";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { ExternalFailureOperation } from "@/lib/chat-failure-operation";
 import type { TaskEffectKind } from "@/lib/task-state/effects";
 import type { ControlEvent } from "@/server/db/json-types";
@@ -225,28 +225,21 @@ interface BlockedEpisode {
   attemptDisposition?: "access" | "transient";
 }
 
-/** Acquire project prefixes in stable order before locking any task in the batch. */
-export async function lockEffectFailurePrefixes(
+/** Acquire the effect's project prefix, if its kind needs one, before its task lock. */
+export async function lockEffectFailurePrefix(
   tx: AppDbOrTx,
-  effects: readonly TaskEffectRow[],
+  effect: TaskEffectRow,
   options: { noWait?: boolean } = {},
 ): Promise<void> {
-  const prefixTaskIds = new Set<string>();
-  for (const effect of effects) {
-    const stage = Object.values<ChatFailureStageSpec>(failureStages).find(
-      (spec) => spec.lockPrefix && spec.kinds.includes(effect.effectKind),
-    );
-    if (stage?.lockPrefix) prefixTaskIds.add(effect.taskId);
-  }
-  const taskIds = [...prefixTaskIds];
-  if (!taskIds.length) return;
-  const owners = await tx
-    .selectDistinct({ projectId: tasks.projectId })
+  const stage = Object.values<ChatFailureStageSpec>(failureStages).find(
+    (spec) => spec.lockPrefix && spec.kinds.includes(effect.effectKind),
+  );
+  if (!stage?.lockPrefix) return;
+  const [owner] = await tx
+    .select({ projectId: tasks.projectId })
     .from(tasks)
-    .where(inArray(tasks.id, taskIds))
-    .orderBy(tasks.projectId);
-  for (const { projectId } of owners)
-    await failureStages.push_pr.lockPrefix(tx, projectId, options);
+    .where(eq(tasks.id, effect.taskId));
+  if (owner) await stage.lockPrefix(tx, owner.projectId, options);
 }
 
 /** Only the transaction that won the terminal CAS can call this function. */

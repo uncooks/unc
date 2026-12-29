@@ -491,7 +491,7 @@ async function settleExhaustedEffects(
       { attempts: row.retryAttempts, firstFailedAt: row.retryFirstFailedAt },
       exhaustedAt,
     );
-    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- settleEffectOwnerMutations locks task owners and declares settlement sources in settlement.ts.
+    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- settleEffectOwnerMutation locks task owners and declares settlement sources in settlement.ts.
     const [settled] = await tx
       .update(taskEffects)
       .set({
