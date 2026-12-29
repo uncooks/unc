@@ -3806,32 +3806,6 @@ describePostgres("product SQL budgets", () => {
     assign: "assign",
   };
 
-  it("commits two concurrent tagged assignments with distinct RPC ids for the same worker", async () => {
-    const fixture = await h.createLiveTask(await freshAccount(), { liveWorker: true });
-    const s = fixture.scaffold;
-    const worker = must(s.worker, "worker");
-    const token = await h.mcpToken(s, s.coordinator, "coordinator");
-    const bodies = ["Investigate first", "Investigate second"];
-    const replies = await Promise.all(
-      bodies.map((content) =>
-        h.callMcpTool(token, "assign", { agent_id: worker.wireName, content }, crypto.randomUUID()),
-      ),
-    );
-    for (const reply of replies) {
-      expect(reply.result?.isError, JSON.stringify(reply)).not.toBe(true);
-      expect(reply.result?.content[0]?.text).toMatch(/^#[1-9]\d*(?:\tqueued)?$/);
-    }
-    expect(new Set(replies.map((reply) => reply.result?.content[0]?.text)).size).toBe(2);
-    const assignments = await h.observer
-      .select({ content: todos.content, target: todos.targetAgentId, kind: todos.kind })
-      .from(todos)
-      .where(eq(todos.taskId, s.taskId))
-      .orderBy(todos.content);
-    expect(assignments).toEqual(
-      bodies.map((content) => ({ content, target: worker.id, kind: "assignment" })),
-    );
-  });
-
   const TODO_KINDS: Record<McpFlow, string> = { "ask-agent": "question", assign: "assignment" };
   const mcpCreated = (id: number) => ({
     content: [{ type: "text", text: `#${String(id)}\tqueued` }],

@@ -13,10 +13,11 @@ import { seedRuntimeAuthorityGates } from "../helpers/runtime-fixtures";
  * the root handle after commit.
  */
 import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { ulid } from "ulid";
-import type { AppDb } from "@/server/db/client";
-import { agents, runtimes, tasks } from "@/server/db/schema";
+import { setTestDb, type AppDb } from "@/server/db/client";
+import { agents, appRelations, runtimes, tasks } from "@/server/db/schema";
 import { mcpAskAgent, mcpAssign, mcpRaiseBlocker } from "@/server/engine/todo-create";
 import { mcpAnswerQuestion, mcpFinishAssignment, mcpResolveBlocker } from "@/server/engine/todos";
 import {
@@ -24,6 +25,9 @@ import {
   type RuntimeBackedMcpMutationTool,
 } from "@/server/mcp/mutation-authority";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
+import { getMcpJwtSecret, signMcpJwt } from "@/server/mcp/auth";
+import { handleMcpRequest } from "@/server/mcp/handler";
+import { formatTaskSessionClaimForTest } from "../helpers/session-claims";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { resetUiHubForTests } from "@/server/ui/hub";
 import { buildMcpSession, scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
@@ -195,6 +199,64 @@ describePostgres("MCP mutation fence delivers queued input after commit", () => 
       mcpAnswerQuestion(tx, f.coordinator, { id: question.id, answer: "yes" }),
     );
     expect(answered).toEqual({ beforeCommit: [], afterCommit: [workerId] });
+  });
+
+  it("commits two concurrent tagged assignments with distinct RPC ids for the same worker", async () => {
+    const { s, workerId, worker } = await fixture();
+    const token = await signMcpJwt(
+      {
+        sub: s.coordinator.wireName,
+        task: formatTaskSessionClaimForTest(s.taskNumber),
+        projectId: s.projectId,
+        role: "coordinator",
+        executionGeneration: 0,
+      },
+      getMcpJwtSecret(),
+    );
+    const call = async (content: string) => {
+      const response = await handleMcpRequest(
+        new Request("http://localhost/mcp", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+            Authorization: `Bearer ${token}`,
+            "mcp-protocol-version": "2024-11-05",
+            "x-unc-client": "workers",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: crypto.randomUUID(),
+            method: "tools/call",
+            params: { name: "assign", arguments: { agent_id: worker.agentWire, content } },
+          }),
+        }),
+      );
+      expect(response.status).toBe(200);
+      return (await response.json()) as {
+        result?: { isError?: boolean; content: { type: string; text: string }[] };
+      };
+    };
+    setTestDb(drizzle({ client: env.pool(4), relations: appRelations }));
+    try {
+      const bodies = ["Investigate first", "Investigate second"];
+      const replies = await Promise.all(bodies.map(call));
+      for (const reply of replies) {
+        expect(reply.result?.isError, JSON.stringify(reply)).not.toBe(true);
+        expect(reply.result?.content[0]?.text).toMatch(/^#[1-9]\d*(?:\tqueued)?$/);
+      }
+      expect(new Set(replies.map((reply) => reply.result?.content[0]?.text)).size).toBe(2);
+      expect(
+        await env.readCommitted(
+          "SELECT content, target_agent_id, kind FROM todos WHERE task_id = $1 ORDER BY content",
+          [s.taskId],
+        ),
+      ).toEqual(
+        bodies.map((content) => ({ content, target_agent_id: workerId, kind: "assignment" })),
+      );
+    } finally {
+      setTestDb(null);
+    }
   });
 
   it("sends nothing when the fenced body throws after queueing", async () => {
