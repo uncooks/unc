@@ -844,6 +844,7 @@ export class TaskEntityMutationBoundary {
   /**
    * Lock every affected task before owner writes, then derive their post-images
    * from those writes. The caller owns the transaction and its retry policy.
+   * With `noWait` a held task raises `RowLockBusyError` instead of waiting.
    */
   async mutateBatchInTransaction<T>(
     tx: Tx,
@@ -853,6 +854,7 @@ export class TaskEntityMutationBoundary {
       taskLocks?: TaskEntityMutationTaskLocks,
     ) => Promise<TaskEntityBatchMutation<T>>,
     lockedOwners?: readonly TaskEntityLockedOwner[],
+    options: { noWait?: boolean } = {},
   ): Promise<TaskEntityMutationCommit<T>> {
     const orderedTaskIds = sortedTaskIds(taskIds);
     if (orderedTaskIds.length === 0) throw new Error("task entity mutation requires a task");
@@ -872,7 +874,7 @@ export class TaskEntityMutationBoundary {
       }
       const owners = lockedOwners
         ? lockedOwners.map(({ task }) => task)
-        : await lockTaskBatch(tx, orderedTaskIds);
+        : await lockTaskBatch(tx, orderedTaskIds, { noWait: options.noWait });
       const existingIds = new Set(owners.map((owner) => owner.id));
       for (const taskId of orderedTaskIds) {
         if (!existingIds.has(taskId)) throw new Error(`task ${taskId} not found`);

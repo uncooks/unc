@@ -14,16 +14,35 @@ import {
   type RuntimeOwnerReconciliationProvider,
 } from "./lease";
 import { reconcileRuntimeEffectOwner } from "./routing";
-import { settleEffectOwnerMutations } from "./settlement";
+import { settleEffectCandidate } from "./settlement";
+import type { TaskEffectRow } from "./claim";
+import type { Tx } from "@/server/task-state/tx";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { prepareExpiredExternalEffectAdmission, settleExternalEffectDomain } from "./external";
 import { sweepRetainedResultDocumentApplications } from "@/server/engine/results/document-application-owner";
+
+/** Expired leases read at a time; a sweep reads on until it is done. */
+export const EXPIRED_LEASE_PAGE_SIZE = 100;
+/** A sweep stops starting rows here, well inside the 30 s due-work claim watchdog. */
+const EXPIRED_LEASE_SWEEP_BUDGET_MS = 10_000;
+
+/** A row's place in the expiry order. The text form keeps the microseconds a `Date` drops. */
+export interface ExpiredLeaseCursor {
+  expiresAt: string;
+  id: string;
+}
 
 export interface SweepExpiredLeasesOptions {
   signal?: AbortSignal;
   limit?: number;
   now?: Date;
   reconciliationProvider?: RuntimeOwnerReconciliationProvider;
+  budgetMs?: number;
+  /**
+   * Carried by the caller from sweep to sweep. A sweep that runs out of time leaves the
+   * last row it tried here, and the next one continues after it. Any other end clears it.
+   */
+  position?: { after: ExpiredLeaseCursor | null };
 }
 
 export interface SweepExpiredLeasesResult {
@@ -41,15 +60,35 @@ function expiredEffectLeaseSql(now?: Date) {
   );
 }
 
-export function expiredEffectCandidatesQuery(db: AppDb, limit: number, now?: Date) {
+export function expiredEffectCandidatesQuery(
+  db: AppDb,
+  limit: number,
+  now?: Date,
+  after: ExpiredLeaseCursor | null = null,
+) {
   return db
-    .select()
+    .select({
+      effect: taskEffects,
+      expiresAt: sql<string>`${taskEffects.leaseExpiresAt}::text`.as("lease_expires_at_text"),
+    })
     .from(taskEffects)
-    .where(expiredEffectLeaseSql(now))
+    .where(
+      and(
+        expiredEffectLeaseSql(now),
+        after
+          ? sql`(${taskEffects.leaseExpiresAt}, ${taskEffects.id}) > (${after.expiresAt}::timestamptz, ${after.id})`
+          : undefined,
+      ),
+    )
     .orderBy(asc(taskEffects.leaseExpiresAt), asc(taskEffects.id))
     .limit(limit);
 }
 
+/**
+ * Recover expired leases oldest first, each in its own transaction, until `limit`
+ * are recovered. A lease whose account cause fence, project or task is held keeps
+ * its state and does not count, so one busy account cannot hold up the others.
+ */
 export async function sweepExpiredLeases(
   db: AppDb,
   options: SweepExpiredLeasesOptions = {},
@@ -61,9 +100,7 @@ export async function sweepExpiredLeases(
   const reconcile = options.reconciliationProvider ?? unavailableRuntimeOwnerReconciliation;
 
   const expiryFilter = expiredEffectLeaseSql(options.now);
-  const effects = await expiredEffectCandidatesQuery(db, limit, options.now);
-  options.signal?.throwIfAborted();
-  const mutations = await settleEffectOwnerMutations(db, effects, async (tx, candidate) => {
+  const settle = async (tx: Tx, candidate: TaskEffectRow) => {
     if (candidate.leaseToken === null) return { outcome: "lost_lease" as const };
     const [state] = await tx
       .select({ taskId: taskStates.taskId })
@@ -150,21 +187,51 @@ export async function sweepExpiredLeases(
       reconciliation: ownerEvidence,
       now: options.now,
     });
-  });
+  };
   const result: SweepExpiredLeasesResult = {
-    inspected: effects.length,
+    inspected: 0,
     rearmed: 0,
     succeeded: 0,
     ambiguous: 0,
     lostLease: 0,
   };
-  for (const mutation of mutations) {
-    if (mutation.outcome === "lost_lease") result.lostLease += 1;
-    else if (mutation.classification === "pending") result.rearmed += 1;
-    else if (mutation.classification === "succeeded") result.succeeded += 1;
-    else if (mutation.classification === "ambiguous") result.ambiguous += 1;
+  const stopAt = performance.now() + (options.budgetMs ?? EXPIRED_LEASE_SWEEP_BUDGET_MS);
+  let after = options.position?.after ?? null;
+  if (options.position) options.position.after = null;
+  let recovered = 0;
+  for (;;) {
+    options.signal?.throwIfAborted();
+    const page = await expiredEffectCandidatesQuery(
+      db,
+      EXPIRED_LEASE_PAGE_SIZE,
+      options.now,
+      after,
+    );
+    for (const { effect, expiresAt } of page) {
+      options.signal?.throwIfAborted();
+      const mutation = await settleEffectCandidate(
+        db,
+        effect,
+        { site: "expired_lease", noWait: true },
+        settle,
+      );
+      after = { expiresAt, id: effect.id };
+      result.inspected += 1;
+      if (mutation?.outcome === "lost_lease") result.lostLease += 1;
+      else if (mutation) {
+        recovered += 1;
+        if (mutation.classification === "pending") result.rearmed += 1;
+        else if (mutation.classification === "succeeded") result.succeeded += 1;
+        else if (mutation.classification === "ambiguous") result.ambiguous += 1;
+      }
+      if (recovered === limit) return result;
+      if (performance.now() >= stopAt) {
+        if (options.position) options.position.after = after;
+        return result;
+      }
+    }
+    if (page.length < EXPIRED_LEASE_PAGE_SIZE) return result;
   }
-  return result;
 }
 
 /**

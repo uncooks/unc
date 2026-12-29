@@ -11,8 +11,9 @@ import { readTaskLifecycleState } from "@/server/engine/task-lifecycle-state";
 export async function lockPushChatFailureProject(
   tx: Parameters<ChatFailureStageOwner>[0],
   projectId: string,
+  options: { noWait?: boolean } = {},
 ): Promise<void> {
-  await lockProjectRow(tx, projectId, "share");
+  await lockProjectRow(tx, projectId, "share", options.noWait ? { nonWaiting: true } : {});
 }
 
 /** Called with the project and task locked by the effect settlement. */

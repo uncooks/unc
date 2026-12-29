@@ -229,6 +229,7 @@ interface BlockedEpisode {
 export async function lockEffectFailurePrefixes(
   tx: AppDbOrTx,
   effects: readonly TaskEffectRow[],
+  options: { noWait?: boolean } = {},
 ): Promise<void> {
   const prefixTaskIds = new Set<string>();
   for (const effect of effects) {
@@ -244,7 +245,8 @@ export async function lockEffectFailurePrefixes(
     .from(tasks)
     .where(inArray(tasks.id, taskIds))
     .orderBy(tasks.projectId);
-  for (const { projectId } of owners) await failureStages.push_pr.lockPrefix(tx, projectId);
+  for (const { projectId } of owners)
+    await failureStages.push_pr.lockPrefix(tx, projectId, options);
 }
 
 /** Only the transaction that won the terminal CAS can call this function. */
