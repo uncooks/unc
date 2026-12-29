@@ -480,7 +480,9 @@ test("TEAM-03 Two workers, a crash and a shutdown", async ({ page }, testInfo) =
               (row) =>
                 row.method === "POST" &&
                 /\/prompt(?:_async)?$/.test(row.path) &&
-                /\(use `todos finish \d+ --file PATH`\)/.test(row.promptText ?? ""),
+                /\[assignment #(\d+)\] from coordinator: [\s\S]* \(use `todos finish \1 --file PATH`\)/.test(
+                  row.promptText ?? "",
+                ),
             ),
           ).toHaveLength(1);
           baseline = rows;
