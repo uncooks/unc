@@ -1,3 +1,7 @@
+import { recordImportedProviderObservationInTransaction } from "@/server/engine/documents";
+import { mutateEditableSlackCanvas } from "@/server/integrations/slack/canvas-mutation-service";
+import { dispatchFakeSlackAttempt } from "../helpers/fake-slack";
+import { nowaitProbe } from "../helpers/postgres-lock-probes";
 import { lockAccountNotDeleting } from "@/server/db/account-deletion-authority";
 import { randomUUID } from "node:crypto";
 import { isJsonObject } from "@/lib/json-value";
@@ -20,11 +24,6 @@ import {
   GENERAL_DOCUMENT_KIND_NAME,
 } from "@/lib/document-markdown";
 import { formatDocumentRevisionRef } from "@/lib/unc-ref";
-import {
-  ProviderRegistry,
-  slackProviderAdapter,
-  type ProviderAdapter,
-} from "@/server/integrations/provider-registry";
 function revisionContentHash(title: string, body: string): string {
   return `sha256:${createHash("sha256").update(`${title}\n${body}`).digest("hex")}`;
 }
@@ -34,10 +33,6 @@ import {
 } from "@/server/integrations/access";
 import {
   bindProviderDocument,
-  claimProviderAction,
-  ProviderEntityError,
-  reconcileProviderAction,
-  recordProviderObservation,
   upsertProviderEntity,
 } from "@/server/integrations/provider-entities";
 import {
@@ -363,8 +358,8 @@ describePostgres("Result card and provider action concurrency", () => {
         .update(documents)
         .set({ currentRevisionId: "case-action-revision", version: 1 })
         .where(eq(documents.id, "case-action-document"));
-      let receiptId = "";
-      await first.db.transaction(async (tx) => {
+      const blocks = [{ id: "S1", tag: "h1", markdown: "# Action race" }];
+      const baseObservationId = await first.db.transaction(async (tx) => {
         await lockAccountNotDeleting(tx, fixture.accountId);
         const context = await lockProviderBindingContext(tx, actionTarget);
         if (!context) throw new Error("action context missing");
@@ -379,55 +374,96 @@ describePostgres("Result card and provider action concurrency", () => {
           creationProvenance: "provider_read",
           createdByUserId: "case-user",
         });
-        await recordProviderObservation(tx, context, {
-          observationId: "case-action-observation",
+        return recordImportedProviderObservationInTransaction(tx, {
+          projectId: fixture.projectId,
+          documentId: "case-action-document",
           bindingId: "case-action-document-binding",
           documentRevisionId: "case-action-revision",
           providerRevisionToken: "case-action-provider-revision",
-          cause: "provider_change",
+          providerContentHash: "case-action-content",
+          providerMetadata: {
+            exactFingerprint: "case-action-provider-revision",
+            semanticFingerprint: "case-action-content",
+            blocks,
+            losses: [],
+            unresolvedContainers: false,
+          },
+          cause: "provider_read",
           providerActorExternalId: "U_PROVIDER_ACTOR",
-          mappedUserId: "case-user",
           observedAt: new Date(),
-          availability: "available",
         });
-        receiptId = (
-          await claimProviderAction(tx, context, {
-            idempotencyKey: "case-action-idempotency",
-            authorizingUserId: "case-user",
-            taskId: fixture.taskId,
-            providerOperation: "update_document",
-            target: "case-action-external-document",
-            preparedPayload: { title: "Action race" },
-          })
-        ).id;
       });
-      const actionAdapter: ProviderAdapter = {
-        ...slackProviderAdapter,
-        id: "fake-action-concurrency",
-        capabilities: new Set([...slackProviderAdapter.capabilities, "action_reconcile" as const]),
-        reconcileAction(input) {
-          return Promise.resolve({
-            kind: "confirmed",
-            scope: input.scope,
-            entity: input.entity,
-            providerIdentity: "case-action-provider-identity",
-            providerActorExternalId: "U_PROVIDER_ACTOR",
-            resultingProviderRevisionToken: "case-action-provider-revision",
-          });
-        },
+      const command = {
+        projectId: fixture.projectId,
+        documentId: "case-action-document",
+        baseRevisionId: "case-action-revision",
+        baseObservationId,
+        commandId: "case-action-idempotency",
+        rationale: "Rename the action race document.",
+        proposed: { title: "Renamed action race document", body: "# Action race" },
+        actor: { kind: "user" as const, userId: "case-user" },
       };
-      const actionRegistry = new ProviderRegistry([actionAdapter]);
-      expect(
-        await reconcileProviderAction(first.db, actionTarget, receiptId, actionRegistry),
-      ).toMatchObject({ state: "confirmed" });
+      type Deps = NonNullable<Parameters<typeof mutateEditableSlackCanvas>[2]>;
+      let mutations = 0;
+      const read: NonNullable<Deps["readDocument"]> = async (input) => ({
+        ...input,
+        attribution: "untrusted_provider_data",
+        providerActorExternalId: "U_PROVIDER_ACTOR",
+        providerRevisionToken: mutations
+          ? "renamed-provider-revision"
+          : "case-action-provider-revision",
+        data: {
+          title: mutations ? command.proposed.title : "Action race document",
+          markdown: "# Action race",
+          exactFingerprint: mutations
+            ? "renamed-provider-revision"
+            : "case-action-provider-revision",
+          semanticFingerprint: mutations ? "renamed-content" : "case-action-content",
+          blocks,
+          losses: [],
+          unresolvedContainers: false,
+        },
+      });
+      const mutate: NonNullable<Deps["mutateDocument"]> = dispatchFakeSlackAttempt(
+        async (input) => {
+          mutations += 1;
+          return read(input);
+        },
+      );
+      const execute = () =>
+        mutateEditableSlackCanvas(first.db, command, {
+          readDocument: read,
+          mutateDocument: mutate,
+        });
+      const saved = await execute();
+      expect(saved).toMatchObject({ kind: "saved", appliedSteps: 1 });
+      await expect(execute()).resolves.toEqual(saved);
+      expect(mutations).toBe(1);
 
+      const probe = await env.session("action replay lock probe");
       await second.query("BEGIN");
       try {
         await second.query("SELECT id FROM account_integrations WHERE id = $1 FOR UPDATE", [
           "case-installation",
         ]);
-        const replay = reconcileProviderAction(first.db, actionTarget, receiptId, actionRegistry);
-        await env.waitUntilBlocked(first);
+        const replay = execute();
+        const settledReplay = replay.then(
+          (value) => ({ value }),
+          (error: Error) => ({ error }),
+        );
+        await env.waitUntilBlocked(first, { operation: replay });
+        expect(
+          await nowaitProbe(
+            probe,
+            "SELECT id FROM integration_entities WHERE external_id = 'case-action-external-document' FOR UPDATE NOWAIT",
+          ),
+        ).toBe("acquired");
+        expect(
+          await nowaitProbe(
+            probe,
+            "SELECT id FROM document_bindings WHERE id = 'case-action-document-binding' FOR UPDATE NOWAIT",
+          ),
+        ).toBe("acquired");
         if (removal === "entity") {
           await second.query(
             `UPDATE integration_entities
@@ -447,22 +483,21 @@ describePostgres("Result card and provider action concurrency", () => {
                  provider_scope_id, origin,
                  integration_entity_id, project_integration_id, state,
                  current_observation_id, creation_provenance, lifecycle_revision,
-                 binding_revision, created_by_user_id, removed_at, created_at, updated_at
+                 project_binding_revision, created_by_user_id, removed_at, created_at, updated_at
                )
                SELECT 'case-action-document-binding-replacement', account_id, project_id,
                       document_id, account_integration_id, provider_scope_id, origin,
                       integration_entity_id, project_integration_id, 'live', NULL,
                       creation_provenance,
-                      lifecycle_revision, binding_revision, created_by_user_id, NULL, now(), now()
+                      lifecycle_revision, project_binding_revision, created_by_user_id, NULL, now(), now()
                  FROM document_bindings
                 WHERE id = 'case-action-document-binding'`,
             );
           }
         }
         await second.query("COMMIT");
-        await expect(replay).rejects.toEqual(
-          expect.objectContaining<Partial<ProviderEntityError>>({ code: "receipt_scope_mismatch" }),
-        );
+        expect(await settledReplay).toEqual({ error: expect.any(Error) });
+        expect(mutations).toBe(1);
       } catch (error) {
         await second.query("ROLLBACK");
         throw error;

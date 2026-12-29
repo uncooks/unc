@@ -89,10 +89,7 @@ import {
   type IntegrationTx,
   type ProviderBindingContext,
 } from "@/server/integrations/access";
-import {
-  ProviderStorageError,
-  type ProviderStorageTimestamps,
-} from "@/server/integrations/provider-storage";
+import { ProviderStorageError } from "@/server/integrations/provider-storage";
 import { requestCanvasSyncForAccountIntegration } from "./canvas-sync-requests";
 
 type SlackSecretRow = typeof slackInstallationSecrets.$inferSelect;
@@ -1515,32 +1512,6 @@ export async function recordSlackInboundTelemetry(
   });
 }
 
-export async function recordSlackRateLimit(
-  db: AppDb,
-  fence: SlackInstallationFence,
-  value: Readonly<{ at: Date; minute: number | null }>,
-): Promise<boolean> {
-  return db.transaction(async (tx) => {
-    const current = await lockSlackAccountIntegration(tx, fence.accountIntegrationId);
-    if (
-      !current ||
-      current.accountId !== fence.accountId ||
-      current.lifecycleRevision !== fence.lifecycleRevision ||
-      current.accessRevision !== fence.accessRevision ||
-      current.disabledAt !== null ||
-      current.healthCheckedAt === null ||
-      current.healthError !== null
-    )
-      return false;
-    const rows = await tx
-      .update(slackInstallationSecrets)
-      .set({ rateLimitedAt: value.at, rateLimitedMinute: value.minute, updatedAt: value.at })
-      .where(eq(slackInstallationSecrets.accountIntegrationId, current.id))
-      .returning({ id: slackInstallationSecrets.accountIntegrationId });
-    return rows.length > 0;
-  });
-}
-
 export async function recordSlackAppId(
   db: AppDb,
   fence: SlackInstallationFence,
@@ -1606,179 +1577,10 @@ export async function recordSlackBotId(
   });
 }
 
-export interface SlackAdapterInstallationWrite {
-  externalWorkspaceId: string;
-  externalWorkspaceName?: string | null;
-  botToken: string;
-  signingSecret: string;
-  botUserId: string;
-  appId?: string | null;
-  selfServeClaimEnabled: boolean;
-  defaultProjectId?: string | null;
-  rateLimitedAt?: Date | null;
-  rateLimitedMinute?: number | null;
-  lastInboundEventAt?: Date | null;
-  lastInboundEventType?: string | null;
-  lastInboundEventChannelId?: string | null;
-  healthCheckedAt?: Date | null;
-  healthError?: string | null;
-}
-
 export type SlackProjectSettingsWrite = Omit<
   SlackSettingsInsert,
   "projectIntegrationId" | "projectId" | "createdAt" | "updatedAt"
 >;
-
-/** Slack-adapter-only write. Raw bot and signing secrets never cross the shared service. */
-export async function writeSlackAdapterInstallationSecrets(
-  tx: IntegrationTx,
-  context: ProviderBindingContext,
-  values: SlackAdapterInstallationWrite,
-  timestamps: ProviderStorageTimestamps = context.integration,
-): Promise<void> {
-  await assertAccountNotDeletingAuthorityHeld(tx, context.integration.accountId);
-  try {
-    const locked = await lockProviderSystemBindingContext(
-      tx,
-      {
-        accountIntegrationId: context.integration.id,
-        bindingId: context.binding.id,
-        projectId: context.project.id,
-        provider: "slack",
-        lifecycleRevision: context.integration.lifecycleRevision,
-        accessRevision: context.integration.accessRevision,
-        bindingRevision: context.binding.bindingRevision,
-      },
-      { aggregateLock: "no key update" },
-    );
-    if (
-      !locked?.integration.externalWorkspaceId ||
-      locked.integration.externalWorkspaceId !== context.integration.externalWorkspaceId ||
-      values.externalWorkspaceId !== locked.integration.externalWorkspaceId
-    ) {
-      throw new ProviderStorageError("provider_context_stale");
-    }
-    if (values.defaultProjectId) {
-      const [defaultProject] = await tx
-        .select({ id: projects.id })
-        .from(projects)
-        .where(
-          and(
-            eq(projects.id, values.defaultProjectId),
-            eq(projects.accountId, locked.integration.accountId),
-          ),
-        )
-        .limit(1)
-        .for("share");
-      if (!defaultProject) throw new ProviderStorageError("provider_context_stale");
-    }
-    const encryptedValues = {
-      ...values,
-      ...encryptSlackInstallationSecrets(
-        locked.integration.id,
-        values.botToken,
-        values.signingSecret,
-      ),
-    };
-    await tx
-      .insert(slackInstallationSecrets)
-      .values({
-        ...encryptedValues,
-        accountIntegrationId: locked.integration.id,
-        accountId: locked.integration.accountId,
-        provider: "slack",
-        createdAt: timestamps.createdAt,
-        updatedAt: timestamps.updatedAt,
-      })
-      .onConflictDoUpdate({
-        target: slackInstallationSecrets.accountIntegrationId,
-        set: {
-          ...encryptedValues,
-          accountId: locked.integration.accountId,
-          provider: "slack",
-          createdAt: timestamps.createdAt,
-          updatedAt: timestamps.updatedAt,
-        },
-      });
-  } catch (error) {
-    if (error instanceof ProviderStorageError) throw error;
-    throw new ProviderStorageError("provider_storage_write_failed");
-  }
-}
-
-export async function writeSlackProjectBindingSettings(
-  tx: IntegrationTx,
-  context: ProviderBindingContext,
-  values: SlackProjectSettingsWrite,
-  timestamps: ProviderStorageTimestamps = context.binding,
-): Promise<void> {
-  await assertAccountNotDeletingAuthorityHeld(tx, context.integration.accountId);
-  requireSlackContext(context);
-  try {
-    const locked = await lockProviderSystemBindingContext(
-      tx,
-      {
-        accountIntegrationId: context.integration.id,
-        bindingId: context.binding.id,
-        projectId: context.project.id,
-        provider: "slack",
-        lifecycleRevision: context.integration.lifecycleRevision,
-        accessRevision: context.integration.accessRevision,
-        bindingRevision: context.binding.bindingRevision,
-      },
-      { aggregateLock: "no key update" },
-    );
-    if (
-      !locked ||
-      locked.integration.externalWorkspaceId !== context.integration.externalWorkspaceId
-    ) {
-      throw new ProviderStorageError("provider_context_stale");
-    }
-    await tx
-      .insert(slackProjectBindingSettings)
-      .values({
-        ...values,
-        projectIntegrationId: locked.binding.id,
-        projectId: locked.project.id,
-        createdAt: timestamps.createdAt,
-        updatedAt: timestamps.updatedAt,
-      })
-      .onConflictDoUpdate({
-        target: slackProjectBindingSettings.projectIntegrationId,
-        set: {
-          ...values,
-          projectId: locked.project.id,
-          createdAt: timestamps.createdAt,
-          updatedAt: timestamps.updatedAt,
-        },
-      });
-    if (values.rosterScanState === "pending") await armRosterScan(tx, [locked.integration.id]);
-  } catch (error) {
-    if (error instanceof ProviderStorageError) throw error;
-    throw new ProviderStorageError("provider_storage_write_failed");
-  }
-}
-
-function requireSlackContext(context: ProviderBindingContext): void {
-  if (context.integration.provider !== "slack") {
-    throw new ProviderStorageError("provider_context_stale");
-  }
-}
-
-export interface SlackInstallationSummary {
-  accountIntegrationId: string;
-  externalWorkspaceId: string;
-  externalWorkspaceName: string | null;
-  botUserId: string;
-  appId: string | null;
-  selfServeClaimEnabled: boolean;
-  defaultProjectId: string | null;
-  rateLimitedAt: Date | null;
-  rateLimitedMinute: number | null;
-  lastInboundEventAt: Date | null;
-  lastInboundEventType: string | null;
-  lastInboundEventChannelId: string | null;
-}
 
 /** Redacted public-settings projection. Secret columns never enter the router. */
 export async function listSlackProjectBindingProjections(db: DbReader, projectId: string) {
@@ -2347,32 +2149,6 @@ export async function listSlackBindingAdminContexts(
     binding: mergeSlackBinding(row.binding, row.settings),
     project: row.project,
   }));
-}
-
-export async function readSlackInstallationSummary(
-  tx: IntegrationTx,
-  context: ProviderBindingContext,
-): Promise<SlackInstallationSummary | null> {
-  requireSlackContext(context);
-  const [row] = await tx
-    .select({
-      accountIntegrationId: slackInstallationSecrets.accountIntegrationId,
-      externalWorkspaceId: slackInstallationSecrets.externalWorkspaceId,
-      externalWorkspaceName: slackInstallationSecrets.externalWorkspaceName,
-      botUserId: slackInstallationSecrets.botUserId,
-      appId: slackInstallationSecrets.appId,
-      selfServeClaimEnabled: slackInstallationSecrets.selfServeClaimEnabled,
-      defaultProjectId: slackInstallationSecrets.defaultProjectId,
-      rateLimitedAt: slackInstallationSecrets.rateLimitedAt,
-      rateLimitedMinute: slackInstallationSecrets.rateLimitedMinute,
-      lastInboundEventAt: slackInstallationSecrets.lastInboundEventAt,
-      lastInboundEventType: slackInstallationSecrets.lastInboundEventType,
-      lastInboundEventChannelId: slackInstallationSecrets.lastInboundEventChannelId,
-    })
-    .from(slackInstallationSecrets)
-    .where(eq(slackInstallationSecrets.accountIntegrationId, context.integration.id))
-    .limit(1);
-  return row ?? null;
 }
 
 /** App Home index uses only owner-owned logical channels and delivered activity. */

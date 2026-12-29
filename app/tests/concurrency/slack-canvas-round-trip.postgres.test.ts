@@ -1,3 +1,4 @@
+import { requestCanvasSync } from "@/server/integrations/slack/canvas-sync-requests";
 import { useFakeContentionClock } from "../helpers/contention-clock";
 import { nowaitProbe, deadlockCount } from "../helpers/postgres-lock-probes";
 import {
@@ -84,7 +85,6 @@ import { requestCanvasSyncForAccountIntegration } from "@/server/integrations/sl
 import {
   claimCanvasBindingWork,
   runClaimedCanvasBindingWork,
-  markCanvasMirrorDirty,
 } from "@/server/integrations/slack/canvas-mirror";
 import { readCanvasMirror } from "@/server/integrations/slack/canvas-binding-state";
 import {
@@ -2791,10 +2791,9 @@ describePostgres("editable Slack Canvas round-trip races", () => {
       .update(accountIntegrations)
       .set({ disabledAt: new Date(), disabledReason: "uninstalled" })
       .where(eq(accountIntegrations.id, fixture.integration.integration.id));
-    await markCanvasMirrorDirty(first.db, {
-      projectId: fixture.scaffold.projectId,
-      documentId: fixture.document.id,
-    });
+    await requestCanvasSync(first.db, [
+      { projectId: fixture.scaffold.projectId, documentId: fixture.document.id, access: false },
+    ]);
     await requestCanvasSyncForAccountIntegration(first.db, fixture.integration.integration.id);
     remote.client.calls.splice(0);
     await runMirrorPasses(first.db, remote, 3);
@@ -2833,10 +2832,9 @@ describePostgres("editable Slack Canvas round-trip races", () => {
       );
     if (!before) throw new Error("missing deleted Canvas binding");
     remote.setReadError("canvas_deleted");
-    await markCanvasMirrorDirty(first.db, {
-      projectId: fixture.scaffold.projectId,
-      documentId: fixture.document.id,
-    });
+    await requestCanvasSync(first.db, [
+      { projectId: fixture.scaffold.projectId, documentId: fixture.document.id, access: false },
+    ]);
     await runMirrorPasses(first.db, remote, 20);
 
     const bindings = await first.db

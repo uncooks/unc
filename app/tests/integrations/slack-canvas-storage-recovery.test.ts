@@ -1,3 +1,4 @@
+import { clearProjectCanvasDeletionFence } from "../helpers/slack-canvas-fixtures";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { runCanvasMirrorLanes, runCanvasSyncDrainLane } from "../helpers/canvas-due-work";
 import { createHash } from "node:crypto";
@@ -51,7 +52,6 @@ import {
   canvasSemanticHash,
   canvasTitleText,
   cleanupProjectCanvasMirrors,
-  clearProjectCanvasDeletionFence,
   remirrorCanvasDocument,
   renderCanvasDocument,
 } from "@/server/integrations/slack/canvas-mirror";

@@ -52,8 +52,6 @@ import {
 } from "./provider-entities";
 import {
   bindingWorkId,
-  detachDocumentBindings,
-  documentBindingPinsDocument,
   markBindingWork,
   syncDesiredDocumentRevision,
 } from "./provider-binding-detach";
@@ -65,13 +63,7 @@ import {
  */
 
 export { providerScopeIdentity, resolveProviderScopeId };
-export {
-  bindingWorkId,
-  detachDocumentBindings,
-  documentBindingPinsDocument,
-  markBindingWork,
-  syncDesiredDocumentRevision,
-};
+export { bindingWorkId, markBindingWork, syncDesiredDocumentRevision };
 
 export type SyncDb = AppDb | Tx;
 export type DocumentBindingRow = typeof documentBindings.$inferSelect;
@@ -141,9 +133,6 @@ export const BINDING_WORK_LEASE_MS = 10 * 60 * 1_000;
  */
 export const SYSTEM_STEP_DISPATCH_CLAIM_TTL_MS = BINDING_WORK_LEASE_MS;
 export const BINDING_WORK_MAX_BACKOFF_MS = 60 * 60 * 1_000;
-export const BINDING_CAPABILITY_REPROBE_MS = 24 * 60 * 60 * 1_000;
-const DEFAULT_RELEASE_DELAY_MS = 1_000;
-
 export class BindingWorkLeaseLostError extends Error {
   constructor() {
     super("binding work lease lost");
@@ -568,13 +557,6 @@ export function leaseBindingWorkCandidateQuery(
     .returning();
 }
 
-export async function claimDueBindingWork(
-  db: AppDb,
-  input: BindingWorkClaimInput,
-): Promise<BindingWorkRow | null> {
-  return claimDueBindingWorkWith(db, input, (_tx, work) => work);
-}
-
 export async function claimDueBindingWorkWithDocument(
   db: AppDb,
   input: BindingWorkClaimInput,
@@ -812,33 +794,6 @@ async function requireSystemOpFence(
   }
 }
 
-/** Extend a live lease and the dispatch claims of the steps it holds. */
-export async function renewBindingWorkLease(db: SyncDb, fence: BindingWorkFence): Promise<boolean> {
-  const rows = await db
-    .update(documentBindingWork)
-    .set({
-      leaseExpiresAt: sql`CURRENT_TIMESTAMP + (${BINDING_WORK_LEASE_MS} * INTERVAL '1 millisecond')`,
-      updatedAt: sql`CURRENT_TIMESTAMP`,
-    })
-    .where(leaseHeld(fence))
-    .returning({ projectId: documentBindingWork.projectId });
-  const renewed = rows[0];
-  if (!renewed) return false;
-  await db
-    .update(integrationActionReceiptSteps)
-    .set({
-      dispatchClaimExpiresAt: sql`CURRENT_TIMESTAMP + (${SYSTEM_STEP_DISPATCH_CLAIM_TTL_MS} * INTERVAL '1 millisecond')`,
-    })
-    .where(
-      and(
-        eq(integrationActionReceiptSteps.projectId, renewed.projectId),
-        eq(integrationActionReceiptSteps.dispatchToken, fence.token),
-        inArray(integrationActionReceiptSteps.state, ["ready", "dispatch_unknown"]),
-      ),
-    );
-  return true;
-}
-
 /** Release-time observation includes blocks arriving after pre-I/O admission. */
 function bindingWorkExternalBlockSql(): SQL<boolean> {
   return sql<boolean>`(${externalBlockedWorkSql("document_binding_work", sql`${documentBindingWork.id}`)}
@@ -1015,16 +970,6 @@ export async function releaseFailedBindingWork(
   return opts.observeExternalBlock
     ? { result: rows.length > 0, externalBlocked: rows[0]?.externalBlocked ?? false }
     : rows.length > 0;
-}
-
-/** Release until the capability reprobe, 24 hours after `now`. */
-export async function releaseBindingWorkForReprobe(
-  db: SyncDb,
-  fence: BindingWorkFence,
-  now: Date,
-): Promise<Date | null> {
-  const next = new Date(now.getTime() + BINDING_CAPABILITY_REPROBE_MS);
-  return (await releaseBindingWork(db, fence, { nextAttemptAt: next })) === "lost" ? null : next;
 }
 
 /** Delete the fence holder's work row, whatever marks landed since the claim. */
