@@ -5,7 +5,6 @@ import {
   type TaskStateGalleryCase,
 } from "@/components/task-state/fixtures/gallery-cases";
 import { taskStateSchema } from "@/lib/task-state/state";
-import { taskStateSchema } from "@/lib/task-state/state";
 import { activityOrder, attentionOrder, modeOrder } from "@/lib/task-state/sets";
 import { taskStateMark } from "@/lib/task-state/presentation";
 import { statusMarkEnum } from "@/lib/status-tone";
@@ -47,7 +46,6 @@ describe("task-state gallery catalog", () => {
   });
 
   it.each(TASK_STATE_GALLERY_CASES)("$id is a valid entity", (galleryCase) => {
-    expect(taskStateSchema.safeParse(galleryCase.state).success).toBe(true);
     expect(taskStateSchema.safeParse(galleryCase.state).success).toBe(true);
   });
 
