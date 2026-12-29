@@ -30,4 +30,12 @@ export const FAMILY_TITLES: readonly (readonly [module: string, title: string])[
  * covers agent connections only; these are reached through a shell CLI whose
  * schemas never enter an agent's context.
  */
-export const CLI_ONLY_TOOLS: Readonly<Record<string, string>> = {};
+export const CLI_ONLY_TOOLS: Readonly<Record<string, string>> = {
+  add_worker: "Worker creation is available through `workers add`.",
+  ask_agent: "Questions between colleagues are available through `workers ask`.",
+  assign: "Assignments between colleagues are available through `workers assign`.",
+  fork_agent: "Worker forking is available through `workers fork`.",
+  get_agent: "Agent details are available through `workers get`.",
+  list_agents: "The task's agent roster is available through `workers list`.",
+  stop_agent: "Worker shutdown is available through `workers stop`.",
+};

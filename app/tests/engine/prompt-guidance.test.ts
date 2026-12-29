@@ -82,6 +82,12 @@ describe("task-state solo reference guidance", () => {
     expect(rolesWorkflows).not.toContain("In a solo workflow");
   });
 
+  it.each(["worker", "validator"])("only teaches workers ask to the %s", (role) => {
+    const prompt = readFileSync(`src/server/engine/prompts/${role}.md`, "utf8");
+    expect(prompt).toContain("`workers ask AGENT --content TEXT`");
+    expect(prompt).not.toMatch(/`(?:ask_agent|workers (?:list|get|assign|add|fork|stop))\b/);
+  });
+
   it("keeps memory review out of plan validation", () => {
     expect(validator).toContain(
       "- Read relevant memories to help you orient. Do not audit existing memories during plan validation.",
@@ -101,11 +107,13 @@ describe("task-state solo reference guidance", () => {
   it("keeps workflow names without restricting delegation or selecting a solo prompt", () => {
     expect(rolesWorkflows).toContain("named `solo` with a `coordinator-solo` role");
     expect(rolesWorkflows).toContain("not which roles can join later");
-    expect(rolesWorkflows).toContain("Delegation tools are always registered");
-    expect(rolesWorkflows).toContain("refresh `list_agents` before deciding to work alone");
+    expect(rolesWorkflows).toContain(
+      "The `workers` CLI is available whether or not colleagues have joined",
+    );
+    expect(rolesWorkflows).toContain("refresh `workers list` before deciding to work alone");
     expect(rolesWorkflows).toContain("Once a non-validator colleague joins");
     expect(rolesWorkflows).toContain(
-      "delegates suitable work with `assign` and questions with `ask_agent`",
+      "delegates suitable work with `workers assign` and questions with `workers ask`",
     );
     expect(rolesWorkflows).not.toContain("constrained to the worker roles listed in it");
     expect(rolesWorkflows).not.toContain("gives the coordinator a different default prompt");

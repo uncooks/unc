@@ -1202,9 +1202,9 @@ export const VALIDATION_GROUP: Group = {
       onBarrel: true,
       what: "The goal already holds its budget of live agents: the goalie plus three validators. Names the counts and the way to free a slot.",
       senders: ["server/engine/goal-validator-instances.ts"],
-      recipient: "the goalie, as a tool error",
+      recipient: "the goalie, as a tool or command error",
       trigger:
-        "goalie `request_validation` or `add_worker` would take the goal past 4 live or spawn-reserved agents",
+        "goalie `request_validation` or `workers add` would take the goal past 4 live or spawn-reserved agents",
       branches: [],
       variants: [
         {

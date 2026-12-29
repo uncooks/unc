@@ -59,7 +59,11 @@ beforeEach(() => {
 });
 
 interface ToolResponse {
-  result?: { content: { type: string; text: string }[]; isError?: boolean };
+  result?: {
+    content: { type: string; text: string }[];
+    isError?: boolean;
+    _meta?: { "unc/refusal"?: boolean };
+  };
   error?: { message: string };
 }
 
@@ -67,7 +71,16 @@ async function callTool(
   token: string,
   name: string,
   args: Record<string, JsonValue> = {},
-  client?: "mem" | "doc",
+  client: "mem" | "doc" | "workers" | undefined = [
+    "assign",
+    "add_worker",
+    "fork_agent",
+    "stop_agent",
+    "ask_agent",
+    "list_agents",
+  ].includes(name)
+    ? "workers"
+    : undefined,
 ): Promise<ToolResponse> {
   const response = await handleMcpRequest(
     new Request("http://localhost/mcp", {
@@ -626,8 +639,13 @@ describe("MCP user pause endpoint gate", () => {
         ["submit_result", { command_id: "paused-result", summary: "Must not submit" }],
         ["run_dev_server", { command: "pnpm dev", cwd: "/w1" }],
       ];
-      for (const [tool, args] of cases)
-        expectPaused(await callTool(token, tool, args), "coordinator", tool);
+      for (const [tool, args] of cases) {
+        const response = await callTool(token, tool, args);
+        expectPaused(response, "coordinator", tool);
+        if (["assign", "add_worker", "fork_agent", "stop_agent"].includes(tool)) {
+          expect(response.result?._meta?.["unc/refusal"], tool).toBe(true);
+        }
+      }
       expectPaused(
         await callTool(
           token,

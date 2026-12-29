@@ -52,6 +52,7 @@ async function callTool(
         Accept: "application/json, text/event-stream",
         Authorization: `Bearer ${token}`,
         "mcp-protocol-version": "2024-11-05",
+        ...(["assign", "ask_agent"].includes(toolName) ? { "x-unc-client": "workers" } : {}),
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -280,6 +281,7 @@ describe("get_todo pending-input acknowledgement", () => {
         agent_id: s.worker.wireName,
         content: "Independent assignment",
       });
+      expect(independentAssignment.result?.isError, getText(independentAssignment)).not.toBe(true);
       const assignmentId = (readCoordinationText(getText(independentAssignment)) as { id: number })
         .id;
       const finished = await callTool(workerToken, "finish_assignment", {

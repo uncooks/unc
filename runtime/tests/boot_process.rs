@@ -25,7 +25,7 @@ async fn claude_resume_sender_needs_no_node_and_stays_live_for_peer_check() {
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("start");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let mut helper = tokio::process::Command::new(env!("CARGO_BIN_EXE_unc"))
+    let mut helper = tokio::process::Command::new(env!("CARGO_BIN_EXE_runtime"))
         .arg(RESUME_HOOK_ARG)
         .arg(&socket)
         .env_clear()
@@ -103,8 +103,9 @@ impl Fixture {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     fn start(&self, port: u16, adapters: &str) -> Runtime {
-        let log = std::fs::File::create(self.root.path().join("runtime.log")).unwrap();
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_unc"));
+        let stdout = std::fs::File::create(self.root.path().join("runtime.log")).unwrap();
+        let stderr = std::fs::File::create(self.root.path().join("runtime.stderr.log")).unwrap();
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_runtime"));
         command
             .args([
                 "connect",
@@ -128,7 +129,9 @@ impl Fixture {
             .env("CODEX_HOME", self.root.path().join("codex-home"))
             .env("HOME", self.root.path())
             .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("RUST_LOG")
             .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
+            .env_remove("HYPERDX_API_KEY")
             .env(
                 "DOCKER_HOST",
                 format!(
@@ -137,8 +140,8 @@ impl Fixture {
                 ),
             )
             .env("PATH", self.tools.as_os_str())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
+            .stdout(stdout)
+            .stderr(stderr)
             .kill_on_drop(true);
         unsafe {
             command.pre_exec(|| {
@@ -158,6 +161,11 @@ struct Runtime {
     child: tokio::process::Child,
     root: PathBuf,
 }
+fn runtime_logs(root: &Path) -> String {
+    let stdout = std::fs::read_to_string(root.join("runtime.log")).unwrap_or_default();
+    let stderr = std::fs::read_to_string(root.join("runtime.stderr.log")).unwrap_or_default();
+    format!("{stdout}{stderr}")
+}
 impl Runtime {
     fn term(&self) {
         nix::sys::signal::kill(
@@ -169,12 +177,7 @@ impl Runtime {
     async fn wait(&mut self) -> std::process::ExitStatus {
         tokio::time::timeout(T, self.child.wait())
             .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "runtime did not stop: {}",
-                    std::fs::read_to_string(self.root.join("runtime.log")).unwrap()
-                )
-            })
+            .unwrap_or_else(|_| panic!("runtime did not stop: {}", runtime_logs(&self.root)))
             .unwrap()
     }
 }
@@ -202,8 +205,7 @@ async fn wait_file(path: &Path) {
         panic!(
             "missing {}: {}",
             path.display(),
-            std::fs::read_to_string(path.parent().unwrap().parent().unwrap().join("runtime.log"))
-                .unwrap_or_default()
+            runtime_logs(path.parent().unwrap().parent().unwrap())
         )
     });
 }
@@ -300,6 +302,11 @@ async fn cached_boot_connects_before_discovery_and_publishes_fresh_catalog() {
     );
     runtime.term();
     assert!(runtime.wait().await.success());
+    let stdout = std::fs::read_to_string(fixture.root.path().join("runtime.log")).unwrap();
+    assert!(
+        stdout.contains("using cached adapter catalog; discovery will run in background"),
+        "missing the binary's startup info event with RUST_LOG unset:\n{stdout}"
+    );
 }
 
 #[tokio::test]
@@ -313,7 +320,7 @@ async fn invalid_outbox_path_exits_nonzero() {
     .unwrap();
     let mut runtime = fixture.start(1, "codex");
     assert!(!runtime.wait().await.success());
-    let log = std::fs::read_to_string(fixture.root.path().join("runtime.log")).unwrap();
+    let log = runtime_logs(fixture.root.path());
     assert!(log.contains("fatal WebSocket client error"), "{log}");
     assert!(log.contains("outbox"), "{log}");
 }
@@ -417,7 +424,7 @@ async fn unexpected_kbs_status_exits_with_generic_fatal_error() {
     let mut runtime = fixture.start(port, "codex");
     assert_eq!(runtime.wait().await.code(), Some(1));
     server.abort();
-    let log = std::fs::read_to_string(fixture.root.path().join("runtime.log")).unwrap();
+    let log = runtime_logs(fixture.root.path());
     assert!(
         log.contains("key broker returned unexpected HTTP 426 for /api/kbs/v0/auth"),
         "{log}"
@@ -459,7 +466,7 @@ async fn unauthorized_reattest_exits_with_configuration_error() {
     });
     let status = tokio::time::timeout(T, runtime.wait())
         .await
-        .expect("unauthorized re-attest must terminate unc");
+        .expect("unauthorized re-attest must terminate the runtime");
     server.abort();
     assert_eq!(status.code(), Some(78));
 }
@@ -495,7 +502,7 @@ async fn init_launch_signer_denials_exit_78_before_storage_or_spawn() {
                 "--mode",
                 "kata",
                 "--",
-                "unc",
+                "runtime",
                 "connect",
                 "--url",
                 &format!("ws://{addr}/ws/runtime"),

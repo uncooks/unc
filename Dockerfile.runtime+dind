@@ -29,7 +29,7 @@
 #     -v unc-docker-data:/var/lib/docker \     # or overlay2 degrades to vfs
 #     -v unc-repos:/home/unc/repos \
 #     ghcr.io/uncooks/unc/runtime-dind:<version> \
-#     unc connect --url wss://… --runtime-id … --repos-dir /home/unc/repos
+#     runtime connect --url wss://… --runtime-id … --repos-dir /home/unc/repos
 #
 # Without the /var/lib/docker volume the data-root sits on the container's own
 # overlayfs, overlay2 refuses to stack, and docker silently falls back to `vfs`,
@@ -85,7 +85,7 @@ ENV UNC_DOCKER_SOCKET=unix:///run/unc-docker/dockerd.sock \
     UNC_DOCKER_OWNED=1
 
 # unc-init as PID 1 runs the dockerd prepare step, then starts the command
-# as RUN_AS_USER (default unc). Pass e.g. `[unc, connect, …]`. unc-init forwards
+# as RUN_AS_USER (default unc). Pass e.g. `[runtime, connect, …]`. unc-init forwards
 # signals with real handlers (see Dockerfile.kata-base) and reaps the dockerd tree.
 ENTRYPOINT ["/usr/local/bin/unc-init", "--mode", "plain", "--prepare", "/usr/local/bin/entrypoint-dind-plain.sh", "--"]
-CMD ["unc"]
+CMD ["runtime"]

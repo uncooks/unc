@@ -20,6 +20,7 @@ Two of them are published. `Dockerfile.runtime` is `ghcr.io/uncooks/unc/runtime`
 `Dockerfile.runtime` bakes in Node.js 26.15.0, Python 3.15.3, uv 0.13.13, and pnpm 12.28.0. It also carries:
 
 - Claude Code, Codex, and OpenCode.
+- The `runtime` binary and the `mem`, `doc`, and `workers` commands on the agents’ `PATH`.
 - [Playwright](https://github.com/microsoft/playwright) with Chromium, and [`playwright-cli`](https://github.com/microsoft/playwright-cli).
 - A C compiler and common development headers, for native Node modules and Rust crates with C dependencies.
 - The system libraries Firefox needs, so `playwright install firefox` works without root.
@@ -47,10 +48,10 @@ Agents can't create entries directly in `/home/unc`. See [Isolation](/concepts/r
 ENV UNC_RUNTIME_HOME_DIRS=".gradle .m2"
 ```
 
-If your image overrides `ENTRYPOINT`, keep `runtime-home` in front of `unc`:
+If your image overrides `ENTRYPOINT`, keep `runtime-home` in front of `runtime`:
 
 ```dockerfile
-ENTRYPOINT ["/usr/local/bin/runtime-home", "unc"]
+ENTRYPOINT ["/usr/local/bin/runtime-home", "runtime"]
 ```
 
 `runtime-home` looks up a bare command name only in the system directories, `/usr/local/sbin` through `/bin`. Give any other command as an absolute path.

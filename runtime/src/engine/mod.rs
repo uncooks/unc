@@ -3508,7 +3508,7 @@ impl RuntimeEngine {
         self
     }
 
-    /// Embedded engines must point Claude's resume hook at the unc binary,
+    /// Embedded engines must point Claude's resume hook at the `runtime` binary,
     /// not the embedding process which does not dispatch internal helpers.
     pub fn with_runtime_executable(mut self, executable: std::path::PathBuf) -> Self {
         self.runtime_executable = Some(executable);

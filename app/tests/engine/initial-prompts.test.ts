@@ -301,7 +301,7 @@ describe("manager-authority coordinator prompt composition", () => {
       });
       expect(coordinator).not.toContain("MANAGER_AUTHORITY_RULE");
       expect(coordinator).not.toContain("You are a manager agent for this project.");
-      expect(coordinator).toContain("`add_worker`");
+      expect(coordinator).toContain("`workers add");
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -346,10 +346,10 @@ describe("manager-authority coordinator prompt composition", () => {
       expect(coordinator).toContain("userHandle:");
       expect(coordinator).toContain("Task coordination contract");
       const delegationTerms = [
-        "`add_worker`",
-        "`fork_agent`",
-        "`assign`",
-        "`stop_agent`",
+        "`workers add",
+        "`workers fork",
+        "`workers assign`",
+        "`workers stop",
         "Working alone or with colleagues",
         "Workers commit to their own branches",
         "### Communication",
@@ -739,7 +739,7 @@ describe("unified-coordinator-context", () => {
         expect(prompt).toContain(MULTI_MARKER);
         expect(prompt).toContain(SOLO_MARKER);
         expect(prompt).toContain(
-          "Call `list_agents` to refresh the live roster before deciding to work alone.",
+          "Call `workers list` to refresh the live roster before deciding to work alone.",
         );
         expect(prompt).not.toContain("Your colleagues (workers) on this task:");
         expect(prompt).not.toMatch(/\[\/?ROSTER\]/);
@@ -756,8 +756,15 @@ describe("unified-coordinator-context", () => {
         expect(withColleagues).not.toContain("- [coordinator]");
         expect(withColleagues).not.toMatch(/\[\/?ROSTER\]/);
         expect(prompt).toContain("The fallback cap is 3");
-        expect(prompt).toContain("completed `compactions`");
-        expect(prompt).toContain("`assign` refuses a worker at its cap");
+        expect(prompt).toContain("completed compactions");
+        expect(prompt).toContain("`workers assign` refuses a worker at its cap");
+        expect(prompt).toContain("Use a shell timeout longer than six minutes for a fork.");
+        expect(prompt).toContain(
+          "If a command reports an unknown outcome, check where it directs you before repeating it.",
+        );
+        expect(prompt).not.toMatch(
+          /`(?:list_agents|get_agent|assign|ask_agent|add_worker|fork_agent|stop_agent)`/,
+        );
       } finally {
         await destroyTestDatabase(pglite);
       }
@@ -897,7 +904,9 @@ describe("unified-coordinator-context", () => {
         expect(focused).not.toContain(FAN_OUT_STEP);
         expect(focused).toContain("Optimize on these colliding same priority goals:");
         expect(focused).not.toContain("parallelizing work across multiple workers");
-        expect(focused).toContain("The fallback cap is 3;\n\nYou have 3 tools:");
+        expect(focused).toContain(
+          "The fallback cap is 3;\n\nChoose whether to reuse, fork, or start a fresh worker:",
+        );
         expect(focused).toContain(CITE_STEP);
         expect(focused).toContain("nor the plan unless you cite it");
         expect(focused.indexOf("## Execution")).toBeLessThan(
@@ -914,7 +923,9 @@ describe("unified-coordinator-context", () => {
         const fanOut = await build();
         expect(fanOut).toContain(FAN_OUT_STEP);
         expect(fanOut).not.toContain(FOCUSED_STEP);
-        expect(fanOut).toContain(`The fallback cap is 3;\n${FAN_OUT_LINE}\n\nYou have 3 tools:`);
+        expect(fanOut).toContain(
+          `The fallback cap is 3;\n${FAN_OUT_LINE}\n\nChoose whether to reuse, fork, or start a fresh worker:`,
+        );
         expect(fanOut).not.toMatch(/\[\/?(FAN_OUT|FOCUSED)\]/);
 
         const [row] = await db

@@ -60,6 +60,9 @@ pub(super) struct Request<'a> {
     pub body: Vec<u8>,
     pub call_id: Option<&'a str>,
     pub flush: Option<&'a RepositoryFlush>,
+    /// False for workers mutations: a gateway can lose the reply after commit,
+    /// and a replay can be refused before the control plane checks its receipt.
+    pub retry_gateway: bool,
 }
 
 impl Forwarder {
@@ -181,6 +184,9 @@ impl Forwarder {
             }
             attempts = attempts.saturating_add(1);
             match upstream.send().await {
+                Ok(response) if !request.retry_gateway && is_gateway(response.status()) => {
+                    return Ok(response);
+                }
                 Ok(response) => match inspect_gateway(response).await? {
                     Some(response) => {
                         self.reachable(state).await;
@@ -206,13 +212,17 @@ impl Forwarder {
     }
 }
 
+fn is_gateway(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 502..=504)
+}
+
 /// Only gateway responses are read for classification. Bounded bytes are parsed
 /// irrespective of Content-Type. Oversized, partial or unreadable bodies are
 /// ambiguous: pass through (or fail the read), never retry them.
 async fn inspect_gateway(
     response: reqwest::Response,
 ) -> Result<Option<reqwest::Response>, reqwest::Error> {
-    if !matches!(response.status().as_u16(), 502..=504) {
+    if !is_gateway(response.status()) {
         return Ok(Some(response));
     }
     let status = response.status();
@@ -375,14 +385,20 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_outages_retry_identical_payload_and_call_id_for_all_dialects() {
-        for (status, dialect) in [(502, "normal"), (503, "mem"), (504, "doc")] {
+        for (status, dialect, tool) in [
+            (502, "normal", "get_task"),
+            (503, "mem", "get_task"),
+            (504, "doc", "get_task"),
+            (504, "workers", "get_agent"),
+            (504, "workers", "list_agents"),
+        ] {
             let (stub, _) = Stub::new(status, b"gateway unavailable".to_vec(), true);
             let seen = stub.seen.clone();
             let (origin, task) = stub.start().await;
             let proxy = McpProxy::start(sibling_config(&origin, "cp-token", "held"))
                 .await
                 .unwrap();
-            let body = tool_call("get_task");
+            let body = tool_call(tool);
             let response = authorized_client(&proxy)
                 .post(format!("http://127.0.0.1:{}/mcp", proxy.port))
                 .header("x-unc-client", dialect)

@@ -24,7 +24,7 @@ export function formatIncompleteTodosNudge(opts?: {
   // Worker variant: the common cause of an idle worker holding open todos is
   // that it is blocked/waiting on another agent but hasn't said so. Tell it to
   // signal that instead of idle-looping (which just re-triggers this nudge).
-  return `${head} If you're blocked or waiting on another agent, raise_blocker or ask_agent so the work can proceed — do not sit idle. Otherwise finish or complete them.`;
+  return `${head} If you're blocked or waiting on another agent, use raise_blocker or \`workers ask\` so the work can proceed — do not sit idle. Otherwise finish or complete them.`;
 }
 
 // ---------------------------------------------------------------------------
@@ -201,12 +201,12 @@ export function formatWorkerWorkUnintegratedNudge(
   const commits = commitCount === 1 ? "1 commit" : `${String(commitCount)} commits`;
   return (
     `${workers} ${commits} on their own branches that you haven't merged into the coordinator branch yet. ` +
-    `Worker worktrees can be wiped at any time (stop_agent, PR close, task cancel) and the work will be lost — ` +
+    `Worker worktrees can be wiped at any time (workers stop, PR close, task cancel) and the work will be lost — ` +
     `it never reaches the remote because workers can't push. ` +
     `Oldest unintegrated commit: ${oldestWorkerCommitSha.slice(0, 12)}.\n\n` +
     `If you want to keep the work: from your worktree, \`git merge --no-ff <worker-branch>\` for each worker, ` +
     `resolve any conflicts, and commit. Committing records the work; submitting your Result is what hands it off.\n\n` +
-    `If the worker output should be discarded, just call stop_agent — this is a one-time reminder per ` +
+    `If the worker output should be discarded, run \`workers stop\` — this is a one-time reminder per ` +
     (ownerScoped ? "Plan or Result attempt in this cycle, " : "follow-up cycle, ") +
     `not a block. The choice is yours, but make it deliberately.`
   );
@@ -241,7 +241,7 @@ export function formatResultAcceptWorkersUnstoppedNudge(input: {
   return (
     `The user tried to accept your Result, but acceptance was refused: workers must be stopped first so their memory review can run.\n\n` +
     `Still running:\n${lines}${exiting}\n\n` +
-    `Call \`stop_agent\` on each worker whose work is done and integrated. Let a working worker finish its assignment first, or stop it if its work is no longer needed. ` +
+    `Call \`workers stop\` on each worker whose work is done and integrated. Let a working worker finish its assignment first, or stop it if its work is no longer needed. ` +
     `The user will retry acceptance once the workers are stopped.`
   );
 }
@@ -307,9 +307,9 @@ export function formatWorkersIdleUnstoppedNudge(wireNames: readonly string[]): s
     `This task moved to review and ${subj} ` +
     `and need you to decide how to wrap up:\n\n${lines}\n\n` +
     `decide one of:\n\n` +
-    `1. If their work is done and integrated, call \`stop_agent\` on each finished ` +
+    `1. If their work is done and integrated, call \`workers stop\` on each finished ` +
     `worker so they wrap up (memory review) and their worktrees are freed.\n` +
-    `2. If there's more to do, keep working / assign follow-ups.\n\n` +
+    `2. If there's more to do, keep working or delegate follow-ups with \`workers assign\`.\n\n` +
     `This is a one-time reminder for this review, not a block.`
   );
 }
@@ -414,9 +414,9 @@ export function formatLongIdleWorkersNudge(
   const subj = workers.length === 1 ? "This worker has" : "These workers have";
   return (
     `${subj} been idle for a while and the task is still running:\n\n${lines}\n\n` +
-    `If their work is done and integrated, \`stop_agent\` each one. That is what triggers their memory-review ` +
+    `If their work is done and integrated, \`workers stop\` each one. That is what triggers their memory-review ` +
     `dream and frees the worktree. If you still need them, give them work ` +
-    `(\`assign\`). Repeats at most every 30 minutes.`
+    `(\`workers assign\`). Repeats at most every 30 minutes.`
   );
 }
 
@@ -476,7 +476,7 @@ export function formatStaleBlockerNudge(
   return (
     `${header}\n\n${blockerLines}\n\n` +
     `Stop starting or relaying new work. Resolve the open blockers first, oldest first: ` +
-    `\`resolve_blocker\`, or \`assign\` with \`parent_id\` to delegate the fix.${questionClause}\n\n` +
+    `\`resolve_blocker\`, or \`workers assign\` with \`--blocker ID\` to delegate the fix.${questionClause}\n\n` +
     `If you cannot resolve a blocker yourself, escalate it with \`ask_user\` (\`parent_id\` set to the blocker's todo id) instead of holding it. ` +
     `Repeats at most every 10 minutes while a blocker stays unhandled.`
   );

@@ -56,6 +56,7 @@ async function call(
         Accept: "application/json, text/event-stream",
         Authorization: `Bearer ${token}`,
         "mcp-protocol-version": "2024-11-05",
+        ...(name === "ask_agent" ? { "x-unc-client": "workers" } : {}),
         "x-unc-mcp-call-id": callId,
       },
       body: JSON.stringify({

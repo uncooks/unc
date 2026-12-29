@@ -296,7 +296,7 @@ describe("tryAutoRespawn", () => {
             const token = spawn.config.env.UNC_MCP_SESSION_TOKEN;
             if (!token) throw new Error("spawn token missing");
             expect((await verifyMcpJwt(token, getMcpJwtSecret())).role).toBe("coordinator");
-            const request = async (method: string, params: object) => {
+            const request = async (method: string, params: object, client?: "workers") => {
               const response = await handleMcpRequest(
                 new Request("http://localhost/mcp", {
                   method: "POST",
@@ -305,6 +305,7 @@ describe("tryAutoRespawn", () => {
                     Accept: "application/json, text/event-stream",
                     Authorization: `Bearer ${token}`,
                     "mcp-protocol-version": "2024-11-05",
+                    ...(client ? { "x-unc-client": client } : {}),
                   },
                   body: JSON.stringify({ jsonrpc: "2.0", id: crypto.randomUUID(), method, params }),
                 }),
@@ -319,8 +320,11 @@ describe("tryAutoRespawn", () => {
             };
             const listing = await request("tools/list", {});
             const names = listing.result?.tools?.map((tool) => tool.name) ?? [];
-            for (const name of ["submit_plan", "submit_result", "assign", "fill_task_details"])
+            for (const name of ["submit_plan", "submit_result", "fill_task_details"])
               expect(names, `${managerTask}/${durable}: ${name}`).toContain(name);
+            expect(names).not.toContain("assign");
+            const tagged = await request("tools/list", {}, "workers");
+            expect(tagged.result?.tools?.map((tool) => tool.name)).toContain("assign");
             // Holding the Manager role on a regular task grants no manager tools.
             for (const name of ["create_role", "list_loops"])
               expect(names.includes(name), `${managerTask}/${durable}: ${name}`).toBe(managerTask);

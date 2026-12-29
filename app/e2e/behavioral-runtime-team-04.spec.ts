@@ -53,6 +53,7 @@ test("TEAM-04 Solo task", async ({ page }, info) => {
             .on(
               PLAN_APPROVED,
               listsTools(),
+              listsTools({ client: "workers", saveAs: "workerTools" }),
               awaitsRelease(ready, { busy: true, timeoutMs: 120_000 }),
               responds("Solo execution is ready."),
             )
@@ -119,12 +120,12 @@ test("TEAM-04 Solo task", async ({ page }, info) => {
           await expectTeamJoinLists(page, [devId, reviewerId]);
         });
         await test.step("TEAM-04-Solo-Tools", async () => {
-          const tools = (
-            await readAgentSession<{ tools: string[] }>(
+          const { tools, workerTools } = (
+            await readAgentSession<{ tools: string[]; workerTools: string[] }>(
               fixture.fakeAgentDir,
               fixture.branch("coordinator"),
             )
-          ).bag.tools;
+          ).bag;
           expect(tools).toEqual(expect.arrayContaining(["submit_plan", "submit_result"]));
           for (const name of [
             "assign",
@@ -135,13 +136,14 @@ test("TEAM-04 Solo task", async ({ page }, info) => {
             "get_agent",
             "stop_agent",
           ]) {
-            expect(tools).toContain(name);
+            expect(tools).not.toContain(name);
+            expect(workerTools).toContain(name);
           }
-          expect(
-            (await readAgentAudit(fixture.fakeAgentDir, fixture.branch("coordinator"))).find(
-              (row) => row.path === "tools/list",
-            )?.toolNames,
-          ).toEqual(tools);
+          const lists = (
+            await readAgentAudit(fixture.fakeAgentDir, fixture.branch("coordinator"))
+          ).filter((row) => row.path === "tools/list");
+          expect(lists.find((row) => row.client === undefined)?.toolNames).toEqual(tools);
+          expect(lists.find((row) => row.client === "workers")?.toolNames).toEqual(workerTools);
         });
         await fixture.release(ready);
         await observer.waitForTurn("coordinator", PLAN_APPROVED);

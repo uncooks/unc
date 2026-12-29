@@ -11795,7 +11795,7 @@ mod tests {
     /// durable ack) every 5 s, and probes `WorktreeStatus` through
     /// `handle_command` every 5 s. The app sends that probe only on todo,
     /// blocker and submit calls, so both rates sit far above production. With
-    /// `UNC_SANDBOX_HELPER` naming a built `unc`, git starts through the exec
+    /// `UNC_SANDBOX_HELPER` naming a built `runtime`, git starts through the exec
     /// helper and the bounds hold: every flush confirmed under 5 s with its
     /// commit's `CommitDetected` already acknowledged, and every
     /// `WorktreeStatus` under 4 s with a HEAD and an assigned branch head,
@@ -11803,7 +11803,7 @@ mod tests {
     /// runs (`UNC_SANDBOX_HELPER=/bin/false`) fails it. Without a helper git
     /// forks the process and the run only reports.
     ///
-    /// `cargo build --release --bin unc && UNC_SANDBOX_HELPER=$PWD/../target/release/unc
+    /// `cargo build --release --bin runtime && UNC_SANDBOX_HELPER=$PWD/../target/release/runtime
     /// cargo test --release --lib loaded_flush_and_worktree_status -- --ignored --nocapture`
     #[ignore = "load gate, run by hand in release"]
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

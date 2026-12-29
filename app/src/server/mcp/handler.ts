@@ -176,6 +176,7 @@ export async function handleMcpRequest(request: Request): Promise<Response> {
         ...(client !== null ? { client } : {}),
         presentation: session.presentation,
         documentClient: requestedClient === "doc" && session.source === "runtime",
+        workersClient: requestedClient === "workers" && session.source === "runtime",
         saveReflected: agentSaveReflected,
       });
       await server.connect(transport);

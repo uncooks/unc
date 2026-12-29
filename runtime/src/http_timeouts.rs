@@ -14,7 +14,11 @@ pub fn finite_client(total: Duration) -> Result<reqwest::Client, reqwest::Error>
 /// RPC such as opencode's `/summarize`): the read-idle bound is the total
 /// bound, so the default read-idle timeout cannot cut it short.
 pub fn silent_finite_client(total: Duration) -> Result<reqwest::Client, reqwest::Error> {
-    streaming_builder(total).timeout(total).build()
+    silent_finite_client_builder(total).build()
+}
+
+pub(crate) fn silent_finite_client_builder(total: Duration) -> reqwest::ClientBuilder {
+    streaming_builder(total).timeout(total)
 }
 
 fn streaming_builder(read_idle: Duration) -> reqwest::ClientBuilder {

@@ -15,7 +15,7 @@ name = "unc_runtime"
 path = "src/lib.rs"
 
 [[bin]]
-name = "unc"
+name = "runtime"
 path = "src/main.rs"
 
 [[bin]]
@@ -33,6 +33,10 @@ path = "src/bin/mem.rs"
 [[bin]]
 name = "doc"
 path = "src/bin/doc.rs"
+
+[[bin]]
+name = "workers"
+path = "src/bin/workers.rs"
 
 [[bin]]
 name = "generate_protocol_fixtures"
