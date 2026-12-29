@@ -124,8 +124,6 @@ export interface CiArtifactsUpload {
   omitted: { id: string; name: string; reason: CiArtifactOmission }[];
 }
 
-export type MergeabilityStatus = "mergeable" | "conflict" | "checking" | "unknown";
-
 /** Remote Git operations for a single repository (GitHub pull requests / GitLab merge requests). */
 export type GitProvider = Readonly<{
   /** A null requirement means the automation credential could not establish the rules. */
