@@ -60,8 +60,8 @@ pub(super) struct Request<'a> {
     pub body: Vec<u8>,
     pub call_id: Option<&'a str>,
     pub flush: Option<&'a RepositoryFlush>,
-    /// False for workers mutations: a gateway can lose the reply after commit,
-    /// and a replay can be refused before the control plane checks its receipt.
+    /// False for workers and todo mutations: a gateway can lose the reply after
+    /// commit, and a replay can be refused before any receipt check.
     pub retry_gateway: bool,
 }
 

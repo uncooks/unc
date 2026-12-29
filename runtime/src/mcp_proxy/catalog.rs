@@ -461,7 +461,7 @@ pub(super) async fn local(
     if headers
         .get("x-unc-client")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|client| matches!(client, "mem" | "doc" | "workers"))
+        .is_some_and(|client| matches!(client, "mem" | "doc" | "workers" | "todos"))
     {
         return None;
     }
