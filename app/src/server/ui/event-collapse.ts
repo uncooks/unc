@@ -84,9 +84,9 @@ const hasWorkingActivity = sql`jsonb_typeof(${events.payload}->'state'->'activit
  * The `working` `AgentStateChanged` rows per agent that survive the collapse.
  *
  * State-aware on purpose. The runtime emits one of these per tool call — ~80% of
- * a task's rows of this type — and the folds that read them
- * (`latestWorkingActivityFromUiEvents`, `latestAgentStateFromUiEvents`) resolve
- * most repeated `working` samples away. But a blanket newest-per-`(eventType,
+ * a task's rows of this type — and the fold that reads them
+ * (`latestWorkingActivityFromUiEvents`) resolves most repeated `working`
+ * samples away. But a blanket newest-per-`(eventType,
  * agentId)` collapse would take the non-`working` rows with them, and
  * `chat-transcript-events.ts` renders a permanent error rail row for EVERY
  * `errored` state change. Collapsing by state instead — newest per `(agentId,
