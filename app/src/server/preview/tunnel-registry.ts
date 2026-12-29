@@ -316,8 +316,6 @@ export function createTunnelRegistry() {
   }
 
   return {
-    socketByTunnelId,
-    tunnelIdByAgent,
     tunnelWss,
     registerTunnel,
     getTunnelForAgent,
@@ -332,4 +330,4 @@ export const tunnelRegistry =
   process.env.VITEST === "true"
     ? createTunnelRegistry()
     : (g.__previewTunnelRegistry ??= createTunnelRegistry());
-export const { tunnelWss, getTunnelForAgent, resetTunnelRegistryForTests } = tunnelRegistry;
+export const { tunnelWss, resetTunnelRegistryForTests } = tunnelRegistry;
