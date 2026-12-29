@@ -85,13 +85,6 @@ export type ClaimIssueUnavailableReason =
   | "no_public_origin"
   | "dm_failed";
 
-export type ClaimIssueResult =
-  | { status: "claim_sent" }
-  | { status: "claim_pending" }
-  | { status: "claim_unavailable"; reason: ClaimIssueUnavailableReason };
-
-export type ClaimIssueStatus = ClaimIssueResult["status"];
-
 type AdminClaimIssueUnavailableReason =
   | Exclude<ClaimIssueUnavailableReason, "self_serve_disabled">
   | "already_bound";
@@ -113,14 +106,6 @@ function hashToken(token: string): string {
 }
 
 /**
- * Mint (or reuse) a claim and DM the link.
- *
- * Reuse matters: `ensureBindingForExternalUser` is called by the inbound path
- * on EVERY message from an unmapped user. Re-minting per message would churn
- * tokens and spam the DM against a ~1 message/sec per-channel ceiling, so an
- * existing unconsumed, unexpired claim short-circuits with `claim_pending`.
- */
-/**
  * What issuance needs of the installation. Structural rather than
  * `IntegrationRow` because a claim is a WORKSPACE fact — its identity keys are
  * `(accountId, provider, externalWorkspaceId, externalUserId)` — so it can be
@@ -133,8 +118,6 @@ export interface ClaimIssueIntegration {
   accountIntegrationId: string;
   provider: "slack";
   externalWorkspaceId: string;
-  /** Gates the `automatic` mode only; admin issuance bypasses it by design. */
-  selfServeClaimEnabled: boolean;
   projectId?: string | null;
   id?: string | null;
 }
@@ -150,7 +133,7 @@ interface ClaimIssueOptions {
 type InternalClaimIssueResult =
   | { kind: "sent"; mode: "new" | "resent" }
   | { kind: "pending" }
-  | { kind: "unavailable"; reason: ClaimIssueUnavailableReason }
+  | { kind: "unavailable"; reason: Exclude<ClaimIssueUnavailableReason, "self_serve_disabled"> }
   | { kind: "already_bound" };
 
 async function hasWorkspaceIdentity(
@@ -224,17 +207,12 @@ async function claimUrl(
 async function issueClaimTokenInternal(
   db: AppDb,
   opts: ClaimIssueOptions & {
-    mode: "automatic" | "admin_resend";
-    /** Already validated by the admin router; automatic callers leave this unset. */
+    /** Already validated by the admin router. */
     publicOrigin?: string;
   },
 ): Promise<InternalClaimIssueResult> {
   const origin = opts.publicOrigin ?? resolveUsableExternalPublicOrigin();
   if (!origin) return { kind: "unavailable", reason: "no_public_origin" };
-
-  if (opts.mode === "automatic" && !opts.integration.selfServeClaimEnabled) {
-    return { kind: "unavailable", reason: "self_serve_disabled" };
-  }
 
   // Eligibility and email binding remain mandatory for admin-issued claims.
   const eligibility = isSlackUserEligibleForAutoBinding(opts.slackUser, {
@@ -260,18 +238,6 @@ async function issueClaimTokenInternal(
     eq(externalIdentityClaims.externalUserId, opts.slackUser.id),
     isNull(externalIdentityClaims.consumedAt),
   );
-  if (opts.mode === "automatic") {
-    const [initialIncumbent] = await db
-      .select()
-      .from(externalIdentityClaims)
-      .where(claimScope)
-      .limit(1);
-    const beforeOpen = opts.now?.() ?? new Date();
-    const initialIncumbentIsLive =
-      initialIncumbent !== undefined && initialIncumbent.expiresAt.getTime() > beforeOpen.getTime();
-    if (initialIncumbentIsLive) return { kind: "pending" };
-  }
-
   // Opening a DM has its own bounded 429/network retry schedule. Do it before
   // reserving or rotating the account-granting token, so none of that window
   // consumes the delivery lease or invalidates an already delivered token.
@@ -288,7 +254,6 @@ async function issueClaimTokenInternal(
   const now = opts.now?.() ?? new Date();
   const [incumbent] = await db.select().from(externalIdentityClaims).where(claimScope).limit(1);
   const incumbentIsLive = incumbent !== undefined && incumbent.expiresAt.getTime() > now.getTime();
-  if (opts.mode === "automatic" && incumbentIsLive) return { kind: "pending" };
   const staleLeaseBefore = new Date(now.getTime() - CLAIM_DELIVERY_LEASE_MS);
   const incumbentHasFreshLease =
     incumbent?.deliveryPendingAt != null &&
@@ -319,7 +284,7 @@ async function issueClaimTokenInternal(
         tokenCiphertext: encryptAppSecret(claimTokenRef(claimId), token),
         email,
         expiresAt,
-        adminIssued: opts.mode === "admin_resend",
+        adminIssued: true,
         deliveryPendingAt: now,
       })
       .where(
@@ -348,7 +313,7 @@ async function issueClaimTokenInternal(
         provider: opts.integration.provider,
         externalWorkspaceId: opts.integration.externalWorkspaceId,
         externalUserId: opts.slackUser.id,
-        adminIssued: opts.mode === "admin_resend",
+        adminIssued: true,
         deliveryPendingAt: now,
         tokenHash: replacementHash,
         tokenCiphertext: encryptAppSecret(claimTokenRef(claimId), token),
@@ -404,9 +369,7 @@ async function issueClaimTokenInternal(
     const message = {
       channel: channelId,
       text: [
-        opts.mode === "admin_resend"
-          ? "An unc admin sent you a link to connect this Slack account."
-          : "Hi — I don't know who you are in unc yet, so I can't act on your messages.",
+        "An unc admin sent you a link to connect this Slack account.",
         `Link your account here (valid for 24 hours, works once): ${url}`,
         // The id, in backticks: an admin cannot map a Slack account nobody
         // named, and code formatting both stops Slack autolinking it and makes
@@ -439,32 +402,15 @@ async function issueClaimTokenInternal(
   return { kind: "sent", mode: incumbentIsLive ? "resent" : "new" };
 }
 
-export async function issueClaimToken(
-  db: AppDb,
-  opts: ClaimIssueOptions,
-): Promise<ClaimIssueResult> {
-  const result = await issueClaimTokenInternal(db, { ...opts, mode: "automatic" });
-  if (result.kind === "sent") return { status: "claim_sent" };
-  if (result.kind === "unavailable") {
-    return { status: "claim_unavailable", reason: result.reason };
-  }
-  // An identity appearing after the inbound path's lookup is a benign race: no
-  // DM was sent, and the next message resolves the new binding normally.
-  return { status: "claim_pending" };
-}
-
 export async function issueAdminClaimToken(
   db: AppDb,
   opts: ClaimIssueOptions & { publicOrigin?: string },
 ): Promise<AdminClaimSendResult> {
-  const result = await issueClaimTokenInternal(db, { ...opts, mode: "admin_resend" });
+  const result = await issueClaimTokenInternal(db, opts);
   if (result.kind === "sent") return { status: "sent", mode: result.mode };
   if (result.kind === "pending") return { status: "pending" };
   if (result.kind === "already_bound") {
     return { status: "unavailable", reason: "already_bound" };
-  }
-  if (result.reason === "self_serve_disabled") {
-    throw new Error("admin claim issuance unexpectedly applied the self-serve toggle");
   }
   return { status: "unavailable", reason: result.reason };
 }

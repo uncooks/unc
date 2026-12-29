@@ -25,8 +25,6 @@ const SECTION_TEXT_MAX = 3000;
 /** One document's title in a line, before escaping. */
 const DOCUMENT_TITLE_MAX = 150;
 
-export { RESULT_CARD_PUBLISH_STATUS_LABELS, RESULT_CARD_STATUS_LABELS };
-
 const STATUS_TAG_COLORS: Record<ResultCardStatus, string> = {
   submitted: "gray",
   approved_awaiting_goal: "yellow",

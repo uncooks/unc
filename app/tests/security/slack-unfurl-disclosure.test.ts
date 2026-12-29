@@ -113,7 +113,11 @@ import {
   asSlackAccountIntegration,
   type SlackAccountIntegrationRow,
 } from "@/server/integrations/slack/client";
-import { handleSlackLinkSharedEvent } from "@/server/integrations/slack/unfurl";
+import {
+  processSlackLinkSharedFact,
+  SlackUnfurlRetryable,
+} from "@/server/integrations/slack/unfurl";
+import { readLinkSharedEvent } from "@/server/integrations/slack/link-shared";
 import { MAX_LINK_URL_LENGTH } from "@/server/integrations/slack/state-payload";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { createFakeSlackClient, type FakeSlackOptions } from "../helpers/fake-slack";
@@ -192,6 +196,50 @@ function cardText(unfurls: Record<string, JsonValue> | null, url: string): strin
   return value;
 }
 
+async function processTestLinkSharedFact(
+  deps: Pick<Parameters<typeof processSlackLinkSharedFact>[0], "db" | "clientFactory"> & {
+    resolveOrigin: () => string | null;
+  },
+  args: {
+    context: Fixture["context"];
+    event: Parameters<typeof readLinkSharedEvent>[0];
+  },
+) {
+  const previous = process.env.UNC_PUBLIC_URL;
+  const origin = deps.resolveOrigin();
+  if (origin) process.env.UNC_PUBLIC_URL = origin;
+  else delete process.env.UNC_PUBLIC_URL;
+  try {
+    const event = readLinkSharedEvent(args.event, ORIGIN);
+    if (!event) return;
+    const { integration } = args.context;
+    await processSlackLinkSharedFact(
+      {
+        db: deps.db,
+        clientFactory: deps.clientFactory,
+        signal: new AbortController().signal,
+        fence: async () => {},
+      },
+      {
+        accountId: integration.accountId,
+        installationId: integration.id,
+        fact: {
+          type: "link_shared",
+          channelId: event.channel,
+          userId: event.user,
+          messageTs: event.messageTs,
+          urls: event.urls,
+          lifecycleRevision: integration.lifecycleRevision,
+          accessRevision: integration.accessRevision,
+        },
+      },
+    );
+  } finally {
+    if (previous === undefined) delete process.env.UNC_PUBLIC_URL;
+    else process.env.UNC_PUBLIC_URL = previous;
+  }
+}
+
 async function seedUnfurlSource(
   db: TestDb,
   scaffold: ScaffoldResult,
@@ -268,7 +316,7 @@ async function share(
 ) {
   const client = createFakeSlackClient(slackOptions);
   registerSlackRoutingProvider(() => client);
-  await handleSlackLinkSharedEvent(
+  await processTestLinkSharedFact(
     { db: f.db, clientFactory: () => client, resolveOrigin: () => ORIGIN },
     { context: f.context, event },
   );
@@ -1042,7 +1090,7 @@ describe("conjunct 1 — the tenant fence", () => {
     if (!pglite) throw new Error("no database");
     const f = await seedAuthorized(db, pglite);
     const client = createFakeSlackClient();
-    await handleSlackLinkSharedEvent(
+    await processTestLinkSharedFact(
       { db: f.db, clientFactory: () => client, resolveOrigin: () => null },
       { context: f.context, event: linkSharedEvent({ urls: [f.taskUrl] }) },
     );
@@ -1429,22 +1477,23 @@ describe("one bad link must not cost the others their cards", () => {
     });
 
     const client = createFakeSlackClient();
-    await handleSlackLinkSharedEvent(
-      { db: failing, clientFactory: () => client, resolveOrigin: () => ORIGIN },
-      {
-        context: f.context,
-        event: linkSharedEvent({
-          urls: [f.taskUrl, `${ORIGIN}/${f.accountSlug}/${f.s.projectSlug}/55`],
-        }),
-      },
-    );
+    await expect(
+      processTestLinkSharedFact(
+        { db: failing, clientFactory: () => client, resolveOrigin: () => ORIGIN },
+        {
+          context: f.context,
+          event: linkSharedEvent({
+            urls: [f.taskUrl, `${ORIGIN}/${f.accountSlug}/${f.s.projectSlug}/55`],
+          }),
+        },
+      ),
+    ).rejects.toBeInstanceOf(SlackUnfurlRetryable);
 
     registerSlackRoutingProvider(() => client);
     await runSlackCoreJobPass(db, createIntegrationOutboxDispatchJob(db));
     setSlackRoutingClientFactory();
     expect(thrown).toBe(true);
-    // The first link is gone. The second still got its card, and the handler
-    // returned rather than throwing.
+    // The first link needs a retry. The second still got its card.
     expect(Object.keys(unfurlPayload(client.calls) ?? {})).toEqual([
       `${ORIGIN}/${f.accountSlug}/${f.s.projectSlug}/55`,
     ]);
@@ -1516,7 +1565,7 @@ describe("a disabled binding unfurls nothing, and does not throw doing it", () =
     if (!disabled) throw new Error("integration vanished");
 
     await expect(
-      handleSlackLinkSharedEvent(
+      processTestLinkSharedFact(
         { db: f.db, resolveOrigin: () => ORIGIN },
         {
           context: {
@@ -1784,7 +1833,7 @@ describe("core restricted unfurl convergence", () => {
     const f = await seedAuthorized(db, pglite, { withMainRefHere: false });
     const client = createFakeSlackClient();
     registerSlackRoutingProvider(() => client);
-    await handleSlackLinkSharedEvent(
+    await processTestLinkSharedFact(
       { db, clientFactory: () => client, resolveOrigin: () => ORIGIN },
       { context: f.context, event: linkSharedEvent({ urls: [f.taskUrl], channel: OTHER_CHANNEL }) },
     );
@@ -1810,7 +1859,7 @@ describe("core restricted unfurl convergence", () => {
     const f = await seedAuthorized(db, pglite, { withMainRefHere: false });
     const client = createFakeSlackClient();
     registerSlackRoutingProvider(() => client);
-    await handleSlackLinkSharedEvent(
+    await processTestLinkSharedFact(
       { db, clientFactory: () => client, resolveOrigin: () => ORIGIN },
       { context: f.context, event: linkSharedEvent({ urls: [f.taskUrl] }) },
     );
@@ -1964,7 +2013,7 @@ describe("core restricted unfurl convergence", () => {
       fail ? Promise.reject(new SlackApiError("chat.unfurl", "missing_scope")) : write(...args),
     );
     registerSlackRoutingProvider(() => client);
-    await handleSlackLinkSharedEvent(
+    await processTestLinkSharedFact(
       { db, clientFactory: () => client, resolveOrigin: () => ORIGIN },
       { context: f.context, event: linkSharedEvent({ urls: [f.taskUrl] }) },
     );
@@ -2258,7 +2307,7 @@ async function dmDisclosureFixture(db: TestDb) {
     for (let i = 0; i < 8; i++) await runCoreResultCardPass(db);
   };
   const paste = async (urls = [taskUrl]) =>
-    handleSlackLinkSharedEvent(
+    processTestLinkSharedFact(
       { db, clientFactory: () => fake, resolveOrigin: () => ORIGIN },
       { context, event: linkSharedEvent({ urls, channel: "C_SHARED", user: REVIEWER_SLACK_USER }) },
     );

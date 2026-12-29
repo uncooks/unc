@@ -91,7 +91,7 @@ import {
 } from "@/server/integrations/forge/remote-ingress";
 import { forgeRoutingEvidenceSchema } from "@/server/integrations/forge/remote-ingress-contracts";
 import { withForgeRemotePublication } from "@/server/integrations/forge/remote-publication";
-import { setForgeRepositoryDefaultProject } from "@/server/integrations/routing/admission";
+import { setForgeRepositoryDefaultProject } from "@/server/integrations/routing/forge-defaults";
 import { createLoop, publishLoopRevision } from "@/server/integrations/routing/loop-publication";
 import {
   prepareLoopCreation,
@@ -112,7 +112,6 @@ import * as routed from "@/server/engine/routed-task-start";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import {
-  drainTaskInputMailbox,
   createIntegrationMailboxJob,
   createStagedForgeMailboxJob,
 } from "@/server/integrations/routing/mailbox";
@@ -5905,83 +5904,75 @@ describePostgres("remote webhook transport", () => {
       return history;
     }
 
-    it.each([100, 10000].flatMap((size) => ["idle", "per-task"].map((path) => ({ size, path }))))(
-      "staged recovery scalar $path eligible original $size",
-      async ({ size, path }) => {
-        await repairHistory(size);
-        const { scaffoldTask } = await import("../helpers/fixtures");
-        const ready = await scaffoldTask(first.db, { withWorker: false });
-        const db = second.db;
-        const { registerFixtureProvider, fixtureOccurrence, admitPreparedInboxOccurrence } =
-          await import("../helpers/fixture-provider");
-        const { insertFixtureCredential } = await import("../helpers/fixture-authority");
-        registerFixtureProvider();
-        const key = randomUUID();
-        await insertFixtureCredential(first.db, {
-          id: key,
-          label: "late",
-          projectId: ready.projectId,
-        });
-        const input = fixtureOccurrence(ready.accountId, key);
-        const admitted = await first.db.transaction((tx) =>
-          admitPreparedInboxOccurrence(tx, input),
-        );
-        const id = must(admitted.deliveryId, "late scalar delivery");
-        await first.query("update task_states set phase='plan' where task_id=$1", [ready.taskId]);
-        await first.query(
-          "update integration_inbox_deliveries set status='settled',settled_at=now(),due_at=null,task_id=$2,destination_project_id=$3,decision='followup' where id=$1",
-          [id, ready.taskId, ready.projectId],
-        );
-        await first.query(
-          "update integration_receipts set decision='followup',task_id=$2 where id=$1",
-          [admitted.receiptId, ready.taskId],
-        );
-        await first.query(
-          `insert into task_input_mailbox(id,task_id,delivery_id,sequence,payload,sender,due_at)
+    it.each([100, 10000])("staged recovery scalar idle eligible original %i", async (size) => {
+      await repairHistory(size);
+      const { scaffoldTask } = await import("../helpers/fixtures");
+      const ready = await scaffoldTask(first.db, { withWorker: false });
+      const db = second.db;
+      const { registerFixtureProvider, fixtureOccurrence, admitPreparedInboxOccurrence } =
+        await import("../helpers/fixture-provider");
+      const { insertFixtureCredential } = await import("../helpers/fixture-authority");
+      registerFixtureProvider();
+      const key = randomUUID();
+      await insertFixtureCredential(first.db, {
+        id: key,
+        label: "late",
+        projectId: ready.projectId,
+      });
+      const input = fixtureOccurrence(ready.accountId, key);
+      const admitted = await first.db.transaction((tx) => admitPreparedInboxOccurrence(tx, input));
+      const id = must(admitted.deliveryId, "late scalar delivery");
+      await first.query("update task_states set phase='plan' where task_id=$1", [ready.taskId]);
+      await first.query(
+        "update integration_inbox_deliveries set status='settled',settled_at=now(),due_at=null,task_id=$2,destination_project_id=$3,decision='followup' where id=$1",
+        [id, ready.taskId, ready.projectId],
+      );
+      await first.query(
+        "update integration_receipts set decision='followup',task_id=$2 where id=$1",
+        [admitted.receiptId, ready.taskId],
+      );
+      await first.query(
+        `insert into task_input_mailbox(id,task_id,delivery_id,sequence,payload,sender,due_at)
           values($1,$2,$1,100001,'late scalar input','{}',now()-interval '1 minute')`,
-          [id, ready.taskId],
-        );
-        await installRepairIndexes(first);
-        const job = createIntegrationMailboxJob(db);
-        let leased: Awaited<ReturnType<typeof job.claim>> = [];
-        const probe = async (...args: Parameters<typeof job.claim>) => {
-          leased = await job.claim(...args);
-          return leased;
-        };
-        const scheduler = await import("@/server/scheduler/due-work");
-        const unregister = scheduler.registerDueWorkJob({ ...job, claim: probe });
-        try {
-          const measured = await measureRepair(second, size + " scalar " + path + " hit", () =>
-            deferredPendingInputTargets.run(new Set(), async () => {
-              if (path === "per-task") return drainTaskInputMailbox(ready.taskId, db);
-              expect(await scheduler.idleDueWorkPollForTests(db, job.name, new Date())).toBe(true);
+        [id, ready.taskId],
+      );
+      await installRepairIndexes(first);
+      const job = createIntegrationMailboxJob(db);
+      let leased: Awaited<ReturnType<typeof job.claim>> = [];
+      const probe = async (...args: Parameters<typeof job.claim>) => {
+        leased = await job.claim(...args);
+        return leased;
+      };
+      const scheduler = await import("@/server/scheduler/due-work");
+      const unregister = scheduler.registerDueWorkJob({ ...job, claim: probe });
+      try {
+        const measured = await measureRepair(second, size + " scalar idle hit", () =>
+          deferredPendingInputTargets.run(new Set(), async () => {
+            expect(await scheduler.idleDueWorkPollForTests(db, job.name, new Date())).toBe(true);
 
-              const head = must(leased[0], "head");
-              expect(head.id).toBe(id);
-              await job.complete(head, await job.run(head));
-            }),
-          );
-          expect(measured.plans.find((p) => /claimed as/i.test(p.sql))?.plan["Actual Rows"]).toBe(
-            1,
-          );
-        } finally {
-          unregister();
-        }
-        expect(
-          await first.query(
-            "select id from task_input_mailbox where id=$1 and drained_at is not null and claim_token is null and due_at is null",
-            [id],
-          ),
-        ).toEqual([{ id }]);
-        expect(
-          await first.query(
-            `select p.payload from integration_inbox_deliveries d join pending_agent_inputs p
+            const head = must(leased[0], "head");
+            expect(head.id).toBe(id);
+            await job.complete(head, await job.run(head));
+          }),
+        );
+        expect(measured.plans.find((p) => /claimed as/i.test(p.sql))?.plan["Actual Rows"]).toBe(1);
+      } finally {
+        unregister();
+      }
+      expect(
+        await first.query(
+          "select id from task_input_mailbox where id=$1 and drained_at is not null and claim_token is null and due_at is null",
+          [id],
+        ),
+      ).toEqual([{ id }]);
+      expect(
+        await first.query(
+          `select p.payload from integration_inbox_deliveries d join pending_agent_inputs p
           on p.id=d.pending_input_id and p.integration_delivery_id=d.id where d.id=$1 and d.decision='followup'`,
-            [id],
-          ),
-        ).toEqual([{ payload: "late scalar input" }]);
-      },
-    );
+          [id],
+        ),
+      ).toEqual([{ payload: "late scalar input" }]);
+    });
     it.each([100, 10000])("staged recovery plans: mailbox %i", async (size) => {
       const { scaffoldTask } = await import("../helpers/fixtures");
       const ready = await scaffoldTask(first.db, { withWorker: false });
@@ -6052,7 +6043,6 @@ describePostgres("remote webhook transport", () => {
       } finally {
         unregister();
       }
-      await measure("scalar per-task", () => drainTaskInputMailbox(ready.taskId, db));
       // Keep the older staged original due. The last scalar origin in the
       // history must win only after its own delivery and inbox are checked.
       const owner = must(

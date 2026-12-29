@@ -2,9 +2,7 @@ import { setInboxRetentionOwner, waitsForRemoval } from "./delivery-owner";
 import { recordHumanTaskActionInEntityMutation } from "@/server/engine/human-task-action-boundary";
 import { integrationActorSchema } from "./actor-schema";
 import { renderDeliveryMessage } from "./message-render";
-import { lockRoutingAccountPrefix } from "./access-fence";
 import { lockDecisionGroup } from "./decision-lock";
-import { effectiveInbox } from "./occurrence-preparation";
 import { isStagedForgeDelivery } from "./delivery-lane";
 import {
   prepareTaskChannelDestinations,
@@ -14,18 +12,14 @@ import {
   authorizeResolvedRoutingSource,
   resolveRoutingSourceAuthorization,
 } from "./source-channel";
-import { deriveHolderKeys } from "./holder-keys";
-import { findRoutingHolder } from "./claims";
-import { and, asc, eq, isNull, or } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
-import { getDb, type AppDb } from "@/server/db/client";
+import { type AppDb } from "@/server/db/client";
 import type { IntegrationActor } from "@/server/db/json-types";
 import {
-  integrationInbox,
   integrationInboxDeliveries,
   integrationReceipts,
   tasks,
-  projectLoopRevisions,
   integrationSubjects,
 } from "@/server/db/schema";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -33,7 +27,6 @@ import { dbNow } from "@/server/db/sql-clock";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { publishInsertedTaskEvent } from "@/server/engine/events";
 import { ensurePendingInputsDrainableForTask } from "@/server/engine/delivery";
-import { destinationFenceSortKey, lockDestinationAccess } from "./access-fence";
 import {
   authorizedMemberText,
   authorizeRoutingActor,
@@ -45,13 +38,11 @@ import {
   lockRoutingDelivery,
   RoutingDeferred,
   RoutingRefusal,
-  RoutingRetry,
   settleRoutingDelivery,
 } from "./settlement";
 import {
   applyRouting,
   planRouting,
-  processIntegrationDelivery,
   type RoutingStageContext,
   type RoutingStageHook,
 } from "./processor";
@@ -74,9 +65,6 @@ const activationSchema = z.object({
   leaderId: z.uuid(),
   actor: integrationActorSchema,
 });
-export type DecisionSelection = z.infer<typeof selectionSchema>;
-const groupWhere = (id: string) =>
-  or(eq(integrationInboxDeliveries.id, id), eq(integrationInboxDeliveries.decisionGroupId, id));
 const decisionKeyLock = lockDecisionGroup;
 function activation(delivery: InboxDelivery) {
   const parsed = activationSchema.safeParse(delivery.decisionActivation);
@@ -323,231 +311,3 @@ export const routeAwaitingDecision: RoutingStageHook = async (db, context) => {
   });
   return true;
 };
-
-/**
- * Owns its transactions and durable selection checkpoint before waking workers.
- * Call outside CapabilityHandler.execute's tx; a chooser press handler needs a tx-aware checkpoint seam.
- */
-export async function resolveAwaitingDecision(
-  groupId: string,
-  generation: number,
-  selection: DecisionSelection,
-  actor: IntegrationActor,
-  db: AppDb = getDb(),
-): Promise<void> {
-  selection = selectionSchema.parse(selection);
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const snapshot = await db
-      .select({ delivery: integrationInboxDeliveries, inbox: integrationInbox })
-      .from(integrationInboxDeliveries)
-      .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
-      .where(groupWhere(groupId))
-      .orderBy(asc(integrationInboxDeliveries.id))
-      .then((rows) =>
-        rows.map((row) => ({ ...row, inbox: effectiveInbox(row.inbox, row.delivery) })),
-      );
-    if (snapshot.some(({ inbox }) => isStagedForgeDelivery(inbox)))
-      throw new RoutingRefusal("remote_forge_decision_unsupported");
-    const selectorWitnesses = new Map(
-      await Promise.all(
-        snapshot.map(
-          async (row) =>
-            [
-              row.delivery.id,
-              await prepareRoutingWitness(db, withEffectiveActor(row.inbox, actor)),
-            ] as const,
-        ),
-      ),
-    );
-    const root = snapshot.find((row) => row.delivery.id === groupId);
-    if (!root) throw new RoutingRefusal("decision_missing");
-    if (root.delivery.decisionGroupId !== null) throw new RoutingRefusal("decision_not_root");
-    const holders = await db.transaction(async (tx) =>
-      findRoutingHolder(
-        tx,
-        await deriveHolderKeys(tx, root.inbox),
-        root.inbox.accountId,
-        root.inbox,
-      ),
-    );
-    if (new Set(holders.map((row) => row.taskId)).size > 1) throw new RoutingRefusal("ambiguous");
-    if (holders[0]) selection = { taskId: holders[0].taskId };
-    const [owner] =
-      "taskId" in selection
-        ? await db.select().from(tasks).where(eq(tasks.id, selection.taskId))
-        : [];
-    const selectedLoopId = "newFromLoopId" in selection ? selection.newFromLoopId : null;
-    const [revision] =
-      selectedLoopId !== null
-        ? await db
-            .select()
-            .from(projectLoopRevisions)
-            .where(
-              eq(
-                projectLoopRevisions.id,
-                root.delivery.candidates.find(
-                  (candidate) => candidate.loopId === selectedLoopId && candidate.enabled,
-                )?.revisionId ?? "00000000-0000-0000-0000-000000000000",
-              ),
-            )
-        : [];
-    const projectId = owner?.projectId ?? revision?.projectId;
-    const machineUserId = owner?.createdBy ?? revision?.runAsUserId;
-    if (
-      !projectId ||
-      !machineUserId ||
-      ("newFromLoopId" in selection && revision?.config.action !== "create")
-    )
-      throw new RoutingRefusal("decision_selection_invalid");
-    try {
-      const activationLeaderId = await db.transaction(async (tx) => {
-        await lockRoutingAccountPrefix(
-          tx,
-          snapshot.map((row) => row.inbox.accountId),
-        );
-        for (const row of [...snapshot].sort((a, b) => {
-          const left = destinationFenceSortKey({
-            inbox: a.inbox,
-            projectId,
-            stage: "decision_activation",
-          });
-          const right = destinationFenceSortKey({
-            inbox: b.inbox,
-            projectId,
-            stage: "decision_activation",
-          });
-          return left < right ? -1 : left > right ? 1 : 0;
-        })) {
-          const access = await lockDestinationAccess(tx, {
-            inbox: row.inbox,
-            projectId,
-            stage: "decision_activation",
-          });
-          if ("refused" in access) throw new RoutingRefusal(access.refused);
-          const eligible = await authorizeRoutingActor(
-            tx,
-            withEffectiveActor(row.inbox, actor),
-            projectId,
-            machineUserId,
-            selectorWitnesses.get(row.delivery.id) ?? null,
-          );
-          if ("refused" in eligible) throw new RoutingRefusal(eligible.refused);
-        }
-        if (root.delivery.decisionKey) await decisionKeyLock(tx, root.delivery.decisionKey);
-        if (owner) {
-          const [locked] = await tx
-            .select()
-            .from(tasks)
-            .where(and(eq(tasks.id, owner.id), eq(tasks.projectId, projectId)))
-            .for(TASK_ROW_LOCK);
-          if (!locked) throw new RoutingRefusal("target_missing");
-        }
-        const locked = await tx
-          .select()
-          .from(integrationInboxDeliveries)
-          .where(groupWhere(groupId))
-          .orderBy(asc(integrationInboxDeliveries.id))
-          .for("update");
-        const current = locked.find((row) => row.id === groupId);
-        if (
-          current?.status !== "awaiting_decision" ||
-          current.decisionGeneration !== generation ||
-          current.decisionActivatedAt
-        )
-          throw new RoutingRefusal("stale_generation");
-        if (current.decisionExpiresAt && current.decisionExpiresAt <= (await dueWorkTime(tx)))
-          throw new RoutingRefusal("decision_expired");
-
-        const joined = await tx
-          .select()
-          .from(integrationInboxDeliveries)
-          .where(groupWhere(groupId))
-          .orderBy(asc(integrationInboxDeliveries.id));
-        if (joined.map((row) => row.id).join() !== snapshot.map((row) => row.delivery.id).join())
-          throw new RoutingRetry("decision_group_changed");
-        const active = joined.filter(
-          (row) => row.status === "awaiting_decision" && row.reason !== "deleted_before_decision",
-        );
-        const leaderId = active.find((row) => row.id === groupId)?.id ?? active[0]?.id;
-        if (!leaderId) throw new RoutingRefusal("deleted_before_decision");
-        for (const row of active)
-          await tx
-            .update(integrationInboxDeliveries)
-            .set({
-              status: "pending",
-              decisionActivatedAt: dbNow(),
-              decisionActivation: { selection, actor, leaderId },
-              dueAt: dbNow(),
-              claimToken: null,
-              claimUntil: null,
-              routingTrace: [
-                ...row.routingTrace.slice(-63),
-                {
-                  step: "decision_activation",
-                  reason: JSON.stringify({ selection, actor, leaderId }),
-                },
-              ],
-            })
-            .where(eq(integrationInboxDeliveries.id, row.id));
-        if (!active.some((row) => row.id === groupId))
-          await tx
-            .update(integrationInboxDeliveries)
-            .set({
-              status: "settled",
-              settledAt: dbNow(),
-              dueAt: null,
-              decisionActivatedAt: dbNow(),
-              decisionActivation: { selection, actor, leaderId },
-            })
-            .where(eq(integrationInboxDeliveries.id, groupId));
-        return leaderId;
-      });
-      const ids = [
-        activationLeaderId,
-        ...snapshot
-          .sort((a, b) => a.delivery.admittedAt.getTime() - b.delivery.admittedAt.getTime())
-          .map((row) => row.delivery.id)
-          .filter((id) => id !== activationLeaderId),
-      ];
-      for (const id of ids) await processIntegrationDelivery(db, id);
-      return;
-    } catch (error) {
-      if (
-        error instanceof RoutingRefusal &&
-        ["destination_access_revoked", "context_only", "principal_ineligible"].includes(
-          error.reason,
-        )
-      ) {
-        await db.transaction(async (tx) => {
-          const rows = await tx
-            .select()
-            .from(integrationInboxDeliveries)
-            .where(groupWhere(groupId))
-            .orderBy(asc(integrationInboxDeliveries.id))
-            .for("update");
-          const current = rows.find((row) => row.id === groupId);
-          if (current?.status !== "awaiting_decision" || current.decisionGeneration !== generation)
-            return;
-          for (const row of rows.filter((item) => item.status === "awaiting_decision")) {
-            await tx
-              .update(integrationInboxDeliveries)
-              .set({
-                status: "settled",
-                decision: "refused",
-                reason: error.reason,
-                settledAt: dbNow(),
-                dueAt: null,
-              })
-              .where(eq(integrationInboxDeliveries.id, row.id));
-            if (row.receiptId)
-              await tx
-                .update(integrationReceipts)
-                .set({ decision: "refused", reason: error.reason })
-                .where(eq(integrationReceipts.id, row.receiptId));
-          }
-        });
-      }
-      if (!(error instanceof RoutingRetry) || attempt === 2) throw error;
-    }
-  }
-}

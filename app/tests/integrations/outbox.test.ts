@@ -1703,6 +1703,14 @@ describe("transactional integration outbox", () => {
     const claims = await job.claim(db, { limit: 32 });
     const running = job.run(required(claims.find((op) => op.id === root.id)));
     await barrier.reached;
+    const [pending] = await db
+      .select()
+      .from(taskSubscriptions)
+      .where(eq(taskSubscriptions.channelId, channelId));
+    expect(pending).toMatchObject({
+      status: "pending_root",
+      acceptance: { eventTypes: ["reply"] },
+    });
     await db.transaction((tx) => closeTaskChannel(tx, channelId, "human_closed"));
     barrier.release();
     await running;
@@ -1721,18 +1729,7 @@ describe("transactional integration outbox", () => {
         )[0],
       ),
     ).toMatchObject({ status: "closed", closureReason: "human_closed" });
-    const { installPendingRootClaim } = await import("@/server/integrations/routing/pending-root");
-    const [owner] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
-    await expect(
-      db.transaction((tx) =>
-        installPendingRootClaim(tx, required(owner), {
-          connection: { accountId: s.accountId, provider: "fixture-outbound", connectionKey: key },
-          marker: randomUUID(),
-          channelId,
-          eventTypes: ["reply"],
-        }),
-      ),
-    ).rejects.toThrow("channel_closed");
+    await expect(post("cannot reopen a closed root")).rejects.toThrow("channel_closed");
   });
   it("settles a supersession notice as not applicable when the provider has no renderer", async () => {
     await profile();

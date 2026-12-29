@@ -7,7 +7,7 @@ import {
   slackInstallationSecrets,
   users,
 } from "@/server/db/schema";
-import { issueClaimToken } from "@/server/integrations/slack/claim";
+import { issueAdminClaimToken } from "@/server/integrations/slack/claim";
 import { flattenSlackBindingContext, type SlackUser } from "@/server/integrations/slack/client";
 import { loadSlackBindingContext } from "@/server/integrations/slack/access";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
@@ -58,7 +58,7 @@ async function seedClaim(db: TestDb): Promise<{ token: string; accountId: string
   });
   if (!context) throw new Error("fixture: Slack binding context not found");
   currentClient = createFakeSlackClient({ users: { U1: slackMember() } });
-  await issueClaimToken(db, {
+  await issueAdminClaimToken(db, {
     integration: flattenSlackBindingContext(context),
     slackUser: slackMember(),
     authTest: { user_id: "U_BOT", team_id: "T1" },

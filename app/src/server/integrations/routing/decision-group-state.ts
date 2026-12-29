@@ -29,13 +29,6 @@ export function decisionRoutingOutcome(state: IntegrationDecisionGroup | null | 
   return state?.holder?.outcome ?? state?.outcome ?? null;
 }
 
-export const DEFAULT_DECISION_GROUP_POLICY: DecisionGroupPolicy = {
-  durationMs: 24 * 60 * 60 * 1000,
-  expiry: "fixed",
-  maxMessages: 100,
-  maxBytes: 1_000_000,
-};
-
 export function initialDecisionGroup(policy: DecisionGroupPolicy): IntegrationDecisionGroup {
   if (
     ![policy.durationMs, policy.maxMessages, policy.maxBytes].every(
@@ -76,15 +69,6 @@ export function assertDecisionGroupLease(root: InboxDelivery, token: string, now
     root.decisionClaimUntil <= now
   )
     throw new RoutingRetry("decision_lease_lost");
-}
-
-export function assertDecisionPredecessor(root: InboxDelivery, member: InboxDelivery): void {
-  if (
-    !root.decisionState ||
-    !member.decisionSequence ||
-    member.decisionSequence > root.decisionState.drainedThrough + 1
-  )
-    throw new RoutingRetry("decision_predecessor_pending");
 }
 
 export const decisionMembersWhere = (rootId: string) =>
@@ -139,33 +123,6 @@ export function advancePastExpiredDecisions(
     drainedThrough,
     expiredSequences: (state.expiredSequences ?? []).filter((seq) => seq > drainedThrough),
   };
-}
-
-/** Advance a group over its settled or explicitly expired prefix. */
-export async function advanceDecisionFrontier(tx: Tx, rootId: string): Promise<number> {
-  const [root] = await tx
-    .select()
-    .from(integrationInboxDeliveries)
-    .where(eq(integrationInboxDeliveries.id, rootId));
-  if (!root?.decisionState || !root.decisionKey) throw new RoutingRetry("decision_missing");
-  assertDecisionGroupLocked(tx, root.decisionKey);
-  const rows = await tx
-    .select()
-    .from(integrationInboxDeliveries)
-    .where(decisionMembersWhere(rootId));
-  const through = contiguousDecisionFrontier(
-    rows,
-    root.decisionState.drainedThrough,
-    "drained",
-    0,
-    root.decisionState.expiredSequences,
-  );
-  const state = advancePastExpiredDecisions(root.decisionState, through);
-  await tx
-    .update(integrationInboxDeliveries)
-    .set({ decisionState: state })
-    .where(eq(integrationInboxDeliveries.id, rootId));
-  return state.drainedThrough;
 }
 
 function withExpiredMembers(state: IntegrationDecisionGroup, members: InboxDelivery[]) {

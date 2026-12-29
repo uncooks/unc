@@ -14,10 +14,11 @@ import {
   slackInstallationSecrets,
   slackProjectBindingSettings,
 } from "@/server/db/schema";
+import { loadSlackBindingContext } from "@/server/integrations/slack/access";
 import {
-  loadSlackBindingContext,
-  lockSlackBindingContext,
-} from "@/server/integrations/slack/access";
+  SlackCanvasAuthorityError,
+  slackCanvasInstallationFence,
+} from "@/server/integrations/slack/canvas-authority";
 import {
   disconnectSlackInstallationStorage,
   loadSlackAccountIntegration,
@@ -381,16 +382,15 @@ describePostgres("Slack provider storage authority", () => {
     };
     await expect(
       first.db.transaction((tx) =>
-        lockSlackBindingContext(tx, {
-          accountIntegrationId: stale.integration.id,
-          bindingId: stale.binding.id,
+        slackCanvasInstallationFence({
+          ...staleFence,
+          externalWorkspaceId: stale.integration.externalWorkspaceId,
+          projectIntegrationId: stale.binding.id,
           projectId: stale.project.id,
-          integrationRevision: stale.integration.lifecycleRevision,
-          accessRevision: stale.integration.accessRevision,
           bindingRevision: stale.binding.bindingRevision,
-        }),
+        }).acquire(tx),
       ),
-    ).resolves.toBeNull();
+    ).rejects.toBeInstanceOf(SlackCanvasAuthorityError);
 
     expect(
       (await first.db.select().from(taskChannels).where(eq(taskChannels.id, ref.id)))[0]

@@ -1,3 +1,4 @@
+import { DEFAULT_DECISION_GROUP_POLICY } from "../helpers/routing-fixtures";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { GITHUB_APP_ENV_KEYS } from "@/server/git/github-app/config";
 import { stubFakeGithubAppEnv } from "../helpers/fake-github-app";
@@ -74,6 +75,7 @@ import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { inspect } from "node:util";
 import * as routingAdmission from "@/server/integrations/routing/admission";
+import { setForgeRepositoryDefaultProject } from "@/server/integrations/routing/forge-defaults";
 import { and, count, eq, inArray, isNull, sql } from "drizzle-orm";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { registerDueWorkPoll } from "@/server/scheduler/due-work-poke";
@@ -3492,7 +3494,7 @@ describe("loop router", () => {
     expect(JSON.parse(required(preserved.rows[0]).candidates)).toEqual(
       JSON.parse(historicalCandidates),
     );
-    const { initialDecisionGroup, DEFAULT_DECISION_GROUP_POLICY } =
+    const { initialDecisionGroup } =
       await import("@/server/integrations/routing/decision-group-state");
     const originalOutcome = {
       kind: "new",
@@ -5645,7 +5647,7 @@ describe("staged repository-scoped Forge seed recovery", () => {
     const beta = { origin: b.origin, id: required(b.forgeRepoId) };
     await db.transaction(async (tx) => {
       await lockRemoteCoverage(tx, s.accountId);
-      await routingAdmission.setForgeRepositoryDefaultProject(tx, connection, alpha, s.projectId);
+      await setForgeRepositoryDefaultProject(tx, connection, alpha, s.projectId);
       expect(await routingAdmission.readForgeRepositoryDefaultProject(tx, connection, alpha)).toBe(
         s.projectId,
       );

@@ -1147,8 +1147,9 @@ describe("Slack signed DM mutation counterpart evidence", () => {
 describe("Slack authenticated DM witness boundary", () => {
   it("requires occurrence actor, signed channel and installation evidence even without content", async () => {
     const { normalizeSlackEvent } = await import("@/server/integrations/slack/normalize");
-    const { createSlackPermissionWitness, slackPermissionWitnessSchema } =
-      await import("@/server/integrations/slack/sender");
+    const { createSlackPermissionWitness } = await import("@/server/integrations/slack/sender");
+    const { slackPermissionWitnessSchema } =
+      await import("@/server/integrations/slack/witness-schema");
     const { asSlackAccountIntegration } = await import("@/server/integrations/slack/client");
     const { db, pglite } = await createTestDatabase();
     const f = await createSlackCoreHarness(db);

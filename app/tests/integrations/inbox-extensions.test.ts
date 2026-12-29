@@ -1,3 +1,9 @@
+import {
+  DEFAULT_DECISION_GROUP_POLICY,
+  seedLegacyPendingRoot,
+  runMailboxJobPass,
+  seedLegacyDecisionActivation,
+} from "../helpers/routing-fixtures";
 import { z } from "zod";
 import {
   defaultProjectRemote,
@@ -150,7 +156,6 @@ import {
   registerFixtureIdentityProvider,
 } from "../helpers/fixture-provider-extensions";
 import { composeTaskFieldForAgent } from "@/server/integrations/routing/agent-text";
-import { resolveAwaitingDecision } from "@/server/integrations/routing/decisions";
 import { publishBlob, releaseBlob, reserveBlob } from "@/server/storage/blobs";
 import { projects, integrationInbox, integrationSubjects } from "@/server/db/schema";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
@@ -167,7 +172,6 @@ import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 import {
   armTaskInputMailbox,
   createStagedForgeMailboxJob,
-  drainTaskInputMailbox,
 } from "@/server/integrations/routing/mailbox";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
@@ -646,7 +650,7 @@ describe("integration attachment obligations", () => {
       );
       await armTaskInputMailbox(tx, s.taskId);
     });
-    await drainTaskInputMailbox(s.taskId, db);
+    await runMailboxJobPass(s.taskId, db);
     const [input] = await db
       .select()
       .from(pendingAgentInputs)
@@ -841,14 +845,13 @@ describe("integration attachment obligations", () => {
       expect((await db.select().from(uploads)).filter((row) => row.taskId !== null)).toHaveLength(
         0,
       );
-      // The public chooser owns its transactions; activation is not nested in a capability transaction.
-      await resolveAwaitingDecision(
+      const activated = await seedLegacyDecisionActivation(
+        db,
         waiting!.id,
-        waiting!.decisionGeneration,
         selection === "new" ? { newFromLoopId: revision!.loopId } : { taskId: s.taskId },
         { providerUserId: "selector", machine: true, isBot: false },
-        db,
       );
+      for (const id of activated) await processIntegrationDelivery(db, id);
       const settled = await delivery(result.deliveryId);
       expect(settled).toMatchObject({
         status: "settled",
@@ -903,7 +906,6 @@ describe("integration attachment obligations", () => {
 
 import {
   confirmPendingRoot,
-  installPendingRootClaim,
   isUnconfirmedRootClaim,
   PENDING_ROOT_HOLD_MS,
 } from "@/server/integrations/routing/pending-root";
@@ -956,7 +958,7 @@ async function rootOwner(webhookTrigger = false, started = true, afterClose = co
   if (started) await installLegacyTaskStatusPreset(db, s.taskId, "running");
   const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
   return db.transaction((tx) =>
-    installPendingRootClaim(tx, task!, {
+    seedLegacyPendingRoot(tx, task!, {
       connection: {
         accountId: s.accountId,
         provider: "fixture-extensions",
@@ -1488,7 +1490,7 @@ describe("pending integration roots", () => {
       .where(eq(taskChannels.id, channel.id));
     await installLegacyTaskStatusPreset(db, s.taskId, "running");
     await db.transaction((tx) => armTaskInputMailbox(tx, s.taskId));
-    await drainTaskInputMailbox(s.taskId, db);
+    await runMailboxJobPass(s.taskId, db);
     expect(await delivery(result.deliveryId)).toMatchObject({
       decision: "refused",
       reason: "context_only",
@@ -1680,59 +1682,6 @@ describe("pending integration roots", () => {
       taskId: s.taskId,
     });
     expect(await db.select().from(tasks)).toHaveLength(1);
-  });
-
-  it("refuses installing a root on a foreign account connection", async () => {
-    await rootOwner();
-    const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
-    await expect(
-      db.transaction((tx) =>
-        installPendingRootClaim(tx, task!, {
-          connection: {
-            accountId: "foreign",
-            provider: "fixture-extensions",
-            connectionKey: apiKeyId,
-          },
-          marker: "foreign-root",
-          eventTypes: ["parent"],
-        }),
-      ),
-    ).rejects.toThrow("pending_root_connection_mismatch");
-  });
-
-  it("refuses a connection without destination authority and defaults to reply-capable types", async () => {
-    await rootOwner();
-    const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
-    const extra = await db.transaction((tx) =>
-      installPendingRootClaim(tx, task!, {
-        connection: {
-          accountId: s.accountId,
-          provider: "fixture-extensions",
-          connectionKey: apiKeyId,
-        },
-        marker: "default-replies",
-      }),
-    );
-    expect(extra.acceptance.eventTypes).toEqual(["reply"]);
-    const projectId = randomUUID();
-    await db.insert(projects).values({ id: projectId, accountId: s.accountId, slug: projectId });
-    await db
-      .update(fixtureCredentials)
-      .set({ projectId })
-      .where(eq(fixtureCredentials.id, apiKeyId));
-    await expect(
-      db.transaction((tx) =>
-        installPendingRootClaim(tx, task!, {
-          connection: {
-            accountId: s.accountId,
-            provider: "fixture-extensions",
-            connectionKey: apiKeyId,
-          },
-          marker: "unauthorized",
-          eventTypes: ["parent"],
-        }),
-      ),
-    ).rejects.toThrow("destination_access_revoked");
   });
 
   it("refuses confirmation under a foreign connection identity", async () => {
@@ -3045,7 +2994,7 @@ describe("ambient routing authority", () => {
     await installLegacyTaskStatusPreset(db, s.taskId, "running");
     const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
     const claim = await db.transaction((tx) =>
-      installPendingRootClaim(tx, task!, {
+      seedLegacyPendingRoot(tx, task!, {
         connection: { accountId: s.accountId, provider, connectionKey: apiKeyId },
         marker: "ambient-root",
         eventTypes: ["fresh"],
@@ -3138,7 +3087,7 @@ describe("prepared parent provenance", () => {
       await db.update(tasks).set({ loopRevisionId: revision!.id }).where(eq(tasks.id, s.taskId));
       const [owner] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
       await db.transaction((tx) =>
-        installPendingRootClaim(tx, owner!, {
+        seedLegacyPendingRoot(tx, owner!, {
           connection: { accountId: s.accountId, provider, connectionKey: apiKeyId },
           marker: "verified-own-marker",
           eventTypes: ["fresh"],
@@ -11904,7 +11853,7 @@ describe("owner-only side continuation", () => {
         text,
       });
       await f.inboxPass();
-      await drainTaskInputMailbox(f.task.id, db);
+      await runMailboxJobPass(f.task.id, db);
       const inboxes = await db
         .select()
         .from(integrationInbox)
@@ -11973,13 +11922,10 @@ describe("owner-only side continuation", () => {
 describe("durable decision group state", () => {
   it("preserves FIFO sequence and reservation when a deleted anchor is settled", async () => {
     const {
-      DEFAULT_DECISION_GROUP_POLICY,
       initialDecisionGroup,
       decisionGroupDeadline,
       lockDecisionMembers,
       reserveDecisionSelection,
-      advanceDecisionFrontier,
-      assertDecisionPredecessor,
       assertDecisionGroupLease,
     } = await import("@/server/integrations/routing/decision-group-state");
     const { lockDecisionGroup } = await import("@/server/integrations/routing/decision-lock");
@@ -12033,9 +11979,6 @@ describe("durable decision group state", () => {
       const members = await lockDecisionMembers(tx, prepared);
       const current = members.find((row) => row.id === root.id)!;
       expect(() => {
-        assertDecisionPredecessor(current, { ...member, decisionSequence: 2 });
-      }).toThrow("decision_predecessor_pending");
-      expect(() => {
         assertDecisionGroupLease(current, randomUUID(), now);
       }).toThrow("decision_lease_lost");
       const selected = await reserveDecisionSelection(
@@ -12047,7 +11990,6 @@ describe("durable decision group state", () => {
       expect(selected.decisionReserved).toBe(true);
       expect(selected.status).toBe("settled");
       expect(selected.decisionState?.phase).toBe("selected");
-      expect(await advanceDecisionFrontier(tx, root.id)).toBe(1);
       await expect(
         reserveDecisionSelection(
           tx,
@@ -12064,7 +12006,7 @@ describe("durable decision group state", () => {
     async (kind) => {
       const { runTasklessExpiry } = await import("@/server/scheduler/taskless-expiry");
       const { setDeliveryTask } = await import("@/server/integrations/routing/delivery-owner");
-      const { initialDecisionGroup, DEFAULT_DECISION_GROUP_POLICY } =
+      const { initialDecisionGroup } =
         await import("@/server/integrations/routing/decision-group-state");
       const { decisionRuntimeInputReady } =
         await import("@/server/integrations/routing/decision-runtime-order");
@@ -12191,13 +12133,8 @@ describe("durable decision group state", () => {
   it("records a noncontiguous expired sequence until its predecessor drains", async () => {
     const { runTasklessExpiry } = await import("@/server/scheduler/taskless-expiry");
     const { setDeliveryTask } = await import("@/server/integrations/routing/delivery-owner");
-    const { lockDecisionGroup } = await import("@/server/integrations/routing/decision-lock");
-    const {
-      initialDecisionGroup,
-      DEFAULT_DECISION_GROUP_POLICY,
-      advanceDecisionFrontier,
-      assertDecisionPredecessor,
-    } = await import("@/server/integrations/routing/decision-group-state");
+    const { initialDecisionGroup } =
+      await import("@/server/integrations/routing/decision-group-state");
     const rows = await Promise.all(
       Array.from({ length: 4 }, async () => {
         const rec = await admit(
@@ -12245,21 +12182,26 @@ describe("durable decision group state", () => {
       drainedThrough: 1,
       expiredSequences: [3],
     });
-    await db.transaction(async (tx) => {
-      await lockDecisionGroup(tx, key);
-      await tx
-        .update(integrationInboxDeliveries)
-        .set({ status: "settled", decision: "ignored", dueAt: null })
-        .where(eq(integrationInboxDeliveries.id, older.id));
-      expect(await advanceDecisionFrontier(tx, root.id)).toBe(3);
-    });
+    const { advancePastExpiredDecisions, contiguousDecisionFrontier } =
+      await import("@/server/integrations/routing/decision-group-state");
     const preparedRoot = await delivery(root.id);
     const preparedNext = await delivery(next.id);
-    if (!preparedRoot || !preparedNext) throw new Error("missing survivors");
-    expect(preparedRoot.decisionState?.expiredSequences).toEqual([]);
-    expect(() => {
-      assertDecisionPredecessor(preparedRoot, preparedNext);
-    }).not.toThrow();
+    if (!preparedRoot?.decisionState || !preparedNext) throw new Error("missing survivors");
+    const through = contiguousDecisionFrontier(
+      [
+        preparedRoot,
+        { ...older, status: "settled", decision: "ignored", decisionSequence: 2 },
+        preparedNext,
+      ],
+      preparedRoot.decisionState.drainedThrough,
+      "drained",
+      0,
+      preparedRoot.decisionState.expiredSequences,
+    );
+    expect(advancePastExpiredDecisions(preparedRoot.decisionState, through)).toMatchObject({
+      drainedThrough: 3,
+      expiredSequences: [],
+    });
   });
 
   it("preserves an absolute continuation deadline across successful close and reopen", async () => {

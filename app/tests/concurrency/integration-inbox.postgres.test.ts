@@ -1,3 +1,8 @@
+import {
+  DEFAULT_DECISION_GROUP_POLICY,
+  runMailboxJobPass,
+  seedLegacyPendingRoot,
+} from "../helpers/routing-fixtures";
 import { removalPending } from "@/server/engine/agent-data-removal";
 import { FOLLOWUP_REMOVAL_WAIT_CODE } from "@/server/engine/agent-data-removal-state";
 import { confirmTestAgentDataRemoval } from "../helpers/runtime-fixtures";
@@ -46,7 +51,7 @@ import {
   resumeIdentityHolds,
 } from "@/server/integrations/routing/identity-holds";
 import { createDocumentAsHuman } from "@/server/engine/documents";
-import { armTaskInputMailbox, drainTaskInputMailbox } from "@/server/integrations/routing/mailbox";
+import { armTaskInputMailbox } from "@/server/integrations/routing/mailbox";
 import { channelLogicalKey } from "@/server/integrations/routing/channels";
 import { integer, pgTable, text, uuid } from "drizzle-orm/pg-core";
 import { randomUUID } from "node:crypto";
@@ -79,10 +84,7 @@ import {
   setConnectionDefaultProject,
 } from "@/server/integrations/routing/admission";
 import { signCapabilityTarget } from "@/server/integrations/routing/capabilities";
-import {
-  confirmPendingRoot,
-  installPendingRootClaim,
-} from "@/server/integrations/routing/pending-root";
+import { confirmPendingRoot } from "@/server/integrations/routing/pending-root";
 import {
   createIntegrationDeliveryJob,
   processIntegrationDelivery,
@@ -146,7 +148,7 @@ import {
   materializeChannelStatusRefresh,
   requestChannelStatusRefresh,
 } from "@/server/integrations/outbound/status-refresh";
-import { refreshChannelStatuses } from "@/server/integrations/outbound/status-snapshot";
+import { refreshChannelStatusSnapshots } from "@/server/integrations/outbound/status-snapshot";
 import { updateSlackBindingPolicy } from "@/server/integrations/slack/provider-storage";
 import { setSlackRoutingClientFactory } from "@/server/integrations/slack/routing-provider";
 import { createSlackOutbound } from "@/server/integrations/slack/outbox-handlers";
@@ -1710,7 +1712,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       const delivering =
         mode === "routing"
           ? processIntegrationDelivery(first.db, admitted.deliveryId)
-          : drainTaskInputMailbox(f.taskId, first.db);
+          : runMailboxJobPass(f.taskId, first.db);
       const observed = Promise.allSettled([delivering]);
       let changing: Promise<void> | undefined;
       try {
@@ -1967,8 +1969,9 @@ describePostgres("INB-05 integration inbox concurrency", () => {
           })
           .where(eq(integrationInboxDeliveries.id, member.deliveryId));
       } else {
-        const { DEFAULT_DECISION_GROUP_POLICY: policy, initialDecisionGroup } =
+        const { initialDecisionGroup } =
           await import("@/server/integrations/routing/decision-group-state");
+        const policy = DEFAULT_DECISION_GROUP_POLICY;
         await seed.db
           .update(integrationInboxDeliveries)
           .set({
@@ -3396,7 +3399,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       const [task] = await seed.db.select().from(tasks).where(eq(tasks.id, f.taskId));
       if (!task) throw new Error("Missing root owner");
       const claim = await seed.db.transaction((tx) =>
-        installPendingRootClaim(tx, task, {
+        seedLegacyPendingRoot(tx, task, {
           connection: f.identity,
           marker: randomUUID(),
           eventTypes: ["fresh"],
@@ -5519,7 +5522,14 @@ describePostgres("INB-05 integration inbox concurrency", () => {
         .update(tasks)
         .set({ integrationOriginChannelKey: logicalKey })
         .where(eq(tasks.id, f.taskId));
-      await refreshChannelStatuses(seed.db, f.taskId);
+      await seed.db.transaction(async (tx) => {
+        await tx
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(eq(tasks.id, f.taskId))
+          .for(TASK_ROW_LOCK);
+        await refreshChannelStatusSnapshots(tx, f.taskId);
+      });
       await seed.db.transaction((tx) => requestChannelStatusRefresh(tx, f.taskId));
       const [agent] = await seed.db.select().from(agents).where(eq(agents.id, f.coordinator.id));
       if (!agent?.lastLifecycleEventId) throw new Error("projector agent head missing");
@@ -5950,7 +5960,14 @@ describePostgres("INB-05 integration inbox concurrency", () => {
         .set({ integrationOriginChannelKey: channel.logicalKey })
         .where(eq(tasks.id, f.taskId));
       fake.reactions.set("CSTATUS:1.1", new Set(["eyes"]));
-      await refreshChannelStatuses(seed.db, f.taskId);
+      await seed.db.transaction(async (tx) => {
+        await tx
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(eq(tasks.id, f.taskId))
+          .for(TASK_ROW_LOCK);
+        await refreshChannelStatusSnapshots(tx, f.taskId);
+      });
       await seed.query("DELETE FROM integration_status_refreshes WHERE task_id = $1", [f.taskId]);
       expect(await statusDemand(f.taskId)).toEqual([]);
       const { job, claimed } = await claimOne(first.db);
@@ -6078,7 +6095,14 @@ describePostgres("INB-05 integration inbox concurrency", () => {
         .update(tasks)
         .set({ integrationOriginChannelKey: channel.logicalKey })
         .where(eq(tasks.id, f.taskId));
-      await refreshChannelStatuses(seed.db, f.taskId);
+      await seed.db.transaction(async (tx) => {
+        await tx
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(eq(tasks.id, f.taskId))
+          .for(TASK_ROW_LOCK);
+        await refreshChannelStatusSnapshots(tx, f.taskId);
+      });
       const [status] = await seed.db
         .update(integrationOutbox)
         .set({
@@ -9767,6 +9791,36 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
       .where(eq(integrationInboxDeliveries.id, f.deliveryId));
   }
 
+  function exhaustedSweepPass(db: AppDb) {
+    let clock = 0;
+    const job = createIntegrationDeliveryJob(db, { clock: () => clock });
+    return async () => {
+      clock += job.pollMs + 1;
+      // The sweep uses database time. Keep unrelated ordinary claims outside this poll.
+      const claimed = await job.claim(db, { limit: 1, now: new Date("2000-01-01") });
+      expect(claimed).toEqual([]);
+    };
+  }
+
+  async function addExhaustionWitnesses(accountId: string, count: number) {
+    const cause = randomUUID();
+    await seed.query(
+      `INSERT INTO external_failure_causes
+        (id,account_id,system,scope_key,credential_key,work_kind,blocked_at)
+        VALUES ($1,$2,'slack','integration:witness','slack:witness',
+          'slack_inbound_enrichment:conversations.replies',now())`,
+      [cause, accountId],
+    );
+    await seed.query(
+      `INSERT INTO external_failure_blocked_work(cause_id,work_kind,work_id,blocked_at)
+        SELECT $1,'integration_inbox_deliveries',
+          '00000000-0000-0000-0000-' || lpad(i::text, 12, '0'),now()
+        FROM generate_series(1,$2::integer) AS i`,
+      [cause, count],
+    );
+    return cause;
+  }
+
   async function failureEvents(deliveryId: string) {
     const { events } = await import("@/server/db/schema");
     return seed.db
@@ -9785,8 +9839,6 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
     const available = await exhaustionFixture();
     await exhaust(held);
     await exhaust(available);
-    const { settleExhaustedRoutingDeliveries } =
-      await import("@/server/integrations/routing/processor");
     const recipient = await import("@/server/integrations/routing/dead-letter-events");
     const { RowLockBusyError } = await import("@/server/db/row-lock-busy");
     const lock = vi.spyOn(recipient, "lockFailureRecipientCandidates");
@@ -9794,12 +9846,13 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
     const observed = instrumentPostgresPool(first.db.$client, {
       captureParameters: isTaskClaim,
     });
+    const poll = exhaustedSweepPass(first.db);
     await keeper.query("BEGIN");
     let operation: Promise<void> | undefined;
     try {
       await keeper.query("SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE", [held.taskId]);
       observed.start();
-      operation = settleExhaustedRoutingDeliveries(first.db);
+      operation = poll();
       await expect(env.waitUntilBlocked(first, { operation })).rejects.toThrow(
         "operation completed before blocking",
       );
@@ -9837,8 +9890,8 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
       lock.mockRestore();
       observed.restore();
     }
-    await settleExhaustedRoutingDeliveries(first.db);
-    await settleExhaustedRoutingDeliveries(first.db);
+    await poll();
+    await poll();
     expect(await failureEvents(held.deliveryId)).toMatchObject([{ taskId: held.taskId }]);
     expect(await failureEvents(available.deliveryId)).toMatchObject([{ taskId: available.taskId }]);
   });
@@ -9846,18 +9899,10 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
   it("advances past missing and sequenced suppression witnesses before settling a later delivery", async () => {
     const f = await exhaustionFixture();
     await exhaust(f);
-    const { settleExhaustedRoutingDeliveries } =
-      await import("@/server/integrations/routing/processor");
     const pager = await env.session("suppression witness pager");
-    const cause = randomUUID();
+    const cause = await addExhaustionWitnesses(f.accountId, 100);
     const prefix = "00000000-0000-0000-0000-000000000001";
-    await seed.query(
-      `INSERT INTO external_failure_causes
-        (id,account_id,system,scope_key,credential_key,work_kind,blocked_at)
-        VALUES ($1,$2,'slack','integration:witness','slack:witness',
-          'slack_inbound_enrichment:conversations.replies',now())`,
-      [cause, f.accountId],
-    );
+    const poll = exhaustedSweepPass(pager.db);
     try {
       await seed.query(
         `WITH copied AS (
@@ -9870,15 +9915,9 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
           SELECT id,id,account_id,1 FROM copied`,
         [prefix, f.deliveryId],
       );
-      await seed.query(
-        `INSERT INTO external_failure_blocked_work(cause_id,work_kind,work_id,blocked_at)
-          SELECT $1,'integration_inbox_deliveries',work_id,now()
-          FROM (VALUES ($2::text), ('00000000-0000-0000-0000-000000000002')) links(work_id)`,
-        [cause, prefix],
-      );
-      await settleExhaustedRoutingDeliveries(pager.db, undefined, 2);
+      await poll();
       expect(await failureEvents(f.deliveryId)).toEqual([]);
-      await settleExhaustedRoutingDeliveries(pager.db, undefined, 2);
+      await poll();
       expect(await failureEvents(f.deliveryId)).toMatchObject([{ taskId: f.taskId }]);
       expect(
         await seed.query("SELECT status FROM integration_inbox_deliveries WHERE id=$1", [prefix]),
@@ -9904,7 +9943,7 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
       [available.deliveryId],
     );
     // Give an unrelated open row a lower ID than either observed candidate.
-    // It must not consume either of the two one-row work pages.
+    // It must not consume either bounded sweep page.
     const unrelated = "00000000-0000-0000-0000-000000000000";
     await seed.query(
       `WITH copied AS (
@@ -9920,17 +9959,17 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
     SELECT id, id, account_id FROM copied`,
       [unrelated, held.deliveryId],
     );
-    const { settleExhaustedRoutingDeliveries } =
-      await import("@/server/integrations/routing/processor");
+    const cause = await addExhaustionWitnesses(held.accountId, 99);
     await keeper.query("BEGIN");
     await keeper.query("SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE", [held.taskId]);
     // A dedicated session keeps this pass's resume cursor apart from other specs.
     const pager = await env.session("exhaustion pager");
+    const poll = exhaustedSweepPass(pager.db);
     try {
-      // One-row pages: the first pass skips the busy delivery, the next resumes after it.
-      await settleExhaustedRoutingDeliveries(pager.db, undefined, 1);
+      // The witnesses and busy row fill one page; the next poll resumes after it.
+      await poll();
       expect(await failureEvents(available.deliveryId)).toEqual([]);
-      await settleExhaustedRoutingDeliveries(pager.db, undefined, 1);
+      await poll();
       expect(
         await env.readCommitted(
           "SELECT status, reason FROM integration_inbox_deliveries WHERE id = $1",
@@ -9942,14 +9981,14 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
       ]);
     } finally {
       await keeper.query("ROLLBACK");
+      await seed.query("DELETE FROM external_failure_causes WHERE id=$1", [cause]);
+      await pager.end();
       await seed.query("DELETE FROM integration_inbox WHERE id = $1", [unrelated]);
     }
   });
 
   it("the exhausted sweep rechecks a delivery rearmed after candidate discovery", async () => {
     const f = await exhaustionFixture();
-    const { settleExhaustedRoutingDeliveries } =
-      await import("@/server/integrations/routing/processor");
     const recipient = await import("@/server/integrations/routing/dead-letter-events");
     await exhaust(f, "deferred:ci_inventory_pending");
     const discovered = barrier();
@@ -9964,7 +10003,7 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
         }
         return lock(...args);
       });
-    const sweep = settleExhaustedRoutingDeliveries(first.db);
+    const sweep = exhaustedSweepPass(first.db)();
     void sweep.catch(() => undefined);
     try {
       await Promise.race([
@@ -10109,9 +10148,7 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
         .update(integrationInboxDeliveries)
         .set({ retryGaveUpAt: new Date() })
         .where(eq(integrationInboxDeliveries.id, f.deliveryId));
-      const { settleExhaustedRoutingDeliveries } =
-        await import("@/server/integrations/routing/processor");
-      await settleExhaustedRoutingDeliveries(seed.db);
+      await exhaustedSweepPass(seed.db)();
       expect(await failureEvents(f.deliveryId)).toEqual([]);
       expect(
         await seed.db.select().from(schema.projects).where(eq(schema.projects.id, s.projectId)),

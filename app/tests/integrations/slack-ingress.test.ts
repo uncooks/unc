@@ -4,10 +4,8 @@ import {
   registerCapabilityHandler,
   type CapabilityHandler,
 } from "@/server/integrations/routing/registry";
-import {
-  slackCapabilityValue,
-  slackCapabilityMetadata,
-} from "@/server/integrations/slack/press-normalize";
+import { slackCapabilityMetadata } from "../helpers/slack-payload";
+import { slackCapabilityValue } from "@/server/integrations/slack/press-normalize";
 import {
   registerSlackRoutingProvider,
   setSlackRoutingClientFactory,

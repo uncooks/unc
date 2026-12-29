@@ -6,7 +6,6 @@ import { schemaAtPath, type TemplateSchemas } from "./schema";
 
 export const MAX_PATTERN_LENGTH = 512;
 export const MAX_MATCH_INPUT_LENGTH = 16 * 1024;
-export type ConditionOp = IntegrationCondition["op"];
 export type Condition = IntegrationCondition;
 
 export interface ConditionResult {
