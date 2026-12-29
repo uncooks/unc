@@ -6,7 +6,7 @@ import {
 
 const TASK_REF_SOURCE_TTL_SEC = 3_600;
 
-function getTaskRefSourceJwtSecret(): Uint8Array {
+export function taskRefSourceFixtureKey(): Uint8Array {
   const secret = process.env.MCP_SESSION_JWT_SECRET;
   if (secret && secret.length >= 16) return new TextEncoder().encode(secret);
   if (process.env.VITEST === "true" || process.env.NODE_ENV === "test") {
@@ -63,5 +63,5 @@ export async function signDocumentTaskRefSourceToken(
     .setAudience(TASK_REF_SOURCE_AUDIENCE)
     .setIssuedAt()
     .setExpirationTime(`${String(ttlSec)}s`)
-    .sign(getTaskRefSourceJwtSecret());
+    .sign(taskRefSourceFixtureKey());
 }

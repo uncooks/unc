@@ -12,7 +12,10 @@ import {
 import { createDocumentAsHuman } from "@/server/engine/documents";
 import { SignJWT } from "jose";
 import { TASK_REF_SOURCE_AUDIENCE } from "@/server/engine/task-ref-source";
-import { signDocumentTaskRefSourceToken } from "../helpers/task-ref-source-fixtures";
+import {
+  signDocumentTaskRefSourceToken,
+  taskRefSourceFixtureKey,
+} from "../helpers/task-ref-source-fixtures";
 import { signUploadToken } from "@/server/engine/uploads";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
@@ -29,13 +32,12 @@ function request(token?: string): Request {
 }
 
 async function signOwnerlessRevisionFixture(revisionId: string): Promise<string> {
-  const secret = process.env.MCP_SESSION_JWT_SECRET ?? "test-mcp-jwt-secret-min-16-chars!!";
   return new SignJWT({ sourceKind: "document_revision" })
     .setProtectedHeader({ alg: "HS256" })
     .setSubject(revisionId)
     .setAudience(TASK_REF_SOURCE_AUDIENCE)
     .setExpirationTime("1h")
-    .sign(new TextEncoder().encode(secret));
+    .sign(taskRefSourceFixtureKey());
 }
 
 describe("document revision task-ref source capability", () => {
