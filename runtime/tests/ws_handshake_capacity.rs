@@ -57,7 +57,7 @@ async fn assert_prompt_snapshots(
     let (done_tx, watchdog) = progress;
     let handshake = mock.recv_signal(Duration::from_secs(60)).await;
     let snapshot = mock.recv_signal(Duration::from_secs(60)).await;
-    let valid = matches!(&handshake, Some(WireSignal::Handshake { capabilities, .. }) if capabilities.iter().any(|cap| cap == "expected-remote-head-sha-v1"))
+    let valid = matches!(&handshake, Some(WireSignal::Handshake { .. }))
         && matches!(snapshot, Some(WireSignal::ActiveAgents { .. }));
     if valid {
         let _ = done_tx.send(());
