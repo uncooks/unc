@@ -1,6 +1,6 @@
 import { writeDocumentSyncDemand } from "@/server/integrations/slack/due-work/document-sync-collection";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { accountIntegrations, accounts, documentSyncDrains } from "@/server/db/schema";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import {

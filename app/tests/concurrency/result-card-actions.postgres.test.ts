@@ -406,25 +406,26 @@ describePostgres("Result card and provider action concurrency", () => {
       };
       type Deps = NonNullable<Parameters<typeof mutateEditableSlackCanvas>[2]>;
       let mutations = 0;
-      const read: NonNullable<Deps["readDocument"]> = async (input) => ({
-        ...input,
-        attribution: "untrusted_provider_data",
-        providerActorExternalId: "U_PROVIDER_ACTOR",
-        providerRevisionToken: mutations
-          ? "renamed-provider-revision"
-          : "case-action-provider-revision",
-        data: {
-          title: mutations ? command.proposed.title : "Action race document",
-          markdown: "# Action race",
-          exactFingerprint: mutations
+      const read: NonNullable<Deps["readDocument"]> = (input) =>
+        Promise.resolve({
+          ...input,
+          attribution: "untrusted_provider_data",
+          providerActorExternalId: "U_PROVIDER_ACTOR",
+          providerRevisionToken: mutations
             ? "renamed-provider-revision"
             : "case-action-provider-revision",
-          semanticFingerprint: mutations ? "renamed-content" : "case-action-content",
-          blocks,
-          losses: [],
-          unresolvedContainers: false,
-        },
-      });
+          data: {
+            title: mutations ? command.proposed.title : "Action race document",
+            markdown: "# Action race",
+            exactFingerprint: mutations
+              ? "renamed-provider-revision"
+              : "case-action-provider-revision",
+            semanticFingerprint: mutations ? "renamed-content" : "case-action-content",
+            blocks,
+            losses: [],
+            unresolvedContainers: false,
+          },
+        });
       const mutate: NonNullable<Deps["mutateDocument"]> = dispatchFakeSlackAttempt(
         async (input) => {
           mutations += 1;
@@ -452,13 +453,12 @@ describePostgres("Result card and provider action concurrency", () => {
           .from(integrationActionReceipts)
           .where(eq(integrationActionReceipts.idempotencyKey, command.commandId));
       const confirmed = await receipts();
-      expect(confirmed).toEqual([
-        expect.objectContaining({
-          state: "confirmed",
-          bindingId: "case-action-document-binding",
-          observationId: expect.any(String),
-        }),
-      ]);
+      expect(confirmed).toHaveLength(1);
+      expect(confirmed[0]).toMatchObject({
+        state: "confirmed",
+        bindingId: "case-action-document-binding",
+      });
+      expect(confirmed[0]?.observationId).toBeTypeOf("string");
       const probe = await env.session("action replay lock probe");
       await second.query("BEGIN");
       try {
@@ -466,9 +466,9 @@ describePostgres("Result card and provider action concurrency", () => {
           "case-installation",
         ]);
         const replay = execute();
-        const settledReplay = replay.then(
-          (value) => ({ value }),
-          (error: Error) => ({ error }),
+        const replaySucceeded = replay.then(
+          () => true,
+          () => false,
         );
         await expectRowLockWait(
           env,
@@ -524,7 +524,7 @@ describePostgres("Result card and provider action concurrency", () => {
           }
         }
         await second.query("COMMIT");
-        expect(await settledReplay).toEqual({ error: expect.any(Error) });
+        expect(await replaySucceeded).toBe(false);
         expect(mutations).toBe(1);
         expect(await receipts()).toEqual(confirmed);
       } catch (error) {
