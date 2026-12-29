@@ -115,9 +115,15 @@ docker compose up -d
 ... or, if you want to help, run it locally:
 
 ```bash
-pnpm install && pnpm db:migrate && pnpm dev # then set it up in onboarding, get `unc connect` link, then:
-cargo build && ./runtime/target/debug/unc connect ...
-# done
+cd app
+pnpm install && pnpm db:migrate && pnpm dev
+```
+
+Copy the `runtime connect` command from onboarding. In a separate shell at the repository root, build and run it with the native CLIs on the agents' `PATH`:
+
+```bash
+cargo build
+PATH="$PWD/target/debug:$PATH" runtime connect ...
 ```
 
 Both need Postgres, that's the only dependency.

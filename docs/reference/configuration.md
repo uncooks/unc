@@ -26,7 +26,7 @@ Compose reads these from the root `.env`. The app and the runtime never read the
 | `UNC_NETWORK_SUBNET`   | `172.31.250.0/24`       | Production network subnet                                                                                     |
 | `UNC_NETWORK_IP_RANGE` | `172.31.250.128/25`     | Range that Docker assigns container addresses from                                                            |
 | `UNC_TRAEFIK_IP`       | `172.31.250.2`          | Traefik's fixed address. The app trusts it as its only proxy through `UNC_TRUSTED_PROXY_CIDRS`                |
-| `UNC_RUNTIME_ID`       | None                    | Runtime identity. Also read by `unc connect`                                                                  |
+| `UNC_RUNTIME_ID`       | None                    | Runtime identity. Also read by `runtime connect`                                                              |
 | `RUNTIME_DOCKERFILE`   | `Dockerfile.runtime`    | Runtime Dockerfile that `docker-compose.build.yml` builds: `Dockerfile.runtime`, or your own                  |
 
 Production Compose pins Traefik to `UNC_TRAEFIK_IP` and trusts only that address. Docker assigns every other container an address from `UNC_NETWORK_IP_RANGE`, so no container can take Traefik's address. Keep `UNC_TRAEFIK_IP` inside the subnet and outside the range. If the subnet collides with a host network, change all three together.
@@ -211,7 +211,7 @@ Durations are in milliseconds. An invalid or non-positive value falls back to th
 
 ## Runtime
 
-`unc connect` reads these. A flag and its variable set the same option. At startup, the runtime removes `UNC_RUNTIME_API_KEY`, `UNC_DOCKER_SOCKET`, `UNC_DOCKER_OWNED`, `HYPERDX_API_KEY`, and every `OTEL_*` variable from its environment, so agents never see them.
+`runtime connect` reads these. A flag and its variable set the same option. At startup, the runtime removes `UNC_RUNTIME_API_KEY`, `UNC_DOCKER_SOCKET`, `UNC_DOCKER_OWNED`, `HYPERDX_API_KEY`, and every `OTEL_*` variable from its environment, so agents never see them.
 
 | Variable                                             | Flag                        | Default                                                            | Description                                                                                                                                                                            |
 | ---------------------------------------------------- | --------------------------- | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

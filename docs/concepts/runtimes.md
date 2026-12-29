@@ -1,10 +1,10 @@
 ---
-description: "A runtime is the unc process that runs your agents on your own machine or server. It holds their terminals, git worktrees and credentials."
+description: "A runtime runs your agents on your own machine or server. It holds their terminals, git worktrees and credentials."
 ---
 
 # Runtimes
 
-A **runtime** is the `unc` process that runs your agents. It runs on your own machine or a server and opens a WebSocket to the control plane. Agent processes, their terminals, and their git worktrees live on the runtime. So does every call that needs a stored credential.
+A **runtime** runs your agents on your own machine or a server and opens a WebSocket to the control plane. Its executable is `runtime`. Agent processes, their terminals, and their git worktrees live on the runtime. So does every call that needs a stored credential.
 
 ::: warning
 unc runs agents without permission prompts. An agent can run any command the runtime's user can. Run the runtime in a container, such as the `runtime` service in the Compose file. [Runtime images](/reference/runtime-images) lists the images and what each one needs from the host.
@@ -79,7 +79,7 @@ The runtime's local proxy carries calls to the [MCP servers](/integrations/mcp-s
 
 Those MCP servers and their OAuth endpoints must resolve to public HTTP or HTTPS addresses. The runtime rejects private, loopback, link-local, and reserved addresses. It also rejects a DNS reply that mixes public and blocked addresses. It doesn't follow redirects from those servers.
 
-Two `unc connect` options change these checks:
+Two `runtime connect` options change these checks:
 
 - `--upstream-ca-bundle /path/to/roots.pem`, or `UNC_UPSTREAM_CA_BUNDLE`, adds PEM root certificates for HTTPS. With Docker, mount the file inside the runtime container. The address checks still apply.
 - `--allow-private-upstreams` allows private MCP and OAuth addresses. Use it only for local integration tests. The runtime still verifies TLS certificates.
@@ -95,7 +95,7 @@ Set LLM keys and other variables in the env editor under **Settings → Runtimes
 To pass variables from the runtime process to agents, list their names in `--agent-env-passthrough`:
 
 ```bash
-unc connect --url wss://unc.example.com/ws/runtime --runtime-id 01K... \
+runtime connect --url wss://unc.example.com/ws/runtime --runtime-id 01K... \
 	--agent-env-passthrough ANTHROPIC_API_KEY,OPENAI_API_KEY
 ```
 

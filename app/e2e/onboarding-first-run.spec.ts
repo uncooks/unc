@@ -797,13 +797,13 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
   );
   await expect(
     page.getByText(
-      "git clone https://github.com/uncooks/unc.git && cd unc && cargo install --path runtime --locked --bin unc --bin mem --bin doc",
+      "git clone https://github.com/uncooks/unc.git && cd unc && cargo install --path runtime --locked --bin runtime --bin mem --bin doc --bin workers",
       { exact: true },
     ),
   ).toBeVisible();
   await expect(page.getByText("Needs a Rust toolchain.", { exact: false })).toBeVisible();
-  const connection = page.locator("pre").filter({ hasText: "unc connect" });
-  await expect(connection).toContainText(`UNC_RUNTIME_API_KEY='${revealedKey}' unc connect`);
+  const connection = page.locator("pre").filter({ hasText: "runtime connect" });
+  await expect(connection).toContainText(`UNC_RUNTIME_API_KEY='${revealedKey}' runtime connect`);
   await expect(connection).toContainText(`--runtime-id '${oldId}'`);
   await expect(connection).toContainText("--repos-dir ~/unc-repos");
   const server = new URL(baseURL);
