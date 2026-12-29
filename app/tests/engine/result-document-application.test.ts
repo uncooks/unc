@@ -1736,21 +1736,31 @@ describe("goal child Result document staging", () => {
       number: f.source.proposal.number + 1,
       rootProposalId: otherId,
     });
-    await f.db.insert(resultItems).values({
-      id: ulid(),
-      projectId: f.child.projectId,
+    const input = {
+      taskId: f.child.taskId,
+      resultId: f.acceptance.resultId,
       attemptId: f.acceptance.attemptId,
-      position: 1,
-      role: "primary",
-      registeredType: "document_proposal",
-      title: f.source.proposal.title,
-      displayMetadata: {},
-      documentId: f.document.id,
-      documentProposalId: otherId,
+    };
+    // A Result item and its older frozen application can name different tips.
+    await f.db.insert(taskEffects).values({
+      id: ulid(),
+      taskId: input.taskId,
+      target: input.attemptId,
+      effectKind: "result_document_apply",
+      originCycle: 1,
+      state: "dead",
+      payload: { proposalIds: [otherId] },
     });
-    await expect(acceptResultAttempt(f.db, f.acceptance)).rejects.toThrow(
-      "one final proposal per document",
-    );
+    await expect(
+      f.db.transaction((tx) =>
+        applyResultDocumentProposalsInTransaction(tx, {
+          ...input,
+          decidedByUserId: f.child.userId,
+          eventSource: "user",
+          eventAgentId: null,
+        }),
+      ),
+    ).rejects.toThrow("one final proposal per document");
     expect(await f.db.select().from(goalDocumentHeads)).toEqual([]);
     const [attempt] = await f.db
       .select()

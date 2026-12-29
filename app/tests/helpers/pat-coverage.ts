@@ -31,7 +31,7 @@ export async function readPatCoverage(db: AppDbOrTx, repository: Repository) {
         : entry.repoUrlKey === repository.repoUrlKey,
     );
     return coverage
-      ? [{ integrationId: row.id, coverage, tokenExpiresAt: config?.expiresAt ?? null }]
+      ? [{ integrationId: row.id, coverage, tokenExpiresAt: config.expiresAt ?? null }]
       : [];
   });
 }
