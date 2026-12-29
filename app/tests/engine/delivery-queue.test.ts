@@ -17,7 +17,7 @@ import {
   workflows,
 } from "@/server/db/schema";
 import { dispatchPendingInputsForAgent, deliverOrQueueToAgent } from "@/server/engine/delivery";
-import { type QueueReason } from "@/server/engine/queue-reason";
+import type { QueueReason } from "@/server/engine/queue-reason";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import { scaffoldTask, seedCoveringUserChat } from "../helpers/fixtures";
