@@ -88,12 +88,6 @@ export function withForgeContactWitness(
       contacted();
       return client.readForgeItem(input, options);
     },
-    readConversation: (input, options) => {
-      contacted();
-      return options === undefined
-        ? client.readConversation(input)
-        : client.readConversation(input, options);
-    },
     getPostingIdentity: (input, options) => {
       contacted();
       return options === undefined
@@ -109,28 +103,6 @@ export function withForgeContactWitness(
     postComment: (input, options) => {
       contacted();
       return options === undefined ? client.postComment(input) : client.postComment(input, options);
-    },
-    updateComment: (input, options) => {
-      contacted();
-      return options === undefined
-        ? client.updateComment(input)
-        : client.updateComment(input, options);
-    },
-    deleteComment: (input, options) => {
-      contacted();
-      return options === undefined
-        ? client.deleteComment(input)
-        : client.deleteComment(input, options);
-    },
-    addReaction: (input, options) => {
-      contacted();
-      return options === undefined ? client.addReaction(input) : client.addReaction(input, options);
-    },
-    removeReaction: (input, options) => {
-      contacted();
-      return options === undefined
-        ? client.removeReaction(input)
-        : client.removeReaction(input, options);
     },
     findCommentByMarker: (input, options) => {
       contacted();

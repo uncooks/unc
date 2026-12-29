@@ -116,9 +116,7 @@ describe("90 second durable runtime presence and runtime-lane claims", () => {
         ]);
         const fresh = age < 90;
         expect(await isRuntimeConnectedDb(db, runtimeId, { now: NOW })).toBe(fresh);
-        expect(await connectedRuntimeIdsDb(db, { runtimeIds: [runtimeId], now: NOW })).toEqual(
-          fresh ? [runtimeId] : [],
-        );
+        expect((await connectedRuntimeIdsDb(db, { now: NOW })).includes(runtimeId)).toBe(fresh);
         const claimed = await claimEffects(db, {
           lane: "runtime",
           runtimeId,

@@ -166,12 +166,6 @@ export interface CheckClearedPayload {
   headSha?: string;
 }
 
-/**
- * The `pr` or `branch-pushed` artifact whose `ciRun` belongs to this GitLab
- * pipeline. The Pipeline Hook that stored it passed the head guard, so a Job
- * Hook needs no head of its own: a merged-results job's `sha` is the merge
- * commit, never the source head.
- */
 export interface MergeConflictEventPayload {
   headSha?: string | null;
   evidence?: "provider" | "refusal" | "git";
@@ -180,12 +174,6 @@ export interface MergeConflictEventPayload {
   verifiedPr?: VerifiedPrIdentity;
   prNumber: number;
   targetBranch: string;
-  /**
-   * GitLab pipeline id for a conflict reported via a Pipeline Hook.
-   * Used to dedupe across the pending → running → success hooks GitLab fires
-   * for the same pipeline run (each carries the same MR snapshot).
-   */
-  pipelineId?: number;
 }
 
 export interface MergeabilityClaim {
@@ -259,7 +247,6 @@ async function applyMergeConflictInTransaction(
       ...(headSha ? { headSha } : {}),
       prNumber: payload.prNumber,
       targetBranch: payload.targetBranch,
-      ...(payload.pipelineId == null ? {} : { pipelineId: payload.pipelineId }),
     },
   });
   if (!event) throw new Error("merge conflict event missing");

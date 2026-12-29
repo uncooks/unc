@@ -843,25 +843,13 @@ async function processClaimedIntegrationDeliveryInternal(
             await lockRoutingDelivery(tx, delivery);
           },
         });
-        const postCommit = await db.transaction(async (tx) => {
+        await db.transaction(async (tx) => {
           const result = await provider.applyStateFact?.(tx, { inbox, delivery });
           if (!result) throw new RoutingRefusal("unsupported_class");
           const live = await lockRoutingDelivery(tx, delivery);
           await settleRoutingDelivery(tx, live, result.decision, result.reason);
           await tx.delete(integrationInbox).where(eq(integrationInbox.id, inbox.id));
-          return result.postCommit ?? [];
         });
-        if (postCommit.length) {
-          try {
-            await provider.runStateFactPostCommit?.(db, postCommit);
-          } catch {
-            logRoutingDiagnostic({
-              stage: "postcommit",
-              code: "unexpected_failure",
-              reason: "delivery_committed",
-            });
-          }
-        }
         return;
       }
       if (inbox.eventClass === "input_mutation") {

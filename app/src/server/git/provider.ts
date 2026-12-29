@@ -998,16 +998,6 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       options,
     );
   }
-  readConversation(
-    input: import("@/server/integrations/forge/contracts").ForgeRuntimeOperations["readConversation"]["input"],
-    options: Types.ForgeOperationOptions = {},
-  ) {
-    return this.run(
-      { type: "readConversation", ...input, expectedRepositoryId: this.expectedRepositoryId() },
-      providerOpResultSchemas.readConversation,
-      options,
-    );
-  }
   getCommentTarget(
     input: import("@/server/integrations/forge/contracts").ForgeRuntimeOperations["getCommentTarget"]["input"],
     options: Types.ForgeOperationOptions = {},
@@ -1025,46 +1015,6 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     return this.run(
       { type: "postComment", ...input, expectedRepositoryId: this.expectedRepositoryId() },
       providerOpResultSchemas.postComment,
-      options,
-    );
-  }
-  updateComment(
-    input: import("@/server/integrations/forge/contracts").ForgeRuntimeOperations["updateComment"]["input"],
-    options: Types.ForgeOperationOptions = {},
-  ) {
-    return this.run(
-      { type: "updateComment", ...input, expectedRepositoryId: this.expectedRepositoryId() },
-      providerOpResultSchemas.updateComment,
-      options,
-    );
-  }
-  deleteComment(
-    input: import("@/server/integrations/forge/contracts").ForgeRuntimeOperations["deleteComment"]["input"],
-    options: Types.ForgeOperationOptions = {},
-  ) {
-    return this.run(
-      { type: "deleteComment", ...input, expectedRepositoryId: this.expectedRepositoryId() },
-      providerOpResultSchemas.deleteComment,
-      options,
-    );
-  }
-  addReaction(
-    input: import("@/server/integrations/forge/contracts").ForgeRuntimeOperations["addReaction"]["input"],
-    options: Types.ForgeOperationOptions = {},
-  ) {
-    return this.run(
-      { type: "addReaction", ...input, expectedRepositoryId: this.expectedRepositoryId() },
-      providerOpResultSchemas.addReaction,
-      options,
-    );
-  }
-  removeReaction(
-    input: import("@/server/integrations/forge/contracts").ForgeRuntimeOperations["removeReaction"]["input"],
-    options: Types.ForgeOperationOptions = {},
-  ) {
-    return this.run(
-      { type: "removeReaction", ...input, expectedRepositoryId: this.expectedRepositoryId() },
-      providerOpResultSchemas.removeReaction,
       options,
     );
   }
@@ -1225,12 +1175,6 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       providerOpResultSchemas.gitlabBotProjects,
       {},
       60_000,
-    );
-  }
-  gitlabProjectLookup(path: string) {
-    return this.run(
-      { type: "gitlabProjectLookup", path },
-      providerOpResultSchemas.gitlabProjectLookup,
     );
   }
 }

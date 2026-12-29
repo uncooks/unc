@@ -795,8 +795,8 @@ describe("owner context contract", () => {
           before.cycle + 1,
         );
 
-        await tx
-          .transaction(async (savepoint) => {
+        await expect(
+          tx.transaction(async (savepoint) => {
             childTx = savepoint;
             child = OwnerContext.open(childTx);
             await lockTaskStateOwner(childTx, child, s.taskId, "update");
@@ -806,10 +806,12 @@ describe("owner context contract", () => {
               .where(eq(taskStates.taskId, s.taskId));
             child.patch(childTx, "taskState", s.taskId, { cycle: before.cycle + 50 });
             registerOwnerEvent(childTx, eventId, s.taskId, "UserChat");
-            await markChannelStatusDirty(childTx, s.taskId, { refreshReceipts: true });
+            await markChannelStatusDirty(childTx, s.taskId);
+            expect(hasPrecommitPreparation(childTx, `channel-status:${s.taskId}`)).toBe(true);
+            expect(hasPrecommitPreparation(childTx, `owner-settle:${s.taskId}`)).toBe(true);
             throw new Error("roll back the savepoint");
-          })
-          .catch(() => undefined);
+          }),
+        ).rejects.toThrow("roll back the savepoint");
         expect(ownerEventType(tx, eventId, s.taskId, ["UserChat"])).toBeNull();
         expect(hasPrecommitPreparation(tx, `channel-status:${s.taskId}`)).toBe(false);
         expect(hasPrecommitPreparation(tx, `owner-settle:${s.taskId}`)).toBe(false);

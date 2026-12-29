@@ -4,7 +4,6 @@ import { SessionSupersededError } from "@/server/runtime/session-authority";
 import { sql, type SQL } from "drizzle-orm";
 import { compiledClockArg, timestamptzArg } from "@/server/db/clock-arg";
 import { compiledSql, type SqlArgs } from "@/server/db/compiled-sql";
-import type { SchedulerAdmissionHooks } from "./admission";
 import { WakeupLeaseLostError } from "./wakeups";
 
 import {
@@ -311,7 +310,6 @@ function assertSchedulerCandidateStates(
 export interface SchedulerRuntimeDeps {
   db: AppDb;
   runtimeId: string;
-  admission?: SchedulerAdmissionHooks;
   now: () => Date;
   resumeRetryParked: (db: AppDb, opts: { agentId: number }) => Promise<void>;
   /**

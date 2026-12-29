@@ -265,11 +265,6 @@ export const httpWebhookKind: ChannelKindSpec = {
     revocable: false,
     rootRequired: () => false,
     sendAuthorityKind: AUTHORITY,
-    sendFence: (input) => ({
-      authorityKind: AUTHORITY,
-      lockOwner: scope(input).destinationId,
-      projectId: scope(input).projectId,
-    }),
     async recheckDestination(tx, input, proof) {
       assertSendAuthorityProof(tx, input, proof);
       const result = await readWebhookDestination(tx, scope(input), true);

@@ -9,7 +9,7 @@ import { readSlackUnfurlOperation, slackUnfurlOperationSourceChannelSql } from "
 import { createSlackChannelOffer } from "./channel-offer-storage";
 import { prepareSlackChannelRebind } from "./channel-rebind";
 import type { ChannelKindSpec, ChannelOutboundSpec } from "../routing/registry";
-import { recheckSlackSendDestination, slackSendFence } from "./routing-authority";
+import { recheckSlackSendDestination } from "./routing-authority";
 import { resolveSlackDestination } from "./destinations";
 import { SLACK_AUTHORITY, slackCoordinatesSchema } from "./routing-types";
 
@@ -117,7 +117,6 @@ export function createSlackChannelKinds(
             return { ...before, thread_ts: after.thread_ts };
           },
           sendAuthorityKind: SLACK_AUTHORITY,
-          sendFence: slackSendFence,
           recheckDestination: recheckSlackSendDestination,
           label(coordinates) {
             const value = slackCoordinatesSchema.parse(coordinates);

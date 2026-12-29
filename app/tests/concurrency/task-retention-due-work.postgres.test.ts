@@ -1719,7 +1719,7 @@ describePostgres("task-owned retention concurrency", () => {
       ...taskDataRetentionColumns,
       id: member.taskId,
       token: must(first.claim.taskDataRetentionClaimToken, "token"),
-      nextDueAt: shifted(DAY_MS),
+      outcome: { next: shifted(DAY_MS) },
       now,
     });
     expect((await runMember(member, shifted(DAY_MS))).outcome).toBeNull();
@@ -1958,7 +1958,6 @@ describePostgres("task-owned retention concurrency", () => {
       ...taskDataRetentionColumns,
       id: a.taskId,
       token: must(first.claim.taskDataRetentionClaimToken, "token"),
-      nextDueAt: null,
       now,
     });
     await terminallyRemovePendingInput(seed.db, {

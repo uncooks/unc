@@ -42,7 +42,6 @@ import { createSlackAttachmentPreparer } from "./routing-attachments";
 import {
   recheckSlackSendDestination,
   slackInstallationAuthority,
-  slackSendFence,
   slackStateAuthority,
 } from "./routing-authority";
 import { createSlackEventTypes, deriveSlackTriggerChannel, SLACK_AUTHORITY } from "./routing-types";
@@ -119,7 +118,6 @@ export function createSlackRoutingProvider(
       },
       rootRequired: () => false,
       sendAuthorityKind: SLACK_AUTHORITY,
-      sendFence: slackSendFence,
       recheckDestination: recheckSlackSendDestination,
       label: () => "Slack user notice",
     },
@@ -132,7 +130,6 @@ export function createSlackRoutingProvider(
       reconcile: outbound.reconcile,
       rootRequired: () => false,
       sendAuthorityKind: SLACK_AUTHORITY,
-      sendFence: slackSendFence,
       recheckDestination: recheckSlackSendDestination,
       label: () => "Open private Slack thread",
     },

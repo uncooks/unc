@@ -7726,9 +7726,9 @@ describePostgres("remote webhook transport", () => {
             "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1) where kind='account'",
           );
           await first.query("update integration_outbox set reconcile_due_at=to_timestamp(1)");
-          expect(await restart.idle.hasRuntimeDueWork(second.db, runtimeId)).toBe(false);
+          expect(await hasRuntimeDueWork(second.db, runtimeId)).toBe(false);
           await first.query("update integration_outbox set reconcile_due_at=null");
-          expect(await restart.idle.hasRuntimeDueWork(second.db, runtimeId)).toBe(false);
+          expect(await hasRuntimeDueWork(second.db, runtimeId)).toBe(false);
           const worker = restart.jobs.deletion;
           const item = must((await worker.claim(second.db, { limit: 1 }))[0], "account recovery");
           expect(item.row.id).toBe(accountId);

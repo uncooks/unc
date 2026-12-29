@@ -7,11 +7,7 @@ import {
   publishNoticesToConnectedMembers,
   publishProjectChanged,
 } from "@/server/engine/user-signals";
-import {
-  createIntegrationLoopSeedJob,
-  createSeedCatchUp,
-} from "@/server/integrations/routing/loop-seeds";
-import { repositoryIdle } from "@/server/runtime/idle";
+import { createIntegrationLoopSeedJob } from "@/server/integrations/routing/loop-seeds";
 import { createGithubAppInstallationReconcileJob } from "@/server/scheduler/due-work-jobs";
 import type { DueWorkPassJob } from "@/server/scheduler/due-work";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
@@ -26,7 +22,6 @@ import {
   createRemoteHookCleanupExpiryJob,
   createRemoteHookCleanupJob,
   createRemoteHookReconcileJob,
-  seedRemoteHookReconciles,
 } from "./remote-hook-jobs";
 
 const journal: DueWorkPassJob = {
@@ -95,12 +90,6 @@ function composeAutomation<W, P>(db: AppDb, owner: RemoteDeletionOwner<W, P>) {
     deletion,
     registration,
     cleanup,
-    idle: repositoryIdle,
-    seed: (accountId: string) => db.transaction((tx) => seedRemoteHookReconciles(tx, accountId)),
-    catchUp: {
-      forge: createSeedCatchUp(db, "remote-forge"),
-      slack: createSeedCatchUp(db, "slack"),
-    },
     jobs: {
       journal,
       permissions,

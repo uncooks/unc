@@ -1711,12 +1711,10 @@ describe("pending integration roots", () => {
   });
 });
 
-describe("attachment MIME policy", () => {
-  it("rejects an unsupported MIME before invoking the preparer and preserves an unavailable-file note", async () => {
-    const admitted = await admit(
-      occurrence({ attachments: [{ ...descriptor, mime: "application/pdf" }] }),
-    );
-    if (!admitted.deliveryId) throw new Error("Missing MIME delivery");
+describe("attachment size policy", () => {
+  it("rejects an oversized attachment before invoking the preparer and preserves an unavailable-file note", async () => {
+    const admitted = await admit(occurrence({ attachments: [{ ...descriptor, size: 1025 }] }));
+    if (!admitted.deliveryId) throw new Error("Missing oversized attachment delivery");
     await processIntegrationDelivery(db, admitted.deliveryId);
     const settled = await delivery(admitted.deliveryId);
     expect(settled).toMatchObject({ status: "settled", decision: "created" });
@@ -2752,20 +2750,9 @@ describe("prepared occurrences and provider state facts", () => {
         return {
           decision: "action" as const,
           reason: "applied",
-          postCommit: [{ kind: "fixture", projectId: s.projectId }],
         };
       },
     );
-    let observed: { slug: string | undefined; status: string | undefined } | undefined;
-    const postCommit = vi.fn(async (committedDb: TestDb) => {
-      observed = {
-        slug: (await committedDb.select().from(projects).where(eq(projects.id, s.projectId)))[0]
-          ?.slug,
-        status: (await committedDb.select().from(integrationInboxDeliveries))[0]?.status,
-      };
-      throw new Error("fixture postcommit failure");
-    });
-    fixturePreparation.postCommit = postCommit;
     fixturePreparation.apply = applied;
     fixturePreparation.enrich = () => Promise.reject(new Error("not called"));
     const fact = incoming("state", {
@@ -2788,9 +2775,9 @@ describe("prepared occurrences and provider state facts", () => {
     await processIntegrationDelivery(db, a.deliveryId!);
     expect(await delivery(a.deliveryId)).toBeUndefined();
     expect(applied).toHaveBeenCalledTimes(1);
-    expect(postCommit).toHaveBeenCalledTimes(1);
-    expect(postCommit).toHaveBeenCalledWith(db, [{ kind: "fixture", projectId: s.projectId }]);
-    expect(observed).toEqual({ slug: "state-applied", status: undefined });
+    expect((await db.select().from(projects).where(eq(projects.id, s.projectId)))[0]?.slug).toBe(
+      "state-applied",
+    );
     expect(
       fixturePreparation.enrichCalls +
         fixturePreparation.witnessCalls +
@@ -2822,25 +2809,30 @@ describe("prepared occurrences and provider state facts", () => {
 
   it("rolls state effects back when the hook loses the delivery lease", async () => {
     const [before] = await db.select().from(projects).where(eq(projects.id, s.projectId));
-    const postCommit = vi.fn(() => Promise.resolve());
-    fixturePreparation.postCommit = postCommit;
+    let applied = false;
     fixturePreparation.apply = async (tx) => {
       await tx.update(projects).set({ slug: "must-roll-back" }).where(eq(projects.id, s.projectId));
-      return { decision: "action", reason: "applied", postCommit: [{ kind: "fixture" }] };
+      applied = true;
+      return { decision: "action", reason: "applied" };
     };
     const a = await admit(incoming("state", { eventClass: "provider_state_fact" }));
     const job = createIntegrationDeliveryJob(db);
     const [claimed] = await job.claim(db, { limit: 1 });
+    expect(claimed?.id).toBe(a.deliveryId);
+    const expiredAt = new Date(0);
     await db
       .update(integrationInboxDeliveries)
-      .set({ claimUntil: new Date(0) })
+      .set({ claimUntil: expiredAt })
       .where(eq(integrationInboxDeliveries.id, a.deliveryId!));
     await expect(job.run(claimed!)).rejects.toThrow("integration_routing_failed");
+    expect(applied).toBe(true);
     expect((await db.select().from(projects).where(eq(projects.id, s.projectId)))[0]?.slug).toBe(
       before?.slug,
     );
-    expect((await delivery(a.deliveryId))?.status).not.toBe("settled");
-    expect(postCommit).not.toHaveBeenCalled();
+    expect(await delivery(a.deliveryId)).toMatchObject({
+      status: claimed?.status,
+      claimUntil: expiredAt,
+    });
   });
   it("the fixture state_fact keeps loop routing", async () => {
     config = { ...config, trigger: { ...config.trigger, eventTypes: ["fact"] } };
@@ -3895,10 +3887,6 @@ describe("forge frozen ownership and enrichment seams", () => {
         kind: "owner",
         taskId: s.taskId,
       });
-    expect(await owner({ headSha: "d".repeat(40), codeTargetEpoch: 999 })).toEqual({
-      kind: "stale",
-      reason: "stale_epoch",
-    });
   });
   it("unions independent owners, scopes immutable records, and constrains tag names", async () => {
     await record({ kind: "tag", refName: "v1" });
@@ -4122,13 +4110,17 @@ describe("forge frozen ownership and enrichment seams", () => {
     await push();
     await push({ headSha: "b".repeat(40), createdAt: new Date("2026-10-20T10:00:00Z") });
     expect(await owner()).toEqual({ kind: "stale", reason: "stale_head" });
-    expect(await owner({ headSha: "b".repeat(40), codeTargetEpoch: 999 })).toEqual({
-      kind: "stale",
-      reason: "stale_epoch",
-    });
     expect(await owner({ headSha: "b".repeat(40), runId: "123" })).toEqual({
       kind: "stale",
       reason: "stale_run",
+    });
+    await db
+      .update(gitPushRequests)
+      .set({ codeTargetEpoch: 999 })
+      .where(eq(gitPushRequests.taskId, s.taskId));
+    expect(await owner({ headSha: "b".repeat(40) })).toEqual({
+      kind: "stale",
+      reason: "stale_epoch",
     });
   });
   async function laggingPr(headSha = FORGE_SHA, headBranch = "feature/test") {
@@ -4313,24 +4305,21 @@ describe("forge frozen ownership and enrichment seams", () => {
       (await db.select().from(artifacts).where(eq(artifacts.id, artifact.id)))[0]?.refData.headSha,
     ).toBe(FORGE_SHA);
   });
-  it.each(["input", "push"])(
-    "keeps %s epoch refusal even with a provably lagging artifact",
-    async (kind) => {
-      await push();
-      await push({
-        headSha: "b".repeat(40),
-        createdAt: new Date("2026-10-20T09:30:00Z"),
-        ...(kind === "push" ? { codeTargetEpoch: 999 } : {}),
-      });
-      await laggingPr();
-      expect(
-        await owner({
-          headSha: "b".repeat(40),
-          ...(kind === "input" ? { codeTargetEpoch: 999 } : {}),
-        }),
-      ).toEqual({ kind: "stale", reason: "stale_epoch" });
-    },
-  );
+  it("keeps the push epoch refusal even with a provably lagging artifact", async () => {
+    await push();
+    const headSha = "b".repeat(40);
+    const latest = await push({
+      headSha,
+      createdAt: new Date("2026-10-20T09:30:00Z"),
+    });
+    await laggingPr();
+    expect(await owner({ headSha })).toEqual({ kind: "owner", taskId: s.taskId });
+    await db
+      .update(gitPushRequests)
+      .set({ codeTargetEpoch: 999 })
+      .where(eq(gitPushRequests.id, latest.id));
+    expect(await owner({ headSha })).toEqual({ kind: "stale", reason: "stale_epoch" });
+  });
   it("does not let an unconfirmed artifact head or branch supersede the latest push", async () => {
     await push();
     await push({ headSha: "b".repeat(40), createdAt: new Date("2026-10-20T09:30:00Z") });
@@ -5528,7 +5517,6 @@ describe("forge frozen ownership and enrichment seams", () => {
     expect(client.listOpenPullRequestsByHead).toHaveBeenCalledOnce();
   });
   it.each([
-    "input_epoch",
     "push_epoch",
     "pr_number",
     "branch",
@@ -5553,7 +5541,6 @@ describe("forge frozen ownership and enrichment seams", () => {
         headSha: h2,
         pullRequestNumber: 1,
         livePullRequestHead: { prNumber: kind === "pr_number" ? 2 : 1, headSha: h2 },
-        ...(kind === "input_epoch" ? { codeTargetEpoch: 999 } : {}),
         ...(kind === "branch" ? { branch: "other" } : {}),
       }),
     ).toEqual(
@@ -7108,7 +7095,6 @@ describe("forge activated webhook to task", () => {
         allowConfidential: false,
       });
       expect(itemOptions?.signal).toBeInstanceOf(AbortSignal);
-      expect(client.readConversation).not.toHaveBeenCalled();
       client.readForgeItem.mockImplementationOnce(async () => {
         await db
           .update(projectGitRemotes)
@@ -7217,7 +7203,6 @@ describe("forge activated webhook to task", () => {
         allowConfidential: isPrivate,
       });
       expect(itemOptions?.signal).toBeInstanceOf(AbortSignal);
-      expect(client.readConversation).not.toHaveBeenCalled();
       expect(client.getCommentTarget).not.toHaveBeenCalled();
     },
   );
@@ -7297,7 +7282,6 @@ describe("forge activated webhook to task", () => {
       });
       expect(client.readForgeItem.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
       expect(client.getCommentTarget).not.toHaveBeenCalled();
-      expect(client.readConversation).not.toHaveBeenCalled();
       expect(await db.select().from(taskChannels).where(eq(taskChannels.id, channelId))).toEqual(
         before,
       );

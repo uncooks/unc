@@ -756,7 +756,6 @@ describe("provider signals on a reviewed Result attempt", () => {
             evidence: "git",
             prNumber: 80,
             targetBranch: "main",
-            pipelineId: 100,
           });
         } else {
           await handleCheckCompleted(project, {
@@ -821,7 +820,6 @@ describe("provider signals on a reviewed Result attempt", () => {
             evidence: "git",
             prNumber: 80,
             targetBranch: "main",
-            pipelineId: 100,
           });
         } else {
           await handleCheckCompleted(project, {

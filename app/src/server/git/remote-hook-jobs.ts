@@ -186,12 +186,7 @@ export async function armRemoteHookReconcile(tx: Tx, ref: RemoteRef): Promise<bo
   return true;
 }
 
-/** @public Initial activation seed; subsequent eligibility events arm exact affected rows. */
-export function seedRemoteHookReconciles(tx: Tx, accountId: string): Promise<number> {
-  return armAccountRemoteHooks(tx, accountId);
-}
-
-async function armAccountRemoteHooks(tx: Tx, accountId: string, affected?: SQL) {
+async function armAccountRemoteHooks(tx: Tx, accountId: string, affected: SQL) {
   const owners = await tx
     .select({ id: projects.id })
     .from(projects)
@@ -199,8 +194,7 @@ async function armAccountRemoteHooks(tx: Tx, accountId: string, affected?: SQL) 
       and(
         eq(projects.accountId, accountId),
         isNull(projects.canvasDeletionStartedAt),
-        affected &&
-          sql`exists(select from project_git_remotes
+        sql`exists(select from project_git_remotes
             where project_id=${projects.id} and state='attached' and ${affected})`,
       ),
     )

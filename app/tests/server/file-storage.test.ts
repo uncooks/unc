@@ -62,6 +62,8 @@ afterEach(() => {
   setFileStorageForTests("local", null);
   setFileStorageForTests("s3", null);
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  resetServerEnvCache();
 });
 
 describe("local storage", () => {
@@ -496,15 +498,14 @@ describe("signing and serving", () => {
     expect(html.status).toBe(200);
     expect(html.headers.get("Content-Security-Policy")).toContain("sandbox");
     await html.text();
-    const proxy = await serveStoredFile(new Request("https://app.test/file"), {
-      ...options,
-      proxyPreviews: true,
-    });
+    vi.stubEnv("FILE_STORAGE_PROXY_PREVIEWS", "1");
+    resetServerEnvCache();
+    const proxy = await serveStoredFile(new Request("https://app.test/file"), options);
     expect(proxy.status).toBe(200);
     await proxy.text();
     const unsatisfiable = await serveStoredFile(
       new Request("https://app.test/file", { headers: { Range: "bytes=4-" } }),
-      { ...options, proxyPreviews: true },
+      options,
     );
     expect(unsatisfiable.status).toBe(416);
     expect(parseByteRange("bytes=-2", 4)).toEqual({ start: 2, end: 3 });

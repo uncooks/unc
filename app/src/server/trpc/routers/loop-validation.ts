@@ -101,8 +101,7 @@ function checkReplies(
     for (const eventType of kind.replyEventTypes) {
       const replyType = provider.eventTypes[eventType];
       schemas.push({
-        payload: kind.followUpPayloadSchema ??
-          replyType?.followUpPayloadSchema ?? { type: "object" },
+        payload: replyType?.followUpPayloadSchema ?? { type: "object" },
         event: eventEnvelopeSchemaForType(replyType ?? {}),
         type: replyType ?? {},
       });

@@ -39,9 +39,7 @@ function registerSettlement(tx: AppDbOrTx, taskId: string): void {
     const root = ownerTx as Tx;
     mark(root, settledKey(taskId));
     if (hasPrecommitPreparation(root, channelKey(taskId))) {
-      await refreshChannelStatusSnapshots(root, taskId, {
-        refreshReceipts: hasPrecommitPreparation(root, `${channelKey(taskId)}:receipts`),
-      });
+      await refreshChannelStatusSnapshots(root, taskId);
     }
   });
 }
@@ -50,15 +48,10 @@ function registerSettlement(tx: AppDbOrTx, taskId: string): void {
  * Mark the task's channel status dirty. Returns false when the handle has no
  * collection; the caller then refreshes inline.
  */
-export function demandChannelStatusSettlement(
-  tx: AppDbOrTx,
-  taskId: string,
-  options: { refreshReceipts?: boolean } = {},
-): boolean {
+export function demandChannelStatusSettlement(tx: AppDbOrTx, taskId: string): boolean {
   if (!hasDispatchCollection(tx)) return false;
   assertNotSettled(tx, taskId);
   mark(tx, channelKey(taskId));
-  if (options.refreshReceipts) mark(tx, `${channelKey(taskId)}:receipts`);
   registerSettlement(tx, taskId);
   return true;
 }

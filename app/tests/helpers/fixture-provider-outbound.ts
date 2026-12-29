@@ -131,13 +131,6 @@ export function registerFixtureOutboundProvider(): void {
       rootRequired: (coords) => kind === "root" && !coords.conversation,
       threadCoordinates: (coords, receipt) => ({ ...coords, ...receipt.coordinates }),
       sendAuthorityKind: "fixture_outbound",
-      sendFence: (input) => ({
-        authorityKind: "fixture_outbound",
-        ...(input.subject === "connection_user"
-          ? { projectId: null, subject: "connection_user" as const }
-          : { projectId: input.projectId }),
-        lockOwner: input.outboxRow.destination.connection.connectionKey,
-      }),
       recheckDestination() {
         return Promise.resolve(
           fixtureOutboundControls.revoked

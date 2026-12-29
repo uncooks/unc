@@ -14,8 +14,6 @@ export interface CreateIntegrationUserNotice {
   connection: ConnectionIdentity;
   principalUserId: string;
   recipientProviderUserId: string;
-  sourceTaskId?: string;
-  sourceChannelId?: string;
   accessTarget: IntegrationAccessTarget;
   body: string;
   idempotencyKey: string;
@@ -34,8 +32,7 @@ export async function createIntegrationUserNotice(
     !input.idempotencyKey ||
     input.idempotencyKey.length > 512 ||
     !input.principalUserId ||
-    !input.recipientProviderUserId ||
-    (input.sourceChannelId && !input.sourceTaskId)
+    !input.recipientProviderUserId
   )
     throw new OutboxError("invalid_payload");
   assertJsonbSafe(input.body);
@@ -51,43 +48,15 @@ export async function createIntegrationUserNotice(
     )
     .for("share");
   if (!member) throw new OutboxError("destination_unauthorized");
-  const [task] = input.sourceTaskId
-    ? await tx
-        .select({ task: tasks, accountId: projects.accountId })
-        .from(tasks)
-        .innerJoin(projects, eq(projects.id, tasks.projectId))
-        .where(eq(tasks.id, input.sourceTaskId))
-        .for("share", { of: tasks })
-    : [];
-  if (input.sourceTaskId && (!task || task.accountId !== input.connection.accountId))
-    throw new OutboxError("destination_unauthorized");
-  if (input.sourceChannelId) {
-    const [channel] = await tx
-      .select()
-      .from(taskChannels)
-      .where(
-        and(
-          eq(taskChannels.id, input.sourceChannelId),
-          eq(taskChannels.taskId, input.sourceTaskId ?? ""),
-        ),
-      )
-      .for("share");
-    if (
-      !channel ||
-      channel.status === "closed" ||
-      (channel.privacy === "private" && channel.ownerUserId !== input.principalUserId)
-    )
-      throw new OutboxError("destination_unauthorized");
-  }
   const values = {
     accountId: input.connection.accountId,
     provider: input.connection.provider,
     connectionKey: input.connection.connectionKey,
     principalUserId: input.principalUserId,
     recipientProviderUserId: input.recipientProviderUserId,
-    sourceTaskId: input.sourceTaskId ?? null,
-    sourceChannelId: input.sourceChannelId ?? null,
-    sourceProjectId: task?.task.projectId ?? null,
+    sourceTaskId: null,
+    sourceChannelId: null,
+    sourceProjectId: null,
     accessTarget: input.accessTarget,
     body: input.body,
     idempotencyKey: input.idempotencyKey,

@@ -110,18 +110,6 @@ export function installFakeGitlabHost(
             nextCursor: start + size < kept.length ? { gitlabPage: 1, skip: start + size } : null,
           };
         }),
-      lookup: (path) =>
-        answer("lookup", (bot) => {
-          const project = bot.projects.find(
-            (entry) => entry.pathWithNamespace.toLowerCase() === path.toLowerCase(),
-          );
-          if (!project) throw new GitProviderError("Project not found", 404, "not_found");
-          return {
-            id: project.id,
-            pathWithNamespace: project.pathWithNamespace,
-            defaultBranch: project.defaultBranch,
-          };
-        }),
     };
   });
   return host;

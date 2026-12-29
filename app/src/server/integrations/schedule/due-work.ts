@@ -35,21 +35,13 @@ async function scheduleWorkerBoundary<T>(work: () => Promise<T>, scheduleId?: st
 }
 
 /** Inbox admission and cursor ownership commit together under the subscription fence. */
-export function tickSchedule(
-  db: AppDb,
-  subscriptionId: string,
-  options: { now?: Date; generation?: number } = {},
-) {
+export function tickSchedule(db: AppDb, subscriptionId: string, options: { now?: Date } = {}) {
   return scheduleWorkerBoundary(
     () => tickScheduleInternal(db, subscriptionId, options),
     subscriptionId,
   );
 }
-async function tickScheduleInternal(
-  db: AppDb,
-  subscriptionId: string,
-  options: { now?: Date; generation?: number },
-) {
+async function tickScheduleInternal(db: AppDb, subscriptionId: string, options: { now?: Date }) {
   let advancedProjectId = null as string | null;
   const result = await db.transaction(async (tx) => {
     const discovered = await readSchedule(tx, subscriptionId, false);
@@ -57,8 +49,6 @@ async function tickScheduleInternal(
     await prepareInboxAdmissionAccount(tx, discovered.accountId);
     const subscription = await readSchedule(tx, subscriptionId, true, true);
     if (!subscription) return null;
-    if (options.generation !== undefined && options.generation !== subscription.scheduleGeneration)
-      return { refused: "schedule_generation_stale" };
     const now = await dueWorkTime(tx, options.now);
     if (!subscription.nextFireAt || subscription.nextFireAt > now) return null;
     const config = scheduleConfigSchema.parse(subscription.authorityConfig);

@@ -35,8 +35,6 @@ export interface AskUserModalMetadata {
   v: number;
   /** The action token — re-verified on submission, never trusted as authorization. */
   tok: string;
-  /** The `block_actions` response_url, used for the follow-up after submission. */
-  r?: string;
 }
 
 export function blockId(index: number): { choice: string; text: string } {
