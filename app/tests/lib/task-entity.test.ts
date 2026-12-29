@@ -277,7 +277,7 @@ describe("task-card-patch", () => {
   });
 
   describe("task list delta", () => {
-    it("matches phase, archive, relation, and kind filters", () => {
+    it("matches archive, relation, and kind filters", () => {
       expect(taskMatchesListInput(card("t1"), {})).toBe(true);
       expect(
         taskMatchesListInput(
@@ -296,14 +296,6 @@ describe("task-card-patch", () => {
         taskMatchesListInput(card("t1", { relatedTaskId: "t0" }), { relatedTaskId: "t0" }),
       ).toBe(true);
       expect(taskMatchesListInput(card("t1", { kind: "manager" }), {})).toBe(false);
-      expect(
-        taskMatchesListInput(card("t1", { openUserQuestion: true }), {
-          state: { attention: ["user_question"] },
-        }),
-      ).toBe(true);
-      expect(taskMatchesListInput(card("t1"), { state: { attention: ["user_question"] } })).toBe(
-        false,
-      );
     });
 
     it("replaces, removes, and inserts matching cards in number order", () => {

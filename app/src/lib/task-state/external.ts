@@ -1,4 +1,4 @@
-/** External task-state filters and MCP projections. */
+/** MCP task-state projections. */
 
 import { z } from "zod";
 import {
@@ -11,113 +11,12 @@ import {
   taskOutcomeEnum,
   taskPhaseEnum,
   taskStateHealthEnum,
-  type AssessMode,
-  type PlanGate,
   type TaskClosureCause,
   type TaskOutcome,
-  type TaskPhase,
-  type TaskStateHealth,
 } from "@/lib/task-state/axes";
 import { closureCauseLabel } from "@/lib/task-state/presentation";
-import {
-  activityArraySchema,
-  attentionArraySchema,
-  modeArraySchema,
-  type TaskActivity,
-  type TaskAttention,
-  type TaskMode,
-} from "@/lib/task-state/sets";
+import { activityArraySchema, attentionArraySchema, modeArraySchema } from "@/lib/task-state/sets";
 import type { TaskState } from "@/lib/task-state/state";
-
-// ---------------------------------------------------------------------------
-// Filters
-// ---------------------------------------------------------------------------
-
-/**
- * The task-state filter the client cache applies to cached task cards.
- *
- * **Semantics: OR within an axis, AND across axes.** `{ phase: ["plan"],
- * planGate: ["awaiting_user"] }` means "planning and awaiting approval". An
- * omitted axis constrains nothing; an explicitly empty array also constrains
- * nothing (it is an OR over no alternatives, and treating it as "match
- * nothing" would make a UI that clears
- * its filter chips silently return zero rows).
- *
- * For the three set axes, a state matches when its set CONTAINS at least one of
- * the requested members — not when the sets are equal. A task that is both
- * working and running CI matches `activity: ["ci"]`.
- *
- * **`outcome` is the one nullable axis, and `null` is a selectable member.**
- * `outcome` is `null` exactly while a task is live, so `{ outcome: [null] }`
- * means "still open" and `{ outcome: [null, "error"] }` means "open or failed" —
- * the most obvious dashboard filters there are. Excluding `null` would make
- * them unrepresentable and quietly turn every outcome filter into "closed
- * tasks only".
- */
-export interface TaskStateFilterInput {
-  readonly phase?: readonly TaskPhase[];
-  /** `null` selects LIVE tasks. */
-  readonly outcome?: readonly (TaskOutcome | null)[];
-  readonly planGate?: readonly PlanGate[];
-  readonly assessMode?: readonly AssessMode[];
-  readonly attention?: readonly TaskAttention[];
-  readonly activity?: readonly TaskActivity[];
-  readonly mode?: readonly TaskMode[];
-  readonly health?: readonly TaskStateHealth[];
-}
-
-/**
- * OR within an axis: an absent or empty filter list constrains nothing.
- *
- * `T` admits `null` so the nullable `outcome` axis uses this same predicate
- * rather than a hand-written special case — a `null` member matches a live task
- * exactly the way a named member matches its own outcome.
- */
-function scalarAxisMatches<T extends string | null>(
-  requested: readonly T[] | undefined,
-  value: T,
-): boolean {
-  if (requested === undefined || requested.length === 0) return true;
-  return requested.includes(value);
-}
-
-/** OR within an axis, over set membership: the state's set must contain one of the requested members. */
-function setAxisMatches<T extends string>(
-  requested: readonly T[] | undefined,
-  values: readonly T[],
-): boolean {
-  if (requested === undefined || requested.length === 0) return true;
-  return requested.some((member) => values.includes(member));
-}
-
-/**
- * Does `state` satisfy `filter`? Pure — the same predicate the SQL layer must
- * reproduce in Wave 4, kept here so a unit test can pin the semantics before
- * any query is written.
- *
- * `outcome` is nullable on the state and `null` is a legal filter member, so a
- * live task matches an absent filter, an empty one, or any filter naming
- * `null`. Wave 4's SQL must reproduce that: `outcome IN (…)` alone silently
- * drops the `null` member, so a filter containing it needs an explicit
- * `outcome IS NULL OR …` arm.
- */
-export function matchesTaskStateFilter(
-  state: Pick<
-    TaskState,
-    "phase" | "outcome" | "planGate" | "assessMode" | "attention" | "activity" | "mode" | "health"
-  >,
-  filter: TaskStateFilterInput,
-): boolean {
-  if (!scalarAxisMatches(filter.phase, state.phase)) return false;
-  if (!scalarAxisMatches<TaskOutcome | null>(filter.outcome, state.outcome)) return false;
-  if (!scalarAxisMatches(filter.planGate, state.planGate)) return false;
-  if (!scalarAxisMatches(filter.assessMode, state.assessMode)) return false;
-  if (!setAxisMatches(filter.attention, state.attention)) return false;
-  if (!setAxisMatches(filter.activity, state.activity)) return false;
-  if (!setAxisMatches(filter.mode, state.mode)) return false;
-  if (!scalarAxisMatches(filter.health, state.health)) return false;
-  return true;
-}
 
 // ---------------------------------------------------------------------------
 // MCP — plain JSON structure plus the text block tools actually render

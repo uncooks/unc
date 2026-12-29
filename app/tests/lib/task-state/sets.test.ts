@@ -17,7 +17,6 @@ import {
 } from "@/lib/task-state/sets";
 import {
   formatTaskStateForMcp,
-  matchesTaskStateFilter,
   mcpTaskStateSchema,
   toMcpTaskState,
 } from "@/lib/task-state/external";
@@ -299,11 +298,6 @@ describe("external", () => {
       expect(formatTaskStateForMcp(state)).toBe(
         ["phase: setup", "cycle: 1", "attention: none", "activity: none", "mode: none"].join("\n"),
       );
-    });
-
-    it("matches the client-side multi-axis filter", () => {
-      expect(matchesTaskStateFilter(baseState(), { phase: ["setup"], outcome: [null] })).toBe(true);
-      expect(matchesTaskStateFilter(baseState(), { phase: ["execute"] })).toBe(false);
     });
   });
 });

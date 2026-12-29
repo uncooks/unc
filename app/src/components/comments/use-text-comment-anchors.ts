@@ -180,11 +180,6 @@ export function useTextCommentAnchors({
     if (registry.current.delete(id)) setRevision((value) => value + 1);
   }, []);
   const rangeOf = useCallback((id: string) => registry.current.get(id) ?? null, []);
-  const clear = useCallback(() => {
-    if (registry.current.size === 0) return;
-    registry.current.clear();
-    setRevision((value) => value + 1);
-  }, []);
   useEffect(() => {
     invalidate();
     scrollRoot?.addEventListener("scroll", invalidate, { passive: true });
@@ -262,7 +257,6 @@ export function useTextCommentAnchors({
     register,
     remove,
     rangeOf,
-    clear,
     invalidate,
     hitTest: testPoint,
     highlightSupported,

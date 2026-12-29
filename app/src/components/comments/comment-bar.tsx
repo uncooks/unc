@@ -19,7 +19,6 @@ interface SharedProps extends Omit<
   CommentNavigatorProps,
   "action" | "items" | "onClear" | "onReveal"
 > {
-  leading?: ReactNode;
   surfaceNote?: ReactNode;
   children?: ReactNode;
   className?: string;
@@ -44,7 +43,6 @@ export type CommentBarProps = SharedProps &
 
 export function CommentBar(props: CommentBarProps) {
   const {
-    leading,
     surfaceNote,
     children,
     className,
@@ -119,7 +117,6 @@ export function CommentBar(props: CommentBarProps) {
         </>
       ) : (
         <>
-          {leading}
           {note}
           <div className="comment-bar-actions">
             {list}

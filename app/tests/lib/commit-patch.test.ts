@@ -80,8 +80,7 @@ describe("commit-patch", () => {
       );
     });
 
-    it("writes nothing for a binary or an empty body", () => {
-      expect(patchStanza({ path: "logo.png", kind: "added", diff: "", binary: true })).toBeNull();
+    it("writes nothing for an empty body", () => {
       expect(patchStanza({ path: "src/a.ts", kind: "modified", diff: "   \n" })).toBeNull();
     });
   });

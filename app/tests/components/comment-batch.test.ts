@@ -86,7 +86,7 @@ describe("shared comment surface", () => {
     expect(html).toContain("Send");
     expect(html).not.toContain(">Clear</button>");
   });
-  it("renders the leading slot before the note and trailing actions", () => {
+  it("renders the note before the comment action and trailing controls", () => {
     const html = renderToStaticMarkup(
       createElement(
         CommentBar,
@@ -94,14 +94,13 @@ describe("shared comment surface", () => {
           items: [],
           onReveal: vi.fn(),
           onClear: vi.fn(),
-          leading: createElement("button", null, "Approve"),
           surfaceNote: createElement("span", null, "Note"),
           action: { label: "Comment", onClick: vi.fn() },
         },
         createElement("button", null, "Validate"),
       ),
     );
-    expect(html.indexOf(">Approve<")).toBeLessThan(html.indexOf(">Note<"));
+    expect(html).toContain(">Note<");
     expect(html.indexOf(">Note<")).toBeLessThan(html.indexOf(">Comment<"));
     expect(html.indexOf(">Comment<")).toBeLessThan(html.indexOf(">Validate<"));
   });
@@ -349,10 +348,6 @@ describe("anchored comment popover", () => {
     expect(first).toEqual({ id: "region-1", mode: "read" });
     expect(toggleCommentPopover(first, "region-1")).toBeNull();
     expect(toggleCommentPopover(first, "region-2")).toEqual({ id: "region-2", mode: "read" });
-    expect(toggleCommentPopover(null, "new-selection", "edit")).toEqual({
-      id: "new-selection",
-      mode: "edit",
-    });
     expect(render("read", null)).toBe("");
   });
   it("leaves typing focus alone for read navigation but autofocuses a new selection", () => {

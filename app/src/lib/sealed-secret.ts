@@ -80,8 +80,8 @@ export function canonicalSecretUrl(input: string, ssh = false): string {
   }
   return url.href;
 }
-export function secretOrigin(input: string, ssh = false): string {
-  const url = new URL(canonicalSecretUrl(input, ssh));
+export function secretOrigin(input: string): string {
+  const url = new URL(canonicalSecretUrl(input));
   return `${url.protocol}//${url.host}`;
 }
 /** Normalize new GitHub repository URLs without changing other origins. */

@@ -15,7 +15,6 @@ const SIDEBAR_KEYBOARD_SHORTCUT = "b";
 interface SidebarContextProps {
   state: "expanded" | "collapsed";
   open: boolean;
-  setOpen: (open: boolean) => void;
   openMobile: boolean;
   setOpenMobile: (open: boolean) => void;
   isMobile: boolean;
@@ -275,7 +274,6 @@ function SidebarProvider({
     () => ({
       state,
       open,
-      setOpen,
       isMobile,
       openMobile,
       setOpenMobile,
@@ -288,7 +286,6 @@ function SidebarProvider({
     [
       state,
       open,
-      setOpen,
       isMobile,
       openMobile,
       setOpenMobile,

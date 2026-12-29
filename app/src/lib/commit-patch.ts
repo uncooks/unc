@@ -10,7 +10,6 @@ export interface PatchInputFile {
   oldPath?: string;
   kind?: DiffFileKind;
   diff: string;
-  binary?: boolean;
 }
 
 /**
@@ -29,7 +28,6 @@ export interface PatchInputFile {
  * its missing side or git reports the file as already existing.
  */
 export function patchStanza(file: PatchInputFile): string | null {
-  if (file.binary === true) return null;
   const body = file.diff;
   if (!body.trim()) return null;
   if (body.startsWith("diff --git")) return withTrailingNewline(body);

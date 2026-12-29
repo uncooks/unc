@@ -200,7 +200,7 @@ async function checkVectors(vectors: Vectors) {
     }
     for (const entry of vectors.canonicalizationCases) {
       expect(canonicalSecretUrl(entry.input, entry.ssh)).toBe(entry.canonical);
-      expect(secretOrigin(entry.input, entry.ssh)).toBe(entry.origin);
+      if (!entry.ssh) expect(secretOrigin(entry.input)).toBe(entry.origin);
     }
     for (const entry of vectors.invalidCanonicalizationCases)
       expect(() => canonicalSecretUrl(entry.input, entry.ssh)).toThrow();

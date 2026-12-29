@@ -18,7 +18,8 @@ describe("command-overlay", () => {
   describe("command overlay confirmation", () => {
     it.each(slices)("retains %s evidence received before the outcome", (surface) => {
       const settled = vi.fn();
-      const store = new CommandOverlayStore(settled);
+      const store = new CommandOverlayStore();
+      store.onSettled(settled);
       store.put(entry({ surface }));
       store.observeSlice({ taskId: "task-1", surface, viewVersion: 5 });
       expect(store.get("command-1")?.state).toBe("queued");
@@ -110,7 +111,8 @@ describe("command-overlay", () => {
       "clears chat by correlated commandId %s the outcome",
       (ordering) => {
         const settled = vi.fn();
-        const store = new CommandOverlayStore(settled);
+        const store = new CommandOverlayStore();
+        store.onSettled(settled);
         store.put(entry({ surface: "chat", kind: "sendCoordinatorInput" }));
         if (ordering === "after") store.accept("command-1", outcome(), 100);
         store.observeChat({ taskId: "task-1", eventIds: [], commandIds: ["command-1"] });
@@ -279,7 +281,8 @@ describe("command-overlay", () => {
       "settles the new respawn's %s attempt with an error",
       (state) => {
         const settled = vi.fn();
-        const store = new CommandOverlayStore(settled);
+        const store = new CommandOverlayStore();
+        store.onSettled(settled);
         const pending = entry({ surface: "agent", kind: "respawnAgent" });
         store.put(pending);
         store.accept("command-1", outcome({ attemptId: "attempt-new" }), 100);
@@ -305,7 +308,8 @@ describe("command-overlay", () => {
       "settles $kind without error when its started process ended (agentLive=$agentLive)",
       ({ kind, agentLive, currentIncarnationId }) => {
         const settled = vi.fn();
-        const store = new CommandOverlayStore(settled);
+        const store = new CommandOverlayStore();
+        store.onSettled(settled);
         store.put(entry({ surface: "agent", kind }));
         store.accept("command-1", outcome({ attemptId: "attempt-new" }), 100);
         store.observeAttempt({ ...agentEvidence, state: "ended", agentLive, currentIncarnationId });
@@ -319,7 +323,8 @@ describe("command-overlay", () => {
 
     it.each(["stopAgent"] as const)("settles %s only when its exact process is absent", (kind) => {
       const settled = vi.fn();
-      const store = new CommandOverlayStore(settled);
+      const store = new CommandOverlayStore();
+      store.onSettled(settled);
       store.put(entry({ surface: "agent", kind }));
       store.accept("command-1", outcome({ attemptId: "attempt-new" }), 100);
       store.observeAttempt({ ...agentEvidence, state: "dead" });
@@ -335,7 +340,8 @@ describe("command-overlay", () => {
 
     it("settles a stop on dead evidence with no live process and errors on failed stop", () => {
       const settled = vi.fn();
-      const store = new CommandOverlayStore(settled);
+      const store = new CommandOverlayStore();
+      store.onSettled(settled);
       store.put(entry({ surface: "agent", kind: "stopAgent" }));
       store.accept("command-1", outcome({ attemptId: "attempt-new" }), 100);
       store.observeAttempt({ ...agentEvidence, state: "dead", agentLive: false });
@@ -353,7 +359,8 @@ describe("command-overlay", () => {
 
     it("reset removes entries and evidence without reporting a server settlement", () => {
       const settled = vi.fn();
-      const store = new CommandOverlayStore(settled);
+      const store = new CommandOverlayStore();
+      store.onSettled(settled);
       const notified = vi.fn();
       const unsubscribe = store.subscribe(notified);
       store.observeSlice({ taskId: "task-1", surface: "plan", viewVersion: 10 });
