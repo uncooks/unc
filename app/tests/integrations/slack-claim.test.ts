@@ -34,7 +34,7 @@ import {
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { createFakeSlackClient, type FakeSlackClient } from "../helpers/fake-slack";
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
-import { seedSlackIntegration } from "../helpers/slack";
+import { seedSlackIntegration, seedSlackClaimHold } from "../helpers/slack";
 
 const CLAIM_EMAIL = "newcomer@corp.example";
 const CLAIM_ORIGIN = "https://unc.example";
@@ -64,83 +64,8 @@ function slackMethod(input: string | URL | Request): string {
   return new URL(href).pathname.split("/").at(-1) ?? "";
 }
 
-async function hold(db: TestDb, integration: IntegrationRow, channel = "C1") {
-  const { integrationInbox, integrationInboxDeliveries, integrationReceipts } =
-    await import("@/server/db/schema");
-  const occurrenceId = ulid();
-  const scope = {
-    accountId: integration.accountId,
-    provider: "slack",
-    connectionKey: integration.accountIntegrationId,
-    occurrenceId,
-    payloadHash: "0".repeat(64),
-  };
-  const [receipt] = await db.insert(integrationReceipts).values(scope).returning();
-  if (!receipt) throw new Error("receipt missing");
-  const actor = { providerUserId: "U1", isBot: false, machine: false };
-  const [inbox] = await db
-    .insert(integrationInbox)
-    .values({
-      ...scope,
-      eventClass: "fresh",
-      eventType: "slack.mention",
-      actor,
-      envelope: {
-        provider: "slack",
-        type: "slack.mention",
-        actor,
-        subject: { channel },
-        receivedAt: new Date().toISOString(),
-      },
-      conversationKey: `${channel}:1`,
-      payload: {},
-      receivedAt: new Date(),
-      accessTarget: { kind: "slack_installation", frozen: {} },
-    })
-    .returning();
-  if (!inbox) throw new Error("inbox missing");
-  const expiresAt = new Date(Date.now() + 86_400_000);
-  const [delivery] = await db
-    .insert(integrationInboxDeliveries)
-    .values({
-      inboxId: inbox.id,
-      accountId: integration.accountId,
-      receiptId: receipt.id,
-      status: "awaiting_identity",
-      identityHoldActive: true,
-      identityKey: `${integration.accountIntegrationId}:U1:${channel}`,
-      identityExpiresAt: expiresAt,
-    })
-    .returning();
-  if (!delivery) throw new Error("delivery missing");
-  const witness = {
-    installationId: integration.accountIntegrationId,
-    accountId: integration.accountId,
-    lifecycleRevision: integration.lifecycleRevision,
-    accessRevision: integration.accessRevision,
-    workspaceId: "T1",
-    providerUserId: "U1",
-    channelId: channel,
-    member: true,
-    user: slackMember(),
-    authTest: { user_id: "U_BOT", team_id: "T1" },
-  };
-  const { armIdentityPending, resolveHoldClaimLink } =
-    await import("@/server/integrations/slack/claim");
-  const { slackPermissionWitnessSchema } =
-    await import("@/server/integrations/slack/witness-schema");
-  const arm = (user: SlackUser = slackMember()) =>
-    db.transaction((tx) =>
-      armIdentityPending(tx, {
-        inbox,
-        delivery,
-        holdId: delivery.id,
-        generation: 0,
-        expiresAt,
-        witness: slackPermissionWitnessSchema.parse({ ...witness, user }),
-      }),
-    );
-  return { delivery, inbox, arm, link: () => resolveHoldClaimLink(db, delivery.id) };
+function hold(db: TestDb, integration: IntegrationRow, channel = "C1") {
+  return seedSlackClaimHold(db, integration, slackMember(), channel);
 }
 
 /** Issue a claim and pull the raw token out of the DM (the only place it exists). */
