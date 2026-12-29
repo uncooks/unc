@@ -1046,7 +1046,7 @@ function RuntimesTab({
       description={
         <>
           Use a Shared runtime for any member, or dedicate one to a single person. Connect with the{" "}
-          <code className="text-xs">unc connect</code> command.
+          <code className="text-xs">runtime connect</code> command.
         </>
       }
       rows={rows}

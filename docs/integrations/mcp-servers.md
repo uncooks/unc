@@ -40,7 +40,7 @@ With Command (stdio), the runtime runs a package through `npx` or `uvx` instead 
 
 A runtime offers these servers only when all of these hold:
 
-- You opt in with `unc connect --allow-stdio-mcp` or `UNC_ALLOW_STDIO_MCP=1`. `Dockerfile.runtime` sets it.
+- You opt in with `runtime connect --allow-stdio-mcp` or `UNC_ALLOW_STDIO_MCP=1`. `Dockerfile.runtime` sets it.
 - The Linux Landlock sandbox is enforced.
 - `npx` or `uvx` is on the agents' `PATH` when the runtime starts.
 

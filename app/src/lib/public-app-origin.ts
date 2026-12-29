@@ -16,7 +16,7 @@ export function buildRuntimeConnectUrls(serverOrigin?: string): { wsUrl: string;
 }
 
 export const RUNTIME_INSTALL_COMMAND =
-  "git clone https://github.com/uncooks/unc.git && cd unc && cargo install --path runtime --locked --bin unc --bin mem --bin doc";
+  "git clone https://github.com/uncooks/unc.git && cd unc && cargo install --path runtime --locked --bin runtime --bin mem --bin doc --bin workers";
 export const RUNTIME_COMPOSE_COMMAND = "docker compose --profile runtime up -d";
 
 /** Default `--repos-dir`, left unquoted so the shell expands `~`. */
@@ -34,5 +34,5 @@ export function buildAptsRuntimeConnectCommand(opts: {
   apiKey: string;
   serverOrigin?: string;
 }): string {
-  return `UNC_RUNTIME_API_KEY='${opts.apiKey}' unc connect ${buildRuntimeConnectArgs(opts)}`;
+  return `UNC_RUNTIME_API_KEY='${opts.apiKey}' runtime connect ${buildRuntimeConnectArgs(opts)}`;
 }
