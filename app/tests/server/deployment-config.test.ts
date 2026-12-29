@@ -106,6 +106,7 @@ describe("external-origin", () => {
       "ftp://public.example",
       "file:///etc/passwd",
       "http://.",
+      "http://..",
       "https://user@public.example",
       "https://user:password@public.example",
       "https://public.example/path",
@@ -136,6 +137,7 @@ describe("external-origin", () => {
     ])("rejects %j", (origin) => {
       vi.stubEnv("UNC_PUBLIC_URL", origin);
       if (origin === "") vi.stubEnv("NODE_ENV", "production");
+      if (origin === "http://..") expect(resolvePublicOrigin()).toBe(origin);
       expect(resolveUsableExternalPublicOrigin()).toBeNull();
     });
 

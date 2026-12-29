@@ -108,7 +108,9 @@ describe("app secret encryption", () => {
     const envelope = encryptAppSecret(REF, SECRET);
     vi.stubEnv("APP_SECRETS_KEYRING", `active:${ROOT},old:${OLD_ROOT}`);
     expect(decryptAppSecret(REF, envelope)).toBe(SECRET);
-    expect(appSecretEnvelopeKid(encryptAppSecret(REF, SECRET))).toBe("active");
+    const activeEnvelope = encryptAppSecret(REF, SECRET);
+    expect(appSecretEnvelopeKid(activeEnvelope)).toBe("active");
+    expect(decryptAppSecret(REF, activeEnvelope)).toBe(SECRET);
     vi.stubEnv("APP_SECRETS_KEYRING", `active:${ROOT}`);
     expect(appSecretEnvelopeKid(envelope)).toBe("old");
     expectSafeError(() => decryptAppSecret(REF, envelope), [envelope]);
@@ -170,7 +172,8 @@ describe("app secret envelope validation", () => {
     { name: "whitespace", value: `as1.active.${encoded}\n` },
     { name: "plaintext", value: SECRET },
   ])("refuses $name in decrypt", ({ value }) => {
-    expectSafeError(() => decryptAppSecret(REF, value), [value]);
+    const error = expectSafeError(() => decryptAppSecret(REF, value), [value]);
+    expect(error.message).toBe("Invalid app secret envelope");
   });
 });
 
@@ -226,6 +229,8 @@ describe("app secret startup keyring assertion", () => {
     vi.stubEnv("LOCAL_KBS_MASTER_KEY", undefined);
     vi.stubEnv("BETTER_AUTH_SECRET", undefined);
     expect(assertAppSecretsKeyring).not.toThrow();
-    expect(appSecretEnvelopeKid(encryptAppSecret(REF, SECRET))).toBe("a");
+    const envelope = encryptAppSecret(REF, SECRET);
+    expect(appSecretEnvelopeKid(envelope)).toBe("a");
+    expect(decryptAppSecret(REF, envelope)).toBe(SECRET);
   });
 });
