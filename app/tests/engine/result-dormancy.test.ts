@@ -260,7 +260,6 @@ function dormancyDeps(): DormancySweepDeps {
     dreamTimeoutMs: 5 * 60 * 1000,
     maxDreamsPerPass: 1,
     isRuntimeConnected: () => true,
-    sendDreamPrompt: () => Promise.resolve(),
     hasOpenExternalQuestion: () => Promise.resolve(false),
     nudgeBeforeRest: fireNudgesBeforeRest,
     drain: () => Promise.resolve(false),

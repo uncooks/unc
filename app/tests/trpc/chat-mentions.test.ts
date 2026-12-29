@@ -481,7 +481,6 @@ describe("sendCoordinatorInput mention routing", () => {
         requestValidation(db, {
           taskId: w.s.taskId,
           kind: "result",
-          resultAttempt: { projectId: w.s.projectId, resultId, attemptId, commitSha: null },
         }),
       ).rejects.toThrow("A Manager task has no validation");
       const { resolveHasValidator } = await import("@/server/engine/task-views");

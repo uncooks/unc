@@ -31,7 +31,7 @@ export async function createExactPlanApprovalInput(
       triggeringEventId: input.eventId,
       notificationId: inputId,
     },
-    // Release publishes the verdict under its postcommit session authority.
+    // Release publishes the verdict with the committed execution transition.
     { emit: { kind: "plan_verdict", publication: "caller" } },
     { ignoreConflict: true, owners: OwnerContext.bound(tx) },
   );

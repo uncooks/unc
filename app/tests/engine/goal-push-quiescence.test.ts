@@ -69,7 +69,6 @@ import type { PullRequestStatus } from "@/server/git/provider-types";
 import { handleTaskQuiescence } from "@/server/engine/review";
 import { pushCoordinatorIfDirty } from "@/server/engine/push";
 import { mcpSetTaskProgress } from "@/server/engine/goal-tools";
-import { resolveTaskState } from "@/server/task-state/resolve";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import {
   buildMcpSession,
@@ -327,16 +326,12 @@ describe("goal quiescence and the goal branch push", () => {
         isGoalie: true,
         scopeTaskId: s.taskId,
       });
-      const executing = await resolveTaskState(db, s.taskId);
-      if (!executing) throw new Error("goal task state missing");
       await mcpSetTaskProgress(
         db,
         goalSession,
         {
           pct: 100,
           note: "Goal complete",
-          expected_revision: executing.revision,
-          expected_cycle: executing.cycle,
         },
         { commandId: `goal-progress-${s.taskId}` },
       );
@@ -501,16 +496,12 @@ describe("goal_reached_publish PR creation", () => {
       isGoalie: true,
       scopeTaskId: s.taskId,
     });
-    const executing = await resolveTaskState(db, s.taskId);
-    if (!executing) throw new Error("goal task state missing");
     await mcpSetTaskProgress(
       db,
       goalSession,
       {
         pct: 100,
         note: "Goal complete",
-        expected_revision: executing.revision,
-        expected_cycle: executing.cycle,
       },
       { commandId: `goal-progress-${s.taskId}` },
     );

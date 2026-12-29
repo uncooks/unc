@@ -1425,14 +1425,10 @@ describePostgres("idle process park and input commit-order fences", () => {
       await actor.db.update(tasks).set({ dormancyStartedAt: anchor }).where(eq(tasks.id, s.taskId));
       const [task] = await actor.db.select().from(tasks).where(eq(tasks.id, s.taskId));
       if (!task) throw new Error("missing task");
-      const dream = vi.fn(async () => {
-        /* Observe the admitted dream prompt. */
-      });
       const deps = {
         ...defaultDormancyDeps,
         now: () => new Date(),
         isRuntimeConnected: () => true,
-        sendDreamPrompt: dream,
       };
       if (order === "dream_first") {
         expect(await initiateDormancyDream(actor.db, await row(s.id), task, anchor, deps)).toBe(
@@ -1449,7 +1445,7 @@ describePostgres("idle process park and input commit-order fences", () => {
           )[0]?.dreaming_requested_at,
         ).not.toBeNull();
         expect(await effectRows(s)).toEqual([]);
-        expect(dream).not.toHaveBeenCalled();
+        expect(commands("SendInput")).toHaveLength(0);
         const reserved = await actor.db
           .select()
           .from(pendingAgentInputs)
@@ -1472,8 +1468,15 @@ describePostgres("idle process park and input commit-order fences", () => {
           gate.release();
         }
         await gate.done;
-        expect(await dreaming).toBe(false);
-        expect(dream).not.toHaveBeenCalled();
+        const dreamed = await dreaming;
+        expect(
+          await env.readCommitted(
+            "SELECT id FROM pending_agent_inputs WHERE target_agent_id=$1 AND kind='memory_review'",
+            [s.id],
+          ),
+        ).toEqual([]);
+        expect(dreamed).toBe(false);
+        expect(commands("SendInput")).toHaveLength(0);
         expect(
           await env.readCommitted(
             "SELECT dreaming_requested_at,stop_reason FROM agents WHERE id=$1",

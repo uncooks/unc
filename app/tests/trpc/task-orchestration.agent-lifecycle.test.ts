@@ -444,7 +444,7 @@ describe("resetConversation", () => {
         .update(agents)
         .set({ sessionId: "interrupted-session", restartAttempts: 0 })
         .where(eq(agents.id, row.id));
-      await resumeInterruptedAgents(db, runtimeId);
+      await resumeInterruptedAgents(db, { runtimeId });
       const [afterResume] = await db.select().from(agents).where(eq(agents.id, row.id));
       expect(afterResume?.restartAttempts).toBe(0);
       expect(row.stopReason).toBe("execution_repo_invalidated");

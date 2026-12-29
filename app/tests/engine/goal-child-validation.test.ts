@@ -519,18 +519,18 @@ describe("goal-validation-path", () => {
         });
 
         const result = await seedSubmittedResultV2(db, s.taskId);
-        const res = await requestValidation(db, {
-          taskId: s.taskId,
-          kind: "result",
-          resultAttempt: {
-            projectId: s.projectId,
+        const round = await openRound(db, {
+          target: {
+            kind: "result",
+            taskId: s.taskId,
             resultId: result.resultId,
             attemptId: result.attemptId,
-            commitSha: "a".repeat(40),
           },
+          requester: { kind: "system", validatorOwnerTaskId: s.taskId },
+          passes: [{ assignment: "Validate the Result." }],
         });
-        expect(res.deduped).toBe(false);
-        expect(res.validationId).toBeTruthy();
+        const res = round.validations[0];
+        if (!res) throw new Error("Result pass missing");
         const [pass] = await db
           .select()
           .from(validations)

@@ -303,7 +303,8 @@ describe("stopped-worker-close-reopen", () => {
         }),
       ).resolves.toMatchObject({ reopened: true });
       expect(await resolveTaskState(db, s.taskId)).toMatchObject({ phase: "execute", cycle: 2 });
-      await resumeInterruptedAgents(db, s.runtimeId, {
+      await resumeInterruptedAgents(db, {
+        runtimeId: s.runtimeId,
         authority: sessionAuthority(s.runtimeId, `test:${s.runtimeId}`, 1),
       });
       await runEffectSweep(db, { kinds: ["agent_spawn_request", "db_repair"] });
@@ -815,10 +816,7 @@ describe("dormancy-nudge-first", () => {
 
   function deps(now: Date, overrides: Partial<DormancySweepDeps> = {}): DormancySweepDeps {
     return {
-      ...dreamDormancyDeps(
-        () => now,
-        () => Promise.resolve(),
-      ),
+      ...dreamDormancyDeps(() => now),
       ...overrides,
     };
   }

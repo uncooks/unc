@@ -222,10 +222,7 @@ describePostgres("review and dormancy dream claims", () => {
         .where(eq(tasks.id, f.taskId))
         .returning();
       if (!snapshot) throw new Error("missing task snapshot");
-      const deps = dreamDormancyDeps(
-        () => now,
-        () => Promise.resolve(),
-      );
+      const deps = dreamDormancyDeps(() => now);
       const gate = gateBeforeCommit(second);
       const mark = gate.db.transaction(async (tx) => {
         await tx
@@ -529,8 +526,7 @@ describePostgres("review and dormancy dream claims", () => {
         .update(tasks)
         .set({ dormancyStartedAt: now })
         .where(eq(tasks.id, fixture.taskId));
-      const sendDream = vi.fn(() => Promise.resolve(undefined));
-      const deps = dreamDormancyDeps(() => now, sendDream);
+      const deps = dreamDormancyDeps(() => now);
       await blocker.query("BEGIN");
       await blocker.query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", [fixture.taskId]);
       const a =
@@ -583,8 +579,7 @@ describePostgres("review and dormancy dream claims", () => {
         .update(tasks)
         .set({ dormancyStartedAt: now })
         .where(eq(tasks.id, fixture.taskId));
-      const sendDream = vi.fn(() => Promise.resolve(undefined));
-      const deps = dreamDormancyDeps(() => now, sendDream);
+      const deps = dreamDormancyDeps(() => now);
       const entered = latch();
       const resume = latch();
       hook.pauseNext = async () => {
@@ -667,10 +662,7 @@ describePostgres("review and dormancy dream claims", () => {
     const parked = await runDormancySweepForTask(
       seeder.db,
       fixture.taskId,
-      dreamDormancyDeps(
-        () => now,
-        () => Promise.resolve(),
-      ),
+      dreamDormancyDeps(() => now),
     );
     expect(parked).toMatchObject({ phase: "parked" });
     const [episode] = await seeder.db

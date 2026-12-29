@@ -1,7 +1,7 @@
 import { createParticipationPeer, expectTaskParticipation } from "../helpers/task-participation";
 import { seedTaskOwners } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
-import { actionCredentials } from "../helpers/action-envelope";
+import { actionCredentials, validationCredentials } from "../helpers/action-envelope";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { and, eq, sql } from "drizzle-orm";
@@ -16,6 +16,7 @@ import {
   resultAttempts,
   taskStates,
   tasks,
+  todos,
   validationRounds,
   validations,
 } from "@/server/db/schema";
@@ -282,22 +283,35 @@ describe("task.cancelValidation", () => {
         .set({ isValidator: true })
         .where(eq(roles.id, scaffold.workerRoleId));
       const result = await seedSubmittedResultV2(database.db, scaffold.taskId);
-      const requested = await requestValidation(database.db, {
+      const caller = taskOrchestrationRouter.createCaller(ctx(database.db, scaffold));
+      const request = {
         taskId: scaffold.taskId,
-        kind: "result",
-        resultAttempt: {
-          projectId: scaffold.projectId,
+        projectId: scaffold.projectId,
+        kind: "result" as const,
+        ...(await validationCredentials(database.db, scaffold.taskId, {
+          kind: "result_attempt",
           resultId: result.resultId,
           attemptId: result.attemptId,
-          commitSha: null,
-        },
+        })),
+      };
+      const requested = await caller.requestValidation(request);
+      expect(requested.deduped).toBe(false);
+      await expect(caller.requestValidation(request)).resolves.toMatchObject({
+        validationId: requested.validationId,
+        deduped: true,
       });
-      const [pass] = await database.db
+      const passes = await database.db
         .select()
         .from(validations)
-        .where(eq(validations.id, requested.validationId));
-      if (!pass?.roundId) throw new Error("Result round missing");
-      const caller = taskOrchestrationRouter.createCaller(ctx(database.db, scaffold));
+        .where(eq(validations.taskId, scaffold.taskId));
+      expect(passes.map((item) => item.id)).toEqual([requested.validationId]);
+      const [pass] = passes;
+      if (!pass?.roundId || !pass.assignmentTodoId) throw new Error("Result assignment missing");
+      const assignments = await database.db
+        .select({ id: todos.id })
+        .from(todos)
+        .where(eq(todos.taskId, scaffold.taskId));
+      expect(assignments).toEqual([{ id: pass.assignmentTodoId }]);
       await caller.cancelValidation({
         projectId: scaffold.projectId,
         taskId: scaffold.taskId,

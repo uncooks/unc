@@ -99,7 +99,7 @@ describe("answerQuestionAsUser with uploads", () => {
 
       // User submits the answer including an upload-mention markdown link
       await answerQuestionAsUser(db, {
-        todoId: q.todoId,
+        todoSeq: q.id,
         answers: [`Here is the spec [spec.pdf](upload://${UPLOAD_ID})`],
         userWire: "user_testuser",
         taskId: s.taskId,
@@ -173,7 +173,7 @@ describe("answerQuestionAsUser with uploads", () => {
       vi.mocked(isRuntimeConnected).mockReturnValue(true);
 
       await answerQuestionAsUser(db, {
-        todoId: q.todoId,
+        todoSeq: q.id,
         answers: ["go with A"],
         userWire: "user_testuser",
         taskId: s.taskId,

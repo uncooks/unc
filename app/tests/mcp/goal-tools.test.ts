@@ -179,7 +179,7 @@ import {
   mcpFindingDecision,
   mcpRequestValidation,
   mcpPromoteTaskToBacklog as mcpPromoteTaskToBacklogExact,
-  mcpSetTaskProgress as mcpSetTaskProgressExact,
+  mcpSetTaskProgress,
   GOAL_PROGRESS_COMPLETE_NEXT,
   mcpUpdateChild,
   mcpPromoteCollabDraftToBacklog,
@@ -662,23 +662,6 @@ async function seedLiveChildWriter(db: TestDb) {
   return { session, childId, childCoordinator, send, appendExactExit, stopEffects, freezeInput };
 }
 
-async function mcpSetTaskProgress(
-  db: TestDb,
-  session: ResolvedMcpSession,
-  input: { pct: number; note: string },
-) {
-  if (session.scopeTaskId === null) {
-    return mcpSetTaskProgressExact(db, session, {
-      ...input,
-      ...(await exactStateWitness(db, session.taskId)),
-    });
-  }
-  return mcpSetTaskProgressExact(db, session, {
-    ...input,
-    ...(await exactStateWitness(db, session.scopeTaskId)),
-  });
-}
-
 async function mcpCancelGoalChild(
   db: TestDb,
   session: ResolvedMcpSession,
@@ -687,14 +670,12 @@ async function mcpCancelGoalChild(
   if (!session.isGoalie) {
     return mcpCancelGoalChildExact(db, session, {
       ...input,
-      expected_revision: 1,
-      expected_cycle: 1,
       expected_goal_task_id: null,
     });
   }
   return mcpCancelGoalChildExact(db, session, {
     ...input,
-    ...(await exactChildWitness(db, session, input.task_id)),
+    ...(await exactChildRelation(db, session, input.task_id)),
   });
 }
 
@@ -706,14 +687,12 @@ async function mcpPromoteTaskToBacklog(
   if (!session.isGoalie) {
     return mcpPromoteTaskToBacklogExact(db, session, {
       ...input,
-      expected_revision: 1,
-      expected_cycle: 1,
       expected_goal_task_id: null,
     });
   }
   return mcpPromoteTaskToBacklogExact(db, session, {
     ...input,
-    ...(await exactChildWitness(db, session, input.task_id)),
+    ...(await exactChildRelation(db, session, input.task_id)),
   });
 }
 
@@ -2479,6 +2458,7 @@ describe("set_task_progress", () => {
       )[0];
       expect(afterPartial?.progressPct).toBe(40);
       expect(afterPartial?.progressNote).toBe("wave one landed");
+      expect((await resolveTaskState(db, s.taskId))?.phase).toBe("execute");
       expect(await readTaskStatus(db, afterPartial?.id)).toBe("running");
       expect(await goalCardCount()).toBe(openingCards + 1);
       expect(await assessmentCount()).toBe(0);
@@ -2577,7 +2557,7 @@ describe("set_task_progress", () => {
   });
 });
 
-describe("set_task_progress — own-task witness", () => {
+describe("set_task_progress — goal lifecycle", () => {
   async function goalState(db: TestDb, taskId: string) {
     const state = await resolveTaskState(db, taskId);
     if (state === null) throw new Error("missing test goal state");
@@ -2590,16 +2570,16 @@ describe("set_task_progress — own-task witness", () => {
     return row;
   }
 
-  it("ignores compatibility revisions while partial progress leaves lifecycle unchanged", async () => {
+  it("keeps the lifecycle unchanged until progress reaches the goal", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s, session } = await makeGoal(db);
       const opening = await goalState(db, s.taskId);
 
-      await mcpSetTaskProgressExact(
+      await mcpSetTaskProgress(
         db,
         session,
-        { pct: 10, note: "wave one", ...(await exactStateWitness(db, s.taskId)) },
+        { pct: 10, note: "wave one" },
         { commandId: "test:goal-progress:first" },
       );
       // Partial progress is a task-row owner mutation plus one card version.
@@ -2607,60 +2587,29 @@ describe("set_task_progress — own-task witness", () => {
       expect(moved.revision).toBe(opening.revision);
       expect(moved.phase).toBe("execute");
 
-      const partial = await mcpSetTaskProgressExact(
+      const partial = await mcpSetTaskProgress(
         db,
         session,
         {
           pct: 60,
           note: "wave two",
-          expected_revision: opening.revision,
-          expected_cycle: opening.cycle,
         },
-        { commandId: "test:goal-progress:stale-partial" },
+        { commandId: "test:goal-progress:partial" },
       );
       expect(partial.progress_pct).toBe(60);
       expect((await goalRow(db, s.taskId)).progressNote).toBe("wave two");
 
-      const reached = await mcpSetTaskProgressExact(
+      const reached = await mcpSetTaskProgress(
         db,
         session,
         {
           pct: 100,
           note: "done",
-          expected_revision: opening.revision,
-          expected_cycle: opening.cycle,
         },
-        { commandId: "test:goal-progress:stale-complete" },
+        { commandId: "test:goal-progress:complete" },
       );
       expect(reached.reached).toBe(true);
       expect((await goalState(db, s.taskId)).phase).toBe("assess");
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-
-  it("does not admit progress through compatibility cycle fields", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const { s, session } = await makeGoal(db);
-      const { revision, cycle } = await goalState(db, s.taskId);
-
-      await mcpSetTaskProgressExact(
-        db,
-        session,
-        {
-          pct: 40,
-          note: "owner mutation",
-          expected_revision: revision,
-          expected_cycle: cycle + 98,
-        },
-        { commandId: "test:goal-progress:cycle-partial" },
-      );
-
-      const row = await goalRow(db, s.taskId);
-      expect(row.progressPct).toBe(40);
-      expect(row.progressNote).toBe("owner mutation");
-      expect((await goalState(db, s.taskId)).phase).toBe("execute");
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -2705,10 +2654,10 @@ describe("set_task_progress — own-task witness", () => {
   }
 
   async function reachGoal(db: TestDb, s: ScaffoldResult, session: ResolvedMcpSession) {
-    await mcpSetTaskProgressExact(
+    await mcpSetTaskProgress(
       db,
       session,
-      { pct: 100, note: "done", ...(await exactStateWitness(db, s.taskId)) },
+      { pct: 100, note: "done" },
       { commandId: "test:goal-progress:reach" },
     );
     expect((await goalState(db, s.taskId)).phase).toBe("assess");
@@ -2729,18 +2678,18 @@ describe("set_task_progress — own-task witness", () => {
       await reachGoal(db, s, session);
 
       await expect(
-        mcpSetTaskProgressExact(
+        mcpSetTaskProgress(
           db,
           session,
-          { pct: 100, note: "late completion", ...(await exactStateWitness(db, s.taskId)) },
+          { pct: 100, note: "late completion" },
           { commandId: "test:goal-progress:review-complete" },
         ),
       ).rejects.toThrow(/goal is not executing/i);
 
-      const partial = await mcpSetTaskProgressExact(
+      const partial = await mcpSetTaskProgress(
         db,
         session,
-        { pct: 50, note: "merge main first", ...(await exactStateWitness(db, s.taskId)) },
+        { pct: 50, note: "merge main first" },
         { commandId: "test:goal-progress:review-partial" },
       );
       expect(partial).toEqual({ ok: true, progress_pct: 50, reached: false });
@@ -2785,10 +2734,10 @@ describe("set_task_progress — own-task witness", () => {
       await reachGoal(db, s, session);
       const submitted = await seedSubmittedResult(db, s.taskId, "Goal reached");
 
-      await mcpSetTaskProgressExact(
+      await mcpSetTaskProgress(
         db,
         session,
-        { pct: 60, note: "conflict with main", ...(await exactStateWitness(db, s.taskId)) },
+        { pct: 60, note: "conflict with main" },
         { commandId: "test:goal-progress:reopen-submitted" },
       );
       expect(await attemptState(db, submitted.attemptId)).toBe("invalidated");
@@ -2819,10 +2768,10 @@ describe("set_task_progress — own-task witness", () => {
         .set({ pausedAt: new Date("2026-11-13T13:00:00Z"), pausedBy: s.userId })
         .where(eq(taskStates.taskId, s.taskId));
       await expect(
-        mcpSetTaskProgressExact(
+        mcpSetTaskProgress(
           db,
           session,
-          { pct: 50, note: "paused", ...(await exactStateWitness(db, s.taskId)) },
+          { pct: 50, note: "paused" },
           { commandId: "test:goal-progress:paused" },
         ),
       ).rejects.toThrow(/paused/i);
@@ -2843,10 +2792,10 @@ describe("set_task_progress — own-task witness", () => {
         const submitted = await seedSubmittedResult(db, s.taskId, "Goal reached");
         await seedMemberMergeCommand(db, s, submitted, providerMutationState);
         await expect(
-          mcpSetTaskProgressExact(
+          mcpSetTaskProgress(
             db,
             session,
-            { pct: 50, note: "reopen", ...(await exactStateWitness(db, s.taskId)) },
+            { pct: 50, note: "reopen" },
             { commandId: `test:goal-progress:merge-${providerMutationState}` },
           ),
         ).rejects.toThrow(/member merge of the goal Result is in progress/);
@@ -2866,10 +2815,10 @@ describe("set_task_progress — own-task witness", () => {
       const submitted = await seedSubmittedResult(db, s.taskId, "Goal reached");
       await seedDocumentApplicationEffect(db, s, submitted.attemptId);
       await expect(
-        mcpSetTaskProgressExact(
+        mcpSetTaskProgress(
           db,
           session,
-          { pct: 50, note: "reopen", ...(await exactStateWitness(db, s.taskId)) },
+          { pct: 50, note: "reopen" },
           { commandId: "test:goal-progress:document-apply" },
         ),
       ).rejects.toThrow(RESULT_DOCUMENT_APPLICATION_IN_PROGRESS_MESSAGE);
@@ -2885,7 +2834,7 @@ describe("set_task_progress — own-task witness", () => {
     try {
       const { s, session } = await makeGoal(db);
       const partial = { pct: 50, note: "half" };
-      await mcpSetTaskProgressExact(db, session, partial, {
+      await mcpSetTaskProgress(db, session, partial, {
         commandId: "test:goal-progress:a",
       });
       await reachGoal(db, s, session);
@@ -2893,11 +2842,11 @@ describe("set_task_progress — own-task witness", () => {
 
       // An equal replay of the earlier partial command writes nothing.
       await expect(
-        mcpSetTaskProgressExact(db, session, partial, { commandId: "test:goal-progress:a" }),
+        mcpSetTaskProgress(db, session, partial, { commandId: "test:goal-progress:a" }),
       ).resolves.toEqual({ ok: true, progress_pct: 50, reached: false });
       // The completion's id reused with a lower value conflicts before any write.
       await expect(
-        mcpSetTaskProgressExact(
+        mcpSetTaskProgress(
           db,
           session,
           { pct: 50, note: "done" },
@@ -2925,20 +2874,19 @@ describe("set_task_progress — own-task witness", () => {
       });
       expect((await goalState(db, s.taskId)).phase).toBe("closed");
 
-      const witness = await exactStateWitness(db, s.taskId);
       await expect(
-        mcpSetTaskProgressExact(
+        mcpSetTaskProgress(
           db,
           session,
-          { pct: 50, note: "after cancel", ...witness },
+          { pct: 50, note: "after cancel" },
           { commandId: "test:goal-progress:closed-partial" },
         ),
       ).rejects.toThrow(/goal is not executing/i);
       await expect(
-        mcpSetTaskProgressExact(
+        mcpSetTaskProgress(
           db,
           session,
-          { pct: 100, note: "after cancel", ...witness },
+          { pct: 100, note: "after cancel" },
           { commandId: "test:goal-progress:closed-complete" },
         ),
       ).rejects.toThrow(/goal is not executing/i);
@@ -2965,7 +2913,7 @@ describe("cancel_goal_child", () => {
         goalTaskId: s.taskId,
       });
       const ref = formatTaskRef(session.projectSlug, 2);
-      const input = { task_id: ref, ...(await exactChildWitness(db, session, ref)) };
+      const input = { task_id: ref, ...(await exactChildRelation(db, session, ref)) };
       const identity = { commandId: `test:cancel-child-send-lease:${owner}` };
       const busy = new terminalLease.TaskTerminalLeaseBusyError(childId);
       const lease = vi

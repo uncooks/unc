@@ -1219,8 +1219,6 @@ describe("goal-bridge", () => {
             mcpSetTaskProgress(db, goalieSession(goal), {
               pct: 100,
               note: "fixture goal ready for released review",
-              expected_revision: executing.revision,
-              expected_cycle: executing.cycle,
             }),
           ).resolves.toMatchObject({ reached: true });
           const assessing = await resolveTaskState(db, goal.taskId);
@@ -3975,7 +3973,7 @@ describe("collab linked child content transport", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { parent, child } = await linkedFixture(db);
-      const { todoId } = await mcpAskUser(
+      const { todoId, id: todoSeq } = await mcpAskUser(
         db,
         buildMcpSession(child, "coordinator", { contentParentTaskId: parent.taskId }),
         { user: "testuser", questions: [{ content: "Which linked API?" }] },
@@ -3990,7 +3988,7 @@ describe("collab linked child content transport", () => {
       };
       const before = await parentCardSeq();
       await dismissQuestionAsUser(db, {
-        todoId,
+        todoSeq,
         message: "not needed",
         userWire: "user_testuser",
         taskId: child.taskId,

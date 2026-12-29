@@ -664,7 +664,6 @@ export async function appendTaskEvent(
   opts: {
     taskId: string;
     agentId: number | null;
-    channelId?: string | null;
     eventType: string;
     source: EventSource;
     payload: EventPayloadJson;

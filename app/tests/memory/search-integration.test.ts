@@ -103,7 +103,8 @@ describe("search-embedding", () => {
         projectId,
         roleKind: "coordinator",
         query: "connection pooling",
-        embeddingSearch: true,
+        mode: "embedding",
+        searchChunks: true,
         limit: 2,
         skip: 0,
       });
@@ -129,7 +130,7 @@ describe("search-embedding", () => {
         projectId,
         roleKind: "coordinator",
         query: "connection pooling",
-        embeddingSearch: false,
+        mode: "lexical",
         limit: 20,
         skip: 0,
       });
@@ -158,7 +159,8 @@ describe("search-embedding", () => {
         projectId,
         roleKind: "coordinator",
         query: "connection pooling",
-        embeddingSearch: true,
+        mode: "embedding",
+        searchChunks: true,
         epsilon: 0,
         limit: 20,
         skip: 0,
@@ -194,7 +196,8 @@ describe("search-embedding", () => {
         projectId,
         roleKind: "coordinator" as const,
         query: "connection pooling",
-        embeddingSearch: true,
+        mode: "embedding" as const,
+        searchChunks: true,
         limit: 20,
         skip: 0,
       };
@@ -225,7 +228,7 @@ describe("search-embedding", () => {
         projectId,
         roleKind: "coordinator",
         query: "connection pooling",
-        embeddingSearch: false,
+        mode: "lexical",
         limit: 20,
         skip: 0,
       });
@@ -264,7 +267,8 @@ describe("search-embedding", () => {
         projectId,
         roleKind: "worker",
         query: "deployment runbooks",
-        embeddingSearch: true,
+        mode: "embedding",
+        searchChunks: true,
         limit: 20,
         skip: 0,
       });
@@ -333,7 +337,8 @@ describe("search-embedding", () => {
         projectId,
         roleKind: "coordinator",
         query: "deployment pipeline rollback",
-        embeddingSearch: true,
+        mode: "embedding",
+        searchChunks: true,
         floor,
         limit: 20,
         skip: 0,
@@ -379,7 +384,8 @@ describe("search-embedding", () => {
         projectId,
         roleKind: "coordinator",
         query: "chocolate cake baking recipe",
-        embeddingSearch: true,
+        mode: "embedding",
+        searchChunks: true,
         floor,
         limit: 20,
         skip: 0,
@@ -431,7 +437,8 @@ describe("search-embedding", () => {
         projectId,
         roleKind: "coordinator",
         query: "chocolate cake baking recipe",
-        embeddingSearch: true,
+        mode: "embedding",
+        searchChunks: true,
         floor: null,
         limit: 20,
         skip: 0,
@@ -466,7 +473,8 @@ describe("search-embedding", () => {
         projectId,
         roleKind: "coordinator",
         query: "chocolate cake baking recipe",
-        embeddingSearch: true,
+        mode: "embedding",
+        searchChunks: true,
         limit: 20,
         skip: 0,
       });
@@ -491,7 +499,8 @@ describe("search-embedding", () => {
         projectId,
         roleKind: "coordinator" as const,
         query: "chocolate cake baking recipe",
-        embeddingSearch: true,
+        mode: "embedding" as const,
+        searchChunks: true,
         limit: 20,
         skip: 0,
       };
@@ -839,67 +848,7 @@ describe("search-rrf", () => {
       }
     });
 
-    // ── Mode mapping (drawer mapping) ──────────────────────────────────────────
-
-    it("mode:'lexical' gives the same result set as embeddingSearch:false", async () => {
-      const { projectId } = await seedCorpus(db, [
-        {
-          seq: 1,
-          description: "Authentication token refresh and rotation policies",
-          content: "Rotate tokens every 90 days and revoke on logout.",
-        },
-        {
-          seq: 2,
-          description: "Session cookie lifetime and SameSite settings",
-          content: "Session cookies expire after 24 hours of inactivity.",
-        },
-      ]);
-
-      const base = {
-        projectId,
-        roleKind: "coordinator" as const,
-        query: "token rotation",
-        limit: 20,
-        skip: 0,
-      };
-
-      const viaMode = await searchMemoriesForRole(db, { ...base, mode: "lexical" });
-      const viaFlag = await searchMemoriesForRole(db, { ...base, embeddingSearch: false });
-
-      expect(viaMode.map((r) => r.seq)).toEqual(viaFlag.map((r) => r.seq));
-    });
-
-    it("mode:'embedding' gives the same result set as embeddingSearch:true", async () => {
-      const { projectId } = await seedCorpus(db, [
-        {
-          seq: 1,
-          description: "Authentication token refresh and rotation policies",
-          content: "Rotate tokens every 90 days and revoke on logout.",
-        },
-        {
-          seq: 2,
-          description: "Session cookie lifetime and SameSite settings",
-          content: "Session cookies expire after 24 hours of inactivity.",
-        },
-      ]);
-
-      const base = {
-        projectId,
-        roleKind: "coordinator" as const,
-        query: "token rotation session auth",
-        limit: 20,
-        skip: 0,
-      };
-
-      const viaMode = await searchMemoriesForRole(db, { ...base, mode: "embedding" });
-      const viaFlag = await searchMemoriesForRole(db, { ...base, embeddingSearch: true });
-
-      expect(viaMode.map((r) => r.seq)).toEqual(viaFlag.map((r) => r.seq));
-    });
-
-    it("neither mode nor embeddingSearch defaults to rrf", async () => {
-      // "neither" means omit both; verify results differ from pure lexical (rrf
-      // includes the embedding leg which can surface semantic matches).
+    it("defaults to RRF when the mode is omitted", async () => {
       const { projectId } = await seedCorpus(db, [
         {
           seq: 1,

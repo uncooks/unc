@@ -2311,8 +2311,6 @@ describe("git push requests", () => {
     try {
       const s = await setup(db);
       await updateTaskPolicy(db, s.taskId, { kind: "goal", baseBranch: "goals-1" });
-      const executing = await resolveTaskState(db, s.taskId);
-      if (!executing) throw new Error("goal task state missing");
       await mcpSetTaskProgress(
         db,
         buildMcpSession(s, "coordinator", {
@@ -2324,8 +2322,6 @@ describe("git push requests", () => {
         {
           pct: 100,
           note: "Goal complete",
-          expected_revision: executing.revision,
-          expected_cycle: executing.cycle,
         },
         { commandId: `goal-progress-${s.taskId}` },
       );
@@ -2373,8 +2369,6 @@ describe("git push requests", () => {
             );
           });
         }
-        const executing = await resolveTaskState(db, s.taskId);
-        if (!executing) throw new Error("goal task state missing");
         await mcpSetTaskProgress(
           db,
           buildMcpSession(s, "coordinator", {
@@ -2386,8 +2380,6 @@ describe("git push requests", () => {
           {
             pct: 100,
             note: "Goal complete",
-            expected_revision: executing.revision,
-            expected_cycle: executing.cycle,
           },
           { commandId: `goal-progress-${s.taskId}` },
         );
@@ -2447,8 +2439,6 @@ describe("git push requests", () => {
             ? { error: "push refused", errorClass: "auth_rejected" }
             : { headSha: HEAD };
         });
-        const executing = await resolveTaskState(db, s.taskId);
-        if (!executing) throw new Error("goal task state missing");
         await mcpSetTaskProgress(
           db,
           buildMcpSession(s, "coordinator", {
@@ -2460,8 +2450,6 @@ describe("git push requests", () => {
           {
             pct: 100,
             note: "Goal complete",
-            expected_revision: executing.revision,
-            expected_cycle: executing.cycle,
           },
           { commandId: `goal-progress-${s.taskId}` },
         );

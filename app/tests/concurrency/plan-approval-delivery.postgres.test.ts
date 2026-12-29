@@ -394,35 +394,6 @@ describePostgres("Plan approval delivery commit ordering", () => {
     ).toEqual([]);
   });
 
-  it("a superseded authority release commits nothing and publishes nothing", async () => {
-    const writer = await env.session("superseded release writer");
-    const flipper = await env.session("superseded release takeover");
-    const { s, runtimeId } = await approvedPlanningTask(writer.db, "superseded-connection");
-    const before = await committedRelease(s);
-    const sockets = observe(s);
-    await releaseApprovedPlan(
-      writer.db,
-      {
-        taskId: s.taskId,
-        hooks: {
-          // The takeover lands after the admission preflight, before the release commit.
-          beforeReleaseTransaction: async () => {
-            await flipper.db
-              .update(runtimes)
-              .set({ activeConnectionSeq: 2 })
-              .where(eq(runtimes.id, runtimeId));
-          },
-        },
-      },
-      authorities.get(runtimeId),
-    );
-    await flushBackgroundWork();
-    expect(await committedRelease(s)).toEqual(before);
-    expect(before).toMatchObject({ phase: "plan", count: 5 });
-    expect(sockets.ui.kinds).toEqual([]);
-    expect(sockets.user.kinds).toEqual([]);
-  });
-
   it("adopts a validation-settlement spawn committed after release preflight without a second start", async () => {
     const releaser = await env.session("release preflight before settlement");
     const settlement = await env.session("validation settlement producer");
@@ -549,7 +520,7 @@ describePostgres("Plan approval delivery commit ordering", () => {
         .set({ activeConnectionSeq: 2 })
         .where(eq(runtimes.id, runtimeId));
     };
-    await releaseApprovedPlan(writer.db, { taskId: s.taskId }, authorities.get(runtimeId));
+    await releaseApprovedPlan(writer.db, { taskId: s.taskId });
     expect(eventPublication.before).toBeUndefined();
     expect(await committedRelease(s)).toMatchObject({
       phase: "execute",
@@ -565,12 +536,12 @@ describePostgres("Plan approval delivery commit ordering", () => {
     expect(markers?.n).toBe(0);
   });
 
-  it("a held authority release resets the coordinator in its commit and publishes it as one group", async () => {
+  it("a release resets the coordinator in its commit and publishes it as one group", async () => {
     const writer = await env.session("held release writer");
-    const { s, runtimeId } = await approvedPlanningTask(writer.db, "held-connection");
+    const { s } = await approvedPlanningTask(writer.db, "reset-connection");
     const before = await committedRelease(s);
     const sockets = observe(s);
-    await releaseApprovedPlan(writer.db, { taskId: s.taskId }, authorities.get(runtimeId));
+    await releaseApprovedPlan(writer.db, { taskId: s.taskId });
     const after = await committedRelease(s);
     expect(after).toMatchObject({ phase: "execute", count: 0, sameCommit: true });
     expect(after.events).toBeGreaterThan(before.events);

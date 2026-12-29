@@ -2271,7 +2271,7 @@ describePostgres("goal child lock order", () => {
           (guard) =>
             dismissQuestionAsUser(actor.db, {
               taskId: f.taskId,
-              todoId: id,
+              todoSeq: 1,
               message: "Dismiss",
               userWire: "user",
               userId: f.userId,
@@ -2281,7 +2281,7 @@ describePostgres("goal child lock order", () => {
       else
         await dismissQuestionAsUser(actor.db, {
           taskId: f.taskId,
-          todoId: id,
+          todoSeq: 1,
           message: "Dismiss",
           userWire: "user",
           userId: f.userId,
@@ -2295,7 +2295,11 @@ describePostgres("goal child lock order", () => {
         }),
       );
       // Plain dismissal prose requires no citation-target discovery or revalidation.
-      expect(queries.length).toBe(browser ? 23 : 17);
+      // Local dismissal resolves the sequence; the browser guard carries the exact todo id.
+      expect(queries.length).toBe(browser ? 23 : 18);
+      expect(await env.readCommitted("select completed from todos where id = $1", [id])).toEqual([
+        { completed: true },
+      ]);
     });
   }
 
@@ -3829,11 +3833,22 @@ describePostgres("goal child lock order", () => {
             release: 0,
           });
         }
+        const seqLookups = trace.queries.filter(
+          (q) =>
+            q.sql.startsWith('select "id" from "todos" where') &&
+            q.sql.includes('"todos"."task_id" =') &&
+            q.sql.includes('"todos"."seq" ='),
+        );
+        const sequenceAdvisoryCheckout = completion === "local dismiss" ? 1 : 0;
+        expect(seqLookups).toHaveLength(sequenceAdvisoryCheckout);
+        expect(seqLookups.every((q) => q.transaction === null)).toBe(true);
         expect(measured[0]).toBeLessThanOrEqual(
-          baseline[0] + requiredStatements + pausePrefixStatements,
+          baseline[0] + requiredStatements + pausePrefixStatements + sequenceAdvisoryCheckout,
         );
         expect(measured[1]).toBeLessThanOrEqual(baseline[1]);
-        expect(measured[2]).toBeLessThanOrEqual(baseline[2] + pauseAdvisoryCheckout);
+        expect(measured[2]).toBeLessThanOrEqual(
+          baseline[2] + pauseAdvisoryCheckout + sequenceAdvisoryCheckout,
+        );
       } finally {
         trace.restore();
       }
@@ -3910,7 +3925,7 @@ describePostgres("goal child lock order", () => {
           kind.endsWith("dismiss")
             ? dismissQuestionAsUser(actor.db, {
                 taskId: source.taskId,
-                todoId: source.id,
+                todoSeq: source.seq,
                 userId: goal.fixture.userId,
                 userWire: "user_joe",
                 message: citation ? `Dismissed directly; see ${citation}` : "Dismissed directly",
@@ -3918,7 +3933,7 @@ describePostgres("goal child lock order", () => {
               })
             : answerQuestionAsUser(actor.db, {
                 taskId: source.taskId,
-                todoId: source.id,
+                todoSeq: source.seq,
                 projectId: goal.fixture.projectId,
                 userId: goal.fixture.userId,
                 userWire: "user_joe",
@@ -3929,7 +3944,7 @@ describePostgres("goal child lock order", () => {
     if (kind === "local dismiss")
       return dismissQuestionAsUser(actor.db, {
         taskId: source.taskId,
-        todoId: source.id,
+        todoSeq: source.seq,
         userId: goal.fixture.userId,
         userWire: "user_joe",
         message: "Dismissed directly",

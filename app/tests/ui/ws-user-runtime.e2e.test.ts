@@ -4,10 +4,10 @@ import WebSocket from "ws";
 import { eq } from "drizzle-orm";
 import { getAuth } from "@/server/auth/auth";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { signUpAndCreateOrganization } from "../helpers/fixtures";
+import { scaffoldTask, signUpAndCreateOrganization } from "../helpers/fixtures";
 import { startUserWsTestServer } from "../helpers/user-ws-server";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
-import { publishForRuntime } from "@/server/engine/user-signals";
+import { publishForRuntime, publishPostCommitTaskMutation } from "@/server/engine/user-signals";
 import { members, runtimes } from "@/server/db/schema";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import type { UserSignal } from "@/lib/user-event-wire";
@@ -213,7 +213,7 @@ describe("User WebSocket /ws/user - runtime signals", () => {
     const { port, close } = await startUserWsTestServer();
     try {
       const auth = await getAuth();
-      const { headers, organizationId } = await signUpAndCreateOrganization({
+      const { headers, organizationId, userId } = await signUpAndCreateOrganization({
         auth,
         email: "rt-fenced@example.com",
         password: "password12345",
@@ -221,6 +221,7 @@ describe("User WebSocket /ws/user - runtime signals", () => {
         organizationHandle: "rt-fenced-org",
       });
 
+      const task = await scaffoldTask(db, { accountId: organizationId, userId });
       const { runtimeId } = await createTestRuntime(db, {
         accountId: organizationId,
         name: "fenced-runtime",
@@ -248,11 +249,18 @@ describe("User WebSocket /ws/user - runtime signals", () => {
       });
       await wsReady;
 
-      const signalPromise = waitForMessage(ws, (msg) => msg.type === "runtimeChanged", 2000);
-      await publishForRuntime(db, runtimeId, sessionAuthority(runtimeId, connectionId, 1));
+      const signalPromise = waitForMessage(ws, (msg) => msg.type === "taskListChanged", 2000);
+      await publishPostCommitTaskMutation(
+        db,
+        {
+          taskId: task.taskId,
+          signals: [{ tag: "taskListChanged" }],
+        },
+        sessionAuthority(runtimeId, connectionId, 1),
+      );
       const signal = await signalPromise;
 
-      expect(signal.type).toBe("runtimeChanged");
+      expect(signal).toMatchObject({ type: "taskListChanged", projectId: task.projectId });
 
       ws.close();
     } finally {

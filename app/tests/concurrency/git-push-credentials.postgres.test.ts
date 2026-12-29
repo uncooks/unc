@@ -72,7 +72,6 @@ import {
 } from "../helpers/verified-git-execution";
 import { buildMcpSession, mcpTaskState, scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import { mcpSetTaskProgress } from "@/server/engine/goal-tools";
-import { resolveTaskState } from "@/server/task-state/resolve";
 import { deferredPostCommitWork } from "@/server/task-state/effects/deferred-dispatch";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { executeDispatchPolicy } from "@/server/runtime/dispatch-policy-registry";
@@ -757,7 +756,6 @@ describePostgres("Git push credential row locking", () => {
       baseBranch: "goals-487",
       dirty: true,
     });
-    const executing = must(await resolveTaskState(seed.db, s.taskId), "goal state");
     await deferredPostCommitWork.run([], () =>
       mcpSetTaskProgress(
         seed.db,
@@ -770,8 +768,6 @@ describePostgres("Git push credential row locking", () => {
         {
           pct: 100,
           note: "Goal complete",
-          expected_revision: executing.revision,
-          expected_cycle: executing.cycle,
         },
         { commandId: `goal-progress-${s.taskId}` },
       ),

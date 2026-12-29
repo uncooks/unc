@@ -857,13 +857,6 @@ export async function requestValidation(
     requesterUserId?: string;
     /** Explicit human admission authority, independent of requester attribution. */
     participantUserId?: string;
-    /** Exact submitted Result attempt for a Result validation pass. */
-    resultAttempt?: {
-      projectId: string;
-      resultId: string;
-      attemptId: string;
-      commitSha: string | null;
-    };
   },
 ): Promise<{ validationId: string; deduped: boolean }> {
   const { taskId, kind } = input;
@@ -885,15 +878,14 @@ export async function requestValidation(
   const stableCommandId = input.commandId ?? ulid();
   const renderedTarget = renderedRequest?.target;
   const requestedResultAttempt =
-    input.resultAttempt ??
-    (renderedTarget?.kind === "result_attempt"
+    renderedTarget?.kind === "result_attempt"
       ? {
           projectId: task.projectId,
           resultId: renderedTarget.resultId,
           attemptId: renderedTarget.attemptId,
           commitSha: null,
         }
-      : undefined);
+      : undefined;
   let mentioned: { agentId: number; roleSlug: string } | undefined;
   if (input.validatorAgentId !== undefined) {
     const [row] = await db

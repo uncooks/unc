@@ -735,8 +735,6 @@ export async function resolveHasValidator(
   return (await resolveTaskDefaultValidatorRoleId(db, task)) !== null;
 }
 
-/** Validation-derived snapshot fields. `validationRows` may be passed in to
- *  avoid a duplicate query when the caller already loaded them. */
 /**
  * What is still going to run on a target, by the rules `planPassesForTarget`
  * schedules with: a re-verification while `fix`-decided findings are open and
@@ -850,7 +848,6 @@ async function resolveValidationOutlook(
 export async function resolveValidationState(
   db: AppDb | Tx,
   trow: ClientTaskRow,
-  validationRows?: ValidationRow[],
 ): Promise<{
   hasValidator: boolean;
   /** Role whose agent a manual Validate request targets; null without one. */
@@ -881,7 +878,7 @@ export async function resolveValidationState(
           .defaultRole?.id ?? null)
       : null;
   const hasValidator = defaultValidatorRoleId !== null;
-  const vals = validationRows ?? (await resolveValidations(db, trow.id));
+  const vals = await resolveValidations(db, trow.id);
   // A queued pass is admitted and live, so it reviews as much as a running one.
   const codeReviewing = vals.some(
     (v) => v.kind === "result" && (v.status === "queued" || v.status === "running"),

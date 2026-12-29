@@ -9,7 +9,6 @@ import { hasManagerAuthority } from "@/lib/manager-authority";
 import { composeManagerCoordinatorTools } from "./composed-manager-tools";
 import { CallToolRequestSchema, CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { renderToolResult } from "./render";
-import { renderGeneric } from "./render/generic";
 import type { McpPresentationMode, ToolPresentation } from "./render/types";
 import { normalizeMcpToolError } from "./tool-errors";
 import { registerChannelComposerTool } from "./composer-tools";
@@ -312,19 +311,12 @@ export function okJson(data: JsonValue): McpToolResult {
   };
 }
 
-export function errText(
-  message: string,
-  presentation: McpPresentationMode = "machine",
-  recovery?: ToolPresentation,
-) {
+export function errText(message: string, presentation: McpPresentationMode = "machine") {
   return {
     content: [
       {
         type: "text" as const,
-        text:
-          presentation === "machine"
-            ? JSON.stringify({ error: message })
-            : [`error: ${message}`, ...(recovery ? [renderGeneric(recovery)] : [])].join("\n"),
+        text: presentation === "machine" ? JSON.stringify({ error: message }) : `error: ${message}`,
       },
     ],
     isError: true as const,

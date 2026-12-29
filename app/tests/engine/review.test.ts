@@ -1,3 +1,4 @@
+import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
 import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
@@ -385,7 +386,7 @@ describe("reopenCompletedTaskForAgent", () => {
     db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
     taskId: string,
     cause: "user" | "conversation" | "pr_merged" = "user",
-    options: { confirmCoordinator?: boolean; expireConversation?: boolean } = {},
+    options: { confirmCoordinator?: boolean } = {},
   ): Promise<string> {
     const state = await resolveTaskState(db, taskId);
     if (!state) throw new Error("task state missing");
@@ -396,7 +397,6 @@ describe("reopenCompletedTaskForAgent", () => {
       ingress: "browser",
       expectedRevision: state.revision,
       eagerDevNotification: false,
-      ...(options.expireConversation ? { purgeSessions: true, deleteAllUploads: true } : {}),
     });
     const closed = await resolveTaskState(db, taskId);
     if (closed?.phase !== "closed") throw new Error("lifecycle close did not apply");
@@ -2663,18 +2663,35 @@ describe("reopenCompletedTaskForAgent", () => {
 
   it("follows the applied conversation close past an obsolete lifecycle fact", async () => {
     const { db, pglite } = await createTestDatabase();
-    const unregister = registerSchedulerDueWorkJobs(db);
+    const unregister = registerSchedulerDueWorkJobs(db, { includeRetention: true });
     try {
       const { s, runtimeId } = await bulkCloseFixture(db, {
         owners: 2,
         firstId: 10_001,
         conversation: true,
       });
-      const closedEventId = await closeTaskWithLifecycle(db, s.taskId, "conversation", {
-        confirmCoordinator: false,
-        expireConversation: true,
-      });
+      const parkedAt = new Date(Date.now() - 365 * 86_400_000);
+      const anchor = new Date(parkedAt.getTime() - 1);
+      await updateTaskPolicy(db, s.taskId, { dormancyStartedAt: anchor });
+      expect(
+        await applyDormancyPark(db, {
+          taskId: s.taskId,
+          now: parkedAt,
+          anchor,
+          agents: await db.select().from(agents).where(eq(agents.taskId, s.taskId)),
+        }),
+      ).toMatchObject({ parked: true });
+      expect(await runDueWorkJobBatch(db, "conversation-retention")).toMatchObject({ claimed: 1 });
+      const [projection] = await db
+        .select()
+        .from(taskStates)
+        .where(eq(taskStates.taskId, s.taskId));
+      const closedEventId = must(
+        projection?.lastLifecycleEventId ?? undefined,
+        "retention close event",
+      );
       const closed = must(await resolveTaskState(db, s.taskId), "closed state");
+      expect(closed).toMatchObject({ phase: "closed", closure: { cause: "conversation" } });
       const obsolete = await db.transaction((tx) =>
         appendAndProjectTaskLifecycle(tx, {
           taskId: s.taskId,

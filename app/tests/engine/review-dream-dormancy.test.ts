@@ -145,6 +145,22 @@ async function reviewInputs(
   );
 }
 
+function pendingMemoryReviews(
+  db: Parameters<typeof reserveCoordinatorDream>[0],
+  coordinatorId: number,
+) {
+  return db
+    .select({ id: pendingAgentInputs.id })
+    .from(pendingAgentInputs)
+    .where(
+      and(
+        eq(pendingAgentInputs.targetAgentId, coordinatorId),
+        eq(pendingAgentInputs.kind, "memory_review"),
+      ),
+    )
+    .orderBy(pendingAgentInputs.id);
+}
+
 describe("regular review dream dormancy", () => {
   it("declines goalie dreams and retracts only undelivered reservations", async () => {
     const { db, pglite } = await createTestDatabase();
@@ -169,15 +185,13 @@ describe("regular review dream dormancy", () => {
       expect(goalie?.dreamingRequestedAt).toBeNull();
       expect(goalie?.lastDreamCompletedAt).toBeNull();
       expect(
-        await runDormancySweepForTask(
+        await reserveDormancyDream(
           db,
           fixture.taskId,
-          dreamDormancyDeps(
-            () => new Date(Date.now() + 20 * 60 * 1000),
-            vi.fn(() => Promise.resolve()),
-          ),
+          dreamDormancyDeps(() => new Date(Date.now() + 20 * 60 * 1000)),
         ),
       ).toMatchObject({ phase: "parked" });
+      expect(await pendingMemoryReviews(db, fixture.coordinator.id)).toEqual([]);
       expect(await reviewInputs(db, fixture.taskId)).toHaveLength(1);
     } finally {
       await destroyTestDatabase(pglite);
@@ -223,6 +237,7 @@ describe("regular review dream dormancy", () => {
         const [effect] = await db.select().from(taskEffects).where(eq(taskEffects.id, effectId));
         if (!effect) throw new Error("missing dream wake");
         expect(await recoverDreamWake(db, effect)).toEqual({ outcome: "succeeded" });
+        expect(await pendingMemoryReviews(db, fixture.coordinator.id)).toEqual([]);
         expect(await reviewInputs(db, fixture.taskId)).toHaveLength(0);
       } finally {
         await destroyTestDatabase(pglite);
@@ -345,18 +360,18 @@ describe("regular review dream dormancy", () => {
       await agentState(fixture, "idle");
       let now = new Date();
       await db.update(tasks).set({ updatedAt: now }).where(eq(tasks.id, fixture.taskId));
-      const sendDream = vi.fn(() => Promise.resolve(undefined));
-      const deps = dreamDormancyDeps(() => now, sendDream);
-      expect(await runDormancySweepForTask(db, fixture.taskId, deps)).toMatchObject({
+      const deps = dreamDormancyDeps(() => now);
+      expect(await reserveDormancyDream(db, fixture.taskId, deps)).toMatchObject({
         reason: "ttl_not_elapsed",
       });
+      expect(await pendingMemoryReviews(db, fixture.coordinator.id)).toEqual([]);
       now = new Date(now.getTime() + deps.ttlMs + 1);
-      expect(await runDormancySweepForTask(db, fixture.taskId, deps)).toMatchObject({
+      expect(await reserveDormancyDream(db, fixture.taskId, deps)).toMatchObject({
         phase: "parked",
       });
-      await runDormancySweepForTask(db, fixture.taskId, deps);
-      await initiateCoordinatorDreaming(db, fixture.coordinator);
-      expect(sendDream).not.toHaveBeenCalled();
+      await reserveDormancyDream(db, fixture.taskId, deps);
+      await reserveCoordinatorDream(db, fixture.coordinator);
+      expect(await pendingMemoryReviews(db, fixture.coordinator.id)).toEqual([]);
       expect(await reviewInputs(db, fixture.taskId)).toHaveLength(1);
       expect(await resolveTaskState(db, fixture.taskId)).toMatchObject({
         assessMode: "dormant",
@@ -382,10 +397,7 @@ describe("regular review dream dormancy", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const fixture = await seedDreamReview(db);
-        const deps = dreamDormancyDeps(
-          () => new Date(Date.now() + 20 * 60 * 1000),
-          () => Promise.resolve(),
-        );
+        const deps = dreamDormancyDeps(() => new Date(Date.now() + 20 * 60 * 1000));
         if (path === "review") await reserveCoordinatorDream(db, fixture.coordinator);
         else await reserveDormancyDream(db, fixture.taskId, deps);
         expect(sendRuntimeCommand).not.toHaveBeenCalled();
@@ -430,10 +442,7 @@ describe("regular review dream dormancy", () => {
             : reserveDormancyDream(
                 db,
                 fixture.taskId,
-                dreamDormancyDeps(
-                  () => new Date(Date.now() + 20 * 60 * 1000),
-                  () => Promise.resolve(),
-                ),
+                dreamDormancyDeps(() => new Date(Date.now() + 20 * 60 * 1000)),
               );
         await expect(run()).rejects.toThrow("SystemInput insert failed");
         writer.mockRestore();
@@ -457,10 +466,7 @@ describe("regular review dream dormancy", () => {
       const fixture = await seedDreamReview(db);
       await reserveCoordinatorDream(db, fixture.coordinator);
       let now = new Date(Date.now() + 20 * 60 * 1000);
-      const deps = dreamDormancyDeps(
-        () => now,
-        () => Promise.resolve(),
-      );
+      const deps = dreamDormancyDeps(() => now);
       expect(await reserveDormancyDream(db, fixture.taskId, deps)).toMatchObject({
         phase: "parked",
       });
@@ -524,25 +530,36 @@ describe("regular review dream dormancy", () => {
     try {
       const fixture = await seedDreamReview(db);
       await initiateCoordinatorDreaming(db, fixture.coordinator);
+      const [input] = await reviewInputs(db, fixture.taskId);
+      if (input?.payload.type !== "SystemInput") throw new Error("Missing delivered dream prompt");
+      const reviewPrompt = input.payload.text;
       await agentState(fixture, "working");
       const now = new Date(Date.now() + 20 * 60 * 1000);
-      const sendDream = vi.fn(() => Promise.resolve(undefined));
-      const deps = dreamDormancyDeps(() => now, sendDream);
-      expect(await runDormancySweepForTask(db, fixture.taskId, deps)).toMatchObject({
+      const deps = dreamDormancyDeps(() => now);
+      const existing = await pendingMemoryReviews(db, fixture.coordinator.id);
+      expect(await reserveDormancyDream(db, fixture.taskId, deps)).toMatchObject({
         phase: "skipped",
         reason: "agent_busy",
       });
+      expect(await pendingMemoryReviews(db, fixture.coordinator.id)).toEqual(existing);
       const [timedOut] = await db
         .select()
         .from(agents)
         .where(eq(agents.id, fixture.coordinator.id));
       expect(timedOut).toMatchObject({ dreamingRequestedAt: null, lastDreamCompletedAt: now });
       await agentState(fixture, "idle");
-      expect(await runDormancySweepForTask(db, fixture.taskId, deps)).toMatchObject({
+      expect(await reserveDormancyDream(db, fixture.taskId, deps)).toMatchObject({
         phase: "parked",
       });
-      await initiateCoordinatorDreaming(db, fixture.coordinator);
-      expect(sendDream).not.toHaveBeenCalled();
+      await reserveCoordinatorDream(db, fixture.coordinator);
+      expect(await pendingMemoryReviews(db, fixture.coordinator.id)).toEqual(existing);
+      expect(
+        vi
+          .mocked(sendRuntimeCommand)
+          .mock.calls.filter(
+            ([, command]) => command.type === "SendInput" && command.text === reviewPrompt,
+          ),
+      ).toHaveLength(1);
       expect(await reviewInputs(db, fixture.taskId)).toHaveLength(1);
     } finally {
       await destroyTestDatabase(pglite);
@@ -571,8 +588,7 @@ describe("regular review dream dormancy", () => {
         .set({ lastDreamCompletedAt: new Date() })
         .where(eq(agents.id, fixture.coordinator.id));
       const now = new Date(Date.now() + 20 * 60 * 1000);
-      const sendDream = vi.fn(() => Promise.resolve(undefined));
-      const deps = dreamDormancyDeps(() => now, sendDream);
+      const deps = dreamDormancyDeps(() => now);
       expect(await runDormancySweepForTask(db, fixture.taskId, deps)).toMatchObject({
         phase: "dreamed",
       });
@@ -605,8 +621,7 @@ describe("regular review dream dormancy", () => {
         createdAt: new Date(reviewedAt.getTime() + 1_000),
       });
       const now = new Date(Date.now() + 20 * 60 * 1000);
-      const sendDream = vi.fn(() => Promise.resolve(undefined));
-      const deps = dreamDormancyDeps(() => now, sendDream);
+      const deps = dreamDormancyDeps(() => now);
       expect(await runDormancySweepForTask(db, fixture.taskId, deps)).toMatchObject({
         phase: "dreamed",
       });
@@ -630,16 +645,14 @@ describe("regular review dream dormancy", () => {
           .update(agents)
           .set({ retryNotBefore: new Date(now.getTime() - 1), retryReason: "quota_exceeded" })
           .where(eq(agents.id, markedId));
-        const deps = dreamDormancyDeps(
-          () => now,
-          () => Promise.resolve(),
-        );
+        const deps = dreamDormancyDeps(() => now);
         await expect(reserveDormancyDream(db, f.taskId, deps)).resolves.toMatchObject({
           phase: "aborted",
           reason: "retry_pending",
         });
         const rows = await db.select().from(agents).where(eq(agents.taskId, f.taskId));
         expect(rows.map((row) => row.dreamingRequestedAt)).toEqual([null, null]);
+        expect(await pendingMemoryReviews(db, f.coordinator.id)).toEqual([]);
         expect(await reviewInputs(db, f.taskId)).toHaveLength(0);
         expect(
           await db
@@ -682,13 +695,11 @@ describe("regular review dream dormancy", () => {
           .set({ retryNotBefore: now, retryReason: "quota_exceeded" })
           .where(eq(agents.id, f.worker.id));
         if (operation === "dream") {
-          const deps = dreamDormancyDeps(
-            () => now,
-            () => Promise.resolve(),
-          );
+          const deps = dreamDormancyDeps(() => now);
           await expect(initiateDormancyDream(db, f.coordinator, snapshot, now, deps)).resolves.toBe(
             false,
           );
+          expect(await pendingMemoryReviews(db, f.coordinator.id)).toEqual([]);
           expect(await reviewInputs(db, f.taskId)).toHaveLength(0);
           return;
         }
@@ -776,6 +787,7 @@ describe("regular review dream dormancy", () => {
             lastLifecycleEventId: stopped.lastLifecycleEventId,
             turnIncarnationId: stopped.turnIncarnationId,
           });
+          expect(await pendingMemoryReviews(db, f.coordinator.id)).toEqual([]);
           expect(handoffs).toEqual([]);
           expect(childWakes).toEqual([]);
         } else {
@@ -799,15 +811,15 @@ describe("regular review dream dormancy", () => {
         .update(projects)
         .set({ memoryEnabled: false })
         .where(eq(projects.id, fixture.projectId));
-      const sendDream = vi.fn(() => Promise.resolve(undefined));
-      expect(
-        await runDormancySweepForTask(
-          db,
-          fixture.taskId,
-          dreamDormancyDeps(() => new Date(Date.now() + 20 * 60 * 1000), sendDream),
-        ),
-      ).toMatchObject({ phase: "parked" });
-      expect(sendDream).not.toHaveBeenCalled();
+      const outcome = await reserveDormancyDream(
+        db,
+        fixture.taskId,
+        dreamDormancyDeps(() => new Date(Date.now() + 20 * 60 * 1000)),
+      );
+      expect(await pendingMemoryReviews(db, fixture.coordinator.id)).toEqual([]);
+      expect(outcome).toMatchObject({ phase: "parked" });
+      expect(await reviewInputs(db, fixture.taskId)).toEqual([]);
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -1305,10 +1317,7 @@ describe("deferred solo Result round", () => {
       expect(drained?.quiescenceDueAt).toBeNull();
 
       const now = new Date(Date.now() + 20 * 60 * 1000);
-      const deps = dreamDormancyDeps(
-        () => now,
-        vi.fn(() => Promise.resolve(undefined)),
-      );
+      const deps = dreamDormancyDeps(() => now);
       await runDormancySweepForTask(db, fixture.taskId, deps);
       const [spent] = await db.select().from(agents).where(eq(agents.id, fixture.coordinator.id));
       expect(spent).toMatchObject({ dreamingRequestedAt: null, lastDreamCompletedAt: now });
@@ -1334,10 +1343,7 @@ describe("deferred solo Result round", () => {
         .set({ lastDreamCompletedAt: new Date() })
         .where(eq(agents.id, fixture.coordinator.id));
       const now = new Date(Date.now() + 20 * 60 * 1000);
-      const deps = dreamDormancyDeps(
-        () => now,
-        vi.fn(() => Promise.resolve(undefined)),
-      );
+      const deps = dreamDormancyDeps(() => now);
       expect(await runDormancySweepForTask(db, fixture.taskId, deps)).toMatchObject({
         phase: "aborted",
         reason: "validation_round_owed",

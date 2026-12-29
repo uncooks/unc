@@ -997,10 +997,7 @@ describe("idle-agent-dream-wake", () => {
       // would claim first (`stopped-worker-close-reopen.test.ts`). These specs drive the
       // wake that follows a dream decision.
       return runDormancySweepForTask(db, taskId, {
-        ...dreamDormancyDeps(
-          () => now,
-          () => Promise.resolve(),
-        ),
+        ...dreamDormancyDeps(() => now),
         nudgeBeforeRest: () => Promise.resolve(false),
       });
     }

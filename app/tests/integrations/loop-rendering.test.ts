@@ -1681,6 +1681,7 @@ describe("private routing evidence compatibility", () => {
     async ({ kind, oldKey, key }) => {
       const { decodeLoopHistory, encodeLoopHistory, sameLoopHistory } =
         await import("@/server/db/loop-history");
+      const { isJsonObject } = await import("@/lib/json-value");
       const opaque = {
         templateId: "provider-authored",
         templateRevisionId: "unrelated",
@@ -1693,7 +1694,6 @@ describe("private routing evidence compatibility", () => {
       expect(projected).toEqual(current);
       expect(JSON.stringify(original)).toBe(bytes);
       expect(JSON.stringify(encodeLoopHistory(projected))).toBe(bytes);
-      expect(JSON.stringify(encodeLoopHistory(structuredClone(projected), original))).toBe(bytes);
       expect(sameLoopHistory(original, current, kind)).toBe(true);
       expect(sameLoopHistory(current, original, kind)).toBe(true);
       expect(decodeLoopHistory({ ...original, [key]: "identity" }, kind)).toEqual(current);
@@ -1708,14 +1708,14 @@ describe("private routing evidence compatibility", () => {
         expect(() => decodeLoopHistory({ [key]: invalid }, kind)).toThrow(/invalid/);
         expect(() => decodeLoopHistory({ [oldKey]: invalid }, kind)).toThrow(/invalid/);
       }
-      expect(() => encodeLoopHistory({ ...current, [key]: "changed" }, original)).toThrow(
-        /mutated/,
-      );
+      if (!isJsonObject(projected)) throw new Error("Expected identity object");
+      projected[key] = "changed";
+      expect(() => encodeLoopHistory(projected)).toThrow(/mutated/);
     },
   );
 
   it("keeps original nested chooser witnesses across mutable progress updates", async () => {
-    const { decodeLoopHistory, encodeLoopHistory, sameLoopHistory } =
+    const { decodeLoopHistory, encodeLoopHistory, loopHistoryJsonb, sameLoopHistory } =
       await import("@/server/db/loop-history");
     const outcome = {
       kind: "new",
@@ -1744,12 +1744,34 @@ describe("private routing evidence compatibility", () => {
     expect(projected).toEqual(current);
     expect(sameLoopHistory(original, current, "decisionState")).toBe(true);
     expect(sameLoopHistory(current, original, "decisionState")).toBe(true);
-    const { jsonValueSchema } = await import("@/lib/json-value");
-    const changed = jsonValueSchema.parse({
-      ...(jsonValueSchema.parse(projected) as object),
-      drainedThrough: 2,
+    const { createTestDatabase, destroyTestDatabase } = await import("../helpers/db");
+    const { pgTable } = await import("drizzle-orm/pg-core");
+    const { sql } = await import("drizzle-orm");
+    const { isJsonObject } = await import("@/lib/json-value");
+    const history = pgTable("chooser_history_fixture", {
+      state: loopHistoryJsonb("decisionState")("state").notNull(),
     });
-    expect(encodeLoopHistory(changed, original)).toEqual({ ...original, drainedThrough: 2 });
+    const { db, pglite } = await createTestDatabase();
+    try {
+      await db.transaction(async (tx) => {
+        await tx.execute(
+          sql`CREATE TEMP TABLE chooser_history_fixture (state jsonb NOT NULL) ON COMMIT DROP`,
+        );
+        await tx.execute(
+          sql`INSERT INTO chooser_history_fixture (state) VALUES (${JSON.stringify(original)}::jsonb)`,
+        );
+        const [row] = await tx.select().from(history);
+        if (!row || !isJsonObject(row.state)) throw new Error("Expected persisted decision state");
+        expect(row.state).toEqual(current);
+        await tx.update(history).set({ state: { ...row.state, drainedThrough: 2 } });
+        const stored = await tx.execute<{ state: JsonValue }>(
+          sql`SELECT state FROM chooser_history_fixture`,
+        );
+        expect(stored.rows[0]?.state).toEqual({ ...original, drainedThrough: 2 });
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
     const candidates = [
       { ...outcome, projectId: "project", action: "create", enabled: true, priority: 1 },
     ];

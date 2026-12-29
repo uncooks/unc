@@ -636,12 +636,11 @@ function assertUserMayAnswer(t: { kind: string; targetType: string }): void {
 
 /**
  * Server-side entrypoint for a user answering a question todo (triggered by UI submit).
- * Accepts either internal ULID (`todoId`) or per-task seq (`todoSeq`).
+ * Resolves the per-task sequence or the validated browser action.
  */
 export async function answerQuestionAsUser(
   db: AppDb,
   opts: {
-    todoId?: string;
     projectId?: string;
     onCommittedCounterReset?: (agentId: number | null, outcome: CommandOutcome) => void;
     todoSeq?: number;
@@ -655,8 +654,6 @@ export async function answerQuestionAsUser(
     /** Test seam — Slack answers post through the injected client. */
     clientFactory?: SlackClientFactory;
     browserAction?: ValidatedBrowserQuestionAction;
-    /** Deterministic crash seam after the durable effect commits. */
-    afterSlackClaimBeforeDispatch?: () => void | Promise<void>;
     /** Browser answers route agent mentions like task chat. */
     mentionRoute?: TextMentionRoute;
     /** The access request version the browser rendered. See `answerQuestionCore`. */
@@ -667,9 +664,8 @@ export async function answerQuestionAsUser(
 ): Promise<{ ok: true; sourceUnavailable?: boolean }> {
   const todoId =
     opts.browserAction?.todoId ??
-    opts.todoId ??
     (opts.todoSeq != null ? await todoSeqToId(db, opts.taskId, opts.todoSeq) : null);
-  if (todoId == null) throw new McpToolError("todoId or todoSeq required");
+  if (todoId == null) throw new McpToolError("todoSeq required");
 
   const t = opts.browserAction?.advisoryQuestion ?? (await readQuestionWithGoal(db, todoId));
   if (!t) throw new McpToolError("todo not found");
@@ -700,9 +696,6 @@ export async function answerQuestionAsUser(
     ...(opts.browserAction ? { browserAction: opts.browserAction } : {}),
     ...(opts.userId != null ? { senderUserId: opts.userId } : {}),
     ...(opts.clientFactory ? { clientFactory: opts.clientFactory } : {}),
-    ...(opts.afterSlackClaimBeforeDispatch
-      ? { afterSlackClaimBeforeDispatch: opts.afterSlackClaimBeforeDispatch }
-      : {}),
     ...(opts.mentionRoute ? { mentionRoute: opts.mentionRoute } : {}),
     ...(opts.expectedDocumentAccessVersion !== undefined
       ? { expectedDocumentAccessVersion: opts.expectedDocumentAccessVersion }
@@ -722,7 +715,6 @@ export async function answerQuestionAsUser(
 export async function dismissQuestionAsUser(
   db: AppDb,
   opts: {
-    todoId?: string;
     todoSeq?: number;
     message: string;
     userWire: string;
@@ -735,9 +727,8 @@ export async function dismissQuestionAsUser(
 ): Promise<{ ok: true }> {
   const todoId =
     opts.browserAction?.todoId ??
-    opts.todoId ??
     (opts.todoSeq != null ? await todoSeqToId(db, opts.taskId, opts.todoSeq) : null);
-  if (todoId == null) throw new McpToolError("todoId or todoSeq required");
+  if (todoId == null) throw new McpToolError("todoSeq required");
 
   const t = await readQuestionWithGoal(db, todoId);
   if (t?.taskId !== opts.taskId) throw new McpToolError("todo not found");
@@ -1210,7 +1201,6 @@ export async function answerQuestionCore(
     /** Test seam — Slack answers post through the injected client. */
     clientFactory?: SlackClientFactory;
     browserAction?: ValidatedBrowserQuestionAction;
-    afterSlackClaimBeforeDispatch?: () => void | Promise<void>;
     /** The answer commit also publishes the user-question list. */
     publishUserQuestionChanged?: boolean;
     /** Browser answers route agent mentions like task chat. */

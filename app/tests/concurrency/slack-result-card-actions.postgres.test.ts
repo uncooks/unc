@@ -1431,7 +1431,6 @@ describePostgres("Web question answer and pending takeover race", () => {
       (guard) =>
         answerQuestionAsUser(second.db, {
           taskId: f.s.taskId,
-          todoId: f.todoId,
           userId: f.s.userId,
           userWire: "user_testuser",
           answers: ["Stale web replacement"],

@@ -626,11 +626,7 @@ export async function publishRuntimeUsage(
   await publishRuntimeUsageSignal(db, signal);
 }
 
-export async function publishForRuntime(
-  db: AppDb,
-  runtimeId: string,
-  authority?: SessionAuthority,
-): Promise<void> {
+export async function publishForRuntime(db: AppDb, runtimeId: string): Promise<void> {
   if (!hasAnyUserSubscribers()) return;
   try {
     const rows = await db
@@ -641,9 +637,7 @@ export async function publishForRuntime(
     const rt = rows[0];
     if (!rt) return;
 
-    await runAuthorityBoundEffect(db, authority, (tx) =>
-      publishSignalBound(db, tx, rt.accountId, { type: "runtimeChanged" }),
-    );
+    await publishUserSignal(db, rt.accountId, { type: "runtimeChanged" });
   } catch (err) {
     console.error("[user-signals] publishForRuntime failed:", err);
   }

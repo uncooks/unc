@@ -70,9 +70,6 @@ interface CloseTransitionOptions extends CloseTransitionIdentity {
   actionOwner?:
     | { ownerKind: "task"; ownerId: null }
     | { ownerKind: "validation" | "artifact" | "result_attempt"; ownerId: string };
-  /** Retention is the one terminal path that also permanently purges sessions/uploads. */
-  purgeSessions?: boolean;
-  deleteAllUploads?: boolean;
   reclaimWorktreesOnFailure?: boolean;
   eagerDevNotification?: boolean;
   acceptedResult?: ExternalResult;
@@ -331,8 +328,6 @@ async function closeTaskWithLifecycleAttempt(
         ownerMutations,
         effects,
         cleanup: {
-          ...(input.purgeSessions ? { purgeSessions: true } : {}),
-          ...(input.deleteAllUploads ? { deleteAllUploads: true } : {}),
           ...(input.reclaimWorktreesOnFailure ? { reclaimWorktreesOnFailure: true } : {}),
         },
         statusEvent: input.statusEvent,

@@ -292,7 +292,7 @@ describe("validator session retention", () => {
       await confirmRecycle(db, effect.id);
       runtimeMocks.sendRuntimeCommand.mockClear();
 
-      await resumeInterruptedAgents(db, runtimeId);
+      await resumeInterruptedAgents(db, { runtimeId });
 
       expect(runtimeMocks.sendRuntimeCommand).not.toHaveBeenCalled();
     } finally {
@@ -314,7 +314,7 @@ describe("validator session retention", () => {
         .where(eq(agents.id, worker.id));
       runtimeMocks.sendRuntimeCommand.mockClear();
 
-      await resumeInterruptedAgents(db, runtimeId);
+      await resumeInterruptedAgents(db, { runtimeId });
       await flushBackgroundWork();
 
       const spawn = runtimeMocks.sendRuntimeCommand.mock.calls
