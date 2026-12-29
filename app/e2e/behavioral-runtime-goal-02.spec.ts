@@ -355,7 +355,7 @@ test("GOAL-02: The goalie answers for the user and merges a child", async ({ pag
           ]);
           expect(prompt.promptText).toMatch(
             new RegExp(
-              `A goal child escalated a question\\. Read unc://\\S+/task/\\d+/${String(bag.questions.todos[0]?.id)} and use \`todos answer ${String(bag.questions.todos[0]?.id)} --file PATH\` to unblock it\\.\\nchild: unc://\\S+/task/\\d+ \\(`,
+              `A goal child escalated a question\\. Read unc://\\S+/task/\\d+/${String(bag.questions.todos[0]?.id)} and use \`todos answer ${String(bag.questions.todos[0]?.id)} --content TEXT\` to unblock it\\.\\nchild: unc://\\S+/task/\\d+ \\(`,
             ),
           );
           expect(bag.question).toContain("A goal child asks a question.");

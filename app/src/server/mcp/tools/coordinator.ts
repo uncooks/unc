@@ -1491,7 +1491,7 @@ export function registerCoordinatorTools(
       "fork_agent",
       {
         description:
-          "Fan an idle or eligible stopped worker into N parallel copies that resume its CLI session (reusing prompt cache). A stopped source is woken to capture its resumable session, even without source_assignment, and stays idle after capture. Each fork gets its own branch and assignment. Entries report spawned, waiting, or failed. Waiting commits the fork and assignment for automatic slot admission; its message explains capacity or a limit too small for the fork. Do not recreate waiting forks. Use `--source-file` or `--source-content` with `workers fork` to give the source a slice after the forks copy its session. A separate `todos assign` can race session capture.",
+          "Fan an idle or eligible stopped worker into N parallel copies that resume its CLI session (reusing prompt cache). A stopped source is woken to capture its resumable session, even without source_assignment, and stays idle after capture. Each fork gets its own branch and assignment. Entries report spawned, waiting, or failed. Waiting commits the fork and assignment for automatic slot admission; its message explains capacity or a limit too small for the fork. Do not recreate waiting forks. Use `--source-content TEXT` with `workers fork` to give the source a slice after the forks copy its session; use `--source-file PATH` for a body already in a file. A separate `todos assign` can race session capture.",
         inputSchema: {
           source_agent_id: z
             .string()

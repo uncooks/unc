@@ -699,7 +699,7 @@ export async function mcpAssign(
   const targetAgentId = target.id;
   if (targetAgentId === session.agentId) {
     throw new McpToolError(
-      "cannot assign to yourself; use `todos create --file PATH` to track your own work",
+      "cannot assign to yourself; use `todos create --content TEXT` to track your own work",
     );
   }
   await assertUnderCompactionCap(db, {
@@ -1660,7 +1660,9 @@ export async function mcpRaiseBlocker(
   input: { content: string },
 ): Promise<{ id: number; todoId: string; queued?: boolean }> {
   if (session.role === "coordinator") {
-    throw new McpToolError("coordinator cannot raise a blocker; use ask_user or `todos assign`");
+    throw new McpToolError(
+      "coordinator cannot raise a blocker; use ask_user or `todos assign AGENT --content TEXT`",
+    );
   }
   const coordinator = await getCoordinatorAgentForTask(db, session.taskId);
   if (!coordinator) {

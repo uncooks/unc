@@ -398,7 +398,7 @@ export const GOALS_GROUP: Group = {
       trigger:
         "a goal child enters review, or its question is mirrored into a goalie-owned question todo",
       notes: [
-        "The escalation notice names the goal-side question todo that mirrors the child's question and directs the goalie to `todos answer`. That todo carries `formatGoalChildQuestionNotice`; answering it propagates the recorded answer to the child.",
+        "The escalation notice names the goal-side question todo that mirrors the child's question and directs the goalie to `todos answer ID --content TEXT`, using the goal-side todo number. That todo carries `formatGoalChildQuestionNotice`; answering it propagates the recorded answer to the child.",
         "A Result review names only the exact attempt: its summary, items, branch, head and frozen evidence come from `read` on the attempt and its item refs. Eligible validator roles and recorded scope changes stay inline because no read returns them.",
       ],
       branches: [

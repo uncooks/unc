@@ -1367,7 +1367,7 @@ describe("behavioral case script steps", () => {
     const { baseUrl } = await startFake(root, mcp.url);
     await prompt(
       baseUrl,
-      `Context unc://recipient/task/99\n[assignment #7] from coordinator: Read ${ref} for the full content and resolution. (use \`todos finish 7 --file PATH\`)`,
+      `Context unc://recipient/task/99\n[assignment #7] from coordinator: Read ${ref} for the full content and resolution. (use \`todos finish 7 --content TEXT\`)`,
     );
     const [record] = await completedTurns(root);
     expect(record?.error).toBeNull();
@@ -1376,7 +1376,7 @@ describe("behavioral case script steps", () => {
   });
 
   it.each([
-    "[assignment #7] from coordinator: Short assignment. (use `todos finish 7 --file PATH`)",
+    "[assignment #7] from coordinator: Short assignment. (use `todos finish 7 --content TEXT`)",
     "Read unc://demo/task/42 for the full content and resolution.",
     "Read unc://demo/document/42-7 for the full content and resolution.",
     "Read unc://demo/task/42/7/8 for the full content and resolution.",

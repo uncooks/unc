@@ -270,10 +270,10 @@ test("TEAM-03 Two workers, a crash and a shutdown", async ({ page }, testInfo) =
           );
           lostSeq = lost.seq;
           expect((await observer.waitForPrompt("dev_2", new RegExp(OWN))).promptText).toContain(
-            `[assignment #${ownAssignment.seq}] from coordinator: ${OWN} (use \`todos finish ${ownAssignment.seq} --file PATH\`)`,
+            `[assignment #${ownAssignment.seq}] from coordinator: ${OWN} (use \`todos finish ${ownAssignment.seq} --content TEXT\`)`,
           );
           expect((await observer.waitForPrompt("dev_3", new RegExp(LOST))).promptText).toContain(
-            `[assignment #${lostSeq}] from coordinator: ${LOST} (use \`todos finish ${lostSeq} --file PATH\`)`,
+            `[assignment #${lostSeq}] from coordinator: ${LOST} (use \`todos finish ${lostSeq} --content TEXT\`)`,
           );
           expect(first.sessionId).toBeTruthy();
           expect(second.sessionId).toBeTruthy();
@@ -480,7 +480,7 @@ test("TEAM-03 Two workers, a crash and a shutdown", async ({ page }, testInfo) =
               (row) =>
                 row.method === "POST" &&
                 /\/prompt(?:_async)?$/.test(row.path) &&
-                /\[assignment #(\d+)\] from coordinator: [\s\S]* \(use `todos finish \1 --file PATH`\)/.test(
+                /\[assignment #(\d+)\] from coordinator: [\s\S]* \(use `todos finish \1 --content TEXT`\)/.test(
                   row.promptText ?? "",
                 ),
             ),
