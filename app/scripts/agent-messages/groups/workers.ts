@@ -167,7 +167,8 @@ export const WORKERS_GROUP: Group = {
       onBarrel: true,
       what: "Public copy for an unexpected control-plane failure.",
       senders: ["server/public-error.ts", "server/mcp/register-tools.ts", "server/tracing.ts"],
-      recipient: "the agent receiving a failed MCP call or a partial fork/add-worker result",
+      recipient:
+        "the agent receiving a failed MCP call or a partial result from `workers fork` or `workers add`",
       trigger:
         "an unexpected exception or an explicit server failure reaches a public error boundary",
       notes: [
@@ -192,8 +193,9 @@ export const WORKERS_GROUP: Group = {
       onBarrel: true,
       what: "An assignment is refused because the worker has reached the configured compaction cap for its model.",
       senders: ["server/engine/todo-create.ts"],
-      recipient: "the coordinator calling assign",
-      trigger: "assign targets a worker whose completed compactions meet or exceed its model cap",
+      recipient: "the coordinator running `workers assign`",
+      trigger:
+        "`workers assign` targets a worker whose completed compactions meet or exceed its model cap",
       branches: [],
       variants: [
         {
@@ -337,7 +339,7 @@ export const WORKERS_GROUP: Group = {
       symbol: "formatWorkerSpawnFailedLine",
       module: "worker-state.ts",
       onBarrel: true,
-      what: "A worker never started. The extra sentence is the one that matters: `add_worker` does not retry this, and reaching for it leaves the original assignment stranded.",
+      what: "A worker never started. Spawning a replacement with `workers add` does not retry the failed worker and leaves its assignment stranded.",
       senders: ["server/runtime/signals/agent-state.ts"],
       recipient: "the coordinator",
       trigger: "a worker fails to spawn",

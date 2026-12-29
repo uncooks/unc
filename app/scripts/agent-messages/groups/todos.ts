@@ -107,7 +107,7 @@ export const TODOS_GROUP: Group = {
       what: "A unit of work handed to another agent, with the tool that reports it finished.",
       senders: ["server/engine/plan.ts", "server/engine/todo-create.ts"],
       recipient: "the assigned agent",
-      trigger: "`assign` creates an assignment todo",
+      trigger: "`workers assign` creates an assignment todo",
       branches: [],
       variants: [
         {
@@ -129,7 +129,7 @@ export const TODOS_GROUP: Group = {
       what: "A question from one agent to another.",
       senders: ["server/engine/todo-create.ts"],
       recipient: "the asked agent",
-      trigger: "`ask_agent` creates a question todo",
+      trigger: "`workers ask` creates a question todo",
       branches: [],
       variants: [
         {
