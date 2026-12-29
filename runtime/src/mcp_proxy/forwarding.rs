@@ -60,8 +60,8 @@ pub(super) struct Request<'a> {
     pub body: Vec<u8>,
     pub call_id: Option<&'a str>,
     pub flush: Option<&'a RepositoryFlush>,
-    /// False for mutations without a receipt: a gateway can lose the reply
-    /// to a request the control plane has already executed.
+    /// False for workers mutations: a gateway can lose the reply after commit,
+    /// and a replay can be refused before the control plane checks its receipt.
     pub retry_gateway: bool,
 }
 
@@ -389,7 +389,8 @@ mod tests {
             (502, "normal", "get_task"),
             (503, "mem", "get_task"),
             (504, "doc", "get_task"),
-            (504, "workers", "assign"),
+            (504, "workers", "get_agent"),
+            (504, "workers", "list_agents"),
         ] {
             let (stub, _) = Stub::new(status, b"gateway unavailable".to_vec(), true);
             let seen = stub.seen.clone();

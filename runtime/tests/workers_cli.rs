@@ -38,6 +38,10 @@ struct Stub {
 
 impl Stub {
     async fn start(reply: Reply) -> Self {
+        Self::start_with_replies(reply, reply).await
+    }
+
+    async fn start_with_replies(first: Reply, subsequent: Reply) -> Self {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
         let app = Router::new().fallback(
@@ -45,7 +49,9 @@ impl Stub {
                 let seen = seen.clone();
                 async move {
                     let id = body["id"].clone();
-                    seen.lock().unwrap().push(Call { uri, headers, body });
+                    let mut calls = seen.lock().unwrap();
+                    let reply = if calls.is_empty() { first } else { subsequent };
+                    calls.push(Call { uri, headers, body });
                     response(reply, id)
                 }
             },
@@ -374,21 +380,41 @@ async fn unconfirmed_mutation_failure_is_unknown() {
 }
 
 #[tokio::test]
-async fn gateway_errors_do_not_replay_mutations_without_receipts() {
-    let stub = Stub::start(Reply::Http(StatusCode::GATEWAY_TIMEOUT)).await;
-    let proxy = stub.proxy().await;
-    let url = format!("http://127.0.0.1:{}", proxy.port);
-    for args in [
-        &["add", "dev", "--content", "one"][..],
-        &["fork", "dev", "--content", "one"],
-        &["stop", "dev"],
+async fn gateway_errors_leave_all_worker_mutation_outcomes_unknown_without_replay() {
+    for (args, check) in [
+        (
+            &["assign", "dev", "--content", "one"][..],
+            "Check `list_todos`",
+        ),
+        (
+            &["ask", "dev", "--content", "one"][..],
+            "Wait for the answer",
+        ),
+        (
+            &["add", "dev", "--content", "one"][..],
+            "Check `workers list`",
+        ),
+        (
+            &["fork", "dev", "--content", "one"][..],
+            "Check `workers list`",
+        ),
+        (&["stop", "dev"][..], "Check `workers list`"),
     ] {
+        // The gateway can lose a committed reply. On replay, the pause gate
+        // can refuse the request before the control plane checks its receipt.
+        let stub = Stub::start_with_replies(
+            Reply::Http(StatusCode::GATEWAY_TIMEOUT),
+            Reply::ToolError("error: task is paused", true),
+        )
+        .await;
+        let proxy = stub.proxy().await;
+        let url = format!("http://127.0.0.1:{}", proxy.port);
         let output = run(&url, proxy.agent_token(), args, None).await;
         let message = stderr(&output);
-        assert!(message.contains("504"), "{message}");
-        assert!(message.contains("Outcome unknown"), "{message}");
-        assert!(message.contains("Check `workers list`"), "{message}");
+        assert!(message.contains("504"), "{args:?}: {message}");
+        assert!(message.contains("Outcome unknown"), "{args:?}: {message}");
+        assert!(message.contains(check), "{args:?}: {message}");
+        assert_eq!(stub.calls.lock().unwrap().len(), 1, "{args:?}");
+        proxy.shutdown().await;
     }
-    assert_eq!(stub.calls.lock().unwrap().len(), 3);
-    proxy.shutdown().await;
 }
