@@ -98,6 +98,7 @@ import { readAccessOps } from "@/server/integrations/provider-sync-storage";
 import {
   CanvasPullBusyError,
   mutateEditableSlackCanvas,
+  reconcileEditableSlackCanvasReceipt,
 } from "@/server/integrations/slack/canvas-mutation-service";
 import { slackCanvasMutationChange } from "@/server/integrations/slack/canvas-provider-adapter";
 import {
@@ -1461,33 +1462,99 @@ describePostgres("editable Slack Canvas round-trip races", () => {
     180_000,
   );
 
-  it("an action-step read keeps the strict binding-creation credential fence after rotation", async () => {
-    const row = await seedEditableCanvas();
-    await rotateReadCredential(row);
-    const readDocument = vi.fn();
-    await expect(
-      pullEditableSlackCanvas(
-        first.db,
-        {
-          projectId: row.document.projectId,
-          documentId: row.document.id,
-          force: true,
-          actor: { kind: "system" },
-          providerActionStepClaim: {
-            projectId: row.document.projectId,
-            stepId: ulid(),
-            receiptId: ulid(),
-            dispatchToken: ulid(),
-          },
-        },
-        { readDocument },
-      ),
-    ).resolves.toEqual({ kind: "not_provider_backed" });
-    expect(readDocument).not.toHaveBeenCalled();
+  const canvasCredentialClocks = [
+    "project binding revision",
+    "installation lifecycle revision",
+  ] as const;
+
+  async function advanceCanvasCredentialClock(
+    row: Awaited<ReturnType<typeof seedEditableCanvas>>,
+    clock: (typeof canvasCredentialClocks)[number],
+  ) {
+    if (clock === "project binding revision") {
+      await second.query(
+        "UPDATE project_integrations SET binding_revision = binding_revision + 1 WHERE id = $1",
+        [row.integration.binding.id],
+      );
+    } else {
+      await second.query(
+        "UPDATE account_integrations SET lifecycle_revision = lifecycle_revision + 1 WHERE id = $1",
+        [row.integration.integration.id],
+      );
+    }
+  }
+
+  async function expectCanvasDocumentUnchanged(
+    row: Awaited<ReturnType<typeof seedEditableCanvas>>,
+  ) {
     expect(
-      (await first.db.select().from(documents).where(eq(documents.id, row.document.id)))[0]?.body,
-    ).toBe(row.document.body);
-  });
+      (await first.db.select().from(documents).where(eq(documents.id, row.document.id)))[0],
+    ).toMatchObject({
+      body: row.document.body,
+      version: row.document.version,
+      currentRevisionId: row.document.currentRevisionId,
+    });
+  }
+
+  it.each(canvasCredentialClocks)(
+    "an action-step read refuses a stale Canvas when only the %s advances",
+    async (clock) => {
+      const row = await seedEditableCanvas();
+      await advanceCanvasCredentialClock(row, clock);
+      const readDocument = vi.fn();
+      await expect(
+        pullEditableSlackCanvas(
+          first.db,
+          {
+            projectId: row.document.projectId,
+            documentId: row.document.id,
+            force: true,
+            actor: { kind: "system" },
+            providerActionStepClaim: {
+              projectId: row.document.projectId,
+              stepId: ulid(),
+              receiptId: ulid(),
+              dispatchToken: ulid(),
+            },
+          },
+          { readDocument },
+        ),
+      ).resolves.toEqual({ kind: "not_provider_backed" });
+      expect(readDocument).not.toHaveBeenCalled();
+      await expectCanvasDocumentUnchanged(row);
+    },
+  );
+
+  it.each(canvasCredentialClocks)(
+    "the Canvas mutation loader refuses a stale binding when only the %s advances",
+    async (clock) => {
+      const row = await seedEditableCanvas();
+      await advanceCanvasCredentialClock(row, clock);
+      const read = unchangedRead(row);
+      const readDocument = vi.fn((input: Parameters<typeof read>[0]) =>
+        Promise.resolve(read(input)),
+      );
+      // The unclaimed read can refresh using the current credential. The
+      // mutation loader must independently reject the older binding fence.
+      await expect(
+        reconcileEditableSlackCanvasReceipt(
+          first.db,
+          {
+            projectId: row.document.projectId,
+            documentId: row.document.id,
+            baseRevisionId: row.document.currentRevisionId,
+            baseObservationId: row.observation.id,
+            commandId: ulid(),
+            proposed: { title: row.document.title, body: row.document.body },
+            actor: { kind: "user", userId: row.scaffold.userId },
+          },
+          { readDocument },
+        ),
+      ).rejects.toThrow("provider_document_unavailable");
+      expect(readDocument).toHaveBeenCalledTimes(1);
+      await expectCanvasDocumentUnchanged(row);
+    },
+  );
 
   it("coalesces simultaneous and repeated unchanged pulls without revision churn", async () => {
     const row = await seedEditableCanvas();
