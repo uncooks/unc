@@ -20,7 +20,3 @@ export const dbNow = (): SQL => sql`date_trunc('milliseconds', now())`;
 /** The database clock advanced by `interval`, at the same precision. */
 export const dbNowPlus = (interval: SQL): SQL =>
   sql`date_trunc('milliseconds', now() + ${interval})`;
-
-/** The database clock set back by `interval`, at the same precision. */
-export const dbNowMinus = (interval: SQL): SQL =>
-  sql`date_trunc('milliseconds', now() - ${interval})`;

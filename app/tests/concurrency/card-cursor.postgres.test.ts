@@ -4,10 +4,10 @@ import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
 import {
   bindCardCursor,
   registerTaskCardDelete,
-  registerCardFloor,
   registerTaskCardUpsert,
   type CursorRef,
 } from "@/server/task-state/card-cursor";
+import { registerCardFloor } from "@/server/task-state/card-cursor-intents";
 import type { Tx } from "@/server/task-state/tx";
 import { must } from "../helpers/assert";
 import {

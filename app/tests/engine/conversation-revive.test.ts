@@ -20,7 +20,7 @@ import {
   tasks,
 } from "@/server/db/schema";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
-import { dbNow, dbNowMinus, dbNowPlus } from "@/server/db/sql-clock";
+import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
@@ -381,7 +381,7 @@ describe("conversational revive repair", () => {
       if (!coordinator.runtimeId) throw new Error("runtime missing");
       await db
         .update(runtimes)
-        .set({ accountId: s.accountId, connectedAt: dbNowMinus(sql`interval '25 hours'`) })
+        .set({ accountId: s.accountId, connectedAt: dbNowPlus(sql`interval '-25 hours'`) })
         .where(eq(runtimes.id, coordinator.runtimeId));
       await connectTestRuntime(db, coordinator.runtimeId);
       reviewMocks.reopenConversationalTaskForAgent.mockRejectedValue(
@@ -400,7 +400,7 @@ describe("conversational revive repair", () => {
         .update(taskEffects)
         .set({
           retryAttempts: 10,
-          retryFirstFailedAt: dbNowMinus(sql`interval '24 hours'`),
+          retryFirstFailedAt: dbNowPlus(sql`interval '-24 hours'`),
           retryNotBefore: null,
           availableAt: new Date(),
         })

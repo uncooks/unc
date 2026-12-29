@@ -141,13 +141,6 @@ export function readOwnDataRecord(
   return record;
 }
 
-export function assertSafeControlFunction(value: RuntimeInputValue, path: string): void {
-  rejectProxy(value, path);
-  if (typeof value !== "function") {
-    throw new TaskStateInputSafetyError(`${path} must be a function`);
-  }
-}
-
 interface AuditState {
   values: number;
   bytes: number;

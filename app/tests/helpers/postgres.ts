@@ -1,5 +1,9 @@
-import { AGENT_EXECUTION_STATUS_SQL } from "@/server/db/agent-execution-status";
-import { TASK_EFFECT_KIND_STATE_STATISTICS_SQL } from "@/server/db/task-effect-statistics";
+import {
+  AGENT_EXECUTION_STATUS_SQL,
+  TASK_EFFECT_KIND_STATE_STATISTICS_SQL,
+  LOOP_SEED_INVALIDATION_SQL,
+  TEXT_SEARCH_BOOTSTRAP_SQL,
+} from "./db-bootstrap-sql";
 import {
   PostgresAdminQueue,
   trackOwnedPostgresPool,
@@ -41,8 +45,6 @@ import type { Tx } from "@/server/task-state/tx";
 import { must } from "./assert";
 import * as schemaModule from "@/server/db/schema";
 import { appRelations } from "@/server/db/schema";
-import { LOOP_SEED_INVALIDATION_SQL } from "@/server/db/loop-seed-invalidation";
-import { TEXT_SEARCH_BOOTSTRAP_SQL } from "@/server/db/text-search";
 import type { AppDb } from "@/server/db/client";
 
 /**

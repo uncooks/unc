@@ -13,7 +13,6 @@ import {
   closeSupersededUserQuestions,
   runBrowserQuestionAction,
 } from "@/server/engine/todos";
-import { approveExactPlanOwner } from "@/server/task-state/plan-approval-owners";
 import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { applyTaskOwnerMutations } from "@/server/task-state/owner-mutations";
 import type { SessionAuthority } from "@/server/runtime/session-authority";
@@ -244,7 +243,7 @@ describe("resolve-writer matrix", () => {
     "owner-mutations approve",
     "owner-mutations reject",
     "owner-mutations supersede",
-    "approveExactPlanOwner",
+    "owner-mutations exact approve",
   ] as const)("%s resolves its plan card", async (writer) => {
     const { f, plan } = await pendingPlan();
     const card = await raiseTestNotification(db, f, {
@@ -256,13 +255,15 @@ describe("resolve-writer matrix", () => {
         (await tx.select().from(tasks).where(eq(tasks.id, f.taskId)).for("update"))[0],
         "task",
       );
-      if (writer === "approveExactPlanOwner")
-        await approveExactPlanOwner(tx, {
-          taskId: f.taskId,
-          planId: plan.id,
-          expectedUpdatedAt: plan.updatedAt,
-          updatedAt: new Date(),
-        });
+      if (writer === "owner-mutations exact approve")
+        await applyTaskOwnerMutations(tx, task, [
+          {
+            ownerKind: "plan",
+            ownerId: plan.id,
+            expected: { approvalStatus: "pending", updatedAt: plan.updatedAt },
+            changes: { approvalStatus: "approved", updatedAt: new Date() },
+          },
+        ]);
       else
         await applyTaskOwnerMutations(tx, task, [
           {
@@ -305,13 +306,21 @@ describe("resolve-writer matrix", () => {
     });
     const attempt = (rollback: boolean) =>
       notifications.withNotificationPublicationTransaction(db, async (tx) => {
-        await tx.select().from(tasks).where(eq(tasks.id, f.taskId)).for("update");
-        await approveExactPlanOwner(tx, {
-          taskId: f.taskId,
-          planId: plan.id,
-          expectedUpdatedAt: rollback ? plan.updatedAt : new Date(0),
-          updatedAt: new Date(),
-        });
+        const task = must(
+          (await tx.select().from(tasks).where(eq(tasks.id, f.taskId)).for("update"))[0],
+          "task",
+        );
+        await applyTaskOwnerMutations(tx, task, [
+          {
+            ownerKind: "plan",
+            ownerId: plan.id,
+            expected: {
+              approvalStatus: "pending",
+              updatedAt: rollback ? plan.updatedAt : new Date(0),
+            },
+            changes: { approvalStatus: "approved", updatedAt: new Date() },
+          },
+        ]);
         if (rollback) throw new Error("resolve rollback");
       });
     await expect(attempt(false)).rejects.toThrow("changed");

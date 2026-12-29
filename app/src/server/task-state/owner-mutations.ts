@@ -56,12 +56,9 @@ import {
   type TaskEntityDependencySource,
 } from "@/server/task-state/entity-dependencies";
 import {
-  assertExactJsonBytes,
-  cloneInertInput,
   MAX_OWNER_MUTATIONS,
   type InertInputRecord,
   type InertInputValue,
-  type RuntimeInputValue,
 } from "@/server/task-state/inert-input";
 export { TaskOwnerMutationConflictError } from "./owner-mutation-conflict-error";
 
@@ -805,13 +802,6 @@ export function decodeTaskOwnerMutationsFromInert(
     throw new TypeError(`ownerMutations must contain at most ${String(MAX_OWNER_MUTATIONS)} items`);
   }
   return deepFreeze(taskOwnerMutationsSchema.parse(value));
-}
-
-export function decodeTaskOwnerMutations(value: RuntimeInputValue): readonly TaskOwnerMutation[] {
-  const inert = cloneInertInput(value, "ownerMutations");
-  const decoded = decodeTaskOwnerMutationsFromInert(inert);
-  assertExactJsonBytes(decoded, "ownerMutations");
-  return decoded;
 }
 
 const TASK_MUTATION_DATE_KEYS = [

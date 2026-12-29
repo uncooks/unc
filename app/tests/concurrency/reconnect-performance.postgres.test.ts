@@ -10,7 +10,6 @@ import {
   activeAgentsLiveOwnersQuery,
   activeAgentsUnconfirmedProcessOwnersQuery,
 } from "@/server/task-state/seams/runtime-reconciliation";
-import { currentCoordinatorOwnerQuery } from "@/server/task-state/owners";
 import {
   createPostgresTestEnv,
   describePostgres,
@@ -24,7 +23,6 @@ import {
 } from "../helpers/postgres-task-state";
 import {
   expectBoundedScans,
-  nodes,
   planRoot,
   type ExplainRow,
   type PlanNode,
@@ -33,7 +31,7 @@ import {
 const HISTORY_SIZE = 100_000;
 const NOW = new Date("2026-08-17T12:00:00.000Z");
 
-describePostgres("bounded reconnect and coordinator-owner plans", () => {
+describePostgres("bounded reconnect plans", () => {
   let env: PostgresTestEnv;
   let seeder: PostgresSession;
   let fixture: ProjectFixture;
@@ -106,7 +104,7 @@ describePostgres("bounded reconnect and coordinator-owner plans", () => {
     await insertAgent(executeTaskId, "quota", {
       retryNotBefore: new Date("2026-08-18T00:00:00.000Z"),
     });
-    const coordinator = await insertAgent(executeTaskId, "coordinator", { sessionId: null });
+    await insertAgent(executeTaskId, "coordinator", { sessionId: null });
     const live = await insertAgent(executeTaskId, "live", {
       state: "working",
       sessionId: null,
@@ -228,7 +226,6 @@ describePostgres("bounded reconnect and coordinator-owner plans", () => {
         cleanup: await explain(activeAgentsForkCleanupOwnersQuery(tx, runtimeId)),
         invalidated: await explain(activeAgentsInvalidatedOwnersQuery(tx, runtimeId)),
         disconnectedRetry: await explain(activeAgentsDisconnectedRetryOwnersQuery(tx, runtimeId)),
-        coordinator: await explain(currentCoordinatorOwnerQuery(tx, executeTaskId)),
       };
     });
 
@@ -239,15 +236,6 @@ describePostgres("bounded reconnect and coordinator-owner plans", () => {
     expect(JSON.stringify(plans.invalidated)).toContain("agents_runtime_execution_invalidated_idx");
     // Foreign retry owners must not enter the walk through a global retry index.
     expect(JSON.stringify(plans.disconnectedRetry)).toContain("agents_runtime_retry_armed_idx");
-    expect(nodes(plans.coordinator)).toContainEqual(
-      expect.objectContaining({
-        "Relation Name": "agents",
-        "Index Name": expect.stringMatching(
-          /^agents_(?:runtime_coordinator_idx|task_wire_name_unique)$/,
-        ) as string,
-        "Index Cond": expect.stringMatching(/\btask_id\s*=/) as string,
-      }),
-    );
     for (const plan of Object.values(plans)) {
       // Ten exceptional fixture agents share the runtime with 100k stopped rows.
       expectBoundedScans(plan, ["agents"], 10);
@@ -268,8 +256,5 @@ describePostgres("bounded reconnect and coordinator-owner plans", () => {
     expect(
       (await activeAgentsDisconnectedRetryOwnersQuery(seeder.db, runtimeId)).map((row) => row.id),
     ).toEqual([disconnected.id]);
-    expect((await currentCoordinatorOwnerQuery(seeder.db, executeTaskId))[0]?.id).toBe(
-      coordinator.id,
-    );
   }, 180_000);
 });
