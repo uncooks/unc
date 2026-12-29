@@ -3,8 +3,6 @@ import {
   activeDocumentTaskAttachmentSql,
   activeObservationAttachmentSql,
   documentAttachmentPinsSql,
-  type DocumentTaskAttachmentRow,
-  asDocumentTaskAttachment,
 } from "@/server/db/task-attachment-rows";
 import { mcpTaskVisibleSql } from "@/lib/manager-task-mcp-visibility";
 import { hasManagerAuthority } from "@/lib/manager-authority";
@@ -17,9 +15,7 @@ import {
   resolveAuthorizedGoalDocumentHeadReadTarget,
   advanceAttachmentForDirectWriteInTransaction,
   advanceDocumentAttachment,
-  grantDocumentAttachmentAsHuman,
   resolveAuthorizedDocumentReadTarget,
-  revokeDocumentAttachmentAsHuman,
 } from "@/server/engine/document-attachments";
 import {
   resolveEffectiveDocumentAttachment,
@@ -35,20 +31,11 @@ import { composeTaskTitleSnapshotForAgent } from "@/server/integrations/routing/
  *
  * WHY THE GATES LOOK LIKE THIS. Several agents edit one spec across a
  * conversation that may span days and survive a dormancy park, so "read, then
- * write what I computed" is the normal traffic, not a race to be ignored. Two
- * guards cover it, and each writes nothing when it refuses:
- *   * `update_document` carries the document version it was computed against
- *     and lands only on exactly that version — a whole-body replace over newer
- *     content would silently drop somebody's edit;
- *   * `patch_document` carries the literal text it replaces, which must occur
- *     exactly once in the current body — the content is the guard, so two
- *     agents editing different paragraphs never block each other, and a stale
- *     quote that no longer matches surfaces as `not found` instead of landing.
- *
- * Serialization is `SELECT … FOR UPDATE` on the document row: concurrent writers
- * queue, and the loser observes the bumped version or the changed text. The
- * gates do not depend on the lock for correctness; the lock only removes the
- * read-modify-write window.
+ * write what I computed" is the normal traffic, not a race to be ignored.
+ * `update_document` applies only at the version the caller supplied: a
+ * whole-body replacement over newer content would silently drop another edit.
+ * `SELECT … FOR UPDATE` on the document row serializes the version check and
+ * the write.
  *
  * A document bound to a live Slack Canvas is written through the Canvas
  * mutation service instead: the proposal is merged three-way against what
@@ -77,11 +64,9 @@ import {
   parseUncRef,
 } from "@/lib/unc-ref";
 import {
-  applyLiteralPatch,
   CANVAS_DOCUMENT_KIND_NAME,
   DOCUMENT_LIMITS,
   GENERAL_DOCUMENT_KIND_NAME,
-  literalPatchRefusalMessage,
   normalizeDocumentBody,
   documentBodyHasAttachments,
 } from "@/lib/document-markdown";
@@ -487,29 +472,6 @@ function documentKeysHeld(held: HeldDocumentKeys, doc: DocumentKeyRefs): boolean
   );
 }
 
-/**
- * A task-placement document is writable by its live source task. Library
- * documents and cross-task edits require an exact attachment with edit access.
- */
-async function loadTaskAttachment(
-  db: AppDb | Tx,
-  documentId: string,
-  taskId: string,
-): Promise<DocumentTaskAttachmentRow | null> {
-  const [row] = await db
-    .select()
-    .from(taskAttachments)
-    .where(
-      and(
-        eq(taskAttachments.documentId, documentId),
-        eq(taskAttachments.taskId, taskId),
-        activeDocumentTaskAttachmentSql(taskAttachments),
-      ),
-    )
-    .limit(1);
-  return row ? asDocumentTaskAttachment(row) : null;
-}
-
 async function loadLiveBinding(
   db: AppDb | Tx,
   documentId: string,
@@ -739,19 +701,6 @@ async function resolveDocumentWriteTargetRow(
     throw new McpToolError("document update target changed; read it again and retry");
   }
   return resolveDocumentById(db, target.documentProjectId, target.documentId, options);
-}
-
-export function parseDocumentResultRef(
-  value: string,
-): { projectSlug: string; documentSequence: number; version: number } | null {
-  const ref = parseUncRef(value);
-  return ref?.kind === "documentRevision"
-    ? {
-        projectSlug: ref.projectSlug,
-        documentSequence: ref.documentSequence,
-        version: ref.revision,
-      }
-    : null;
 }
 
 async function loadCurrentRevision(db: AppDb | Tx, doc: LiveDocumentRow): Promise<RevisionRow> {
@@ -1822,7 +1771,7 @@ async function emitDocumentUpdated(
     kind: string;
     version: number;
   },
-  opts: { action: "created" | "updated" | "patched" },
+  opts: { action: "created" | "updated" },
 ): Promise<void> {
   const updateEvent: Parameters<typeof appendTaskEvent>[1] = {
     taskId: session.taskId,
@@ -2112,57 +2061,6 @@ export async function mcpCreateNativeDocument(
     if (committed) return committed;
     throw error;
   }
-}
-
-/* ————————————————————————————————————————————————————————————————————————— */
-/*  read                                                                     */
-/* ————————————————————————————————————————————————————————————————————————— */
-
-export async function mcpGetDocument(
-  db: AppDb,
-  session: ResolvedMcpSession,
-  input: { document_id: string },
-): Promise<DocumentView> {
-  const doc = await resolveDocument(db, session, input.document_id);
-  return toView(db, doc, {
-    actingTaskId: session.taskId,
-    projectSlug: session.projectSlug,
-  });
-}
-
-export async function mcpGetExactDocumentRevision(
-  db: AppDb,
-  session: ResolvedMcpSession,
-  input: { document_id: string; revision_id: string },
-): Promise<ExactDocumentRevisionView> {
-  const document = await resolveDocument(db, session, input.document_id);
-  const revisionRef = parseUncRef(input.revision_id);
-  if (
-    revisionRef?.kind !== "documentRevision" ||
-    revisionRef.projectSlug !== session.projectSlug ||
-    revisionRef.documentSequence !== document.seq
-  ) {
-    throw new McpToolError("invalid document revision ref");
-  }
-  const [revision] = await db
-    .select({ id: documentRevisions.id })
-    .from(documentRevisions)
-    .where(
-      and(
-        eq(documentRevisions.projectId, session.projectId),
-        eq(documentRevisions.documentId, document.id),
-        eq(documentRevisions.version, revisionRef.revision),
-      ),
-    )
-    .limit(1);
-  if (!revision) throw new McpToolError("document revision not found");
-  return getExactDocumentRevision(db, {
-    projectId: session.projectId,
-    projectSlug: session.projectSlug,
-    documentWire: input.document_id,
-    revisionId: revision.id,
-    actingTaskId: session.taskId,
-  });
 }
 
 export interface ResolvedMcpDocumentRead {
@@ -2504,8 +2402,6 @@ export function providerActorFromSession(
 async function writeThroughCanvas(
   db: AppDb,
   session: ResolvedMcpSession,
-  tool: "patch_document" | "update_document",
-  action: "patched" | "updated",
   doc: LiveDocumentRow,
   input: {
     projectId: string;
@@ -2525,7 +2421,7 @@ async function writeThroughCanvas(
     documentId: doc.id,
     baseRevisionId: input.baseRevisionId,
     baseObservationId: input.baseObservationId,
-    commandId: input.mutationOutcome?.command.commandId ?? `mcp:${tool}:${ulid()}`,
+    commandId: input.mutationOutcome?.command.commandId ?? `mcp:update_document:${ulid()}`,
     ...(input.mutationOutcome
       ? { documentMutationRequestHash: input.mutationOutcome.requestHash }
       : {}),
@@ -2552,7 +2448,7 @@ async function writeThroughCanvas(
     formatDocumentRevisionRef(input.projectSlug, doc.seq, outcome.version),
   );
   const saved = await resolveDocumentById(db, input.projectId, doc.id);
-  await emitDocumentUpdated(db, session, saved, { action });
+  await emitDocumentUpdated(db, session, saved, { action: "updated" });
   return toView(db, saved, {
     actingTaskId: session.taskId,
     projectSlug: input.projectSlug,
@@ -2670,7 +2566,7 @@ export async function mcpUpdateDocument(
           `The supplied exact revision for ${formatDocumentRef(documentProjectSlug, observed.seq)} has no Slack observation. Read the document again, then retry update_document with the returned exact revision ref.`,
         );
       }
-      return writeThroughCanvas(db, session, "update_document", "updated", observed, {
+      return writeThroughCanvas(db, session, observed, {
         projectId: documentProjectId,
         projectSlug: documentProjectSlug,
         baseRevisionId: base.id,
@@ -2727,7 +2623,7 @@ export async function mcpUpdateDocument(
         `Document ${String(current.seq)} has no Slack observation for its current revision — read it through read({ref}), which refreshes the canvas, and retry`,
       );
     }
-    return writeThroughCanvas(db, session, "update_document", "updated", current, {
+    return writeThroughCanvas(db, session, current, {
       projectId: documentProjectId,
       projectSlug: documentProjectSlug,
       baseRevisionId: current.currentRevisionId,
@@ -3495,29 +3391,6 @@ export async function promoteDocumentAsHuman(
   return toView(db, result);
 }
 
-export async function attachDocumentAsHuman(
-  db: AppDb,
-  human: HumanDocumentActor,
-  input: {
-    documentId: string;
-    taskId: string;
-    revisionId: string;
-    role: TaskDocumentAttachmentRole;
-    agentAccess: TaskDocumentAgentAccess;
-  },
-): Promise<DocumentTaskAttachmentRow> {
-  return (await grantDocumentAttachmentAsHuman(db, human, input)).attachment;
-}
-
-export async function detachDocumentAsHuman(
-  db: AppDb,
-  human: HumanDocumentActor,
-  input: { documentId: string; taskId: string },
-): Promise<{ detached: true }> {
-  await revokeDocumentAttachmentAsHuman(db, human, input);
-  return { detached: true };
-}
-
 export async function listDocumentRevisions(
   db: AppDb,
   projectId: string,
@@ -3629,67 +3502,6 @@ export async function getExactDocumentRevision(
     createdAt: row.revision.createdAt,
     resultRef: formatDocumentRevisionRef(row.projectSlug, row.document.seq, row.revision.version),
   };
-}
-
-export async function resolveDocumentRevisionForResult(
-  db: AppDb,
-  input: { projectId: string; taskId: string; resultRef: string },
-): Promise<ExactDocumentRevisionView> {
-  const parsed = parseDocumentResultRef(input.resultRef);
-  if (!parsed) throw new McpToolError("invalid document result_ref");
-  const [resolved] = await db
-    .select({ document: documents, revisionId: documentRevisions.id })
-    .from(documents)
-    .innerJoin(projects, eq(projects.id, documents.projectId))
-    .innerJoin(
-      documentRevisions,
-      and(
-        eq(documentRevisions.projectId, documents.projectId),
-        eq(documentRevisions.documentId, documents.id),
-      ),
-    )
-    .where(
-      and(
-        eq(documents.projectId, input.projectId),
-        eq(projects.slug, parsed.projectSlug),
-        eq(documents.seq, parsed.documentSequence),
-        eq(documents.state, "live"),
-        eq(documentRevisions.version, parsed.version),
-      ),
-    )
-    .limit(1);
-  if (!resolved) throw new McpToolError("document revision not found");
-  const doc = resolved.document;
-  const exact = await getExactDocumentRevision(db, {
-    projectId: input.projectId,
-    projectSlug: parsed.projectSlug,
-    documentWire: formatDocumentRef(parsed.projectSlug, doc.seq),
-    revisionId: resolved.revisionId,
-  });
-  const attachment = await loadTaskAttachment(db, doc.id, input.taskId);
-  const sourceAuthority = doc.placement === "task" && doc.sourceTaskId === input.taskId;
-  const attachmentAuthority = attachment?.consumedRevisionId === exact.revisionId;
-  if (!sourceAuthority && !attachmentAuthority) {
-    throw new McpToolError("document revision is not attached to this task for Result use");
-  }
-  const binding = await loadLiveBinding(db, doc.id);
-  if (binding !== null) {
-    const [observation] = await db
-      .select()
-      .from(documentObservations)
-      .where(
-        and(
-          eq(documentObservations.id, binding.currentObservationId ?? ""),
-          eq(documentObservations.documentRevisionId, exact.revisionId),
-          eq(documentObservations.availability, "available"),
-        ),
-      )
-      .limit(1);
-    if (!observation?.verifiedCurrentAt) {
-      throw new McpToolError("provider-backed document revision is not verified current");
-    }
-  }
-  return exact;
 }
 
 export interface ConfirmProviderDocumentObservationInput {
@@ -4002,134 +3814,6 @@ export async function confirmProviderDocumentObservation(
     document: await toView(db, result.doc),
     observationId: result.observationId,
   };
-}
-
-/* ————————————————————————————————————————————————————————————————————————— */
-/*  patch (literal replace, content-gated)                                   */
-/* ————————————————————————————————————————————————————————————————————————— */
-
-export interface PatchDocumentInput {
-  document_id: string;
-  old_string: string;
-  new_string: string;
-  rationale: string;
-}
-
-/**
- * Replace exactly one literal occurrence of `old_string`. There is no version
- * input: the text is the guard. Against a native document the match runs on
- * the locked row; against a Canvas it runs on the body a forced pull just
- * brought back from Slack, and that revision is the merge base.
- */
-export async function mcpPatchDocument(
-  db: AppDb,
-  session: ResolvedMcpSession,
-  input: PatchDocumentInput,
-): Promise<DocumentView> {
-  const rationale = assertRationale(input.rationale);
-  const actor = actorFromSession(session);
-  if (input.old_string === "") throw new McpToolError("old_string must not be empty");
-
-  const observed = await resolveDocument(db, session, input.document_id);
-  const binding = await loadLiveBinding(db, observed.id);
-  if (binding !== null) {
-    await assertProviderDocumentCapabilities(db, binding, [
-      "document_read",
-      "document_reconcile",
-      "document_mutate",
-    ]);
-    await assertWritable(db, observed, session);
-    const wire = formatDocumentRef(session.projectSlug, observed.seq);
-
-    const pulled = await pullEditableSlackCanvasOutlastingLease(db, {
-      projectId: session.projectId,
-      documentId: observed.id,
-      actor: providerActorFromSession(session),
-    });
-    if (pulled.kind === "busy") {
-      throw new McpToolError(
-        `${wire} is being refreshed from Slack by another writer — retry in a moment. Nothing was written.`,
-      );
-    }
-    if (pulled.kind === "not_provider_backed") {
-      throw new McpToolError(
-        `${wire} lost its Slack binding while being read — re-read it through read({ref}) and retry. Nothing was written.`,
-      );
-    }
-    const [latest] = await db
-      .select({ title: documentRevisions.title, body: documentRevisions.canonicalMarkdown })
-      .from(documentRevisions)
-      .where(
-        and(
-          eq(documentRevisions.documentId, observed.id),
-          eq(documentRevisions.id, pulled.documentRevisionId),
-        ),
-      )
-      .limit(1);
-    if (!latest) throw new McpToolError(`${wire} has no revision for its latest Slack pull`);
-    const patched = applyLiteralPatch(latest.body, input.old_string, input.new_string);
-    if (patched.kind !== "replaced") {
-      throw new McpToolError(literalPatchRefusalMessage(patched));
-    }
-    return writeThroughCanvas(db, session, "patch_document", "patched", observed, {
-      projectId: session.projectId,
-      projectSlug: session.projectSlug,
-      baseRevisionId: pulled.documentRevisionId,
-      baseObservationId: pulled.observationId,
-      rationale,
-      proposed: { title: latest.title, body: assertBody(patched.body) },
-    });
-  }
-
-  const result = await withResultInputInvalidationDrain(db, () =>
-    db.transaction(async (tx) => {
-      const doc = await resolveDocument(tx, session, input.document_id, { lock: true });
-      await assertWritable(tx, doc, session);
-      await assertNativeMutationAllowed(tx, doc);
-      const patched = applyLiteralPatch(doc.body, input.old_string, input.new_string);
-      if (patched.kind !== "replaced") {
-        throw new McpToolError(literalPatchRefusalMessage(patched));
-      }
-      const body = assertBody(patched.body);
-      const newVersion = doc.version + 1;
-      const updated = await tx
-        .update(documents)
-        .set({
-          body,
-          version: newVersion,
-          updatedByAgentId: session.agentId,
-          updatedAt: new Date(),
-        })
-        .where(eq(documents.id, doc.id))
-        .returning();
-      const updatedDoc = updated[0];
-      if (!updatedDoc) throw new McpToolError("failed to update document");
-      const liveUpdatedDoc = requireLiveDocument(updatedDoc);
-      const revisionAfter = await insertExactRevision(tx, actor, {
-        document: liveUpdatedDoc,
-        rationale,
-      });
-      const docAfter: LiveDocumentRow = {
-        ...liveUpdatedDoc,
-        currentRevisionId: revisionAfter.id,
-      };
-      await insertDocumentChangelog(tx, actor, {
-        action: "patch",
-        beforeDoc: doc,
-        afterDoc: docAfter,
-        document: doc,
-        version: newVersion,
-        rationale,
-      });
-      return docAfter;
-    }),
-  );
-
-  await emitDocumentUpdated(db, session, result, { action: "patched" });
-  return toView(db, result, {
-    actingTaskId: session.taskId,
-    projectSlug: session.projectSlug,
-  });
 }
 
 export interface DeleteDocumentInput {

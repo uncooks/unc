@@ -1,3 +1,7 @@
+import {
+  grantDocumentAttachmentAsHuman,
+  revokeDocumentAttachmentAsHuman,
+} from "@/server/engine/document-attachments";
 import { fixtureCodePin } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
@@ -27,10 +31,8 @@ import {
   updateDocumentProposal,
 } from "@/server/engine/document-proposals";
 import {
-  attachDocumentAsHuman,
   createDocumentAsHuman,
-  detachDocumentAsHuman,
-  mcpPatchDocument,
+  mcpUpdateDocument,
   promoteDocumentAsHuman,
   saveDocumentAsHuman,
 } from "@/server/engine/documents";
@@ -234,7 +236,7 @@ describe("task document sidebar projection", () => {
         rationale: "Create the handbook",
       },
     );
-    await attachDocumentAsHuman(
+    await grantDocumentAttachmentAsHuman(
       db,
       { projectId: scaffold.projectId, userId: scaffold.userId },
       {
@@ -362,7 +364,7 @@ describe("task document sidebar projection", () => {
         rationale: "Create the sibling base",
       },
     );
-    await attachDocumentAsHuman(
+    await grantDocumentAttachmentAsHuman(
       db,
       { projectId: scaffold.projectId, userId: scaffold.userId },
       {
@@ -420,7 +422,7 @@ describe("task document sidebar projection", () => {
         rationale: "Create the cycle fixture",
       },
     );
-    await attachDocumentAsHuman(
+    await grantDocumentAttachmentAsHuman(
       db,
       { projectId: scaffold.projectId, userId: scaffold.userId },
       {
@@ -475,7 +477,7 @@ describe("task document sidebar projection", () => {
           rationale: "Create an applied fallback base",
         },
       );
-      await attachDocumentAsHuman(
+      await grantDocumentAttachmentAsHuman(
         db,
         { projectId: scaffold.projectId, userId: scaffold.userId },
         {
@@ -531,7 +533,7 @@ describe("task document sidebar projection", () => {
           rationale: "Create an attachment fallback",
         },
       );
-      await attachDocumentAsHuman(
+      await grantDocumentAttachmentAsHuman(
         db,
         { projectId: scaffold.projectId, userId: scaffold.userId },
         {
@@ -602,7 +604,7 @@ describe("task document sidebar projection", () => {
     );
 
     expect(await sidebar(db, host)).toEqual([]);
-    await attachDocumentAsHuman(
+    await grantDocumentAttachmentAsHuman(
       db,
       { projectId: source.projectId, userId: source.userId },
       {
@@ -636,7 +638,7 @@ describe("task document sidebar projection", () => {
       }),
     ).toBeNull();
 
-    await detachDocumentAsHuman(
+    await revokeDocumentAttachmentAsHuman(
       db,
       { projectId: source.projectId, userId: source.userId },
       { documentId: document.id, taskId: host.taskId },
@@ -669,10 +671,10 @@ describe("task document sidebar projection", () => {
       body: "Two",
       rationale: "Write revision two",
     });
-    const third = await mcpPatchDocument(db, buildMcpSession(scaffold, "coordinator"), {
+    const third = await mcpUpdateDocument(db, buildMcpSession(scaffold, "coordinator"), {
       document_id: created.wire,
-      old_string: "Two",
-      new_string: "Three",
+      version: second.version,
+      body: "Three",
       rationale: "Write revision three",
     });
     expect(
@@ -680,7 +682,7 @@ describe("task document sidebar projection", () => {
         .select({ action: documentChangelog.action })
         .from(documentChangelog)
         .where(eq(documentChangelog.documentVersion, third.version)),
-    ).toEqual([{ action: "patch" }]);
+    ).toEqual([{ action: "update" }]);
 
     expect(await sidebar(db, scaffold)).toEqual([
       expect.objectContaining({
@@ -776,7 +778,7 @@ describe("task document sidebar projection", () => {
       body: "Attachment",
       rationale: "Create the attachment group fixture",
     });
-    await attachDocumentAsHuman(db, actor, {
+    await grantDocumentAttachmentAsHuman(db, actor, {
       documentId: attached.id,
       taskId: scaffold.taskId,
       revisionId: attached.revision.id,
@@ -964,7 +966,7 @@ describe("task document sidebar projection", () => {
       body: "Base",
       rationale: "Base",
     });
-    await attachDocumentAsHuman(db, actor, {
+    await grantDocumentAttachmentAsHuman(db, actor, {
       documentId: document.id,
       taskId: goal.taskId,
       revisionId: document.revision.id,
@@ -1147,7 +1149,7 @@ describe("task document sidebar projection", () => {
         rationale: "Base",
       },
     );
-    await attachDocumentAsHuman(
+    await grantDocumentAttachmentAsHuman(
       db,
       { projectId: source.projectId, userId: goal.userId },
       {

@@ -23,7 +23,6 @@ import {
 import {
   createDocumentAsHuman,
   mcpCreateDocument,
-  mcpPatchDocument,
   mcpUpdateDocument,
   saveDocumentAsHuman,
 } from "@/server/engine/documents";
@@ -1116,10 +1115,10 @@ describe("browser document diff reads", () => {
       body: "Two.",
       rationale: "Update task notes.",
     });
-    const patched = await mcpPatchDocument(db, session, {
+    const patched = await mcpUpdateDocument(db, session, {
       document_id: created.wire,
-      old_string: "Two.",
-      new_string: "Three.",
+      version: updated.version,
+      body: "Three.",
       rationale: "Patch task notes.",
     });
     const saved = await saveDocumentAsHuman(

@@ -12,7 +12,6 @@ import {
   taskAttachments,
 } from "@/server/db/schema";
 import { associateWireframeWithTask, createWireframe } from "@/server/engine/wireframes";
-import { getWireframeCommentEligibility } from "@/server/engine/wireframe-comment-eligibility";
 import { wireframeRouter } from "@/server/trpc/routers/wireframe";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
@@ -126,60 +125,26 @@ async function draft(db: TestDatabase["db"], scaffold: Scaffold, title: string, 
   return created;
 }
 
-function commentEligibility(
-  db: TestDatabase["db"],
-  scaffold: Scaffold,
-  input: { projectId: string; taskId: string; ref: string },
-) {
-  return getWireframeCommentEligibility(db, { ...input, projectSlug: scaffold.projectSlug });
-}
-
 describe("wireframe.submitComments", () => {
-  it("derives note recipient state from the task", async () => {
-    const { db, scaffold } = await setup();
+  it("admits comments for goals and refuses unrelated drafts and closed tasks", async () => {
+    const { db, scaffold, caller } = await setup();
     const attached = await draft(db, scaffold, "Attached");
     const unattached = await draft(db, scaffold, "Unattached", false);
-
-    await expect(
-      commentEligibility(db, scaffold, {
+    const submit = (ref: string) =>
+      caller.submitComments({
         projectId: scaffold.projectId,
         taskId: scaffold.taskId,
-        ref: attached.ref,
-      }),
-    ).resolves.toMatchObject({ state: "eligible_live" });
+        ref,
+        commandId: crypto.randomUUID(),
+        feedback: "Simplify this layout.",
+      });
 
     await updateTaskPolicy(db, scaffold.taskId, { kind: "goal" });
+    await expect(submit(attached.ref)).resolves.toMatchObject({ ok: true });
+    await expect(submit(unattached.ref)).rejects.toMatchObject({ code: "NOT_FOUND" });
     await expect(
-      commentEligibility(db, scaffold, {
-        projectId: scaffold.projectId,
-        taskId: scaffold.taskId,
-        ref: attached.ref,
-      }),
-    ).resolves.toMatchObject({ state: "eligible_live" });
-    await expect(
-      commentEligibility(db, scaffold, {
-        projectId: scaffold.projectId,
-        taskId: scaffold.taskId,
-        ref: unattached.ref,
-      }),
-    ).resolves.toBeNull();
-    await expect(
-      commentEligibility(db, scaffold, {
-        projectId: scaffold.projectId,
-        taskId: scaffold.taskId,
-        ref: attached.ref.replace(`unc://${scaffold.projectSlug}/`, "unc://wrong-project/"),
-      }),
-    ).resolves.toBeNull();
-
-    await updateTaskPolicy(db, scaffold.taskId, { kind: "manager" });
-
-    await expect(
-      commentEligibility(db, scaffold, {
-        projectId: scaffold.projectId,
-        taskId: scaffold.taskId,
-        ref: attached.ref,
-      }),
-    ).resolves.toMatchObject({ state: "eligible_live" });
+      submit(attached.ref.replace(`unc://${scaffold.projectSlug}/`, "unc://wrong-project/")),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
 
     await db
       .update(taskStates)
@@ -190,13 +155,7 @@ describe("wireframe.submitComments", () => {
         finishedAt: new Date(),
       })
       .where(eq(taskStates.taskId, scaffold.taskId));
-    await expect(
-      commentEligibility(db, scaffold, {
-        projectId: scaffold.projectId,
-        taskId: scaffold.taskId,
-        ref: attached.ref,
-      }),
-    ).resolves.toMatchObject({ state: "terminal_refusal" });
+    await expect(submit(attached.ref)).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
   });
 
   it("validates element-local geometry, routes to the coordinator, and replays once", async () => {
@@ -468,20 +427,6 @@ describe("wireframe.submitComments", () => {
       commandId: crypto.randomUUID(),
       comments: [{ elementId: "save", offsetX: 1, offsetY: 1, body: "Manager note" }],
     };
-    await expect(
-      commentEligibility(db, scaffold, {
-        projectId: scaffold.projectId,
-        taskId: scaffold.taskId,
-        ref: target.ref,
-      }),
-    ).resolves.toMatchObject({ state: "eligible_live" });
-    await expect(
-      commentEligibility(db, scaffold, {
-        projectId: scaffold.projectId,
-        taskId: scaffold.taskId,
-        ref: target.ref,
-      }),
-    ).resolves.toMatchObject({ state: "eligible_live" });
     await caller.submitComments({ ...request, commandId: crypto.randomUUID() });
     expect(
       await db
@@ -505,13 +450,6 @@ describe("wireframe.submitComments", () => {
       comments: [{ elementId: "save", offsetX: 1, offsetY: 1, body: "Restart for this." }],
     };
     await expect(
-      commentEligibility(db, scaffold, {
-        projectId: scaffold.projectId,
-        taskId: scaffold.taskId,
-        ref: target.ref,
-      }),
-    ).resolves.toMatchObject({ state: "eligible_will_recover" });
-    await expect(
       caller.submitComments({ ...base, commandId: crypto.randomUUID() }),
     ).resolves.toMatchObject({ ok: true });
 
@@ -520,19 +458,12 @@ describe("wireframe.submitComments", () => {
       .set({ state: "unknown", intentionalStopAt: new Date(), stopReason: "retired" })
       .where(eq(agents.id, scaffold.coordinator.id));
     await expect(
-      commentEligibility(db, scaffold, {
-        projectId: scaffold.projectId,
-        taskId: scaffold.taskId,
-        ref: target.ref,
-      }),
-    ).resolves.toMatchObject({ state: "terminal_refusal" });
-    await expect(
       caller.submitComments({ ...base, commandId: crypto.randomUUID() }),
     ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
   });
 
-  it("reports that a dormant task will wake", async () => {
-    const { db, scaffold } = await setup();
+  it("queues notes for a dormant task", async () => {
+    const { db, scaffold, caller } = await setup();
     const target = await draft(db, scaffold, "Dormant target");
     await db
       .update(taskStates)
@@ -549,11 +480,19 @@ describe("wireframe.submitComments", () => {
       .where(eq(agents.id, scaffold.coordinator.id));
 
     await expect(
-      commentEligibility(db, scaffold, {
+      caller.submitComments({
         projectId: scaffold.projectId,
         taskId: scaffold.taskId,
         ref: target.ref,
+        commandId: crypto.randomUUID(),
+        feedback: "Keep these controls visible.",
       }),
-    ).resolves.toMatchObject({ state: "eligible_will_wake" });
+    ).resolves.toMatchObject({ ok: true });
+    expect(
+      await db
+        .select({ targetAgentId: pendingAgentInputs.targetAgentId })
+        .from(pendingAgentInputs)
+        .where(eq(pendingAgentInputs.taskId, scaffold.taskId)),
+    ).toEqual([{ targetAgentId: scaffold.coordinator.id }]);
   });
 });

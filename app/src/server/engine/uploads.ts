@@ -15,7 +15,7 @@ import type { DeliverOpts, DeliveryResult } from "@/server/engine/delivery";
 import { serverEnv } from "@/env/server";
 import type { SessionAuthority } from "@/server/runtime/session-authority";
 // ——— Upload ID extraction & rewriting ———
-export { extractUploadIds, uploadRefRanges } from "@/lib/upload-refs";
+export { extractUploadIds } from "@/lib/upload-refs";
 
 /** Replace each upload ref URL with `replace(id)`; `undefined` keeps it. */
 function replaceUploadRefs(text: string, replace: (id: string) => string | undefined): string {

@@ -31,7 +31,7 @@ import {
 } from "@/server/db/task-attachment-rows";
 import { taskVisibleToUserSql, taskWritableByHumanSql } from "@/server/db/task-visibility";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
-import { getTransactionParent, isReleasedSavepoint } from "@/server/db/transaction-scope";
+import { getTransactionParent } from "@/server/db/transaction-scope";
 import { resolveDocumentGoalContext } from "@/server/engine/goal-document-staging";
 import { HandoffRefusal, lockRecordedHandoffAuthority } from "@/server/engine/handoff-authority";
 import { McpToolError } from "@/server/engine/mcp-tool-error";
@@ -434,23 +434,6 @@ function ownersLocked(tx: Tx, state: Preparation): boolean {
     if (state.ownerHolders.has(holder)) return true;
   }
   return false;
-}
-
-/** Carry a validator-prelock batch into its parent only after successful RELEASE. */
-export function promoteTaskRefAttachmentOwnersInTransaction(
-  parentTx: Tx,
-  releasedSavepoint: Tx,
-  prepared: PreparedTaskRefAttachments | readonly PreparedTaskRefAttachments[],
-): void {
-  if (!isReleasedSavepoint(parentTx, releasedSavepoint))
-    throw new Error("Task ref owner batch requires a released savepoint");
-  const proofs = "taskIds" in prepared ? [prepared] : prepared;
-  for (const proof of proofs) {
-    const state = preparation(parentTx, proof);
-    if (!state.ownerHolders.has(releasedSavepoint))
-      throw new Error("Released savepoint lacks task ref owner batch");
-    state.ownerHolders.add(parentTx);
-  }
 }
 
 /** Convenience for roots without an existing provider/owner prefix. */

@@ -1,3 +1,5 @@
+import { collectResultItems } from "@/server/engine/results/items";
+import { resolveResultPolicy } from "@/server/engine/results/policy";
 import { createParticipationPeer, expectTaskParticipation } from "../helpers/task-participation";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { afterEach, describe, expect, it, afterAll, beforeAll, beforeEach } from "vitest";
@@ -22,18 +24,13 @@ import {
   documentProposals,
 } from "@/server/db/schema";
 import {
-  attachDocumentAsHuman,
   confirmProviderDocumentObservation,
   createDocumentAsHuman,
   deleteDocumentAsHuman,
-  detachDocumentAsHuman,
   getExactDocumentRevision,
   listDocumentRevisions,
-  mcpGetDocument,
   mcpListDocuments,
-  mcpPatchDocument,
   promoteDocumentAsHuman,
-  resolveDocumentRevisionForResult,
   mcpCreateDocument,
   mcpDeleteDocument,
   mcpUpdateDocument,
@@ -42,7 +39,11 @@ import {
   DEFAULT_MEMBER_DELETE_RATIONALE,
   sweepReleasedDocuments,
 } from "@/server/engine/documents";
-import { listAttachableDocuments } from "@/server/engine/document-attachments";
+import {
+  grantDocumentAttachmentAsHuman,
+  revokeDocumentAttachmentAsHuman,
+  listAttachableDocuments,
+} from "@/server/engine/document-attachments";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { buildMcpSession, scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import { seedSlackIntegration, seedSlackTaskChannel } from "../helpers/slack";
@@ -68,7 +69,7 @@ import {
   updateDocumentProposal,
 } from "@/server/engine/document-proposals";
 import { resolveDocumentDiff } from "@/server/engine/document-diffs";
-import { signDocumentTaskRefSourceToken } from "@/server/engine/task-ref-source";
+import { signDocumentTaskRefSourceToken } from "../helpers/task-ref-source-fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 
 describe("documents-durable", () => {
@@ -93,19 +94,17 @@ describe("documents-durable", () => {
 
       expect((await mcpListDocuments(db, session, {})).documents).toEqual([]);
       const reservedRef = formatDocumentRef(s.projectSlug, 99);
-      await expect(mcpGetDocument(db, session, { document_id: reservedRef })).rejects.toThrow(
-        /not found/i,
-      );
+      await expect(resolveMcpDocumentRead(db, session, reservedRef)).rejects.toThrow(/not found/i);
       await expect(
-        mcpPatchDocument(db, session, {
+        mcpUpdateDocument(db, session, {
           document_id: reservedRef,
-          old_string: "hidden",
-          new_string: "still hidden",
+          version: 1,
+          body: "still hidden",
           rationale: "A reservation is not editable.",
         }),
       ).rejects.toThrow(/not found/i);
       await expect(
-        attachDocumentAsHuman(db, human, {
+        grantDocumentAttachmentAsHuman(db, human, {
           documentId: "reserved-document",
           taskId: s.taskId,
           revisionId: "missing-reserved-revision",
@@ -195,7 +194,7 @@ describe("documents-durable", () => {
         diff: { placement: { old: "task", new: "library" } },
       });
 
-      await attachDocumentAsHuman(db, human, {
+      await grantDocumentAttachmentAsHuman(db, human, {
         documentId: created.id,
         taskId: attachedTask.id,
         revisionId: promoted.revision.id,
@@ -244,10 +243,10 @@ describe("documents-durable", () => {
         await db.update(agents).set({ strandedRepairAt: null }).where(eq(agents.taskId, taskId));
       }
       const beforeEdit = await readDeadlines();
-      const patched = await mcpPatchDocument(db, session, {
+      const patched = await mcpUpdateDocument(db, session, {
         document_id: promoted.wire,
-        old_string: "Initial.",
-        new_string: "Edited through an attachment.",
+        version: promoted.version,
+        body: "## Scope\n\nEdited through an attachment.",
         rationale: "Apply the attached task edit.",
       });
       expect(patched.body).toBe("## Scope\n\nEdited through an attachment.");
@@ -275,7 +274,7 @@ describe("documents-durable", () => {
         },
         attachment: {
           role: "dependency",
-          consumedRevisionId: promoted.revision.id,
+          consumedRevisionId: patched.revision.id,
           agentAccess: "edit",
         },
         access: { read: true, edit: true, reason: "attachment" },
@@ -291,20 +290,42 @@ describe("documents-durable", () => {
         backing: { kind: "native" },
         attachment: {
           role: "dependency",
-          consumedRevisionId: promoted.revision.id,
+          consumedRevisionId: patched.revision.id,
           agentAccess: "edit",
         },
         access: { read: true, edit: true, reason: "attachment" },
         retention: { pinned: true, reasons: ["attachment"] },
       });
 
-      const exact = await resolveDocumentRevisionForResult(db, {
-        projectId: source.projectId,
-        taskId: attachedTask.id,
-        resultRef: promoted.resultRef,
-      });
-      expect(exact.revisionId).toBe(promoted.revision.id);
-      await attachDocumentAsHuman(db, human, {
+      await expect(
+        collectResultItems(db, {
+          projectId: source.projectId,
+          taskId: attachedTask.id,
+          attemptId: ulid(),
+          policy: await resolveResultPolicy(db, attachedTask.id),
+          include: [promoted.resultRef],
+          exclude: [],
+          previousAttempt: null,
+          repository: null,
+          expectedCycle: 1,
+        }),
+      ).rejects.toThrow(/stale Result document revision/i);
+      await expect(
+        collectResultItems(db, {
+          projectId: source.projectId,
+          taskId: attachedTask.id,
+          attemptId: ulid(),
+          policy: await resolveResultPolicy(db, attachedTask.id),
+          include: [patched.resultRef],
+          exclude: [],
+          previousAttempt: null,
+          repository: null,
+          expectedCycle: 1,
+        }),
+      ).resolves.toContainEqual(
+        expect.objectContaining({ documentRevisionId: patched.revision.id }),
+      );
+      await grantDocumentAttachmentAsHuman(db, human, {
         documentId: created.id,
         taskId: attachedTask.id,
         revisionId: patched.revision.id,
@@ -326,9 +347,9 @@ describe("documents-durable", () => {
       ).toMatchObject({
         role: "dependency",
         agentAccess: "edit",
-        consumedRevisionId: promoted.revision.id,
+        consumedRevisionId: patched.revision.id,
       });
-      await detachDocumentAsHuman(db, human, {
+      await revokeDocumentAttachmentAsHuman(db, human, {
         documentId: created.id,
         taskId: attachedTask.id,
       });
@@ -341,10 +362,10 @@ describe("documents-durable", () => {
         .from(documentChangelog)
         .where(eq(documentChangelog.documentIdSnapshot, created.id));
       await expect(
-        mcpPatchDocument(db, session, {
+        mcpUpdateDocument(db, session, {
           document_id: promoted.wire,
-          old_string: "Edited through an attachment.",
-          new_string: "Blocked edit.",
+          version: patched.version,
+          body: "Blocked edit.",
           rationale: "Check revoked edit access.",
         }),
       ).rejects.toThrow(/read-only/i);
@@ -370,7 +391,7 @@ describe("documents-durable", () => {
           ),
         );
       expect(revokedAttachment).toMatchObject({
-        consumedRevisionId: promoted.revision.id,
+        consumedRevisionId: patched.revision.id,
         revokedByUserId: source.userId,
         revokedByAgentId: null,
       });
@@ -394,8 +415,14 @@ describe("documents-durable", () => {
         },
         {
           type: "TaskDocumentAttachmentChanged",
-          operation: "revoke",
+          operation: "advance",
           previousRevisionRef: promoted.resultRef,
+          nextRevisionRef: patched.resultRef,
+        },
+        {
+          type: "TaskDocumentAttachmentChanged",
+          operation: "revoke",
+          previousRevisionRef: patched.resultRef,
           nextRevisionRef: null,
         },
       ]);
@@ -403,12 +430,18 @@ describe("documents-durable", () => {
         (await db.select().from(documents).where(eq(documents.id, created.id)))[0]?.retentionState,
       ).toBe("ordinary");
       await expect(
-        resolveDocumentRevisionForResult(db, {
+        collectResultItems(db, {
           projectId: source.projectId,
           taskId: attachedTask.id,
-          resultRef: promoted.resultRef,
+          attemptId: ulid(),
+          policy: await resolveResultPolicy(db, attachedTask.id),
+          include: [patched.resultRef],
+          exclude: [],
+          previousAttempt: null,
+          repository: null,
+          expectedCycle: 1,
         }),
-      ).rejects.toThrow(/not attached/i);
+      ).rejects.toThrow(/unrelated to this task/i);
       await db
         .update(documents)
         .set({ retentionState: "pinned" })
@@ -444,15 +477,10 @@ describe("documents-durable", () => {
       });
       await installLegacyTaskStatusPreset(db, source.taskId, "completed");
 
-      const closedRead = await mcpGetDocument(db, sourceSession, { document_id: created.wire });
+      const closedRead = await resolveMcpDocumentRead(db, sourceSession, created.wire);
       expect(closedRead).toMatchObject({
-        revision: { id: created.revision.id, version: created.revision.version },
-        sourceTask: {
-          id: source.taskId,
-          wire: formatTaskRef(source.projectSlug, source.taskNumber),
-          title: "d",
-        },
-        access: { read: true, edit: false, reason: "read_only" },
+        revisionId: created.revision.id,
+        source: { task_ref: formatTaskRef(source.projectSlug, source.taskNumber) },
       });
       const history = await listDocumentRevisions(db, source.projectId, created.id, source.taskId);
       expect(history).toHaveLength(1);
@@ -475,10 +503,10 @@ describe("documents-durable", () => {
         .where(eq(documentChangelog.documentId, created.id));
       expect(closedRead.body).toBe("## Decision\n\nKeep the history.");
       await expect(
-        mcpPatchDocument(db, sourceSession, {
+        mcpUpdateDocument(db, sourceSession, {
           document_id: created.wire,
-          old_string: "Keep the history.",
-          new_string: "A closed source cannot write.",
+          version: created.version,
+          body: "A closed source cannot write.",
           rationale: "Verify closure revokes implicit source authority.",
         }),
       ).rejects.toThrow(/read-only/i);
@@ -530,7 +558,7 @@ describe("documents-durable", () => {
         })
         .returning();
       if (!attachedAgent) throw new Error("attached task agent missing");
-      await attachDocumentAsHuman(db, human, {
+      await grantDocumentAttachmentAsHuman(db, human, {
         documentId: created.id,
         taskId: attachedTaskId,
         revisionId: created.revision.id,
@@ -547,21 +575,15 @@ describe("documents-durable", () => {
         "coordinator",
         { taskDeliveryCode: "not_required" },
       );
-      expect(
-        await mcpGetDocument(db, attachedSession, { document_id: created.wire }),
-      ).toMatchObject({
-        sourceTask: {
-          id: source.taskId,
-          wire: formatTaskRef(source.projectSlug, source.taskNumber),
-          title: "d",
-        },
-        attachment: { role: "dependency", agentAccess: "edit" },
-        access: { read: true, edit: true, reason: "attachment" },
+      const attachedRead = await resolveMcpDocumentRead(db, attachedSession, created.wire);
+      expect(attachedRead).toMatchObject({
+        revisionId: created.revision.id,
+        source: { task_ref: formatTaskRef(source.projectSlug, source.taskNumber) },
       });
-      const patched = await mcpPatchDocument(db, attachedSession, {
+      const patched = await mcpUpdateDocument(db, attachedSession, {
         document_id: created.wire,
-        old_string: "Keep the history.",
-        new_string: "An explicit attachment can still write.",
+        version: created.version,
+        body: "## Decision\n\nAn explicit attachment can still write.",
         rationale: "Verify the attachment override.",
       });
       expect(patched).toMatchObject({
@@ -692,12 +714,21 @@ describe("documents-durable", () => {
         },
       });
       if (!confirmed.document.resultRef) throw new Error("confirmed Result ref missing");
-      const resolved = await resolveDocumentRevisionForResult(db, {
-        projectId: source.projectId,
-        taskId: source.taskId,
-        resultRef: confirmed.document.resultRef,
-      });
-      expect(resolved.revisionId).toBe(confirmed.document.revision.id);
+      await expect(
+        collectResultItems(db, {
+          projectId: source.projectId,
+          taskId: source.taskId,
+          attemptId: ulid(),
+          policy: await resolveResultPolicy(db, source.taskId),
+          include: [confirmed.document.resultRef],
+          exclude: [],
+          previousAttempt: null,
+          repository: null,
+          expectedCycle: 1,
+        }),
+      ).resolves.toContainEqual(
+        expect.objectContaining({ documentRevisionId: confirmed.document.revision.id }),
+      );
       const exact = await getExactDocumentRevision(db, {
         projectId: source.projectId,
         documentWire: created.wire,
@@ -884,7 +915,7 @@ describe("documents-human-audit", () => {
       });
 
       const pinned = await createLibrary("Attached release fixture");
-      await attachDocumentAsHuman(db, human, {
+      await grantDocumentAttachmentAsHuman(db, human, {
         documentId: pinned.id,
         taskId: s.taskId,
         revisionId: pinned.revision.id,
@@ -969,7 +1000,7 @@ describe("documents-human-audit", () => {
       ).toEqual([{ retentionState: "pinned" }]);
     });
 
-    it("atomically audits agent create/update/patch/delete with rationale and body patches", async () => {
+    it("atomically audits agent create, update and deletion with rationale and body patches", async () => {
       const created = await mcpCreateDocument(db, session, {
         title: "Agent audit",
         kind: "tech-spec",
@@ -984,10 +1015,10 @@ describe("documents-human-audit", () => {
         rationale: "Use the accepted title.",
       });
       expect(updated).toMatchObject({ title: "Agent audit renamed", version: created.version + 1 });
-      const patched = await mcpPatchDocument(db, session, {
+      const patched = await mcpUpdateDocument(db, session, {
         document_id: created.wire,
-        old_string: "Before.",
-        new_string: "After.",
+        version: updated.version,
+        body: "## Goals\n\nAfter.",
         rationale: "Record the approved goal.",
       });
       await mcpDeleteDocument(db, session, {
@@ -1001,7 +1032,7 @@ describe("documents-human-audit", () => {
         .from(documentChangelog)
         .where(eq(documentChangelog.documentIdSnapshot, created.id))
         .orderBy(asc(documentChangelog.documentVersion));
-      expect(rows.map((row) => row.action)).toEqual(["create", "update", "patch", "delete"]);
+      expect(rows.map((row) => row.action)).toEqual(["create", "update", "update", "delete"]);
       expect(rows.map((row) => row.rationale)).toEqual([
         "Start the durable spec.",
         "Use the accepted title.",
@@ -1558,14 +1589,14 @@ describe("document-diffs", () => {
         body: "Other.",
         rationale: "Create second.",
       });
-      await attachDocumentAsHuman(db, sourceHuman, {
+      await grantDocumentAttachmentAsHuman(db, sourceHuman, {
         documentId: first.id,
         taskId: host.taskId,
         revisionId: first.revision.id,
         role: "reference",
         agentAccess: "edit",
       });
-      await attachDocumentAsHuman(db, sourceHuman, {
+      await grantDocumentAttachmentAsHuman(db, sourceHuman, {
         documentId: second.id,
         taskId: host.taskId,
         revisionId: second.revision.id,
@@ -1665,7 +1696,7 @@ describe("document-diffs", () => {
       expect((await GET(sourceRequest(unavailableProposalToken))).status).toBe(404);
       expect((await GET(sourceRequest(unavailableDiffToken))).status).toBe(404);
 
-      await detachDocumentAsHuman(db, sourceHuman, {
+      await revokeDocumentAttachmentAsHuman(db, sourceHuman, {
         documentId: first.id,
         taskId: host.taskId,
       });

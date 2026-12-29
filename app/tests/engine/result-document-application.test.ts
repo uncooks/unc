@@ -73,7 +73,6 @@ import {
   updateDocumentProposal,
 } from "@/server/engine/document-proposals";
 import {
-  attachDocumentAsHuman,
   createDocumentAsHuman,
   promoteDocumentAsHuman,
   saveDocumentAsHuman,
@@ -304,7 +303,7 @@ describe("native Result document application", () => {
       body: "Original content.",
       rationale: "Create the attached Library document.",
     });
-    await attachDocumentAsHuman(db, human, {
+    await grantDocumentAttachmentAsHuman(db, human, {
       documentId: document.id,
       taskId: scaffold.taskId,
       revisionId: document.revision.id,
@@ -841,7 +840,7 @@ describe("native Result document application", () => {
       version: created.version,
       rationale: "Move the guide to the library.",
     });
-    await attachDocumentAsHuman(db, human, {
+    await grantDocumentAttachmentAsHuman(db, human, {
       documentId: created.id,
       taskId: scaffold.taskId,
       revisionId: promoted.revision.id,

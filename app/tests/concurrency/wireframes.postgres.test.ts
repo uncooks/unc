@@ -1,3 +1,4 @@
+import { taskRouter } from "@/server/trpc/routers/task";
 import { armForTest, RETENTION_NOW } from "../helpers/retention-due-work";
 import { seedArchivedRetentionTask } from "../helpers/task-retention-due-work";
 import { seedTaskOwners } from "../helpers/fixtures";
@@ -8,10 +9,7 @@ import { ulid } from "ulid";
 import { createWireframe as createNeutralElements, wireframeCopy } from "@/lib/wireframe/model";
 import { tasks } from "@/server/db/schema";
 import { drainRetentionJobs } from "../helpers/drain-due-job";
-import {
-  associateWireframeReferencesInTransaction,
-  detachRemovedWireframeReferencesInTransaction,
-} from "@/server/engine/wireframe-ref-ingress";
+import { associateWireframeReferencesInTransaction } from "@/server/engine/wireframe-ref-ingress";
 import {
   createWireframe,
   reviseWireframe,
@@ -232,10 +230,15 @@ describePostgres("wireframe revisions under real concurrency", () => {
   });
 
   it("locks a removed setup identity before a newly cited one in identity order", async () => {
+    const setup = await scaffoldTask(seeder.db, {
+      repository: false,
+      taskStatus: "created",
+      withWorker: false,
+    });
     const create = (id: string) =>
       createWireframe({
         db: seeder.db,
-        actor: actor(),
+        actor: { kind: "human", projectId: setup.projectId, userId: setup.userId },
         document: document(id),
         command: { id, requestHash: "d".repeat(64) },
         rationale: "Setup reconciliation lock order",
@@ -244,15 +247,14 @@ describePostgres("wireframe revisions under real concurrency", () => {
       a.wireframeId.localeCompare(b.wireframeId),
     );
     if (!old || !next) throw new Error("Missing setup fixtures");
-    const citation = {
-      kind: "author_controlled_wireframe_text" as const,
-      actor: { kind: "human" as const, userId: fixture.userId },
-      participationOrigin: "setup" as const,
-      taskId: fixture.taskId,
-    };
-    await seeder.db.transaction((tx) =>
-      associateWireframeReferencesInTransaction(tx, { ...citation, markdown: old.ref }),
-    );
+    const edit = (connection: PostgresSession, content: string) =>
+      taskRouter
+        .createCaller({
+          db: connection.db,
+          session: { user: { id: setup.userId }, session: {} },
+        } as never)
+        .update({ projectId: setup.projectId, taskId: setup.taskId, content });
+    await edit(seeder, old.ref);
     const holder = await env.session("old setup identity holder");
     const writer = await env.session("setup identity reconciler");
     const prober = await env.session("new setup identity probe");
@@ -260,18 +262,7 @@ describePostgres("wireframe revisions under real concurrency", () => {
     await holder.query("SELECT id FROM wireframes WHERE id = $1 FOR NO KEY UPDATE", [
       old.wireframeId,
     ]);
-    const save = writer.db.transaction(async (tx) => {
-      await associateWireframeReferencesInTransaction(tx, {
-        ...citation,
-        previousSetupMarkdown: old.ref,
-        markdown: next.ref,
-      });
-      return detachRemovedWireframeReferencesInTransaction(tx, {
-        taskId: fixture.taskId,
-        previousMarkdown: old.ref,
-        nextMarkdown: next.ref,
-      });
-    });
+    const save = edit(writer, next.ref);
     try {
       expect(await env.waitUntilBlocked(writer)).toContain(holder.pid);
       await expect(
@@ -283,7 +274,12 @@ describePostgres("wireframe revisions under real concurrency", () => {
       await holder.query("COMMIT");
       await save;
     }
-    await expect(save).resolves.toBe(true);
+    expect(
+      await env.readCommitted(
+        "SELECT wireframe_id FROM task_attachments WHERE task_id = $1 AND wireframe_role = 'participation' AND setup AND revoked_at IS NULL",
+        [setup.taskId],
+      ),
+    ).toEqual([{ wireframe_id: next.wireframeId }]);
   });
 
   it("preserves the identity when a racing task association locks it first", async () => {
