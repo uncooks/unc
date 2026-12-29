@@ -403,7 +403,7 @@ async fn agent_shell_runs_workers_from_its_path() {
     .unwrap();
     let output = child.wait_with_output().await.unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"test worker");
+    assert_eq!(output.stdout, b"test worker\n");
     proxy.shutdown().await;
     server.abort();
 }

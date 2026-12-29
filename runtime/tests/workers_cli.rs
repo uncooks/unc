@@ -170,9 +170,9 @@ async fn maps_every_command_to_one_tagged_call_with_inline_bodies() {
             None,
         ),
         (
-            &["ask", "dev", "--content", "question", "--blocker", "37"],
+            &["ask", "dev", "--content", "- first item", "--blocker", "37"],
             "ask_agent",
-            json!({"agent_id":"dev","content":"question","parent_id":37}),
+            json!({"agent_id":"dev","content":"- first item","parent_id":37}),
             None,
         ),
         (
@@ -196,10 +196,10 @@ async fn maps_every_command_to_one_tagged_call_with_inline_bodies() {
                 "--file",
                 "-",
                 "--source-content",
-                "stay",
+                "- stay",
             ],
             "fork_agent",
-            json!({"source_agent_id":"dev","n":2,"assignments":["first file\n","from stdin\n"],"source_assignment":"stay"}),
+            json!({"source_agent_id":"dev","n":2,"assignments":["first file\n","from stdin\n"],"source_assignment":"- stay"}),
             Some(b"from stdin\n"),
         ),
         (
@@ -232,6 +232,24 @@ async fn maps_every_command_to_one_tagged_call_with_inline_bodies() {
         assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
         assert!(ids.insert(id), "reused a JSON-RPC id");
     }
+}
+
+#[tokio::test]
+async fn successive_receipts_without_server_newlines_print_on_separate_lines() {
+    let stub = Stub::start(Reply::Success("assigned: #18")).await;
+    let mut receipts = Vec::new();
+    for agent in ["first", "second"] {
+        let output = run(
+            &stub.origin,
+            "token",
+            &["assign", agent, "--content", "take this"],
+            None,
+        )
+        .await;
+        assert!(output.status.success(), "{output:?}");
+        receipts.extend(output.stdout);
+    }
+    assert_eq!(receipts, b"assigned: #18\nassigned: #18\n");
 }
 
 #[tokio::test]
