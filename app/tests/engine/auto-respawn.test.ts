@@ -296,7 +296,11 @@ describe("tryAutoRespawn", () => {
             const token = spawn.config.env.UNC_MCP_SESSION_TOKEN;
             if (!token) throw new Error("spawn token missing");
             expect((await verifyMcpJwt(token, getMcpJwtSecret())).role).toBe("coordinator");
-            const request = async (method: string, params: object, client?: "workers") => {
+            const request = async (
+              method: string,
+              params: object,
+              client?: "workers" | "todos",
+            ) => {
               const response = await handleMcpRequest(
                 new Request("http://localhost/mcp", {
                   method: "POST",
@@ -323,8 +327,10 @@ describe("tryAutoRespawn", () => {
             for (const name of ["submit_plan", "submit_result", "fill_task_details"])
               expect(names, `${managerTask}/${durable}: ${name}`).toContain(name);
             expect(names).not.toContain("assign");
-            const tagged = await request("tools/list", {}, "workers");
-            expect(tagged.result?.tools?.map((tool) => tool.name)).toContain("assign");
+            const workerTools = await request("tools/list", {}, "workers");
+            expect(workerTools.result?.tools?.map((tool) => tool.name)).not.toContain("assign");
+            const todoTools = await request("tools/list", {}, "todos");
+            expect(todoTools.result?.tools?.map((tool) => tool.name)).toContain("assign");
             // Holding the Manager role on a regular task grants no manager tools.
             for (const name of ["create_role", "list_loops"])
               expect(names.includes(name), `${managerTask}/${durable}: ${name}`).toBe(managerTask);

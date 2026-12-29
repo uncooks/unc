@@ -44,6 +44,7 @@ import {
 } from "@/server/mcp/register-tools";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
 import { registerCoordinatorTools } from "@/server/mcp/tools/coordinator";
+import { registerTodoTools } from "@/server/mcp/tools/todos";
 import { registerGoalieTools } from "@/server/mcp/tools/goalie";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { resolveForkContext, completeForkContext } from "@/server/runtime/fork-context-waiter";
@@ -476,16 +477,27 @@ describePostgres("Result review exit under concurrent owners", () => {
 
   function coordinatorHandler(f: Fixture, name: string): Handler {
     const { server, handlers } = captureServer();
-    registerCoordinatorTools(
-      server,
-      actor.db,
-      f.session,
-      passthroughRunTool,
-      fencedRunner(actor.db, f.session),
-      undefined,
-      fencedPhasedRunner(actor.db, f.session),
-      true,
-    );
+    if (name === "assign") {
+      registerTodoTools(
+        server,
+        actor.db,
+        f.session,
+        passthroughRunTool,
+        fencedRunner(actor.db, f.session),
+        fencedPhasedRunner(actor.db, f.session),
+      );
+    } else {
+      registerCoordinatorTools(
+        server,
+        actor.db,
+        f.session,
+        passthroughRunTool,
+        fencedRunner(actor.db, f.session),
+        undefined,
+        fencedPhasedRunner(actor.db, f.session),
+        true,
+      );
+    }
     const found = handlers.get(name);
     if (!found) throw new Error(`${name} was not registered`);
     return found;

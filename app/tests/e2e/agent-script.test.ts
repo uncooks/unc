@@ -850,7 +850,11 @@ describe("coordination steps", () => {
     }));
     const root = await makeRoot(
       script()
-        .turn(listsTools({ saveAs: "availableTools" }), listsTools({ client: "workers" }))
+        .turn(
+          listsTools({ saveAs: "availableTools" }),
+          listsTools({ client: "workers" }),
+          listsTools({ client: "todos" }),
+        )
         .build(),
     );
     const { baseUrl } = await startFake(root, mcp.url);
@@ -859,8 +863,9 @@ describe("coordination steps", () => {
     expect(mcp.calls).toEqual([
       { name: "tools/list", arguments: {} },
       { name: "tools/list", arguments: {} },
+      { name: "tools/list", arguments: {} },
     ]);
-    expect(mcp.clients).toEqual([undefined, "workers"]);
+    expect(mcp.clients).toEqual([undefined, "workers", "todos"]);
     expect((await readAgentSession(root, "branch")).bag.availableTools).toEqual([
       "submit_plan",
       "submit_result",
