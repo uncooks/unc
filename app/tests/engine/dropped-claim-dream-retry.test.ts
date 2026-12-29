@@ -866,6 +866,52 @@ describe("a control-plane disconnect keeps queued system inputs", () => {
     },
   );
 
+  it("resumes assessment when a queued worker reconnects idle under a quota park nobody will resume", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const queuedAt = new Date(Date.now() - 1_000);
+      const { fixture, worker, reportedWorker } = await seedReviewWithWorker(db, {
+        state: "errored",
+        dreamingQueuedAt: queuedAt,
+        retryNotBefore: new Date(Date.now() + 60_000),
+        retryReason: "quota_exceeded",
+        lastErrorAt: queuedAt,
+        lastErrorKind: "quota_exceeded",
+      });
+      await db
+        .update(projects)
+        .set({ autoResumeOnQuota: false })
+        .where(eq(projects.id, fixture.projectId));
+      await armDreamWakeInTransaction(db, fixture.taskId, {
+        mode: "worker_shutdown",
+        agentId: worker.id,
+        executionGeneration: worker.executionGeneration,
+        witness: queuedAt.toISOString(),
+      });
+      await closeSocket(fixture.runtimeId);
+      await db.update(tasks).set({ quiescenceDueAt: null }).where(eq(tasks.id, fixture.taskId));
+
+      await reconnectWith(db, fixture.runtimeId, [
+        reportedCoordinator(fixture),
+        reportedWorker({ turnEpoch: worker.turnEpoch }),
+      ]);
+
+      expect(await agentRow(db, worker.id)).toMatchObject({
+        state: "unknown",
+        pid: 4500,
+        dreamingQueuedAt: queuedAt,
+      });
+      expect(
+        (await loadResultAssessmentSafetyFacts(db, fixture.taskId, fixture.coordinator.id))
+          .pendingWorkerDream,
+      ).toBe(false);
+      await drainTaskQuiescenceJobs(db, { taskId: fixture.taskId });
+      expect(await dreamRequestedAt(db, fixture.coordinator.id)).toBeInstanceOf(Date);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("waits for an errored worker's queued stop only while something will retry it", async () => {
     const { db, pglite } = await createTestDatabase();
     try {

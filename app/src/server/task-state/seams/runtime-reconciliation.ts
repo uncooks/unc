@@ -1436,9 +1436,11 @@ export async function reconcileActiveAgents(
         const dreamCompleted = await snapshotCompletesDream(tx, cur, dbState);
         // An errored process does not finish its review, as on the live error path.
         const dreamErrored = dbState === "errored" && (await dreamMarkerHeld(tx, cur));
-        // Its queued stop keeps its place, but assessment may stop waiting for it.
-        if (dreamErrored || (dbState === "errored" && cur.dreamingQueuedAt !== null))
-          await releaseReview(cur.taskId);
+        // A queued stop keeps its place under an error or a retry park, but
+        // assessment may stop waiting for it.
+        const queuedStopParked =
+          cur.dreamingQueuedAt !== null && !LIVE_AGENT_STATES.includes(projectedState as never);
+        if (dreamErrored || queuedStopParked) await releaseReview(cur.taskId);
         // An Idle the control plane never applied (its signal superseded by
         // this snapshot's high-water) still owes the quiescence demand the live
         // Idle receipt arms in its transaction. The demand joins the snapshot's
