@@ -5284,6 +5284,11 @@ describePostgres("account Git PAT authority races", () => {
     return { f, id, before };
   }
 
+  function locksPolledTask(statement: string) {
+    // The receipt fence has a task-liveness EXISTS, but its FOR UPDATE only locks receipt rows.
+    return /\bfrom\s+"([^"]+)"/i.exec(statement)?.[1] === "tasks" && isTaskRowLock(statement);
+  }
+
   async function pollCardCursor(projectId: string) {
     return writer.query<{ seq: string }>(
       "select seq::text from project_task_card_counters where project_id=$1",
@@ -5315,7 +5320,7 @@ describePostgres("account Git PAT authority races", () => {
       trace.stop();
       expect(f.sends).toEqual(["getPullRequest"]);
       expect(
-        trace.queries.filter(({ sql, errorCode }) => isTaskRowLock(sql) || errorCode === "55P03"),
+        trace.queries.filter(({ sql, errorCode }) => locksPolledTask(sql) || errorCode === "55P03"),
       ).toEqual([]);
       const updated = await pollState(id);
       expect(updated).toMatchObject({
@@ -5414,7 +5419,7 @@ describePostgres("account Git PAT authority races", () => {
       trace?.stop();
       trace?.restore();
     }
-    expect(trace.queries.some(({ sql }) => isTaskRowLock(sql))).toBe(true);
+    expect(trace.queries.some(({ sql }) => locksPolledTask(sql))).toBe(true);
     expect(await pollState(id)).toMatchObject({ due: urgent, verdict: "mergeable", token: null });
   });
 
@@ -12029,7 +12034,7 @@ describePostgres("account Git PAT authority races", () => {
                   trace.restore();
                 }
                 expect(response).toHaveBeenCalledOnce();
-                expect(trace.queries.some(({ sql }) => isTaskRowLock(sql))).toBe(true);
+                expect(trace.queries.some(({ sql }) => locksPolledTask(sql))).toBe(true);
                 expect(await pollState(request.id)).toMatchObject({
                   verdict: "checking",
                   observed: expect.any(String) as string,
