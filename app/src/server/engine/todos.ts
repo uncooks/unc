@@ -2424,14 +2424,10 @@ export async function mcpFinishAssignment(
   );
   if (claimed.length === 0) throw new McpToolError("todo already completed");
 
-  // Cascade: if parent is a blocker todo, notify the parent's target to resolve_blocker.
-  //
-  // Only while the parent is still OPEN. A blocker whose raiser was retired is
-  // cancelled with it (`engine/agent-retire.ts`), and `mcpResolveBlocker` rejects
-  // an already-completed todo — so cascading here would hand the coordinator an
-  // instruction ("call resolve_blocker(#X)") that can only throw. A finished
-  // child of a dead blocker falls through to the ordinary forward-outcome path
-  // below, which is exactly what the assigner needs.
+  // Cascade only to an open parent blocker. The coordinator receives
+  // `todos resolve X --file PATH`, where X is the parent blocker's todo number.
+  // If the blocker is closed, including when its raiser retires, forward the
+  // assignment outcome to the assigner instead.
   if (t.parentTodoId !== null) {
     const parentRows = await db.select().from(todos).where(eq(todos.id, t.parentTodoId)).limit(1);
     const parent = parentRows[0];
