@@ -757,7 +757,6 @@ describePostgres("Git push credential row locking", () => {
       baseBranch: "goals-487",
       dirty: true,
     });
-    const executing = must(await resolveTaskState(seed.db, s.taskId), "goal state");
     await deferredPostCommitWork.run([], () =>
       mcpSetTaskProgress(
         seed.db,
@@ -770,8 +769,6 @@ describePostgres("Git push credential row locking", () => {
         {
           pct: 100,
           note: "Goal complete",
-          expected_revision: executing.revision,
-          expected_cycle: executing.cycle,
         },
         { commandId: `goal-progress-${s.taskId}` },
       ),

@@ -7776,7 +7776,7 @@ describe("address-only outbound: task transitions do not mirror prose", () => {
           });
           await answerQuestionAsUser(db, {
             taskId: fixture.taskId,
-            todoId: asked.todoId,
+            todoSeq: asked.id,
             userWire: "user_testuser",
             answers: ["Yes"],
           });

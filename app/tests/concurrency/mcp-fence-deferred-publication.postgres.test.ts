@@ -971,7 +971,7 @@ describePostgres("MCP mutation fence defers UI/task publications", () => {
       broadcasts.length = 0;
 
       await answerQuestionAsUser(db, {
-        todoId: asked.todoId,
+        todoSeq: asked.id,
         answers: ["the dense one"],
         userWire: "user_testuser",
         userId: f.s.userId,

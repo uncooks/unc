@@ -2271,7 +2271,7 @@ describePostgres("goal child lock order", () => {
           (guard) =>
             dismissQuestionAsUser(actor.db, {
               taskId: f.taskId,
-              todoId: id,
+              todoSeq: 1,
               message: "Dismiss",
               userWire: "user",
               userId: f.userId,
@@ -2281,7 +2281,7 @@ describePostgres("goal child lock order", () => {
       else
         await dismissQuestionAsUser(actor.db, {
           taskId: f.taskId,
-          todoId: id,
+          todoSeq: 1,
           message: "Dismiss",
           userWire: "user",
           userId: f.userId,
@@ -3910,7 +3910,7 @@ describePostgres("goal child lock order", () => {
           kind.endsWith("dismiss")
             ? dismissQuestionAsUser(actor.db, {
                 taskId: source.taskId,
-                todoId: source.id,
+                todoSeq: source.seq,
                 userId: goal.fixture.userId,
                 userWire: "user_joe",
                 message: citation ? `Dismissed directly; see ${citation}` : "Dismissed directly",
@@ -3918,7 +3918,7 @@ describePostgres("goal child lock order", () => {
               })
             : answerQuestionAsUser(actor.db, {
                 taskId: source.taskId,
-                todoId: source.id,
+                todoSeq: source.seq,
                 projectId: goal.fixture.projectId,
                 userId: goal.fixture.userId,
                 userWire: "user_joe",
@@ -3929,7 +3929,7 @@ describePostgres("goal child lock order", () => {
     if (kind === "local dismiss")
       return dismissQuestionAsUser(actor.db, {
         taskId: source.taskId,
-        todoId: source.id,
+        todoSeq: source.seq,
         userId: goal.fixture.userId,
         userWire: "user_joe",
         message: "Dismissed directly",

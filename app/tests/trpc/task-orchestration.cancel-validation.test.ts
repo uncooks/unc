@@ -1,3 +1,4 @@
+import { validationCredentials } from "../helpers/action-envelope";
 import { createParticipationPeer, expectTaskParticipation } from "../helpers/task-participation";
 import { seedTaskOwners } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -282,22 +283,22 @@ describe("task.cancelValidation", () => {
         .set({ isValidator: true })
         .where(eq(roles.id, scaffold.workerRoleId));
       const result = await seedSubmittedResultV2(database.db, scaffold.taskId);
-      const requested = await requestValidation(database.db, {
+      const caller = taskOrchestrationRouter.createCaller(ctx(database.db, scaffold));
+      const requested = await caller.requestValidation({
         taskId: scaffold.taskId,
+        projectId: scaffold.projectId,
         kind: "result",
-        resultAttempt: {
-          projectId: scaffold.projectId,
+        ...(await validationCredentials(database.db, scaffold.taskId, {
+          kind: "result_attempt",
           resultId: result.resultId,
           attemptId: result.attemptId,
-          commitSha: null,
-        },
+        })),
       });
       const [pass] = await database.db
         .select()
         .from(validations)
         .where(eq(validations.id, requested.validationId));
       if (!pass?.roundId) throw new Error("Result round missing");
-      const caller = taskOrchestrationRouter.createCaller(ctx(database.db, scaffold));
       await caller.cancelValidation({
         projectId: scaffold.projectId,
         taskId: scaffold.taskId,

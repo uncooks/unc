@@ -223,7 +223,7 @@ describePostgres("cross-path canonical lock order", () => {
     return mcpCreateGoalChild(
       writer.db,
       fixture.session,
-      { user_managed: false, title, content: "Implement the exact child", workflow: "W" },
+      { user_managed: false, title, assignment: "Implement the exact child", workflow: "W" },
       hooks,
     );
   }

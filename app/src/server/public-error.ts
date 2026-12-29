@@ -8,14 +8,14 @@ import { isRepoNotReadyError } from "@/server/git/repo-not-ready";
 import { isRuntimeRequiredError } from "@/server/git/runtime-required";
 import { TRPCError } from "@trpc/server";
 import { getHTTPStatusCodeFromError } from "@trpc/server/http";
-import { isMcpToolError, mcpFailureMessage } from "@/server/engine/mcp-tool-error";
+import { isMcpToolError } from "@/server/engine/mcp-tool-error";
 import { INTERNAL_SERVER_ERROR_MESSAGE } from "@/server/engine/messages/sentinels";
 import { CommandNotDispatchedError, isCommandAckLostError } from "@/server/runtime/command-errors";
 import { SessionSupersededError } from "@/server/runtime/session-superseded-error";
 
 export { INTERNAL_SERVER_ERROR_MESSAGE };
 
-/** Public refusals and validated recovery fields supply text. Causes stay server-side. */
+/** Public refusals and explicitly safe messages supply text. Causes stay server-side. */
 export function publicErrorMessage(error: unknown): string {
   if (error instanceof AccountDeletionStartedError || error instanceof ProjectDeletionStartedError)
     return error.message;
@@ -34,7 +34,7 @@ export function publicErrorMessage(error: unknown): string {
     return "busy, try again";
   if (error instanceof Error && isMcpToolError(error)) {
     return error.failure
-      ? (error.safePublicMessage ?? mcpFailureMessage(error.recovery))
+      ? (error.safePublicMessage ?? INTERNAL_SERVER_ERROR_MESSAGE)
       : error.message;
   }
   if (error instanceof Error && (isRepoNotReadyError(error) || isRuntimeRequiredError(error)))

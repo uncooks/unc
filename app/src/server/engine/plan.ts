@@ -3784,9 +3784,8 @@ export async function releaseApprovedPlan(
     admission?: SchedulerAdmissionHooks;
     hooks?: ApprovedPlanReleaseHooks;
   },
-  authority?: SessionAuthority,
 ): Promise<void> {
-  await releaseApprovedPlanAttempt(db, opts, authority);
+  await releaseApprovedPlanAttempt(db, opts);
 }
 
 /** Durable phase 3 for batches whose capture fan-in outlives the tool invocation. */

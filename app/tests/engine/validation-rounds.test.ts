@@ -2414,12 +2414,19 @@ describe("validation rounds", () => {
           })
           .where(eq(agents.id, value.s.coordinator.id));
         const { requestValidation } = await import("@/server/engine/validation");
+        const { validationCredentials } = await import("../helpers/action-envelope");
+        const rendered = await validationCredentials(value.db, value.s.taskId, {
+          kind: "result_attempt",
+          ...value.result,
+        });
         const request = requestValidation(value.db, {
           taskId: value.s.taskId,
           kind: "result",
-          ingress: "mcp_agent",
+          ingress: "browser",
           commandId: `topology-${deliveryCode}`,
-          resultAttempt: { projectId: value.s.projectId, ...value.result, commitSha: null },
+          renderedRequest: rendered.request,
+          participantUserId: value.s.userId,
+          requesterUserId: value.s.userId,
         });
         if (deliveryCode === "required") {
           await expect(request).rejects.toThrow(/writable host snapshots/);

@@ -1871,7 +1871,6 @@ describe("delivery-owned agent spawn claim", () => {
 
       const spawn = await respawnAgent(db, workerId, {
         manual: true,
-        expectedExecutionGeneration: observed?.executionGeneration ?? 0,
         expectedStates: DEAD_SPAWN_STATES,
       });
       expect(spawn).toBe("stale");

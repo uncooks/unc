@@ -738,11 +738,11 @@ describe("search-floor", () => {
       ).toBe(0.05);
     });
 
-    it("falls back to a custom ε₀ on an empty corpus", () => {
-      expect(
-        resolveSearchCalibration({ descVectors: [], chunkVectorsByMemory: [] }, { epsilon0: 0.07 })
-          .epsilon,
-      ).toBe(0.07);
+    it("falls back to ε₀ and no floor on an empty corpus", () => {
+      expect(resolveSearchCalibration({ descVectors: [], chunkVectorsByMemory: [] })).toEqual({
+        epsilon: 0.05,
+        floor: null,
+      });
     });
 
     it("non-default percentile shifts the floor — p10 < p90", () => {

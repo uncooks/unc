@@ -1242,13 +1242,13 @@ describe("MCP presentation foundation", () => {
     ).toThrow("Duplicate MCP tool renderer: list_agents");
   });
 
-  it("keeps machine error bytes while presenting agent error and recovery fields", () => {
+  it("keeps machine error bytes while presenting plain text errors", () => {
     expect(errText("blocked", "machine")).toEqual({
       content: [{ type: "text", text: '{"error":"blocked"}' }],
       isError: true,
     });
-    expect(errText("blocked", "text", { retry: "start the worker", available: true })).toEqual({
-      content: [{ type: "text", text: "error: blocked\nretry: start the worker\navailable: yes" }],
+    expect(errText("blocked", "text")).toEqual({
+      content: [{ type: "text", text: "error: blocked" }],
       isError: true,
     });
   });

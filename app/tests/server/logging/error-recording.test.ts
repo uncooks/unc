@@ -408,41 +408,6 @@ describe("public failure responses", () => {
       failure: false,
     });
     expect(publicErrorMessage(otherBundle)).toBe("Task is closed");
-    const uploadIntentId = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
-    const recovery = { kind: "slack_upload" as const, uploadIntentId };
-    const uploadFailure = new McpToolError(internal, { failure: true, cause, recovery });
-    const safeUpload = `File upload failed (Internal server error). upload_intent_id: ${uploadIntentId}`;
-    expect(uploadFailure.message).toBe(safeUpload);
-    expect(uploadFailure.cause).toBe(cause);
-    expect(publicErrorMessage(uploadFailure)).toBe(safeUpload);
-    expect(
-      publicErrorMessage(
-        new McpToolError(internal, {
-          failure: true,
-          cause,
-          recovery: { kind: "slack_upload", uploadIntentId: uploadIntentId.toLowerCase() },
-        }),
-      ),
-    ).toBe(safeUpload.replace(uploadIntentId, uploadIntentId.toLowerCase()));
-
-    expect(
-      publicErrorMessage(
-        Object.assign(new Error(internal), {
-          [Symbol.for("unc.McpToolError")]: true,
-          failure: true,
-          recovery,
-        }),
-      ),
-    ).toBe(safeUpload);
-    expect(
-      publicErrorMessage(
-        new McpToolError(internal, {
-          failure: true,
-          cause,
-          recovery: { kind: "slack_upload", uploadIntentId: internal },
-        }),
-      ),
-    ).toBe("Internal server error");
   });
 });
 

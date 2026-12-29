@@ -1943,13 +1943,6 @@ describe("task memory stages", () => {
     expect(
       await effectiveMemoryReadDb(db, s.projectId, [s.taskId]).select().from(memories),
     ).toEqual([]);
-    expect(
-      (
-        await effectiveMemoryReadDb(db, s.projectId, [s.taskId], { includeConflictedDeletes: true })
-          .select()
-          .from(memories)
-      )[0]?.content,
-    ).toBe(snapshot.markerContent);
     const mock = makeMockServer();
     registerMemoryTools(mock.server, db, session(), wireRunner, new Set(), undefined, true);
     const fetched = await call(mock.handlers, "get_memory", { id: 1 });

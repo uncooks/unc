@@ -5877,7 +5877,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
           ),
         ).toBe("locked");
         waking = second.db.transaction((tx) =>
-          wakeConversationalTaskInTransaction(tx, f.taskId, now, { recordCard: false }),
+          wakeConversationalTaskInTransaction(tx, f.taskId, now),
         );
         const both = Promise.allSettled([projecting, waking]);
         expect(await env.waitUntilBlocked(second, { operation: waking })).toContain(first.pid);

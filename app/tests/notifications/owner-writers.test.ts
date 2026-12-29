@@ -177,7 +177,7 @@ describe("resolve-writer matrix", () => {
         (guard) => {
           const opts = {
             taskId: f.taskId,
-            todoId: question.id,
+            todoSeq: question.seq,
             userId: f.userId,
             userWire: "user_testuser",
             browserAction: { ...guard, command },

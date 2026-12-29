@@ -69,8 +69,6 @@ export interface EnqueueEmailInput {
   text: string;
   /** The row settles as `expired` instead of sending once this passes (e.g. the link's expiry). */
   expiresAt?: Date;
-  /** Defaults to `<tag>.<ulid>`. An existing key makes the call a no-op. */
-  idempotencyKey?: string;
 }
 
 /**
@@ -83,7 +81,7 @@ export async function enqueueEmail(
 ): Promise<{ id: string; idempotencyKey: string }> {
   if (!emailEnabled()) throw new EmailDisabledError();
   const id = ulid();
-  const idempotencyKey = input.idempotencyKey ?? `${input.tag}.${id.toLowerCase()}`;
+  const idempotencyKey = `${input.tag}.${id.toLowerCase()}`;
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- The email outbox is not a task entity.
   const insert = db
     .insert(emailOutbox)

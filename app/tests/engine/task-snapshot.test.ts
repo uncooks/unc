@@ -1,3 +1,4 @@
+import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { eq } from "drizzle-orm";
@@ -8,10 +9,18 @@ import {
   resolveTaskSnapshot,
   resolveValidationState,
   resolveSidebarContext,
-  type ValidationRow,
 } from "@/server/engine/task-views";
 import { insertTaskEventRow } from "@/server/engine/events";
-import { agents, events, projects, tasks, users, roles } from "@/server/db/schema";
+import {
+  agents,
+  events,
+  projects,
+  tasks,
+  users,
+  roles,
+  validations,
+  validationRounds,
+} from "@/server/db/schema";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { isTaskChatCaughtUp } from "@/lib/task-catchup";
 import { clientTaskProjectionSchema } from "@/lib/task-client-projection";
@@ -476,29 +485,33 @@ describe("task-snapshot-plan-consistency", () => {
       const s = await scaffoldTask(db, { taskStatus: "running" });
       const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
       if (!task) throw new Error("snapshot fixture row missing");
-      const pass = (status: ValidationRow["status"]): ValidationRow => ({
-        id: ulid(),
-        planId: null,
-        attemptId: "attempt-1",
-        kind: "result",
-        purpose: null,
-        status,
-        roundStatus: null,
-        roundCancelledByMember: false,
-        openFindingCount: 0,
-        highestOpenSeverity: null,
-        findings: [],
-        canActOnFindings: true,
-        attempt: 1,
-        automatic: false,
-        validatorAgentId: null,
-        validator: null,
-        commitSha: null,
-        createdAt: new Date(),
-        completedAt: null,
+      const { resultId, attemptId } = await seedSubmittedResultV2(db, s.taskId);
+      const roundId = ulid();
+      const passId = ulid();
+      await db.insert(validationRounds).values({
+        id: roundId,
+        projectId: s.projectId,
+        taskId: s.taskId,
+        targetKind: "result",
+        resultId,
+        attemptId,
       });
-      const reviewing = async (status: ValidationRow["status"]) =>
-        (await resolveValidationState(db, task, [pass(status)])).codeReviewing;
+      await db.insert(validations).values({
+        id: passId,
+        projectId: s.projectId,
+        taskId: s.taskId,
+        number: 1,
+        roundId,
+        attemptId,
+        kind: "result",
+        status: "queued",
+      });
+      const reviewing = async (status: typeof validations.$inferSelect.status) => {
+        await db.update(validations).set({ status }).where(eq(validations.id, passId));
+        const view = await resolveValidationState(db, task);
+        expect(view.validations).toMatchObject([{ id: passId, status }]);
+        return view.codeReviewing;
+      };
       expect(await reviewing("queued")).toBe(true);
       expect(await reviewing("running")).toBe(true);
       for (const terminal of ["completed", "errored", "cancelled", "unavailable"] as const) {

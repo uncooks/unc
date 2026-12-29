@@ -285,13 +285,11 @@ export function resolveSearchCalibration(
   input: TieBreakEpsilonInput,
   {
     topK = 8,
-    epsilon0 = 0.05,
     sampleSize = 300,
     seed = 1,
     percentile = DEFAULT_SEARCH_FLOOR_PERCENTILE,
   }: {
     topK?: number;
-    epsilon0?: number;
     sampleSize?: number;
     seed?: number;
     percentile?: number;
@@ -303,6 +301,7 @@ export function resolveSearchCalibration(
   // Gather indexable memory indices (have a desc vector).
   const indexable: number[] = [];
   for (let i = 0; i < N; i++) if (descVectors[i]) indexable.push(i);
+  const epsilon0 = 0.05;
   if (indexable.length < 2) return { epsilon: epsilon0, floor: null };
 
   // Sample proxy queries from the indexable set.

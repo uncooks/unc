@@ -3168,7 +3168,7 @@ describe("what an exit does with an armed marker", () => {
 
     // And the fence still holds: reconnect auto-resume stands down.
     vi.mocked(sendRuntimeCommand).mockClear();
-    await resumeInterruptedAgents(f.db, f.runtimeId);
+    await resumeInterruptedAgents(f.db, { runtimeId: f.runtimeId });
     expect((await row(f, f.workerId)).state).toBe("unknown");
     expect(spawnCommandsFor(f.workerId)).toHaveLength(0);
   });
@@ -3315,7 +3315,7 @@ describe("what a socket close does with an armed marker", () => {
       await reconnect(f);
       expect(localReadySessions().some((session) => session.runtimeId === f.runtimeId)).toBe(true);
       vi.mocked(sendRuntimeCommand).mockClear();
-      await resumeInterruptedAgents(f.db, f.runtimeId);
+      await resumeInterruptedAgents(f.db, { runtimeId: f.runtimeId });
 
       // Runtime process evidence, not command acceptance, owns the live state.
       expect((await row(f, f.workerId)).state).toBe("unknown");
@@ -3347,7 +3347,7 @@ describe("what a socket close does with an armed marker", () => {
 
     await reconnect(f);
     vi.mocked(sendRuntimeCommand).mockClear();
-    await resumeInterruptedAgents(f.db, f.runtimeId);
+    await resumeInterruptedAgents(f.db, { runtimeId: f.runtimeId });
     expect(spawnCommandsFor(f.workerId)).toHaveLength(0);
     expect((await row(f, f.workerId)).state).toBe("errored");
   });
@@ -3378,7 +3378,7 @@ describe("what a socket close does with an armed marker", () => {
 
     await reconnect(f);
     vi.mocked(sendRuntimeCommand).mockClear();
-    await resumeInterruptedAgents(f.db, f.runtimeId);
+    await resumeInterruptedAgents(f.db, { runtimeId: f.runtimeId });
     expect((await row(f, f.workerId)).state).toBe("unknown");
     expect(spawnCommandsFor(f.workerId)).toHaveLength(0);
   });
@@ -3399,7 +3399,7 @@ describe("what a socket close does with an armed marker", () => {
 
     await reconnect(f);
     vi.mocked(sendRuntimeCommand).mockClear();
-    await resumeInterruptedAgents(f.db, f.runtimeId);
+    await resumeInterruptedAgents(f.db, { runtimeId: f.runtimeId });
     await resumeRetryParkedAgent(f.db, { agentId: f.workerId });
 
     expect((await row(f, f.workerId)).state).toBe("unknown");

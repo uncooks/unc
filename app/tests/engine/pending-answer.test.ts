@@ -22,17 +22,17 @@ describe("answer admission against question changes", () => {
 
   async function question(
     questions: { content: string; choices?: string[] }[] = [{ content: "Ship it?" }],
-  ): Promise<{ s: ScaffoldResult; todoId: string }> {
+  ): Promise<{ s: ScaffoldResult; todoId: string; todoSeq: number }> {
     const s = await scaffoldTask(db);
-    const { todoId } = await mcpAskUser(db, buildMcpSession(s, "coordinator"), {
+    const { todoId, id: todoSeq } = await mcpAskUser(db, buildMcpSession(s, "coordinator"), {
       user: "user_testuser",
       questions,
     });
-    return { s, todoId };
+    return { s, todoId, todoSeq };
   }
 
   it("refuses a local answer when a merge commits between its read and its claim", async () => {
-    const { s, todoId } = await question();
+    const { s, todoId, todoSeq } = await question();
     const merged = [{ content: "Ship it?" }, { content: "And when?" }];
     let transactions = 0;
     let merges = 0;
@@ -54,7 +54,7 @@ describe("answer admission against question changes", () => {
 
     await expect(
       answerQuestionAsUser(racing, {
-        todoId,
+        todoSeq,
         answers: ["yes"],
         userWire: "user_testuser",
         taskId: s.taskId,

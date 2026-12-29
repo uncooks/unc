@@ -590,7 +590,7 @@ describe("consecutive ask_user calls merge into the open question", () => {
     await ask({ questions: [{ content: "B?" }] });
 
     await answerQuestionAsUser(db, {
-      todoId: first.todoId,
+      todoSeq: first.id,
       answers: ["a", "b"],
       userWire: "user_testuser",
       taskId: s.taskId,
@@ -605,7 +605,7 @@ describe("consecutive ask_user calls merge into the open question", () => {
   it("creates a new todo once the previous question is answered or dismissed", async () => {
     const answered = await ask({ questions: [{ content: "A?" }] });
     await answerQuestionAsUser(db, {
-      todoId: answered.todoId,
+      todoSeq: answered.id,
       answers: ["a"],
       userWire: "user_testuser",
       taskId: s.taskId,

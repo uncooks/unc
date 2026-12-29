@@ -75,7 +75,6 @@ import { failRunningValidationsForAgent } from "@/server/engine/validation";
 import {
   mcpSubmitPlan,
   recordPlanApproval,
-  releaseApprovedPlan,
   releaseApprovedPlanAttempt,
 } from "@/server/engine/plan";
 import { registerUiTaskSubscriber } from "@/server/ui/hub";
@@ -1654,7 +1653,7 @@ describe("session-authority-post-boundary-tails", () => {
       // The release commit publishes before it returns; the next transaction
       // on this handle is the approval's background delivery.
       const gated = pauseBeforeFirstTransaction(db, gate, { armWhen: () => frames.length > 0 });
-      const release = releaseApprovedPlan(gated, { taskId: seeded.taskId }, authority);
+      const release = releaseApprovedPlanAttempt(gated, { taskId: seeded.taskId }, authority);
       await awaitGateBeforeSettle(
         gate,
         release.then(() => flushBackgroundWork()),

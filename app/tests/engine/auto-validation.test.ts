@@ -4293,40 +4293,23 @@ describe("deferred solo Result round", () => {
       const submitted = await submitExactResult(db, s, "deferred-manual", {
         reviewDreamOwed: true,
       });
-      const { requestValidation } = await import("@/server/engine/validation");
-      const resultAttempt = {
-        projectId: s.projectId,
+      const credentials = await validationCredentials(db, s.taskId, {
+        kind: "result_attempt",
         resultId: submitted.resultId,
         attemptId: submitted.attemptId,
-        commitSha: null,
+      });
+      const caller = taskOrchestrationRouter.createCaller(buildCtx(db, s));
+      const manualRequest = {
+        projectId: s.projectId,
+        taskId: s.taskId,
+        kind: "result" as const,
+        ...credentials,
       };
       const owed = /waiting for the coordinator's memory review/;
-      // The browser RPC with the witness the status line rendered for the attempt.
-      await expect(
-        taskOrchestrationRouter.createCaller(buildCtx(db, s)).requestValidation({
-          projectId: s.projectId,
-          taskId: s.taskId,
-          kind: "result",
-          ...(await validationCredentials(db, s.taskId, {
-            kind: "result_attempt",
-            resultId: submitted.resultId,
-            attemptId: submitted.attemptId,
-          })),
-        }),
-      ).rejects.toMatchObject({
+      await expect(caller.requestValidation(manualRequest)).rejects.toMatchObject({
         code: "PRECONDITION_FAILED",
         message: expect.stringMatching(owed) as string,
       });
-      // Agent admission.
-      await expect(
-        requestValidation(db, {
-          taskId: s.taskId,
-          kind: "result",
-          ingress: "mcp_agent",
-          commandId: "deferred-manual-rest",
-          resultAttempt,
-        }),
-      ).rejects.toThrow(owed);
       // A coordinator-requested round (`openRound`).
       await expect(
         openRound(db, {
@@ -4357,14 +4340,14 @@ describe("deferred solo Result round", () => {
       // unavailability on the owed attempt either.
       await db.update(roles).set({ isValidator: false }).where(eq(roles.id, s.workerRoleId));
       await expect(
-        requestValidation(db, {
-          taskId: s.taskId,
-          kind: "result",
-          ingress: "mcp_agent",
+        caller.requestValidation({
+          ...manualRequest,
           commandId: "deferred-manual-unavailable",
-          resultAttempt,
         }),
-      ).rejects.toThrow(owed);
+      ).rejects.toMatchObject({
+        code: "PRECONDITION_FAILED",
+        message: expect.stringMatching(owed) as string,
+      });
       await expect(
         ensureResultAttemptValidation(db, {
           taskId: s.taskId,

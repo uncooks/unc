@@ -611,7 +611,6 @@ interface WakeOptions {
   pendingInputId?: string;
   classifyClaimedInput?: boolean;
   source?: "user" | "system";
-  recordCard?: boolean;
   /** The task row when the caller already read it; skips the linked-input scan when none can apply. */
   recipient?: LinkedInputRecipient;
 }
@@ -855,13 +854,11 @@ export async function wakeConversationalTaskInTransaction(
           predicate: and(eq(taskEffects.state, "succeeded"), isNull(taskEffects.result)),
         });
       }
-      if (opts?.recordCard !== false) {
-        await recordTaskCardUpsert(tx, {
-          projectId: task.projectId,
-          taskId,
-          writerKind: "task",
-        });
-      }
+      await recordTaskCardUpsert(tx, {
+        projectId: task.projectId,
+        taskId,
+        writerKind: "task",
+      });
       return {
         ...noWake("deferred"),
         wakeOwnerAgentId: lockedCoordinator.id,
@@ -905,13 +902,11 @@ export async function wakeConversationalTaskInTransaction(
   });
   if (!appended.applied) return noWake("refused");
   await requestCanvasPulls(tx, { taskId });
-  if (opts?.recordCard !== false) {
-    await recordTaskCardUpsert(tx, {
-      projectId: task.projectId,
-      taskId,
-      writerKind: "task",
-    });
-  }
+  await recordTaskCardUpsert(tx, {
+    projectId: task.projectId,
+    taskId,
+    writerKind: "task",
+  });
   return {
     verdict: "resumed",
     resumed: true,

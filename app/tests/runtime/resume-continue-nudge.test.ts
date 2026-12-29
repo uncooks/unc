@@ -399,7 +399,7 @@ describe("resumeInterruptedAgents — resume-continue nudge enqueue", () => {
           .update(agents)
           .set({ state: "working", pid: 100, resumeNudgePending: false })
           .where(eq(agents.id, coordinatorAgentId));
-        await resumeInterruptedAgents(db, runtimeId, { authority: authorities.get(runtimeId) });
+        await resumeInterruptedAgents(db, { runtimeId, authority: authorities.get(runtimeId) });
         await flushBackgroundWork();
         await sweep();
         const nudge = must(
@@ -548,7 +548,7 @@ describe("resumeInterruptedAgents — resume-continue nudge enqueue", () => {
         })
         .where(eq(agents.id, workerAgentId));
 
-      await resumeInterruptedAgents(db, runtimeId);
+      await resumeInterruptedAgents(db, { runtimeId });
 
       const row = (await db.select().from(agents).where(eq(agents.id, workerAgentId)).limit(1))[0];
       expect(row?.state).toBe("unknown");
@@ -585,7 +585,8 @@ describe("resumeInterruptedAgents — resume-continue nudge enqueue", () => {
         .where(eq(agents.id, coordinatorAgentId))
         .returning();
       let tookOver = false;
-      await resumeInterruptedAgents(db, runtimeId, {
+      await resumeInterruptedAgents(db, {
+        runtimeId,
         authority: {
           ...reconnectAuthority,
           async runFenced(root, write) {
@@ -596,6 +597,9 @@ describe("resumeInterruptedAgents — resume-continue nudge enqueue", () => {
         },
       });
       expect(tookOver).toBe(true);
+      await expect(
+        resumeInterruptedAgents(db, { runtimeId, authority: reconnectAuthority }),
+      ).rejects.toMatchObject({ name: "SessionSupersededError" });
       expect((await db.select().from(agents).where(eq(agents.id, coordinatorAgentId)))[0]).toEqual(
         interrupted,
       );
@@ -630,7 +634,7 @@ describe("resumeInterruptedAgents — resume-continue nudge enqueue", () => {
       } as WebSocket;
       unsubscribe = registerUiTaskSubscriber(taskId, ws, "verbose", fixture);
       const eventId = await withDeferredSpawnDispatch(db, async () => {
-        await resumeInterruptedAgents(db, runtimeId, { authority });
+        await resumeInterruptedAgents(db, { runtimeId, authority });
         expect(await pendingNudgeRowsFor(db, coordinatorAgentId)).toHaveLength(1);
         const transcript = await db.select().from(events).where(eq(events.taskId, taskId));
         const event = must(
@@ -677,7 +681,7 @@ describe("resumeInterruptedAgents — resume-continue nudge enqueue", () => {
         })
         .where(eq(agents.id, workerAgentId));
 
-      await resumeInterruptedAgents(db, runtimeId);
+      await resumeInterruptedAgents(db, { runtimeId });
 
       const row = (await db.select().from(agents).where(eq(agents.id, workerAgentId)).limit(1))[0];
       // Process state remains unknown until exact runtime evidence arrives.
@@ -790,7 +794,7 @@ describe("resume-continue nudge after a later stopped error", () => {
       const afterStoppedExit = await owner();
       await handleRuntimeSocketClosed(runtimeId, authorities.get(runtimeId));
       await reconnectRuntime(db, runtimeId);
-      await resumeInterruptedAgents(db, runtimeId, { authority: authorities.get(runtimeId) });
+      await resumeInterruptedAgents(db, { runtimeId, authority: authorities.get(runtimeId) });
       await emit({ type: "AgentSpawned", pid: 303 });
       await emit({ type: "AgentStateChanged", state: { newState: "idle" } });
       expect(afterCrashRecovery.resumeNudgePending).toBe(false);
@@ -1449,7 +1453,7 @@ describe("unobserved Idle — stranded incomplete-todos reminder and snapshot qu
       await handleRuntimeSignal(activeAgentsFor(runtimeId, []), fakeCtx(runtimeId));
       expect((await agentRow(db, workerAgentId)).state).toBe("unknown");
 
-      await resumeInterruptedAgents(db, runtimeId, { authority: authorities.get(runtimeId) });
+      await resumeInterruptedAgents(db, { runtimeId, authority: authorities.get(runtimeId) });
       const respawned = await agentRow(db, workerAgentId);
       expect(respawned.turnIncarnationId).not.toBe(TEST_SPAWN_INCARNATION_ID);
       await emit({ type: "AgentSpawned", pid: 202 });

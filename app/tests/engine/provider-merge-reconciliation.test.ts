@@ -10604,8 +10604,6 @@ describe("goal document publication after matched merge", () => {
             proposalIds: [proposalId],
           }),
         );
-        const state = await resolveTaskState(db, seeded.taskId);
-        if (!state) throw new Error("goal state missing");
         await mcpSetTaskProgress(
           db,
           buildMcpSession(seeded, "coordinator", {
@@ -10616,8 +10614,6 @@ describe("goal document publication after matched merge", () => {
           {
             pct: 100,
             note: "Goal ready",
-            expected_cycle: state.cycle,
-            expected_revision: state.revision,
           },
           { commandId: "stale-goal-ready" },
         );
@@ -10740,8 +10736,6 @@ describe("goal document publication after matched merge", () => {
           {
             pct: 100,
             note: "Documents ready",
-            expected_cycle: state.cycle,
-            expected_revision: state.revision,
           },
           { commandId: `${commandKey}-ready` },
         );
@@ -10935,16 +10929,12 @@ describe("goal document publication after matched merge", () => {
           },
           documentProposalMutationCommand(session, "update_document", 81),
         );
-        const state = await resolveTaskState(db, seeded.taskId);
-        if (!state) throw new Error("goal state missing");
         await mcpSetTaskProgress(
           db,
           session,
           {
             pct: 100,
             note: "Goal ready",
-            expected_cycle: state.cycle,
-            expected_revision: state.revision,
           },
           { commandId: "goal-result-ready" },
         );
@@ -11083,8 +11073,6 @@ describe("goal document publication after matched merge", () => {
       });
       if (!repair) throw new Error("merge repair context missing");
       await db.update(agents).set({ state: "working" }).where(eq(agents.id, goalie.id));
-      const state = await resolveTaskState(db, f.seeded.taskId);
-      if (!state) throw new Error("goal state missing");
       await mcpSetTaskProgress(
         db,
         {
@@ -11096,8 +11084,6 @@ describe("goal document publication after matched merge", () => {
         {
           pct: 100,
           note: "Repair ready",
-          expected_cycle: state.cycle,
-          expected_revision: state.revision,
         },
         { commandId: "goal-postmerge-repair-ready" },
       );
@@ -11192,16 +11178,12 @@ describe("goal document publication after matched merge", () => {
           scopeTaskId: seeded.taskId,
           scopeProjectId: seeded.projectId,
         });
-        const state = await resolveTaskState(db, seeded.taskId);
-        if (!state) throw new Error("goal state missing");
         await mcpSetTaskProgress(
           db,
           session,
           {
             pct: 100,
             note: "Goal ready",
-            expected_cycle: state.cycle,
-            expected_revision: state.revision,
           },
           { commandId: "implicit-goal-result-ready" },
         );

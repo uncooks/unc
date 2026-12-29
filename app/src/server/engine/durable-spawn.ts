@@ -62,8 +62,7 @@ export type DurableSpawnOptions = ExecuteSpawnWorkerOptions & {
  */
 export async function armDurableSpawnLaunch(opts: DurableSpawnOptions): Promise<string> {
   const authority = opts.authority ?? authorityForRuntime(opts.coordinatorRuntimeId);
-  const spawnIncarnationId =
-    opts.preparedLaunch?.spawnIncarnationId ?? opts.spawnIncarnationId ?? crypto.randomUUID();
+  const spawnIncarnationId = opts.spawnIncarnationId ?? crypto.randomUUID();
   const [identity] = await opts.db
     .select({
       wireName: agents.wireName,
@@ -82,7 +81,7 @@ export async function armDurableSpawnLaunch(opts: DurableSpawnOptions): Promise<
   const launch = durableSpawnLaunchSchema.parse(
     JSON.parse(
       JSON.stringify({
-        initialPrompt: opts.preparedLaunch?.initialPrompt ?? opts.initialPrompt,
+        initialPrompt: opts.initialPrompt,
         adapterType: opts.adapterType,
         model: opts.model,
         ...(opts.effort === undefined ? {} : { effort: opts.effort }),
@@ -128,7 +127,6 @@ export async function armDurableSpawnLaunch(opts: DurableSpawnOptions): Promise<
           eq(agents.id, opts.workerAgentId),
           eq(agents.runtimeId, opts.coordinatorRuntimeId),
           eq(agents.executionGeneration, opts.executionGeneration),
-          ...(opts.preparedLaunch ? [eq(agents.turnIncarnationId, spawnIncarnationId)] : []),
           isNull(agents.pid),
         ),
       )
@@ -177,7 +175,6 @@ export async function armDurableSpawnLaunch(opts: DurableSpawnOptions): Promise<
           requestId,
           restartBudget: opts.restartBudget ?? automaticRestartBudget(agent),
           autoResumeOnQuota: opts.autoResumeOnQuota,
-          ...(opts.userCommandId === undefined ? {} : { userCommandId: opts.userCommandId }),
           launch,
           ...(launch.codeTargetLaunch === undefined
             ? {}

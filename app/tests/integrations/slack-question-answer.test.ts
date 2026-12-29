@@ -79,13 +79,13 @@ describe("ask_user in the unc UI is unaffected by the Slack path", () => {
   it("still answers from the web: completed once, attributed to the answerer, delivered to the asker", async () => {
     const { s, fake } = await unboundTask();
 
-    const { todoId } = await mcpAskUser(db, buildMcpSession(s, "coordinator"), {
+    const { todoId, id: todoSeq } = await mcpAskUser(db, buildMcpSession(s, "coordinator"), {
       user: "user_testuser",
       questions: [{ content: "Ship it?" }],
     });
 
     await answerQuestionAsUser(db, {
-      todoId,
+      todoSeq,
       answers: ["yes, ship it"],
 
       userWire: "user_someone_else",
@@ -116,20 +116,20 @@ describe("ask_user in the unc UI is unaffected by the Slack path", () => {
 
   it("refuses a second answer to the same question", async () => {
     const { s } = await unboundTask();
-    const { todoId } = await mcpAskUser(db, buildMcpSession(s, "coordinator"), {
+    const { todoId, id: todoSeq } = await mcpAskUser(db, buildMcpSession(s, "coordinator"), {
       user: "user_testuser",
       questions: [{ content: "Ship it?" }],
     });
 
     await answerQuestionAsUser(db, {
-      todoId,
+      todoSeq,
       answers: ["first"],
       userWire: "user_testuser",
       taskId: s.taskId,
     });
     await expect(
       answerQuestionAsUser(db, {
-        todoId,
+        todoSeq,
         answers: ["second"],
         userWire: "user_testuser",
         taskId: s.taskId,
@@ -204,7 +204,7 @@ describe("questions with an attached Slack conversation", () => {
       expect(formatAskUserReply(merged)).not.toMatch(/Slack|delivery|queued|card/i);
       await answerQuestionAsUser(f.db, {
         taskId: f.s.taskId,
-        todoId: created.todoId,
+        todoSeq: created.id,
         userId: f.s.userId,
         userWire: "user_testuser",
         answers: ["Yes", "Tomorrow"],
@@ -226,7 +226,7 @@ describe("questions with an attached Slack conversation", () => {
     await core.drain();
     await answerQuestionAsUser(core.db, {
       taskId: core.s.taskId,
-      todoId: core.todoId,
+      todoSeq: (await core.todo())?.seq,
       userWire: "user_testuser",
       answers: ["Yes"],
     });

@@ -2072,16 +2072,12 @@ describe("goal child Result document staging", () => {
     );
     const selected = await proposalSource(f.db, descendant.result_ref);
     expect(selected.proposal.baseProposalId).toBe(head.proposalId);
-    const state = await resolveTaskState(f.db, f.goalId);
-    if (!state) throw new Error("goal state missing");
     await mcpSetTaskProgress(
       f.db,
       { ...session, isGoalie: true, scopeTaskId: f.goalId, scopeProjectId: f.child.projectId },
       {
         pct: 100,
         note: "Repair ready",
-        expected_cycle: state.cycle,
-        expected_revision: state.revision,
       },
       { commandId: "goal-repair-ready" },
     );

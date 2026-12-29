@@ -611,7 +611,6 @@ export interface CreateGoalChildInput {
   title: string;
   user_managed: boolean;
   assignment?: string;
-  content?: string;
   workflow: string;
   require_plan_approval?: boolean;
   from_result?: string;
@@ -692,7 +691,7 @@ export async function mcpCreateGoalChild(
     [];
   const goalTaskId = requireGoalie(session);
   if (typeof input.user_managed !== "boolean") throw new McpToolError("user_managed is required");
-  const assignment = input.assignment ?? input.content;
+  const assignment = input.assignment;
   if (!assignment?.trim()) {
     throw new McpToolError("assignment is required");
   }
@@ -1531,8 +1530,6 @@ export async function mcpCancelGoalChild(
   session: ResolvedMcpSession,
   input: {
     task_id: string;
-    expected_revision?: number;
-    expected_cycle?: number;
     expected_goal_task_id?: string | null;
   },
   identity?: { commandId: string },
@@ -1752,8 +1749,6 @@ export async function mcpPromoteTaskToBacklog(
   input: {
     task_id: string;
     reason?: string;
-    expected_revision?: number;
-    expected_cycle?: number;
     expected_goal_task_id?: string | null;
   },
   _identity?: { commandId: string },
@@ -3215,7 +3210,7 @@ export const GOAL_PROGRESS_COMPLETE_NEXT =
 export async function mcpSetTaskProgress(
   db: AppDb,
   session: ResolvedMcpSession,
-  input: { pct: number; note: string; expected_revision?: number; expected_cycle?: number },
+  input: { pct: number; note: string },
   identity?: { commandId: string },
 ): Promise<{ ok: true; progress_pct: number; reached: boolean; next?: string }> {
   if (session.childParent === "collab")

@@ -26,6 +26,7 @@ import {
   preparePlanApproval,
   recordPlanApproval,
   releaseApprovedPlan,
+  releaseApprovedPlanAttempt,
 } from "@/server/engine/plan";
 import { settleRoundIfTerminal } from "@/server/engine/validation-rounds";
 import { seedAutomaticPlanRound } from "../helpers/scheduler-queue";
@@ -400,7 +401,7 @@ describePostgres("Plan approval delivery commit ordering", () => {
     const { s, runtimeId } = await approvedPlanningTask(writer.db, "superseded-connection");
     const before = await committedRelease(s);
     const sockets = observe(s);
-    await releaseApprovedPlan(
+    await releaseApprovedPlanAttempt(
       writer.db,
       {
         taskId: s.taskId,
@@ -549,7 +550,7 @@ describePostgres("Plan approval delivery commit ordering", () => {
         .set({ activeConnectionSeq: 2 })
         .where(eq(runtimes.id, runtimeId));
     };
-    await releaseApprovedPlan(writer.db, { taskId: s.taskId }, authorities.get(runtimeId));
+    await releaseApprovedPlanAttempt(writer.db, { taskId: s.taskId }, authorities.get(runtimeId));
     expect(eventPublication.before).toBeUndefined();
     expect(await committedRelease(s)).toMatchObject({
       phase: "execute",
@@ -570,7 +571,7 @@ describePostgres("Plan approval delivery commit ordering", () => {
     const { s, runtimeId } = await approvedPlanningTask(writer.db, "held-connection");
     const before = await committedRelease(s);
     const sockets = observe(s);
-    await releaseApprovedPlan(writer.db, { taskId: s.taskId }, authorities.get(runtimeId));
+    await releaseApprovedPlanAttempt(writer.db, { taskId: s.taskId }, authorities.get(runtimeId));
     const after = await committedRelease(s);
     expect(after).toMatchObject({ phase: "execute", count: 0, sameCommit: true });
     expect(after.events).toBeGreaterThan(before.events);
