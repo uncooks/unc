@@ -133,15 +133,15 @@ The coordinator of a [collab](/concepts/collab) gets its own set of child tools:
 
 Runtime agents use the shell command `workers` to coordinate colleagues on the same task. Any runtime agent can ask a colleague a question. Coordinators, including goalies and collab coordinators, can use the other commands even when working alone. Manager tasks cannot add or fork workers. Client MCP sessions do not have these commands.
 
-| Command                     | What it does                                                                                                          |
-| --------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `workers` or `workers list` | List this task's agents, with their state and context usage                                                           |
-| `workers get AGENT`         | Read an agent's details, including its branch                                                                         |
-| `workers add AGENT BODY…`   | Start fresh workers of an existing worker's role, with separate branches and assignments                              |
-| `workers fork AGENT BODY…`  | Copy an idle or eligible stopped worker's conversation into separate workers, each with its own branch and assignment |
-| `workers assign AGENT BODY` | Give a worker an assignment                                                                                           |
-| `workers ask AGENT BODY`    | Ask a colleague a question. The answer arrives when the asker goes idle                                               |
-| `workers stop AGENT`        | Stop a worker. See [Worker shutdown](/reference/agent-states)                                                         |
+| Command                            | What it does                                                                                                          |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `workers` or `workers list`        | List this task's agents, with their state and context usage                                                           |
+| `workers get AGENT`                | Read an agent's details, including its branch                                                                         |
+| `workers add AGENT --file PATH`    | Start fresh workers of an existing worker's role, with separate branches and assignments                              |
+| `workers fork AGENT --file PATH`   | Copy an idle or eligible stopped worker's conversation into separate workers, each with its own branch and assignment |
+| `workers assign AGENT --file PATH` | Give a worker an assignment                                                                                           |
+| `workers ask AGENT --file PATH`    | Ask a colleague a question. The answer arrives when the asker goes idle                                               |
+| `workers stop AGENT`               | Stop a worker. See [Worker shutdown](/reference/agent-states)                                                         |
 
 Use `--file PATH` for a body, `--file -` for stdin, or `--content TEXT` for inline text. For `add` and `fork`, repeat one flag (one to eight bodies, in order); do not mix the flags. Only one body can use stdin. Use `--source-file PATH` or `--source-content TEXT` with `fork` to give the source an assignment after capture. Use `--blocker ID` with `assign` or `ask` to link work to an open blocker you hold. Run `workers --help` for details.
 
