@@ -46,10 +46,9 @@ import {
 import { retryAfterFailure } from "@/server/retry-policy";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { effectiveEffectDueSql } from "./eligibility";
-import { settleEffectOwnerMutations } from "./settlement";
+import { settleEffectCandidate } from "./settlement";
 import { rearmEffect, wakeEffectRecipients } from "./rearm";
 import { armDeadEffectRepair } from "./lease";
-import { ExternalCauseBusyError } from "@/server/external-failure/mutation-busy";
 
 export interface ClaimEffectsOptions {
   signal?: AbortSignal;
@@ -288,22 +287,12 @@ async function settleCandidates(
   candidates: readonly TaskEffectRow[],
   deferred: Set<string>,
   site: string,
-  settle: Parameters<typeof settleEffectOwnerMutations>[2],
+  settle: Parameters<typeof settleEffectCandidate>[3],
   signal?: AbortSignal,
 ): Promise<void> {
   for (const candidate of candidates) {
     signal?.throwIfAborted();
-    try {
-      await settleEffectOwnerMutations(db, [candidate], settle);
-    } catch (error) {
-      if (!(error instanceof ExternalCauseBusyError)) throw error;
-      deferred.add(candidate.id);
-      console.warn("[task-effect] contention_waiting", {
-        effectId: candidate.id,
-        effectKind: candidate.effectKind,
-        site,
-      });
-    }
+    if (!(await settleEffectCandidate(db, candidate, { site }, settle))) deferred.add(candidate.id);
   }
 }
 
@@ -502,7 +491,7 @@ async function settleExhaustedEffects(
       { attempts: row.retryAttempts, firstFailedAt: row.retryFirstFailedAt },
       exhaustedAt,
     );
-    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- settleEffectOwnerMutations locks task owners and declares settlement sources in settlement.ts.
+    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- settleEffectOwnerMutation locks task owners and declares settlement sources in settlement.ts.
     const [settled] = await tx
       .update(taskEffects)
       .set({

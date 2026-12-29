@@ -2708,10 +2708,10 @@ const TX_CALLBACK_PROVIDERS = new Map([
   [
     "@/server/task-state/effects/settlement",
     new Map([
-      // Each effect settlement passes its owner Tx first, followed by the effect row.
-      ["settleEffectOwnerMutations", [{ argument: 2 }]],
-      // The single effect adapter forwards mutate to the batch owner Tx.
+      // mutate receives the Tx holding the effect's task owner.
       ["settleEffectOwnerMutation", [{ argument: 2 }]],
+      // A candidate settlement forwards mutate to the same owner Tx, followed by the effect row.
+      ["settleEffectCandidate", [{ argument: 3 }]],
       // Effect execution passes the Tx holding its task owner locks to mutate.
       ["runEffectOwnerTransaction", [{ argument: 2 }]],
     ]),

@@ -681,7 +681,7 @@ describePostgres("Result gate vs Canvas document writers", () => {
     }
   }, 30_000);
 
-  it("serializes a legacy recovery click and sweep without changing generation or dispatch history", async () => {
+  it("a sweep passes over a legacy recovery click without changing generation or dispatch history", async () => {
     const fixture = await providerProposalFixture("legacy-recovery-race");
     const first = await acceptProposal(fixture.scaffold, fixture.submitted);
     if (!("kind" in first)) throw new Error("application missing");
@@ -712,17 +712,13 @@ describePostgres("Result gate vs Canvas document writers", () => {
     const click = acceptResultAttempt(gate.db, input);
     const clickOutcome = click.catch((error: Error) => error);
     expect(await env.waitUntilBlocked(gate)).toContain(holder.pid);
-    const sweep = recoverExpiredEffectLeases(writer.db);
-    const outcomes = Promise.all([clickOutcome, sweep]);
     try {
-      expect(await env.waitUntilBlocked(writer)).toContain(gate.pid);
+      expect((await recoverExpiredEffectLeases(writer.db)).rearmed).toBe(0);
       await holder.query("COMMIT");
-      const [refusal, recovered] = await outcomes;
-      expect(refusal).toMatchObject({
+      expect(await clickOutcome).toMatchObject({
         refusalCode: "document_application_recovering",
         retryable: true,
       });
-      expect(recovered.rearmed).toBe(0);
       const effects = await seed.db
         .select()
         .from(taskEffects)
@@ -750,7 +746,7 @@ describePostgres("Result gate vs Canvas document writers", () => {
       ).toEqual(effects);
     } finally {
       await holder.query("ROLLBACK");
-      await outcomes;
+      await clickOutcome;
     }
   }, 30_000);
 });

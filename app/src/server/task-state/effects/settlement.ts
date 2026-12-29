@@ -1,4 +1,4 @@
-import { lockEffectFailurePrefixes } from "@/server/engine/chat-failure-events";
+import { lockEffectFailurePrefix } from "@/server/engine/chat-failure-events";
 import { requestRuntimeSlotWake } from "@/server/task-state/runtime-slot-wake";
 import { startOwnerEffectChanged } from "./start-owner";
 import {
@@ -9,6 +9,8 @@ import { eq, sql } from "drizzle-orm";
 import { wakeResultPublicationsAfterGoalOwner } from "./goal-publication-owner";
 import type { AppDb } from "@/server/db/client";
 import { taskEffects, resultMemberMergeCommands } from "@/server/db/schema";
+import { RowLockBusyError } from "@/server/db/row-lock-busy";
+import { ExternalCauseBusyError } from "@/server/external-failure/mutation-busy";
 import { bumpResultCards } from "@/server/db/result-card-bumps";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
 import type { TaskEntityDependencySource } from "@/server/task-state/entity-dependencies";
@@ -52,113 +54,133 @@ async function bumpCardsForSettledDocumentApply(tx: Tx, effect: TaskEffectRow): 
   await bumpResultCards(tx, effect.target);
 }
 
+interface EffectMutation {
+  outcome: string;
+  agentOwnerChanged?: boolean;
+  effect?: TaskEffectRow;
+  startOwnerRelevant?: boolean;
+}
+
 /** Lock task owners before effect rows and publish only committed settlement changes. */
-export async function settleEffectOwnerMutations<
-  T extends {
-    outcome: string;
-    agentOwnerChanged?: boolean;
-    effect?: TaskEffectRow;
-    startOwnerRelevant?: boolean;
-  },
->(
+export async function settleEffectOwnerMutation<T extends EffectMutation>(
   db: AppDb,
-  effects: readonly TaskEffectRow[],
-  mutate: (tx: Tx, effect: TaskEffectRow) => Promise<T>,
-): Promise<T[]> {
-  if (effects.length === 0) return [];
+  effect: TaskEffectRow,
+  mutate: (tx: Tx) => Promise<T>,
+  options: { noWait?: boolean } = {},
+): Promise<T> {
   const boundary = productionTaskEntityMutationBoundary(db);
-  const taskIds = effects.map((effect) => effect.taskId);
+  const taskIds = [effect.taskId];
   return boundary.settle(
     db.transaction(async (tx) => {
-      await lockEffectFailurePrefixes(tx, effects);
-      return boundary.mutateBatchInTransaction(tx, taskIds, async (ownerTx) => {
-        const value: T[] = [];
-        const targets = [];
-        for (const effect of effects) {
-          if (effect.effectKind === "result_member_merge")
-            await ownerTx
-              .select({ id: resultMemberMergeCommands.id })
-              .from(resultMemberMergeCommands)
-              .where(eq(resultMemberMergeCommands.id, effect.target))
-              .for("update");
-          const result = await mutate(ownerTx, effect);
-          value.push(result);
-          let clearedGoalOwnerWait = false;
-          if (result.outcome === "applied") {
-            if (effect.effectKind === "agent_spawn_request") {
-              const [terminal] = await ownerTx
-                .select({ state: taskEffects.state })
-                .from(taskEffects)
-                .where(eq(taskEffects.id, effect.id));
-              if (terminal?.state === "succeeded" || terminal?.state === "dead") {
-                const [owner] = (
-                  await ownerTx.execute<{ runtimeId: string | null }>(
-                    sql`SELECT coalesce(t.runtime_id,a.runtime_id) AS "runtimeId" FROM agents a JOIN tasks t ON t.id=a.task_id WHERE a.task_id=${effect.taskId} AND a.id::text=split_part(${effect.target},':',1)`,
-                  )
-                ).rows;
-                if (owner?.runtimeId) await requestRuntimeSlotWake(ownerTx, owner.runtimeId);
-              }
-            }
-            if (effect.runtimeId && ["runtime_spawn", "runtime_wake"].includes(effect.effectKind)) {
-              const terminal =
-                result.effect ??
-                (
-                  await ownerTx
-                    .select()
-                    .from(taskEffects)
-                    .where(eq(taskEffects.id, effect.id))
-                    .limit(1)
-                )[0];
-              if (terminal?.state === "succeeded" || terminal?.state === "dead")
-                await requestRuntimeSlotWake(ownerTx, effect.runtimeId);
-            }
-            await bumpCardsForSettledDocumentApply(ownerTx, effect);
-            ({ clearedDiagnostic: clearedGoalOwnerWait } =
-              await wakeResultPublicationsAfterGoalOwner(ownerTx, effect));
-            if (isMemoryRetentionPinEffect(effect.effectKind)) {
-              const [settled] = await ownerTx
-                .select({ state: taskEffects.state })
-                .from(taskEffects)
-                .where(eq(taskEffects.id, effect.id));
-              if (settled?.state === "succeeded" || settled?.state === "dead")
-                await armMemoryRetentionAfterPinRelease(ownerTx, effect.taskId);
+      await lockEffectFailurePrefix(tx, effect, options);
+      const settleOwners = async (ownerTx: Tx) => {
+        if (effect.effectKind === "result_member_merge")
+          await ownerTx
+            .select({ id: resultMemberMergeCommands.id })
+            .from(resultMemberMergeCommands)
+            .where(eq(resultMemberMergeCommands.id, effect.target))
+            .for("update");
+        const result = await mutate(ownerTx);
+        let clearedGoalOwnerWait = false;
+        if (result.outcome === "applied") {
+          if (effect.effectKind === "agent_spawn_request") {
+            const [terminal] = await ownerTx
+              .select({ state: taskEffects.state })
+              .from(taskEffects)
+              .where(eq(taskEffects.id, effect.id));
+            if (terminal?.state === "succeeded" || terminal?.state === "dead") {
+              const [owner] = (
+                await ownerTx.execute<{ runtimeId: string | null }>(
+                  sql`SELECT coalesce(t.runtime_id,a.runtime_id) AS "runtimeId" FROM agents a JOIN tasks t ON t.id=a.task_id WHERE a.task_id=${effect.taskId} AND a.id::text=split_part(${effect.target},':',1)`,
+                )
+              ).rows;
+              if (owner?.runtimeId) await requestRuntimeSlotWake(ownerTx, owner.runtimeId);
             }
           }
-          targets.push({
-            taskId: effect.taskId,
-            armDueWork: result.outcome === "applied",
-            sources:
-              result.outcome === "applied"
-                ? [
-                    ...settlementSources(
-                      effect,
-                      result.agentOwnerChanged,
-                      result.effect,
-                      result.startOwnerRelevant,
-                    ),
-                    ...(clearedGoalOwnerWait ? (["task_effects"] as const) : []),
-                  ]
-                : [],
-          });
+          if (effect.runtimeId && ["runtime_spawn", "runtime_wake"].includes(effect.effectKind)) {
+            const terminal =
+              result.effect ??
+              (
+                await ownerTx
+                  .select()
+                  .from(taskEffects)
+                  .where(eq(taskEffects.id, effect.id))
+                  .limit(1)
+              )[0];
+            if (terminal?.state === "succeeded" || terminal?.state === "dead")
+              await requestRuntimeSlotWake(ownerTx, effect.runtimeId);
+          }
+          await bumpCardsForSettledDocumentApply(ownerTx, effect);
+          ({ clearedDiagnostic: clearedGoalOwnerWait } = await wakeResultPublicationsAfterGoalOwner(
+            ownerTx,
+            effect,
+          ));
+          if (isMemoryRetentionPinEffect(effect.effectKind)) {
+            const [settled] = await ownerTx
+              .select({ state: taskEffects.state })
+              .from(taskEffects)
+              .where(eq(taskEffects.id, effect.id));
+            if (settled?.state === "succeeded" || settled?.state === "dead")
+              await armMemoryRetentionAfterPinRelease(ownerTx, effect.taskId);
+          }
         }
-        return { value, targets };
-      });
+        const target = {
+          taskId: effect.taskId,
+          armDueWork: result.outcome === "applied",
+          sources:
+            result.outcome === "applied"
+              ? [
+                  ...settlementSources(
+                    effect,
+                    result.agentOwnerChanged,
+                    result.effect,
+                    result.startOwnerRelevant,
+                  ),
+                  ...(clearedGoalOwnerWait ? (["task_effects"] as const) : []),
+                ]
+              : [],
+        };
+        return { value: result, targets: [target] };
+      };
+      return boundary.mutateBatchInTransaction(tx, taskIds, settleOwners, undefined, options);
     }),
     taskIds,
   );
 }
 
-export async function settleEffectOwnerMutation<
-  T extends {
-    outcome: string;
-    agentOwnerChanged?: boolean;
-    effect?: TaskEffectRow;
-    startOwnerRelevant?: boolean;
-  },
->(db: AppDb, effect: TaskEffectRow, mutate: (tx: Tx) => Promise<T>): Promise<T> {
-  const [result] = await settleEffectOwnerMutations(db, [effect], mutate);
-  if (!result) throw new Error("effect settlement returned no result");
-  return result;
+/**
+ * Settle one candidate in its own transaction. A busy account cause fence rolls
+ * back only this candidate, logs contention and returns null. With `noWait` a
+ * held project or task lock does the same instead of waiting. Every other error
+ * propagates, including a busy row the settlement itself meets.
+ */
+export async function settleEffectCandidate<T extends EffectMutation>(
+  db: AppDb,
+  candidate: TaskEffectRow,
+  options: { site: string; noWait?: boolean },
+  mutate: (tx: Tx, effect: TaskEffectRow) => Promise<T>,
+): Promise<T | null> {
+  const progress = { ownersLocked: false };
+  try {
+    return await settleEffectOwnerMutation(
+      db,
+      candidate,
+      (tx) => {
+        progress.ownersLocked = true;
+        return mutate(tx, candidate);
+      },
+      { noWait: options.noWait },
+    );
+  } catch (error) {
+    const ownerBusy = options.noWait && !progress.ownersLocked && error instanceof RowLockBusyError;
+    if (!ownerBusy && !(error instanceof ExternalCauseBusyError)) throw error;
+    console.warn("[task-effect] contention_waiting", {
+      effectId: candidate.id,
+      effectKind: candidate.effectKind,
+      site: options.site,
+    });
+    return null;
+  }
 }
 
 /**

@@ -20,7 +20,12 @@ import {
   lockExternalCauseMutation,
 } from "@/server/external-failure/mutation-fence";
 import { withExternalAttempt, withExternalReadAttempt } from "@/server/external-failure/attempt";
-import { sweepExpiredLeases } from "@/server/task-state/effects/recovery";
+import {
+  EXPIRED_LEASE_PAGE_SIZE,
+  sweepExpiredLeases,
+  type SweepExpiredLeasesOptions,
+} from "@/server/task-state/effects/recovery";
+import { RowLockBusyError } from "@/server/db/row-lock-busy";
 import {
   seedProjectFixture,
   insertTaskWithBaselineState,
@@ -55,7 +60,9 @@ import {
 } from "@/server/integrations/outbound/external-failure";
 import { createSqlStatementCounter } from "../helpers/sql-budget";
 import { must } from "../helpers/assert";
-import type { DueWorkOutcome } from "@/server/scheduler/due-work";
+import { runDueWorkJobBatch, type DueWorkOutcome } from "@/server/scheduler/due-work";
+import { registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
+import { resultAttempts, taskResults } from "@/server/db/schema";
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, expect, it, vi, type Mock } from "vitest";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -2073,6 +2080,373 @@ describePostgres("external cause real-owner hooks", () => {
       restore();
     }
     expect(await effect(f.effectId)).toMatchObject({ state: "pending", leaseToken: null });
+  });
+
+  it("a busy row met inside claim admission still rejects the claim pass", async () => {
+    const f = await fixture();
+    await recordExternalFailure(seed.db, externalFailureReport(f.admission, unavailable));
+    const busy = new RowLockBusyError("synthetic admission row");
+    const restore = registerExternalEffectAdmission("commit_artifact_reconcile", () =>
+      Promise.reject(busy),
+    );
+    try {
+      await expect(
+        claimEffects(claimant.db, { effectIds: [f.effectId], limit: 1, lane: "db" }),
+      ).rejects.toBe(busy);
+    } finally {
+      restore();
+    }
+  });
+
+  /**
+   * Turn the fixture's effect into `count` expired leases, one microsecond apart and
+   * `hours` past expiry, so they sort ahead of every other lease in this database.
+   */
+  async function expireLeases(f: { effectId: string; now: Date }, count: number, hours: number) {
+    const row = await effect(f.effectId);
+    const start = new Date(f.now.getTime() - hours * 3_600_000);
+    const leases = Array.from({ length: count }, (_, index) => ({
+      ...row,
+      id: index === 0 ? row.id : randomUUID(),
+      target: randomUUID(),
+      state: "leased" as const,
+      attemptState: "claimed" as const,
+      attempts: 1,
+      leaseToken: randomUUID(),
+      leaseExpiresAt: sql`${start}::timestamptz + ${index}::int * interval '1 microsecond'`,
+    }));
+    await seed.db.delete(taskEffects).where(eq(taskEffects.id, row.id));
+    await seed.db.insert(taskEffects).values(leases);
+    return leases.map(({ id }) => id);
+  }
+  function effects(ids: readonly string[]) {
+    return seed.db
+      .select()
+      .from(taskEffects)
+      .where(inArray(taskEffects.id, [...ids]))
+      .orderBy(taskEffects.leaseExpiresAt, taskEffects.id);
+  }
+  const waiting = (ids: readonly string[], effectKind = "commit_artifact_reconcile") =>
+    ids.map((effectId) => [
+      "[task-effect] contention_waiting",
+      { effectId, effectKind, site: "expired_lease" },
+    ]);
+  /** A fixture whose shared cause already failed, so admission needs the account fence. */
+  async function failingFixture() {
+    const f = await fixture();
+    await recordExternalFailure(seed.db, externalFailureReport(f.admission, unavailable), {
+      now: f.now,
+    });
+    return f;
+  }
+  type HolderTx = Parameters<Parameters<typeof ownerSession.db.transaction>[0]>[0];
+  /** Run `body` while another session keeps `hold` uncommitted, then let it commit. */
+  async function whileHeld(
+    hold: (tx: HolderTx) => Promise<void>,
+    body: (warn: Mock) => Promise<void>,
+  ) {
+    const held = barrier();
+    const release = barrier();
+    const holder = ownerSession.db.transaction(async (tx) => {
+      await hold(tx);
+      held.release();
+      await release.wait;
+    });
+    const drained = Promise.allSettled([holder]);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await Promise.race([held.wait, holder]);
+      // The holder logs its own settlement; `body` sees only what the sweeps log.
+      warn.mockClear();
+      await body(warn);
+      expect(error).not.toHaveBeenCalled();
+    } finally {
+      release.release();
+      await drained;
+      warn.mockRestore();
+      error.mockRestore();
+    }
+    await holder;
+  }
+  type LeasePosition = NonNullable<SweepExpiredLeasesOptions["position"]>;
+
+  it("lease recovery reads past a page of leases behind one busy account", async () => {
+    const busy = await failingFixture();
+    const free = await failingFixture();
+    const busyIds = await expireLeases(busy, EXPIRED_LEASE_PAGE_SIZE + 1, 2);
+    const [freeId] = await expireLeases(free, 1, 1);
+    const before = await effects(busyIds);
+    await whileHeld(
+      (tx) => lockExternalCauseMutation(tx, busy.accountId),
+      async (warn) => {
+        expect(await sweepExpiredLeases(claimant.db, { limit: 1 })).toEqual({
+          inspected: busyIds.length + 1,
+          rearmed: 1,
+          succeeded: 0,
+          ambiguous: 0,
+          lostLease: 0,
+        });
+        expect(warn.mock.calls).toEqual(waiting(busyIds));
+        expect(await effects(busyIds)).toEqual(before);
+        expect(await effect(must(freeId, "free lease"))).toMatchObject({
+          state: "pending",
+          leaseToken: null,
+        });
+      },
+    );
+    expect(await sweepExpiredLeases(claimant.db, { limit: busyIds.length })).toMatchObject({
+      inspected: busyIds.length,
+      rearmed: busyIds.length,
+    });
+    expect((await effects(busyIds)).map(({ state, leaseToken }) => [state, leaseToken])).toEqual(
+      busyIds.map(() => ["pending", null]),
+    );
+  });
+
+  it("lease recovery does not wait for the owners a block settlement holds", async () => {
+    const busy = await fixture();
+    const free = await failingFixture();
+    const busyIds = await expireLeases(busy, 2, 2);
+    const [freeId] = await expireLeases(free, 1, 1);
+    const before = await effects(busyIds);
+    await whileHeld(
+      async (tx) => {
+        await recordExternalFailure(tx, externalFailureReport(busy.admission, denied));
+      },
+      async (warn) => {
+        expect(await sweepExpiredLeases(claimant.db, { limit: 1 })).toMatchObject({
+          inspected: 3,
+          rearmed: 1,
+        });
+        expect(warn.mock.calls).toEqual(waiting(busyIds));
+        expect(await effects(busyIds)).toEqual(before);
+        expect((await effect(must(freeId, "free lease"))).state).toBe("pending");
+      },
+    );
+    for (const row of await effects(busyIds))
+      expect(row).toMatchObject({
+        state: "dead",
+        retryLastError: "external_cause_blocked",
+        leaseToken: null,
+      });
+  });
+
+  it("lease recovery does not wait for the project a URL cause writer holds", async () => {
+    const project = await seedProjectFixture(seed);
+    const repoUrl = `https://github.com/fixture/${project.projectId}`;
+    const remote = await seedUrlRemote(seed, project, repoUrl);
+    const { secret } = await seedPatIdentity(seed, remote, "synthetic-url");
+    const admission = await externalCauseGate(seed.db, {
+      accountId: project.accountId,
+      system: "github",
+      scopeKey: repositoryScopeKey({ provider: "github", repoUrl }),
+      credentialKey: `pat:${secret.id}`,
+      workKind: "forge_repository_id_repair:probe",
+    });
+    const taskId = await insertTaskWithBaselineState(seed, project, { number: 1 });
+    const [state] = await seed.db.select().from(taskStates).where(eq(taskStates.taskId, taskId));
+    const effectId = await insertPendingEffect(seed, {
+      taskId,
+      lifecycleEventId: must(state?.lastLifecycleEventId, "baseline event"),
+      kind: "git_push",
+      target: randomUUID(),
+    });
+    const free = await failingFixture();
+    const pushIds = await expireLeases({ effectId, now: free.now }, 1, 2);
+    const [freeId] = await expireLeases(free, 1, 1);
+    const before = await effects(pushIds);
+    await whileHeld(
+      async (tx) => {
+        await recordExternalFailure(tx, externalFailureReport(admission, unavailable));
+      },
+      async (warn) => {
+        expect(await sweepExpiredLeases(claimant.db, { limit: 1 })).toMatchObject({
+          inspected: 2,
+          rearmed: 1,
+        });
+        expect(warn.mock.calls).toEqual(waiting(pushIds, "git_push"));
+        expect(await effects(pushIds)).toEqual(before);
+        expect((await effect(must(freeId, "free lease"))).state).toBe("pending");
+      },
+    );
+    expect(await sweepExpiredLeases(claimant.db, { limit: 1 })).toMatchObject({
+      inspected: 1,
+      rearmed: 1,
+    });
+    expect((await effect(effectId)).state).toBe("pending");
+  });
+
+  it("recovery passes finish while a cause writer holds a retained document application", async () => {
+    const busy = await fixture();
+    const free = await failingFixture();
+    const attemptId = randomUUID();
+    const resultId = randomUUID();
+    const owner = { taskId: busy.taskId, projectId: busy.projectId };
+    await seed.db.insert(taskResults).values({ ...owner, id: resultId, cycle: 1, number: 1 });
+    await seed.db.insert(resultAttempts).values({
+      ...owner,
+      id: attemptId,
+      resultId,
+      cycle: 1,
+      attemptNumber: 1,
+      commandId: attemptId,
+      summary: "Apply a document",
+      requestHash: "0".repeat(64),
+      validationRequired: false,
+      state: "submitted",
+    });
+    await seed.db
+      .update(taskResults)
+      .set({ currentAttemptId: attemptId })
+      .where(eq(taskResults.id, resultId));
+    const applicationId = await insertPendingEffect(seed, {
+      taskId: busy.taskId,
+      lifecycleEventId: busy.lifecycleEventId,
+      kind: "result_document_apply",
+      target: attemptId,
+      availableInSeconds: -1,
+    });
+    await seed.db
+      .update(taskEffects)
+      .set({
+        state: "dead",
+        dispatchedAt: busy.now,
+        ambiguousAt: busy.now,
+        retryGaveUpAt: busy.now,
+        lastError: "synthetic started application",
+      })
+      .where(eq(taskEffects.id, applicationId));
+    const application = await effect(applicationId);
+    // One pass recovers four leases.
+    const freeIds = await expireLeases(free, 6, 1);
+    const unregister = registerSchedulerDueWorkJobs(claimant.db);
+    const pass = () => runDueWorkJobBatch(claimant.db, "effect-lease-recovery");
+    const states = async () => (await effects(freeIds)).map(({ state }) => state).sort();
+    try {
+      await whileHeld(
+        async (tx) => {
+          await recordExternalFailure(tx, externalFailureReport(busy.admission, denied));
+        },
+        async (warn) => {
+          await pass();
+          expect(await states()).toEqual([
+            "leased",
+            "leased",
+            "pending",
+            "pending",
+            "pending",
+            "pending",
+          ]);
+          await pass();
+          expect(await states()).toEqual(freeIds.map(() => "pending"));
+          const skipped = [
+            "[task-effect] contention_waiting",
+            {
+              effectId: applicationId,
+              effectKind: "result_document_apply",
+              site: "retained_document_application",
+            },
+          ];
+          expect(warn.mock.calls).toEqual([skipped, skipped]);
+          expect(await effect(applicationId)).toEqual(application);
+        },
+      );
+      await pass();
+      expect(await effect(applicationId)).toMatchObject({
+        state: "pending",
+        lastError: "application_reconcile_required",
+      });
+    } finally {
+      unregister();
+    }
+  });
+
+  it("lease recovery that runs out of time continues after the last lease it tried", async () => {
+    const busy = await failingFixture();
+    const free = await failingFixture();
+    const busyIds = await expireLeases(busy, 2, 2);
+    const [freeId] = await expireLeases(free, 1, 1);
+    const position: LeasePosition = { after: null };
+    // No budget: every sweep stops after one lease.
+    const sweep = () => sweepExpiredLeases(claimant.db, { limit: 1, budgetMs: 0, position });
+    await whileHeld(
+      (tx) => lockExternalCauseMutation(tx, busy.accountId),
+      async (warn) => {
+        for (const id of busyIds) {
+          expect(await sweep()).toMatchObject({ inspected: 1, rearmed: 0 });
+          expect(position.after?.id).toBe(id);
+        }
+        expect(await sweep()).toMatchObject({ inspected: 1, rearmed: 1 });
+        expect((await effect(must(freeId, "free lease"))).state).toBe("pending");
+        expect(position.after).toBeNull();
+        await sweep();
+        expect(warn.mock.calls).toEqual(waiting([...busyIds, must(busyIds[0], "oldest lease")]));
+      },
+    );
+    position.after = { expiresAt: "infinity", id: "" };
+    expect(await sweep()).toMatchObject({ inspected: 0 });
+    expect(position.after).toBeNull();
+    expect(await sweepExpiredLeases(claimant.db, { limit: 2, position })).toMatchObject({
+      rearmed: 2,
+    });
+  });
+
+  it("lease recovery retries a released lease before newer ones", async () => {
+    const busy = await failingFixture();
+    const free = await failingFixture();
+    const ids = [...(await expireLeases(busy, 1, 2)), ...(await expireLeases(free, 3, 1))];
+    const position: LeasePosition = { after: null };
+    const states = async () => {
+      const rows = new Map((await effects(ids)).map((row) => [row.id, row.state]));
+      return ids.map((id) => rows.get(id));
+    };
+    await whileHeld(
+      (tx) => lockExternalCauseMutation(tx, busy.accountId),
+      async () => {
+        await sweepExpiredLeases(claimant.db, { limit: 1, position });
+        expect(await states()).toEqual(["leased", "pending", "leased", "leased"]);
+      },
+    );
+    await sweepExpiredLeases(claimant.db, { limit: 1, position });
+    expect(await states()).toEqual(["pending", "pending", "leased", "leased"]);
+    await sweepExpiredLeases(claimant.db, { limit: 2, position });
+    expect(await states()).toEqual(["pending", "pending", "pending", "pending"]);
+  });
+
+  it("a genuine admission failure rolls back only its own expired lease", async () => {
+    const recovered = await fixture();
+    const failing = await fixture();
+    const [recoveredId] = await expireLeases(recovered, 1, 2);
+    const [failingId] = await expireLeases(failing, 1, 1);
+    const before = await effect(must(failingId, "failing lease"));
+    const position: LeasePosition = { after: { expiresAt: "-infinity", id: "" } };
+    let written = 0;
+    const restore = registerExternalEffectAdmission(
+      "commit_artifact_reconcile",
+      async (tx, row) => {
+        if (row.id !== failingId) return null;
+        const rows = await tx
+          .update(taskEffects)
+          .set({ lastError: "synthetic partial write" })
+          .where(eq(taskEffects.id, row.id))
+          .returning({ id: taskEffects.id });
+        written += rows.length;
+        throw new Error("synthetic admission failure");
+      },
+    );
+    try {
+      await expect(sweepExpiredLeases(claimant.db, { limit: 2, position })).rejects.toThrow(
+        "synthetic admission failure",
+      );
+    } finally {
+      restore();
+    }
+    expect(written).toBe(1);
+    expect(position.after).toBeNull();
+    expect(await effect(before.id)).toEqual(before);
+    expect((await effect(must(recoveredId, "recovered lease"))).state).toBe("pending");
+    await sweepExpiredLeases(claimant.db, { limit: 1 });
   });
 
   it("leases at most the batch limit while skipping locked due effects", async () => {

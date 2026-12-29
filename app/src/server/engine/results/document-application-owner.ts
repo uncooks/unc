@@ -27,7 +27,7 @@ import { prepareExpiredExternalEffectAdmission } from "@/server/task-state/effec
 import { taskStateDbNow } from "@/server/task-state/time";
 import { appendUserResultDecision } from "./user-decisions";
 import { LeaseLostError } from "@/server/engine/memory/stage-apply";
-import { settleEffectOwnerMutations } from "@/server/task-state/effects/settlement";
+import { settleEffectCandidate } from "@/server/task-state/effects/settlement";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { McpToolError } from "@/server/engine/mcp-tool-error";
 import { armResultAcceptOutcomeNotice } from "@/server/engine/result-accept-outcome-notice";
@@ -603,13 +603,10 @@ export async function sweepRetainedResultDocumentApplications(
   options.signal?.throwIfAborted();
   const candidates = await retainedDocumentApplicationCandidatesQuery(db, now, limit);
   options.signal?.throwIfAborted();
-  const resultIds = new Map(candidates.map(({ effect, resultId }) => [effect.id, resultId]));
-  const mutations = await settleEffectOwnerMutations(
-    db,
-    candidates.map(({ effect }) => effect),
-    async (tx, candidate) => {
-      const resultId = resultIds.get(candidate.id);
-      if (!resultId) return { outcome: "lost_lease" };
+  let rearmed = 0;
+  for (const { effect, resultId } of candidates) {
+    options.signal?.throwIfAborted();
+    const settle = async (tx: Tx, candidate: TaskEffectRow) => {
       const owner = await loadDocumentApplicationOwner(tx, candidate.taskId, candidate.target);
       if (owner?.id !== candidate.id) return { outcome: "lost_lease" };
       const recovered = await requestResultDocumentApplicationRecovery(
@@ -631,11 +628,14 @@ export async function sweepRetainedResultDocumentApplications(
             : "lost_lease",
         effect: after,
       };
-    },
-  );
-  return {
-    inspected: candidates.length,
-    rearmed: mutations.filter((row) => row.outcome === "applied" && row.effect?.state === "pending")
-      .length,
-  };
+    };
+    const mutation = await settleEffectCandidate(
+      db,
+      effect,
+      { site: "retained_document_application", noWait: true },
+      settle,
+    );
+    if (mutation?.outcome === "applied" && mutation.effect?.state === "pending") rearmed += 1;
+  }
+  return { inspected: candidates.length, rearmed };
 }

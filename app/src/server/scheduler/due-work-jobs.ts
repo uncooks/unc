@@ -1,3 +1,4 @@
+import type { SweepExpiredLeasesOptions } from "@/server/task-state/effects/recovery";
 import { registerRuntimePlanCase } from "./runtime-plan-cases";
 import { withDbRetry as retryInstallationCompletion } from "@/server/db/retry";
 import { lockLiveInstallationClaim, liveDeadline } from "@/server/git/github-app/reconcile-pending";
@@ -1003,6 +1004,8 @@ export function registerSchedulerDueWorkJobs(
     : [];
   const { automation, machine } = getRepositoryRoot(db);
   const forge = getScheduledForgeJobs(db);
+  // Where a lease recovery pass that ran out of time stopped; the next pass continues there.
+  const expiredLeasePosition: SweepExpiredLeasesOptions["position"] = { after: null };
   const unregister = [
     ...(tasklessExpiryEnabled(options)
       ? [registerDueWorkJob(createTasklessExpiryJob(db, options, machine.expireHead))]
@@ -1240,7 +1243,27 @@ export function registerSchedulerDueWorkJobs(
         {
           key: "effect-lease-recovery:claim",
           selectiveOn: ["lease_expires_at"],
-          build: (db) => modules.recovery.expiredEffectCandidatesQuery(db, 4, new Date()).getSQL(),
+          build: (db) =>
+            modules.recovery
+              .expiredEffectCandidatesQuery(
+                db,
+                modules.recovery.EXPIRED_LEASE_PAGE_SIZE,
+                new Date(),
+              )
+              .getSQL(),
+        },
+        {
+          key: "effect-lease-recovery:continue",
+          selectiveOn: ["lease_expires_at"],
+          build: (db) =>
+            modules.recovery
+              .expiredEffectCandidatesQuery(
+                db,
+                modules.recovery.EXPIRED_LEASE_PAGE_SIZE,
+                new Date(),
+                { expiresAt: new Date(0).toISOString(), id: "plan-effect" },
+              )
+              .getSQL(),
         },
         {
           key: "effect-lease-recovery:retained-document-applications",
@@ -1256,6 +1279,7 @@ export function registerSchedulerDueWorkJobs(
         const recovered = await modules.recovery.recoverExpiredEffectLeases(connection, {
           ...options,
           signal,
+          position: expiredLeasePosition,
         });
         return { worked: recovered.inspected > 0 };
       },

@@ -164,7 +164,9 @@ import {
 } from "@/server/runtime/protocol";
 import { claimEffects } from "@/server/task-state/effects/claim";
 import { runSocketFreeEffects } from "@/server/task-state/effects/dispatcher";
-import { sweepExpiredLeases } from "@/server/task-state/effects/recovery";
+import * as recoveryModule from "@/server/task-state/effects/recovery";
+import * as documentApplicationModule from "@/server/engine/results/document-application-owner";
+import { registerExternalEffectAdmission } from "@/server/external-failure/effects";
 import { EFFECT_HANDLERS } from "@/server/task-state/effects/routing";
 
 const now = new Date("2030-01-01T00:00:00Z");
@@ -1297,12 +1299,84 @@ describe("B jobs with existing non-null deadlines", () => {
     const dispatched = await read();
     await db.transaction(releaseSecond);
     expect(await read()).toEqual(dispatched);
-    await sweepExpiredLeases(db, { limit: 1, now: gate });
+    await recoveryModule.sweepExpiredLeases(db, { limit: 1, now: gate });
     const swept = await read();
     expect(swept.leaseToken).toBeNull();
     expect(swept.state).not.toBe(dispatched.state);
     await db.transaction(releaseSecond);
     expect(await read()).toEqual(swept);
+  });
+
+  it("lease recovery passes continue where the last one ran out of time", async () => {
+    const task = must((await db.select().from(taskStates))[0], "task");
+    const expire = async (hours: number) => {
+      const id = ulid();
+      await db.insert(taskEffects).values({
+        id,
+        taskId: task.taskId,
+        originCycle: task.cycle,
+        effectKind: "provider_merge_reconcile",
+        target: id,
+        payload: {},
+        state: "leased",
+        leaseToken: id,
+        leaseExpiresAt: new Date(now.getTime() - hours * 3_600_000),
+        attemptState: "claimed",
+        attempts: 1,
+        availableAt: now,
+      });
+      return id;
+    };
+    const leased = async () =>
+      (await db.select().from(taskEffects).where(eq(taskEffects.state, "leased"))).map(
+        ({ id }) => id,
+      );
+    const recover = recoveryModule.recoverExpiredEffectLeases;
+    const positions = new Set<recoveryModule.SweepExpiredLeasesOptions["position"]>();
+    const budget = vi
+      .spyOn(recoveryModule, "recoverExpiredEffectLeases")
+      .mockImplementation((connection, options) => {
+        positions.add(options?.position);
+        // No budget: every pass stops after one lease.
+        return recover(connection, { ...options, budgetMs: 0 });
+      });
+    const retained = vi.spyOn(documentApplicationModule, "sweepRetainedResultDocumentApplications");
+    unregister = registerSchedulerDueWorkJobs(db);
+    const pass = () => runDueWorkJobBatch(db, "effect-lease-recovery", { limit: 4, now });
+    try {
+      await expire(2);
+      const newer = await expire(1);
+      retained.mockRejectedValueOnce(new Error("synthetic retained failure"));
+      await expect(pass()).rejects.toThrow("retained_document_applications");
+      expect(await leased()).toEqual([newer]);
+
+      const oldest = await expire(3);
+      await pass();
+      expect(await leased()).toEqual([oldest]);
+      const position = must([...positions][0], "shared position");
+      expect(position.after?.id).toBe(newer);
+
+      await pass();
+      expect(await leased()).toEqual([oldest]);
+      expect(position.after).toBeNull();
+
+      position.after = { expiresAt: "-infinity", id: "" };
+      const restore = registerExternalEffectAdmission("provider_merge_reconcile", () =>
+        Promise.reject(new Error("synthetic admission failure")),
+      );
+      try {
+        await expect(pass()).rejects.toThrow("expired_leases");
+      } finally {
+        restore();
+      }
+      expect(position.after).toBeNull();
+      await pass();
+      expect(await leased()).toEqual([]);
+      expect(positions.size).toBe(1);
+    } finally {
+      retained.mockRestore();
+      budget.mockRestore();
+    }
   });
 
   it("expired effect reconciliation reads the current transaction handle", async () => {
@@ -1324,7 +1398,7 @@ describe("B jobs with existing non-null deadlines", () => {
       executionGeneration: 1,
     });
     let invoked = false;
-    const outcome = await sweepExpiredLeases(db, {
+    const outcome = await recoveryModule.sweepExpiredLeases(db, {
       limit: 1,
       now,
       reconciliationProvider: async (tx) => {
