@@ -60,16 +60,17 @@ test("PUB-02 A lost create response, then a merge on GitLab", async ({ page }, i
           ...state.owner,
           eventType: "TaskCompleted",
         });
-      // A gap can carry the closed post-image at a later cursor.
+      // Concurrent commits can publish out of order and the older entity frame is
+      // then skipped, so the close is read from the card signal as well.
       const observedCompletions = () => [
         ...new Set(
-          observer.signals.flatMap((signal) =>
-            signal?.type === "TaskEntityChanged" &&
-            signal.taskId === fixture.task.id &&
-            signal.entity?.phase === "closed"
-              ? [signal.entity.finishedAt?.toISOString() ?? null]
-              : [],
-          ),
+          observer.signals.flatMap((signal) => {
+            if (signal?.type !== "TaskEntityChanged" && signal?.type !== "taskCardChanged")
+              return [];
+            if (signal.taskId !== fixture.task.id) return [];
+            const task = signal.type === "taskCardChanged" ? signal.card : signal.entity;
+            return task?.phase === "closed" ? [task.finishedAt?.toISOString() ?? null] : [];
+          }),
         ),
       ];
       await fixture.program(
