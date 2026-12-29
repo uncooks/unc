@@ -224,7 +224,7 @@ pub fn run(args: Vec<OsString>) -> ! {
         .args(&invocation.args)
         .exec();
     eprintln!(
-        "unc sandbox-exec: cannot run {:?}: {error}",
+        "runtime sandbox-exec: cannot run {:?}: {error}",
         invocation.program
     );
     std::process::exit(if error.kind() == std::io::ErrorKind::NotFound {
@@ -235,7 +235,7 @@ pub fn run(args: Vec<OsString>) -> ! {
 }
 
 fn refuse(what: &dyn std::fmt::Display) -> ! {
-    eprintln!("unc sandbox-exec: {what}");
+    eprintln!("runtime sandbox-exec: {what}");
     std::process::exit(EXIT_REFUSED);
 }
 

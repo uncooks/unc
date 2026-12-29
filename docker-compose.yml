@@ -154,7 +154,7 @@ services:
   runtime:
     image: ${UNC_IMAGE_REGISTRY:-ghcr.io/uncooks/unc}/runtime:${UNC_VERSION:-latest}
     profiles: ["runtime"]
-    # ENTRYPOINT is `runtime-home unc`, so this is the subcommand and its flags.
+    # ENTRYPOINT is `runtime-home runtime`, so this is the subcommand and its flags.
     command:
       - connect
       - --url

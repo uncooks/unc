@@ -4,24 +4,14 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use unc_runtime::agent_files::valid_memory_version_token;
-
-const PROTOCOL_VERSION: &str = "2024-11-05";
+use unc_runtime::mcp_cli::{self, mcp_endpoint, McpCliError};
 
 #[derive(Debug, thiserror::Error)]
 enum MemError {
     #[error("{0}")]
     Usage(String),
-    #[error("MCP proxy URL not configured; set UNC_MCP_PROXY_URL or pass --url <url>")]
-    MissingUrl,
-    #[error("HTTP error: {0}")]
-    Http(#[from] reqwest::Error),
-    #[error("MCP request failed with status {status}: {message}")]
-    Status {
-        status: reqwest::StatusCode,
-        message: String,
-    },
-    #[error("MCP error: {0}")]
-    Mcp(String),
+    #[error(transparent)]
+    Transport(#[from] McpCliError),
     #[error("invalid MCP response: {0}")]
     InvalidResponse(String),
     #[error("stdin read failed: {0}")]
@@ -665,7 +655,7 @@ fn parse_args(mut args: Vec<String>) -> Result<Config, MemError> {
     }
     let url = match command {
         Command::Help => String::new(),
-        _ => mcp_endpoint(&url.or_else(env_url).ok_or(MemError::MissingUrl)?),
+        _ => mcp_endpoint(&url.or_else(env_url).ok_or(McpCliError::MissingUrl)?),
     };
     Ok(Config {
         url,
@@ -1056,29 +1046,7 @@ fn read_stdin() -> Result<String, MemError> {
 }
 
 fn env_url() -> Option<String> {
-    ["UNC_MCP_PROXY_URL", "MEM_MCP_URL", "UNC_MCP_URL"]
-        .iter()
-        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
-}
-
-/// Resolve the JSON-RPC endpoint `mem` should POST to.
-///
-/// `mem` talks only to the built-in `unc` memory MCP server, which lives at the
-/// `/mcp` path. The runtime per-agent proxy is **path-preserving** (it forwards
-/// `<upstream_origin> + <incoming path>`), and `UNC_MCP_PROXY_URL` is set to the
-/// bare proxy *base* (`http://127.0.0.1:<port>`, no path) for shell-native helpers.
-/// A POST to that bare base therefore forwards to the control-plane app root (an
-/// HTML login page), not `/mcp`. So append `/mcp` here.
-///
-/// Idempotent: a base already ending in `/mcp` (e.g. an explicit
-/// `--url https://host/mcp`) is left unchanged, and a trailing slash is trimmed.
-fn mcp_endpoint(base: &str) -> String {
-    let trimmed = base.trim_end_matches('/');
-    if trimmed.ends_with("/mcp") {
-        trimmed.to_string()
-    } else {
-        format!("{trimmed}/mcp")
-    }
+    mcp_cli::env_url(&[mcp_cli::PROXY_URL_ENV, "MEM_MCP_URL", "UNC_MCP_URL"])
 }
 
 #[derive(Debug)]
@@ -1132,97 +1100,8 @@ async fn remove_memory(
     Ok(response)
 }
 
-/// `Bearer <UNC_MCP_PROXY_TOKEN>`: the agent's MCP proxy rejects requests
-/// without it.
-fn proxy_authorization(token: Option<String>) -> Option<String> {
-    token
-        .map(|token| token.trim().to_string())
-        .filter(|token| !token.is_empty())
-        .map(|token| format!("Bearer {token}"))
-}
-
 async fn call_tool_text(url: &str, name: &str, arguments: Value) -> Result<String, MemError> {
-    let authorization = proxy_authorization(std::env::var("UNC_MCP_PROXY_TOKEN").ok());
-    call_tool_text_with(url, authorization.as_deref(), name, arguments).await
-}
-
-async fn call_tool_text_with(
-    url: &str,
-    authorization: Option<&str>,
-    name: &str,
-    arguments: Value,
-) -> Result<String, MemError> {
-    let body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": name,
-            "arguments": arguments,
-        },
-    });
-    let mut request =
-        unc_runtime::http_timeouts::finite_client(unc_runtime::http_timeouts::MCP_RPC_TIMEOUT)?
-            .post(url)
-            .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream")
-            .header("mcp-protocol-version", PROTOCOL_VERSION)
-            .header("x-unc-client", "mem");
-    if let Some(value) = authorization {
-        request = request.header("authorization", value);
-    }
-    let resp = request.json(&body).send().await?;
-    let status = resp.status();
-    let body = resp.text().await?;
-    if !status.is_success() {
-        let message = serde_json::from_str::<Value>(&body)
-            .ok()
-            .as_ref()
-            .and_then(server_error_message)
-            .unwrap_or("request rejected")
-            .to_string();
-        return Err(MemError::Status { status, message });
-    }
-    let value: Value = serde_json::from_str(&body)
-        .map_err(|_| MemError::InvalidResponse("response is not JSON".into()))?;
-    if let Some(err) = value.get("error") {
-        let message = server_error_message(err).unwrap_or("unknown MCP error");
-        return Err(MemError::Mcp(message.to_string()));
-    }
-    let result = value
-        .get("result")
-        .ok_or_else(|| MemError::InvalidResponse("missing result".into()))?;
-    let text = result
-        .get("content")
-        .and_then(Value::as_array)
-        .and_then(|c| c.first())
-        .and_then(|c| c.get("text"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| MemError::InvalidResponse("missing text tool result".into()))?;
-    if result
-        .get("isError")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        let message = serde_json::from_str::<Value>(text)
-            .ok()
-            .as_ref()
-            .and_then(server_error_message)
-            .unwrap_or("tool request failed")
-            .to_string();
-        return Err(MemError::Mcp(message));
-    }
-    Ok(text.to_string())
-}
-
-/// Extract a diagnostic without displaying the server's response payload.
-fn server_error_message(value: &Value) -> Option<&str> {
-    value
-        .get("message")
-        .and_then(Value::as_str)
-        .or_else(|| value.get("error").and_then(Value::as_str))
-        .or_else(|| value.pointer("/error/message").and_then(Value::as_str))
-        .or_else(|| value.as_str())
+    Ok(mcp_cli::call_tool_text(url, "mem", name, arguments).await?)
 }
 
 fn render_search(data: &Value) -> Result<(), MemError> {
@@ -1457,106 +1336,6 @@ CONFIG
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn tool_calls_carry_the_proxy_bearer() {
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let record = seen.clone();
-        let app = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
-            let record = record.clone();
-            async move {
-                record.lock().unwrap().push(
-                    headers
-                        .get("authorization")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or_default()
-                        .to_string(),
-                );
-                (axum::http::StatusCode::FORBIDDEN, "")
-            }
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.ok();
-        });
-        let authorization = proxy_authorization(Some("tok".into()));
-        let _ = call_tool_text_with(&url, authorization.as_deref(), "x", json!({})).await;
-        assert_eq!(*seen.lock().unwrap(), vec!["Bearer tok".to_string()]);
-        assert_eq!(proxy_authorization(Some(" ".into())), None);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn server_failures_never_display_response_payloads() {
-        use axum::http::StatusCode;
-
-        let failure = |text: &str| {
-            json!({"result": {"isError": true, "content": [{"type": "text", "text": text}]}})
-                .to_string()
-        };
-        let cases = [
-            (
-                StatusCode::FORBIDDEN,
-                json!({"error": {"message": "access denied"}, "private": "secret"}).to_string(),
-                "access denied",
-            ),
-            (
-                StatusCode::BAD_GATEWAY,
-                json!({"private": "secret"}).to_string(),
-                "request rejected",
-            ),
-            (StatusCode::OK, "{secret".into(), "response is not JSON"),
-            (
-                StatusCode::OK,
-                json!({"private": "secret"}).to_string(),
-                "missing result",
-            ),
-            (
-                StatusCode::OK,
-                json!({"result": {"private": "secret"}}).to_string(),
-                "missing text tool result",
-            ),
-            (
-                StatusCode::OK,
-                json!({"error": {"message": "retry later", "private": "secret"}}).to_string(),
-                "retry later",
-            ),
-            (
-                StatusCode::OK,
-                failure(r#"{"message":"conflict","private":"secret"}"#),
-                "conflict",
-            ),
-            (
-                StatusCode::OK,
-                failure(r#"{"error":"refused","private":"secret"}"#),
-                "refused",
-            ),
-            (
-                StatusCode::OK,
-                failure(r#"{"private":"secret"}"#),
-                "tool request failed",
-            ),
-            (StatusCode::OK, failure("{secret"), "tool request failed"),
-        ];
-        for (status, body, expected) in cases {
-            let app = axum::Router::new().fallback(move || {
-                let body = body.clone();
-                async move { (status, body) }
-            });
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            let diagnostic = call_tool_text_with(&url, None, "x", json!({}))
-                .await
-                .unwrap_err()
-                .to_string();
-            server.abort();
-            assert!(diagnostic.contains(expected), "{diagnostic}");
-            assert!(!diagnostic.contains("secret"), "{diagnostic}");
-            assert!(!diagnostic.contains('{'), "{diagnostic}");
-        }
-    }
 
     #[test]
     fn malformed_listing_payloads_have_fixed_diagnostics() {
@@ -2300,34 +2079,6 @@ mod tests {
         assert_eq!(
             project_line(&json!({ "slug": "fe", "host": false, "memory": "off" })),
             "fe — memory off; not readable from here"
-        );
-    }
-
-    #[test]
-    fn mcp_endpoint_appends_mcp_to_bare_base() {
-        assert_eq!(
-            mcp_endpoint("http://127.0.0.1:36631"),
-            "http://127.0.0.1:36631/mcp"
-        );
-    }
-
-    #[test]
-    fn mcp_endpoint_is_idempotent_for_existing_mcp_path() {
-        assert_eq!(
-            mcp_endpoint("https://unc.example.com/mcp"),
-            "https://unc.example.com/mcp"
-        );
-    }
-
-    #[test]
-    fn mcp_endpoint_trims_trailing_slash_before_appending() {
-        assert_eq!(
-            mcp_endpoint("http://127.0.0.1:36631/"),
-            "http://127.0.0.1:36631/mcp"
-        );
-        assert_eq!(
-            mcp_endpoint("https://unc.example.com/mcp/"),
-            "https://unc.example.com/mcp"
         );
     }
 
