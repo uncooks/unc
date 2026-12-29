@@ -75,9 +75,8 @@ describe("task-entity-slice-invalidation", () => {
   }
   const scope = { projectId: "project", taskId: "task" };
   describe("per-frame query invalidation dedupe", () => {
-    const coalescerForFrame = (client: QueryClient) => getTaskSliceInvalidationCoalescer(client);
     async function flushFrame(
-      coalescer: ReturnType<typeof coalescerForFrame>,
+      coalescer: TaskSliceInvalidationCoalescer,
       utils: ReturnType<typeof utilsFixture>,
       ...slices: TaskEntityLazySlice[]
     ) {
@@ -88,9 +87,9 @@ describe("task-entity-slice-invalidation", () => {
       );
     }
     const invalidateOptions = { cancelRefetch: false };
-    let coalescer: ReturnType<typeof coalescerForFrame>;
+    let coalescer: TaskSliceInvalidationCoalescer;
     beforeEach(() => {
-      coalescer = coalescerForFrame(new QueryClient());
+      coalescer = getTaskSliceInvalidationCoalescer(new QueryClient());
     });
     afterEach(() => coalescer.stop());
     it("maps agents plus usage to one shared agentSlice invalidation", async () => {
@@ -157,13 +156,13 @@ describe("task-entity-slice-invalidation", () => {
         invalidateOptions,
       );
     });
-    it("dedupes overlapping taskMeta and goal dispatchability targets within each frame", async () => {
+    it("routes taskMeta and goal together without coupling their query families", async () => {
       const utils = utilsFixture();
       await flushFrame(coalescer, utils, "taskMeta", "goal");
       expect(utils.task.taskMetaSlice.invalidate).toHaveBeenCalledTimes(1);
       expect(utils.task.goalSlice.invalidate).toHaveBeenCalledTimes(1);
       await flushFrame(coalescer, utils, "goal");
-      expect(utils.task.taskMetaSlice.invalidate).toHaveBeenCalledTimes(2);
+      expect(utils.task.taskMetaSlice.invalidate).toHaveBeenCalledTimes(1);
       expect(utils.task.goalSlice.invalidate).toHaveBeenCalledTimes(2);
     });
   });
