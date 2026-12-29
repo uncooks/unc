@@ -93,8 +93,6 @@ import { McpToolError } from "@/server/engine/mcp-tool-error";
 
 import { appendTaskEvent } from "@/server/engine/events";
 
-import { mcpAssign } from "@/server/engine/todo-create";
-
 import { registerAskUserTool } from "@/server/mcp/tools/ask-user";
 
 import { mcpAddWorker, mcpForkAgent, mcpStopAgent, mcpSubmitPlan } from "@/server/engine/plan";
@@ -1484,36 +1482,6 @@ export function registerCoordinatorTools(
           : cancellationCanvasPrelock(session, input.task_id),
       ),
   );
-
-  if (workersClient) {
-    server.registerTool(
-      "assign",
-      {
-        description:
-          "Creates an assignment todo on a worker. You need to be idle to receive their response.",
-        inputSchema: {
-          agent_id: z.string().min(1).describe("Worker agent id"),
-          content: z.string().min(1).max(32768).describe("What they should do"),
-          parent_id: z
-            .number()
-            .int()
-            .positive()
-            .optional()
-            .describe("Optional: id of an open blocker you hold"),
-        },
-      },
-      async (input: { agent_id: string; content: string; parent_id?: number }, extra) =>
-        runMutationTool(
-          "assign",
-          input,
-          async (db) => {
-            const { id, queued } = await mcpAssign(db, session, input);
-            return { id, ...(queued !== undefined ? { queued } : {}) };
-          },
-          { invocationId: mcpToolCommandId(session, "assign", extra.requestId) },
-        ),
-    );
-  }
 
   registerAskUserTool(server, session, runMutationTool);
 
