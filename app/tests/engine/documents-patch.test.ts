@@ -1,3 +1,7 @@
+import {
+  grantDocumentAttachmentAsHuman,
+  revokeDocumentAttachmentAsHuman,
+} from "@/server/engine/document-attachments";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, asc, eq } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -15,19 +19,16 @@ import {
 } from "@/server/db/schema";
 import { DOCUMENT_LIMITS } from "@/lib/document-markdown";
 import {
-  attachDocumentAsHuman,
   confirmProviderDocumentObservation,
   createDocumentAsHuman,
-  detachDocumentAsHuman,
   mcpCreateDocument as createDocument,
-  mcpGetDocument,
+  resolveMcpDocumentRead,
+  getExactDocumentRevision,
   mcpListDocuments,
-  mcpPatchDocument as patchDocument,
   mcpUpdateNativeDocument,
   mcpUpdateDocument as updateDocument,
   mcpUpdateProviderDocument,
   type CreateDocumentInput,
-  type PatchDocumentInput,
   type UpdateDocumentInput,
 } from "@/server/engine/documents";
 import {
@@ -73,31 +74,9 @@ const mcpUpdateDocument = (
   input: Omit<UpdateDocumentInput, "rationale">,
 ) => updateDocument(db, session, { ...input, rationale: "Exercise the document engine." });
 
-const mcpPatchDocument = (
-  db: Parameters<typeof patchDocument>[0],
-  session: Parameters<typeof patchDocument>[1],
-  input: Omit<PatchDocumentInput, "rationale">,
-) => patchDocument(db, session, { ...input, rationale: "Exercise the document engine." });
-
-/**
- * The two agent-writer guards — the part of the documents surface that has to
- * be exactly right.
- *
- * Several agents edit one spec across a conversation that may span days, so
- * `patch_document` quotes the literal text it replaces and lands only when that
- * text occurs exactly once in the CURRENT body, while `update_document` quotes
- * the version it was computed against and lands only on exactly that version.
- * Otherwise the caller gets a refusal and NOTHING is written. Every `it()`
- * below pins one clause of that sentence.
- *
- * On "concurrent": PGlite is single-connection, so these tests drive the
- * INTERLEAVED shape — two agents read the same text, then both write. That is
- * the real-world failure (agents read minutes or days apart, across a dormancy
- * park), and it is what the guards, not the row lock, reject.
- */
 const BODY = ["## Goals", "", "Ship the thing.", "", "## Risks", "", "Nobody reads it."].join("\n");
 
-describe("documents — content-gated patch and version-gated update", () => {
+describe("documents — version-gated update", () => {
   let db: TestDb;
   let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
   let s: ScaffoldResult;
@@ -217,121 +196,41 @@ describe("documents — content-gated patch and version-gated update", () => {
     expect(row?.body).toBe("## Goals\n\nShip it.");
   });
 
-  it("replaces a single literal occurrence, bumps the version and writes a body patch", async () => {
+  it("updates an exact revision, bumps the version and writes a body patch", async () => {
     const doc = await create();
-    const patched = await mcpPatchDocument(db, session, {
-      document_id: doc.wire,
-      old_string: "Ship the thing.",
-      new_string: "Ship it by Friday.",
-    });
-    expect(patched.version).toBe(2);
-    expect(patched.body).toBe(BODY.replace("Ship the thing.", "Ship it by Friday."));
-    expect(patched.revision.version).toBe(2);
-    expect(patched.revision.id).not.toBe(doc.revision.id);
+    const body = BODY.replace("Ship the thing.", "Ship it by Friday.");
+    const { result_ref } = await mcpUpdateNativeDocument(
+      db,
+      session,
+      { ref: doc.resultRef, body, rationale: "Refine the goal in the spec." },
+      documentProposalMutationCommand(session, "update_document", 701),
+    );
+    const editedRef = parseUncRef(result_ref);
+    expect(editedRef).toMatchObject({ kind: "documentRevision", revision: 2 });
+    expect(await resolveMcpDocumentRead(db, session, result_ref)).toMatchObject({ body });
 
     const revisions = await revisionsOf(doc.id);
-    expect(revisions.map((r) => r.canonicalMarkdown)).toEqual([BODY, patched.body]);
+    expect(revisions.map((r) => r.canonicalMarkdown)).toEqual([BODY, body]);
     const [, change] = await changelogOf(doc.id);
-    expect(change).toMatchObject({ action: "patch", documentVersion: 2 });
+    expect(change).toMatchObject({ action: "update", documentVersion: 2 });
     expect(change?.diff.body?.patch).toContain("-Ship the thing.");
     expect(change?.diff.body?.patch).toContain("+Ship it by Friday.");
     expect(change?.diff).not.toHaveProperty("title");
   });
 
-  it("REFUSES a patch whose old_string is absent and leaves the document untouched", async () => {
-    const doc = await create();
-    // Agent A and agent B both read the same text; A lands first.
-    await mcpPatchDocument(db, session, {
-      document_id: doc.wire,
-      old_string: "Ship the thing.",
-      new_string: "A's text.",
-    });
-    const before = await mcpGetDocument(db, session, { document_id: doc.wire });
-    const beforeRow = (await db.select().from(documents).where(eq(documents.id, doc.id)))[0];
-    const revisionsBefore = await revisionsOf(doc.id);
-
-    await expect(
-      mcpPatchDocument(db, session, {
-        document_id: doc.wire,
-        old_string: "Ship the thing.",
-        new_string: "B's text.",
-      }),
-    ).rejects.toThrow(/old_string was not found in the document body/i);
-
-    const after = await mcpGetDocument(db, session, { document_id: doc.wire });
-    const afterRow = (await db.select().from(documents).where(eq(documents.id, doc.id)))[0];
-    // Nothing was written: same prose, same version, same updatedAt, no revision.
-    expect(after.body).toBe(before.body);
-    expect(after.version).toBe(2);
-    expect(after.body).toContain("A's text.");
-    expect(afterRow?.updatedAt.toISOString()).toBe(beforeRow?.updatedAt.toISOString());
-    expect(await revisionsOf(doc.id)).toHaveLength(revisionsBefore.length);
-    expect(await changelogOf(doc.id)).toHaveLength(2);
-  });
-
-  it("REFUSES an ambiguous old_string and names the occurrence count", async () => {
-    const doc = await mcpCreateDocument(db, session, {
-      title: "Ambiguous",
-      body: "- todo\n- todo\n- todo",
-    });
-    await expect(
-      mcpPatchDocument(db, session, { document_id: doc.wire, old_string: "todo", new_string: "x" }),
-    ).rejects.toThrow(/ambiguous — it matches 3 times/i);
-    await expect(
-      mcpPatchDocument(db, session, { document_id: doc.wire, old_string: "", new_string: "x" }),
-    ).rejects.toThrow(/old_string must not be empty/i);
-    const after = await mcpGetDocument(db, session, { document_id: doc.wire });
-    expect(after).toMatchObject({ version: 1, body: "- todo\n- todo\n- todo" });
-
-    // Surrounding context disambiguates, and only the matched region moves.
-    const patched = await mcpPatchDocument(db, session, {
-      document_id: doc.wire,
-      old_string: "- todo\n- todo\n- todo",
-      new_string: "- todo\n- done\n- todo",
-    });
-    expect(patched.body).toBe("- todo\n- done\n- todo");
-  });
-
-  it("lets two patches computed against the SAME read land on DIFFERENT text", async () => {
-    const doc = await create();
-    await mcpPatchDocument(db, session, {
-      document_id: doc.wire,
-      old_string: "Ship the thing.",
-      new_string: "A's goals.",
-    });
-    const second = await mcpPatchDocument(db, session, {
-      document_id: doc.wire,
-      old_string: "Nobody reads it.",
-      new_string: "B's risks.",
-    });
-    expect(second.version).toBe(3);
-    expect(second.body).toBe("## Goals\n\nA's goals.\n\n## Risks\n\nB's risks.");
-  });
-
-  it("treats `$` in new_string literally and an empty new_string as a deletion", async () => {
-    const doc = await create();
-    const dollars = await mcpPatchDocument(db, session, {
-      document_id: doc.wire,
-      old_string: "Ship the thing.",
-      new_string: "Costs $& and $1.",
-    });
-    expect(dollars.body).toContain("Costs $& and $1.");
-    const deleted = await mcpPatchDocument(db, session, {
-      document_id: doc.wire,
-      old_string: "\n\n## Risks\n\nNobody reads it.",
-      new_string: "",
-    });
-    expect(deleted.body).toBe("## Goals\n\nCosts $& and $1.");
-  });
-
   it("gates update_document on the exact document version and writes nothing on conflict", async () => {
     const doc = await create();
     const base = doc.version;
-    await mcpPatchDocument(db, session, {
+    const current = await mcpUpdateDocument(db, session, {
       document_id: doc.wire,
-      old_string: "Ship the thing.",
-      new_string: "A's goals.",
+      version: base,
+      body: BODY.replace("Ship the thing.", "A's goals."),
     });
+
+    const currentTimestamp = await db
+      .select({ updatedAt: documents.updatedAt })
+      .from(documents)
+      .where(eq(documents.id, doc.id));
 
     const staleError = await mcpUpdateDocument(db, session, {
       document_id: doc.wire,
@@ -362,7 +261,17 @@ describe("documents — content-gated patch and version-gated update", () => {
     ).rejects.toThrow(/nothing to update/i);
     expect(await revisionsOf(doc.id)).toHaveLength(2);
 
-    const current = await mcpGetDocument(db, session, { document_id: doc.wire });
+    expect(await changelogOf(doc.id)).toHaveLength(2);
+    expect(await resolveMcpDocumentRead(db, session, current.resultRef)).toMatchObject({
+      body: current.body,
+    });
+    expect(
+      await db
+        .select({ updatedAt: documents.updatedAt })
+        .from(documents)
+        .where(eq(documents.id, doc.id)),
+    ).toEqual(currentTimestamp);
+
     const renamed = await mcpUpdateDocument(db, session, {
       document_id: doc.wire,
       version: current.version,
@@ -387,9 +296,9 @@ describe("documents — content-gated patch and version-gated update", () => {
 
   it("refuses agent ownership moves: the input has no task_id", async () => {
     const doc = await create("Feature draft");
-    const current = await mcpGetDocument(db, session, { document_id: doc.wire });
-    expect(current.taskWire).toBe(formatTaskRef(session.projectSlug, 501));
-    expect(current.placement).toBe("task");
+    const current = await resolveMcpDocumentRead(db, session, doc.wire);
+    expect(current.source.task_ref).toBe(formatTaskRef(session.projectSlug, 501));
+    expect(current.source.placement).toBe("task");
     // The engine input has no placement field at all; a caller cannot even ask.
     const input: UpdateDocumentInput = {
       document_id: doc.wire,
@@ -414,32 +323,25 @@ describe("documents — content-gated patch and version-gated update", () => {
       /over the 262144 limit/i,
     );
     await expect(
-      mcpPatchDocument(db, session, {
-        document_id: doc.wire,
-        old_string: "Ship the thing.",
-        new_string: tooLong,
-      }),
-    ).rejects.toThrow(/over the 262144 limit/i);
-    await expect(
       mcpUpdateDocument(db, session, {
         document_id: doc.wire,
         version: doc.version,
         title: "t".repeat(DOCUMENT_LIMITS.title + 1),
       }),
     ).rejects.toThrow(/over the 200 limit/i);
-    // Nothing was written by any of the four.
-    const after = await mcpGetDocument(db, session, { document_id: doc.wire });
-    expect(after.version).toBe(doc.version);
+    // None of the refused writes changed the document.
+    const after = await resolveMcpDocumentRead(db, session, doc.wire);
+    expect(after.revisionId).toBe(doc.revision.id);
     expect(after.body).toBe(BODY);
   });
 
   it("refuses a malformed document id rather than coercing it to a number", async () => {
-    await expect(mcpGetDocument(db, session, { document_id: "doc_1abc" })).rejects.toThrow(
-      /invalid document_id/i,
-    );
-    await expect(mcpGetDocument(db, session, { document_id: "doc_" })).rejects.toThrow(
-      /invalid document_id/i,
-    );
+    await expect(
+      resolveMcpDocumentRead(db, session, `unc://${session.projectSlug}/document/1abc`),
+    ).rejects.toThrow(/invalid|unavailable/i);
+    await expect(
+      resolveMcpDocumentRead(db, session, `unc://${session.projectSlug}/document/`),
+    ).rejects.toThrow(/invalid|unavailable/i);
   });
 
   it("keeps document content and frozen provenance when its source task is deleted", async () => {
@@ -463,7 +365,14 @@ describe("documents — content-gated patch and version-gated update", () => {
       sourceTaskNumber: ownedScaffold.taskNumber,
       body: "## A\n\nx",
     });
-    expect(await mcpGetDocument(db, ownedSession, { document_id: doc.wire })).toMatchObject({
+    expect(
+      await getExactDocumentRevision(db, {
+        projectId: ownedScaffold.projectId,
+        projectSlug: ownedScaffold.projectSlug,
+        documentWire: doc.wire,
+        revisionId: doc.revision.id,
+      }),
+    ).toMatchObject({
       backing: { kind: "native" },
       body: "## A\n\nx",
       sourceTask: {
@@ -502,7 +411,7 @@ describe("documents — content-gated patch and version-gated update", () => {
             body: BODY,
           });
       if (options.library) {
-        await attachDocumentAsHuman(
+        await grantDocumentAttachmentAsHuman(
           db,
           { projectId: s.projectId, userId: s.userId },
           {
@@ -601,93 +510,6 @@ describe("documents — content-gated patch and version-gated update", () => {
         semanticChanged: true,
       });
     }
-
-    it("patch_document pulls first and patches what Slack holds, not the stale local body", async () => {
-      const { doc, binding, slackLatest } = await bindToCanvas("Canvas patch");
-      pullMock.mockResolvedValue({
-        kind: "content_changed",
-        documentRevisionId: slackLatest.document.revision.id,
-        observationId: slackLatest.observationId,
-        semanticChanged: true,
-      });
-      mutateSaves(binding.id);
-      const eventsBefore = (await db.select().from(events).where(eq(events.taskId, s.taskId)))
-        .length;
-
-      const patched = await mcpPatchDocument(db, session, {
-        document_id: doc.wire,
-        old_string: "Nobody reads it.",
-        new_string: "Everybody reads it.",
-      });
-
-      expect(pullMock).toHaveBeenCalledTimes(1);
-      const [pullDb, pullRequest] = pullMock.mock.calls[0] ?? [];
-      expect(pullDb).toBe(db);
-      expect(pullRequest).toMatchObject({
-        projectId: s.projectId,
-        documentId: doc.id,
-        actor: { kind: "agent", taskId: s.taskId },
-      });
-      expect(mutateMock).toHaveBeenCalledTimes(1);
-      const [, request] = mutateMock.mock.calls[0] ?? [];
-      expect(request).toMatchObject({
-        projectId: s.projectId,
-        documentId: doc.id,
-        baseRevisionId: slackLatest.document.revision.id,
-        baseObservationId: slackLatest.observationId,
-        rationale: "Exercise the document engine.",
-        proposed: {
-          title: "Canvas patch",
-          // Slack's clarification survives: the patch was applied to the pull.
-          body: "## Goals\n\nShip the thing, said Slack.\n\n## Risks\n\nEverybody reads it.",
-        },
-        actor: { kind: "agent", agentId: s.coordinator.id, taskId: s.taskId },
-      });
-      expect(request?.commandId).toMatch(/^mcp:patch_document:[0-9A-HJKMNP-TV-Z]{26}$/);
-      expect(patched).toMatchObject({
-        version: slackLatest.document.version + 1,
-        backing: { kind: "provider" },
-        body: request?.proposed.body,
-      });
-      const journaled = await db.select().from(events).where(eq(events.taskId, s.taskId));
-      const documentEvent = journaled
-        .slice(eventsBefore)
-        .find((row) => row.eventType === "DocumentUpdated");
-      expect(documentEvent?.payload).toMatchObject({
-        type: "DocumentUpdated",
-        action: "patched",
-        version: patched.version,
-      });
-    });
-
-    it("patch_document refuses when the text is gone from Slack's latest, and dispatches nothing", async () => {
-      const { doc, slackLatest } = await bindToCanvas("Canvas stale");
-      pullMock.mockResolvedValue({
-        kind: "content_changed",
-        documentRevisionId: slackLatest.document.revision.id,
-        observationId: slackLatest.observationId,
-        semanticChanged: true,
-      });
-      // "Ship the thing." is what the agent read locally; Slack rewrote it.
-      await expect(
-        mcpPatchDocument(db, session, {
-          document_id: doc.wire,
-          old_string: "Ship the thing.",
-          new_string: "Ship it now.",
-        }),
-      ).rejects.toThrow(/old_string was not found/i);
-      expect(mutateMock).not.toHaveBeenCalled();
-
-      pullMock.mockResolvedValue({ kind: "busy" });
-      await expect(
-        mcpPatchDocument(db, session, {
-          document_id: doc.wire,
-          old_string: "said Slack",
-          new_string: "said nobody",
-        }),
-      ).rejects.toThrow(/retry in a moment. Nothing was written/i);
-      expect(mutateMock).not.toHaveBeenCalled();
-    });
 
     it("update_document checks the version, then proposes title and body against the current base", async () => {
       const { doc, binding, slackLatest } = await bindToCanvas("Canvas update");
@@ -835,6 +657,18 @@ describe("documents — content-gated patch and version-gated update", () => {
         }),
       ).rejects.toThrow("crash before outcome");
       expect(providerWrites).toBe(1);
+      const journaled = await db
+        .select({ payload: events.payload })
+        .from(events)
+        .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "DocumentUpdated")));
+      expect(
+        journaled.some(
+          ({ payload }) =>
+            payload.type === "DocumentUpdated" &&
+            payload.action === "updated" &&
+            payload.documentId === doc.id,
+        ),
+      ).toBe(true);
       expect(
         await db
           .select()
@@ -854,6 +688,9 @@ describe("documents — content-gated patch and version-gated update", () => {
       expect(mutateMock).toHaveBeenCalledTimes(2);
       const [, recoveryRequest] = mutateMock.mock.calls[1] ?? [];
       expect(recoveryRequest).toMatchObject({
+        projectId: s.projectId,
+        documentId: doc.id,
+        actor: { kind: "agent", agentId: s.coordinator.id, taskId: s.taskId },
         commandId: command.commandId,
         documentMutationRequestHash: hashDocumentMutationRequest("update_document", input),
         baseRevisionId: slackLatest.document.revision.id,
@@ -937,7 +774,7 @@ describe("documents — content-gated patch and version-gated update", () => {
           afterProviderMutation: () => Promise.reject(new Error("crash before outcome")),
         }),
       ).rejects.toThrow("crash before outcome");
-      await detachDocumentAsHuman(
+      await revokeDocumentAttachmentAsHuman(
         db,
         { projectId: s.projectId, userId: s.userId },
         { documentId: doc.id, taskId: s.taskId },
