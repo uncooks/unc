@@ -3833,15 +3833,16 @@ describePostgres("goal child lock order", () => {
             release: 0,
           });
         }
-        const seqLookups = trace.queries.filter(
+        // MCP resolves the sequence inside its tool transaction, without a checkout of its own.
+        const standaloneSeqLookups = trace.queries.filter(
           (q) =>
+            q.transaction === null &&
             q.sql.startsWith('select "id" from "todos" where') &&
             q.sql.includes('"todos"."task_id" =') &&
             q.sql.includes('"todos"."seq" ='),
         );
         const sequenceAdvisoryCheckout = completion === "local dismiss" ? 1 : 0;
-        expect(seqLookups).toHaveLength(sequenceAdvisoryCheckout);
-        expect(seqLookups.every((q) => q.transaction === null)).toBe(true);
+        expect(standaloneSeqLookups).toHaveLength(sequenceAdvisoryCheckout);
         expect(measured[0]).toBeLessThanOrEqual(
           baseline[0] + requiredStatements + pausePrefixStatements + sequenceAdvisoryCheckout,
         );
