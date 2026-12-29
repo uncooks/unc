@@ -590,16 +590,16 @@ describe("durable blob lifecycle", () => {
       });
       await db.update(fileBlobs).set({ createdAt: old }).where(eq(fileBlobs.id, kept.id));
       const claim = await claimMaintenance(db);
+      const realDelete = storage.delete.bind(storage);
       let stale: FileBlob | undefined;
-      const remove = vi.spyOn(storage, "delete").mockImplementationOnce(async (objectKey) => {
-        expect(objectKey).toBe(pending.objectKey);
+      const remove = vi.spyOn(storage, "delete").mockImplementationOnce(async () => {
         [stale] = await db.select().from(fileBlobs).where(eq(fileBlobs.id, pending.id));
-        expect(stale?.state).toBe("deleting");
-        expect(stale?.leaseToken).toBeTruthy();
         throw new Error("private signed URL secret");
       });
       await runStorageMaintenance(db, claim);
-      expect(remove).toHaveBeenCalledOnce();
+      expect(remove).toHaveBeenCalledExactlyOnceWith(pending.objectKey);
+      expect(stale?.state).toBe("deleting");
+      expect(stale?.leaseToken).toBeTruthy();
       const [failed] = await db.select().from(fileBlobs).where(eq(fileBlobs.id, pending.id));
       expect(failed?.attempts).toBe(1);
       expect(failed?.lastError).toBe("Error");
@@ -613,7 +613,6 @@ describe("durable blob lifecycle", () => {
         .where(eq(fileBlobs.id, pending.id));
       const original = stale;
       if (!original) throw new Error("missing original deletion lease");
-      const realDelete = storage.delete.bind(storage);
       remove.mockImplementationOnce(async (objectKey) => {
         const [retry] = await db.select().from(fileBlobs).where(eq(fileBlobs.id, pending.id));
         expect(retry?.leaseToken).toBeTruthy();
