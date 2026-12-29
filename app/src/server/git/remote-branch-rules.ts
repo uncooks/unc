@@ -1,8 +1,5 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import {
-  GITHUB_APP_ADMINISTRATION_READ_REQUIRED,
-  signedCommitsBaseMessage,
-} from "@/lib/connection-label";
+import { GITHUB_APP_ADMINISTRATION_READ_REQUIRED } from "@/lib/connection-label";
 import { normalizeBranchName } from "@/lib/git-ref";
 import type { AppDb } from "@/server/db/client";
 import { withLockSite } from "@/server/db/error";

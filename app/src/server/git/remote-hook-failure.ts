@@ -7,7 +7,6 @@ import {
 import {
   externalCauseGate,
   externalCauseBlockedSql,
-  externalCauseKeyIdentity,
   externalCauseKeyPredicate,
   externalRetryDecision,
   recordExternalFailure,

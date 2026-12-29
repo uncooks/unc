@@ -1,5 +1,5 @@
 import { currentProof, proofOwners, episodes } from "./ci-gitlab";
-import { lockedCiTask, pinnedSource, type PinnedOwner } from "./ci-pinned-owners";
+import { pinnedSource, type PinnedOwner } from "./ci-pinned-owners";
 import { deriveCiState, isCiAllGreen } from "@/lib/ci-status";
 import { and, eq, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";

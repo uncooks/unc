@@ -417,7 +417,6 @@ export async function createRemoteProvider(
     | "readForgeItem"
     | "getPullRequestStatus"
     | "findPullRequests"
-    | "checkUserPushAccess"
     | "checkBranch"
     | "listFiles"
     | "branchRules"

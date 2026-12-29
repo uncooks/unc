@@ -8,13 +8,15 @@ import {
   refreshRemoteSettingsBranchRules,
 } from "@/server/git/remote-branch-rules";
 import { remoteBranchRuleSelection, type RemoteRef } from "@/server/git/remote-connection";
-import { createRemoteProvider } from "@/server/git/remote-credentials";
+import { createSelectedBranchProvider } from "@/server/git/remote-credentials";
+import { readProjectRemote } from "@/server/git/project-remotes";
+import { pinnedRepository } from "@/server/git/task-repository";
 
 export async function assertSelectedSigningRule(db: AppDb, ref: RemoteRef, branch: string) {
-  const { anchor } = await remoteBranchRuleSelection(db, ref);
-  if (!anchor) throw new CoverageChangedError();
-  const provider = await createRemoteProvider(db, ref, anchor, { branchIndependent: true });
-  await assertSelectedRemoteBranchRules(db, { anchor, provider }, branch);
+  const remote = await readProjectRemote(db, { ...ref, id: ref.remoteId });
+  if (!remote) throw new CoverageChangedError();
+  const provider = await createSelectedBranchProvider(db, pinnedRepository(remote, branch));
+  await assertSelectedRemoteBranchRules(db, provider, branch);
 }
 
 export async function observeDefaultSigningRule(db: AppDb, ref: RemoteRef) {
