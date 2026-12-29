@@ -3833,11 +3833,22 @@ describePostgres("goal child lock order", () => {
             release: 0,
           });
         }
+        const seqLookups = trace.queries.filter(
+          (q) =>
+            q.sql.startsWith('select "id" from "todos" where') &&
+            q.sql.includes('"todos"."task_id" =') &&
+            q.sql.includes('"todos"."seq" ='),
+        );
+        const sequenceAdvisoryCheckout = completion === "local dismiss" ? 1 : 0;
+        expect(seqLookups).toHaveLength(sequenceAdvisoryCheckout);
+        expect(seqLookups.every((q) => q.transaction === null)).toBe(true);
         expect(measured[0]).toBeLessThanOrEqual(
-          baseline[0] + requiredStatements + pausePrefixStatements,
+          baseline[0] + requiredStatements + pausePrefixStatements + sequenceAdvisoryCheckout,
         );
         expect(measured[1]).toBeLessThanOrEqual(baseline[1]);
-        expect(measured[2]).toBeLessThanOrEqual(baseline[2] + pauseAdvisoryCheckout);
+        expect(measured[2]).toBeLessThanOrEqual(
+          baseline[2] + pauseAdvisoryCheckout + sequenceAdvisoryCheckout,
+        );
       } finally {
         trace.restore();
       }
