@@ -1256,7 +1256,7 @@ pub enum WireCommand {
     /// `worktreePath` says where it runs, so the pair is only as safe as the
     /// path check. Canonicalise and require `<repos_dir>/worktrees/<bucket>/<agent>`;
     /// the directory leaf MUST equal `expectedAgentId`.
-    /// Worktree dirs are named by agent id (`repo::worktree_dir_for`), so
+    /// Worktree dirs are named by agent id (`RepoLayout::worktree_path`), so
     /// without that check a stale command for stopped agent 7 would run a
     /// project's command inside stopped agent 8's tree.
     CleanWorktree {
