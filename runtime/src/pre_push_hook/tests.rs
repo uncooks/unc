@@ -5,8 +5,8 @@ use super::*;
 use crate::git_transport::test_forge::{
     commit_on, git, seed_repo, Event, ForgeOptions, TestForge, TOKEN,
 };
-use crate::git_transport::{clone_bare, fetch, Credential, RetryPolicy};
-use crate::repo::{push_branch, PushTarget};
+use crate::git_transport::{clone_bare_controlled, fetch_controlled, Credential, RetryPolicy};
+use crate::repo::{push_branch_with_permission, PushTarget};
 
 const FAST: RetryPolicy = RetryPolicy {
     attempts: 1,
@@ -33,7 +33,7 @@ impl Fixture {
         seed_repo(&forge, "repo");
         let dir = tempfile::tempdir().unwrap();
         let bare = dir.path().join("clone.git");
-        clone_bare(
+        clone_bare_controlled(
             &bare,
             &forge.url("repo"),
             &Credential::Token {
@@ -41,6 +41,7 @@ impl Fixture {
                 auth_scheme: crate::types::GitAuthScheme::GithubToken,
             },
             FAST,
+            None,
         )
         .result
         .expect("clone");
@@ -137,7 +138,8 @@ impl Fixture {
     /// The runtime's sequence: find and pin, run the hook, push the pin.
     fn checked_push(&self, timeout: Duration) -> Result<String, WorktreeCliError> {
         let target = self.target();
-        let pin = match prepare(&self.worktree, &self.bare, &target, "feature")? {
+        let pin = match prepare_with_expected(&self.worktree, &self.bare, &target, "feature", None)?
+        {
             Some(check) => {
                 run(
                     &check,
@@ -151,7 +153,7 @@ impl Fixture {
             }
             None => None,
         };
-        push_branch(&self.bare, &target, "feature", pin, None, None, None)
+        push_branch_with_permission(&self.bare, &target, "feature", pin, None, None, None, None)
     }
 }
 
@@ -339,7 +341,7 @@ fn a_remote_moved_during_the_hook_fails_the_lease() {
 #[test]
 fn a_stale_tracking_ref_for_a_deleted_remote_branch_reads_as_absent() {
     let fx = Fixture::new();
-    fetch(
+    fetch_controlled(
         &fx.bare,
         &fx.forge.url("repo"),
         &Credential::Token {
@@ -347,6 +349,7 @@ fn a_stale_tracking_ref_for_a_deleted_remote_branch_reads_as_absent() {
             auth_scheme: crate::types::GitAuthScheme::GithubToken,
         },
         FAST,
+        None,
     )
     .result
     .expect("fetch");
@@ -411,12 +414,13 @@ fn explicit_remote_head_lease_survives_hook_remote_movement() {
         "feature",
         "external during hook",
     );
-    let error = push_branch(
+    let error = push_branch_with_permission(
         &fx.bare,
         &target,
         "feature",
         Some(check.pin),
         Some(&expected),
+        None,
         None,
         None,
     )

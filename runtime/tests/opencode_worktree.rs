@@ -174,8 +174,6 @@ async fn opencode_worktree_lifecycle() {
     .await
     .expect("spawn with worktree");
 
-    let wt_path = unc_runtime::repo::worktree_dir_for(repos_dir.path(), &repo_url, "oc_wt");
-
     // 1. Reach Idle (post-MCP + session creation).
     if wait_for_signal(
         &mut sig,
@@ -197,6 +195,14 @@ async fn opencode_worktree_lifecycle() {
         dump_signals(&collected);
         panic!("timed out reaching initial Idle");
     }
+
+    let wt_path = eng
+        .active_agents()
+        .await
+        .into_iter()
+        .find(|agent| agent.id == id)
+        .and_then(|agent| agent.worktree_path)
+        .expect("running agent has a worktree");
 
     // 2. First work cycle: create README.md.
     eng.handle_command(Command::SendInput {

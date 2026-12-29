@@ -44,58 +44,6 @@ pub fn is_internal_path(path: &Path) -> bool {
     false
 }
 
-/// Create a git worktree. Creates the branch if it doesn't exist.
-/// Removes a stale worktree at the same path if one is left over.
-pub fn worktree_add(
-    repo_root: &Path,
-    worktree_path: &Path,
-    branch: &str,
-) -> Result<(), WorktreeCliError> {
-    // Clean up stale worktree at this path if it exists.
-    if worktree_path.exists() {
-        reclaim_worktree(repo_root, worktree_path)?;
-    }
-
-    // Check if branch exists.
-    let branch_exists = crate::sandbox::git_worktree_command(repo_root)
-        .arg("-C")
-        .arg(repo_root)
-        .args(["rev-parse", "--verify", &format!("refs/heads/{branch}")])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .pass_pinned_roots()
-        .deadline_status(LOCAL_GIT_TIMEOUT)
-        .map(|s| s.success())
-        .unwrap_or(false);
-
-    let status = if branch_exists {
-        crate::sandbox::git_worktree_command(worktree_path)
-            .arg("-C")
-            .arg(repo_root)
-            .args(["worktree", "add"])
-            .arg(worktree_path)
-            .arg(branch)
-            .pass_pinned_roots()
-            .redacted_status()?
-    } else {
-        // Create branch from HEAD.
-        crate::sandbox::git_worktree_command(worktree_path)
-            .arg("-C")
-            .arg(repo_root)
-            .args(["worktree", "add", "-b", branch])
-            .arg(worktree_path)
-            .pass_pinned_roots()
-            .redacted_status()?
-    };
-
-    if !status.success() {
-        return Err(WorktreeCliError::CommandFailed(format!(
-            "git worktree add failed: {status}"
-        )));
-    }
-    Ok(())
-}
-
 /// Create a detached-HEAD worktree at `remote_ref` (e.g. `origin/main`).
 pub fn worktree_add_detached(
     bare_repo: &Path,
@@ -180,21 +128,6 @@ pub fn worktree_reset_detached(
         )));
     }
     Ok(())
-}
-
-/// Returns true if `branch` exists as a local ref (`refs/heads/<branch>`) in
-/// `bare_repo`.
-pub fn branch_ref_exists(bare_repo: &Path, branch: &str) -> bool {
-    crate::sandbox::git_command()
-        .arg("-C")
-        .arg(bare_repo)
-        .args(["rev-parse", "--verify", &format!("refs/heads/{branch}")])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .pass_pinned_roots()
-        .deadline_status(LOCAL_GIT_TIMEOUT)
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 /// True when `full_ref` (e.g. `refs/remotes/origin/main`) names a commit in `bare_repo`.
@@ -751,39 +684,6 @@ fn clear_held_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Create a named-branch worktree starting from `start_point` (e.g. `origin/main`).
-///
-/// When `resume` is true the existing branch is preserved (session resume after
-/// stop). When false the branch is reset to `start_point` (fresh task or
-/// duplication).
-///
-/// When `local_start_point` is true, an existing branch is also preserved
-/// (checked out in place) rather than `-B`-reset, even when `resume` is
-/// false — used for a fresh spawn onto a branch that already carries commits
-/// from elsewhere (e.g. a goal branch), where resetting would discard them.
-///
-/// Handles restarts: if the branch is already checked out in a different
-/// worktree (stale from a previous agent), that worktree is force-removed
-/// first.
-pub fn worktree_add_branch(
-    bare_repo: &Path,
-    worktree_path: &Path,
-    branch: &str,
-    start_point: &str,
-    resume: bool,
-    local_start_point: bool,
-) -> Result<(), WorktreeCliError> {
-    worktree_add_branch_with_eviction_policy(
-        bare_repo,
-        worktree_path,
-        branch,
-        start_point,
-        resume,
-        local_start_point,
-        false,
-    )
-}
-
 /// Create a new branch at a remote-verified commit without resetting or evicting
 /// any existing branch. A session resume preserves the destination branch as-is.
 pub fn worktree_add_exact_start_branch(
@@ -1135,18 +1035,6 @@ pub(crate) fn check_missing_worktree_paths(
     missing
 }
 
-#[cfg(test)]
-pub fn unlink_worktree_dir(worktree_path: &Path) -> Result<(), WorktreeCliError> {
-    match securely_unlink_worktree_dir(worktree_path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(WorktreeCliError::CommandFailed(format!(
-            "failed to unlink worktree {}: {e}",
-            worktree_path.display()
-        ))),
-    }
-}
-
 fn securely_unlink_worktree_dir(worktree_path: &Path) -> std::io::Result<()> {
     let bucket = worktree_path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "worktree has no bucket")
@@ -1159,15 +1047,6 @@ fn securely_unlink_worktree_dir(worktree_path: &Path) -> std::io::Result<()> {
     })?;
     let root = crate::safe_remove::resolve_root(root)?;
     crate::safe_remove::remove_dir_all_beneath(&root, relative)
-}
-
-/// Best-effort force-clean during checkout. Return the failed substep so the
-/// owning operation can report it separately from a later checkout failure.
-pub fn force_clean_worktree(repo_root: &Path, worktree_path: &Path) -> Option<WorktreeCliError> {
-    match reclaim_worktree_with_prune(repo_root, worktree_path) {
-        Ok(prune_failure) => prune_failure,
-        Err(remove_failure) => Some(remove_failure),
-    }
 }
 
 /// Reclaim a worktree directory, freeing the disk it occupies.
@@ -1221,38 +1100,6 @@ fn reclaim_worktree_with_prune(
         )));
     }
     Ok(prune_failure)
-}
-
-/// Reclaim a registered runtime-owned worktree through an admission-time root
-/// descriptor. Git is used only to prune metadata after the unlink.
-pub fn reclaim_worktree_beneath(
-    repo_root: &Path,
-    root: &crate::safe_remove::PinnedRoot,
-    relative: &Path,
-) -> Result<(), WorktreeCliError> {
-    if let Some(error) = reclaim_worktree_beneath_with_prune(repo_root, root, relative)? {
-        tracing::warn!(%error, "worktree metadata prune failed after reclamation");
-    }
-    Ok(())
-}
-
-pub(crate) fn reclaim_worktree_beneath_with_prune(
-    repo_root: &Path,
-    root: &crate::safe_remove::PinnedRoot,
-    relative: &Path,
-) -> Result<Option<WorktreeCliError>, WorktreeCliError> {
-    match root.remove_dir_all(relative) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(WorktreeCliError::CommandFailed(format!(
-                "failed to reclaim worktree {} beneath {}: {e}",
-                relative.display(),
-                root.path().display()
-            )))
-        }
-    }
-    Ok(try_prune_worktrees(repo_root).err())
 }
 
 /// Identity-fenced variant used by delayed execution cleanup. A worktree that
@@ -1458,26 +1305,6 @@ fn checkout_review(worktree_path: &Path, sha: &str, retain: bool) -> Result<(), 
     Ok(())
 }
 
-/// Remove a linked worktree (`git worktree remove`).
-pub fn worktree_remove(repo_root: &Path, worktree_path: &Path) -> Result<(), WorktreeCliError> {
-    let status = crate::sandbox::git_worktree_command(repo_root)
-        .arg("-C")
-        .arg(repo_root)
-        .arg("worktree")
-        .arg("remove")
-        .arg("--force")
-        .arg(worktree_path)
-        .pass_pinned_roots()
-        .redacted_status()?;
-
-    if !status.success() {
-        return Err(WorktreeCliError::CommandFailed(format!(
-            "git worktree remove failed: {status}"
-        )));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1485,6 +1312,29 @@ mod tests {
     use std::fs;
     use std::process::Command;
     use tempfile::tempdir;
+
+    /// Remove a linked worktree (`git worktree remove`).
+    fn remove_fixture_worktree_with_git(
+        repo_root: &Path,
+        worktree_path: &Path,
+    ) -> Result<(), WorktreeCliError> {
+        let status = crate::sandbox::git_worktree_command(repo_root)
+            .arg("-C")
+            .arg(repo_root)
+            .arg("worktree")
+            .arg("remove")
+            .arg("--force")
+            .arg(worktree_path)
+            .pass_pinned_roots()
+            .redacted_status()?;
+
+        if !status.success() {
+            return Err(WorktreeCliError::CommandFailed(format!(
+                "git worktree remove failed: {status}"
+            )));
+        }
+        Ok(())
+    }
 
     fn init_repo() -> tempfile::TempDir {
         let dir = tempdir().unwrap();
@@ -2046,7 +1896,7 @@ mod tests {
         let protect = protect.replace("shared", "unborn");
         install_hook(&bare.join("hooks"), "reference-transaction", &protect);
         adopt("unborn", None).unwrap_err();
-        assert!(!branch_ref_exists(&bare, "unborn"));
+        assert!(!commit_ref_exists(&bare, "refs/heads/unborn"));
         fs::remove_file(bare.join("hooks/reference-transaction")).unwrap();
         adopt("unborn", None).unwrap();
         adopted("unborn");
@@ -2176,23 +2026,6 @@ mod tests {
     }
 
     #[test]
-    fn add_and_remove_worktree() {
-        let main = init_repo();
-        let wt_parent = tempdir().unwrap();
-        let wt = wt_parent.path().join("worktree");
-        // Second worktree must use a branch name not already checked out elsewhere.
-        Command::new("git")
-            .arg("-C")
-            .arg(main.path())
-            .args(["branch", "wt-agent", "HEAD"])
-            .status()
-            .unwrap();
-        worktree_add(main.path(), &wt, "wt-agent").unwrap();
-        assert!(wt.join(".git").exists() || wt.join("f.txt").exists());
-        worktree_remove(main.path(), &wt).unwrap();
-    }
-
-    #[test]
     fn descriptor_reclaim_retry_prunes_registration_for_same_path_reuse() {
         let main = init_repo();
         let owned = tempdir().unwrap();
@@ -2210,14 +2043,24 @@ mod tests {
             .unwrap();
         let pinned = crate::safe_remove::PinnedRoot::admit(&worktrees, false).unwrap();
 
+        let (device, inode) = pinned.directory_identity(&relative).unwrap().unwrap();
         let displaced = owned.path().join("displaced-worktree");
         fs::rename(&path, &displaced).unwrap();
         fs::write(&path, b"transient blocker").unwrap();
-        assert!(reclaim_worktree_beneath(main.path(), &pinned, &relative).is_err());
+        assert!(reclaim_worktree_beneath_if_identity(
+            main.path(),
+            &pinned,
+            &relative,
+            device,
+            inode
+        )
+        .is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"transient blocker");
         fs::remove_file(&path).unwrap();
         fs::rename(&displaced, &path).unwrap();
 
-        reclaim_worktree_beneath(main.path(), &pinned, &relative).unwrap();
+        reclaim_worktree_beneath_if_identity(main.path(), &pinned, &relative, device, inode)
+            .unwrap();
         let status = Command::new("git")
             .arg("-C")
             .arg(main.path())
@@ -2238,11 +2081,12 @@ mod tests {
         let wt_parent = tempdir().unwrap();
         let wt = wt_parent.path().join("worktree");
 
-        worktree_add_branch(
+        worktree_add_branch_with_eviction_policy(
             &bare.path().join(".git"),
             &wt,
             "resume-agent",
             "HEAD",
+            false,
             false,
             false,
         )
@@ -2262,19 +2106,6 @@ mod tests {
         // Engine guard: reuse == true, so the clean+add path is skipped.
         let reuse = worktree_is_healthy_on_branch(wt.as_path(), "resume-agent");
         assert!(reuse);
-        if !reuse {
-            let _ = force_clean_worktree(bare.path(), wt.as_path());
-            worktree_add_branch(
-                &bare.path().join(".git"),
-                wt.as_path(),
-                "resume-agent",
-                "HEAD",
-                true,
-                false,
-            )
-            .unwrap();
-        }
-
         // Both the modified tracked file and the untracked file must survive.
         assert_eq!(
             fs::read_to_string(wt.join("f.txt")).unwrap(),
@@ -2305,11 +2136,12 @@ mod tests {
         let reviewed = git(&["rev-parse", "HEAD"]);
         let wt_parent = tempdir().unwrap();
         let wt = wt_parent.path().join("worktree");
-        worktree_add_branch(
+        worktree_add_branch_with_eviction_policy(
             &bare.path().join(".git"),
             &wt,
             "validator",
             &first,
+            false,
             false,
             false,
         )
@@ -2382,16 +2214,17 @@ mod tests {
 
         // First "spawn": branch doesn't exist yet — a local-start-point
         // create behaves like a normal fresh checkout from start_point.
-        worktree_add_branch(
+        worktree_add_branch_with_eviction_policy(
             &bare.path().join(".git"),
             &wt,
             "goal-branch",
             "HEAD",
             false,
             true,
+            false,
         )
         .unwrap();
-        assert!(branch_ref_exists(bare.path(), "goal-branch"));
+        assert!(commit_ref_exists(bare.path(), "refs/heads/goal-branch"));
 
         // Simulate the goal branch accumulating a commit elsewhere (e.g. the
         // parent task committed to it) between spawns.
@@ -2408,17 +2241,18 @@ mod tests {
             .args(["commit", "-m", "goal work"])
             .status()
             .unwrap();
-        worktree_remove(bare.path(), wt.as_path()).unwrap();
+        remove_fixture_worktree_with_git(bare.path(), wt.as_path()).unwrap();
 
         // Second "spawn" onto the same local-start-point branch: must NOT
         // `-B`-reset it back to `start_point` — the commit must survive.
-        worktree_add_branch(
+        worktree_add_branch_with_eviction_policy(
             &bare.path().join(".git"),
             wt.as_path(),
             "goal-branch",
             "HEAD",
             false,
             true,
+            false,
         )
         .unwrap();
         assert!(
@@ -2428,7 +2262,7 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         for separate in [false, true] {
-            worktree_remove(bare.path(), &wt).unwrap();
+            remove_fixture_worktree_with_git(bare.path(), &wt).unwrap();
             let git = bare.path().join(".git");
             let selected = separate.then(|| {
                 preflight_cross_mount(&git, &wt, "origin/missing", Some(("goal-branch", true)))
@@ -2521,11 +2355,12 @@ mod tests {
         let parent = tempdir().unwrap();
         let wt_path = parent.path().join("orphan-wt");
 
-        worktree_add_branch(
+        worktree_add_branch_with_eviction_policy(
             &main.path().join(".git"),
             &wt_path,
             "orphan-branch",
             "HEAD",
+            false,
             false,
             false,
         )
@@ -2540,7 +2375,7 @@ mod tests {
 
         // Precondition: git itself can no longer clean this up.
         assert!(
-            worktree_remove(main.path(), &wt_path).is_err(),
+            remove_fixture_worktree_with_git(main.path(), &wt_path).is_err(),
             "git worktree remove should fail on an orphan — that's the whole problem"
         );
         assert!(wt_path.exists(), "orphan survives the git-only removal");
@@ -2568,7 +2403,7 @@ mod tests {
         .unwrap();
         fs::write(wt_path.join(".git"), "gitdir: /nowhere/at/all").unwrap();
 
-        assert!(worktree_remove(main.path(), &wt_path).is_err());
+        assert!(remove_fixture_worktree_with_git(main.path(), &wt_path).is_err());
 
         reclaim_worktree(main.path(), &wt_path).unwrap();
         assert!(!wt_path.exists());
@@ -2629,11 +2464,12 @@ mod tests {
         let bare = init_repo();
         let wt_parent = tempdir().unwrap();
         let wt = wt_parent.path().join("bucket").join("agent");
-        worktree_add_branch(
+        worktree_add_branch_with_eviction_policy(
             &bare.path().join(".git"),
             &wt,
             "stale-agent",
             "HEAD",
+            false,
             false,
             false,
         )
@@ -2643,24 +2479,18 @@ mod tests {
         fs::write(pg.join(".s.PGSQL.5432.lock"), b"1").unwrap();
         fs::set_permissions(&pg, fs::Permissions::from_mode(0o000)).unwrap();
 
-        worktree_add_branch(
+        worktree_add_branch_with_eviction_policy(
             &bare.path().join(".git"),
             &wt,
             "stale-agent",
             "HEAD",
             false,
             false,
+            false,
         )
         .unwrap();
         assert!(!wt.join("tmp").exists(), "the stale tree was replaced");
         assert!(worktree_is_healthy_on_branch(&wt, "stale-agent"));
-    }
-
-    #[test]
-    fn branch_ref_exists_true_only_for_known_branches() {
-        let bare = init_repo();
-        assert!(branch_ref_exists(bare.path(), "master") || branch_ref_exists(bare.path(), "main"));
-        assert!(!branch_ref_exists(bare.path(), "does-not-exist"));
     }
 
     #[test]
@@ -2684,7 +2514,7 @@ mod tests {
                 &format!("refs/heads/{branch}"),
             ])
         };
-        // The bare-clone shape `repo::normalize_bare_config` guarantees.
+        // Model the remote-tracking refs of a runtime bare clone.
         git(&[
             "remote",
             "add",

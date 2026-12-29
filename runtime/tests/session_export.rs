@@ -131,7 +131,7 @@ async fn exports_a_dead_agents_session_as_one_zip() {
     .unwrap();
 
     // …and the PTY recording, in the artifacts dir the agent no longer owns.
-    let artifacts = unc_runtime::agent_paths::runtime_dir_for(repos.path(), "55");
+    let artifacts = repos.path().join("runtime/55");
     std::fs::create_dir_all(&artifacts).unwrap();
     std::fs::write(
         unc_runtime::pty::recorder::pty_recording_path_for(&artifacts),

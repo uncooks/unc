@@ -1100,19 +1100,6 @@ fn git_stdout_line(repo_path: &Path, args: &[&str]) -> Option<String> {
     Some(line.to_string())
 }
 
-/// Whether `base` names the first parent of `head`. Both are resolved through
-/// `rev-parse`, so `<sha>^`, `<sha>~1` and a raw sha all compare equal.
-pub fn is_first_parent_of(repo_path: &Path, base: &str, head: &str) -> bool {
-    let Some(first_parent) = git_stdout_line(
-        repo_path,
-        &["rev-parse", "--verify", "--quiet", &format!("{head}^1")],
-    ) else {
-        return false;
-    };
-    git_stdout_line(repo_path, &["rev-parse", "--verify", "--quiet", base])
-        .is_some_and(|b| b == first_parent)
-}
-
 /// The files a merge commit changed relative to ALL of its parents — git's
 /// combined diff, which is exactly the conflict resolutions the merger wrote by
 /// hand. Everything else in a merge came in unchanged from one side or the
@@ -1475,22 +1462,6 @@ pub fn fork_point(repo_path: &Path, base: &str, head: &str) -> Option<String> {
         });
     }
     best.or_else(|| merge_base(repo_path, base, head))
-}
-
-/// Resolve the base rev of a committed diff.
-///
-/// `<sha>^` does not resolve for a root commit, which has no parent. git's
-/// empty tree stands in there, so the first commit in a repository renders as
-/// a diff rather than as nothing. Any other unresolvable rev is passed through
-/// unchanged and fails loudly at the diff itself.
-pub fn resolve_diff_base(repo_path: &Path, base: &str) -> String {
-    if rev_resolves(repo_path, base) {
-        return base.to_string();
-    }
-    match base.strip_suffix('^') {
-        Some(child) if rev_resolves(repo_path, child) => EMPTY_TREE_OID.to_string(),
-        _ => base.to_string(),
-    }
 }
 
 fn rev_resolves(repo_path: &Path, rev: &str) -> bool {
@@ -3226,32 +3197,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_diff_base_falls_back_to_the_empty_tree_for_a_root_commit() {
-        let dir = init_repo();
-        fs::write(dir.path().join("a.txt"), "one\n").unwrap();
-        git(&["add", "-A"], dir.path());
-        git(&["commit", "-m", "c1"], dir.path());
-        let root = git_stdout(dir.path(), &["rev-parse", "HEAD"])
-            .unwrap()
-            .trim()
-            .to_string();
-
-        assert_eq!(
-            resolve_diff_base(dir.path(), &format!("{root}^")),
-            EMPTY_TREE_OID
-        );
-
-        fs::write(dir.path().join("a.txt"), "two\n").unwrap();
-        git(&["commit", "-am", "c2"], dir.path());
-        let head = git_stdout(dir.path(), &["rev-parse", "HEAD"])
-            .unwrap()
-            .trim()
-            .to_string();
-        let base = format!("{head}^");
-        assert_eq!(resolve_diff_base(dir.path(), &base), base);
-    }
-
-    #[test]
     fn merge_base_resolves_the_fork_point() {
         let dir = init_repo();
         fs::write(dir.path().join("a.txt"), "one\n").unwrap();
@@ -4178,22 +4123,6 @@ mod tests {
         git(&["commit", "-m", "c1"], dir.path());
         let sha = git_stdout_line(dir.path(), &["rev-parse", "HEAD"]).unwrap();
         assert!(merge_conflict_paths(dir.path(), &sha).is_none());
-    }
-
-    #[test]
-    fn is_first_parent_of_accepts_every_spelling_of_the_parent() {
-        let dir = init_forked_repo();
-        git(&["merge", "--no-edit", "base"], dir.path());
-        let head = git_stdout_line(dir.path(), &["rev-parse", "HEAD"]).unwrap();
-        let parent = git_stdout_line(dir.path(), &["rev-parse", "HEAD^1"]).unwrap();
-        let second = git_stdout_line(dir.path(), &["rev-parse", "HEAD^2"]).unwrap();
-
-        assert!(is_first_parent_of(dir.path(), &parent, &head));
-        assert!(is_first_parent_of(dir.path(), &format!("{head}~1"), &head));
-        assert!(
-            !is_first_parent_of(dir.path(), &second, &head),
-            "the merged-in side is not the base a commit row reads against"
-        );
     }
 
     // ---- list_branch_commits ----

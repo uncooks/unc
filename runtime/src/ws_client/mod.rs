@@ -5728,11 +5728,12 @@ mod tests {
         let engine = Arc::new(RuntimeEngine::new().with_repos_dir(Some(repos_dir.clone())));
         let repo = SocketRepo::new(&engine).await;
         let source_worktree = repo.layout.worktree_path("901").unwrap();
-        crate::worktree::worktree_add_branch(
+        crate::worktree::worktree_add_branch_with_eviction_policy(
             &repo.layout.bare_path(),
             &source_worktree,
             "source-branch",
             "HEAD",
+            false,
             false,
             false,
         )

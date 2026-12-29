@@ -126,18 +126,6 @@ pub fn local_head(bare_path: &Path, branch: &str) -> Result<Oid, WorktreeCliErro
         })
 }
 
-/// Find the hook and, when there is one, pin the push it will check: the local
-/// head and the remote's current value of the branch. `None` means no hook,
-/// and the push runs unpinned.
-pub fn prepare(
-    worktree: &Path,
-    bare_path: &Path,
-    target: &PushTarget,
-    branch: &str,
-) -> Result<Option<HookCheck>, WorktreeCliError> {
-    prepare_with_expected(worktree, bare_path, target, branch, None)
-}
-
 /// Prepare a hook only against the caller's explicit remote lease.
 pub fn prepare_with_expected(
     worktree: &Path,

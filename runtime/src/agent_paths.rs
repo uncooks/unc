@@ -19,10 +19,6 @@ pub fn agent_dir_for(repos_dir: &Path, agent_id: &str) -> PathBuf {
     absolute_repos_dir(repos_dir).join("agents").join(agent_id)
 }
 
-pub fn runtime_dir_for(repos_dir: &Path, agent_id: &str) -> PathBuf {
-    absolute_repos_dir(repos_dir).join("runtime").join(agent_id)
-}
-
 pub fn validate_project_slug(slug: &str) -> io::Result<()> {
     validate_component(slug)
 }
@@ -113,7 +109,7 @@ mod tests {
     fn refuses_links_and_bad_tokens() {
         let repos = tempfile::tempdir().unwrap();
         let agent = agent_dir_for(repos.path(), "1");
-        let private = runtime_dir_for(repos.path(), "1");
+        let private = repos.path().join("runtime/1");
         std::fs::create_dir_all(&agent).unwrap();
         std::fs::create_dir_all(&private).unwrap();
         let secret = private.join(".mcp.json");
@@ -144,7 +140,7 @@ mod tests {
                 .child(Path::new("1"), true)
                 .unwrap();
             let agent = root.path().to_path_buf();
-            let private = runtime_dir_for(repos.path(), "1");
+            let private = repos.path().join("runtime/1");
             std::fs::create_dir_all(&private).unwrap();
             std::fs::write(private.join(".mcp.json"), b"secret").unwrap();
             std::fs::rename(&agent, agents.join("old")).unwrap();

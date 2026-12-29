@@ -421,17 +421,15 @@ pub fn init_libgit2() {
             )
         };
         assert_eq!(status, 0, "libgit2 gitdir fsync");
+        #[cfg(test)]
         FSYNC_GITDIR.store(true, std::sync::atomic::Ordering::Release);
     });
 }
 
 /// libgit2 has no getter for gitdir fsync; this records that [`init_libgit2`]
 /// set it.
+#[cfg(test)]
 static FSYNC_GITDIR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub fn fsync_gitdir_enabled() -> bool {
-    FSYNC_GITDIR.load(std::sync::atomic::Ordering::Acquire)
-}
 
 #[derive(Clone, Copy)]
 pub struct FetchDeadline(Instant);
@@ -2014,71 +2012,6 @@ fn finish_fetch(
     })
 }
 
-/// Fetch `+refs/heads/*:refs/remotes/origin/*` with prune into a bare clone.
-pub fn fetch(
-    bare_path: &Path,
-    url: &str,
-    credential: &Credential,
-    policy: RetryPolicy,
-) -> Attempted<()> {
-    fetch_refs(
-        bare_path,
-        url,
-        credential,
-        &["+refs/heads/*:refs/remotes/origin/*"],
-        AutotagOption::Auto,
-        policy,
-        None,
-    )
-}
-
-/// Fetch only the selected branch, never tags or unrelated remote/local refs.
-pub fn fetch_branch(
-    bare_path: &Path,
-    url: &str,
-    credential: &Credential,
-    branch: &str,
-    policy: RetryPolicy,
-) -> Attempted<()> {
-    if !crate::wire::valid_branch_name(branch) {
-        return Attempted {
-            result: Err(WorktreeCliError::CommandFailed(
-                "invalid fetch branch".into(),
-            )),
-            attempts: 0,
-        };
-    }
-    let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
-    fetch_refs(
-        bare_path,
-        url,
-        credential,
-        &[&refspec],
-        AutotagOption::None,
-        policy,
-        None,
-    )
-}
-
-/// Fetch with one overall deadline; absent branch retains full-fetch refspecs/tags.
-pub fn fetch_bounded(
-    bare_path: &Path,
-    url: &str,
-    credential: &Credential,
-    branch: Option<&str>,
-    policy: RetryPolicy,
-    deadline: FetchDeadline,
-) -> Attempted<()> {
-    without_fetch_warnings(fetch_with_warnings(
-        bare_path,
-        url,
-        credential,
-        branch,
-        policy,
-        Some(deadline),
-    ))
-}
-
 pub(crate) fn fetch_with_warnings(
     bare_path: &Path,
     url: &str,
@@ -2158,28 +2091,6 @@ pub(crate) fn ensure_request_head(
     Ok(())
 }
 
-fn fetch_refs(
-    bare_path: &Path,
-    url: &str,
-    credential: &Credential,
-    refspecs: &[&str],
-    tags: AutotagOption,
-    policy: RetryPolicy,
-    deadline: Option<FetchDeadline>,
-) -> Attempted<()> {
-    without_fetch_warnings(fetch_refs_controlled(
-        bare_path,
-        url,
-        credential,
-        refspecs,
-        tags,
-        policy,
-        deadline,
-        None,
-        Transfer::Negotiated,
-    ))
-}
-
 /// Ordinary tracking fetches may finish local indexing and ref updates past
 /// the deadline; cancellation still stops them. Direct evidence fetches
 /// require completion within the attempt deadline.
@@ -2233,19 +2144,6 @@ fn without_fetch_warnings(attempted: Attempted<Vec<FetchWarning>>) -> Attempted<
         result: attempted.result.map(|_| ()),
         attempts: attempted.attempts,
     }
-}
-
-/// Create a bare clone at `bare_path`: the same refs `git clone --bare`
-/// produces (`refs/heads/*` and every `refs/tags/*`, including tags outside
-/// branch history, HEAD at the remote default branch) and an `origin` remote
-/// at `url`.
-pub fn clone_bare(
-    bare_path: &Path,
-    url: &str,
-    credential: &Credential,
-    policy: RetryPolicy,
-) -> Attempted<()> {
-    clone_bare_controlled(bare_path, url, credential, policy, None)
 }
 
 pub fn fetch_controlled(
@@ -2357,6 +2255,10 @@ pub fn fetch_start_point_controlled(
     Ok(commit.id().to_string())
 }
 
+/// Create a bare clone at `bare_path`: the same refs `git clone --bare`
+/// produces (`refs/heads/*` and every `refs/tags/*`, including tags outside
+/// branch history, HEAD at the remote default branch) and an `origin` remote
+/// at `url`.
 pub fn clone_bare_controlled(
     bare_path: &Path,
     url: &str,
@@ -2462,35 +2364,6 @@ pub(crate) fn verify_already_landed(
 pub struct PushPin {
     pub head: Oid,
     pub remote: Option<Oid>,
-}
-
-/// Push `refs/heads/<branch>` over https (token) or a local/public remote.
-/// With `merge_check_base`, the push refuses a head that conflicts with
-/// `origin/<base>` (see [`check_mergeable`]).
-#[allow(clippy::too_many_arguments)]
-pub fn push_branch(
-    bare_path: &Path,
-    url: &str,
-    credential: &Credential,
-    branch: &str,
-    pin: Option<PushPin>,
-    expected_remote_head_sha: Option<&str>,
-    already_landed_proof_sha: Option<&str>,
-    merge_check_base: Option<&str>,
-    policy: RetryPolicy,
-) -> Attempted<String> {
-    push_branch_with_permission(
-        bare_path,
-        url,
-        credential,
-        branch,
-        pin,
-        expected_remote_head_sha,
-        already_landed_proof_sha,
-        merge_check_base,
-        policy,
-        None,
-    )
 }
 
 /// The tracking-ref refresh before a merge check or push: a negotiated
