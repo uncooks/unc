@@ -8,7 +8,7 @@ function replanningBody(
     followup
       ? "Return this follow-up to planning. Submit its first Plan in the current cycle."
       : "The current plan was rejected. A new plan is needed.",
-    "Consult colleagues and integrate useful existing work before stopping workers through the existing tool.",
+    "Consult colleagues and integrate useful existing work before stopping workers with `workers stop AGENT`.",
     "Preserve existing edits; do not revert work merely because the task is now planning.",
     ...(cancelledTodoCount > 0
       ? [

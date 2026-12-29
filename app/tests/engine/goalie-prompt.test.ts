@@ -65,6 +65,8 @@ describe("goalie prompt selection (kind='goal' coordinator)", () => {
       expect(goalPrompt).toContain(
         "In review, a `pct` below 100 reopens the goal: perform extra work",
       );
+      expect(goalPrompt).toContain("`workers --help`");
+      expect(goalPrompt).toContain("`workers assign`");
       for (const moved of [
         "AskUserQuestion",
         "## Validation decisions",
@@ -79,7 +81,7 @@ describe("goalie prompt selection (kind='goal' coordinator)", () => {
         "Memory conflicts return as",
         "Resolve publication conflicts",
         "memory gardening",
-        "`add_worker` always creates",
+        "`workers add",
         "Recover first, retire second",
       ])
         expect(goalPrompt).not.toContain(moved);

@@ -461,7 +461,7 @@ pub(super) async fn local(
     if headers
         .get("x-unc-client")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|client| matches!(client, "mem" | "doc"))
+        .is_some_and(|client| matches!(client, "mem" | "doc" | "workers"))
     {
         return None;
     }
@@ -867,6 +867,15 @@ pub(crate) mod tests {
             &axum::http::Method::POST,
             &dialect,
             br#"{"id":1,"method":"initialize"}"#
+        )
+        .await
+        .is_none());
+        dialect.insert("x-unc-client", "workers".parse().unwrap());
+        assert!(local(
+            &proxy.state,
+            &axum::http::Method::POST,
+            &dialect,
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#
         )
         .await
         .is_none());

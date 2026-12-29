@@ -1430,7 +1430,7 @@ export function coordinatorPromptParts(
     { id: "decisionQuestions", text: DECISION_QUESTION_GUIDANCE },
     { id: "agentDirectory", text: AGENT_DIRECTORY_GUIDANCE },
     // Collab has no roster placeholder. Workflow roles provide discovery hints
-    // before pre-created agents exist; list_agents provides the live roster.
+    // before pre-created agents exist; workers list provides the live roster.
     {
       id: "collabColleagues",
       text:
@@ -1438,7 +1438,7 @@ export function coordinatorPromptParts(
           ? [
               "## Colleagues",
               "",
-              "Worker agents on this task (`list_agents` for their live state, then `ask_agent` to reach one or `assign` to give it work):",
+              "Worker roles on this task (`workers list` shows their live state):",
               ...input.workerRoles.map(
                 (role) => `- ${formatAgent(roleSlug(role.name), role.description)}`,
               ),

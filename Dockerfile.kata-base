@@ -80,7 +80,7 @@ ENV UNC_DOCKER_SOCKET=unix:///run/unc-docker/dockerd.sock \
     UNC_DOCKER_OWNED=1
 
 # unc-init as PID 1 mounts storage, runs the dockerd prepare step, then starts
-# the command as RUN_AS_USER (default unc). Pods pass `[unc, connect, …]`.
+# the command as RUN_AS_USER (default unc). Pods pass `[runtime, connect, …]`.
 # kata-agent sends SIGKILL instead of a pod stop's SIGTERM when PID 1 has no
 # caught SIGTERM disposition; unc-init installs real handlers, forwards to the
 # workload and reaps the dockerd tree (runtime/src/bin/unc_init.rs).

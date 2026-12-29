@@ -3,7 +3,7 @@ use std::time::Duration;
 use tokio::process::Command;
 
 fn connect() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_unc"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_runtime"));
     command
         .kill_on_drop(true)
         .args([

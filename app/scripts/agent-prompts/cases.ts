@@ -276,7 +276,7 @@ function coordinatorArchetype(): CatalogueArchetype {
   return {
     id: "coordinator",
     title: "Coordinator",
-    what: "System prompt of a standard task's coordinator: plans, delegates or works solo, integrates and submits the Result.",
+    what: "System prompt of a standard task's coordinator: plans, delegates with `workers` or works solo, integrates and submits the Result.",
     templates: [TEMPLATES.coordinator],
     composer: "coordinatorPromptParts",
     selectedWhen: "the task is neither a goal, a collab nor a manager task",
@@ -512,7 +512,7 @@ function workerArchetype(): CatalogueArchetype {
   return {
     id: "worker",
     title: "Worker",
-    what: "System prompt of a worker: executes assignments from the coordinator within its role.",
+    what: "System prompt of a worker: executes assignments from the coordinator within its role and asks colleagues questions with `workers ask`.",
     templates: [TEMPLATES.worker],
     composer: "agentPromptParts",
     selectedWhen: "the agent's role is not a validator role",

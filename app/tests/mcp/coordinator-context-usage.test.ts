@@ -37,6 +37,7 @@ async function callTool(
         Accept: "application/json, text/event-stream",
         Authorization: `Bearer ${token}`,
         "mcp-protocol-version": "2024-11-05",
+        "x-unc-client": "workers",
       },
       body: JSON.stringify({
         jsonrpc: "2.0",

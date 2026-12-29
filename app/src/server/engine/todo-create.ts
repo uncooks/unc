@@ -693,7 +693,7 @@ export async function mcpAssign(
   input: { agent_id: string; content: string; parent_id?: number },
 ): Promise<{ id: number; todoId: string; queued?: boolean }> {
   if (session.role !== "coordinator") {
-    throw new McpToolError("assign is coordinator-only");
+    throw new McpToolError("workers assign is coordinator-only");
   }
   const target = await resolveAgentTarget(db, session, input.agent_id, true);
   const targetAgentId = target.id;
@@ -1658,7 +1658,7 @@ export async function mcpRaiseBlocker(
   input: { content: string },
 ): Promise<{ id: number; todoId: string; queued?: boolean }> {
   if (session.role === "coordinator") {
-    throw new McpToolError("coordinator cannot raise_blocker; use ask_user or assign");
+    throw new McpToolError("coordinator cannot raise_blocker; use ask_user or workers assign");
   }
   const coordinator = await getCoordinatorAgentForTask(db, session.taskId);
   if (!coordinator) {

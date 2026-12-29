@@ -8,14 +8,8 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { buildAptsRuntimeConnectCommand } from "@/lib/public-app-origin";
 
 /**
- * Row-level `unc connect …` template popover for a runtime table.
- *
- * Shared rather than per-page because the flag list has to track the CLI's
- * actual argument parser (`runtime/src/main.rs`). This existed as three
- * hand-copies — org page, account page and the now-deleted project settings
- * Runtimes tab — which had already drifted apart in styling; a fourth divergence
- * would eventually have been a wrong `unc connect` line rather than a cosmetic
- * one.
+ * Shared `runtime connect …` template popover for runtime tables.
+ * Build the command in one place so all surfaces use the runtime's flags.
  */
 export function RuntimeConnectHint({ runtimeId }: { runtimeId: string }) {
   const template = buildAptsRuntimeConnectCommand({

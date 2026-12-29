@@ -40,7 +40,7 @@ impl ConnectTarget {
         }
         if !args
             .first()
-            .is_some_and(|s| Path::new(s).file_name().is_some_and(|n| n == "unc"))
+            .is_some_and(|s| Path::new(s).file_name().is_some_and(|n| n == "runtime"))
             || args.get(1).is_none_or(|s| s != "connect")
         {
             return None;
@@ -52,7 +52,7 @@ impl ConnectTarget {
         }
         Some(
             Parse::try_parse_from(
-                std::iter::once(OsString::from("unc connect")).chain(args[2..].iter().cloned()),
+                std::iter::once(OsString::from("runtime connect")).chain(args[2..].iter().cloned()),
             )
             .map_err(|e| e.to_string())
             .and_then(|p| Self::new(&p.args.url, p.args.runtime_id, p.args.kbs_url)),
@@ -736,14 +736,17 @@ mod tests {
             ConnectTarget::from_child_argv(&args.iter().map(OsString::from).collect::<Vec<_>>())
         };
         assert!(parse(&["bash", "-c", "true"]).is_none());
-        assert!(parse(&["unc"]).is_none());
-        assert!(parse(&["unc", "connect", "--url", "bad"]).unwrap().is_err());
-        assert!(parse(&["unc", "connect", "--api-key", "secret"])
+        assert!(parse(&["runtime"]).is_none());
+        assert!(parse(&["unc", "connect"]).is_none());
+        assert!(parse(&["runtime", "connect", "--url", "bad"])
+            .unwrap()
+            .is_err());
+        assert!(parse(&["runtime", "connect", "--api-key", "secret"])
             .unwrap()
             .is_err());
         assert!(parse(&[
             "/usr/local/bin/runtime-home",
-            "/usr/local/bin/unc",
+            "/usr/local/bin/runtime",
             "connect",
             "--url",
             "ws://localhost/ws/runtime",

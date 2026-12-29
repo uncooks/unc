@@ -90,7 +90,11 @@ async function callTool(
         Accept: "application/json, text/event-stream",
         Authorization: `Bearer ${token}`,
         "mcp-protocol-version": "2024-11-05",
-        ...(asMem ? { "x-unc-client": "mem" } : {}),
+        ...(asMem
+          ? { "x-unc-client": "mem" }
+          : toolName === "assign"
+            ? { "x-unc-client": "workers" }
+            : {}),
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -745,7 +749,11 @@ describe("list_todos slim shape", () => {
         },
         getMcpJwtSecret(),
       );
-      await callTool(coordToken, "assign", { agent_id: workerWire, content: "do the thing" });
+      const assignment = await callTool(coordToken, "assign", {
+        agent_id: workerWire,
+        content: "do the thing",
+      });
+      expect(assignment.result?.isError, getText(assignment)).toBeUndefined();
 
       const workerToken = await signMcpJwt(
         {

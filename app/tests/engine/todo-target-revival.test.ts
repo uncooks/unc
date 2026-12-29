@@ -765,7 +765,7 @@ describe("assign to a stopped worker", () => {
     [
       "a shutdown still in progress",
       { state: "working", pid: 4242, shutdownRequestedAt: new Date() },
-      /is shutting down, assign again once it has stopped/,
+      /is shutting down, use workers assign again once it has stopped/,
     ],
   ] as const)("refuses %s without creating a todo", (_label, stop, message) =>
     withDb(async (db) => {
