@@ -182,6 +182,13 @@ impl Failure {
         Self { cause, error }
     }
 
+    fn reaped(status: std::io::Result<std::process::ExitStatus>, stderr: &str) -> Self {
+        match status {
+            Ok(status) => Self::exited(status, stderr),
+            Err(error) => Self::unobservable(error, stderr),
+        }
+    }
+
     fn exited(status: std::process::ExitStatus, stderr: &str) -> Self {
         let reason = format!("cleanup command exited with {status}");
         Self::new(RuntimeFailureCause::Unknown, reason, stderr)
@@ -280,10 +287,7 @@ impl CleanJob {
     async fn reap_failed(&self, mut failed: CleanChild) -> Failure {
         let stderr = failed.stderr_report().await;
         self.withdraw_pgid().await;
-        match failed.child.wait().await {
-            Ok(status) => Failure::exited(status, &stderr),
-            Err(error) => Failure::unobservable(error, &stderr),
-        }
+        Failure::reaped(failed.child.wait().await, &stderr)
     }
 
     /// Once its leader is reaped, a pgid may come to name another group.
@@ -318,18 +322,27 @@ impl CleanJob {
         }
     }
 
-    /// Kill what the failed command left running, so nothing changes the tree
-    /// during recovery, and withdraw the pgid before it can be reused.
-    async fn stop_group(&self, child: &CleanChild) -> bool {
+    /// Commit to the recovery: kill what the failed command left running, so
+    /// nothing changes the tree meanwhile, reap its leader and `start` the pass.
+    /// `None` when the job is over: then nothing was killed. One step under the
+    /// lock a canceller also takes, without a wait in which the job could end.
+    async fn begin_recovery(
+        &self,
+        failed: &mut CleanChild,
+        start: tokio::sync::oneshot::Sender<()>,
+    ) -> Option<std::io::Result<std::process::ExitStatus>> {
         let mut cleaning = self.cleaning.write().await;
         if self.is_over() {
-            return false;
+            return None;
         }
-        child.kill_group();
+        failed.kill_group();
         if let Some(reservation) = cleaning.get_mut(&self.owner) {
             reservation.pgid = None;
         }
-        true
+        // The leader has exited already, so this does not wait.
+        let status = failed.child.wait().await;
+        let _ = start.send(());
+        Some(status)
     }
 
     /// Reap the failed command and take the directories back, if the helper pass
@@ -337,7 +350,7 @@ impl CleanJob {
     /// `start`: while it only queues, nothing is killed. Once started it is
     /// awaited to its end, so the worktree stays reserved for as long as
     /// something may be changing it.
-    async fn take_back(&self, failed: CleanChild) -> (Failure, bool) {
+    async fn take_back(&self, mut failed: CleanChild) -> (Failure, bool) {
         let recovery = self.recovery.clone();
         let target = self.target.clone();
         let (has_slot, slot) = tokio::sync::oneshot::channel();
@@ -357,19 +370,18 @@ impl CleanJob {
             _ = &mut pass => false,
             () = self.over() => false,
         };
-        if !admitted || !self.stop_group(&failed).await {
-            drop(start);
-            return (self.reap_failed(failed).await, false);
-        }
-        let failure = self.reap_failed(failed).await;
-        {
-            // A canceller takes this lock too, so the pass starts either before
-            // the cancellation or not at all.
-            let _cleaning = self.cleaning.write().await;
-            if self.is_over() || start.send(()).is_err() {
-                return (failure, false);
+        let status = match admitted {
+            true => self.begin_recovery(&mut failed, start).await,
+            false => {
+                drop(start);
+                None
             }
-        }
+        };
+        let Some(status) = status else {
+            return (self.reap_failed(failed).await, false);
+        };
+        let stderr = failed.stderr_report().await;
+        let failure = Failure::reaped(status, &stderr);
         let recovered = match pass.await {
             Ok(Some(Ok(()))) => true,
             Ok(Some(Err(error))) => {
