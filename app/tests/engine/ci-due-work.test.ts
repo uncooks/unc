@@ -39,7 +39,7 @@ import { CI_KEY } from "@/server/integrations/forge/machine-inbox";
 import { readCommitChecksValueSchema } from "@/server/runtime/protocol";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
 import { setFileStorageForTests } from "@/server/storage";
-import { MemoryFileStorage } from "@/server/storage/testing";
+import { MemoryFileStorage } from "../helpers/memory-file-storage";
 import { externalFailureRouter } from "@/server/trpc/routers/external-failure";
 import { ciInventory, ciLoopFixture } from "../helpers/ci-loop";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";

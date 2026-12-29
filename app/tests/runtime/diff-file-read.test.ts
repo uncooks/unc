@@ -13,7 +13,7 @@ import { runtimes } from "@/server/db/schema";
 import { uploadSnapshot } from "@/server/engine/diff-snapshots/store";
 import { readScope, readVersion, readFile } from "@/server/engine/diff-snapshots/read";
 import { indexArchive, memberBytes } from "@/server/engine/diff-snapshots/archive";
-import { MemoryFileStorage } from "@/server/storage/testing";
+import { MemoryFileStorage } from "../helpers/memory-file-storage";
 import { setFileStorageForTests } from "@/server/storage";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask, signUpAndCreateOrganization } from "../helpers/fixtures";
