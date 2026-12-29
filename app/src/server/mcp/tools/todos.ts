@@ -179,8 +179,8 @@ export function registerTodoTools(
   }
 
   const createTodoDesc = isCoordinator
-    ? "Create a self-tracking todo (progress note) on yourself. Use `workers assign` to delegate, `workers ask` for colleagues, and `ask_user` for users."
-    : "Create a self-tracking todo (progress note) on yourself. To ask a colleague use `workers ask`; to escalate use `raise_blocker`.";
+    ? "Create a self-tracking todo (progress note) on yourself. Use `todos assign` to delegate, `todos ask` for colleagues, and `ask_user` for users."
+    : "Create a self-tracking todo (progress note) on yourself. To ask a colleague use `todos ask`; to escalate use `todos raise`.";
 
   server.registerTool(
     "create_todo",
@@ -442,7 +442,7 @@ export function registerTodoTools(
     "answer_question",
     {
       description:
-        "Answer a question addressed to you. The `answer` field is the only thing the asker receives — write the FULL answer there. Do NOT output answer in PTY",
+        "Answer a question addressed to you. Send the full answer with `todos answer ID --file PATH`. The asker receives the body verbatim.",
       inputSchema: {
         id: z.number().int().positive().describe("Todo id of the question"),
         answer: z
@@ -497,7 +497,7 @@ export function registerTodoTools(
       "resolve_blocker",
       {
         description:
-          "Resolve a blocker todo raised by a worker. The `resolution` field is what the blocked sender receives verbatim. Do NOT output answer in PTY",
+          "Resolve a blocker todo raised by a worker. Send the full resolution with `todos resolve ID --file PATH`. The blocked agent receives the body verbatim.",
         inputSchema: {
           id: z.number().int().positive().describe("id of the blocker"),
           resolution: z
@@ -525,7 +525,7 @@ export function registerTodoTools(
     "finish_assignment",
     {
       description:
-        "Mark an assignment finished. The `outcome` field is what the assigner receives verbatim. Do NOT output answer in PTY",
+        "Mark an assignment finished. Send the full outcome with `todos finish ID --file PATH`. The assigner receives the body verbatim.",
       inputSchema: {
         id: z.number().int().positive().describe("id of the assignment"),
         outcome: z

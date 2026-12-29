@@ -193,9 +193,9 @@ export const WORKERS_GROUP: Group = {
       onBarrel: true,
       what: "An assignment is refused because the worker has reached the configured compaction cap for its model.",
       senders: ["server/engine/todo-create.ts"],
-      recipient: "the coordinator running `workers assign`",
+      recipient: "the coordinator running `todos assign`",
       trigger:
-        "`workers assign` targets a worker whose completed compactions meet or exceed its model cap",
+        "`todos assign` targets a worker whose completed compactions meet or exceed its model cap",
       branches: [],
       variants: [
         {

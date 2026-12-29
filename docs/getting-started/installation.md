@@ -122,13 +122,13 @@ Use this to run a runtime from source, or on your laptop against a remote contro
 unc runs agents without permission prompts. An agent can run any command the runtime's user can. Outside a container, that user is you. The [agent sandbox](/concepts/runtimes#isolation) limits file access only on Linux with Landlock. Prefer the `runtime` service in the Compose file.
 :::
 
-1. Install the binaries. `cargo install` puts `runtime`, `mem`, `doc`, and `workers` in `~/.cargo/bin`:
+1. Install the binaries. `cargo install` puts `runtime`, `mem`, `doc`, `workers`, and `todos` in `~/.cargo/bin`:
 
    ```bash
-   git clone https://github.com/uncooks/unc.git && cd unc && cargo install --path runtime --locked --bin runtime --bin mem --bin doc --bin workers
+   git clone https://github.com/uncooks/unc.git && cd unc && cargo install --path runtime --locked --bin runtime --bin mem --bin doc --bin workers --bin todos
    ```
 
-   Keep `~/.cargo/bin` on your `PATH` so the runtime can start and its agents can run `mem`, `doc`, and `workers`.
+   Keep `~/.cargo/bin` on your `PATH` so the runtime can start and its agents can run `mem`, `doc`, `workers`, and `todos`.
 
 2. On Linux, create the toolchain directories such as `~/.cache` and `~/.config`. The [agent sandbox](/concepts/runtimes#isolation) stops agents from creating new entries directly in your home directory.
 
