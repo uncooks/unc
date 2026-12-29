@@ -34,16 +34,17 @@ export function devServerNudgeTaskAllows(task: PreviewTask): boolean {
   );
 }
 
-/** Reads the same exact owner that the notification mutation locks. */
+/** Advisory readiness from one snapshot; the notification claim proves it under locks. */
 export async function readReviewReadiness(
-  db: AppDb | Tx,
+  db: AppDb,
   taskId: string,
   phaseChangedAt: Date,
   now: Date,
   expectedAttemptId?: string,
 ): Promise<boolean> {
-  return db.transaction((tx) =>
-    machineReviewReady(tx, taskId, phaseChangedAt, now, expectedAttemptId),
+  return db.transaction(
+    (tx) => reviewReady(tx, taskId, phaseChangedAt, now, expectedAttemptId, false),
+    { isolationLevel: "repeatable read", accessMode: "read only" },
   );
 }
 
@@ -88,9 +89,10 @@ export async function readPinnedReviewReadiness(
     now: Date;
     requireRequest?: true;
   },
+  { lock = true }: { lock?: boolean } = {},
 ) {
   const { taskId, attemptId, sha, phaseChangedAt, now } = input;
-  const owner = await lockedCiTask(tx, taskId, sha);
+  const owner = await lockedCiTask(tx, taskId, sha, undefined, lock ? "reader" : "status");
   const attempt = owner?.attempt;
   if (
     !owner ||
@@ -109,7 +111,7 @@ export async function readPinnedReviewReadiness(
   };
   if (!attempt.pr || input.requireRequest) {
     const request = requestsFor(owner, sha, d.baseBranch).find((r) => r.designationId === d.id);
-    if (!request || !(await requestReady(tx, request))) return false;
+    if (!request || !(await requestReady(tx, request, { lock }))) return false;
   }
   return pinnedPrCovered(
     tx,
@@ -118,6 +120,7 @@ export async function readPinnedReviewReadiness(
     sha,
     attempt.designation.createdAt > phaseChangedAt ? attempt.designation.createdAt : phaseChangedAt,
     now,
+    { lock },
   );
 }
 
@@ -129,20 +132,33 @@ export async function machineReviewReady(
   now: Date,
   expectedAttemptId?: string,
 ) {
+  return reviewReady(tx, taskId, phaseChangedAt, now, expectedAttemptId, true);
+}
+
+async function reviewReady(
+  tx: Tx,
+  taskId: string,
+  phaseChangedAt: Date,
+  now: Date,
+  expectedAttemptId: string | undefined,
+  lock: boolean,
+) {
   const [sample] = await tx
     .select({ accountId: projects.accountId, projectId: tasks.projectId, remoteId: tasks.remoteId })
     .from(tasks)
     .innerJoin(projects, eq(tasks.projectId, projects.id))
     .where(eq(tasks.id, taskId));
   if (!sample) return false;
-  await lockProjectCoverage(tx, sample.accountId, [sample.projectId]);
-  if (sample.remoteId) await lockRemoteFenceTarget(tx, { ...sample, remoteId: sample.remoteId });
-  const [locked] = await tx
-    .select({ remoteId: tasks.remoteId })
-    .from(tasks)
-    .where(eq(tasks.id, taskId))
-    .for(TASK_ROW_LOCK, { noWait: true });
-  if (locked?.remoteId !== sample.remoteId) return false;
+  if (lock) {
+    await lockProjectCoverage(tx, sample.accountId, [sample.projectId]);
+    if (sample.remoteId) await lockRemoteFenceTarget(tx, { ...sample, remoteId: sample.remoteId });
+    const [locked] = await tx
+      .select({ remoteId: tasks.remoteId })
+      .from(tasks)
+      .where(eq(tasks.id, taskId))
+      .for(TASK_ROW_LOCK, { noWait: true });
+    if (locked?.remoteId !== sample.remoteId) return false;
+  }
   const [result] = await tx
     .select({ id: taskResults.currentAttemptId })
     .from(taskResults)
@@ -160,14 +176,18 @@ export async function machineReviewReady(
         ),
       );
     if (publication)
-      return readPinnedReviewReadiness(tx, {
-        taskId,
-        attemptId,
-        sha: publication.submittedHeadSha,
-        phaseChangedAt,
-        now,
-        requireRequest: true,
-      });
+      return readPinnedReviewReadiness(
+        tx,
+        {
+          taskId,
+          attemptId,
+          sha: publication.submittedHeadSha,
+          phaseChangedAt,
+          now,
+          requireRequest: true,
+        },
+        { lock },
+      );
     if (
       (await publishing(tx, taskId, attemptId)) ||
       (await deferredResultRoundOwed(tx, { taskId, attemptId }))
@@ -181,9 +201,15 @@ export async function machineReviewReady(
     .where(and(eq(artifacts.taskId, taskId), eq(artifacts.type, "pr")))
     .orderBy(desc(artifacts.createdAt), desc(artifacts.id))
     .limit(1);
-  if (!pr) return readRemoteAuthoritativeCiReadiness(tx, taskId, {}, phaseChangedAt, now);
+  if (!pr) return readRemoteAuthoritativeCiReadiness(tx, taskId, {}, phaseChangedAt, now, { lock });
   if (typeof pr.refData.headSha !== "string") return false;
-  const owner = await lockedCiTask(tx, taskId, pr.refData.headSha);
+  const owner = await lockedCiTask(
+    tx,
+    taskId,
+    pr.refData.headSha,
+    undefined,
+    lock ? "reader" : "status",
+  );
   const [task] = await tx.select().from(tasks).where(eq(tasks.id, taskId));
   if (!owner || !task) return false;
   const request = requestsFor(owner, pr.refData.headSha, task.baseBranch).find(
@@ -191,7 +217,7 @@ export async function machineReviewReady(
   );
   return (
     !!request &&
-    (await requestReady(tx, request)) &&
-    pinnedPrCovered(tx, owner.pin, pr, request.sha, phaseChangedAt, now)
+    (await requestReady(tx, request, { lock })) &&
+    pinnedPrCovered(tx, owner.pin, pr, request.sha, phaseChangedAt, now, { lock })
   );
 }

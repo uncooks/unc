@@ -133,7 +133,7 @@ function conditionOwner(db: AppDb | Tx, taskId: string) {
     .limit(1);
 }
 
-async function taskConditionsChanged(db: AppDb, taskId: string, token: string) {
+async function taskConditionsChanged(db: AppDb, taskId: string, token?: string) {
   const review = `review:${taskId}`;
   const red = `red:${taskId}`;
   const childFailed = childFailedSubjectRef(taskId);
@@ -152,13 +152,45 @@ async function taskConditionsChanged(db: AppDb, taskId: string, token: string) {
     })
     .from(tasks)
     .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
-    .where(and(eq(tasks.id, taskId), eq(tasks.conditionCheckClaimToken, token)));
+    .where(
+      and(
+        eq(tasks.id, taskId),
+        token === undefined ? undefined : eq(tasks.conditionCheckClaimToken, token),
+      ),
+    );
   if (!current) return false;
   return (
     !markersMatchHealth(current) ||
     (current.pendingRed && !notificationHealthIsRed(current)) ||
     (current.pendingReview && !current.reviewAdmits)
   );
+}
+
+async function notificationNeedsRepair(
+  db: AppDb | Tx,
+  candidate: NotificationReconcileCandidate,
+  precheck = false,
+) {
+  if (candidate.notificationId === null) return false;
+  const [row] = await db
+    .select({
+      subjectRef: userNotifications.subjectRef,
+      userId: userNotifications.userId,
+      taskId: userNotifications.taskId,
+    })
+    .from(userNotifications)
+    .where(
+      and(
+        eq(userNotifications.id, candidate.notificationId),
+        eq(userNotifications.taskId, candidate.taskId),
+        eq(userNotifications.state, "pending"),
+      ),
+    )
+    .limit(1);
+  if (!row) return false;
+  // The merge guard spans several statements. Evaluate it under the task lock.
+  if (precheck && row.subjectRef.startsWith("merge-blocked:")) return true;
+  return !(await subjectHolds(db, row.subjectRef, row.userId, row.taskId));
 }
 
 /** Repair one candidate under its task lock; publication belongs to the root commit. */
@@ -169,7 +201,7 @@ export async function repairTaskNotificationCandidate(
 ): Promise<DueWorkOutcome | null> {
   const { taskClaimToken } = options;
   if (
-    taskClaimToken !== undefined &&
+    !(await notificationNeedsRepair(db, candidate, true)) &&
     !(await taskConditionsChanged(db, candidate.taskId, taskClaimToken))
   )
     return null;
@@ -193,25 +225,8 @@ export async function repairTaskNotificationCandidate(
       : (await conditionOwner(tx, candidate.taskId))[0];
     if (!owner) return [];
     publications.add(await reconcileTaskNotificationConditions(tx, owner));
-    if (candidate.notificationId !== null) {
-      const [row] = await tx
-        .select({
-          subjectRef: userNotifications.subjectRef,
-          userId: userNotifications.userId,
-          taskId: userNotifications.taskId,
-        })
-        .from(userNotifications)
-        .where(
-          and(
-            eq(userNotifications.id, candidate.notificationId),
-            eq(userNotifications.taskId, candidate.taskId),
-            eq(userNotifications.state, "pending"),
-          ),
-        )
-        .limit(1);
-      if (row && !(await subjectHolds(tx, row.subjectRef, row.userId, row.taskId)))
-        publications.add(await resolveNotificationById(tx, candidate.notificationId));
-    }
+    if (candidate.notificationId !== null && (await notificationNeedsRepair(tx, candidate)))
+      publications.add(await resolveNotificationById(tx, candidate.notificationId));
     return publications.keys();
   });
   if (keys === null) return { retryable: "task_owner_busy" };
