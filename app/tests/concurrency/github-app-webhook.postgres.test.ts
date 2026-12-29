@@ -209,6 +209,33 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     };
   }
 
+  async function issueAppCredential(
+    database: AppDb,
+    frozen: ForgeFrozenAuthority,
+    operation: "readCommitChecks" | "branch_rules",
+  ) {
+    if (
+      frozen.config.via !== "installation" ||
+      frozen.lifecycleRevision === null ||
+      frozen.accessRevision === null
+    )
+      throw Error("Missing frozen installation authority");
+    const { githubAppCoverageSource } = await import("@/server/git/github-app/coverage-source");
+    return githubAppCoverageSource.issueCredential(
+      database,
+      {
+        kind: "github_app",
+        integrationId: frozen.config.integrationId,
+        forgeRepoId: frozen.repository.id,
+        specificity: 1,
+        labelParts: { kind: "github_app", account: "acme" },
+        lifecycleRevision: frozen.lifecycleRevision,
+        accessRevision: frozen.accessRevision,
+      },
+      { op: "provider_read", operation },
+    );
+  }
+
   async function installationRow() {
     const [row] = await env.readCommitted<{
       lifecycle_revision: number;
@@ -495,12 +522,10 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       expect(github.requests).toHaveLength(count);
     });
     it.each(["current", "rebound", "removed"] as const)(
-      "fences a delayed operation probe at the %s installation",
+      "fences delayed credential issuance at the %s installation",
       async (mode) => {
         const { getForgeTokenMinter } = await import("@/server/git/forge-token-minter");
         const { GithubAppApiError } = await import("@/server/git/github-app/client");
-        const { probeGithubInstallationOperation } =
-          await import("@/server/git/github-app/coverage-source");
         await seedTargetFence();
         const original = await freeze("b-target");
         const entered = barrier(),
@@ -512,7 +537,8 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
             throw new GithubAppApiError("mint", 422);
           },
         );
-        const operation = probeGithubInstallationOperation(first.db, original, "readCommitChecks");
+        const operation = issueAppCredential(first.db, original, "readCommitChecks");
+        const settled = Promise.allSettled([operation]);
         await Promise.race([entered.wait, operation]);
         if (mode === "removed")
           await accountGithubAppRouter.createCaller(context(second.db)).remove(await selected());
@@ -520,6 +546,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         const before = await snapshot();
         release.release();
         await expect(operation).rejects.toThrow();
+        await settled;
         if (mode === "current") {
           expect(await snapshot()).not.toEqual(before);
           expect(await runReconcileJob(third)).toEqual(["42"]);
@@ -532,8 +559,6 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         await seedTargetFence();
         const { getForgeTokenMinter } = await import("@/server/git/forge-token-minter");
         const { GithubAppTokenRefusedError } = await import("@/server/git/errors");
-        const { probeGithubInstallationOperation } =
-          await import("@/server/git/github-app/coverage-source");
         const entered = barrier(),
           resume = barrier();
         const minter = getForgeTokenMinter();
@@ -550,11 +575,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
             ? new Response("{}", { status: 422 })
             : undefined,
         );
-        const operation = probeGithubInstallationOperation(
-          first.db,
-          await freeze("b-target"),
-          "branch_rules",
-        );
+        const operation = issueAppCredential(first.db, await freeze("b-target"), "branch_rules");
         try {
           await Promise.race([entered.wait, operation]);
           if (mode === "rebound") await bindSeed();
@@ -574,8 +595,6 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     it("keeps an in-flight refused mint separate from the new credential epoch", async () => {
       const integrationId = await seedTargetFence();
       const { getForgeTokenMinter } = await import("@/server/git/forge-token-minter");
-      const { probeGithubInstallationOperation: probe } =
-        await import("@/server/git/github-app/coverage-source");
       vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockImplementation(
         github.minter.mintInstallationToken.bind(github.minter),
       );
@@ -594,7 +613,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         }
         return undefined;
       });
-      const old = probe(first.db, await freeze("b-target"), "readCommitChecks");
+      const old = issueAppCredential(first.db, await freeze("b-target"), "readCommitChecks");
       try {
         await Promise.race([entered.wait, old]);
         await bindSeed();
@@ -613,7 +632,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
           join.release();
           return result;
         });
-        const fresh = probe(second.db, await freeze("b-target"), "readCommitChecks");
+        const fresh = issueAppCredential(second.db, await freeze("b-target"), "readCommitChecks");
         await Promise.race([join.wait, fresh]);
         resume.release();
         expect((await Promise.allSettled([old, fresh])).map((r) => r.status)).toEqual([

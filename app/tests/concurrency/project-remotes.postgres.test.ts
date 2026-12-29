@@ -681,7 +681,7 @@ describePostgres("project remote storage", () => {
       }
       const { getAccountGitPat, previewAccountGitPatImpact } =
         await import("@/server/git/pat-projections");
-      const { readEligibleAccountPats } = await import("@/server/git/pat-eligibility");
+      const { readPatCoverage } = await import("../helpers/pat-coverage");
       const { anchor } = await remoteConnection.requireRemoteSelection(db, ref);
       const adminTarget = {
         actorUserId: createdBy,
@@ -775,7 +775,7 @@ describePostgres("project remote storage", () => {
           }),
         ).rejects.toThrow();
         expect(
-          await readEligibleAccountPats(db, {
+          await readPatCoverage(db, {
             accountId: owner.accountId,
             projectId: null,
             provider: "gitlab",

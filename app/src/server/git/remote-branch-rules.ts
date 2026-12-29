@@ -19,7 +19,6 @@ import {
   assertAccessRevisions,
   finishRemoteFence,
   lockProjectCoverage,
-  lockRemoteFenceTarget,
   remoteBranchRuleSelection,
   type RemoteAnchor,
   type RemoteRef,
@@ -187,26 +186,6 @@ async function observeBranchPolicyEvidence(
     classifyRuleReadFailure(error as Error);
     return { policy: null, runtimeAbsent: false };
   }
-}
-
-async function readObservedSigningRule(
-  db: AppDbOrTx,
-  ref: RemoteRef,
-  forgeRepoId: string,
-  branch: string,
-) {
-  const [existing] = await db
-    .select({ required: projectBranchRules.requiresSignedCommits })
-    .from(projectBranchRules)
-    .where(
-      and(
-        eq(projectBranchRules.projectId, ref.projectId),
-        eq(projectBranchRules.remoteId, ref.remoteId),
-        sql`exists(select from project_git_remotes r where r.id=${projectBranchRules.remoteId} and r.forge_repo_id=${forgeRepoId})`,
-        eq(projectBranchRules.branch, branch),
-      ),
-    );
-  return existing?.required ?? null;
 }
 
 interface SettlementOptions {
@@ -537,49 +516,6 @@ function refresh(db: AppDb, ref: RemoteRef, { anchor }: RemoteBranchTarget, bran
     const provider = await createRemoteProvider(db, ref, anchor);
     return observeSigningRule(provider, branch, false);
   });
-}
-
-/** Refresh only this attached remote; omitted branch means its own default branch. */
-export async function refreshRemoteBranchRules(
-  db: AppDb,
-  ref: RemoteRef,
-  branch?: string,
-): Promise<boolean | null> {
-  assertRuntimeIoOutsideTransaction("ProviderOp");
-  const scope = await branchTarget(db, ref);
-  return (await refresh(db, ref, scope, branchName(branch ?? scope.defaultBranch)))
-    .requiresSignedCommits;
-}
-
-async function checkSshBranchRules(db: AppDb, ref: RemoteRef, branch: string) {
-  const outcome = await db.transaction(async (tx) => {
-    await lockProjectCoverage(tx, ref.accountId, [ref.projectId]);
-    await lockRemoteFenceTarget(tx, ref);
-    const scope = await remoteBranchRuleSelection(tx, ref);
-    if (scope.anchor) return { scope: { ...scope, anchor: scope.anchor } };
-    if (!scope.missingCredential) throw new CoverageChangedError();
-    return { required: await readObservedSigningRule(tx, ref, scope.forgeRepoId, branch) };
-  });
-  // Only an initially credential-less SSH check can use the advisory cache path.
-  return outcome.scope
-    ? (await refresh(db, ref, outcome.scope, branch)).requiresSignedCommits
-    : outcome.required;
-}
-
-/** Unknown is advisory. Stale identity or authority is not a successful check. */
-export async function assertRemoteBranchRules(
-  db: AppDb,
-  ref: RemoteRef,
-  branch: string,
-  options: { transport?: "api" | "ssh" } = {},
-): Promise<void> {
-  assertRuntimeIoOutsideTransaction("ProviderOp");
-  const normalized = branchName(branch);
-  const required =
-    options.transport === "ssh"
-      ? await checkSshBranchRules(db, ref, normalized)
-      : (await refresh(db, ref, await branchTarget(db, ref), normalized)).requiresSignedCommits;
-  if (required) throw new GitProviderError(signedCommitsBaseMessage(normalized));
 }
 
 /** Recheck the remote's default and previously observed bases, never another remote's bases. */
