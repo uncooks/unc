@@ -216,15 +216,15 @@ impl CleanJob {
         };
         // The leader is still unreaped here, so its pgid stays reserved and a
         // canceller can go on signalling it while the scan runs.
-        if !self.has_reclaimable_directory().await || !self.stop_group(&failed).await {
+        if !self.has_reclaimable_directory().await {
             return Err(self.reap_failed(failed).await);
         }
-        let failure = Err(self.reap_failed(failed).await);
-        if !self.take_back().await {
-            return failure;
+        let (failure, recovered) = self.take_back(failed).await;
+        if !recovered {
+            return Err(failure);
         }
         match self.start_again().await {
-            None => failure,
+            None => Err(failure),
             Some(Err(error)) => Err(Failure::new(
                 RuntimeFailureCause::Unknown,
                 format!("could not start the cleanup command again: {error}"),
@@ -239,7 +239,7 @@ impl CleanJob {
 
     /// Nothing new may start once this holds.
     fn is_over(&self) -> bool {
-        is_over(&self.cancelled, self.deadline)
+        self.cancelled.is_cancelled() || Instant::now() >= self.deadline
     }
 
     async fn settle(&self, mut child: CleanChild) -> Settled {
@@ -293,23 +293,28 @@ impl CleanJob {
         }
     }
 
+    /// The scan changes nothing, so a job that is over does not wait for it.
     async fn has_reclaimable_directory(&self) -> bool {
-        let found = self
-            .unless_over(Step::ReadOnly, |recovery, target| recovery.find(target))
-            .await;
+        let recovery = self.recovery.clone();
+        let target = self.target.clone();
+        let scan = git_blocking_phase(move || Ok(recovery.find(&target)?));
+        let found = tokio::select! {
+            found = scan => found,
+            () = self.over() => return false,
+        };
         match found {
-            Some(Ok(Some(foreign))) => {
+            Ok(Some(foreign)) => {
                 tracing::info!(
                     agent = %self.owner,
                     "CleanWorktree: taking back container-owned directories: {foreign}"
                 );
                 true
             }
-            Some(Err(error)) => {
+            Ok(None) => false,
+            Err(error) => {
                 tracing::warn!(agent = %self.owner, %error, "CleanWorktree: ownership scan failed");
                 false
             }
-            Some(Ok(None)) | None => false,
         }
     }
 
@@ -327,13 +332,47 @@ impl CleanJob {
         true
     }
 
-    async fn take_back(&self) -> bool {
-        match self
-            .unless_over(Step::Changes, |recovery, target| recovery.take_back(target))
-            .await
+    /// Reap the failed command and take the directories back, if the helper pass
+    /// can run. The pass gets its blocking slot first and then waits for
+    /// `start`: while it only queues, nothing is killed. Once started it is
+    /// awaited to its end, so the worktree stays reserved for as long as
+    /// something may be changing it.
+    async fn take_back(&self, failed: CleanChild) -> (Failure, bool) {
+        let recovery = self.recovery.clone();
+        let target = self.target.clone();
+        let (has_slot, slot) = tokio::sync::oneshot::channel();
+        let (start, started) = tokio::sync::oneshot::channel();
+        let pass = git_blocking_phase(move || {
+            let _ = has_slot.send(());
+            // A dropped sender is the answer "do not start".
+            Ok(match started.blocking_recv() {
+                Ok(()) => Some(recovery.take_back(&target)),
+                Err(_) => None,
+            })
+        });
+        tokio::pin!(pass);
+        let admitted = tokio::select! {
+            biased;
+            slot = slot => slot.is_ok(),
+            _ = &mut pass => false,
+            () = self.over() => false,
+        };
+        if !admitted || !self.stop_group(&failed).await {
+            drop(start);
+            return (self.reap_failed(failed).await, false);
+        }
+        let failure = self.reap_failed(failed).await;
         {
-            Some(Ok(())) => true,
-            Some(Err(error)) => {
+            // A canceller takes this lock too, so the pass starts either before
+            // the cancellation or not at all.
+            let _cleaning = self.cleaning.write().await;
+            if self.is_over() || start.send(()).is_err() {
+                return (failure, false);
+            }
+        }
+        let recovered = match pass.await {
+            Ok(Some(Ok(()))) => true,
+            Ok(Some(Err(error))) => {
                 tracing::warn!(
                     agent = %self.owner,
                     %error,
@@ -341,46 +380,13 @@ impl CleanJob {
                 );
                 false
             }
-            None => false,
-        }
-    }
-
-    /// Run one recovery step on the blocking lane. `None` when the job was over
-    /// before the step ran, also while it waited for its turn, and for a
-    /// [`Step::ReadOnly`] also while it runs. A [`Step::Changes`] that started
-    /// is awaited to its end: the worktree stays reserved for as long as
-    /// something may be changing it.
-    async fn unless_over<T: Send + 'static>(
-        &self,
-        kind: Step,
-        step: impl FnOnce(&dyn Recovery, &Target) -> T + Send + 'static,
-    ) -> Option<T> {
-        let recovery = self.recovery.clone();
-        let target = self.target.clone();
-        let (cancelled, deadline) = (self.cancelled.clone(), self.deadline);
-        // Set by whichever comes first: the step starting, or the job ending.
-        let settled = Arc::new(AtomicBool::new(false));
-        let starting = settled.clone();
-        let run = git_blocking_phase(move || {
-            let over = is_over(&cancelled, deadline) || starting.swap(true, Ordering::SeqCst);
-            Ok((!over).then(|| step(recovery.as_ref(), &target)))
-        });
-        tokio::pin!(run);
-        let outcome = tokio::select! {
-            biased;
-            outcome = &mut run => outcome,
-            () = self.over() => {
-                let started = settled.swap(true, Ordering::SeqCst);
-                if !started || matches!(kind, Step::ReadOnly) {
-                    return None;
-                }
-                run.await
+            Ok(None) => false,
+            Err(error) => {
+                tracing::warn!(agent = %self.owner, %error, "CleanWorktree: recovery failed");
+                false
             }
         };
-        outcome.unwrap_or_else(|error| {
-            tracing::warn!(%error, "CleanWorktree: recovery step failed");
-            None
-        })
+        (failure, recovered)
     }
 
     /// Resolves once [`Self::is_over`] holds.
@@ -405,16 +411,6 @@ impl CleanJob {
         }
         Some(child)
     }
-}
-
-fn is_over(cancelled: &CancellationToken, deadline: Instant) -> bool {
-    cancelled.is_cancelled() || Instant::now() >= deadline
-}
-
-#[derive(Clone, Copy)]
-enum Step {
-    ReadOnly,
-    Changes,
 }
 
 enum Settled {

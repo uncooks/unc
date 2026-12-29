@@ -16271,6 +16271,29 @@ esac
             .unwrap()
     }
 
+    /// Wake a job that waits on `go` and then writes to `done`. It cannot answer
+    /// once it was killed.
+    async fn assert_job_answers(go: &mut std::fs::File, done: std::fs::File) -> std::fs::File {
+        std::io::Write::write_all(go, b"go\n").unwrap();
+        tokio::task::spawn_blocking(move || {
+            use std::os::fd::AsRawFd;
+            let mut done = done;
+            let mut fd = libc::pollfd {
+                fd: done.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `fd` is one live pollfd over an open file.
+            assert_eq!(unsafe { libc::poll(&mut fd, 1, 10_000) }, 1, "the job died");
+            let mut line = [0; 6];
+            std::io::Read::read_exact(&mut done, &mut line).unwrap();
+            assert_eq!(&line, b"alive\n");
+            done
+        })
+        .await
+        .unwrap()
+    }
+
     /// Cancel the cleanup and return once the cancellation is recorded.
     async fn begin_cleanup_cancel(
         engine: &RuntimeEngine,
@@ -16416,6 +16439,7 @@ esac
 
     /// The lane stays busy throughout: a cleanup that is over does not wait for
     /// a turn it no longer needs, neither for the scan nor for the helper pass.
+    /// What the command left running is only killed for a pass that can start.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn clean_worktree_that_is_over_leaves_a_busy_lane_without_recovering() {
@@ -16440,8 +16464,15 @@ esac
             }
             let recovery = recovery.install(&mut engine);
             let mut go = cleanup_fifo(&wt.join("go"));
+            let mut job = cleanup_fifo(&wt.join("job"));
+            let done = cleanup_fifo(&wt.join("done"));
             engine
-                .handle_command(clean_command(&wt, "agent-1", "read x < go; exit 3", 30))
+                .handle_command(clean_command(
+                    &wt,
+                    "agent-1",
+                    "(read x < job; echo alive > done) & read x < go; exit 3",
+                    30,
+                ))
                 .await
                 .unwrap();
             let occupant = if scanned {
@@ -16475,6 +16506,7 @@ esac
                 tokio::time::advance(Duration::from_secs(31)).await;
                 tokio::time::resume();
                 await_clean_finished(&engine, "agent-1").await;
+                assert_job_answers(&mut job, done).await;
             }
             assert!(engine.cleaning.read().await.is_empty());
             assert!(!occupant.is_finished(), "the lane was free");
@@ -16571,22 +16603,7 @@ esac
                 .await
                 .unwrap();
             await_clean_finished(&engine, "agent-1").await;
-            std::io::Write::write_all(&mut go, b"go\n").unwrap();
-            let read = tokio::task::spawn_blocking(move || {
-                use std::os::fd::AsRawFd;
-                let mut fd = libc::pollfd {
-                    fd: done.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: `fd` is one live pollfd over an open file.
-                assert_eq!(unsafe { libc::poll(&mut fd, 1, 10_000) }, 1, "the job died");
-                let mut line = [0; 6];
-                std::io::Read::read_exact(&mut done, &mut line).unwrap();
-                assert_eq!(&line, b"alive\n");
-                done
-            });
-            done = read.await.unwrap();
+            done = assert_job_answers(&mut go, done).await;
         }
     }
 
