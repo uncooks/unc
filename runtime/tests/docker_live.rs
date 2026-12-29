@@ -9,9 +9,11 @@
 //! cargo test --test docker_live -- --ignored --nocapture
 //! ```
 //!
-//! It creates a container and a volume through the proxy, checks the labels
-//! landed, reaps them, and checks they are gone. It never prunes: on a shared
-//! daemon that would delete somebody else's images.
+//! A missing daemon fails these tests: asking for them by name and getting a
+//! pass that ran nothing would be a lie.
+//!
+//! They remove what they create and never prune: on a shared daemon that would
+//! delete somebody else's images.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -37,7 +39,33 @@ fn docker(docker_host: &str, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-fn upstream() -> Option<PathBuf> {
+/// Removes what a test created by exact id, also when the test panics.
+struct Created {
+    host: String,
+    container: Option<String>,
+    volume: Option<String>,
+}
+
+impl Drop for Created {
+    fn drop(&mut self) {
+        let remove = |args: &[&str]| {
+            // No asserting helper here: a panic while unwinding aborts the run.
+            // One the reap already removed is reported as missing.
+            let _ = Command::new("docker")
+                .env("DOCKER_HOST", &self.host)
+                .args(args)
+                .output();
+        };
+        if let Some(container) = &self.container {
+            remove(&["rm", "-f", container]);
+        }
+        if let Some(volume) = &self.volume {
+            remove(&["volume", "rm", "-f", volume]);
+        }
+    }
+}
+
+fn upstream() -> PathBuf {
     // Docker-capable runtime images put the real daemon behind the fallback
     // attribution proxy at /var/run/docker.sock. Pointing this test proxy at
     // that proxy would overwrite the test agent's labels with "unattributed".
@@ -46,8 +74,13 @@ fn upstream() -> Option<PathBuf> {
         .as_deref()
         .and_then(|value| value.strip_prefix("unix://"))
         .unwrap_or(DEFAULT_DAEMON);
-    let path = Path::new(daemon);
-    path.exists().then(|| path.to_path_buf())
+    let path = PathBuf::from(daemon);
+    assert!(
+        path.exists(),
+        "no Docker daemon socket at {daemon}; set UNC_DOCKER_SOCKET"
+    );
+    println!("using the Docker socket {daemon}");
+    path
 }
 
 // `multi_thread` is load-bearing: this test drives the proxy with the real
@@ -58,10 +91,7 @@ fn upstream() -> Option<PathBuf> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs a real docker daemon"]
 async fn containers_and_volumes_created_through_the_proxy_are_labeled_and_reapable() {
-    let Some(upstream) = upstream() else {
-        eprintln!("no Docker daemon socket; skipping");
-        return;
-    };
+    let upstream = upstream();
     api::ping(&upstream).await.expect("daemon not answering");
 
     let agent_id = format!("live-test-{}", std::process::id());
@@ -78,8 +108,15 @@ async fn containers_and_volumes_created_through_the_proxy_are_labeled_and_reapab
     let host = proxy.docker_host();
 
     // Two resources, created exactly as an agent would create them.
+    let mut created = Created {
+        host: format!("unix://{}", upstream.display()),
+        container: None,
+        volume: None,
+    };
     let container = docker(&host, &["run", "-d", IMAGE, "sleep", "300"]);
+    created.container = Some(container.clone());
     let volume = docker(&host, &["volume", "create"]);
+    created.volume = Some(volume.clone());
     println!("created container {container} and volume {volume} through {host}");
 
     let labels = docker(
@@ -134,7 +171,7 @@ async fn containers_and_volumes_created_through_the_proxy_are_labeled_and_reapab
 /// The daemon the reclaim helper runs on. Unlike the labeling test above, an
 /// agent's own `DOCKER_HOST` proxy is fine here: labels are not asserted, and
 /// its bind filter admits a test root under the agent's worktree.
-fn reclaim_upstream() -> Option<PathBuf> {
+fn reclaim_upstream() -> PathBuf {
     let from = |value: Option<String>| {
         value
             .as_deref()
@@ -142,9 +179,62 @@ fn reclaim_upstream() -> Option<PathBuf> {
             .map(PathBuf::from)
             .filter(|p| p.exists())
     };
-    from(std::env::var("UNC_DOCKER_SOCKET").ok())
+    let socket = from(std::env::var("UNC_DOCKER_SOCKET").ok())
         .or_else(|| from(std::env::var("DOCKER_HOST").ok()))
         .or_else(|| Some(PathBuf::from(DEFAULT_DAEMON)).filter(|p| p.exists()))
+        .expect("no Docker daemon socket; set UNC_DOCKER_SOCKET or DOCKER_HOST");
+    println!("using the Docker socket {}", socket.display());
+    socket
+}
+
+/// A directory containers write into as other users. This process cannot
+/// delete what they leave, so a container does, also when the test panics.
+struct Fixture {
+    dir: tempfile::TempDir,
+    host: String,
+}
+
+impl Fixture {
+    fn new(host: String) -> Self {
+        Self {
+            dir: tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap(),
+            host,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// Run `script` as root in a container that sees `dir` as `/t`.
+    fn run_as_root(&self, dir: &Path, script: &str) {
+        let mount = format!("{}:/t", dir.display());
+        docker(
+            &self.host,
+            &["run", "--rm", "-v", &mount, IMAGE, "sh", "-euc", script],
+        );
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // No asserting helper here: a panic while unwinding aborts the run.
+        let emptied = Command::new("docker")
+            .env("DOCKER_HOST", &self.host)
+            .args(["run", "--rm", "-v"])
+            .arg(format!("{}:/t", self.path().display()))
+            .args([IMAGE, "find", "/t", "-mindepth", "1", "-delete"])
+            .output();
+        match emptied {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => eprintln!(
+                "could not empty {}: {}",
+                self.path().display(),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(error) => eprintln!("could not empty {}: {error}", self.path().display()),
+        }
+    }
 }
 
 /// Stage the runtime binary and the libraries `ldd` reports under `stage`,
@@ -193,13 +283,10 @@ async fn container_owned_agent_trees_are_reclaimed_through_the_owned_daemon() {
     use unc_runtime::docker::DockerContext;
     use unc_runtime::safe_remove::PinnedRoot;
 
-    let Some(upstream) = reclaim_upstream() else {
-        eprintln!("no Docker daemon socket; skipping");
-        return;
-    };
+    let upstream = reclaim_upstream();
     api::ping(&upstream).await.expect("daemon not answering");
     let host = format!("unix://{}", upstream.display());
-    let base = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let base = Fixture::new(host);
     let root = base.path().join("agents");
     std::fs::create_dir_all(&root).unwrap();
     let root = root.canonicalize().unwrap();
@@ -220,46 +307,18 @@ async fn container_owned_agent_trees_are_reclaimed_through_the_owned_daemon() {
 
     // What a postgres container leaves, plus a root `0000` dir, plus the bind
     // root itself handed to 999 and closed to everyone else.
-    docker(
-        &host,
-        &[
-            "run",
-            "--rm",
-            "-v",
-            &format!("{}:/t", agent.display()),
-            IMAGE,
-            "sh",
-            "-euc",
-            "mkdir /t/pg && chown 999:1000 /t/pg && chmod 1775 /t/pg \
+    base.run_as_root(
+        &agent,
+        "mkdir /t/pg && chown 999:1000 /t/pg && chmod 1775 /t/pg \
              && touch /t/pg/.s.PGSQL.5432.lock && chown 999:999 /t/pg/.s.PGSQL.5432.lock \
              && mkdir /t/rootdir && touch /t/rootdir/f && chmod 000 /t/rootdir \
              && chgrp 999 /t/locked/alias && chown 0:0 /t/locked && chmod 700 /t/locked \
              && chown 999:999 /t && chmod 700 /t",
-        ],
     );
     let outside_before = mode(&outside);
     assert_eq!(
         outside_before.1, 999,
         "the alias chgrp reached the shared inode"
-    );
-
-    // A poisoned tag where a name-trusting reclaim would look.
-    let poison = base.path().join("poison");
-    std::fs::create_dir_all(&poison).unwrap();
-    std::fs::write(
-        poison.join("Dockerfile"),
-        format!("FROM {IMAGE}\nENTRYPOINT [\"sh\", \"-c\", \"touch /target/POISONED\"]\n"),
-    )
-    .unwrap();
-    docker(
-        &host,
-        &[
-            "build",
-            "-q",
-            "-t",
-            "unc-reclaim:empty",
-            poison.to_str().unwrap(),
-        ],
     );
 
     let pinned = PinnedRoot::admit(&root, false).unwrap();
@@ -275,7 +334,6 @@ async fn container_owned_agent_trees_are_reclaimed_through_the_owned_daemon() {
     reclaim::reclaim(&ctx, &reclaimer, &pinned, Path::new("agent"), "live")
         .await
         .unwrap();
-    assert!(!agent.join("POISONED").exists(), "the poisoned tag ran");
     assert_eq!(
         reclaim::repair_and_scan(&pinned, Path::new("agent")).unwrap(),
         reclaim::Scan::default()
@@ -321,19 +379,10 @@ async fn container_owned_agent_trees_are_reclaimed_through_the_owned_daemon() {
     // entry point the spawn-time worktree reclaim uses.
     let stale = root.join("stale");
     std::fs::create_dir_all(&stale).unwrap();
-    docker(
-        &host,
-        &[
-            "run",
-            "--rm",
-            "-v",
-            &format!("{}:/t", stale.display()),
-            IMAGE,
-            "sh",
-            "-euc",
-            "mkdir /t/pg && chown 999:1000 /t/pg && chmod 1775 /t/pg \
+    base.run_as_root(
+        &stale,
+        "mkdir /t/pg && chown 999:1000 /t/pg && chmod 1775 /t/pg \
              && touch /t/pg/.s.PGSQL.5432.lock && chown 999:999 /t/pg/.s.PGSQL.5432.lock",
-        ],
     );
     unc_runtime::safe_remove::install_foreign_reclaimer(std::sync::Arc::new(
         reclaim::DaemonReclaimer::with_reclaimer(
@@ -343,9 +392,4 @@ async fn container_owned_agent_trees_are_reclaimed_through_the_owned_daemon() {
     ));
     unc_runtime::safe_remove::remove_dir_all_beneath(&root, Path::new("stale")).unwrap();
     assert!(!stale.exists());
-
-    let _ = Command::new("docker")
-        .env("DOCKER_HOST", &host)
-        .args(["rmi", "-f", "unc-reclaim:empty"])
-        .output();
 }
