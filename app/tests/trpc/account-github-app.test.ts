@@ -1,4 +1,4 @@
-import { githubAppCoverageSource } from "@/server/git/github-app/coverage-source";
+import { githubAppCandidatesSql } from "@/server/git/connection-candidates";
 import { githubAppInstallationConfigSchema } from "@/server/db/json-types";
 import { changedRemotes } from "@/server/integrations/change-events";
 import * as hub from "@/server/ui/user-hub";
@@ -178,7 +178,7 @@ afterEach(async () => {
 
 function appCoverage(repoId: string) {
   return db.execute(
-    githubAppCoverageSource.candidatesSql({
+    githubAppCandidatesSql({
       accountId: sql`${accountId}::text`,
       projectId: sql`NULL::text`,
       repoUrl: sql`'https://github.com/acme/api'::text`,

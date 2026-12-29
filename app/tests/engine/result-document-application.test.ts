@@ -1736,20 +1736,27 @@ describe("goal child Result document staging", () => {
       number: f.source.proposal.number + 1,
       rootProposalId: otherId,
     });
-    await expect(
-      f.db.transaction((tx) =>
-        preflightResultDocumentProposalApplicationInTransaction(
-          tx,
-          {
-            taskId: f.child.taskId,
-            resultId: f.acceptance.resultId,
-            attemptId: f.acceptance.attemptId,
-          },
-          { additionalProposalIds: [otherId] },
-        ),
-      ),
-    ).rejects.toThrow("one final proposal per document");
+    await f.db.insert(resultItems).values({
+      id: ulid(),
+      projectId: f.child.projectId,
+      attemptId: f.acceptance.attemptId,
+      position: 1,
+      role: "primary",
+      registeredType: "document_proposal",
+      title: f.source.proposal.title,
+      displayMetadata: {},
+      documentId: f.document.id,
+      documentProposalId: otherId,
+    });
+    await expect(acceptResultAttempt(f.db, f.acceptance)).rejects.toThrow(
+      "one final proposal per document",
+    );
     expect(await f.db.select().from(goalDocumentHeads)).toEqual([]);
+    const [attempt] = await f.db
+      .select()
+      .from(resultAttempts)
+      .where(eq(resultAttempts.id, f.acceptance.attemptId));
+    expect(attempt?.state).toBe("submitted");
   });
   it.each([false, true])(
     "publishes a staged head absent Result items without child live links (retained=%s)",

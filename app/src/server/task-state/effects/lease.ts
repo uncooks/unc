@@ -965,7 +965,6 @@ export async function deferEffectForContention(
     now?: Date;
     random?: () => number;
     changes?: RearmEffectOptions["changes"];
-    predicate?: RearmEffectOptions["predicate"];
   },
 ): Promise<FailEffectResult> {
   if (effect.leaseToken === null) return { outcome: "lost_lease" };
@@ -989,7 +988,6 @@ export async function deferEffectForContention(
       rearm: {
         availableAt: new Date(now.getTime() + contentionDelayMs(options.random)),
         changes: options.changes,
-        predicate: options.predicate,
       },
     },
   });

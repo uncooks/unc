@@ -671,16 +671,9 @@ describe("documents-durable", () => {
         markdown: "## State\n\nTwo.",
         rationale: "Confirm provider content.",
         cause: "test",
+        providerActorExternalId: "provider-editor",
         observedAt: new Date("2026-08-30T08:00:00.000Z"),
       };
-
-      await expect(
-        confirmProviderDocumentObservation(db, {
-          ...observationInput,
-          mappedUserId: "missing-user",
-        }),
-      ).rejects.toThrow();
-      await assertUnchanged();
 
       await pglite.exec(`
       CREATE FUNCTION fail_document_binding_advance() RETURNS trigger AS $$
@@ -711,6 +704,24 @@ describe("documents-durable", () => {
           observationId: confirmed.observationId,
           verifiedCurrentAt: observationInput.observedAt,
         },
+      });
+      const [observation] = await db
+        .select()
+        .from(documentObservations)
+        .where(eq(documentObservations.id, confirmed.observationId));
+      expect(observation).toMatchObject({
+        mappedUserId: null,
+        providerActorExternalId: observationInput.providerActorExternalId,
+        documentRevisionId: confirmed.document.revision.id,
+      });
+      const [revision] = await db
+        .select()
+        .from(documentRevisions)
+        .where(eq(documentRevisions.id, confirmed.document.revision.id));
+      expect(revision).toMatchObject({
+        sourceKind: "provider",
+        actorUserId: null,
+        canonicalMarkdown: observationInput.markdown,
       });
       if (!confirmed.document.resultRef) throw new Error("confirmed Result ref missing");
       await expect(

@@ -1098,11 +1098,7 @@ it("observes collected owner demand before browser admission and seal", async ()
     { ...command, commandId: input.commandId, taskId: fixture.taskId, committedVersion: null },
     async () => {
       await db.transaction(async (tx) => {
-        await demandTaskCardUpsert(
-          tx,
-          { ...fixture, writerKind: "task" },
-          { touchUpdatedAt: false },
-        );
+        await demandTaskCardUpsert(tx, { ...fixture, writerKind: "task" });
         recordBrowserCommandAdmission(command);
         sealBrowserCommandVersion();
         await demandTaskCardUpsert(tx, { ...fixture, writerKind: "task" });

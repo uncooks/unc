@@ -554,7 +554,6 @@ export async function preflightResultDocumentProposalApplicationInTransaction(
     goalDocumentManifest?: readonly GoalDocumentManifestEntry[];
     goalDocumentActor?: GoalDocumentPublicationActor;
     acceptingUserId?: string | null;
-    additionalProposalIds?: readonly string[];
     /** Prepare only: preserve a matched merge and defer exact goal drift to its repair continuation. */
     collectGoalPublicationConflicts?: GoalDocumentPublicationConflictError[];
   }> = {},
@@ -638,10 +637,7 @@ export async function preflightResultDocumentProposalApplicationInTransaction(
   const candidates = await collectResultDocumentProposalCandidates(
     tx,
     input.attemptId,
-    [
-      ...(options.additionalProposalIds ?? []),
-      ...goalDocumentManifest.map(goalDocumentSelectedProposalId),
-    ],
+    goalDocumentManifest.map(goalDocumentSelectedProposalId),
     { items, effectPayload: owner.effectPayload },
   );
   options.collectCandidates?.push(...candidates);

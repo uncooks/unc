@@ -1846,7 +1846,6 @@ describe("goal-bridge", () => {
         taskId: childId,
         terminalEventId: state.transitionId,
         commandId: ulid(),
-        expectedRevision: state.revision,
         ingress: "browser",
         actionOwner: { ownerKind: "task", ownerId: null },
         proposal: { type: "retry_error", toPhase: "execute" },

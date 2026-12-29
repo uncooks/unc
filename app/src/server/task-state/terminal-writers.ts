@@ -612,8 +612,6 @@ interface GuardedReopenCommandBase {
   taskId: string;
   terminalEventId: string;
   commandId: string;
-  expectedRevision?: number;
-  expectedCycle?: number;
   actionOwner: { ownerKind: "task"; ownerId: null };
   ownerMutations?: readonly TaskOwnerMutation[];
   effects?: readonly TaskEffectIntent[];

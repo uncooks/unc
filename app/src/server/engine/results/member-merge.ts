@@ -217,7 +217,6 @@ export interface MemberAcceptAndMergeInput {
 }
 
 export interface MemberAcceptAndMergeHooks {
-  afterCommandReserved?: () => Promise<void>;
   beforeCommandClaim?: () => Promise<void>;
   afterCommandClaimed?: () => Promise<void>;
   afterProviderMerge?: () => Promise<void>;

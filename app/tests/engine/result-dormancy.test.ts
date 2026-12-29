@@ -1309,8 +1309,6 @@ describe("Result review dormancy", () => {
         actor: { kind: "user", id: scaffold.userId },
         feedback: "Please revise the durable answer",
         commandId: "changes-while-result-review-parked",
-        expectedRevision: parked.revision,
-        expectedCycle: parked.cycle,
       });
       expect(await resolveTaskState(db, scaffold.taskId)).toMatchObject({
         phase: "execute",
@@ -1409,8 +1407,6 @@ describe("Result review dormancy", () => {
         actor: { kind: "user", id: scaffold.userId },
         feedback: "Resume through the review decision",
         commandId: "changes-converge-legacy-wake",
-        expectedRevision: parked.revision,
-        expectedCycle: parked.cycle,
       });
       await expect(
         recoverDormantConversationWake(db, {

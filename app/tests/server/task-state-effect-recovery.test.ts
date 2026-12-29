@@ -63,6 +63,7 @@ import { claimEffects, EFFECT_LEASE_TTL_SECONDS } from "@/server/task-state/effe
 import {
   completeEffect,
   deferEffectForContention,
+  deferEffectForRuntime,
   deferEffectWithoutAttempt,
   failEffect,
   killEffect,
@@ -224,16 +225,23 @@ describe("task-state-effect-retry-exhaustion", () => {
   it("keeps a failed restore CAS and expired lease from refunding or clearing evidence", async () => {
     const id = await seed();
     const claimed = await claim(id);
+    if (!claimed.leaseToken) throw new Error("Missing effect lease");
+    const before = await row(id);
     expect(
-      (
-        await deferEffectForContention(db, claimed, {
-          site: "restore",
-          predicate: eq(taskEffects.resultPublishStage, "create_dispatched"),
-          now: NOW,
-        })
-      ).outcome,
-    ).toBe("lost_lease");
-    expect((await row(id)).attempts).toBe(1);
+      await deferEffectForRuntime(db, {
+        effect: claimed,
+        leaseToken: claimed.leaseToken,
+        now: NOW,
+        parkUnsent: false,
+        contention: {
+          rearm: {
+            availableAt: at(1000),
+            predicate: eq(taskEffects.resultPublishStage, "create_dispatched"),
+          },
+        },
+      }),
+    ).toMatchObject({ outcome: "lost_lease" });
+    expect(await row(id)).toEqual(before);
     await db
       .update(taskEffects)
       .set({ leaseExpiresAt: new Date(0) })

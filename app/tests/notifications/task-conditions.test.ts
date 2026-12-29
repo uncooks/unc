@@ -525,8 +525,6 @@ describe("Result review notification across a park", () => {
       actor: { kind: "user", id: f.userId },
       feedback: "Please revise",
       commandId: `changes-while-parked:${f.taskId}`,
-      expectedRevision: parked.revision,
-      expectedCycle: parked.cycle,
     });
     expect(await resolveTaskState(db, f.taskId)).toMatchObject({ phase: "execute" });
     expect((await notificationRow(db, card.id)).state).toBe("resolved");

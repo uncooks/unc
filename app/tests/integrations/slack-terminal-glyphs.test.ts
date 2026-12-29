@@ -276,7 +276,6 @@ describe("core channel status terminal glyphs", () => {
         taskId: f.s.taskId,
         terminalEventId: state.transitionId,
         commandId: randomUUID(),
-        expectedRevision: state.revision,
         ingress: "browser",
         actionOwner: { ownerKind: "task", ownerId: null },
         proposal: { type: "retry_error", toPhase: "execute" },

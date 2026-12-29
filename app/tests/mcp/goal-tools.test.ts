@@ -4321,8 +4321,6 @@ describe("accept_result", () => {
       await runGuardedReopenCommand(db, {
         taskId: childId,
         commandId: "test:goal-child-followup",
-        expectedRevision: closed.revision,
-        expectedCycle: closed.cycle,
         terminalEventId: closedRow.lastLifecycleEventId,
         ingress: "browser",
         actionOwner: { ownerKind: "task", ownerId: null },

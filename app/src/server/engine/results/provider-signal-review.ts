@@ -250,7 +250,6 @@ async function lockCiReviewProject(
 export async function requestChangesForProviderSignal(
   db: AppDb,
   input: ProviderSignalReviewInput,
-  options: Readonly<ProviderSignalReviewOptions> = {},
 ): Promise<boolean> {
   const repository = input.repository;
   if (!repository) return false;
@@ -301,12 +300,6 @@ export async function requestChangesForProviderSignal(
         .where(eq(tasks.id, input.taskId))
         .for(TASK_ROW_LOCK);
       const exact = { ...input, expectedAttemptId: fresh.attemptId };
-      if (options.feedback === "none")
-        return requestChangesForProviderSignalInTransaction(tx, exact, {
-          ...options,
-          feedback: "none",
-          requireHeldPrelock: true,
-        });
       const locked = await resolveProviderSignalAttempt(tx, exact);
       if (!locked) return null;
       await input.beforeReview?.(tx);
@@ -319,7 +312,7 @@ export async function requestChangesForProviderSignal(
           feedback: input.feedback,
           commandId: input.commandId,
         },
-        { ...options, onQueued: input.onQueued, requireHeldPrelock: true },
+        { onQueued: input.onQueued, requireHeldPrelock: true },
       );
       return { decided: true, postCommit: result.postcommit };
     }),
