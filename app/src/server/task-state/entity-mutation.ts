@@ -10,7 +10,6 @@ import {
 import { armTaskDueWork } from "@/server/scheduler/due-work-producers";
 import { eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { withDbRetry, type DbRetryOptions } from "@/server/db/retry";
 import { tasks } from "@/server/db/schema";
 import {
   registerTaskCardUpsert,
@@ -504,11 +503,6 @@ export class TaskEntityMutationBoundary {
       snapshots.set(taskId, { entity: result.entity, internal: result.internal });
     }
     return snapshots;
-  }
-
-  /** A cold read installs only while its database fence is newer than the resident entry. */
-  installFill(snapshot: TaskEntitySnapshot): boolean {
-    return this.#installIfNewer(snapshot);
   }
 
   /** Finish a caller-owned cold-fill transaction without exposing a pre-commit install window. */
@@ -1237,24 +1231,6 @@ export class TaskEntityMutationBoundary {
       taskIds: orderedTaskIds,
       [TASK_ENTITY_MUTATION_SETTLEMENT]: true,
     };
-  }
-
-  /** Retry only by asking the caller to start a fresh outer transaction. */
-  async settleWithRetry<T>(
-    startTransaction: () => Promise<TaskEntityMutationCommit<T>>,
-    taskIds: Iterable<string>,
-    options?: DbRetryOptions,
-  ): Promise<T> {
-    const orderedTaskIds = sortedTaskIds(taskIds);
-    const transaction = withDbRetry(async () => {
-      try {
-        return await startTransaction();
-      } catch (error) {
-        this.evict(orderedTaskIds);
-        throw error;
-      }
-    }, options);
-    return this.settle(transaction, orderedTaskIds);
   }
 
   #installIfNewer(snapshot: TaskEntitySnapshot): boolean {

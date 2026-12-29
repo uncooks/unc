@@ -1,3 +1,4 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import { fixtureCodePin } from "../helpers/fixtures";
 import { Pool } from "pg";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,10 +7,7 @@ import { ulid } from "ulid";
 import type { JsonValue } from "@/lib/json-value";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
-import {
-  ensureManagerTask,
-  insertClientMcpManagerAgent,
-} from "@/server/engine/manager-provisioning";
+import { ensureManagerTask } from "@/server/engine/manager-provisioning";
 import { generatePat } from "@/server/mcp/pat";
 import {
   withRuntimeMcpMutationFence,
@@ -410,7 +408,7 @@ describe("MCP user pause endpoint gate", () => {
     try {
       const s = await scaffoldTask(db, { withWorker: false, taskStatus: "running" });
       const manager = await ensureManagerTask(db, { userId: s.userId, projectId: s.projectId });
-      const agent = await insertClientMcpManagerAgent(db, {
+      const agent = await seedClientMcpAgent(db, {
         taskId: manager.id,
         roleId: s.coordinatorRoleId,
         agentConfig: { type: "claude", model: "none" },

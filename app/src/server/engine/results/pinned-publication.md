@@ -75,7 +75,7 @@ current closure and lease at every dispatch and durable settlement.
    unblocks and the displaced sender cannot promote. A lost CAS to promotion
    requires the second path.
 2. Lose the ACK, cancel, reopen before settlement and reclose. Exercise
-   recoverTerminalRequest under the new close effect. Only the current closure
+   pinned request recovery under the new close effect. Only the current closure
    may bind the positive proof to the original possible-send row and apply
    current close rules, once. Include retargeted, moved, merged and closed
    requests. Never adopt a markerless human request. Inconclusive evidence

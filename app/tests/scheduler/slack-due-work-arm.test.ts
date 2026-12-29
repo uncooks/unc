@@ -1,16 +1,12 @@
+import { writeDocumentSyncDemand } from "@/server/integrations/slack/due-work/document-sync-collection";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { accountIntegrations, accounts, documentSyncDrains } from "@/server/db/schema";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import {
   armCanvasSyncDrain,
-  cancelCanvasSyncDrain,
-  replaceCanvasSyncDrain,
   flushDocumentSyncDrains,
   armRosterScan,
-  cancelRosterScan,
-  replaceRosterScan,
-  rosterScanDueValues,
 } from "@/server/integrations/slack/due-work/arm";
 import {
   createTestDatabase,
@@ -32,7 +28,7 @@ afterEach(async () => {
 });
 const rows = () => db.select().from(documentSyncDrains).orderBy(documentSyncDrains.documentId);
 
-it("merges ordinary owner due values and preserves the independent claim pair", async () => {
+it("merges roster scan demand and preserves the independent claim pair", async () => {
   await db.insert(accounts).values({ id: "account", slug: "account", createdAt: NOW });
   await db.insert(accountIntegrations).values({
     id: "installation",
@@ -44,22 +40,11 @@ it("merges ordinary owner due values and preserves the independent claim pair", 
   });
   await armRosterScan(db, ["installation"], at(500));
   await armRosterScan(db, ["installation"], at(1000));
-  await db
-    .update(accountIntegrations)
-    .set({ displayName: "Workspace", ...rosterScanDueValues(NOW) })
-    .where(eq(accountIntegrations.id, "installation"));
   const [row] = await db.select().from(accountIntegrations);
   expect(row).toMatchObject({
-    rosterScanDueAt: NOW,
+    rosterScanDueAt: at(500),
     rosterClaimToken: "held",
     rosterClaimUntil: at(60_000),
-  });
-  await replaceRosterScan(db, ["installation"], at(2000));
-  expect((await db.select().from(accountIntegrations))[0]?.rosterScanDueAt).toEqual(at(2000));
-  await cancelRosterScan(db, ["installation"]);
-  expect((await db.select().from(accountIntegrations))[0]).toMatchObject({
-    rosterScanDueAt: null,
-    rosterClaimToken: "held",
   });
 });
 
@@ -97,8 +82,8 @@ it("restores savepoint demand, cancels and replaces without stealing a claim", a
     await tx.transaction(async (nested) => {
       await armCanvasSyncDrain(nested, ["b"], NOW);
     });
-    await cancelCanvasSyncDrain(tx, ["held"]);
-    await replaceCanvasSyncDrain(tx, ["a"], at(2000));
+    await writeDocumentSyncDemand(tx, ["held"], sql`NULL::timestamptz`, true);
+    await writeDocumentSyncDemand(tx, ["a"], sql`${at(2000)}::timestamptz`, true);
     await armCanvasSyncDrain(tx, ["a"], at(1500));
   });
   expect((await rows()).map((r) => [r.documentId, r.dueAt])).toEqual([

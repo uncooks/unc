@@ -15,7 +15,6 @@ import { coordinatorReviewDreamOwed } from "./results/assessment-safety";
 import { readTaskLifecycleState } from "./task-lifecycle-state";
 
 import { CLOSURE_REVIEW_DREAM_HOLD_MS } from "./closure-review-dream-config";
-export { CLOSURE_REVIEW_DREAM_HOLD_MS } from "./closure-review-dream-config";
 
 function payloadFlag(payload: TaskEffectRow["payload"], key: string): boolean {
   if (typeof payload !== "object" || payload === null || !(key in payload)) return false;

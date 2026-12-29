@@ -94,8 +94,13 @@ fn every_secret_field_checks_all_binding_components_before_opening() {
         fixtures::seal_command(&mut wrapped);
         let command = &wrapped["command"];
         let mut keys = AccountKeyStore::default();
-        keys.insert(fixtures::KID.into(), fixtures::account_private())
-            .unwrap();
+        keys.insert_released(
+            fixtures::KID.into(),
+            fixtures::KID.into(),
+            crate::kbs::client::KeyStatus::Active,
+            fixtures::account_private(),
+        )
+        .unwrap();
         // Fixture plaintexts are common words; keep them out of the process registry.
         keys.redactor = Some(crate::redaction::Redactor::default());
         let mut valid: WireCommand = serde_json::from_value(command.clone())
@@ -182,8 +187,13 @@ fn provider_deadline_is_clamped_at_admission() {
     fixtures::seal_command(&mut wrapped);
     let mut command: WireCommand = serde_json::from_value(wrapped["command"].clone()).unwrap();
     let mut keys = AccountKeyStore::default();
-    keys.insert(fixtures::KID.into(), fixtures::account_private())
-        .unwrap();
+    keys.insert_released(
+        fixtures::KID.into(),
+        fixtures::KID.into(),
+        crate::kbs::client::KeyStatus::Active,
+        fixtures::account_private(),
+    )
+    .unwrap();
     keys.redactor = Some(crate::redaction::Redactor::default());
     let before_admission = std::time::Instant::now();
     command.open_secrets(&keys).unwrap();
@@ -234,8 +244,13 @@ fn git_pat_rejects_matching_http_binding_and_oauth_before_secret_open() {
         wrapped["command"]["op"] = json!({"type":"probe"});
         let mut probe: WireCommand = serde_json::from_value(wrapped["command"].clone()).unwrap();
         let mut keys = AccountKeyStore::default();
-        keys.insert(fixtures::KID.into(), fixtures::account_private())
-            .unwrap();
+        keys.insert_released(
+            fixtures::KID.into(),
+            fixtures::KID.into(),
+            crate::kbs::client::KeyStatus::Active,
+            fixtures::account_private(),
+        )
+        .unwrap();
         keys.redactor = Some(crate::redaction::Redactor::default());
         probe.open_secrets(&keys).unwrap();
         assert!(matches!(
@@ -260,8 +275,13 @@ fn provider_result_features_survive_wire_admission() {
     fixtures::seal_command(&mut wrapped);
     let mut command: WireCommand = serde_json::from_value(wrapped["command"].clone()).unwrap();
     let mut keys = AccountKeyStore::default();
-    keys.insert(fixtures::KID.into(), fixtures::account_private())
-        .unwrap();
+    keys.insert_released(
+        fixtures::KID.into(),
+        fixtures::KID.into(),
+        crate::kbs::client::KeyStatus::Active,
+        fixtures::account_private(),
+    )
+    .unwrap();
     keys.redactor = Some(crate::redaction::Redactor::default());
     command.open_secrets(&keys).unwrap();
     let Command::ProviderOp {
@@ -552,8 +572,13 @@ fn stdio_mcp_env_binding_is_exact_and_opened_values_are_bounded() {
     let mut keys = AccountKeyStore::default();
     // Opened values register with this test's private redactor.
     keys.redactor = Some(crate::redaction::Redactor::default());
-    keys.insert(fixtures::KID.into(), fixtures::account_private())
-        .unwrap();
+    keys.insert_released(
+        fixtures::KID.into(),
+        fixtures::KID.into(),
+        crate::kbs::client::KeyStatus::Active,
+        fixtures::account_private(),
+    )
+    .unwrap();
     for (purpose, destination, label) in [
         ("mcp-header", target, "Api_Key"),
         ("mcp-env", "mcp-stdio:uvx:@scope/pkg@1.2.3", "Api_Key"),

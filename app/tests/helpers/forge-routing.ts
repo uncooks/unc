@@ -1,3 +1,6 @@
+import type { GitProvider } from "@/server/db/schema";
+import type { WebhookRetryRepoSnapshot, WebhookRetryRoute } from "@/server/db/json-types";
+import type { CoverageFence } from "@/lib/connection-label";
 import { connectTestRuntime, createTestRuntime } from "./runtime-fixtures";
 import type { AppDb } from "@/server/db/client";
 import { integrationInbox, tasks } from "@/server/db/schema";
@@ -24,6 +27,22 @@ import type {
 import type { ForgeNormalizationContext } from "@/server/integrations/forge/normalize";
 import { object } from "@/server/integrations/forge/normalize";
 import { githubWebhookPayload, gitlabWebhookPayload } from "./fake-forge-webhooks";
+
+export interface ProjectWebhookSnapshot extends WebhookRetryRepoSnapshot {
+  id: string;
+  accountId: string;
+  gitProvider: GitProvider;
+}
+export interface ProjectWebhookIngestInput {
+  project: ProjectWebhookSnapshot;
+  route: WebhookRetryRoute;
+  fence?: CoverageFence | null;
+  event: string;
+  payload: JsonObject;
+  deliveryId: string;
+  payloadHash: string;
+  appSlug?: string;
+}
 
 export const FORGE_SHA = "a".repeat(40);
 export const FORGE_TIME = "2026-10-20T10:00:00.000Z";
@@ -509,10 +528,7 @@ export async function drainForgeStateFacts(db: AppDb): Promise<void> {
   await recoverMachineFacts(db);
 }
 
-async function fixtureWebhookRemote(
-  db: AppDb,
-  project: import("@/server/git/webhook-ingest").ProjectWebhookSnapshot,
-) {
+async function fixtureWebhookRemote(db: AppDb, project: ProjectWebhookSnapshot) {
   const { and, eq } = await import("drizzle-orm");
   const { projectGitRemotes } = await import("@/server/db/schema");
   const { repositoryCoordinates } = await import("@/server/git/repo-url");
@@ -535,10 +551,7 @@ async function fixtureWebhookRemote(
 }
 
 /** Send a provider-shaped fixture through the authenticated repository receiver. */
-export async function ingestForgeFixture(
-  db: AppDb,
-  input: import("@/server/git/webhook-ingest").ProjectWebhookIngestInput,
-) {
+export async function ingestForgeFixture(db: AppDb, input: ProjectWebhookIngestInput) {
   const { createHmac, randomUUID } = await import("node:crypto");
   const { accountIntegrations, projectGitRemotes } = await import("@/server/db/schema");
   const { createForgeRemoteIngress, stageVerified } =
@@ -656,10 +669,7 @@ export async function ingestForgeFixture(
 }
 
 /** Fresh loop routing remains an independent test decision. */
-export async function ingestAndDrainForgeFacts(
-  db: AppDb,
-  input: import("@/server/git/webhook-ingest").ProjectWebhookIngestInput,
-) {
+export async function ingestAndDrainForgeFacts(db: AppDb, input: ProjectWebhookIngestInput) {
   const result = await ingestForgeFixture(db, input);
   await drainForgeStateFacts(db);
   return result;

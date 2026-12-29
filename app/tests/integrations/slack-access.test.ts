@@ -12,7 +12,10 @@ import {
   readSlackRoutingBindingRuntime,
 } from "@/server/integrations/slack/routing-authority";
 import { readSlackCanvasChannelAuthority } from "@/server/integrations/slack/canvas-authority";
-import { lockSlackBindingContext } from "@/server/integrations/slack/access";
+import {
+  SlackCanvasAuthorityError,
+  slackCanvasInstallationFence,
+} from "@/server/integrations/slack/canvas-authority";
 import {
   accountIntegrationProjects,
   accountIntegrations,
@@ -297,43 +300,42 @@ describe("account integration access", () => {
     const { integration, binding } = await seedSlackIntegration(created.db, project);
     const target = {
       accountIntegrationId: integration.id,
-      bindingId: binding.id,
+      accountId: integration.accountId,
+      externalWorkspaceId: integration.externalWorkspaceId,
+      projectIntegrationId: binding.id,
       projectId: project.projectId,
-      integrationRevision: integration.lifecycleRevision,
+      lifecycleRevision: integration.lifecycleRevision,
       accessRevision: integration.accessRevision,
       bindingRevision: binding.bindingRevision,
     };
 
-    const locked = await created.db.transaction((tx) => lockSlackBindingContext(tx, target));
-    expect(locked).toMatchObject({
-      integration: { id: integration.id },
-      binding: { id: binding.id },
-      project: { id: project.projectId },
-    });
+    await expect(
+      created.db.transaction((tx) => slackCanvasInstallationFence(target).acquire(tx)),
+    ).resolves.toBeUndefined();
     await expect(
       created.db.transaction((tx) =>
-        lockSlackBindingContext(tx, {
+        slackCanvasInstallationFence({
           ...target,
-          integrationRevision: target.integrationRevision + 1,
-        }),
+          lifecycleRevision: target.lifecycleRevision + 1,
+        }).acquire(tx),
       ),
-    ).resolves.toBeNull();
+    ).rejects.toBeInstanceOf(SlackCanvasAuthorityError);
     await expect(
       created.db.transaction((tx) =>
-        lockSlackBindingContext(tx, {
+        slackCanvasInstallationFence({
           ...target,
           accessRevision: target.accessRevision + 1,
-        }),
+        }).acquire(tx),
       ),
-    ).resolves.toBeNull();
+    ).rejects.toBeInstanceOf(SlackCanvasAuthorityError);
     await expect(
       created.db.transaction((tx) =>
-        lockSlackBindingContext(tx, {
+        slackCanvasInstallationFence({
           ...target,
           bindingRevision: target.bindingRevision + 1,
-        }),
+        }).acquire(tx),
       ),
-    ).resolves.toBeNull();
+    ).rejects.toBeInstanceOf(SlackCanvasAuthorityError);
   });
 
   it("fails a captured binding context closed after selected-project access narrows", async () => {
@@ -353,17 +355,20 @@ describe("account integration access", () => {
         ),
       );
 
-    const locked = await created.db.transaction((tx) =>
-      lockSlackBindingContext(tx, {
-        accountIntegrationId: integration.id,
-        bindingId: binding.id,
-        projectId: project.projectId,
-        integrationRevision: integration.lifecycleRevision,
-        accessRevision: integration.accessRevision,
-        bindingRevision: binding.bindingRevision,
-      }),
-    );
-    expect(locked).toBeNull();
+    await expect(
+      created.db.transaction((tx) =>
+        slackCanvasInstallationFence({
+          accountIntegrationId: integration.id,
+          accountId: integration.accountId,
+          externalWorkspaceId: integration.externalWorkspaceId,
+          projectIntegrationId: binding.id,
+          projectId: project.projectId,
+          lifecycleRevision: integration.lifecycleRevision,
+          accessRevision: integration.accessRevision,
+          bindingRevision: binding.bindingRevision,
+        }).acquire(tx),
+      ),
+    ).rejects.toBeInstanceOf(SlackCanvasAuthorityError);
   });
 
   it("refuses a cross-account project even in all-projects mode", async () => {

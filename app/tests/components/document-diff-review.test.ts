@@ -7,7 +7,7 @@ import {
   resolveDocumentDiffCommentAttempt,
   type DocumentDiffCommentDraft,
 } from "@/lib/document-diff-client";
-import { DOCUMENT_DIFF_NO_CHANGES_COPY } from "@/components/document-diff-review";
+import { DOCUMENT_DIFF_NO_CHANGES_COPY } from "@/lib/document-diff-copy";
 import { DOCUMENT_DIFF_UNAVAILABLE_COPY } from "@/components/document-diff-drawer-stack";
 import {
   attachmentAccessDraft,

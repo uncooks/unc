@@ -1,3 +1,4 @@
+import { mcpSubmitPlan } from "@/server/engine/plan";
 import { formatTaskRef } from "@/lib/unc-ref";
 import { activeTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { seedForgeItemReads } from "../helpers/forge-routing";
@@ -13,7 +14,7 @@ import { tryIncrementAndMaybeError } from "@/server/engine/system-input-counter"
 import { projectChatAttemptState } from "@/lib/chat-attempt-state";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { uiEventWireFromRowOrNull } from "@/server/ui/event-wire";
 import { actionCredentials } from "../helpers/action-envelope";
 import {
@@ -50,11 +51,7 @@ import {
 import { handleRuntimeSignal } from "@/server/runtime/signals";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
-import {
-  answerQuestionAsUser,
-  closeSupersededUserQuestions,
-  runBrowserQuestionAction,
-} from "@/server/engine/todos";
+import { answerQuestionAsUser, runBrowserQuestionAction } from "@/server/engine/todos";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -70,10 +67,7 @@ import {
 } from "@/server/engine/document-attachments";
 import { createDocumentAsHuman, saveDocumentAsHuman } from "@/server/engine/documents";
 import { recoverDormantConversationWake } from "@/server/engine/dormancy-wake";
-import {
-  recoverSuccessfulFollowupInput,
-  sweepSuccessfulFollowupInputs,
-} from "@/server/engine/followup-repair";
+import { recoverSuccessfulFollowupInput } from "@/server/engine/followup-repair";
 import { executeSpawnWorker } from "@/server/engine/lifecycle";
 import {
   consumeDeliveredInput,
@@ -85,15 +79,11 @@ import {
 import {
   appendAndProjectAgentLifecycle,
   appendAndProjectTaskLifecycle,
-  rebuildAgentLifecycleProjection,
-  verifyAgentLifecycleProjection,
 } from "@/server/lifecycle/projector";
+import { verifyAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
-import {
-  CommandAckTimeoutError,
-  isRuntimeConnected,
-  registerStubRuntimeSocket,
-} from "@/server/runtime/connection";
+import { isRuntimeConnected, registerStubRuntimeSocket } from "@/server/runtime/connection";
+import { CommandAckTimeoutError } from "@/server/runtime/command-errors";
 import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
 import { runDueWorkJobBatch } from "@/server/scheduler/due-work";
 import { registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
@@ -750,14 +740,6 @@ describe("sendCoordinatorInput", () => {
         await expect(
           db.transaction((tx) => verifyAgentLifecycleProjection(tx, s.taskId, s.coordinator.id)),
         ).resolves.toBeUndefined();
-        const rebuilt = await db.transaction((tx) =>
-          rebuildAgentLifecycleProjection(tx, s.taskId, s.coordinator.id),
-        );
-        expect(rebuilt).toMatchObject({
-          state: owner?.state,
-          executionGeneration: owner?.executionGeneration,
-          turnIncarnationId: owner?.turnIncarnationId,
-        });
       } finally {
         await destroyTestDatabase(pglite);
       }
@@ -894,7 +876,8 @@ describe("sendCoordinatorInput", () => {
         }),
       );
 
-      await sweepSuccessfulFollowupInputs(db);
+      if (!held?.triggeringEventId) throw new Error("missing dormant input event");
+      await recoverSuccessfulFollowupInput(db, held.triggeringEventId);
       expect(await readTaskStatus(db, s.taskId)).toBe("completed");
       expect(
         (await db.select().from(events).where(eq(events.taskId, s.taskId))).filter(
@@ -907,10 +890,7 @@ describe("sendCoordinatorInput", () => {
         ),
       ).toHaveLength(0);
       expect(
-        await db
-          .select()
-          .from(pendingAgentInputs)
-          .where(eq(pendingAgentInputs.id, held?.id ?? "")),
+        await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, held.id)),
       ).toHaveLength(0);
       await expect(caller.sendCoordinatorInput(input)).resolves.toMatchObject({
         ok: true,
@@ -1725,13 +1705,14 @@ describe("sendCoordinatorInput", () => {
         const sources = await db
           .select()
           .from(events)
-          .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "UserChat")));
+          .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "UserChat")))
+          .orderBy(events.createdAt, events.id);
         expect(sources).toHaveLength(2);
         expect(sources.every((source) => source.followupInputEnqueuedAt === null)).toBe(true);
         expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
 
         await makeClosedFollowupDispositionReady(db, s);
-        await sweepSuccessfulFollowupInputs(db);
+        for (const source of sources) await recoverSuccessfulFollowupInput(db, source.id);
 
         const [reopened] = await db
           .select({ dedupeKey: events.dedupeKey })
@@ -1808,9 +1789,9 @@ describe("sendCoordinatorInput", () => {
           await sweepLostPendingInputDeliveries(db);
         }
 
-        await sweepSuccessfulFollowupInputs(db);
-        await sweepSuccessfulFollowupInputs(db);
-        await sweepSuccessfulFollowupInputs(db);
+        for (let replay = 0; replay < 3; replay++) {
+          for (const source of sources) await recoverSuccessfulFollowupInput(db, source.id);
+        }
 
         expect(
           await db
@@ -1912,7 +1893,7 @@ describe("sendCoordinatorInput", () => {
 
       await confirmTestAgentDataRemoval(db, runtimeId, retiring.id);
       if (!source) throw new Error("follow-up intent missing");
-      await sweepSuccessfulFollowupInputs(db);
+      await recoverSuccessfulFollowupInput(db, source.id);
       expect(await readTaskStatus(db, s.taskId)).toBe("running");
       const [replacement] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
       const [wake] = await db
@@ -2006,7 +1987,7 @@ describe("sendCoordinatorInput", () => {
         .from(pendingAgentInputs)
         .where(eq(pendingAgentInputs.triggeringEventId, source.id));
       expect(claimed?.dispatchClaimedAt).toBeInstanceOf(Date);
-      await sweepSuccessfulFollowupInputs(db);
+      await recoverSuccessfulFollowupInput(db, source.id);
       expect(
         (await db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId))).filter(
           (effect) => effect.effectKind === "runtime_wake",
@@ -2148,7 +2129,12 @@ describe("sendCoordinatorInput", () => {
         .select({ cardChangeSeq: tasks.cardChangeSeq })
         .from(tasks)
         .where(eq(tasks.id, s.taskId));
-      await sweepSuccessfulFollowupInputs(db);
+      const [event] = await db
+        .select({ id: events.id })
+        .from(events)
+        .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "UserChat")));
+      if (!event) throw new Error("follow-up intent missing");
+      await recoverSuccessfulFollowupInput(db, event.id);
 
       const taskRow = (await db.select().from(tasks).where(eq(tasks.id, s.taskId)).limit(1))[0];
       expect(await readTaskStatus(db, taskRow?.id)).toBe("running");
@@ -3137,7 +3123,7 @@ describe("answerUserQuestion", () => {
   it("loses cleanly when the rendered todo owner retires after validation but before claim", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { withWorker: false });
+      const s = await scaffoldTask(db, { withWorker: false, taskStatus: "planning" });
       const ask = await seedPendingQuestion(db, s);
       const commandId = crypto.randomUUID();
       let retiredState: Awaited<ReturnType<typeof resolveTaskState>> | undefined;
@@ -3150,7 +3136,11 @@ describe("answerUserQuestion", () => {
             todoSeq: ask.id,
             command: { commandId, action: ask.internalAnswerAction },
             afterValidationBeforeClaim: async () => {
-              await closeSupersededUserQuestions(db, s.taskId, "cancelled: owner retired");
+              await mcpSubmitPlan(
+                db,
+                buildMcpSession(s, "coordinator"),
+                "Plan superseding question",
+              );
               retiredState = await resolveTaskState(db, s.taskId);
             },
           },
@@ -3185,7 +3175,7 @@ describe("answerUserQuestion", () => {
       expect(browserEvents).toEqual([]);
       expect(await resolveTaskState(db, s.taskId)).toEqual(retiredState);
       const [todo] = await db.select().from(todos).where(eq(todos.id, ask.todoId)).limit(1);
-      expect(todo).toMatchObject({ completed: true, resolution: "cancelled: owner retired" });
+      expect(todo).toMatchObject({ completed: true, resolution: "[superseded by submit_plan]" });
     } finally {
       await destroyTestDatabase(pglite);
     }

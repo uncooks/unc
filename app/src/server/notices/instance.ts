@@ -9,8 +9,7 @@ import type { NoticeContext, NoticeSource } from "@/server/notices/types";
  * outlive the process or reach other instances.
  *
  * Raising or clearing does no I/O. The caller publishes afterwards: the shutdown
- * path through `broadcastNoticesToAllSockets`, a long-lived broadcast through
- * `publishNoticesToAllConnected`.
+ * path through `broadcastNoticesToAllSockets`.
  */
 export interface InstanceNotice {
   /** Unique within the store. Becomes the last segment of every per-account key. */

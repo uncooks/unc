@@ -1,3 +1,4 @@
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
 import { insertFixtureCredential } from "../helpers/fixture-authority";
 import {
   foldExpiringCanvasGrantReceipts,
@@ -43,7 +44,7 @@ import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
   prepareHardDelete,
   settleHardDelete,
-  startAccountHardDeletion,
+  markAccountHardDeletionStarted,
   startProjectHardDeletion,
   type HardDeleteScope,
 } from "@/server/engine/hard-delete";
@@ -118,7 +119,7 @@ import { withCanvasTaskLocks } from "@/server/integrations/slack/canvas-lock";
 import { appRouter } from "@/server/trpc/router";
 import { closeConversationAsMember } from "@/server/engine/conversation-close";
 import { resolveTaskState } from "@/server/task-state/resolve";
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { buildMcpSession, scaffoldTask, scaffoldTaskView } from "../helpers/fixtures";
 import {
   createSlackCanvasImportSource,
@@ -538,7 +539,7 @@ describePostgres("Canvas access reconcile races", () => {
     const transport = vi
       .spyOn(slackTransport, "defaultSlackClientFactory")
       .mockImplementation(() => createFakeSlackClient());
-    return createRepositoryDeletion(db)
+    return createRemoteDeletion(db, repositoryDeletionOwner(db))
       .remove({
         target: { kind: "project", accountId, projectId },
         actorUserId: userId,
@@ -2212,7 +2213,9 @@ describePostgres("Canvas access reconcile races", () => {
         observedNormal = Promise.allSettled([pendingNormal]);
         await normalReached.wait;
         if (clockScope === "account")
-          await startAccountHardDeletion(writer.db, fixture.owner.accountId);
+          await writer.db.transaction((tx) =>
+            markAccountHardDeletionStarted(tx, fixture.owner.accountId),
+          );
         else await startProjectHardDeletion(writer.db, [fixture.owner.projectId]);
         normalMayStart.release();
         await expect(pendingNormal).rejects.toMatchObject({

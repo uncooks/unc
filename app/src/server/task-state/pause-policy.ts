@@ -157,14 +157,6 @@ export async function readTaskExecutionPausedBatch(
   }));
 }
 
-/** No acquisition: callers supply fresh, complete task/source/validation/goal rows they already hold. */
-export function assertTaskExecutionUnpaused(
-  heldStates: readonly { pausedAt: Date | null }[],
-): void {
-  if (heldStates.length === 0 || heldStates.some((state) => state.pausedAt !== null))
-    throw new TaskExecutionPausedError();
-}
-
 /** Same closure as scalar admission, with one union for the whole discovered owner set. */
 export async function readTaskPauseApplicabilityTaskIdsBatch(
   db: AppDb | Tx,

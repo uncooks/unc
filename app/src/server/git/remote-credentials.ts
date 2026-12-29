@@ -417,7 +417,6 @@ export async function createRemoteProvider(
     | "readForgeItem"
     | "getPullRequestStatus"
     | "findPullRequests"
-    | "checkUserPushAccess"
     | "checkBranch"
     | "listFiles"
     | "branchRules"
@@ -481,20 +480,6 @@ export async function createSelectedBranchProvider(
       taskId: selected.taskWitness?.id,
       recipe,
     }),
-  };
-}
-
-/** @public Transient, not a write to the project/branch cache. */
-export async function checkRemoteBranch(db: AppDb, ref: RemoteRef) {
-  const { anchor } = await requireRemoteSelection(db, ref);
-  if (!anchor.defaultBranch) throw new CoverageChangedError();
-  const { requiresSignedCommits } = await provider(db, anchor).branchRules(anchor.defaultBranch);
-  await currentRemoteSelection(db, anchor);
-  return {
-    ...ref,
-    forgeRepoId: anchor.forgeRepoId,
-    branch: anchor.defaultBranch,
-    requiresSignedCommits,
   };
 }
 

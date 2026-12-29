@@ -1,3 +1,4 @@
+import { EXPORT_CRASH_RELEASE_MS } from "../helpers/session-export-fixtures";
 import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ulid } from "ulid";
@@ -11,7 +12,6 @@ import { GET as GET_DOWNLOAD } from "@/app/api/session-export/[exportId]/downloa
 import { signSessionExportToken } from "@/server/engine/session-export";
 import {
   EXPORT_DOWNLOAD_DEADLINE_MS,
-  EXPORT_CRASH_RELEASE_MS,
   waitForExport,
   registerExport,
   getExport,
@@ -19,7 +19,7 @@ import {
   reserveExportBlob,
 } from "@/server/engine/session-export-store";
 import { maintainSessionExports } from "@/server/engine/session-export-maintenance";
-import { MemoryFileStorage } from "@/server/storage/testing";
+import { MemoryFileStorage } from "../helpers/memory-file-storage";
 import { setFileStorageForTests } from "@/server/storage";
 import {
   createSessionExportWaiter,
@@ -270,7 +270,6 @@ describe("shared session export routes", () => {
       controller.abort();
       await failed;
       expect(parked.destroyed).toBe(true);
-      expect(EXPORT_DOWNLOAD_DEADLINE_MS).toBeLessThan(EXPORT_CRASH_RELEASE_MS);
       await vi.waitFor(async () => {
         expect((await getExport(db, id))?.blobId).toBeNull();
       });
@@ -280,17 +279,15 @@ describe("shared session export routes", () => {
   });
   it("keeps consumed bytes until stream release or six-hour crash maintenance, with bounded transitions", async () => {
     const { id } = await completed();
+    const consumedAt = new Date();
     await db
       .update(sessionExports)
-      .set({ state: "consumed", consumedAt: new Date() })
+      .set({ state: "consumed", consumedAt })
       .where(eq(sessionExports.id, id));
-    await db.transaction((tx) => maintainSessionExports(tx, new Date(), 200));
+    const crashReleaseAt = consumedAt.getTime() + EXPORT_CRASH_RELEASE_MS;
+    await db.transaction((tx) => maintainSessionExports(tx, new Date(crashReleaseAt - 1), 200));
     expect((await getExport(db, id))?.blobId).not.toBeNull();
-    await db
-      .update(sessionExports)
-      .set({ consumedAt: new Date(Date.now() - 7 * 60 * 60 * 1000) })
-      .where(eq(sessionExports.id, id));
-    await db.transaction((tx) => maintainSessionExports(tx, new Date(), 200));
+    await db.transaction((tx) => maintainSessionExports(tx, new Date(crashReleaseAt), 200));
     expect((await getExport(db, id))?.blobId).toBeNull();
     await db
       .update(sessionExports)

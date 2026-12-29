@@ -67,7 +67,6 @@ export type SyncTx = Parameters<Parameters<AppDb["transaction"]>[0]>[0];
 
 import { GITHUB_APP_SYNC_FAILED } from "./coverage";
 
-export { GITHUB_APP_SYNC_FAILED };
 export const INSTALLATION_SYNC_ATTEMPTS = 3;
 
 export class InstallationSyncError extends Error {

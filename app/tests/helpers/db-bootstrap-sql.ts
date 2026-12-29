@@ -1,8 +1,110 @@
+import { sql } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { agentOwnTaskUnpausedSql } from "@/server/task-state/pause-policy";
+import { agentSlotWaitingEvidenceSql } from "./agent-execution-status";
 import { GITHUB_APP_CAPABILITY_TTL_MS } from "@/server/git/github-app/capabilities";
 import { SECRET_NAMES } from "@/server/kbs/secret-names";
 
+/**
+ * Table-DDL test templates install the same owner-derived function as migrations.
+ * A function-local search_path prevents SQL inlining: projection callers share
+ * its cached parameterized plan instead of expanding the ownership graph.
+ * STABLE preserves the caller's statement snapshot; this function writes nothing.
+ */
+const definition = new PgDialect().sqlToQuery(sql`
+CREATE OR REPLACE FUNCTION public.unc_agent_execution_status(agent_id_arg integer)
+RETURNS text LANGUAGE sql STABLE
+SET search_path = pg_catalog, public
+AS $status$
+  SELECT CASE WHEN NOT ${agentOwnTaskUnpausedSql(sql`agents`)} THEN 'paused'
+    WHEN ${agentSlotWaitingEvidenceSql()} THEN 'slot_waiting'
+    ELSE 'active' END
+  FROM agents WHERE agents.id = agent_id_arg
+$status$;
+`);
+if (definition.params.length !== 0)
+  throw new Error("Execution-status DDL requires literal SQL, not query bindings");
+export const AGENT_EXECUTION_STATUS_SQL = definition.sql.replace(/[ \t]+$/gm, "");
+
+/**
+ * Effect kind and state are strongly correlated: pending rows are a small, kind-skewed slice.
+ * Without a joint MCV list the planner multiplies their selectivities and underestimates
+ * kind+state partial-index predicates (spawn-request backlogs), choosing full scans over the
+ * ordered capped walks. Table-DDL test templates install the same statistics object.
+ */
+export const TASK_EFFECT_KIND_STATE_STATISTICS_SQL =
+  "CREATE STATISTICS IF NOT EXISTS task_effects_kind_state_stats (mcv) ON effect_kind, state FROM task_effects;";
+
+/**
+ * Full-text search over prose that contains paths, URLs and code identifiers.
+ *
+ * The default Postgres parser keeps `src/features/notifications/service.ts` as
+ * one `file` token and never splits camelCase, so the words inside an
+ * identifier are unsearchable. Every search vector is built by
+ * `unc_search_vec`, which indexes up to four separate halves of the same text:
+ *
+ *   english(raw) | english(split) | unc_simple(raw) | unc_simple(split)
+ *
+ * `split` is `unc_split_identifiers(raw)`: `/` and `.` runs become spaces and
+ * camelCase boundaries get a space. The split halves are skipped when the split
+ * changes nothing. `unc_simple` is the `simple` dictionary with english
+ * stopwords; it keeps unstemmed words so prefix queries reach them.
+ *
+ * Halves (and weighted fields) are joined by `unc_tsvector_join`, which leaves
+ * a 100-position gap: plain `||` offsets the right vector right after the last
+ * position of the left one, so a phrase could otherwise match across the
+ * boundary (`fix permissions` matching `"permissions fix"`).
+ *
+ * Function bodies qualify nested objects with `public.` because PG17 runs
+ * index builds and ANALYZE with a restricted `search_path`. IMMUTABLE holds:
+ * regex replacement, tsvector operators and `to_tsvector` with a pinned config
+ * depend only on their arguments.
+ *
+ * The baseline migration carries the same statements. This copy bootstraps
+ * databases built with `pushSchema`, which runs table DDL only.
+ */
+export const TEXT_SEARCH_BOOTSTRAP_SQL = String.raw`
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_ts_dict WHERE dictname = 'unc_simple_dict') THEN
+    CREATE TEXT SEARCH DICTIONARY public.unc_simple_dict (TEMPLATE = pg_catalog.simple, STOPWORDS = english);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_ts_config WHERE cfgname = 'unc_simple') THEN
+    CREATE TEXT SEARCH CONFIGURATION public.unc_simple (COPY = pg_catalog.simple);
+    ALTER TEXT SEARCH CONFIGURATION public.unc_simple
+      ALTER MAPPING FOR asciiword, asciihword, hword_asciipart, word, hword, hword_part, numword, numhword, hword_numpart
+      WITH public.unc_simple_dict;
+  END IF;
+END
+$$;
+
+CREATE OR REPLACE FUNCTION unc_split_identifiers(t text) RETURNS text AS $$
+  SELECT regexp_replace(
+    regexp_replace(
+      regexp_replace(t, '[/.]+', ' ', 'g'),
+      '([a-z0-9])([A-Z])', '\1 \2', 'g'),
+    '([A-Z])([A-Z][a-z])', '\1 \2', 'g');
+$$ LANGUAGE SQL IMMUTABLE;
+
+CREATE OR REPLACE FUNCTION unc_tsvector_join(a tsvector, b tsvector) RETURNS tsvector AS $$
+  SELECT ts_delete(a || '''unc gap'':100'::tsvector || b, 'unc gap');
+$$ LANGUAGE SQL IMMUTABLE;
+
+CREATE OR REPLACE FUNCTION unc_search_vec(t text) RETURNS tsvector AS $$
+  SELECT CASE WHEN split.s = t
+    THEN public.unc_tsvector_join(to_tsvector('english', t), to_tsvector('public.unc_simple', t))
+    ELSE public.unc_tsvector_join(
+      public.unc_tsvector_join(
+        public.unc_tsvector_join(to_tsvector('english', t), to_tsvector('english', split.s)),
+        to_tsvector('public.unc_simple', t)),
+      to_tsvector('public.unc_simple', split.s))
+  END
+  FROM (SELECT public.unc_split_identifiers(t) AS s) AS split;
+$$ LANGUAGE SQL IMMUTABLE;
+`;
+
 /** Only these installation values participate in a target's seed outcome. */
-export const LOOP_SEED_INSTALLATION_INPUTS = {
+const LOOP_SEED_INSTALLATION_INPUTS = {
   github_app: {
     fields: ["account_id", "provider", "external_id", "access_mode", "disabled_at"],
     config: [

@@ -7,13 +7,12 @@ import {
   slackInstallationSecrets,
   users,
 } from "@/server/db/schema";
-import { issueClaimToken } from "@/server/integrations/slack/claim";
 import { flattenSlackBindingContext, type SlackUser } from "@/server/integrations/slack/client";
 import { loadSlackBindingContext } from "@/server/integrations/slack/access";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { createFakeSlackClient, type FakeSlackClient } from "../helpers/fake-slack";
 import { scaffoldTask } from "../helpers/fixtures";
-import { seedSlackIntegration } from "../helpers/slack";
+import { seedSlackClaimHold, seedSlackIntegration } from "../helpers/slack";
 
 const CLAIM_EMAIL = "newcomer@corp.example";
 
@@ -58,16 +57,13 @@ async function seedClaim(db: TestDb): Promise<{ token: string; accountId: string
   });
   if (!context) throw new Error("fixture: Slack binding context not found");
   currentClient = createFakeSlackClient({ users: { U1: slackMember() } });
-  await issueClaimToken(db, {
-    integration: flattenSlackBindingContext(context),
-    slackUser: slackMember(),
-    authTest: { user_id: "U_BOT", team_id: "T1" },
-    client: currentClient,
-  });
-  const dm = currentClient.callsTo("chat.postMessage").at(-1);
-  const match = /\/claim\/([A-Za-z0-9_-]+)/.exec(JSON.stringify(dm?.args ?? ""));
-  if (!match?.[1]) throw new Error("no claim token in DM");
-  return { token: match[1], accountId: s.accountId };
+  const hold = await seedSlackClaimHold(db, flattenSlackBindingContext(context), slackMember());
+  await hold.arm();
+  const link = await hold.link();
+  if (link.kind !== "claim") throw new Error("identity hold produced no claim link");
+  const token = new URL(link.url).pathname.split("/").at(-1);
+  if (!token) throw new Error("identity hold link has no token");
+  return { token, accountId: s.accountId };
 }
 
 function request(token: string): [Request, { params: Promise<{ token: string }> }] {
@@ -119,7 +115,7 @@ describe("POST /api/claim/[token]/sign-up", () => {
    * password the submitter chose, which then absorbs any later invitation to
    * that address. Nothing about that state is recoverable by retrying.
    */
-  it("creates NO user when self-serve was switched off after the DM went out", async () => {
+  it("creates NO user when self-serve is disabled after issuance", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { token } = await seedClaim(db);

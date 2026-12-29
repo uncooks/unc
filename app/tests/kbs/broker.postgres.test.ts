@@ -40,6 +40,7 @@ import {
   kbsAccountCreations,
 } from "@/server/db/schema";
 import { LocalKbsBroker, RemoteKbsBroker } from "@/server/kbs/key-broker";
+import { rotateTestAccountKey } from "../helpers/kbs-rotation";
 import * as hpkeNode from "@/server/kbs/hpke-node";
 import { hashApiKey } from "@/server/runtime/api-key-hash";
 import { handleHandshakeSignal } from "@/server/runtime/signals/handshake";
@@ -407,9 +408,7 @@ describePostgres("local broker provisioning locks", () => {
     const releasing = releaseRuntimeKeys(first.db, admission.token, accountId, {});
     try {
       await released.wait;
-      const rotated = await second.db.transaction((tx) =>
-        new LocalKbsBroker(tx).rotateAccountKey(tx, accountId),
-      );
+      const rotated = await second.db.transaction((tx) => rotateTestAccountKey(tx, accountId));
       expect(rotated.kid).not.toBe(originalKey.kid);
       resume.release();
       const resource = await releasing;

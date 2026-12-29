@@ -1,3 +1,4 @@
+import { RESULT_CARD_STATUS_LABELS } from "@/lib/result-card-labels";
 import { createHmac } from "node:crypto";
 import { serverEnv } from "@/env/server";
 import { loadResultCardProjectionView } from "@/server/integrations/slack/result-card-projections";
@@ -28,7 +29,6 @@ import {
 import { slackCapabilityActionId } from "@/server/integrations/slack/press-normalize";
 import { registerResultDisclosureActions } from "@/server/integrations/slack/result-card-disclosure";
 import {
-  RESULT_CARD_STATUS_LABELS,
   renderSlackResultCard,
   RESULT_CARD_EXTERNAL_REF_TYPE,
 } from "@/server/integrations/slack/result-card-render";

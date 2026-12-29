@@ -13,12 +13,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { InlineEdit } from "@/components/ui/inline-edit";
 import { INLINE_SAVE_GUTTER, InlineSaveCheck } from "@/components/ui/inline-save-check";
 import { PillsInput } from "@/components/pills-input";
-import {
-  ASYNC_ERROR_MS,
-  ASYNC_SAVED_MS,
-  useAsyncControl,
-  useAsyncWrite,
-} from "@/hooks/use-async-control";
+import { useAsyncControl, useAsyncWrite } from "@/hooks/use-async-control";
+import { ASYNC_SAVED_MS } from "@/lib/async-feedback-timing";
+import { ASYNC_ERROR_MS } from "@/lib/async-feedback-timing";
 import { confirmAsyncQuery, type AsyncValueSource } from "@/lib/async-value-core";
 import { AsyncWriteQueue } from "@/lib/async-write-queue";
 import { jsxNodes } from "../helpers/shallow-component";

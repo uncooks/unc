@@ -1,6 +1,5 @@
 import { disableTransactionJit } from "@/server/db/jit";
 import { schedulerAdmissionSchema, type SchedulerAdmissionWitness } from "./admission-context";
-export type { SchedulerAdmissionWitness } from "./admission-context";
 import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
 import { defineDispatchPolicy } from "@/server/runtime/dispatch-policy";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";

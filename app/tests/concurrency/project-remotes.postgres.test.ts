@@ -179,7 +179,6 @@ import {
   defaultProjectRemote,
   insertProjectRemote,
   readProjectRemote,
-  repairProjectRemote,
   retireProjectRemote,
   setDefaultProjectRemote,
 } from "@/server/git/project-remotes";
@@ -189,7 +188,6 @@ import { repositoryCoordinates, repositoryIdentityKey } from "@/server/git/repo-
 import {
   historicalRepositoryCoordinates,
   readTaskPinnedRepository,
-  recordRepositoryObservations,
   recordRepositoryObservationsInTransaction,
 } from "@/server/git/repository-conflict";
 import { getEnvelopeWithIdentity, putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
@@ -682,7 +680,7 @@ describePostgres("project remote storage", () => {
       }
       const { getAccountGitPat, previewAccountGitPatImpact } =
         await import("@/server/git/pat-projections");
-      const { readEligibleAccountPats } = await import("@/server/git/pat-eligibility");
+      const { readPatCoverage } = await import("../helpers/pat-coverage");
       const { anchor } = await remoteConnection.requireRemoteSelection(db, ref);
       const adminTarget = {
         actorUserId: createdBy,
@@ -776,7 +774,7 @@ describePostgres("project remote storage", () => {
           }),
         ).rejects.toThrow();
         expect(
-          await readEligibleAccountPats(db, {
+          await readPatCoverage(db, {
             accountId: owner.accountId,
             projectId: null,
             provider: "gitlab",
@@ -2514,9 +2512,11 @@ describePostgres("project remote storage", () => {
       connection: { ready: false },
     });
     await db.transaction((tx) => setDefaultProjectRemote(tx, remote));
-    await recordRepositoryObservations(db, owner.accountId, [
-      { gitProvider: "github", repoUrl: remote.repoUrl, repoId: "99" },
-    ]);
+    await db.transaction((tx) =>
+      recordRepositoryObservationsInTransaction(tx, owner.accountId, [
+        { gitProvider: "github", repoUrl: remote.repoUrl, repoId: "99" },
+      ]),
+    );
     await check(true);
     const meta = await projectRepositoryMetadata(db, [owner.projectId], {
       accountId: owner.accountId,
@@ -2617,14 +2617,20 @@ describePostgres("project remote storage", () => {
     ).toBeNull();
 
     expect(
-      await recordRepositoryObservations(db, owner.accountId, [
-        observation,
-        { ...replacement, repoUrl: "http://github.com/team/repo" },
-        { ...replacement, repoId: "bad" },
-        { gitProvider: "gitlab", repoUrl: "https://forge.example:8443/team/gitlab", repoId: "99" },
-        { gitProvider: "gitlab", repoUrl: "https://forge.example/Team/gitlab", repoId: "99" },
-        { gitProvider: "gitlab", repoUrl: "https://forge.example/Team/legacy", repoId: "99" },
-      ]),
+      await db.transaction((tx) =>
+        recordRepositoryObservationsInTransaction(tx, owner.accountId, [
+          observation,
+          { ...replacement, repoUrl: "http://github.com/team/repo" },
+          { ...replacement, repoId: "bad" },
+          {
+            gitProvider: "gitlab",
+            repoUrl: "https://forge.example:8443/team/gitlab",
+            repoId: "99",
+          },
+          { gitProvider: "gitlab", repoUrl: "https://forge.example/Team/gitlab", repoId: "99" },
+          { gitProvider: "gitlab", repoUrl: "https://forge.example/Team/legacy", repoId: "99" },
+        ]),
+      ),
     ).toBe(0);
     expect(await readProjectRemote(db, { ...owner, id: gitlab.id })).toEqual(gitlab);
 
@@ -2643,7 +2649,11 @@ describePostgres("project remote storage", () => {
         ),
       ).rejects.toMatchObject({ cause: { code: "55P03" } });
     });
-    expect(await recordRepositoryObservations(db, owner.accountId, [replacement])).toBe(2);
+    expect(
+      await db.transaction((tx) =>
+        recordRepositoryObservationsInTransaction(tx, owner.accountId, [replacement]),
+      ),
+    ).toBe(2);
     const marked = await readTaskPinnedRepository(second.db, target);
     expect(marked?.repositoryConflictRevision).toEqual(expect.any(String));
     expect(marked).toEqual({
@@ -2658,25 +2668,35 @@ describePostgres("project remote storage", () => {
     expect(
       await readProjectRemote(db, { accountId: "other", projectId: "foreign", id: foreign.id }),
     ).toEqual(foreign);
-    expect(await recordRepositoryObservations(db, owner.accountId, [observation])).toBe(0);
+    expect(
+      await db.transaction((tx) =>
+        recordRepositoryObservationsInTransaction(tx, owner.accountId, [observation]),
+      ),
+    ).toBe(0);
     expect(await readTaskPinnedRepository(db, target)).toEqual(marked);
-    expect(await recordRepositoryObservations(db, owner.accountId, [replacement])).toBe(2);
+    expect(
+      await db.transaction((tx) =>
+        recordRepositoryObservationsInTransaction(tx, owner.accountId, [replacement]),
+      ),
+    ).toBe(2);
     expect((await readTaskPinnedRepository(db, target))?.repositoryConflictRevision).not.toBe(
       marked?.repositoryConflictRevision,
     );
     expect(
-      await recordRepositoryObservations(db, owner.accountId, [
-        {
-          gitProvider: "gitlab",
-          repoUrl: "https://forge.example:8443/Team/gitlab.git/",
-          repoId: "99",
-        },
-        {
-          gitProvider: "gitlab",
-          repoUrl: "https://forge.example:80/Team/legacy",
-          repoId: "99",
-        },
-      ]),
+      await db.transaction((tx) =>
+        recordRepositoryObservationsInTransaction(tx, owner.accountId, [
+          {
+            gitProvider: "gitlab",
+            repoUrl: "https://forge.example:8443/Team/gitlab.git/",
+            repoId: "99",
+          },
+          {
+            gitProvider: "gitlab",
+            repoUrl: "https://forge.example:80/Team/legacy",
+            repoId: "99",
+          },
+        ]),
+      ),
     ).toBe(2);
     const markedLegacy = await readProjectRemote(db, { ...owner, id: legacyGitlab.id });
     expect(markedLegacy?.repoUrl).toBe("http://forge.example:80/Team/legacy");
@@ -3463,17 +3483,20 @@ describePostgres("project remote storage", () => {
       isDefault: true,
     };
     expect(await db.transaction((tx) => insertProjectRemote(tx, target))).toMatchObject(expected);
-    const known = await db.transaction((tx) =>
-      insertProjectRemote(tx, { ...target, projectId: "two", state: "quarantined" }),
+    const quarantined = await db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        ...target,
+        projectId: "two",
+        state: "quarantined",
+        forgeRepoId: null,
+      }),
     );
-    for (const page of pages) {
-      await expect(db.transaction((tx) => repairProjectRemote(tx, known, page))).rejects.toThrow(
-        invalid,
-      );
-    }
-    expect(await readProjectRemote(db, known)).toEqual(known);
-    await db.transaction((tx) => repairProjectRemote(tx, known, target));
-    expect(await defaultProjectRemote(db, known)).toMatchObject({ ...expected, id: known.id });
+    expect(await readProjectRemote(db, quarantined)).toMatchObject({
+      ...expected,
+      state: "quarantined",
+      isDefault: false,
+    });
+    expect(await defaultProjectRemote(db, quarantined)).toBeNull();
   });
 
   it("reserves GitLab path case variants even when quarantine has no forge ID", async () => {
@@ -3511,40 +3534,26 @@ describePostgres("project remote storage", () => {
     expect(await readProjectRemote(db, row)).toEqual(row);
   });
 
-  it("keeps quarantine reserved, refuses path reuse and repairs only a known identity", async () => {
+  it("reserves quarantined remotes without making them defaults and validates remote inserts", async () => {
     const { db } = first;
     const legacy = await db.transaction((tx) =>
       insertProjectRemote(tx, { ...repo, state: "quarantined", forgeRepoId: null }),
     );
     expect(await defaultProjectRemote(db, owner)).toBeNull();
-    await expect(db.transaction((tx) => repairProjectRemote(tx, legacy, repo))).rejects.toThrow(
-      "identity",
-    );
     await expect(db.transaction((tx) => setDefaultProjectRemote(tx, legacy))).rejects.toThrow(
       "not attached",
     );
     await expect(
       db.transaction((tx) => insertProjectRemote(tx, { ...other, name: "origin" })),
     ).rejects.toMatchObject({ cause: { code: "23505" } });
-    expect(await db.transaction((tx) => insertProjectRemote(tx, other))).toMatchObject({
-      isDefault: true,
-      name: "another",
-    });
-    const known = await db.transaction((tx) =>
-      insertProjectRemote(tx, { ...repo, projectId: "two", state: "quarantined" }),
-    );
-    await expect(db.transaction((tx) => repairProjectRemote(tx, known, other))).rejects.toThrow(
-      "identity",
-    );
+    const attached = await db.transaction((tx) => insertProjectRemote(tx, other));
+    expect(attached).toMatchObject({ isDefault: true, name: "another" });
     for (const repoUrl of invalidUrls) {
       for (const state of ["attached", "quarantined"] as const) {
         await expect(
           db.transaction((tx) => insertProjectRemote(tx, { ...repo, state, repoUrl })),
         ).rejects.toThrow(/^Expected a credential-free repository clone URL$/);
       }
-      await expect(
-        db.transaction((tx) => repairProjectRemote(tx, known, { ...repo, repoUrl })),
-      ).rejects.toThrow(/^Expected a credential-free repository clone URL$/);
     }
     for (const mismatch of [
       { ...repo, origin: "https://other.example" },
@@ -3553,19 +3562,11 @@ describePostgres("project remote storage", () => {
       await expect(db.transaction((tx) => insertProjectRemote(tx, mismatch))).rejects.toThrow(
         "authority mismatch",
       );
-      await expect(
-        db.transaction((tx) => repairProjectRemote(tx, known, mismatch)),
-      ).rejects.toThrow("authority mismatch");
     }
-    await db.transaction((tx) => repairProjectRemote(tx, known, repo));
-    expect(await defaultProjectRemote(db, known)).toMatchObject({
-      id: known.id,
-      state: "attached",
-    });
     const spec = APP_SECRET_COLUMNS.find((col) => col.table === "project_git_remotes");
     if (!spec) throw new Error("Missing rotation entry");
-    const ref = appSecretColumnRef(spec, known.id);
-    const old = encryptAppSecret({ ...ref, table: "projects", rowId: known.projectId }, "hook");
+    const ref = appSecretColumnRef(spec, attached.id);
+    const old = encryptAppSecret({ ...ref, table: "projects", rowId: attached.projectId }, "hook");
     expect(() => decryptAppSecret(ref, old)).toThrow();
     expect(decryptAppSecret(ref, encryptAppSecret(ref, "hook"))).toBe("hook");
   });
@@ -3602,17 +3603,14 @@ describePostgres("project remote storage", () => {
     return pat;
   }
 
-  it("attaches and repairs GitHub repositories with punctuation without invalidating mixed PAT coverage", async () => {
+  it("attaches GitHub repositories with punctuation without invalidating mixed PAT coverage", async () => {
     const { db } = first;
     const dot = { ...repo, repoUrl: "https://github.com/octo-org/.github" };
     const privateDot = { ...other, repoUrl: "https://github.com/octo-org/.github-private.git" };
     const attached = await db.transaction((tx) => insertProjectRemote(tx, dot));
-    const quarantined = await db.transaction((tx) =>
-      insertProjectRemote(tx, { ...privateDot, state: "quarantined" }),
-    );
-    await db.transaction((tx) => repairProjectRemote(tx, quarantined, privateDot));
+    const attachedPrivate = await db.transaction((tx) => insertProjectRemote(tx, privateDot));
     expect(attached.repoUrlKey).toBe("github.com/octo-org/.github");
-    expect(await readProjectRemote(db, quarantined)).toMatchObject({
+    expect(await readProjectRemote(db, attachedPrivate)).toMatchObject({
       state: "attached",
       repoUrlKey: "github.com/octo-org/.github-private",
     });
@@ -6632,7 +6630,11 @@ describePostgres("project remote storage", () => {
       checkedAt: new Date(),
     });
     expect(await readiness()).toEqual({ a: true, b: true });
-    expect(await recordRepositoryObservations(first.db, owner.accountId, [mismatch])).toBe(1);
+    expect(
+      await first.db.transaction((tx) =>
+        recordRepositoryObservationsInTransaction(tx, owner.accountId, [mismatch]),
+      ),
+    ).toBe(1);
     expect(await readiness()).toEqual({ a: true, b: false });
     const { remotes } = await repositorySetup(first.db, "member", {
       projectId: owner.projectId,

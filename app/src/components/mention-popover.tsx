@@ -14,12 +14,7 @@ import {
   milkdownPopoverPositioning,
   repositionMilkdownPopover,
 } from "@/lib/milkdown-floating";
-import {
-  mentionArmed,
-  mentionQueryRange,
-  mentionTextRange,
-  type MentionTrigger,
-} from "@/lib/milkdown-mention";
+import { mentionArmed, mentionQueryRange, type MentionTrigger } from "@/lib/milkdown-mention";
 import { insertForgeItemPill } from "@/lib/milkdown-forge-item-pill";
 import { insertRefPill } from "@/lib/milkdown-ref-pill";
 import { cn } from "@/lib/utils";
@@ -68,11 +63,6 @@ export class MentionBridge {
     this.onViewUpdate = handler;
     if (handler && this.latestView) handler(this.latestView);
   }
-}
-
-/** Extract the active @ or boundary-delimited # query before the caret. */
-export function extractMentionQuery(text: string, pos: number): string | null {
-  return mentionTextRange(text.slice(0, pos))?.query ?? null;
 }
 
 // ---------------------------------------------------------------------------

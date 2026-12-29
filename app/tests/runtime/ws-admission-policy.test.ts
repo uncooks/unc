@@ -1,10 +1,9 @@
-import { stampPeerSource } from "@/server/runtime/source-admission";
+import { normalizeIpAddress, stampPeerSource } from "@/server/runtime/source-admission";
 import { IncomingMessage } from "node:http";
 import { Socket } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_RUNTIME_WS_ADMISSION_LIMITS,
-  normalizeIpAddress,
   parseTrustedProxyCidrs,
   resolveRuntimeSource,
   RuntimeEarlyAckBudget,

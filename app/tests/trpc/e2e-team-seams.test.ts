@@ -13,7 +13,7 @@ import {
   workflows,
 } from "@/server/db/schema";
 import { e2eRouter } from "@/server/trpc/routers/e2e";
-import { verifyAgentLifecycleProjection } from "@/server/lifecycle/projector";
+import { verifyAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 
 import { latestRuntimeIdleSince } from "@/server/engine/quiescence-nudges";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";

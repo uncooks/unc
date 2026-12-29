@@ -75,7 +75,6 @@ import {
   formatConditionFailure,
   validateConditions,
   type Condition,
-  type ConditionOp,
 } from "@/server/integrations/routing/template-language/conditions";
 
 const env: TemplateEnvironment = {
@@ -103,7 +102,7 @@ function nested(depth: number): JsonValue {
   return result;
 }
 
-function match(path: string, op: ConditionOp, value: JsonValue, source = env): boolean {
+function match(path: string, op: Condition["op"], value: JsonValue, source = env): boolean {
   return evaluateConditions([{ path, op, value }], source).matched;
 }
 
@@ -620,7 +619,7 @@ describe("schema inference and publish validation", () => {
 });
 
 describe("conditions", () => {
-  it.each<[ConditionOp, JsonValue, boolean]>([
+  it.each<[Condition["op"], JsonValue, boolean]>([
     ["eq", "warning", true],
     ["eq", "error", false],
     ["neq", "error", true],
@@ -639,7 +638,7 @@ describe("conditions", () => {
     expect(match("payload.level", op, value)).toBe(expected);
   });
 
-  it.each<[ConditionOp, JsonValue]>([
+  it.each<[Condition["op"], JsonValue]>([
     ["eq", null],
     ["neq", "x"],
     ["contains", ""],
@@ -674,7 +673,7 @@ describe("conditions", () => {
     expect(formatConditionFailure(result.firstFailure)).toBe("payload.level = warning ≠ error");
   });
 
-  it.each<[ConditionOp, JsonValue]>([
+  it.each<[Condition["op"], JsonValue]>([
     ["eq", {}],
     ["neq", []],
     ["contains", { nested: true }],

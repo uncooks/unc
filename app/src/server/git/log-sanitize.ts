@@ -27,9 +27,7 @@
  * It also replaces credentials the runner prints (`token=…` on artifact
  * uploads, JWTs, GitHub/GitLab token strings) with `[redacted]`.
  *
- * `splitCiLog` additionally reads the provider's step structure before it is
- * stripped and returns the failed step on its own. `excerptCiLog` picks the
- * part of a log that goes into a notice.
+ * `excerptCiLog` picks the part of a log that goes into a notice.
  */
 
 const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
@@ -76,21 +74,12 @@ function redact(line: string): string {
   );
 }
 
-/** One raw log line: `source` keeps markers and ANSI, `text` is the cleaned line or null when it is dropped. */
-interface LogLine {
-  source: string;
-  text: string | null;
-}
-
-function readLogLines(raw: string): LogLine[] {
-  const out: LogLine[] = [];
+function readLogLines(raw: string): (string | null)[] {
+  const out: (string | null)[] = [];
   for (const rawLine of raw.split("\n")) {
     // CRLF line endings (common in GitLab traces and GitHub Actions logs) are
     // not a terminal overwrite.
     const noCrlf = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-    // Markers are read before the `\r` overwrite: GitLab writes
-    // `section_start:<ts>:<name>\r\x1b[0K<header>` on one line.
-    const source = noCrlf.replace(STREAM_TS_PREFIX_RE, "");
 
     // Carriage-return overwrite: keep only what follows the LAST `\r`.
     const lastCr = noCrlf.lastIndexOf("\r");
@@ -103,20 +92,20 @@ function readLogLines(raw: string): LogLine[] {
     line = line.replace(ANSI_CSI_RE, "").replace(ANSI_OSC_RE, "");
     line = line.replace(GITLAB_SECTION_RE, "");
     if (GH_ACTIONS_WORKFLOW_CMD_RE.test(line) || GH_ACTIONS_ACTION_MARKER_RE.test(line)) {
-      out.push({ source, text: null });
+      out.push(null);
       continue;
     }
     line = redact(line.replace(GH_ACTIONS_LINE_PREFIX_RE, "").trimEnd());
-    out.push({ source, text: line === "" && startedNonEmpty ? null : line });
+    out.push(line === "" && startedNonEmpty ? null : line);
   }
   return out;
 }
 
 /** Joins kept lines, collapsing blank runs and trimming leading/trailing blank lines. */
-function joinLogLines(lines: readonly LogLine[]): string {
+function joinLogLines(lines: readonly (string | null)[]): string {
   const collapsed: string[] = [];
   let lastBlank = false;
-  for (const { text } of lines) {
+  for (const text of lines) {
     if (text === null) continue;
     const isBlank = text === "";
     if (isBlank && lastBlank) continue;
@@ -138,156 +127,6 @@ export interface CiFailedStep {
   command: string | null;
   /** Sanitized log of the failed step (several steps when attribution is uncertain). */
   logText: string;
-}
-
-export interface SplitCiLog {
-  /** The whole sanitized log. */
-  logText: string;
-  /** The failed step, or null when the log has no recognizable step structure. */
-  failedStep: CiFailedStep | null;
-}
-
-const GITLAB_SCRIPT_SECTION_RE =
-  /^(?:\x1b\[0K)*section_(start|end):\d+:(step_script|build_script)\b/;
-// Runner sections that follow the script. One of them ends a script section
-// that never closed (a runner killed mid-script).
-const GITLAB_RUNNER_AFTER_SECTION_RE =
-  /^(?:\x1b\[0K)*section_start:\d+:(?:after_script|upload_artifacts_on_(?:success|failure)|archive_cache(?:_on_failure)?|cleanup_file_variables)\b/;
-// The runner echoes each script command in bold green; tools that print their
-// own `$ …` lines (pnpm does) are not colored this way.
-const GITLAB_COMMAND_ECHO_RE = /^(?:\x1b\[0K)*\x1b\[32;1m\$ /;
-const GH_STEP_HEADER_RE = /^##\[group\]Run (.*)$/;
-const GH_ERROR_PREFIX = "##[error]";
-const GH_EXIT_CODE_RE = /^##\[error\]Process completed with exit code \d+\.?$/;
-const GH_ENDGROUP_PREFIX = "##[endgroup]";
-const GH_SHELL_LINE_PREFIX = "shell: ";
-// Lines that end a step block: the runner preparing the next action, a
-// composite action boundary, or the job epilogue.
-const GH_STEP_END_RE = /^(?:Post job cleanup\.|Prepare all required actions)$/;
-
-function plain(source: string): string {
-  return source.replace(ANSI_CSI_RE, "").replace(ANSI_OSC_RE, "").trim();
-}
-
-function gitLabFailedStep(lines: readonly LogLine[]): CiFailedStep | null {
-  let start = -1;
-  let end = lines.length;
-  for (let i = 0; i < lines.length; i++) {
-    const source = lines[i]?.source ?? "";
-    if (start !== -1 && end === lines.length && GITLAB_RUNNER_AFTER_SECTION_RE.test(source)) {
-      end = i;
-      continue;
-    }
-    const match = GITLAB_SCRIPT_SECTION_RE.exec(source);
-    if (!match) continue;
-    if (match[1] === "start") {
-      start = i;
-      end = lines.length;
-    } else if (start !== -1) {
-      end = i;
-    }
-  }
-  if (start === -1) return null;
-  const commands: { index: number; text: string }[] = [];
-  for (let i = start + 1; i < end; i++) {
-    const source = lines[i]?.source ?? "";
-    if (GITLAB_COMMAND_ECHO_RE.test(source)) {
-      commands.push({ index: i, text: redact(plain(source)).replace(/^\$ /, "") });
-    }
-  }
-  const failing = commands.at(-1);
-  if (!failing) {
-    return { command: null, logText: joinLogLines(lines.slice(start + 1, end)) };
-  }
-  // A script's earlier `cd` sets the directory the failing command ran in.
-  const cds = commands
-    .slice(0, -1)
-    .filter((c) => /^cd(?:\s|$)/.test(c.text))
-    .map((c) => c.text);
-  return {
-    command: [...cds, failing.text].join(" && "),
-    logText: joinLogLines(lines.slice(failing.index, end)),
-  };
-}
-
-interface GitHubStep {
-  title: string;
-  /** `run:` script lines, or null for an action step. */
-  script: string[] | null;
-  lines: LogLine[];
-  failed: boolean;
-}
-
-function gitHubFailedStep(lines: readonly LogLine[]): CiFailedStep | null {
-  const steps: GitHubStep[] = [];
-  let current: GitHubStep | null = null;
-  for (const line of lines) {
-    const header = GH_STEP_HEADER_RE.exec(line.source);
-    if (header) {
-      current = { title: redact(plain(header[1] ?? "")), script: null, lines: [], failed: false };
-      steps.push(current);
-      continue;
-    }
-    if (!current) continue;
-    if (
-      GH_ACTIONS_ACTION_MARKER_RE.test(line.source) ||
-      (line.text !== null && GH_STEP_END_RE.test(line.text))
-    ) {
-      current = null;
-      continue;
-    }
-    if (line.source.startsWith(GH_ERROR_PREFIX)) current.failed = true;
-    // The runner's own exit-code line says nothing the notice doesn't.
-    if (!GH_EXIT_CODE_RE.test(line.source)) current.lines.push(line);
-  }
-  const failed = steps.filter((step) => step.failed);
-  if (failed.length === 0) return null;
-  for (const step of failed) step.script = gitHubStepScript(step);
-  const only = failed.length === 1 ? failed[0] : undefined;
-  if (only) {
-    return {
-      command: only.script ? only.script.join("\n") : null,
-      logText: joinLogLines(only.lines),
-    };
-  }
-  // A continue-on-error step and the step that failed the job both carry an
-  // error, and the log alone can't tell them apart: keep every one.
-  return {
-    command: null,
-    logText: failed.map((step) => `▶ ${step.title}\n${joinLogLines(step.lines)}`).join("\n\n"),
-  };
-}
-
-/**
- * The script a `run:` step's group echoes: every line up to `shell:`. An
- * action step's group lists `with:` inputs and has no `shell:` line.
- */
-function gitHubStepScript(step: GitHubStep): string[] | null {
-  const script: string[] = [];
-  for (const line of step.lines) {
-    if (line.source.startsWith(GH_ENDGROUP_PREFIX)) return null;
-    const text = line.text ?? "";
-    if (text.startsWith(GH_SHELL_LINE_PREFIX)) return script.length > 0 ? script : null;
-    script.push(text);
-  }
-  return null;
-}
-
-/**
- * The whole sanitized log plus the failed step. GitLab: from the runner's echo
- * of the last command in the `step_script` section to that section's end.
- * GitHub: every `Run …` step block that holds an `##[error]` line. Runner
- * prologue and epilogue sit outside both.
- */
-export function splitCiLog(raw: string): SplitCiLog {
-  if (raw === "") return { logText: "", failedStep: null };
-  const lines = readLogLines(raw);
-  const logText = joinLogLines(lines);
-  const failedStep = gitLabFailedStep(lines) ?? gitHubFailedStep(lines);
-  return {
-    logText,
-    failedStep: failedStep && failedStep.logText !== "" ? failedStep : null,
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -382,18 +221,6 @@ export function stripArtifactHints(lines: readonly string[]): string[] {
     out.push(line);
   }
   return out;
-}
-
-/**
- * A failed test's message from a CI test report: sanitized like a log, with
- * artifact hints dropped. Over `maxChars` it keeps its head (the assertion of
- * a JS runner) and its tail (the raised error closing a traceback).
- */
-export function sanitizeTestMessage(text: string, maxChars: number): string {
-  const cleaned = stripArtifactHints(sanitizeCiLogText(text).split("\n")).join("\n").trim();
-  if (cleaned.length <= maxChars) return cleaned;
-  const half = Math.floor((maxChars - 3) / 2);
-  return `${cleaned.slice(0, half)}\n…\n${cleaned.slice(cleaned.length - half)}`;
 }
 
 // --- Signal ---------------------------------------------------------------

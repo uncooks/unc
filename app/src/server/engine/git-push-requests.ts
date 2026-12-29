@@ -3050,20 +3050,6 @@ export async function settleGitPush(
   return result;
 }
 
-/** Fail every active row past its deadline. Returns the owner effects woken. */
-export async function sweepGitPushDeadlines(
-  db: AppDb,
-  options: { now?: Date } = {},
-): Promise<string[]> {
-  const overdue = await claimGitPushDeadlines(db, { limit: 200, now: options.now });
-  const woken: string[] = [];
-  for (const claim of overdue) {
-    const result = await settleClaimedGitPushDeadline(db, claim);
-    if (result.ownerEffectId) woken.push(result.ownerEffectId);
-  }
-  return woken;
-}
-
 export interface ClaimedGitPushDeadline {
   row: typeof gitPushRequests.$inferSelect;
   now?: Date;

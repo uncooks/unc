@@ -184,7 +184,6 @@ import {
   settleExactRuntimeSpawnEffectFromEvidence,
 } from "@/server/task-state/effects/runtime-spawn-settlement";
 export {
-  agentSpawnRepairTarget,
   isAgentSpawnRepairKey,
   parseAgentSpawnRepairKey,
   parseAgentSpawnRepairTarget,

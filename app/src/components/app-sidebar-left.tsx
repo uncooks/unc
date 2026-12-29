@@ -204,25 +204,6 @@ function useTaskHref(): (projectId: string, taskNumber: number) => string {
   );
 }
 
-// ---------------------------------------------------------------------------
-// Task row
-// ---------------------------------------------------------------------------
-
-// `TaskItem` and `StatusDot` live in shared modules
-// (`@/lib/task-status` + `@/components/status-dot`) so the home dashboard and
-// the sidebar agree on status/attention semantics. Re-exported here for
-// existing consumers/tests that import them from this module.
-export type { TaskItem };
-export { groupProjectsByOrg, sortOrgGroups, type ProjectRow } from "@/lib/sidebar-projects";
-export {
-  filterTasksByParticipant,
-  followUpParentId,
-  isAutoUpNext,
-  splitTaskPane,
-  tasksPaneMembers,
-  type TaskPaneGroups,
-} from "@/lib/sidebar-task-view";
-
 /**
  * The task to open after archiving the open task `taskId`, or `null` when no
  * task is left and the project's manager view is next.

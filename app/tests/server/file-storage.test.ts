@@ -17,11 +17,11 @@ import { tmpdir } from "node:os";
 import { Readable } from "node:stream";
 import { createServer } from "node:http";
 import { Socket } from "node:net";
-import { and, eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LocalFileStorage } from "@/server/storage/local";
 import { S3_BODY_IDLE_TIMEOUT_MS, S3FileStorage } from "@/server/storage/s3";
-import { MemoryFileStorage } from "@/server/storage/testing";
+import { MemoryFileStorage } from "../helpers/memory-file-storage";
 import { getFileStorage, setFileStorageForTests } from "@/server/storage";
 import {
   abandonBlob,
@@ -29,20 +29,20 @@ import {
   lockPendingBlob,
   publishBlob,
   recordBlobWrite,
-  refreshStagingBlob,
   releaseBlob,
   reserveBlob,
+  type FileBlob,
 } from "@/server/storage/blobs";
 import { contentDisposition } from "@/server/storage/content-disposition";
 import { PRIVATE_CACHE_CONTROL, WRITE_TIMEOUT_MS } from "@/server/storage/file-storage";
 import {
-  claimBlobDeletes,
   deleteClaimedBlob,
+  runStorageMaintenance,
   seedStorageMaintenance,
+  STORAGE_DELETE_LIMIT,
   STORAGE_MAINTENANCE_ID,
   STORAGE_REFERENCE_RECHECK_MS,
   STORAGE_TRANSITION_LIMIT,
-  transitionStorageBlobs,
 } from "@/server/storage/maintenance";
 import { finalizePendingUpload } from "@/server/storage/pending-upload";
 import {
@@ -552,7 +552,7 @@ describe("durable blob lifecycle", () => {
       await destroyTestDatabase(pglite);
     }
   });
-  it("expires pending objects, refreshes staging, keeps referenced blobs and retries partial deletes", async () => {
+  it("expires pending objects, keeps live staged and referenced blobs, and retries partial deletes", async () => {
     const { db, pglite } = await createTestDatabase();
     const storage = new MemoryFileStorage();
     setFileStorageForTests("local", storage);
@@ -571,10 +571,7 @@ describe("durable blob lifecycle", () => {
         key: "slack-staging/one",
         dedupeKey: "checkpoint",
       });
-      expect((await refreshStagingBlob(db, "checkpoint")).status).toBe("pending");
       await db.transaction((tx) => publishBlob(tx, staging.id, metadata));
-      expect((await refreshStagingBlob(db, "checkpoint", 5)).status).toBe("mismatch");
-      expect((await refreshStagingBlob(db, "checkpoint", 4)).status).toBe("refreshed");
       const kept = await reserveBlob(db, { backend: "local", kind: "upload", key: "uploads/kept" });
       await db.transaction(async (tx) => {
         await lockPendingBlob(tx, kept.id);
@@ -593,38 +590,49 @@ describe("durable blob lifecycle", () => {
       });
       await db.update(fileBlobs).set({ createdAt: old }).where(eq(fileBlobs.id, kept.id));
       const claim = await claimMaintenance(db);
-      expect((await transitionStorageBlobs(db, claim)).pending).toBe(1);
-      const candidates = await claimBlobDeletes(db, claim);
-      expect(candidates.map((blob) => blob.id)).toContain(pending.id);
-      expect((await db.select().from(fileBlobs).where(eq(fileBlobs.id, kept.id)))[0]?.state).toBe(
-        "live",
-      );
-      const target = candidates[0];
-      if (!target) throw new Error("missing deletion candidate");
-      vi.spyOn(storage, "delete").mockRejectedValueOnce(new Error("private signed URL secret"));
-      expect(await deleteClaimedBlob(db, target)).toBe(false);
-      const failed = (await db.select().from(fileBlobs).where(eq(fileBlobs.id, target.id)))[0];
+      const realDelete = storage.delete.bind(storage);
+      let stale: FileBlob | undefined;
+      const remove = vi.spyOn(storage, "delete").mockImplementationOnce(async () => {
+        [stale] = await db.select().from(fileBlobs).where(eq(fileBlobs.id, pending.id));
+        throw new Error("private signed URL secret");
+      });
+      await runStorageMaintenance(db, claim);
+      expect(remove).toHaveBeenCalledExactlyOnceWith(pending.objectKey);
+      expect(stale?.state).toBe("deleting");
+      expect(stale?.leaseToken).toBeTruthy();
+      const [failed] = await db.select().from(fileBlobs).where(eq(fileBlobs.id, pending.id));
       expect(failed?.attempts).toBe(1);
       expect(failed?.lastError).toBe("Error");
+      for (const id of [kept.id, staging.id]) {
+        const [live] = await db.select().from(fileBlobs).where(eq(fileBlobs.id, id));
+        expect(live?.state).toBe("live");
+      }
       await db
         .update(fileBlobs)
         .set({ nextAttemptAt: new Date(0) })
-        .where(eq(fileBlobs.id, target.id));
-      const [retry] = await claimBlobDeletes(db, claim);
-      if (!retry) throw new Error("missing retry");
-      expect(await deleteClaimedBlob(db, target)).toBe(false);
-      expect(await deleteClaimedBlob(db, retry)).toBe(true);
+        .where(eq(fileBlobs.id, pending.id));
+      const original = stale;
+      if (!original) throw new Error("missing original deletion lease");
+      remove.mockImplementationOnce(async (objectKey) => {
+        const [retry] = await db.select().from(fileBlobs).where(eq(fileBlobs.id, pending.id));
+        expect(retry?.leaseToken).toBeTruthy();
+        expect(retry?.leaseToken).not.toBe(original.leaseToken);
+        expect(await deleteClaimedBlob(db, original)).toBe(false);
+        await realDelete(objectKey);
+      });
+      await runStorageMaintenance(db, claim);
+      expect(remove).toHaveBeenCalledTimes(2);
+      expect(await db.select().from(fileBlobs).where(eq(fileBlobs.id, pending.id))).toEqual([]);
       expect(storage.objects.has(pending.objectKey)).toBe(false);
       await db.delete(sessionExports).where(eq(sessionExports.id, "fixture"));
       await db
         .update(fileBlobs)
         .set({ referenceCheckedAt: new Date(Date.now() - STORAGE_REFERENCE_RECHECK_MS) })
         .where(eq(fileBlobs.id, kept.id));
-      await transitionStorageBlobs(db, claim);
-      expect((await db.select().from(fileBlobs).where(eq(fileBlobs.id, kept.id)))[0]?.state).toBe(
-        "deleting",
-      );
-      await expect(transitionStorageBlobs(db, { token: "wrong" })).rejects.toThrow("lease lost");
+      await runStorageMaintenance(db, claim);
+      expect(await db.select().from(fileBlobs).where(eq(fileBlobs.id, kept.id))).toEqual([]);
+      expect(storage.deletes).toContain(kept.objectKey);
+      await expect(runStorageMaintenance(db, { token: "wrong" })).rejects.toThrow("lease lost");
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -645,6 +653,8 @@ describe("durable blob lifecycle", () => {
   });
   it("registers a seeded singleton due-work job and bounds reference scanning", async () => {
     const { db, pglite } = await createTestDatabase();
+    const storage = new MemoryFileStorage();
+    setFileStorageForTests("local", storage);
     try {
       const job = createStorageMaintenanceJob(db);
       const claimed = await job.claim(db, { limit: 1 });
@@ -666,13 +676,12 @@ describe("durable blob lifecycle", () => {
           createdAt: old,
         })),
       );
-      await transitionStorageBlobs(db, await claimMaintenance(db));
-      expect(
-        await db
-          .select()
-          .from(fileBlobs)
-          .where(and(eq(fileBlobs.state, "deleting"), sql`true`)),
-      ).toHaveLength(STORAGE_TRANSITION_LIMIT);
+      await runStorageMaintenance(db, await claimMaintenance(db));
+      expect(storage.deletes).toHaveLength(STORAGE_DELETE_LIMIT);
+      expect(await db.select().from(fileBlobs).where(eq(fileBlobs.state, "deleting"))).toHaveLength(
+        STORAGE_TRANSITION_LIMIT - STORAGE_DELETE_LIMIT,
+      );
+      expect(await db.select().from(fileBlobs).where(eq(fileBlobs.state, "live"))).toHaveLength(1);
     } finally {
       await destroyTestDatabase(pglite);
     }

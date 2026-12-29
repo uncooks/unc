@@ -1669,24 +1669,6 @@ export async function dispatchDormantWakeRepair(
   }
 }
 
-export async function wakeConversationalTask(
-  db: AppDb,
-  taskId: string,
-  now: Date,
-): Promise<boolean> {
-  const execute = (tx: Tx) => wakeConversationalTaskInTransaction(tx, taskId, now);
-  let result: ConversationalWakeResult | undefined;
-  try {
-    result = await db.transaction(execute);
-  } catch (error) {
-    if (error instanceof LifecycleDuplicateError) return false;
-    throw error;
-  }
-  if (!result.resumed) return false;
-  await publishDormantWakeMutation(db, taskId);
-  return true;
-}
-
 /** `pending` is the full row, already locked by the caller in this transaction. */
 async function pendingChildWakeInputIsCurrent(
   tx: Tx,

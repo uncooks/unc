@@ -17,7 +17,8 @@ import {
 import { ProviderDispatchLeaseExpired } from "@/server/db/provider-dispatch-contract";
 import type { AppDb } from "@/server/db/client";
 import { GitProviderError, GitProviderRateLimitedError } from "@/server/git/errors";
-import type { CreatePullRequestResult, PullRequestStatus } from "@/server/git/provider-types";
+import type { PullRequestStatus } from "@/server/git/provider-types";
+import type { CreatePullRequestResult } from "@/server/git/schemas";
 import { RuntimeRequiredError } from "@/server/git/runtime-required";
 import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
 import {

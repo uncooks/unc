@@ -1,7 +1,7 @@
 import { attachFixtureRepository, seedTaskOwners } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createHash } from "node:crypto";
-import type { ProjectWebhookSnapshot } from "@/server/git/webhook-ingest";
+import type { ProjectWebhookSnapshot } from "../helpers/forge-routing";
 import type { RawData } from "ws";
 import { seedProjectGitToken, seedAccount } from "../helpers/secrets";
 import { signalEnvelope, TEST_CONNECTION_ID } from "../helpers/runtime-signal";

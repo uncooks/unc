@@ -5,8 +5,6 @@ import {
   readCanvasBlocks,
   renderCanvasDocument,
   sanitizeCanvasMarkdown,
-  canvasMirrorPostIdempotencyKey,
-  canvasMirrorRefreshDue,
 } from "@/server/integrations/slack/canvas-mirror";
 import {
   parseCanvasObservation,
@@ -693,49 +691,6 @@ describe("canvas mirror unit", () => {
       .join("\n\n");
 
   describe("Slack canvas mirror representation", () => {
-    it("scopes every canvas disclosure key to its generation and ref", () => {
-      const reasons = [
-        "canvas",
-        "capability",
-        "missing_scope",
-        "overflow",
-        "ambiguous",
-        "quarantined",
-      ] as const;
-      expect(
-        reasons.map((reason) =>
-          canvasMirrorPostIdempotencyKey({
-            documentId: "doc-id",
-            generation: 7,
-            refId: "ref-id",
-            reason,
-          }),
-        ),
-      ).toEqual([
-        "canvas-mirror:doc-id:7:ref-id:link",
-        "canvas-mirror:doc-id:7:ref-id:capability:notice",
-        "canvas-mirror:doc-id:7:ref-id:missing_scope:notice",
-        "canvas-mirror:doc-id:7:ref-id:overflow:notice",
-        "canvas-mirror:doc-id:7:ref-id:ambiguous:notice",
-        "canvas-mirror:doc-id:7:ref-id:quarantined:notice",
-      ]);
-      expect(
-        canvasMirrorPostIdempotencyKey({
-          documentId: "doc-id",
-          generation: 8,
-          refId: "ref-id",
-          reason: "overflow",
-        }),
-      ).not.toBe(
-        canvasMirrorPostIdempotencyKey({
-          documentId: "doc-id",
-          generation: 7,
-          refId: "ref-id",
-          reason: "overflow",
-        }),
-      );
-    });
-
     it("projects a document as bare prose, naming it nowhere in the canvas", () => {
       const rendered = renderCanvasDocument("# A # heading\n\n- list-looking\n\n## nested-looking");
       expect(rendered).toContain("- list-looking");
@@ -885,47 +840,6 @@ describe("canvas mirror unit", () => {
           lookupIds: ["S1"],
         }),
       ).toThrow(expect.objectContaining({ code: "html_tag_too_large" }));
-    });
-
-    it("settles after debounce, reaches max-wait, and honors a continuation deadline", () => {
-      const now = Date.parse("2026-08-09T12:00:10.000Z");
-      expect(
-        canvasMirrorRefreshDue(
-          {
-            dirtySince: "2026-08-09T12:00:09.000Z",
-            writtenAt: "2026-08-09T12:00:09.000Z",
-            targetVersion: 1,
-          },
-          now,
-          2_000,
-          10_000,
-        ),
-      ).toBe(false);
-      expect(
-        canvasMirrorRefreshDue(
-          {
-            dirtySince: "2026-08-09T12:00:00.000Z",
-            writtenAt: "2026-08-09T12:00:09.500Z",
-            targetVersion: 2,
-          },
-          now,
-          2_000,
-          10_000,
-        ),
-      ).toBe(true);
-      expect(
-        canvasMirrorRefreshDue(
-          {
-            dirtySince: "2026-08-09T12:00:00.000Z",
-            writtenAt: "2026-08-09T12:00:00.000Z",
-            targetVersion: 2,
-            nextAttemptAt: "2026-08-09T12:01:00.000Z",
-          },
-          now,
-          2_000,
-          10_000,
-        ),
-      ).toBe(false);
     });
 
     it("reads a 2,000-block document in one bounded HTML pass", () => {

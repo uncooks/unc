@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { TASK_EFFECT_KIND_STATE_STATISTICS_SQL } from "@/server/db/task-effect-statistics";
+import { TASK_EFFECT_KIND_STATE_STATISTICS_SQL } from "../helpers/db-bootstrap-sql";
 import { MAX_RUNTIME_AGENTS } from "@/lib/runtime-limits";
 import {
   agents,

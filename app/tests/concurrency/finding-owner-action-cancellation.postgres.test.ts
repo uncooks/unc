@@ -12,7 +12,7 @@ import {
 import { reportFinding } from "@/server/engine/findings";
 import { requestValidation } from "@/server/engine/validation";
 import { formatValidationFindingRef } from "@/lib/unc-ref";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import {

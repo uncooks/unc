@@ -1,4 +1,4 @@
-import { LOOP_SEED_INVALIDATION_SQL } from "@/server/db/loop-seed-invalidation";
+import { TEXT_SEARCH_BOOTSTRAP_SQL, LOOP_SEED_INVALIDATION_SQL } from "../helpers/db-bootstrap-sql";
 /* oxlint-disable unc/no-unrestored-test-ddl -- the migration mirror test owns and closes dedicated PGlites */
 import fs from "node:fs";
 import path from "node:path";
@@ -8,7 +8,6 @@ import { sql, type SQL } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { HL_START, HL_STOP } from "@/lib/search-highlight";
 import {
-  TEXT_SEARCH_BOOTSTRAP_SQL,
   buildSearchTsQueries,
   headlineSql,
   parseWebsearch,

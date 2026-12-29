@@ -1,11 +1,9 @@
 import { describe, expect, it, beforeEach } from "vitest";
 import {
-  formatAgentWire,
   formatProjectWire,
   formatUserWire,
   nextFreeRoleWire,
   parseAgentWire,
-  parseProjectWire,
   parseUserWire,
   roleAgentWireName,
   roleSlug,
@@ -16,24 +14,15 @@ import { scaffoldTask } from "../helpers/fixtures";
 
 describe("wire", () => {
   describe("wire ids", () => {
-    it("round-trips project slug", () => {
+    it("formats a project slug", () => {
       const w = formatProjectWire("my-app");
       expect(w).toBe("project_my-app");
-      expect(parseProjectWire(w)).toBe("my-app");
     });
 
-    it("round-trips agent wire name (identity)", () => {
-      const w = formatAgentWire("coordinator");
-      expect(w).toBe("coordinator");
-      expect(parseAgentWire(w)).toBe("coordinator");
-
-      const w2 = formatAgentWire("ts");
-      expect(w2).toBe("ts");
-      expect(parseAgentWire(w2)).toBe("ts");
-
-      const w3 = formatAgentWire("test_2");
-      expect(w3).toBe("test_2");
-      expect(parseAgentWire(w3)).toBe("test_2");
+    it("parses valid agent wire names", () => {
+      for (const wire of ["coordinator", "ts", "test_2"]) {
+        expect(parseAgentWire(wire)).toBe(wire);
+      }
     });
 
     it("round-trips user handle", () => {
@@ -56,10 +45,6 @@ describe("wire", () => {
       expect(parseAgentWire("ts_worker")).toBe("ts_worker"); // underscores OK
       expect(parseAgentWire("test_2")).toBe("test_2"); // digits after underscore OK
       expect(parseAgentWire("code_review")).toBe("code_review"); // multi-word underscore
-    });
-
-    it("rejects invalid wire", () => {
-      expect(parseProjectWire("task_1")).toBeNull();
     });
   });
 });

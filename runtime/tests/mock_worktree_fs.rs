@@ -1,3 +1,5 @@
+#[path = "support/legacy_repo.rs"]
+mod legacy_repo;
 #[path = "support/repo_owner.rs"]
 mod repo_owner;
 
@@ -517,6 +519,13 @@ async fn spawn_detached_manager(
     }
 }
 
+fn local_branch_exists(bare: &std::path::Path, branch: &str) -> bool {
+    git2::Repository::open_bare(bare)
+        .unwrap()
+        .find_reference(&format!("refs/heads/{branch}"))
+        .is_ok()
+}
+
 fn git_output(dir: &std::path::Path, args: &[&str]) -> String {
     let output = StdCommand::new("git")
         .arg("-C")
@@ -753,7 +762,7 @@ async fn preserve_existing_branch_resumes_origin_only_custom_base_with_and_witho
         )
         .await;
         let path = checkout_path(&outcome);
-        assert!(!unc_runtime::worktree::branch_ref_exists(&bare, "release"));
+        assert!(!local_branch_exists(&bare, "release"));
         let base = git_output(&bare, &["rev-parse", "origin/release"]);
         fs::write(path.join("local-work.txt"), "committed goalie work").unwrap();
         git_output(&path, &["add", "local-work.txt"]);
@@ -784,7 +793,7 @@ async fn preserve_existing_branch_resumes_origin_only_custom_base_with_and_witho
             "dirty tracked work"
         );
         assert!(path.join("untracked.txt").exists());
-        assert!(!unc_runtime::worktree::branch_ref_exists(&bare, "release"));
+        assert!(!local_branch_exists(&bare, "release"));
         stop_agent(&engine, &mut signals, &id).await;
 
         // A removed checkout must reattach the existing branch at its own commit.
@@ -822,7 +831,7 @@ async fn preserve_existing_branch_resumes_origin_only_custom_base_with_and_witho
             fs::read_to_string(path.join("keep.txt")).unwrap(),
             "keep on refusal"
         );
-        assert!(!unc_runtime::worktree::branch_ref_exists(&bare, branch));
+        assert!(!local_branch_exists(&bare, branch));
 
         // A child requires its local parent even if its destination already exists.
         let child = AgentId::new("goal-child");
@@ -885,7 +894,7 @@ async fn branch_spawns_record_their_parent_as_upstream() {
         &path,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     ));
-    assert!(unc_runtime::worktree::branch_ref_exists(&bare, "release"));
+    assert!(local_branch_exists(&bare, "release"));
     let child = AgentId::new("upstream-child");
     let path = checkout_path(
         &spawn_outcome(
@@ -1653,8 +1662,8 @@ async fn v35_first_use_resumes_the_exact_park_before_allocation() {
         let base = git_head(&origin);
         let id = AgentId::new("4705");
         let token = uuid::Uuid::new_v4();
-        let bare = repo::ensure_bare_clone(&repos, url, "", None).unwrap();
-        let cwd = repo::worktree_dir_for(&repos, url, &id.0);
+        let bare = legacy_repo::seed_bare(&repos, &origin);
+        let cwd = legacy_repo::checkout_path(&repos, url, &id.0);
         fs::create_dir_all(cwd.parent().unwrap()).unwrap();
         git_output(
             &bare,
@@ -1735,8 +1744,14 @@ async fn v35_first_use_resumes_the_exact_park_before_allocation() {
         let outcome = spawn_outcome(&engine, &mut signals, command).await;
         let stores = RepoStore::open(PinnedRoot::admit(&repos, false).unwrap()).unwrap();
         if missing {
-            assert!(!repo::bare_clone_dir_for(&active, url).exists());
-            assert!(!repo::worktree_dir_for(&active, url, &id.0).exists());
+            assert!(!legacy_repo::bare_path(&active, url).exists());
+            assert!(!legacy_repo::checkout_path(&active, url, &id.0).exists());
+            let empty_store = RepoStore::open(PinnedRoot::admit(&active, false).unwrap()).unwrap();
+            let layout = empty_store
+                .provisional(&RepoBinding::local(&origin).unwrap())
+                .unwrap();
+            assert!(!layout.bare_path().exists());
+            assert!(!layout.worktree_path(&id.0).unwrap().exists());
         }
         if matches!(case, "clean" | "ordinary" | "plan" | "review" | "unknown") {
             assert_eq!(checkout_path(&outcome), cwd, "{case}");
@@ -1840,8 +1855,8 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
     let runtime_id = "01TEST00000000000000000000";
     let branch = "task/shared-name";
 
-    let legacy_bare = repo::ensure_bare_clone(&repos, url_a, "", None).unwrap();
-    let legacy_cwd = repo::worktree_dir_for(&repos, url_a, &source.0);
+    let legacy_bare = legacy_repo::seed_bare(&repos, &origin_a);
+    let legacy_cwd = legacy_repo::checkout_path(&repos, url_a, &source.0);
     fs::create_dir_all(legacy_cwd.parent().unwrap()).unwrap();
     git_output(
         &legacy_bare,
@@ -2334,7 +2349,7 @@ fn hand_made_worktrees() -> HandMade {
     let url = origin.path().to_str().unwrap().to_owned();
     let repos = v35_tempdir();
     let outside = tempfile::tempdir().unwrap();
-    let bare = repo::ensure_bare_clone(repos.path(), &url, "", None).unwrap();
+    let bare = legacy_repo::seed_bare(repos.path(), origin.path());
     let scratch = repos.path().join("agents/99/scratch/by-hand");
     fs::create_dir_all(scratch.parent().unwrap()).unwrap();
     for (branch, path) in [
@@ -2363,7 +2378,6 @@ fn hand_made_worktrees() -> HandMade {
 
 #[tokio::test]
 async fn hand_made_worktrees_do_not_block_a_task_start() {
-    use unc_runtime::repo;
     let f = hand_made_worktrees();
     let engine = durable_engine(f.repos.path()).await;
     let mut signals = engine.subscribe_signals();
@@ -2381,7 +2395,7 @@ async fn hand_made_worktrees_do_not_block_a_task_start() {
     for (id, branch) in [("41", "task/new"), ("42", "hand/scratch")] {
         let command = start(&AgentId::new(id), branch);
         let path = checkout_path(&spawn_outcome(&engine, &mut signals, command).await);
-        assert_eq!(path, repo::worktree_dir_for(f.repos.path(), &f.url, id));
+        assert_eq!(path, legacy_repo::checkout_path(f.repos.path(), &f.url, id));
         assert_eq!(git_output(&path, &["branch", "--show-current"]), branch);
         assert_eq!(git_head(&f.scratch), head);
         assert_eq!(
@@ -2399,15 +2413,15 @@ async fn hand_made_worktrees_do_not_block_a_task_start() {
     else {
         panic!("a branch in use must not be taken over");
     };
-    let holder = repo::worktree_dir_for(f.repos.path(), &f.url, "42");
+    let holder = legacy_repo::checkout_path(f.repos.path(), &f.url, "42");
     assert!(error.contains(holder.to_str().unwrap()), "{error}");
-    assert!(!repo::worktree_dir_for(f.repos.path(), &f.url, "43").exists());
+    assert!(!legacy_repo::checkout_path(f.repos.path(), &f.url, "43").exists());
     engine.stop_all_agents().await;
 }
 
 #[tokio::test]
 async fn v35_joint_first_use_resumes_each_assigned_branch() {
-    use unc_runtime::repo::{self, RepoBinding, RepoStore};
+    use unc_runtime::repo::{RepoBinding, RepoStore};
     use unc_runtime::safe_remove::PinnedRoot;
     use unc_runtime::types::{LegacyPark, LocalBranch};
     let runtime = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
@@ -2426,14 +2440,14 @@ async fn v35_joint_first_use_resumes_each_assigned_branch() {
         init_repo(&origin);
         git_output(&origin, &["checkout", "-qb", "release"]);
         let url = origin.to_str().unwrap();
-        let bare = repo::ensure_bare_clone(&repos, url, "", None).unwrap();
+        let bare = legacy_repo::seed_bare(&repos, &origin);
         let base = git_head(&origin);
         let ids = [AgentId::new("5711"), AgentId::new("5712")];
         let keys = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
         let branches = ["task/a", "task/b"];
         let paths = ids
             .each_ref()
-            .map(|id| repo::worktree_dir_for(&repos, url, &id.0));
+            .map(|id| legacy_repo::checkout_path(&repos, url, &id.0));
         fs::create_dir_all(paths[0].parent().unwrap()).unwrap();
         for (i, cwd) in paths.iter().enumerate() {
             git_output(

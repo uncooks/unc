@@ -193,6 +193,3 @@ export function createSlackDestinationLister(
     return destinations;
   };
 }
-
-/** @public Slack routing tests consume this function through a spread of dynamic module imports. */
-export const listSlackDestinations = createSlackDestinationLister();

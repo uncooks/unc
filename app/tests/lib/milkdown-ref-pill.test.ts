@@ -29,7 +29,6 @@ import {
   foreignRefPillDecorations,
   inertFilePillDecorations,
   inertRefPillDOM,
-  REF_PILL,
   refPillPlugins,
   refPillSpec,
   refPillsTransaction,
@@ -39,6 +38,7 @@ import {
   setFileLinksInert,
   uploadRefs,
 } from "@/lib/milkdown-ref-pill";
+import { REF_PILL } from "@/lib/ref-pill-node";
 import { headlessMilkdown, type HeadlessMilkdown } from "../helpers/milkdown-headless";
 import {
   addUploadPlaceholders,

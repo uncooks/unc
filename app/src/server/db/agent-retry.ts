@@ -94,34 +94,8 @@ export function isErroredWithoutEnabledRetrySql(
     OR (${state} IN ('errored', 'unknown') AND ${hasQuotaMarkerSql(alias)} AND NOT ${autoResumeOnQuota}))`;
 }
 
-export function isErroredWithoutEnabledRetry(
-  row: Pick<typeof agents.$inferSelect, "state" | "retryNotBefore" | "retryReason">,
-  autoResumeOnQuota: boolean,
-): boolean {
-  return (
-    (row.state === "errored" && row.retryNotBefore === null) ||
-    ((row.state === "errored" || row.state === "unknown") &&
-      hasQuotaMarker(row) &&
-      !autoResumeOnQuota)
-  );
-}
-
 /** Column alias for the `agents` table when it is queried unaliased. */
 export const AGENTS_SQL_ALIAS = "agents";
-
-/**
- * TypeScript twin of {@link isQuotaBlockingNowSql}, for the one reader that
- * evaluates the predicate over an already-fetched row rather than in SQL: the
- * `quotaBlocked` owner fact in `task-state/owners.ts`, which feeds
- * `mode: quota_paused`. Same three clauses, same legacy NULL arm.
- */
-export function isQuotaBlockingNow(
-  row: Pick<typeof agents.$inferSelect, "retryNotBefore" | "retryReason">,
-  nowMs: number,
-): boolean {
-  if (row.retryNotBefore === null || row.retryNotBefore.getTime() <= nowMs) return false;
-  return row.retryReason === "quota_exceeded" || row.retryReason === null;
-}
 
 /**
  * What the two retry columns become when the agent's PROCESS is lost.

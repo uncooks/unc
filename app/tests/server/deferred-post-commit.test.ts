@@ -29,10 +29,10 @@ import {
   executeFinalCardCursorStatement,
   registerTaskCardUpsert,
   registerTaskCardDelete,
-  registerCardFloor,
   bindCardCursor,
   type CursorRef,
 } from "@/server/task-state/card-cursor";
+import { registerCardFloor } from "@/server/task-state/card-cursor-intents";
 import { withDbRetry } from "@/server/db/retry";
 import { replicaPublicationRecoveries } from "@/server/db/schema";
 import { browserPublications, installBrowserPublications } from "@/server/replica/browser";

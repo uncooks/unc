@@ -1,3 +1,5 @@
+import { runResultCardProjectionRefreshBatch } from "../helpers/result-card-projection-refresh";
+import { clearProjectCanvasDeletionFence } from "../helpers/slack-canvas-fixtures";
 import { asDocumentTaskAttachment } from "@/server/db/task-attachment-rows";
 import {
   foldExpiringCanvasGrantReceipts,
@@ -70,7 +72,6 @@ import {
 import {
   createCanvasHostResolution,
   resolveCanvasBindingHosts,
-  markCanvasBindingDirty,
   readCanvasMirror,
   readCanvasMirrors,
   resolveCanvasBindingHost,
@@ -89,15 +90,11 @@ import { markBindingWork } from "@/server/integrations/provider-binding-detach";
 import { decodeSlackEntities } from "@/server/integrations/slack/blocks";
 import {
   mcpCreateDocument as createDocument,
-  mcpDeleteDocument as deleteDocument,
-  mcpGetExactDocumentRevision as getExactDocumentRevision,
-  mcpGetDocument as getDocument,
-  mcpPatchDocument,
+  deleteDocumentAsHuman,
+  getExactDocumentRevision,
   resolveMcpDocumentRead,
   mcpUpdateDocument as updateDocument,
-  attachDocumentAsHuman,
   createDocumentAsHuman,
-  detachDocumentAsHuman,
   promoteDocumentAsHuman,
   providerActorFromSession,
   saveDocumentAsHuman,
@@ -105,6 +102,7 @@ import {
   type UpdateDocumentInput,
 } from "@/server/engine/documents";
 import {
+  revokeDocumentAttachmentAsHuman,
   grantDocumentAttachmentAsHuman,
   updateDocumentAttachmentAccessAsHuman,
 } from "@/server/engine/document-attachments";
@@ -117,10 +115,7 @@ import {
 import { loadResultPublishStatuses } from "@/server/engine/results/publish-status";
 import { acceptResultAttempt } from "@/server/engine/results/review";
 import { commitResultSubmission } from "@/server/engine/results/submission";
-import {
-  runResultCardProjectionRefreshSweep,
-  loadResultCardProjectionView,
-} from "@/server/integrations/slack/result-card-projections";
+import { loadResultCardProjectionView } from "@/server/integrations/slack/result-card-projections";
 import {
   createIntegrationOutboxDispatchJob,
   createIntegrationOutboxReconcileJob,
@@ -136,9 +131,7 @@ import {
   canvasTitleMarkdown,
   canvasTitleText,
   renderCanvasDocument,
-  markCanvasMirrorDirty,
   markCanvasMirrorsForTasksDirty,
-  clearProjectCanvasDeletionFence,
   cleanupProjectCanvasMirrors,
   remirrorCanvasDocument,
 } from "@/server/integrations/slack/canvas-mirror";
@@ -1265,7 +1258,7 @@ async function dispatchCanvasNotices(
   now = new Date(Date.now() + 60_000),
 ) {
   setSlackRoutingClientFactory(() => harness.client);
-  await runResultCardProjectionRefreshSweep(db);
+  await runResultCardProjectionRefreshBatch(db);
   const job = createIntegrationOutboxDispatchJob(db);
   for (const op of await job.claim(db, { limit: 100, now })) await job.run(op);
   for (const op of await db.select().from(integrationOutbox)) {
@@ -1549,10 +1542,9 @@ async function seedPendingCreateStorageFixture(
   }>,
 ): Promise<string> {
   await runCanvasSyncDrainLane(db);
-  await markCanvasBindingDirty(db, {
-    projectId: input.scaffold.projectId,
-    documentId: input.document.id,
-  });
+  await requestCanvasSync(db, [
+    { projectId: input.scaffold.projectId, documentId: input.document.id, access: false },
+  ]);
   const bindingId = ownedBindingId(input.document.id, 1);
   await db
     .update(slackCanvasBindingState)
@@ -2010,17 +2002,19 @@ describe("Slack canvas document mirror", () => {
         taskId: null,
         sourceTaskId: null,
       });
-      const attachment = await attachDocumentAsHuman(
-        db,
-        { projectId: scaffold.projectId, userId: scaffold.userId },
-        {
-          documentId: document.id,
-          taskId: scaffold.taskId,
-          revisionId: document.revision.id,
-          role: "reference",
-          agentAccess: "read",
-        },
-      );
+      const attachment = (
+        await grantDocumentAttachmentAsHuman(
+          db,
+          { projectId: scaffold.projectId, userId: scaffold.userId },
+          {
+            documentId: document.id,
+            taskId: scaffold.taskId,
+            revisionId: document.revision.id,
+            role: "reference",
+            agentAccess: "read",
+          },
+        )
+      ).attachment;
       expect(attachment).toMatchObject({
         taskId: scaffold.taskId,
         documentId: document.id,
@@ -2151,17 +2145,19 @@ describe("Slack canvas document mirror", () => {
         taskId: null,
         sourceTaskId: null,
       });
-      const attachment = await attachDocumentAsHuman(
-        db,
-        { projectId: scaffold.projectId, userId: scaffold.userId },
-        {
-          documentId: document.id,
-          taskId: scaffold.taskId,
-          revisionId: document.revision.id,
-          role: "reference",
-          agentAccess: "read",
-        },
-      );
+      const attachment = (
+        await grantDocumentAttachmentAsHuman(
+          db,
+          { projectId: scaffold.projectId, userId: scaffold.userId },
+          {
+            documentId: document.id,
+            taskId: scaffold.taskId,
+            revisionId: document.revision.id,
+            role: "reference",
+            agentAccess: "read",
+          },
+        )
+      ).attachment;
       expect(attachment).toMatchObject({
         taskId: scaffold.taskId,
         documentId: document.id,
@@ -2196,7 +2192,7 @@ describe("Slack canvas document mirror", () => {
           access: false,
         }),
       ]);
-      await detachDocumentAsHuman(db, actor, {
+      await revokeDocumentAttachmentAsHuman(db, actor, {
         documentId: document.id,
         taskId: scaffold.taskId,
       });
@@ -2277,7 +2273,7 @@ describe("Slack canvas document mirror", () => {
         body: "Share this document.",
         rationale: "Create the integrated mention fixture.",
       });
-      await attachDocumentAsHuman(db, actor, {
+      await grantDocumentAttachmentAsHuman(db, actor, {
         documentId: integrated.id,
         taskId: host.taskId,
         revisionId: integrated.revision.id,
@@ -2322,7 +2318,7 @@ describe("Slack canvas document mirror", () => {
         body: "Attach without Canvas.",
         rationale: "Create the unintegrated mention fixture.",
       });
-      await attachDocumentAsHuman(db, unintegratedActor, {
+      await grantDocumentAttachmentAsHuman(db, unintegratedActor, {
         documentId: unintegrated.id,
         taskId: host.taskId,
         revisionId: unintegrated.revision.id,
@@ -2348,7 +2344,7 @@ describe("Slack canvas document mirror", () => {
         taskSlug: "mention-foreign-host",
       });
       await expect(
-        attachDocumentAsHuman(db, unintegratedActor, {
+        grantDocumentAttachmentAsHuman(db, unintegratedActor, {
           documentId: unintegrated.id,
           taskId: foreign.taskId,
           revisionId: unintegrated.revision.id,
@@ -2522,10 +2518,9 @@ describe("Slack canvas document mirror", () => {
       harness.client.calls.splice(0);
 
       await db.update(documents).set({ kind: "general" }).where(eq(documents.id, document.id));
-      await markCanvasMirrorDirty(db, {
-        projectId: scaffold.projectId,
-        documentId: document.id,
-      });
+      await requestCanvasSync(db, [
+        { projectId: scaffold.projectId, documentId: document.id, access: false },
+      ]);
       await runPasses(db, harness, posts);
 
       expect(harness.client.callsTo("canvases.delete")).toHaveLength(0);
@@ -2595,7 +2590,7 @@ describe("Slack canvas document mirror", () => {
           .update(taskChannels)
           .set({ createdAt: new Date("2030-01-01T00:00:00.000Z") })
           .where(eq(taskChannels.id, destinationRef.id));
-        await attachDocumentAsHuman(
+        await grantDocumentAttachmentAsHuman(
           db,
           { projectId: scaffold.projectId, userId: scaffold.userId },
           {
@@ -2675,7 +2670,11 @@ describe("Slack canvas document mirror", () => {
 
       // A Canvas-backed document routes title and body writes through Slack;
       // its kind is unc's alone and is refused before any provider I/O.
-      const live = await getDocument(db, session, { document_id: document.wire });
+      const [live] = await db
+        .select({ version: documents.version })
+        .from(documents)
+        .where(eq(documents.id, document.id));
+      if (live?.version == null) throw new Error("Missing live document version");
       await expect(
         mcpUpdateDocument(db, session, {
           document_id: document.wire,
@@ -2813,10 +2812,9 @@ describe("Slack canvas document mirror", () => {
           bindingRevision: replacement.binding.bindingRevision,
         })
         .where(eq(taskChannels.id, ref.id));
-      await markCanvasMirrorDirty(db, {
-        projectId: scaffold.projectId,
-        documentId: doc.id,
-      });
+      await requestCanvasSync(db, [
+        { projectId: scaffold.projectId, documentId: doc.id, access: false },
+      ]);
       harness.client.calls.splice(0);
 
       await runPasses(db, harness, posts, 16);
@@ -2891,7 +2889,7 @@ describe("Slack canvas document mirror", () => {
       const posts = postCapture();
       await runPasses(db, harness, posts);
       harness.client.calls.splice(0);
-      await attachDocumentAsHuman(
+      await grantDocumentAttachmentAsHuman(
         db,
         { projectId: source.projectId, userId: source.userId },
         {
@@ -2999,10 +2997,9 @@ describe("Slack canvas document mirror", () => {
         title: "Spec http://attacker.example/x.png",
         body: "## Goal - now\n\nShip it.\n\n## Risk\n\nNone.",
       });
-      await markCanvasMirrorDirty(db, {
-        projectId: scaffold.projectId,
-        documentId: doc.id,
-      });
+      await requestCanvasSync(db, [
+        { projectId: scaffold.projectId, documentId: doc.id, access: false },
+      ]);
       const harness = createCanvasHarness();
       const posts = postCapture();
 
@@ -3259,14 +3256,17 @@ describe("Slack canvas document mirror", () => {
           cachedDisplayName: displayTitle,
         });
 
-        const live = await getDocument(db, session, { document_id: doc.wire });
-        expect(live).toMatchObject({
-          title: displayTitle,
-          backing: { kind: "provider", entityDisplayName: displayTitle },
-        });
-        const exact = await getExactDocumentRevision(db, session, {
-          document_id: doc.wire,
-          revision_id: live.resultRef,
+        const [live] = await db
+          .select({ revisionId: documents.currentRevisionId })
+          .from(documents)
+          .where(eq(documents.id, doc.id));
+        if (!live?.revisionId) throw new Error("Missing current document revision");
+        const exact = await getExactDocumentRevision(db, {
+          projectId: scaffold.projectId,
+          projectSlug: scaffold.projectSlug,
+          actingTaskId: scaffold.taskId,
+          documentWire: doc.wire,
+          revisionId: live.revisionId,
         });
         expect(exact).toMatchObject({
           title: displayTitle,
@@ -3276,15 +3276,15 @@ describe("Slack canvas document mirror", () => {
         const [revision] = await db
           .select({ title: documentRevisions.title })
           .from(documentRevisions)
-          .where(eq(documentRevisions.id, live.revision.id));
+          .where(eq(documentRevisions.id, exact.revisionId));
         expect(revision?.title).toBe(displayTitle);
-        if (live.backing.kind !== "provider" || !live.backing.observationId) {
+        if (exact.backing.kind !== "provider" || !exact.backing.observationId) {
           throw new Error("conversion observation missing");
         }
         const [observation] = await db
           .select()
           .from(documentObservations)
-          .where(eq(documentObservations.id, live.backing.observationId));
+          .where(eq(documentObservations.id, exact.backing.observationId));
         if (!conversionRead) throw new Error("conversion read missing");
         expect(observation?.providerRevisionToken).toBe(
           parseCanvasObservation(conversionRead.html, conversionRead.title).exactFingerprint,
@@ -3350,10 +3350,9 @@ describe("Slack canvas document mirror", () => {
         .where(eq(documents.id, doc.id))
         .returning({ version: documents.version });
       if (!updated || updated.version === null) throw new Error("missing live updated document");
-      await markCanvasMirrorDirty(db, {
-        projectId: scaffold.projectId,
-        documentId: doc.id,
-      });
+      await requestCanvasSync(db, [
+        { projectId: scaffold.projectId, documentId: doc.id, access: false },
+      ]);
       harness.client.calls.splice(0);
 
       await runPasses(db, harness, posts);
@@ -3402,10 +3401,9 @@ describe("Slack canvas document mirror", () => {
       expect(harness.client.callsTo("canvases.edit")).toHaveLength(0);
 
       harness.client.calls.splice(0);
-      await markCanvasMirrorDirty(db, {
-        projectId: scaffold.projectId,
-        documentId: doc.id,
-      });
+      await requestCanvasSync(db, [
+        { projectId: scaffold.projectId, documentId: doc.id, access: false },
+      ]);
       await drainGenuineRequests(db);
       await waitGenuineDebounce(db);
       // Exactly two measured sweeps, after the independently confirmed baseline.
@@ -3461,10 +3459,9 @@ describe("Slack canvas document mirror", () => {
       expect(harness.client.callsTo("canvases.edit")).toHaveLength(0);
 
       harness.client.calls.splice(0);
-      await markCanvasMirrorDirty(db, {
-        projectId: scaffold.projectId,
-        documentId: doc.id,
-      });
+      await requestCanvasSync(db, [
+        { projectId: scaffold.projectId, documentId: doc.id, access: false },
+      ]);
       await drainGenuineRequests(db);
       await waitGenuineDebounce(db);
       // Exactly two measured sweeps, after the independently confirmed baseline.
@@ -3540,10 +3537,9 @@ describe("Slack canvas document mirror", () => {
       harness.blocks.push({ id: "S_HUMAN", markdown: "Human-only paragraph" });
       harness.title = "Human title";
       harness.client.calls.splice(0);
-      await markCanvasMirrorDirty(db, {
-        projectId: scaffold.projectId,
-        documentId: doc.id,
-      });
+      await requestCanvasSync(db, [
+        { projectId: scaffold.projectId, documentId: doc.id, access: false },
+      ]);
       await runPasses(db, harness, posts);
 
       expect(harness.blocks.some((block) => block.id === "S_HUMAN")).toBe(true);
@@ -3598,10 +3594,9 @@ describe("Slack canvas document mirror", () => {
         .where(eq(documents.id, doc.id))
         .returning({ version: documents.version });
       if (!updated || updated.version === null) throw new Error("missing live updated document");
-      await markCanvasMirrorDirty(db, {
-        projectId: scaffold.projectId,
-        documentId: doc.id,
-      });
+      await requestCanvasSync(db, [
+        { projectId: scaffold.projectId, documentId: doc.id, access: false },
+      ]);
       await runPasses(db, harness, posts);
 
       expect(harness.title).toBe("ToS v2.1 — Ship Readiness Summary");
@@ -3732,10 +3727,9 @@ describe("Slack canvas document mirror", () => {
         .where(eq(taskChannels.taskId, scaffold.taskId));
       await seedSlackTaskChannel(db, scaffold, { channel: "C222", ts: "1700000000.000002" });
       harness.client.calls.splice(0);
-      await markCanvasMirrorDirty(db, {
-        projectId: scaffold.projectId,
-        documentId: doc.id,
-      });
+      await requestCanvasSync(db, [
+        { projectId: scaffold.projectId, documentId: doc.id, access: false },
+      ]);
       await runPasses(db, harness, posts);
 
       const accessCalls = harness.client.calls.filter((call) =>
@@ -3754,10 +3748,9 @@ describe("Slack canvas document mirror", () => {
       await seedSlackTaskChannel(db, scaffold, { channel: "D333", ts: "1700000000.000003" });
       harness.client.calls.splice(0);
       const postedBeforeInvalidMove = posts.posts.length;
-      await markCanvasMirrorDirty(db, {
-        projectId: scaffold.projectId,
-        documentId: doc.id,
-      });
+      await requestCanvasSync(db, [
+        { projectId: scaffold.projectId, documentId: doc.id, access: false },
+      ]);
       await runPasses(db, harness, posts, 2);
       // An unmapped DM supplies no audience; the previous channel is withdrawn.
       expect(harness.client.callsTo("canvases.access.delete")).toHaveLength(1);
@@ -3767,10 +3760,9 @@ describe("Slack canvas document mirror", () => {
       await seedSlackTaskChannel(db, scaffold, { channel: "C222", ts: "1700000000.000004" });
       await seedSlackTaskChannel(db, scaffold, { channel: "C444", ts: "1700000000.000005" });
       harness.client.calls.splice(0);
-      await markCanvasMirrorDirty(db, {
-        projectId: scaffold.projectId,
-        documentId: doc.id,
-      });
+      await requestCanvasSync(db, [
+        { projectId: scaffold.projectId, documentId: doc.id, access: false },
+      ]);
       await runPasses(db, harness, posts, 2);
       const grantCalls = harness.client.calls.filter((call) =>
         call.method.startsWith("canvases.access"),
@@ -4209,10 +4201,9 @@ describe("Slack canvas document mirror", () => {
 
       harness.readErrorOnce = "canvas_deleted";
       harness.client.calls.splice(0);
-      await markCanvasMirrorDirty(db, {
-        projectId: scaffold.projectId,
-        documentId: doc.id,
-      });
+      await requestCanvasSync(db, [
+        { projectId: scaffold.projectId, documentId: doc.id, access: false },
+      ]);
       await runPassesAdvancing(db, harness, posts, 3);
       expect(harness.client.callsTo("canvases.access.delete")).toEqual([
         expect.objectContaining({
@@ -4275,10 +4266,9 @@ describe("Slack canvas document mirror", () => {
       if (!original) throw new Error("missing original fake section");
       harness.blocks.push({ id: "S_DUPLICATE", markdown: original.markdown });
       harness.ignoreFullReplace = true;
-      await markCanvasMirrorDirty(db, {
-        projectId: scaffold.projectId,
-        documentId: doc.id,
-      });
+      await requestCanvasSync(db, [
+        { projectId: scaffold.projectId, documentId: doc.id, access: false },
+      ]);
       await runPassesAdvancing(db, harness, posts, 5);
       const quarantined = (await mirrorStateFor(db, scaffold.projectId)).mirrors?.[doc.id];
       expect(quarantined?.status).toBe("quarantined");
@@ -4352,10 +4342,9 @@ describe("Slack canvas document mirror", () => {
       harness.blocks.push({ id: "S_DUPLICATE", markdown: original.markdown });
       harness.ignoreFullReplace = true;
       harness.client.calls.splice(0);
-      await markCanvasMirrorDirty(db, {
-        projectId: scaffold.projectId,
-        documentId: doc.id,
-      });
+      await requestCanvasSync(db, [
+        { projectId: scaffold.projectId, documentId: doc.id, access: false },
+      ]);
 
       // ONE non-converging pass must not orphan the document. Quarantine is
       // terminal and carried forward forever, so spending the whole budget on a
@@ -4403,10 +4392,9 @@ describe("Slack canvas document mirror", () => {
         .where(eq(documents.id, doc.id))
         .returning({ version: documents.version });
       if (!updated || updated.version === null) throw new Error("missing live oversized document");
-      await markCanvasMirrorDirty(db, {
-        projectId: scaffold.projectId,
-        documentId: doc.id,
-      });
+      await requestCanvasSync(db, [
+        { projectId: scaffold.projectId, documentId: doc.id, access: false },
+      ]);
       const harness = createCanvasHarness();
       const posts = postCapture();
       await runPasses(db, harness, posts, 2);
@@ -4493,15 +4481,23 @@ describe("Slack canvas document mirror", () => {
         refId: ref.id,
         principalId: "C111",
       });
-      await deleteDocument(db, session, {
-        document_id: doc.wire,
+      const actor = { projectId: scaffold.projectId, userId: scaffold.userId };
+      const promoted = await promoteDocumentAsHuman(db, actor, {
+        documentId: doc.id,
         version: doc.version,
-        rationale: "Delete a document while Canvas provisioning is pending.",
+        rationale: "Keep the document in the Library.",
       });
+      await expect(
+        deleteDocumentAsHuman(db, actor, {
+          documentId: promoted.id,
+          version: promoted.version,
+          rationale: "Delete a document while Canvas provisioning is pending.",
+        }),
+      ).resolves.toMatchObject({ released: false });
       expect((await readCanvasBindingRow(db, bindingId))?.binding.documentId).toBeNull();
       expect(await readCanvasWorkRow(db, bindingId)).toMatchObject({
         abandon: false,
-        targetVersion: doc.version + 1,
+        targetVersion: promoted.version + 1,
       });
 
       const harness = createCanvasHarness();
@@ -5113,7 +5109,7 @@ describe("Canvas publish sync requests", () => {
     revisionId: string,
     taskId: string,
   ) {
-    await attachDocumentAsHuman(
+    await grantDocumentAttachmentAsHuman(
       db,
       { projectId: scaffold.projectId, userId: scaffold.userId },
       { documentId, taskId, revisionId, role: "reference", agentAccess: "read" },
@@ -5564,7 +5560,7 @@ describe("Slack canvas access set", () => {
     document: { id: string; revision: { id: string } },
     taskId: string,
   ) {
-    await attachDocumentAsHuman(db, owner.actor, {
+    await grantDocumentAttachmentAsHuman(db, owner.actor, {
       documentId: document.id,
       taskId,
       revisionId: document.revision.id,
@@ -5896,7 +5892,9 @@ describe("Slack canvas access set", () => {
         if (!currentInstallation) throw new Error("Missing Slack installation");
         expect(stale?.accessRevision).toBeLessThan(currentInstallation.accessRevision);
         harness.client.calls.splice(0);
-        await markCanvasBindingDirty(db, { projectId: binding.projectId, documentId: document.id });
+        await requestCanvasSync(db, [
+          { projectId: binding.projectId, documentId: document.id, access: false },
+        ]);
         await runPasses(db, harness, posts);
         expect(accessCalls(harness).sort()).toEqual([
           "canvases.access.delete:USTALE",
@@ -6203,7 +6201,7 @@ describe("Slack canvas access set", () => {
         }
 
         harness.client.calls.splice(0);
-        await detachDocumentAsHuman(db, owner.actor, {
+        await revokeDocumentAttachmentAsHuman(db, owner.actor, {
           documentId: document.id,
           taskId: hostA.taskId,
         });
@@ -6252,10 +6250,9 @@ describe("Slack canvas access set", () => {
 
         // A settled set makes no further calls.
         harness.client.calls.splice(0);
-        await markCanvasMirrorDirty(db, {
-          projectId: owner.scaffold.projectId,
-          documentId: document.id,
-        });
+        await requestCanvasSync(db, [
+          { projectId: owner.scaffold.projectId, documentId: document.id, access: false },
+        ]);
         await runPasses(db, harness, posts);
         expect(accessCalls(harness)).toEqual([]);
       } finally {
@@ -6285,7 +6282,7 @@ describe("Slack canvas access set", () => {
         { db },
         { integration, eventType: "channel_archive", event: { channel: "COWNER" } },
       );
-      await detachDocumentAsHuman(db, owner.actor, {
+      await revokeDocumentAttachmentAsHuman(db, owner.actor, {
         documentId: document.id,
         taskId: host.taskId,
       });
@@ -6316,10 +6313,9 @@ describe("Slack canvas access set", () => {
         channel: "COWNER",
         ts: "1800000000.000999",
       });
-      await markCanvasBindingDirty(db, {
-        projectId: owner.scaffold.projectId,
-        documentId: document.id,
-      });
+      await requestCanvasSync(db, [
+        { projectId: owner.scaffold.projectId, documentId: document.id, access: false },
+      ]);
       await runPasses(db, harness, posts);
       expect(accessCalls(harness)).toEqual(["canvases.access.set:COWNER"]);
       expect(harness.grants).toEqual(new Set(["COWNER"]));
@@ -6412,7 +6408,9 @@ describe("Slack canvas access set", () => {
         ts: "1700000000.000002",
         ownerUserId: scaffold.userId,
       });
-      await markCanvasBindingDirty(db, { projectId: scaffold.projectId, documentId: document.id });
+      await requestCanvasSync(db, [
+        { projectId: scaffold.projectId, documentId: document.id, access: false },
+      ]);
       await runPasses(db, harness, posts);
       expect(accessCalls(harness)).toEqual([
         "canvases.access.delete:UOLD",
@@ -6582,7 +6580,7 @@ describe("Slack canvas access set", () => {
 
       harness.client.calls.splice(0);
       const failure = failAccessDeleteOnce(harness);
-      await detachDocumentAsHuman(db, owner.actor, {
+      await revokeDocumentAttachmentAsHuman(db, owner.actor, {
         documentId: document.id,
         taskId: host.taskId,
       });
@@ -6651,7 +6649,7 @@ describe("Slack canvas access set", () => {
         { principal: "channel:CHOSTA", intent: "grant", ordinal: 0, status: "dispatch_unknown" },
       ]);
 
-      await detachDocumentAsHuman(db, owner.actor, {
+      await revokeDocumentAttachmentAsHuman(db, owner.actor, {
         documentId: document.id,
         taskId: host.taskId,
       });
@@ -6946,10 +6944,9 @@ describe("Slack canvas access set", () => {
       harness.client.calls.splice(0);
       await closeSuccessfully(db, host.taskId);
       // The close itself need not arm the Canvas; any later pass sees the set.
-      await markCanvasBindingDirty(db, {
-        projectId: owner.scaffold.projectId,
-        documentId: document.id,
-      });
+      await requestCanvasSync(db, [
+        { projectId: owner.scaffold.projectId, documentId: document.id, access: false },
+      ]);
       await runPasses(db, harness, posts);
 
       // The host's main ref stays open, and the owner keeps the set non-empty.
@@ -6993,7 +6990,7 @@ describe("Slack canvas access set", () => {
             and(eq(taskChannels.taskId, owner.scaffold.taskId), eq(taskChannels.kind, "thread")),
           ),
       ).toEqual([{ closedAt: null }]);
-      await detachDocumentAsHuman(db, owner.actor, {
+      await revokeDocumentAttachmentAsHuman(db, owner.actor, {
         documentId: document.id,
         taskId: host.taskId,
       });
@@ -7046,10 +7043,9 @@ describe("Slack canvas access set", () => {
 
       // A later pass still leaves the disabled task's channel alone.
       harness.client.calls.splice(0);
-      await markCanvasBindingDirty(db, {
-        projectId: owner.scaffold.projectId,
-        documentId: document.id,
-      });
+      await requestCanvasSync(db, [
+        { projectId: owner.scaffold.projectId, documentId: document.id, access: false },
+      ]);
       await runPasses(db, harness, posts);
       expect(accessCalls(harness)).toEqual([]);
     } finally {
@@ -7793,7 +7789,7 @@ describe("Slack canvas access set", () => {
 
       harness.client.calls.splice(0);
       failAccessDeleteOnce(harness);
-      await detachDocumentAsHuman(db, owner.actor, {
+      await revokeDocumentAttachmentAsHuman(db, owner.actor, {
         documentId: document.id,
         taskId: host.taskId,
       });
@@ -7838,7 +7834,7 @@ describe("Slack canvas access set", () => {
       await armLegacyCanvasRecoveryFixture(db, owner.scaffold.projectId, document.id);
 
       harness.client.calls.splice(0);
-      await detachDocumentAsHuman(db, owner.actor, {
+      await revokeDocumentAttachmentAsHuman(db, owner.actor, {
         documentId: document.id,
         taskId: host.taskId,
       });
@@ -7950,7 +7946,7 @@ describe("Slack canvas body after editable conversion", () => {
 
   describe("forced pull under a concurrent pull's lease", () => {
     type Fixture = Awaited<ReturnType<typeof editableCanvas>>;
-    type Site = "mcp read" | "mcp update" | "mcp patch" | "document.get";
+    type Site = "mcp read" | "mcp update" | "document.get";
 
     const holdLease = (db: TestDb, documentId: string) =>
       db
@@ -7985,7 +7981,11 @@ describe("Slack canvas body after editable conversion", () => {
         case "mcp read":
           return (await resolveMcpDocumentRead(db, session, document.wire)).body;
         case "mcp update": {
-          const live = await getDocument(db, session, { document_id: document.wire });
+          const [live] = await db
+            .select({ version: documents.version })
+            .from(documents)
+            .where(eq(documents.id, document.id));
+          if (live?.version == null) throw new Error("Missing live document version");
           return (
             await mcpUpdateDocument(db, session, {
               document_id: document.wire,
@@ -7994,15 +7994,6 @@ describe("Slack canvas body after editable conversion", () => {
             })
           ).body;
         }
-        case "mcp patch":
-          return (
-            await mcpPatchDocument(db, session, {
-              document_id: document.wire,
-              old_string: "Keep going.",
-              new_string: "Patched after the wait.",
-              rationale: "Exercise canvas mirroring.",
-            })
-          ).body;
         case "document.get": {
           const caller = appRouter.createCaller({
             db,
@@ -8019,10 +8010,9 @@ describe("Slack canvas body after editable conversion", () => {
     const busyMessage: Record<Exclude<Site, "document.get">, RegExp> = {
       "mcp read": /being reconciled; retry in a moment/,
       "mcp update": /being refreshed from Slack by another writer/,
-      "mcp patch": /being refreshed from Slack by another writer/,
     };
 
-    it.each(["mcp read", "mcp update", "mcp patch", "document.get"] as const)(
+    it.each(["mcp read", "mcp update", "document.get"] as const)(
       "%s reports busy only after the lease outlasts the 45 s forced-pull budget",
       async (site) => {
         const { db, pglite } = await createTestDatabase();
@@ -8052,7 +8042,7 @@ describe("Slack canvas body after editable conversion", () => {
       },
     );
 
-    it.each(["mcp read", "mcp update", "mcp patch", "document.get"] as const)(
+    it.each(["mcp read", "mcp update", "document.get"] as const)(
       "%s waits out a concurrent lease and then pulls",
       async (site) => {
         const { db, pglite } = await createTestDatabase();
@@ -8068,17 +8058,13 @@ describe("Slack canvas body after editable conversion", () => {
             const body = await runSite(db, fixture, site);
             expect(clock.sleep).toHaveBeenCalledTimes(1);
             expect(body).toBe(
-              site === "mcp update"
-                ? BODY.replace("Keep going.", "Updated after the wait.")
-                : site === "mcp patch"
-                  ? BODY.replace("Keep going.", "Patched after the wait.")
-                  : BODY,
+              site === "mcp update" ? BODY.replace("Keep going.", "Updated after the wait.") : BODY,
             );
           } finally {
             clock.restore();
           }
           expect(fixture.harness.client.callsTo("canvases.edit").length).toBe(
-            site === "mcp update" || site === "mcp patch" ? 1 : 0,
+            site === "mcp update" ? 1 : 0,
           );
         } finally {
           vi.restoreAllMocks();
@@ -8702,7 +8688,7 @@ describe("Accept and publish to Canvas", () => {
       commandId: `publish-accept-${channel}`,
       ...(choice ? { documentPublication: choice.documentPublication } : {}),
     });
-    await runResultCardProjectionRefreshSweep(db);
+    await runResultCardProjectionRefreshBatch(db);
     const cardId = (await card(db, submitted.attemptId)).id;
     return {
       scaffold,
@@ -8906,7 +8892,7 @@ describe("Accept and publish to Canvas", () => {
       .where(eq(documents.id, accepted.documentId));
     if (!document?.revisionId) throw new Error("published document has no revision");
     const actor = { projectId: accepted.scaffold.projectId, userId: accepted.scaffold.userId };
-    await attachDocumentAsHuman(db, actor, {
+    await grantDocumentAttachmentAsHuman(db, actor, {
       documentId: accepted.documentId,
       taskId: host.taskId,
       revisionId: document.revisionId,
@@ -8949,7 +8935,7 @@ describe("Accept and publish to Canvas", () => {
       expect(harness.grants).toEqual(new Set(["CPUBKEEP", "CHOSTP"]));
 
       harness.client.calls.splice(0);
-      await detachDocumentAsHuman(db, actor, {
+      await revokeDocumentAttachmentAsHuman(db, actor, {
         documentId: accepted.documentId,
         taskId: host.taskId,
       });
@@ -9108,7 +9094,7 @@ describe("Accept and publish to Canvas", () => {
       expect(harness.grants).toEqual(new Set(["CHOSTR"]));
 
       harness.client.calls.splice(0);
-      await detachDocumentAsHuman(db, actor, {
+      await revokeDocumentAttachmentAsHuman(db, actor, {
         documentId: accepted.documentId,
         taskId: host.taskId,
       });
@@ -9148,7 +9134,7 @@ describe("Accept and publish to Canvas", () => {
       const before = (await card(db, accepted.attemptId)).desiredRevision;
 
       await runCanvasSyncDrainLane(db);
-      await runResultCardProjectionRefreshSweep(db);
+      await runResultCardProjectionRefreshBatch(db);
 
       const bindings = await db
         .select({ id: documentBindings.id })
@@ -9215,7 +9201,7 @@ describe("Accept and publish to Canvas", () => {
       );
 
       expect(outcome).toBe("restarted");
-      await runResultCardProjectionRefreshSweep(db);
+      await runResultCardProjectionRefreshBatch(db);
       expect((await card(db, accepted.attemptId)).desiredRevision).toBeGreaterThan(before);
       // A deleted Canvas cannot prove publication while its replacement is provisioning.
       expect(await status(db, accepted.attemptId, accepted.documentId)).toBe("publishing");
@@ -9319,10 +9305,9 @@ describe("Accept and publish to Canvas", () => {
         integration: { botToken: "xoxb-reinstall" },
       });
 
-      await markCanvasMirrorDirty(db, {
-        projectId: f.scaffold.projectId,
-        documentId: f.documentId,
-      });
+      await requestCanvasSync(db, [
+        { projectId: f.scaffold.projectId, documentId: f.documentId, access: false },
+      ]);
       await runPasses(db, f.harness, f.posts, 1);
 
       const generations = await db

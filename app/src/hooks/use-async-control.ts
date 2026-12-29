@@ -7,8 +7,6 @@ import { AsyncWriteQueue, type AsyncWriteResult } from "@/lib/async-write-queue"
 
 import { ASYNC_ERROR_MS, ASYNC_SAVED_MS } from "@/lib/async-feedback-timing";
 
-export { ASYNC_ERROR_MS, ASYNC_SAVED_MS };
-
 export type AsyncState = "idle" | "saving" | "saved" | "error";
 type ErrorMessage = string | ((error: Error) => string);
 

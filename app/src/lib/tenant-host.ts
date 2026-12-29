@@ -1,8 +1,6 @@
 import { GLOBAL_ROUTE_SEGMENTS } from "@/lib/global-route-segments";
 import { isReservedAccountSlug, MAX_ACCOUNT_SLUG_LENGTH, SLUG_REGEX } from "@/lib/slug-regex";
 
-export { GLOBAL_ROUTE_SEGMENTS };
-
 export interface UrlPolicy {
   canonicalOrigin: string;
   subdomains: boolean;

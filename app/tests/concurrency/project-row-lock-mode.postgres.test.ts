@@ -35,7 +35,7 @@ import {
 } from "@/server/engine/project-quota-policy";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
 import { prelockValidationCancellationOwners } from "@/server/engine/validation-rounds";
-import { clearProjectCanvasDeletionFence } from "@/server/integrations/slack/canvas-mirror";
+import { clearProjectCanvasDeletionFence } from "../helpers/slack-canvas-fixtures";
 import { lockAndValidateMemoryWriteSettings } from "@/server/mcp/tools/memory";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { authorityForRuntime } from "@/server/runtime/connection";

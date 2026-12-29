@@ -3,10 +3,7 @@ import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { setTestDb, type AppDb } from "@/server/db/client";
 import { agents, tasks } from "@/server/db/schema";
-import {
-  markAccountHardDeletionStarted,
-  startAccountHardDeletion,
-} from "@/server/engine/hard-delete";
+import { markAccountHardDeletionStarted } from "@/server/engine/hard-delete";
 import { handleRepoFetchDue } from "@/server/engine/repo-fetch-due";
 import * as credentials from "@/server/git/remote-credentials";
 import * as connection from "@/server/runtime/connection";
@@ -218,9 +215,11 @@ describePostgres("pinned passive account admission", () => {
         vi.spyOn(credentials, "assertExecutionCredentialFences").mockImplementation(
           async (...args) => {
             if (!deleting) {
-              deleting = startAccountHardDeletion(deletion.db, a.accountId).then(() => {
-                deleted();
-              });
+              deleting = deletion.db
+                .transaction((tx) => markAccountHardDeletionStarted(tx, a.accountId))
+                .then(() => {
+                  deleted();
+                });
               expect(await env.waitUntilBlocked(deletion, { operation: deleting })).toContain(
                 sender.pid,
               );

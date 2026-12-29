@@ -1,3 +1,4 @@
+import { gitPushStatusResultSchema } from "../helpers/runtime-protocol-contract";
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import {
@@ -19,7 +20,6 @@ import {
   RUNTIME_SIGNAL_EXECUTION_IDENTITY,
   RUNTIME_SIGNAL_PROJECTION_STREAM,
   runtimeCommandBodySchema,
-  gitPushStatusResultSchema,
   runtimeSignalSchema,
   type ProviderOperation,
   type ProviderOperationType,

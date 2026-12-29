@@ -24,7 +24,6 @@ const hints =
   process.env.VITEST === "true"
     ? createCompletionHints()
     : (globalHints.__forkCompletionHints ??= createCompletionHints());
-export const createForkContextWaiter = createCompletionHints;
 const key = (attemptId: string, agentId: number) => `${attemptId}:${String(agentId)}`;
 export function registerForkContextHint(
   owner: ForkContextOwner,

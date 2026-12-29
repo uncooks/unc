@@ -25,7 +25,9 @@ import {
   type PreAuthFrameKind,
 } from "@/server/runtime/ws-admission";
 import { generateAccountKeyPair } from "@/server/kbs/hpke-node";
-import { KbsUnavailableError, LocalKbsBroker } from "@/server/kbs/key-broker";
+import { LocalKbsBroker } from "@/server/kbs/key-broker";
+import { KbsUnavailableError } from "@/server/kbs/master-key";
+import { rotateTestAccountKey } from "../helpers/kbs-rotation";
 import * as userSignals from "@/server/engine/user-signals";
 import { admissionProofFor, issueTestAdmissionToken } from "../helpers/runtime-admission";
 import {
@@ -503,7 +505,7 @@ it.each([false, true])(
 it("rejects a changed key-set fingerprint between staging and proof", async () => {
   await admissionScenario(async ({ db, runtime, stage }) => {
     const peer = await stage();
-    await db.transaction((tx) => new LocalKbsBroker(tx).rotateAccountKey(tx, "account"));
+    await db.transaction((tx) => rotateTestAccountKey(tx, "account"));
     peer.ws.send(JSON.stringify(peer.proof));
     expect(await peer.closed).toBe(4001);
     expect(isRuntimeConnected(runtime.runtimeId)).toBe(false);
@@ -528,7 +530,7 @@ it("requires a fresh admission after the ping key-set recheck closes with 4001",
     const peer = await stage();
     peer.ws.send(JSON.stringify(peer.proof));
     await waitFor(() => isRuntimeConnected(runtime.runtimeId));
-    await db.transaction((tx) => new LocalKbsBroker(tx).rotateAccountKey(tx, "account"));
+    await db.transaction((tx) => rotateTestAccountKey(tx, "account"));
     peer.ws.ping();
     expect(await peer.closed).toBe(4001);
     const fresh = await stage();
@@ -894,8 +896,7 @@ it.each(["cnf", "expired", "akh", "fp"] as const)("fences %s drift at WS staging
         .update(runtimes)
         .set({ apiKeyHash: "rotated" })
         .where(eq(runtimes.id, runtime.runtimeId));
-    if (kind === "fp")
-      await db.transaction((tx) => new LocalKbsBroker(tx).rotateAccountKey(tx, "account"));
+    if (kind === "fp") await db.transaction((tx) => rotateTestAccountKey(tx, "account"));
     const ws = new WebSocket(`ws://127.0.0.1:${String(server.port)}/ws/runtime`);
     try {
       const closed = new Promise<number>((resolve) => ws.once("close", resolve));

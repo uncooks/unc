@@ -39,7 +39,7 @@ import { resolveTaskCard } from "@/server/engine/task-views";
 import { taskCardWireFromProjection } from "@/server/task-state/card-projection";
 import { registerUserSubscriber, resetUserHubForTests } from "@/server/ui/user-hub";
 import { resetUiHubForTests } from "@/server/ui/hub";
-import { parseUserSignalJson } from "@/lib/user-event-wire";
+import { parseUserSignalJson } from "../helpers/user-signals";
 import { publishProjectWebhookResult } from "@/server/git/webhook-ingest";
 import { emptyWebhookCoreResult } from "@/server/integrations/forge/state-result";
 import type { WebSocket } from "ws";

@@ -3,7 +3,7 @@ import { pinConvertedTask } from "../helpers/converted-task";
 import { members } from "@/server/db/schema";
 import { storeTestBlob } from "../helpers/upload-storage";
 import * as artifactEngine from "@/server/engine/artifacts";
-import { MemoryFileStorage } from "@/server/storage/testing";
+import { MemoryFileStorage } from "../helpers/memory-file-storage";
 import { fileBlobs } from "@/server/db/schema";
 import { GET as GETImage } from "@/app/api/artifact-image/[artifactId]/route";
 import { setFileStorageForTests } from "@/server/storage";

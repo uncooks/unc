@@ -11,11 +11,75 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::timeout;
 
-use unc_runtime::adapter::{Adapter, HttpStubAdapter, SpawnMode};
+use async_trait::async_trait;
+use unc_runtime::adapter::{
+    mock::SimpleScreenParser, Adapter, AdapterCapabilities, InterruptMethod, ScreenParser,
+    SpawnMode, StopMethod,
+};
 use unc_runtime::engine::agent_supervisor::SupervisorMsg;
 use unc_runtime::engine::http_supervisor::{run_http_supervisor, spawn_http_child};
 use unc_runtime::engine::{RuntimeEngine, SignalSender};
 use unc_runtime::types::{AgentId, AgentRecord, AgentState, ExitReason, Signal};
+use unc_runtime::types::{McpConfig, Result, SpawnConfig};
+
+/// HTTP-mode stub adapter used by the http_supervisor integration tests.
+/// Builds whichever command the test injects via `program` / `args` and
+/// declares the listen-URL pattern + health path the supervisor will probe.
+///
+/// Not registered in `adapter_by_name` — test-only.
+#[derive(Debug, Clone)]
+struct HttpStubAdapter {
+    program: String,
+    args: Vec<String>,
+}
+
+#[async_trait]
+impl Adapter for HttpStubAdapter {
+    fn name(&self) -> &str {
+        "http-stub"
+    }
+
+    fn capabilities(&self) -> AdapterCapabilities {
+        AdapterCapabilities::default()
+    }
+
+    fn spawn_mode(&self) -> SpawnMode {
+        SpawnMode::Http {
+            listen_url_pattern: r"test server listening on (http://[\d.]+:\d+)",
+            health_path: "/health",
+        }
+    }
+
+    async fn configure_mcp(&self, _scratch_dir: &Path, _config: &McpConfig) -> Result<()> {
+        Ok(())
+    }
+
+    fn build_command(
+        &self,
+        _config: &SpawnConfig,
+        _scratch_dir: &Path,
+        _session_id: Option<&str>,
+    ) -> (String, Vec<String>) {
+        (self.program.clone(), self.args.clone())
+    }
+
+    // PTY-shaped stubs — unreachable in Http mode.
+    fn format_input(&self, text: &str) -> String {
+        text.to_string()
+    }
+    fn interrupt_method(&self) -> InterruptMethod {
+        InterruptMethod::PtyInterrupt
+    }
+    fn stop_method(&self) -> StopMethod {
+        StopMethod::Signal(nix::sys::signal::Signal::SIGTERM)
+    }
+    fn screen_parser(&self) -> Box<dyn ScreenParser> {
+        Box::new(SimpleScreenParser {
+            prompt: String::new(),
+            response_marker: String::new(),
+        })
+    }
+}
 
 const TEST_BIN: &str = env!("CARGO_BIN_EXE_http_test_server");
 

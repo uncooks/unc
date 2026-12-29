@@ -130,7 +130,7 @@ import {
 } from "@/server/engine/results/pr-cleanup";
 import { installTestCodeTarget } from "../helpers/code-target";
 import { commitResultSubmission } from "@/server/engine/results/submission";
-import { requestResultChanges } from "@/server/engine/results/review";
+import { requestResultChangesAs } from "@/server/engine/results/review";
 import { cancelOpenResultInTransaction } from "@/server/engine/results/cancellation";
 import { loadTaskResultViews } from "@/server/engine/results/task-view";
 import { loadAcceptedExternalResults } from "@/server/engine/results/external-view";
@@ -792,11 +792,11 @@ describe("ordinary Archive on a non-default pinned repository", () => {
           .update(projects)
           .set({ taskDataRetentionDays: retentionDays })
           .where(eq(projects.id, s.projectId));
-        await requestResultChanges(db, {
+        await requestResultChangesAs(db, {
           taskId: s.taskId,
           resultId: attempt.resultId,
           attemptId: attempt.attemptId,
-          actorUserId: s.userId,
+          actor: { kind: "user", id: s.userId },
           feedback: "Revise the published head.",
           commandId: "archive-ambiguous-request-changes",
         });
@@ -2723,11 +2723,11 @@ describe("member Close conversation", () => {
         action: { kind: "close_conversation" as const, ownerKind: "task" as const, ownerId: null },
       };
       await expect(caller.closeConversation(close)).rejects.toThrow("stale");
-      await requestResultChanges(db, {
+      await requestResultChangesAs(db, {
         taskId: s.taskId,
         resultId: newer.resultId,
         attemptId: newer.attemptId,
-        actorUserId: s.userId,
+        actor: { kind: "user", id: s.userId },
         feedback: "Needs another pass.",
         commandId: "newer-request-changes",
       });

@@ -30,7 +30,7 @@ import {
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import * as notifications from "@/server/notifications/notifications";
 import { reconcileTaskNotificationConditions } from "@/server/notifications/task-condition-reconciliation";
-import { claimPendingAnswer } from "@/server/engine/pending-answer";
+import { seedLegacyPendingAnswer } from "../helpers/ui-question-fixture";
 import { registerTaskCardUpsert } from "@/server/task-state/card-cursor";
 import {
   TASK_ENTITY_FIELDS,
@@ -45,11 +45,7 @@ import {
   recomputeTaskEntityFields,
   recomputeTaskEntityFieldsBatch,
 } from "@/server/task-state/entity-recompute";
-import {
-  AGENT_SLICE_STATUS_FIELDS,
-  resolveAgentSliceRows,
-  resolveUsageBundle,
-} from "@/server/engine/task-views";
+import { resolveAgentSliceRows, resolveUsageBundle } from "@/server/engine/task-views";
 import { ulid } from "ulid";
 import { InMemoryTaskEntityStore, type TaskEntitySnapshot } from "@/server/task-state/entity-store";
 import { getTaskEntityStore } from "@/server/process-task-entity-store";
@@ -196,14 +192,24 @@ async function expectReplaceMatchesAgentSlice(
 ): Promise<void> {
   expect(patch?.replace).toBe(true);
   const rows = await resolveAgentSliceRows(db, taskId);
+  // The slice owns roster, identity, and the project quota setting. Compare every other field.
+  const sliceOnlyFields = new Set([
+    "roleId",
+    "wireName",
+    "instanceIndex",
+    "agentConfig",
+    "createdAt",
+    "source",
+    "autoResumeOnQuota",
+  ]);
   expect(patch?.agents).toEqual(
-    rows.map((row) => ({
-      id: row.id,
-      ...Object.fromEntries(AGENT_SLICE_STATUS_FIELDS.map((field) => [field, row[field]])),
-      startRequestedAt: row.startRequestedAt?.toISOString() ?? null,
-      retryNotBefore: row.retryNotBefore?.toISOString() ?? null,
-      runningSince: row.runningSince?.toISOString() ?? null,
-    })),
+    rows.map((row) =>
+      Object.fromEntries(
+        Object.entries<(typeof row)[keyof typeof row]>(row)
+          .filter(([field]) => !sliceOnlyFields.has(field))
+          .map(([field, value]) => [field, value instanceof Date ? value.toISOString() : value]),
+      ),
+    ),
   );
   const usage = await resolveUsageBundle(db, taskId);
   expect(
@@ -1727,21 +1733,22 @@ describe("TaskEntityMutationBoundary", () => {
     await warm(db, boundary, fixture.taskId);
     const before = store.get(fixture.taskId)?.entity;
 
-    const first = await claimPendingAnswer(
-      db,
-      {
-        taskId: fixture.taskId,
-        todoId: questionId,
-        answers: ["yes"],
-        byUserId: fixture.userId,
-        byUserName: "testuser",
-        via: "slack",
-        now: () => new Date(1),
-      },
-      { boundary },
+    await boundary.settle(
+      db.transaction((tx) =>
+        boundary.mutateInTransaction(tx, fixture.taskId, async (ownerTx) => {
+          await seedLegacyPendingAnswer(ownerTx, {
+            todoId: questionId,
+            answers: ["yes"],
+            byUserId: fixture.userId,
+            byUserName: "testuser",
+            submittedAt: new Date(1),
+          });
+          return { value: undefined, sources: ["todos.questions"] };
+        }),
+      ),
+      [fixture.taskId],
     );
 
-    expect(first.status).toBe("claimed");
     expect(frames).toHaveLength(1);
     expect(frames[0]?.entity).toEqual({});
     expect(frames[0]?.lazySlices).toEqual(["todos"]);
@@ -1752,34 +1759,6 @@ describe("TaskEntityMutationBoundary", () => {
       version: frames[0]?.toVersion,
     });
     await assertResidentMatchesDatabase(db, store, fixture.taskId);
-
-    const afterClaim = store.get(fixture.taskId);
-    const [versionAfterClaim] = await db
-      .select({ value: tasks.cardChangeSeq })
-      .from(tasks)
-      .where(eq(tasks.id, fixture.taskId));
-    const repeated = await claimPendingAnswer(
-      db,
-      {
-        taskId: fixture.taskId,
-        todoId: questionId,
-        answers: ["no"],
-        byUserId: fixture.userId,
-        byUserName: "testuser",
-        via: "slack",
-        now: () => new Date(2),
-      },
-      { boundary },
-    );
-
-    expect(repeated.status).toBe("resume");
-    expect(frames).toHaveLength(1);
-    expect(store.get(fixture.taskId)).toEqual(afterClaim);
-    const [versionAfterRepeat] = await db
-      .select({ value: tasks.cardChangeSeq })
-      .from(tasks)
-      .where(eq(tasks.id, fixture.taskId));
-    expect(versionAfterRepeat).toEqual(versionAfterClaim);
   });
 
   it("versions a goal parent when child membership changes", async () => {

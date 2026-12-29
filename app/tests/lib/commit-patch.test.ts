@@ -1,12 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  binaryPaths,
-  buildPatch,
-  patchFilename,
-  patchPreamble,
-  patchStanza,
-  type PatchInputFile,
-} from "@/lib/commit-patch";
+import { patchStanza } from "@/lib/commit-patch";
 import { sortCommitsChronologically } from "@/lib/commit-order";
 import { getRepoBlobUrl, resolveFileLinkUrl } from "@/lib/repo-blob-url";
 import { expandFromRawCode, parseDiff, type HunkData, type TokenNode } from "react-diff-view";
@@ -90,102 +83,6 @@ describe("commit-patch", () => {
     it("writes nothing for a binary or an empty body", () => {
       expect(patchStanza({ path: "logo.png", kind: "added", diff: "", binary: true })).toBeNull();
       expect(patchStanza({ path: "src/a.ts", kind: "modified", diff: "   \n" })).toBeNull();
-    });
-  });
-
-  describe("buildPatch", () => {
-    const files: PatchInputFile[] = [
-      { path: "src/a.ts", kind: "modified", diff: RUNTIME_BODY },
-      { path: "logo.png", kind: "added", diff: "", binary: true },
-      { path: "src/b.ts", kind: "added", diff: PROVIDER_BODY },
-    ];
-
-    it("concatenates stanzas and leaves binaries out of the body", () => {
-      const patch = buildPatch({ files });
-      expect(patch.startsWith("diff --git a/src/a.ts")).toBe(true);
-      expect(patch).toContain("diff --git a/src/b.ts b/src/b.ts");
-      expect(patch).not.toContain("logo.png");
-      // No blank line injected between stanzas: each already ends in a newline.
-      expect(patch).toContain("+new\ndiff --git a/src/b.ts");
-    });
-
-    it("comments every preamble line, so the commit message cannot look like a diff", () => {
-      const patch = buildPatch({
-        preamble: patchPreamble({
-          scope: "commit",
-          sha: "7094b08c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f60",
-          branch: "unc/slug-509/coordinator",
-          message: "--- not a header",
-          base: null,
-          head: null,
-          binaries: binaryPaths(files),
-        }),
-        files,
-      });
-      for (const line of patch.split("\n")) {
-        if (line.startsWith("diff --git")) break;
-        expect(line.startsWith("#")).toBe(true);
-      }
-      expect(patch).toContain(
-        "# 7094b08c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f60 on unc/slug-509/coordinator",
-      );
-      expect(patch).toContain("# --- not a header");
-      expect(patch).toContain("#   logo.png");
-    });
-
-    it("is empty when nothing can be written", () => {
-      expect(buildPatch({ files: [] })).toBe("");
-      expect(
-        buildPatch({
-          preamble: ["header only"],
-          files: [{ path: "logo.png", kind: "added", diff: "", binary: true }],
-        }),
-      ).toBe("");
-    });
-  });
-
-  describe("patchPreamble", () => {
-    it("states a range for scope task and the branch for uncommitted", () => {
-      const task = patchPreamble({
-        scope: "task",
-        sha: "abc1234",
-        branch: "unc/x/coordinator",
-        message: "m",
-        base: "main",
-        head: "unc/x/coordinator",
-        binaries: [],
-      });
-      expect(task[0]).toBe("main…unc/x/coordinator");
-      const uncommitted = patchPreamble({
-        scope: "uncommitted",
-        sha: "abc1234",
-        branch: "unc/x/coordinator",
-        message: "m",
-        base: null,
-        head: null,
-        binaries: [],
-      });
-      expect(uncommitted[0]).toBe("uncommitted changes on unc/x/coordinator");
-    });
-  });
-
-  describe("patchFilename", () => {
-    const branch = "unc/slug-509/coordinator";
-    it("names a commit by its short sha", () => {
-      expect(
-        patchFilename({ scope: "commit", sha: "7094b08c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f60", branch }),
-      ).toBe("7094b08.patch");
-    });
-    it("flattens the branch for the two branch-shaped scopes", () => {
-      expect(patchFilename({ scope: "task", sha: "", branch })).toBe(
-        "unc-slug-509-coordinator-task.patch",
-      );
-      expect(patchFilename({ scope: "uncommitted", sha: "", branch })).toBe(
-        "unc-slug-509-coordinator-uncommitted.patch",
-      );
-    });
-    it("falls back rather than producing a dotfile or an empty name", () => {
-      expect(patchFilename({ scope: "task", sha: "", branch: "///" })).toBe("diff-task.patch");
     });
   });
 });

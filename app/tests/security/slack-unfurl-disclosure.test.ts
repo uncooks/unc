@@ -113,7 +113,11 @@ import {
   asSlackAccountIntegration,
   type SlackAccountIntegrationRow,
 } from "@/server/integrations/slack/client";
-import { handleSlackLinkSharedEvent } from "@/server/integrations/slack/unfurl";
+import {
+  processSlackLinkSharedFact,
+  SlackUnfurlRetryable,
+} from "@/server/integrations/slack/unfurl";
+import { readLinkSharedEvent } from "@/server/integrations/slack/link-shared";
 import { MAX_LINK_URL_LENGTH } from "@/server/integrations/slack/state-payload";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { createFakeSlackClient, type FakeSlackOptions } from "../helpers/fake-slack";
@@ -192,6 +196,50 @@ function cardText(unfurls: Record<string, JsonValue> | null, url: string): strin
   return value;
 }
 
+async function processTestLinkSharedFact(
+  deps: Pick<Parameters<typeof processSlackLinkSharedFact>[0], "db" | "clientFactory"> & {
+    resolveOrigin: () => string | null;
+  },
+  args: {
+    context: Fixture["context"];
+    event: Parameters<typeof readLinkSharedEvent>[0];
+  },
+) {
+  const previous = process.env.UNC_PUBLIC_URL;
+  const origin = deps.resolveOrigin();
+  if (origin) process.env.UNC_PUBLIC_URL = origin;
+  else delete process.env.UNC_PUBLIC_URL;
+  try {
+    const event = readLinkSharedEvent(args.event, ORIGIN);
+    if (!event) return;
+    const { integration } = args.context;
+    await processSlackLinkSharedFact(
+      {
+        db: deps.db,
+        clientFactory: deps.clientFactory,
+        signal: new AbortController().signal,
+        fence: () => Promise.resolve(),
+      },
+      {
+        accountId: integration.accountId,
+        installationId: integration.id,
+        fact: {
+          type: "link_shared",
+          channelId: event.channel,
+          userId: event.user,
+          messageTs: event.messageTs,
+          urls: event.urls,
+          lifecycleRevision: integration.lifecycleRevision,
+          accessRevision: integration.accessRevision,
+        },
+      },
+    );
+  } finally {
+    if (previous === undefined) delete process.env.UNC_PUBLIC_URL;
+    else process.env.UNC_PUBLIC_URL = previous;
+  }
+}
+
 async function seedUnfurlSource(
   db: TestDb,
   scaffold: ScaffoldResult,
@@ -265,15 +313,21 @@ async function share(
   f: Fixture,
   event: Record<string, JsonValue>,
   slackOptions: FakeSlackOptions = {},
+  expectRetry = false,
 ) {
   const client = createFakeSlackClient(slackOptions);
   registerSlackRoutingProvider(() => client);
-  await handleSlackLinkSharedEvent(
-    { db: f.db, clientFactory: () => client, resolveOrigin: () => ORIGIN },
-    { context: f.context, event },
-  );
-  await runSlackCoreJobPass(f.db, createIntegrationOutboxDispatchJob(f.db));
-  setSlackRoutingClientFactory();
+  try {
+    const run = processTestLinkSharedFact(
+      { db: f.db, clientFactory: () => client, resolveOrigin: () => ORIGIN },
+      { context: f.context, event },
+    );
+    if (expectRetry) await expect(run).rejects.toBeInstanceOf(SlackUnfurlRetryable);
+    else await run;
+    await runSlackCoreJobPass(f.db, createIntegrationOutboxDispatchJob(f.db));
+  } finally {
+    setSlackRoutingClientFactory();
+  }
   return client;
 }
 
@@ -1042,7 +1096,7 @@ describe("conjunct 1 — the tenant fence", () => {
     if (!pglite) throw new Error("no database");
     const f = await seedAuthorized(db, pglite);
     const client = createFakeSlackClient();
-    await handleSlackLinkSharedEvent(
+    await processTestLinkSharedFact(
       { db: f.db, clientFactory: () => client, resolveOrigin: () => null },
       { context: f.context, event: linkSharedEvent({ urls: [f.taskUrl] }) },
     );
@@ -1166,9 +1220,12 @@ describe("conjunct 3 — externally shared channels get nothing", () => {
     async (code) => {
       if (!pglite) throw new Error("no database");
       const f = await seedAuthorized(db, pglite);
-      const client = await share(f, linkSharedEvent({ urls: [f.taskUrl] }), {
-        conversationsInfoError: code,
-      });
+      const client = await share(
+        f,
+        linkSharedEvent({ urls: [f.taskUrl] }),
+        { conversationsInfoError: code },
+        code === "network_error",
+      );
       expect(unfurlPayload(client.calls)).toBeNull();
     },
   );
@@ -1429,22 +1486,23 @@ describe("one bad link must not cost the others their cards", () => {
     });
 
     const client = createFakeSlackClient();
-    await handleSlackLinkSharedEvent(
-      { db: failing, clientFactory: () => client, resolveOrigin: () => ORIGIN },
-      {
-        context: f.context,
-        event: linkSharedEvent({
-          urls: [f.taskUrl, `${ORIGIN}/${f.accountSlug}/${f.s.projectSlug}/55`],
-        }),
-      },
-    );
+    await expect(
+      processTestLinkSharedFact(
+        { db: failing, clientFactory: () => client, resolveOrigin: () => ORIGIN },
+        {
+          context: f.context,
+          event: linkSharedEvent({
+            urls: [f.taskUrl, `${ORIGIN}/${f.accountSlug}/${f.s.projectSlug}/55`],
+          }),
+        },
+      ),
+    ).rejects.toBeInstanceOf(SlackUnfurlRetryable);
 
     registerSlackRoutingProvider(() => client);
     await runSlackCoreJobPass(db, createIntegrationOutboxDispatchJob(db));
     setSlackRoutingClientFactory();
     expect(thrown).toBe(true);
-    // The first link is gone. The second still got its card, and the handler
-    // returned rather than throwing.
+    // The first link needs a retry. The second still got its card.
     expect(Object.keys(unfurlPayload(client.calls) ?? {})).toEqual([
       `${ORIGIN}/${f.accountSlug}/${f.s.projectSlug}/55`,
     ]);
@@ -1490,49 +1548,33 @@ describe("a disabled binding unfurls nothing, and does not throw doing it", () =
     };
   });
 
-  /**
-   * Disconnecting the binding in unc does NOT uninstall the Slack app, so
-   * `link_shared` keeps arriving. `resolveSlackIntegration` does not filter
-   * disabled rows and `processor.event` has no guard, so the handler is the
-   * only thing standing between that traffic and
-   * `defaultSlackClientFactory`, which throws `SlackApiError` for a disabled
-   * binding — and it builds the client outside every `try` in the function.
-   *
-   * The REAL factory is used deliberately. A fake one cannot fail this test,
-   * which is why the throw survived the original suite.
-   */
-  it("returns silently instead of throwing out of the handler", async () => {
+  it("neither stores nor sends an unfurl for a disabled binding", async () => {
     if (!pglite) throw new Error("no database");
     const f = await seedAuthorized(db, pglite);
     await db
       .update(projectIntegrations)
       .set({ disabledAt: new Date(), disabledReason: "disconnected" })
       .where(eq(projectIntegrations.id, f.context.binding.id));
-    const [disabled] = await db
-      .select()
-      .from(projectIntegrations)
-      .where(eq(projectIntegrations.id, f.context.binding.id))
-      .limit(1);
-    if (!disabled) throw new Error("integration vanished");
+    const client = await share(f, linkSharedEvent({ urls: [f.taskUrl] }));
+    expect(await db.select().from(slackUnfurlProjections)).toHaveLength(0);
+    expect(client.callsTo("chat.unfurl")).toHaveLength(0);
+  });
 
+  /** The default client factory throws for a disabled binding; a fake client would hide that. */
+  it("returns silently with the default client factory", async () => {
+    if (!pglite) throw new Error("no database");
+    const f = await seedAuthorized(db, pglite);
+    await db
+      .update(projectIntegrations)
+      .set({ disabledAt: new Date(), disabledReason: "disconnected" })
+      .where(eq(projectIntegrations.id, f.context.binding.id));
     await expect(
-      handleSlackLinkSharedEvent(
+      processTestLinkSharedFact(
         { db: f.db, resolveOrigin: () => ORIGIN },
-        {
-          context: {
-            ...f.context,
-            binding: {
-              ...disabled,
-              ...f.context.binding,
-              disabledAt: disabled.disabledAt,
-              disabledReason: disabled.disabledReason,
-              bindingRevision: disabled.bindingRevision,
-            },
-          },
-          event: linkSharedEvent({ urls: [f.taskUrl] }),
-        },
+        { context: f.context, event: linkSharedEvent({ urls: [f.taskUrl] }) },
       ),
     ).resolves.toBeUndefined();
+    expect(await db.select().from(slackUnfurlProjections)).toHaveLength(0);
   });
 
   it("cannot resolve a disabled binding into the validated handler context", async () => {
@@ -1784,7 +1826,7 @@ describe("core restricted unfurl convergence", () => {
     const f = await seedAuthorized(db, pglite, { withMainRefHere: false });
     const client = createFakeSlackClient();
     registerSlackRoutingProvider(() => client);
-    await handleSlackLinkSharedEvent(
+    await processTestLinkSharedFact(
       { db, clientFactory: () => client, resolveOrigin: () => ORIGIN },
       { context: f.context, event: linkSharedEvent({ urls: [f.taskUrl], channel: OTHER_CHANNEL }) },
     );
@@ -1810,7 +1852,7 @@ describe("core restricted unfurl convergence", () => {
     const f = await seedAuthorized(db, pglite, { withMainRefHere: false });
     const client = createFakeSlackClient();
     registerSlackRoutingProvider(() => client);
-    await handleSlackLinkSharedEvent(
+    await processTestLinkSharedFact(
       { db, clientFactory: () => client, resolveOrigin: () => ORIGIN },
       { context: f.context, event: linkSharedEvent({ urls: [f.taskUrl] }) },
     );
@@ -1964,7 +2006,7 @@ describe("core restricted unfurl convergence", () => {
       fail ? Promise.reject(new SlackApiError("chat.unfurl", "missing_scope")) : write(...args),
     );
     registerSlackRoutingProvider(() => client);
-    await handleSlackLinkSharedEvent(
+    await processTestLinkSharedFact(
       { db, clientFactory: () => client, resolveOrigin: () => ORIGIN },
       { context: f.context, event: linkSharedEvent({ urls: [f.taskUrl] }) },
     );
@@ -2257,11 +2299,18 @@ async function dmDisclosureFixture(db: TestDb) {
   const drain = async () => {
     for (let i = 0; i < 8; i++) await runCoreResultCardPass(db);
   };
-  const paste = async (urls = [taskUrl]) =>
-    handleSlackLinkSharedEvent(
+  let pasteNumber = 0;
+  const paste = async (urls = [taskUrl]) => {
+    const messageTs = pasteNumber === 0 ? MESSAGE_TS : `${1700000100 + pasteNumber}.000001`;
+    pasteNumber++;
+    await processTestLinkSharedFact(
       { db, clientFactory: () => fake, resolveOrigin: () => ORIGIN },
-      { context, event: linkSharedEvent({ urls, channel: "C_SHARED", user: REVIEWER_SLACK_USER }) },
+      {
+        context,
+        event: linkSharedEvent({ urls, channel: "C_SHARED", user: REVIEWER_SLACK_USER, messageTs }),
+      },
     );
+  };
   await db
     .update(tasks)
     .set({ content: "FULL TASK BODY", title: "DM-origin task title" })
@@ -2388,8 +2437,16 @@ describe("exact-entity rich unfurl disclosure", () => {
     expect(cardText(cards, f.taskUrl)).not.toContain("Review the documents");
     expect(cardText(cards, f.documentUrl)).toContain("LATER DOCUMENT TITLE");
     expect(cardText(cards, later)).toContain("LATER DOCUMENT TITLE");
+    const projections = await db.select().from(slackUnfurlProjections);
+    expect(projections.find((row) => row.messageTs === MESSAGE_TS)).toMatchObject({
+      desired: "restricted",
+      cleanup: true,
+    });
+    expect(projections.filter((row) => row.messageTs !== MESSAGE_TS)).toHaveLength(3);
     expect(
-      (await db.select().from(slackUnfurlProjections)).every((row) => row.grantId === null),
+      projections
+        .filter((row) => row.messageTs !== MESSAGE_TS)
+        .every((row) => row.grantId === null),
     ).toBe(true);
     const [grant] = await db
       .select()
@@ -2501,7 +2558,34 @@ describe("exact-entity rich unfurl disclosure", () => {
     await f.paste();
     const [old] = await db.select().from(slackUnfurlProjections);
     if (!old) throw new Error("projection missing");
-    await f.paste();
+    await db.transaction((tx) =>
+      persistSlackUnfurlProjection(tx, {
+        accountId: old.accountId,
+        accountIntegrationId: old.accountIntegrationId,
+        projectId: old.projectId,
+        taskId: old.taskId,
+        bindingId: old.bindingId,
+        bindingRevision: old.bindingRevision,
+        lifecycleRevision: old.lifecycleRevision,
+        accessRevision: old.accessRevision,
+        sharerUserId: old.sharerUserId,
+        sharerProviderUserId: old.sharerProviderUserId,
+        sourceChannelId: old.sourceChannelId,
+        sourceFingerprint: old.sourceFingerprint,
+        grantChannelId: old.grantChannelId,
+        entity: old.entity,
+        channel: old.channel,
+        messageTs: old.messageTs,
+        url: old.url,
+        urlHash: old.urlHash,
+        desired: old.desired,
+        rich: old.rich,
+        restricted: old.restricted,
+        grantId: old.grantId,
+        grantGeneration: old.grantGeneration,
+        cleanup: old.cleanup,
+      }),
+    );
     await restrictSlackUnfurlProjection(db, old.id, old.generation);
     const [current] = await db
       .select()
@@ -2530,8 +2614,9 @@ describe("exact-entity rich unfurl disclosure", () => {
     expect(converge).toBeDefined();
     await f.drain();
     expect(cardText(unfurlPayload(f.fake.calls), f.taskUrl)).not.toContain("Review the documents");
-    // A newer paste cannot cancel the delayed demand to overwrite a late ambiguous remote call.
-    await f.paste();
+    // A second obsolete completion can advance the projection again without
+    // dropping the delayed overwrite for the earlier ambiguous remote call.
+    await settleSlackUnfurlWrite(db, row.id, row.generation, true);
     await f.drain();
     if (!converge) throw new Error("repair demand missing");
     await db

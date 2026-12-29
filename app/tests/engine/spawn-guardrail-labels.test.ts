@@ -20,7 +20,7 @@ import {
   runtimes,
 } from "@/server/db/schema";
 import { dispatchSpawnFenced, executeSpawnWorker } from "@/server/engine/lifecycle";
-import { CONNECTION_CHANGED_MESSAGE } from "@/server/git/connection";
+import { CONNECTION_CHANGED_MESSAGE } from "@/server/git/coverage-changed-error";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { runtimeHasCapability } from "@/server/runtime/connection";
 import { sessionAuthority, SessionSupersededError } from "@/server/runtime/session-authority";

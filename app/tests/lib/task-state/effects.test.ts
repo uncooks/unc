@@ -1,35 +1,15 @@
-/**
- * Durable effects and the runtime ack contract.
- *
- * The load-bearing assertions here are the uniform ones: that no runtime ack
- * authorizes a transition, and that only the runtime effect kinds demand owner
- * fences. Both are stated as invariants rather than per-row prose so that
- * relaxing either is a deliberate edit to a failing test.
- */
 import { describe, expect, it } from "vitest";
 import {
-  AUTO_RESUME_EXCLUSIONS,
-  EFFECT_LEASE_RULES,
   EFFECT_SEMANTICS,
-  RECONNECT_ORDERING,
-  RESIDUAL_AMBIGUITY_NOTE,
-  RUNTIME_ACK_SEMANTICS,
   autoResumeExclusionCodeEnum,
-  autoResumeExclusionCodeSchema,
   effectManualResolutionEnum,
-  interruptOutcomeEnum,
-  interruptOutcomeSchema,
   isAutoResumeEligible,
-  taskEffectIdentitySchema,
   taskEffectKindEnum,
   taskEffectKindSchema,
-  taskEffectLeaseSchema,
   taskEffectRuntimeOwnerSchema,
   taskEffectStatusEnum,
-  taskEffectStatusSchema,
   type AutoResumeExclusionCode,
   type AutoResumeFacts,
-  type RuntimeAckCommand,
 } from "@/lib/task-state/effects";
 import type { TaskState } from "@/lib/task-state/state";
 import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
@@ -41,16 +21,7 @@ import {
   executeState,
   FIXED_NOW,
   planState,
-  TRANSITION_ULID,
 } from "./fixtures/state";
-
-const ACK_COMMANDS = [
-  "spawn",
-  "stop",
-  "send_input",
-  "conditional_interrupt",
-  "cancel_queued_input",
-] as const satisfies readonly RuntimeAckCommand[];
 
 const INCARNATION_A = "0f1e2d3c-4b5a-4978-8796-a5b4c3d2e1f0";
 const INCARNATION_B = "1a2b3c4d-5e6f-4a8b-9c0d-1e2f3a4b5c6d";
@@ -130,33 +101,12 @@ describe("frozen vocabularies", () => {
     expect(effectManualResolutionEnum).toEqual(["resend", "accept_as_delivered", "discard"]);
   });
 
-  it("interrupt outcome vocabulary", () => {
-    expect(interruptOutcomeEnum).toEqual([
-      "applied",
-      "no_active_turn",
-      "incarnation_mismatch",
-      "turn_mismatch",
-    ]);
-  });
-
   it.each(taskEffectKindEnum)("effect kind %s parses", (member) => {
     expect(taskEffectKindSchema.parse(member)).toBe(member);
   });
 
-  it.each(taskEffectStatusEnum)("effect status %s parses", (member) => {
-    expect(taskEffectStatusSchema.parse(member)).toBe(member);
-  });
-
-  it.each(interruptOutcomeEnum)("interrupt outcome %s parses", (member) => {
-    expect(interruptOutcomeSchema.parse(member)).toBe(member);
-  });
-
-  it.each([
-    ["effect kind", taskEffectKindSchema],
-    ["effect status", taskEffectStatusSchema],
-    ["interrupt outcome", interruptOutcomeSchema],
-  ] as const)("%s rejects a value outside its vocabulary", (_name, schema) => {
-    expect(schema.safeParse("acknowledged").success).toBe(false);
+  it("rejects an effect kind outside its vocabulary", () => {
+    expect(taskEffectKindSchema.safeParse("acknowledged").success).toBe(false);
   });
 });
 
@@ -334,77 +284,7 @@ describe("result document application contract", () => {
   });
 });
 
-describe("effect identity and leasing", () => {
-  it("accepts a well-formed identity", () => {
-    const identity = {
-      transitionId: TRANSITION_ULID,
-      effectKind: "runtime_stop" as const,
-      target: "agent-1",
-    };
-    expect(taskEffectIdentitySchema.parse(identity)).toEqual(identity);
-  });
-
-  it.each([
-    ["a non-ULID transition id", { transitionId: "t1", effectKind: "db_repair", target: "x" }],
-    [
-      "an unknown effect kind",
-      { transitionId: TRANSITION_ULID, effectKind: "email" as never, target: "x" },
-    ],
-    ["an empty target", { transitionId: TRANSITION_ULID, effectKind: "db_repair", target: "" }],
-    [
-      "an extra key",
-      { transitionId: TRANSITION_ULID, effectKind: "db_repair", target: "x", attempts: 1 },
-    ],
-  ] as const)("rejects %s", (_name, payload) => {
-    expect(taskEffectIdentitySchema.safeParse(payload).success).toBe(false);
-  });
-
-  it("accepts a well-formed lease", () => {
-    const lease = {
-      leaseToken: "lease-1",
-      leaseExpiresAt: FIXED_NOW,
-      attempts: 2,
-      lastError: null,
-    };
-    expect(taskEffectLeaseSchema.parse(lease)).toEqual(lease);
-  });
-
-  it.each([
-    [
-      "an empty lease token",
-      { leaseToken: "", leaseExpiresAt: FIXED_NOW, attempts: 0, lastError: null },
-    ],
-    [
-      "negative attempts",
-      { leaseToken: "l", leaseExpiresAt: FIXED_NOW, attempts: -1, lastError: null },
-    ],
-    [
-      "an ISO expiry instead of a Date",
-      { leaseToken: "l", leaseExpiresAt: FIXED_NOW.toISOString(), attempts: 0, lastError: null },
-    ],
-    [
-      "an extra key",
-      { leaseToken: "l", leaseExpiresAt: FIXED_NOW, attempts: 0, lastError: null, state: "leased" },
-    ],
-  ] as const)("rejects %s", (_name, payload) => {
-    expect(taskEffectLeaseSchema.safeParse(payload).success).toBe(false);
-  });
-
-  it("documents the CAS predicate that stops an expired worker completing", () => {
-    expect(EFFECT_LEASE_RULES.mutateCondition).toContain("leaseToken = ?");
-    expect(EFFECT_LEASE_RULES.mutateCondition).toContain("state = 'leased'");
-  });
-
-  it("documents SKIP LOCKED claiming and the DB clock", () => {
-    expect(EFFECT_LEASE_RULES.claim).toContain("SKIP LOCKED");
-    expect(EFFECT_LEASE_RULES.clock).toContain("never a process clock");
-  });
-
-  it("documents that any instance may sweep", () => {
-    expect(EFFECT_LEASE_RULES.sweep).toContain("every instance");
-    expect(EFFECT_LEASE_RULES.sweep).toContain("proven never dispatched");
-  });
-
+describe("runtime effect owner", () => {
   it("accepts a runtime owner with and without the optional fences", () => {
     const minimal = { runtimeId: "rt-1", agentId: "7", executionGeneration: 0 };
     expect(taskEffectRuntimeOwnerSchema.parse(minimal)).toEqual(minimal);
@@ -432,111 +312,8 @@ describe("effect identity and leasing", () => {
   });
 });
 
-describe("RUNTIME_ACK_SEMANTICS", () => {
-  it("covers exactly the five runtime commands", () => {
-    expect(Object.keys(RUNTIME_ACK_SEMANTICS).sort()).toEqual([...ACK_COMMANDS].sort());
-  });
-
-  it.each(ACK_COMMANDS)("%s declares all four fields with real prose", (command) => {
-    const rule = RUNTIME_ACK_SEMANTICS[command];
-    expect(rule.ackMeans.length).toBeGreaterThan(10);
-    expect(rule.evidenceOfSuccess.length).toBeGreaterThan(3);
-    expect(rule.ambiguityRule.length).toBeGreaterThan(10);
-    expect(typeof rule.authorizesTransition).toBe("boolean");
-  });
-
-  it("NO runtime ack authorizes a task transition on its own", () => {
-    for (const command of ACK_COMMANDS) {
-      expect(RUNTIME_ACK_SEMANTICS[command].authorizesTransition).toBe(false);
-    }
-  });
-
-  it("spawn ack is reservation acceptance, not process start", () => {
-    expect(RUNTIME_ACK_SEMANTICS.spawn.ackMeans).toContain("reservation acceptance");
-    expect(RUNTIME_ACK_SEMANTICS.spawn.evidenceOfSuccess).toContain("AgentSpawned");
-    expect(RUNTIME_ACK_SEMANTICS.spawn.evidenceOfSuccess).toContain("ActiveAgents");
-  });
-
-  it("a retried spawn reuses its incarnation and a lost ack is not a resend", () => {
-    expect(RUNTIME_ACK_SEMANTICS.spawn.ambiguityRule).toContain("reuses its persisted incarnation");
-    expect(RUNTIME_ACK_SEMANTICS.spawn.ambiguityRule).toContain("not resend");
-  });
-
-  it("distinguishes exact SpawnFailed evidence from identity-free failures", () => {
-    expect(RUNTIME_ACK_SEMANTICS.spawn.ambiguityRule).toContain("SpawnFailed");
-    expect(RUNTIME_ACK_SEMANTICS.spawn.ambiguityRule).toContain("exact protocol-v6");
-    expect(RUNTIME_ACK_SEMANTICS.spawn.ambiguityRule).toContain("identity-free or mismatched");
-  });
-
-  it("stop intent is stored before dispatch and ack does not prove exit", () => {
-    expect(RUNTIME_ACK_SEMANTICS.stop.ackMeans).toContain("does NOT prove supervisor exit");
-    expect(RUNTIME_ACK_SEMANTICS.stop.ambiguityRule).toContain("BEFORE dispatch");
-    expect(RUNTIME_ACK_SEMANTICS.stop.ambiguityRule).toContain("unknown-agent");
-  });
-
-  it("send_input ack is enqueue only; InputSent is the evidence", () => {
-    expect(RUNTIME_ACK_SEMANTICS.send_input.ackMeans).toContain("enqueue only");
-    expect(RUNTIME_ACK_SEMANTICS.send_input.evidenceOfSuccess).toContain("InputSent");
-    expect(RUNTIME_ACK_SEMANTICS.send_input.evidenceOfSuccess).toContain("triggeringEventId");
-  });
-
-  it("an unacknowledged send_input becomes ambiguous and is never auto-replayed", () => {
-    expect(RUNTIME_ACK_SEMANTICS.send_input.ambiguityRule).toContain(
-      "NEVER automatically replayed",
-    );
-    expect(RUNTIME_ACK_SEMANTICS.send_input.ambiguityRule).toContain("recovery attention");
-  });
-
-  it("conditional interrupt must be inspected for all four outcomes", () => {
-    for (const outcome of interruptOutcomeEnum) {
-      expect(RUNTIME_ACK_SEMANTICS.conditional_interrupt.evidenceOfSuccess).toContain(outcome);
-    }
-    expect(RUNTIME_ACK_SEMANTICS.conditional_interrupt.ackMeans).toContain("insufficient");
-  });
-
-  it("cancel_queued_input is best effort with no positive evidence", () => {
-    expect(RUNTIME_ACK_SEMANTICS.cancel_queued_input.ackMeans).toContain("best effort");
-    expect(RUNTIME_ACK_SEMANTICS.cancel_queued_input.evidenceOfSuccess).toContain("none");
-    expect(RUNTIME_ACK_SEMANTICS.cancel_queued_input.ambiguityRule).toContain("never authorizes");
-  });
-});
-
-describe("reconnect, residual ambiguity and cleanup ordering", () => {
-  it("processes current truth before buffered older signals", () => {
-    expect(RECONNECT_ORDERING.rule).toContain("ActiveAgents");
-    expect(RECONNECT_ORDERING.rule).toContain("BEFORE");
-    expect(RECONNECT_ORDERING.bufferLoss).toContain("expected");
-    expect(RECONNECT_ORDERING.consequence).toContain("no phase regression");
-  });
-
-  it("keeps a live-PID quota error nonterminal", () => {
-    expect(RESIDUAL_AMBIGUITY_NOTE.livePidQuota).toContain("NONTERMINAL");
-    expect(RESIDUAL_AMBIGUITY_NOTE.failureCause).toContain("unknown");
-    expect(RESIDUAL_AMBIGUITY_NOTE.scope).toContain("SpawnFailed");
-    expect(RESIDUAL_AMBIGUITY_NOTE.scope).toContain("exact protocol-v6");
-  });
-});
-
-describe("AUTO_RESUME_EXCLUSIONS", () => {
-  it("covers exactly the exclusion vocabulary", () => {
-    expect(Object.keys(AUTO_RESUME_EXCLUSIONS).sort()).toEqual(
-      [...autoResumeExclusionCodeEnum].sort(),
-    );
-  });
-
-  it.each(autoResumeExclusionCodeEnum)("%s carries prose", (code) => {
-    expect(AUTO_RESUME_EXCLUSIONS[code].summary.length).toBeGreaterThan(20);
-  });
-
-  it.each(autoResumeExclusionCodeEnum)("%s parses through its schema", (code) => {
-    expect(autoResumeExclusionCodeSchema.parse(code)).toBe(code);
-  });
-
-  it("rejects an exclusion code outside the vocabulary", () => {
-    expect(autoResumeExclusionCodeSchema.safeParse("task_running").success).toBe(false);
-  });
-
-  it("retains every exclusion the legacy resumeInterruptedAgents had", () => {
+describe("auto-resume exclusion vocabulary", () => {
+  it("defines the recovery exclusion codes", () => {
     expect(autoResumeExclusionCodeEnum).toEqual([
       "intentional_stop",
       "graceful_shutdown",
@@ -552,15 +329,6 @@ describe("AUTO_RESUME_EXCLUSIONS", () => {
       "task_abandoned",
       "task_paused",
     ]);
-  });
-
-  it("keeps the graceful-shutdown fence distinct from the intentional-stop one", () => {
-    // The two are separate `agents` columns and the live query tests them
-    // separately; collapsing them is the bug this pair of codes exists to stop.
-    expect(AUTO_RESUME_EXCLUSIONS.graceful_shutdown.summary).not.toEqual(
-      AUTO_RESUME_EXCLUSIONS.intentional_stop.summary,
-    );
-    expect(AUTO_RESUME_EXCLUSIONS.graceful_shutdown.summary).toContain("shutdownRequestedAt");
   });
 });
 

@@ -1,4 +1,5 @@
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { scaffoldCollabChildAdmission } from "../helpers/fixtures";
 import { loadResultTaskViewById } from "@/server/engine/results/task-view";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
@@ -73,7 +74,6 @@ import {
   updateDocumentProposal,
 } from "@/server/engine/document-proposals";
 import {
-  attachDocumentAsHuman,
   createDocumentAsHuman,
   promoteDocumentAsHuman,
   saveDocumentAsHuman,
@@ -304,7 +304,7 @@ describe("native Result document application", () => {
       body: "Original content.",
       rationale: "Create the attached Library document.",
     });
-    await attachDocumentAsHuman(db, human, {
+    await grantDocumentAttachmentAsHuman(db, human, {
       documentId: document.id,
       taskId: scaffold.taskId,
       revisionId: document.revision.id,
@@ -841,7 +841,7 @@ describe("native Result document application", () => {
       version: created.version,
       rationale: "Move the guide to the library.",
     });
-    await attachDocumentAsHuman(db, human, {
+    await grantDocumentAttachmentAsHuman(db, human, {
       documentId: created.id,
       taskId: scaffold.taskId,
       revisionId: promoted.revision.id,
@@ -2237,7 +2237,7 @@ describe("collab parent Result document authority", () => {
         state: "committed",
       });
 
-      await createRepositoryDeletion(db).remove({
+      await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
         target: { kind: "project", accountId: parent.accountId, projectId: parent.projectId },
         actorUserId: parent.userId,
         forceAbandonSlackCanvases: false,
@@ -2419,7 +2419,7 @@ describe("collab parent Result document authority", () => {
               .where(eq(taskStates.taskId, f.parent.taskId)),
           ).toEqual([{ phase: "closed" }]);
         } else {
-          await createRepositoryDeletion(db).remove({
+          await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
             target: {
               kind: "project",
               accountId: f.parent.accountId,

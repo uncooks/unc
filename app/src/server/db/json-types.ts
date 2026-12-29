@@ -368,7 +368,7 @@ export type SlackModalPendingAnswerJson = Readonly<{
    * The claim's fencing token, and NOT a reliable record of when the person
    * pressed Submit.
    *
-   * It starts as the submission clock, but `takeOverPendingAnswer` re-stamps it
+   * It starts as the submission clock; a takeover re-stamps it
    * with the takeover's clock to transfer ownership, and every marker write and
    * the final clear are keyed on the current value. After one takeover it says
    * when the repair ran. Read `humanSubmittedAtMs` for the human's clock.

@@ -10,21 +10,10 @@ import {
   thresholdYield,
   conceptStats,
   resolveSearchCalibration,
-  resolveTieBreakEpsilon,
 } from "@/server/engine/memory/embedding/stats";
 import { embeddingConfig } from "@/server/engine/memory/embedding/config";
-import {
-  relatedByPageRank,
-  relatedRegions,
-  pprCore,
-  type RegionIndex,
-  type PprCoreInput,
-} from "@/server/engine/memory/embedding/related";
-import {
-  changedRegionVectors,
-  priorChunkTextSet,
-  type ComputedIndex,
-} from "@/server/engine/memory/embedding/incremental";
+import { relatedRegions, type RegionIndex } from "@/server/engine/memory/embedding/related";
+import { priorChunkTextSet } from "@/server/engine/memory/embedding/incremental";
 
 describe("embedding-concepts-split", () => {
   // ─────────────────────────────────────────────────────────────────────────────
@@ -496,180 +485,6 @@ describe("embedding-concepts-stats", () => {
   });
 });
 
-describe("embedding-related-pagerank", () => {
-  // Four unit vectors, each its own memory (seq = index). A is the query memory.
-  //   A·B = 0.9   B·C = 0.436   A·C = 0   D ⟂ everything
-  // So the kNN graph (edgeMin 0.3) is a chain A–B–C with D isolated.
-  const A = [1, 0, 0, 0];
-  const B = [0.9, 0.4359, 0, 0];
-  const C = [0, 1, 0, 0];
-  const D = [0, 0, 1, 0];
-  const index: RegionIndex = {
-    chunks: [
-      { memorySeq: 0, chunkIndex: 0, text: "A — query" },
-      { memorySeq: 1, chunkIndex: 0, text: "B — directly similar" },
-      { memorySeq: 2, chunkIndex: 0, text: "C — sibling via B" },
-      { memorySeq: 3, chunkIndex: 0, text: "D — unrelated" },
-    ],
-    vectors: [A, B, C, D],
-  };
-  const opts = { knnK: 3, edgeMin: 0.3, maxSuggestions: 5 };
-
-  describe("relatedByPageRank", () => {
-    it("surfaces a 2-hop concept-sibling that threshold cosine misses", () => {
-      // Threshold cosine from A only clears the bar for B (A·C = 0).
-      const cosine = relatedRegions(index, [A], 0, { threshold: 0.3, maxSuggestions: 5 });
-      expect(cosine.map((s) => s.memorySeq)).toEqual([1]);
-
-      // PageRank from A reaches C through B (A–B–C); the isolated D never appears.
-      const seqs = relatedByPageRank(index, 0, opts).map((s) => s.memorySeq);
-      expect(seqs).toContain(1);
-      expect(seqs).toContain(2);
-      expect(seqs).not.toContain(3);
-      // the direct neighbor still outranks the 2-hop sibling
-      expect(seqs.indexOf(1)).toBeLessThan(seqs.indexOf(2));
-    });
-
-    it("never suggests the query memory itself", () => {
-      expect(relatedByPageRank(index, 0, opts).some((s) => s.memorySeq === 0)).toBe(false);
-    });
-
-    it("omits excluded seqs from results while keeping them as bridge nodes", () => {
-      // Exclude B (seq 1) — the direct neighbor and the only bridge from A to C.
-      // B must NOT be suggested, yet C (seq 2) must still surface: B stays in the
-      // graph so mass keeps flowing A–B–C, only B's own output row is dropped.
-      const seqs = relatedByPageRank(index, 0, opts, new Set([1])).map((s) => s.memorySeq);
-      expect(seqs).not.toContain(1);
-      expect(seqs).toContain(2);
-      expect(seqs).not.toContain(3);
-    });
-
-    it("returns [] when the seed memory has no chunks, or the index is empty", () => {
-      expect(relatedByPageRank(index, 99, opts)).toEqual([]);
-      expect(relatedByPageRank({ chunks: [], vectors: [] }, 0, opts)).toEqual([]);
-    });
-
-    it("is deterministic", () => {
-      expect(relatedByPageRank(index, 0, opts)).toEqual(relatedByPageRank(index, 0, opts));
-    });
-  });
-
-  describe("pprCore", () => {
-    it("returns [] when the seed chunks have no incident edges (silence floor)", () => {
-      // Create a scenario where memory 0 (query) has a chunk but no edges to other memories.
-      // Memory 1 has a chunk but is not connected to memory 0.
-      // The power iteration walk cannot leave the seed memory, so pprCore returns [].
-
-      const isolated: PprCoreInput = {
-        adj: [[], []], // Both chunks have empty adjacency lists
-        deg: [0, 0], // No edges means degree 0
-        memSeq: [0, 1], // Two memories
-        texts: ["seed chunk", "unconnected chunk"],
-        querySeq: 0, // Query memory 0
-        opts: { maxSuggestions: 5 },
-      };
-
-      const result = pprCore(isolated);
-      expect(result).toEqual([]); // No edges → walk cannot leave seed
-    });
-
-    it("is deterministic and consistent across multiple calls", () => {
-      const result1 = pprCore({
-        adj: [
-          [{ j: 1, w: 0.9 }],
-          [
-            { j: 0, w: 0.9 },
-            { j: 2, w: 0.436 },
-          ],
-          [{ j: 1, w: 0.436 }],
-        ],
-        deg: [0.9, 1.336, 0.436],
-        memSeq: [0, 1, 2],
-        texts: ["A", "B", "C"],
-        querySeq: 0,
-        opts: { maxSuggestions: 5 },
-      });
-
-      const result2 = pprCore({
-        adj: [
-          [{ j: 1, w: 0.9 }],
-          [
-            { j: 0, w: 0.9 },
-            { j: 2, w: 0.436 },
-          ],
-          [{ j: 1, w: 0.436 }],
-        ],
-        deg: [0.9, 1.336, 0.436],
-        memSeq: [0, 1, 2],
-        texts: ["A", "B", "C"],
-        querySeq: 0,
-        opts: { maxSuggestions: 5 },
-      });
-
-      expect(result1).toEqual(result2);
-    });
-
-    it("excludes seqs before the top-N slice (backfills the freed slot)", () => {
-      // 4 memories, maxSuggestions=2. Without exclusion the top 2 are {1,2}.
-      // Excluding seq 1 must NOT shrink the result to 1 — seq 3 backfills the slot.
-      const connected: PprCoreInput = {
-        adj: [
-          [{ j: 1, w: 0.9 }],
-          [
-            { j: 0, w: 0.9 },
-            { j: 2, w: 0.8 },
-          ],
-          [
-            { j: 1, w: 0.8 },
-            { j: 3, w: 0.7 },
-          ],
-          [{ j: 2, w: 0.7 }],
-        ],
-        deg: [0.9, 1.7, 1.5, 0.7],
-        memSeq: [0, 1, 2, 3],
-        texts: ["seed", "neighbor1", "neighbor2", "neighbor3"],
-        querySeq: 0,
-        excludeSeqs: new Set([1]),
-        opts: { maxSuggestions: 2 },
-      };
-
-      const seqs = pprCore(connected).map((s) => s.memorySeq);
-      expect(seqs).toHaveLength(2);
-      expect(seqs).not.toContain(1);
-      expect(seqs).toContain(2);
-      expect(seqs).toContain(3);
-    });
-
-    it("respects maxSuggestions limit", () => {
-      // Create a scenario with 4 connected memories.
-      const connected: PprCoreInput = {
-        adj: [
-          [{ j: 1, w: 0.9 }],
-          [
-            { j: 0, w: 0.9 },
-            { j: 2, w: 0.8 },
-          ],
-          [
-            { j: 1, w: 0.8 },
-            { j: 3, w: 0.7 },
-          ],
-          [{ j: 2, w: 0.7 }],
-        ],
-        deg: [0.9, 1.7, 1.5, 0.7],
-        memSeq: [0, 1, 2, 3],
-        texts: ["seed", "neighbor1", "neighbor2", "neighbor3"],
-        querySeq: 0,
-        opts: { maxSuggestions: 2 },
-      };
-
-      const result = pprCore(connected);
-      expect(result).toHaveLength(2);
-      // The two highest-mass memories should be returned.
-      expect(result[0]?.memorySeq).toBe(1);
-    });
-  });
-});
-
 describe("related-regions", () => {
   // Pure logic — no DB, no embedding model. Vectors are hand-crafted so that the
   // dot product (== cosine for normalized inputs) equals a known similarity.
@@ -739,6 +554,18 @@ describe("related-regions", () => {
       expect(out.map((s) => s.memorySeq)).toEqual([12, 13]);
     });
 
+    it("returns only directly similar regions that clear the threshold", () => {
+      const query = [1, 0, 0, 0];
+      const index = makeIndex([
+        { memorySeq: 0, chunkIndex: 0, text: "query", vector: query },
+        { memorySeq: 1, chunkIndex: 0, text: "direct match", vector: [0.9, 0.4359, 0, 0] },
+        { memorySeq: 2, chunkIndex: 0, text: "indirect match", vector: [0, 1, 0, 0] },
+        { memorySeq: 3, chunkIndex: 0, text: "unrelated", vector: [0, 0, 1, 0] },
+      ]);
+      const matches = relatedRegions(index, [query], 0, { threshold: 0.3, maxSuggestions: 5 });
+      expect(matches.map((match) => match.memorySeq)).toEqual([1]);
+    });
+
     it("caps at maxSuggestions", () => {
       const index = makeIndex([
         { memorySeq: 11, chunkIndex: 0, text: "a", vector: [0.9, 0, 0] },
@@ -771,41 +598,7 @@ describe("related-regions", () => {
     });
   });
 
-  describe("changedRegionVectors / priorChunkTextSet (set-diff)", () => {
-    const index: ComputedIndex = {
-      descriptionVector: null,
-      chunks: [
-        {
-          chunkIndex: 0,
-          kind: "entity",
-          text: "kept region",
-          charStart: 0,
-          charEnd: 11,
-          vector: [1, 0],
-        },
-        {
-          chunkIndex: 1,
-          kind: "entity",
-          text: "new region",
-          charStart: 12,
-          charEnd: 22,
-          vector: [0, 1],
-        },
-      ],
-    };
-
-    it("returns only the vectors of chunks whose text is not in the prior set", () => {
-      const prior = new Set(["kept region"]);
-      expect(changedRegionVectors(index, prior)).toEqual([[0, 1]]);
-    });
-
-    it("treats every chunk as changed for a brand-new memory (empty prior set)", () => {
-      expect(changedRegionVectors(index, new Set())).toEqual([
-        [1, 0],
-        [0, 1],
-      ]);
-    });
-
+  describe("priorChunkTextSet", () => {
     it("priorChunkTextSet extracts the content's chunk texts", () => {
       const content =
         "The runtime table tracks ownerType and ownerId for each connected runtime.\n\n" +
@@ -913,18 +706,43 @@ describe("search-floor", () => {
       expect(floor).toBeNull();
     });
 
-    it("epsilon matches resolveTieBreakEpsilon on the same input (delegation preserved)", () => {
-      const input = { descVectors, chunkVectorsByMemory: inflatingChunks };
-      const { epsilon } = resolveSearchCalibration(input);
-      const epsilonDirect = resolveTieBreakEpsilon(input);
-      expect(epsilon).toBe(epsilonDirect);
+    it("resolves a positive ε when chunks structurally out-align queries", () => {
+      const { epsilon } = resolveSearchCalibration({
+        descVectors,
+        chunkVectorsByMemory: inflatingChunks,
+      });
+      // Median Δ over the top-K of every proxy query for this fixed corpus.
+      expect(epsilon).toBeCloseTo(0.29, 3);
     });
 
-    it("epsilon delegation preserved with custom epsilon0", () => {
-      const input = { descVectors, chunkVectorsByMemory: inflatingChunks };
-      const opts = { epsilon0: 0.07, topK: 4 };
-      const { epsilon } = resolveSearchCalibration(input, opts);
-      expect(epsilon).toBe(resolveTieBreakEpsilon(input, opts));
+    it("resolves ε = 0 when chunks equal their descriptions (no inflation)", () => {
+      const { epsilon } = resolveSearchCalibration({
+        descVectors,
+        chunkVectorsByMemory: descVectors.map((d) => [d]),
+      });
+      expect(epsilon).toBe(0);
+    });
+
+    it("clamps ε to 0 when descriptions dominate (negative Δ)", () => {
+      const far = descVectors.map(() => [norm([1, 0, -1])]);
+      const { epsilon } = resolveSearchCalibration({ descVectors, chunkVectorsByMemory: far });
+      expect(epsilon).toBe(0);
+    });
+
+    it("falls back to ε₀ on a corpus too small to sample (single memory)", () => {
+      expect(
+        resolveSearchCalibration({
+          descVectors: descVectors.slice(0, 1),
+          chunkVectorsByMemory: inflatingChunks.slice(0, 1),
+        }).epsilon,
+      ).toBe(0.05);
+    });
+
+    it("falls back to a custom ε₀ on an empty corpus", () => {
+      expect(
+        resolveSearchCalibration({ descVectors: [], chunkVectorsByMemory: [] }, { epsilon0: 0.07 })
+          .epsilon,
+      ).toBe(0.07);
     });
 
     it("non-default percentile shifts the floor — p10 < p90", () => {
@@ -944,62 +762,6 @@ describe("search-floor", () => {
       if (floor === null) throw new Error("expected non-null floor");
       expect(floor).toBeGreaterThanOrEqual(0);
       expect(floor).toBeLessThanOrEqual(1);
-    });
-  });
-});
-
-describe("tie-break-epsilon", () => {
-  // Pure resolver — no DB, no model. Deterministic synthetic vectors.
-  function norm(v: number[]): number[] {
-    const n = Math.hypot(...v);
-    return v.map((x) => x / n);
-  }
-
-  // 6 memories on a cone tilted toward a hub direction (e2); descriptions sit at
-  // 45°-ish toward the hub, each memory's single chunk leans FURTHER toward the
-  // hub. So for a proxy query (another memory's description, also hub-leaning) the
-  // chunk out-aligns that memory's own description → positive Δ.
-  const angles = [0, 1, 2, 3, 4, 5].map((k) => (k * Math.PI) / 3);
-  const descVectors = angles.map((a) => norm([Math.cos(a), Math.sin(a), 1]));
-  const inflatingChunks = descVectors.map((d) => {
-    const [x = 0, y = 0, z = 0] = d;
-    return [norm([x, y, z + 1.2])];
-  });
-
-  describe("resolveTieBreakEpsilon", () => {
-    it("resolves a positive ε when chunks structurally out-align queries", () => {
-      const eps = resolveTieBreakEpsilon({ descVectors, chunkVectorsByMemory: inflatingChunks });
-      // Median Δ over the top-K of every proxy query for this fixed corpus.
-      expect(eps).toBeCloseTo(0.29, 3);
-    });
-
-    it("resolves ε = 0 when chunks equal their descriptions (no inflation)", () => {
-      const eps = resolveTieBreakEpsilon({
-        descVectors,
-        chunkVectorsByMemory: descVectors.map((d) => [d]),
-      });
-      expect(eps).toBe(0);
-    });
-
-    it("clamps ε to 0 when descriptions dominate (negative Δ)", () => {
-      const far = descVectors.map(() => [norm([1, 0, -1])]);
-      const eps = resolveTieBreakEpsilon({ descVectors, chunkVectorsByMemory: far });
-      expect(eps).toBe(0);
-    });
-
-    it("falls back to ε₀ on a corpus too small to sample (single memory)", () => {
-      expect(
-        resolveTieBreakEpsilon({
-          descVectors: descVectors.slice(0, 1),
-          chunkVectorsByMemory: inflatingChunks.slice(0, 1),
-        }),
-      ).toBe(0.05);
-    });
-
-    it("falls back to a custom ε₀ on an empty corpus", () => {
-      expect(
-        resolveTieBreakEpsilon({ descVectors: [], chunkVectorsByMemory: [] }, { epsilon0: 0.07 }),
-      ).toBe(0.07);
     });
   });
 });

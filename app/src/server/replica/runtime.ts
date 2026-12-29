@@ -2,7 +2,6 @@ import { pinnedSocketPolicy, REMOTE_HOOK_DISPATCH_POLICY } from "@/server/runtim
 import { runWithTickWatchdog } from "@/server/lib/tick-watchdog";
 import "@/server/db/unsent-dispatch-contention";
 import { errorNames, errorPrototypes, registerRuntimePolicyError } from "./runtime-policy-errors";
-export { registerRuntimePolicyError } from "./runtime-policy-errors";
 import { SessionSupersededError } from "@/server/runtime/session-superseded-error";
 import { dispatchPolicySchema } from "@/server/runtime/dispatch-policy-schema";
 import { z } from "zod";

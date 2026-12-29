@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { blocksOf, chunkContent, chunkMemories } from "@/server/engine/memory/embedding/chunk";
+import { chunkContent, chunkMemories } from "@/server/engine/memory/embedding/chunk";
 import { embeddingConfig } from "@/server/engine/memory/embedding/config";
 import { type MemorySettings } from "@/server/db/json-types";
 import {
@@ -12,24 +12,28 @@ import {
 describe("embedding-chunk", () => {
   const cfg = embeddingConfig.chunk;
 
-  describe("blocksOf", () => {
+  describe("Markdown parsing", () => {
+    const chunkTexts = (content: string) =>
+      chunkContent(content, { ...cfg, minWords: 1, targetChunkChars: 1 }).map(
+        (chunk) => chunk.text,
+      );
     it("drops heading nodes", () => {
-      const blocks = blocksOf("# A Heading\n\nA paragraph body with several words here.");
+      const blocks = chunkTexts("# A Heading\n\nA paragraph body with several words here.");
       expect(blocks).toEqual(["A paragraph body with several words here."]);
     });
 
     it("splits lists into one block per item", () => {
-      const blocks = blocksOf("- first item here\n- second item here\n- third item here");
+      const blocks = chunkTexts("- first item here\n- second item here\n- third item here");
       expect(blocks).toEqual(["first item here", "second item here", "third item here"]);
     });
 
     it("keeps link labels and drops URLs", () => {
-      const blocks = blocksOf("See [the auth guard](https://example.com/auth) for details.");
+      const blocks = chunkTexts("See [the auth guard](https://example.com/auth) for details.");
       expect(blocks).toEqual(["See the auth guard for details."]);
     });
 
     it("keeps inline + fenced code content and collapses whitespace", () => {
-      const blocks = blocksOf("Run `pnpm   test`\n\n```\ncode block stays\n```");
+      const blocks = chunkTexts("Run `pnpm   test`\n\n```\ncode block stays\n```");
       expect(blocks).toEqual(["Run pnpm test", "code block stays"]);
     });
   });

@@ -1,18 +1,4 @@
-/**
- * External task-state contracts — MCP, tRPC, and the two WebSockets.
- *
- * Every outward-facing surface switches to the composite state together. There
- * are no mixed-version fields, no per-client capability negotiation and no
- * missing-snapshot fallback: after activation an absent or invalid snapshot is
- * a hard invariant failure, not something a serializer papers over.
- *
- * The one thing that genuinely differs per surface is **date encoding**, and
- * getting it wrong is silent: `JSON.stringify` will happily emit ISO strings
- * for a schema that claims `Date`, and the mismatch only shows up as a parse
- * failure in production. So each surface's encoding is frozen in
- * {@link EXTERNAL_SURFACE_MATRIX} and the two WebSocket schemas are kept
- * deliberately separate rather than folded into one "WS payload".
- */
+/** External task-state filters and MCP projections. */
 
 import { z } from "zod";
 import {
@@ -32,7 +18,6 @@ import {
   type TaskPhase,
   type TaskStateHealth,
 } from "@/lib/task-state/axes";
-import { taskPresentationSchema } from "@/lib/task-state/presentation-dto";
 import { closureCauseLabel } from "@/lib/task-state/presentation";
 import {
   activityArraySchema,
@@ -298,70 +283,3 @@ export function formatTaskStateForMcp(state: TaskState): string {
   if (state.health !== "healthy") lines.push(`health: ${state.health}`);
   return lines.join("\n");
 }
-
-// ---------------------------------------------------------------------------
-// tRPC — superjson end to end, Dates preserved
-// ---------------------------------------------------------------------------
-
-/**
- * The tRPC projection: the full DTO with real `Date`s.
- *
- * tRPC in this codebase is superjson end to end, which is why `task.snapshot`
- * already hands the browser a full task row with live `Date` columns. Encoding
- * timestamps as strings here would be a gratuitous difference from every other
- * field on that query.
- */
-export const trpcTaskStateSchema = taskPresentationSchema;
-
-// ---------------------------------------------------------------------------
-// The surface matrix
-
-// ---------------------------------------------------------------------------
-
-export type ExternalSurface = "mcp" | "trpc" | "ws_user" | "ws_ui";
-
-export interface ExternalSurfaceContract {
-  /** How much of the state the surface carries. */
-  carries: "dto" | "state" | "card_projection";
-  /** How timestamps are encoded — or `none` when the payload carries no timestamp at all. */
-  dateEncoding: "iso_string" | "superjson_date" | "none";
-  note: string;
-}
-
-/**
- * Every external surface that carries task state, and exactly what it carries.
- *
- * `satisfies Record<ExternalSurface, …>` so Wave 4 cannot convert four surfaces
- * and forget the fifth, and so each surface's date encoding is a reviewed
- * decision rather than whatever the first serializer happened to do.
- */
-export const EXTERNAL_SURFACE_MATRIX = {
-  mcp: {
-    carries: "state",
-    dateEncoding: "iso_string",
-    note: "MCP tool results. Structured mcpTaskStateSchema plus the formatTaskStateForMcp text block; no availableActions — agents act through their own tools. list_tasks filters and returns the compact taskStatusEnum status.",
-  },
-  trpc: {
-    carries: "dto",
-    dateEncoding: "superjson_date",
-    note: "tRPC is superjson end to end, matching task.snapshot's existing full-row Date behaviour.",
-  },
-  ws_user: {
-    carries: "card_projection",
-    dateEncoding: "none",
-    note: "Plain JSON.stringify/JSON.parse socket. A `type`-discriminated userSignalSchema member scoped by projectId+taskId like its siblings, carrying the date-free card projection so no coercion step exists; clients filter locally against the cached list.",
-  },
-  ws_ui: {
-    carries: "state",
-    dateEncoding: "superjson_date",
-    note: "TaskViews patch is an opaque superjson string; the slice schema applies after SuperJSON.parse, so Dates are real Dates.",
-  },
-} satisfies Record<ExternalSurface, ExternalSurfaceContract>;
-
-/** Every surface name, for exhaustive iteration in tests. */
-export const EXTERNAL_SURFACES = [
-  "mcp",
-  "trpc",
-  "ws_user",
-  "ws_ui",
-] as const satisfies readonly ExternalSurface[];

@@ -188,8 +188,3 @@ export function parseUserSignalFrameJson(text: string): UserSignalFrame {
     return { kind: "invalid" };
   }
 }
-
-export function parseUserSignalJson(text: string): UserSignal | null {
-  const frame = parseUserSignalFrameJson(text);
-  return frame.kind === "signal" ? frame.signal : null;
-}

@@ -28,7 +28,7 @@ import {
   validationRounds,
   validations,
 } from "@/server/db/schema";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { openRound, settleRoundIfTerminal } from "@/server/engine/validation-rounds";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";

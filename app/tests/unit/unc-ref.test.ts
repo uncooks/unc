@@ -23,11 +23,12 @@ import {
   parseUncRef,
   parseDocumentTaskRefSource,
   type UncRef,
-  UNC_REF_OBSERVATION_PROVIDERS,
   type DocumentTaskRefSource,
 } from "@/lib/unc-ref";
 import fs from "node:fs";
 import path from "node:path";
+
+const UNC_REF_OBSERVATION_PROVIDERS = ["slack"] as const;
 
 describe("unc-ref", () => {
   describe("parseUncRef", () => {

@@ -211,19 +211,6 @@ export function taskRepositoryIdentity(selected: TaskExecutionRepository) {
   return { ...selected, remoteDefaultBranch: undefined };
 }
 
-/** @public Caller already owns project SHARE and the current task row. */
-export async function assertLockedTaskExecutionRepository(
-  tx: Tx,
-  lockedTask: TaskExecutionRepositoryInput,
-  prepared: TaskExecutionRepository,
-  project?: ExecutionProject,
-) {
-  const current = await readTaskExecutionRepository(tx, lockedTask, project);
-  if (!isDeepStrictEqual(current, prepared))
-    throw new TRPCError({ code: "CONFLICT", message: "Task repository changed; reload and retry" });
-  return current;
-}
-
 /** New advisory checkout only; retained advisory work must use its frozen evidence. */
 export async function readProjectDefaultExecutionRepository(
   db: AppDbOrTx,

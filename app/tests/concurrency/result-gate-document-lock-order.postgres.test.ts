@@ -1,5 +1,7 @@
+import { requestCanvasSync } from "@/server/integrations/slack/canvas-sync-requests";
+import { grantDocumentAttachmentAsHuman } from "@/server/engine/document-attachments";
 import { recoverExpiredEffectLeases } from "@/server/task-state/effects/recovery";
-import { deadlockCount } from "../helpers/postgres-lock-probes";
+import { deadlockCount, expectRowLockWait, nowaitProbe } from "../helpers/postgres-lock-probes";
 import { prepareNormalWorkProjectParticipants } from "@/server/db/normal-work-authority";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { runCanvasSyncDrainLane } from "../helpers/canvas-due-work";
@@ -27,7 +29,8 @@ import {
 import {
   confirmProviderDocumentObservation,
   createDocumentAsHuman,
-  mcpDeleteDocument,
+  deleteDocumentAsHuman,
+  promoteDocumentAsHuman,
   saveDocumentAsHuman,
 } from "@/server/engine/documents";
 import { handleResultDocumentApplyEffect } from "@/server/engine/results/provider-document-application";
@@ -39,7 +42,6 @@ import {
   upsertProviderEntity,
 } from "@/server/integrations/provider-entities";
 import { ownedBindingId } from "@/server/integrations/provider-sync-storage";
-import { markCanvasBindingDirty } from "@/server/integrations/slack/canvas-binding-state";
 
 import { killEffect } from "@/server/task-state/effects/lease";
 import { claimEffects } from "@/server/task-state/effects/claim";
@@ -66,13 +68,14 @@ function expectNoDeadlock(result: PromiseRejectedResult | { status: "fulfilled" 
  * For proposals on a Canvas-bound document, the input order is binding then
  * document. Deletion and provider commits use the same binding/document order.
  *
- * Each test uses a third transaction to park one contender at the second row.
- * The blocker graph therefore proves which earlier row each contender holds.
+ * An independent holder parks the leader on the document while a NOWAIT
+ * probe checks that it already holds the binding.
  */
 describePostgres("Result gate vs Canvas document writers", () => {
   let env: PostgresTestEnv;
   let seed: PostgresSession;
   let holder: PostgresSession;
+  let probe: PostgresSession;
   let gate: PostgresSession;
   let writer: PostgresSession;
   let taskNumber = 31_700;
@@ -82,9 +85,10 @@ describePostgres("Result gate vs Canvas document writers", () => {
       label: "result-gate-document-lock-order",
       schema: { kind: "app" },
     });
-    [seed, holder, gate, writer] = await Promise.all([
+    [seed, holder, probe, gate, writer] = await Promise.all([
       env.session("result gate seeder"),
       env.session("barrier holder"),
+      env.session("binding lock probe"),
       env.session("Result gate"),
       env.session("document writer"),
     ]);
@@ -118,10 +122,10 @@ describePostgres("Result gate vs Canvas document writers", () => {
     return { scaffold, slack, session };
   }
 
-  async function nativeProposalFixture(slug: string) {
+  async function nativeProposalFixture(slug: string, placement: "task" | "library" = "task") {
     const task = await requiredSlackTask(slug);
     const actor = { projectId: task.scaffold.projectId, userId: task.scaffold.userId };
-    const document = await createDocumentAsHuman(seed.db, actor, {
+    const created = await createDocumentAsHuman(seed.db, actor, {
       placement: "task",
       taskId: task.scaffold.taskId,
       title: "Canvas Result gate",
@@ -130,10 +134,26 @@ describePostgres("Result gate vs Canvas document writers", () => {
       rationale: "Create the lock-order target.",
     });
     await runCanvasSyncDrainLane(seed.db);
-    await markCanvasBindingDirty(seed.db, {
-      projectId: task.scaffold.projectId,
-      documentId: document.id,
-    });
+    const document =
+      placement === "library"
+        ? await promoteDocumentAsHuman(seed.db, actor, {
+            documentId: created.id,
+            version: created.version,
+            rationale: "Keep the Canvas in the Library.",
+          })
+        : created;
+    if (placement === "library") {
+      await grantDocumentAttachmentAsHuman(seed.db, actor, {
+        documentId: document.id,
+        taskId: task.scaffold.taskId,
+        revisionId: document.revision.id,
+        role: "reference",
+        agentAccess: "edit",
+      });
+    }
+    await requestCanvasSync(seed.db, [
+      { projectId: task.scaffold.projectId, documentId: document.id, access: false },
+    ]);
     const bindingId = ownedBindingId(document.id, 1);
     const [binding] = await seed.db
       .select({ id: documentBindings.id })
@@ -198,6 +218,65 @@ describePostgres("Result gate vs Canvas document writers", () => {
     await holder.query("SELECT id FROM document_bindings WHERE id = $1 FOR UPDATE", [bindingId]);
   }
 
+  async function raceDocumentDeletion<T>(
+    order: "gate-first" | "deletion-first",
+    fixture: Awaited<ReturnType<typeof nativeProposalFixture>>,
+    startGate: () => Promise<T>,
+    rationale: string,
+  ) {
+    await holdDocument(fixture.document.id);
+    let holderOpen = true;
+    let gated: Promise<T> | undefined;
+    let deleting: ReturnType<typeof deleteDocumentAsHuman> | undefined;
+    const startDeletion = () =>
+      deleteDocumentAsHuman(writer.db, fixture.actor, {
+        documentId: fixture.document.id,
+        version: fixture.document.version,
+        rationale,
+      });
+    const expectBindingLocked = async <Outcome>(
+      leader: PostgresSession,
+      operation: Promise<Outcome>,
+    ) => {
+      await expectRowLockWait(
+        env,
+        leader,
+        holder,
+        { table: "documents", ids: [fixture.document.id] },
+        { operation },
+      );
+      expect(
+        await nowaitProbe(
+          probe,
+          "SELECT id FROM document_bindings WHERE id = $1 FOR UPDATE NOWAIT",
+          [fixture.bindingId],
+        ),
+        "the leader must lock the binding before waiting on the document",
+      ).toBe("locked");
+    };
+
+    try {
+      if (order === "gate-first") {
+        gated = startGate();
+        await expectBindingLocked(gate, gated);
+        deleting = startDeletion();
+        expect(await env.waitUntilBlocked(writer, { operation: deleting })).toContain(gate.pid);
+      } else {
+        deleting = startDeletion();
+        await expectBindingLocked(writer, deleting);
+        gated = startGate();
+        expect(await env.waitUntilBlocked(gate, { operation: gated })).toContain(writer.pid);
+      }
+
+      await holder.query("COMMIT");
+      holderOpen = false;
+      return await Promise.allSettled([gated, deleting]);
+    } finally {
+      if (holderOpen) await holder.query("ROLLBACK");
+      await Promise.allSettled([gated, deleting]);
+    }
+  }
+
   it("member admission rejects a binding attached after discovery before locking its input rows", async () => {
     const fixture = await nativeProposalFixture("member-merge-discovery");
     const submitted = await submitProposal(fixture.scaffold, fixture.proposalRef);
@@ -246,48 +325,36 @@ describePostgres("Result gate vs Canvas document writers", () => {
   it.each(["gate-first", "deletion-first"] as const)(
     "serializes proposal submission and Canvas document deletion when %s",
     async (order) => {
-      const fixture = await nativeProposalFixture(`submit-delete-${order}`);
-      await holdDocument(fixture.document.id);
-      let submission: ReturnType<typeof submitProposal>;
-      let deletion: ReturnType<typeof mcpDeleteDocument>;
-      let holderOpen = true;
-      if (order === "gate-first") {
-        submission = submitProposal(fixture.scaffold, fixture.proposalRef);
-        expect(await env.waitUntilBlocked(gate)).toContain(holder.pid);
-        deletion = mcpDeleteDocument(writer.db, fixture.session, {
-          document_id: fixture.document.wire,
-          version: fixture.document.version,
-          rationale: "Race Result submission.",
-        });
-        expect(await env.waitUntilBlocked(writer)).toContain(gate.pid);
-      } else {
-        deletion = mcpDeleteDocument(writer.db, fixture.session, {
-          document_id: fixture.document.wire,
-          version: fixture.document.version,
-          rationale: "Race Result submission.",
-        });
-        expect(await env.waitUntilBlocked(writer)).toContain(holder.pid);
-        submission = submitProposal(fixture.scaffold, fixture.proposalRef);
-        expect(await env.waitUntilBlocked(gate)).toContain(writer.pid);
-      }
-
-      try {
-        await holder.query("COMMIT");
-        holderOpen = false;
-        const settled = await Promise.allSettled([submission, deletion]);
-        for (const outcome of settled) expectNoDeadlock(outcome);
-        if (settled[0].status !== "fulfilled") throw settled[0].reason;
-        expect(settled[1].status).toBe("rejected");
-        expect(await attemptState(settled[0].value.attemptId)).toBe("submitted");
-        const [document] = await seed.db
-          .select({ id: documents.id })
-          .from(documents)
-          .where(eq(documents.id, fixture.document.id));
-        expect(document?.id).toBe(fixture.document.id);
-      } finally {
-        if (holderOpen) await holder.query("ROLLBACK");
-        await Promise.allSettled([submission, deletion]);
-      }
+      const fixture = await nativeProposalFixture(`submit-delete-${order}`, "library");
+      const settled = await raceDocumentDeletion(
+        order,
+        fixture,
+        () => submitProposal(fixture.scaffold, fixture.proposalRef),
+        "Race Result submission.",
+      );
+      for (const outcome of settled) expectNoDeadlock(outcome);
+      if (settled[0].status !== "fulfilled") throw settled[0].reason;
+      expect(settled[1]).toMatchObject({ status: "fulfilled", value: { released: true } });
+      expect(await attemptState(settled[0].value.attemptId)).toBe("submitted");
+      const [document] = await seed.db
+        .select({
+          id: documents.id,
+          version: documents.version,
+          retained: documents.retentionState,
+        })
+        .from(documents)
+        .where(eq(documents.id, fixture.document.id));
+      expect(document).toEqual({
+        id: fixture.document.id,
+        version: fixture.document.version,
+        retained: "released",
+      });
+      expect(
+        await seed.db
+          .select({ documentId: documentBindings.documentId })
+          .from(documentBindings)
+          .where(eq(documentBindings.id, fixture.bindingId)),
+      ).toEqual([{ documentId: fixture.document.id }]);
     },
     30_000,
   );
@@ -295,7 +362,7 @@ describePostgres("Result gate vs Canvas document writers", () => {
   it.each(["gate-first", "deletion-first"] as const)(
     "serializes proposal acceptance and Canvas document deletion when %s",
     async (order) => {
-      const fixture = await nativeProposalFixture(`accept-delete-${order}`);
+      const fixture = await nativeProposalFixture(`accept-delete-${order}`, "library");
       const submitted = await commitResultSubmission(seed.db, {
         taskId: fixture.scaffold.taskId,
         projectId: fixture.scaffold.projectId,
@@ -309,47 +376,38 @@ describePostgres("Result gate vs Canvas document writers", () => {
         },
         repository: null,
       });
-      await holdDocument(fixture.document.id);
-      let acceptance: ReturnType<typeof acceptProposal>;
-      let deletion: ReturnType<typeof mcpDeleteDocument>;
-      let holderOpen = true;
+      const settled = await raceDocumentDeletion(
+        order,
+        fixture,
+        () => acceptProposal(fixture.scaffold, submitted),
+        "Race Result acceptance.",
+      );
+      for (const outcome of settled) expectNoDeadlock(outcome);
+      if (settled[0].status !== "fulfilled") throw settled[0].reason;
       if (order === "gate-first") {
-        acceptance = acceptProposal(fixture.scaffold, submitted);
-        expect(await env.waitUntilBlocked(gate)).toContain(holder.pid);
-        deletion = mcpDeleteDocument(writer.db, fixture.session, {
-          document_id: fixture.document.wire,
-          version: fixture.document.version,
-          rationale: "Race Result acceptance.",
-        });
-        expect(await env.waitUntilBlocked(writer)).toContain(gate.pid);
+        const outcome = settled[1];
+        if (outcome.status !== "rejected") throw new Error("Expected stale-version refusal");
+        expect(outcome.reason instanceof Error ? outcome.reason.message : null).toMatch(
+          /^conflict: document .* moved from version/,
+        );
       } else {
-        deletion = mcpDeleteDocument(writer.db, fixture.session, {
-          document_id: fixture.document.wire,
-          version: fixture.document.version,
-          rationale: "Race Result acceptance.",
-        });
-        expect(await env.waitUntilBlocked(writer)).toContain(holder.pid);
-        acceptance = acceptProposal(fixture.scaffold, submitted);
-        expect(await env.waitUntilBlocked(gate)).toContain(writer.pid);
+        expect(settled[1]).toMatchObject({ status: "fulfilled", value: { released: true } });
       }
-
-      try {
-        await holder.query("COMMIT");
-        holderOpen = false;
-        const settled = await Promise.allSettled([acceptance, deletion]);
-        for (const outcome of settled) expectNoDeadlock(outcome);
-        if (settled[0].status !== "fulfilled") throw settled[0].reason;
-        expect(settled[1].status).toBe("rejected");
-        expect(await attemptState(submitted.attemptId)).toBe("accepted");
-        const [document] = await seed.db
-          .select({ version: documents.version })
-          .from(documents)
-          .where(eq(documents.id, fixture.document.id));
-        expect(document?.version).toBe(fixture.document.version + 1);
-      } finally {
-        if (holderOpen) await holder.query("ROLLBACK");
-        await Promise.allSettled([acceptance, deletion]);
-      }
+      expect(await attemptState(submitted.attemptId)).toBe("accepted");
+      const [document] = await seed.db
+        .select({ version: documents.version, retained: documents.retentionState })
+        .from(documents)
+        .where(eq(documents.id, fixture.document.id));
+      expect(document).toEqual({
+        version: fixture.document.version + 1,
+        retained: order === "gate-first" ? "ordinary" : "released",
+      });
+      expect(
+        await seed.db
+          .select({ documentId: documentBindings.documentId })
+          .from(documentBindings)
+          .where(eq(documentBindings.id, fixture.bindingId)),
+      ).toEqual([{ documentId: fixture.document.id }]);
     },
     30_000,
   );

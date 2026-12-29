@@ -18,11 +18,8 @@ import {
 import { createRemoteProvider } from "@/server/git/remote-credentials";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { requireRemoteSelection, type RemoteRef } from "@/server/git/remote-connection";
-import {
-  RuntimeRequiredError,
-  createGitlabHostProvider,
-  createForgeUserLookupProvider,
-} from "@/server/git/provider";
+import { createGitlabHostProvider, createForgeUserLookupProvider } from "@/server/git/provider";
+import { RuntimeRequiredError } from "@/server/git/runtime-required";
 import {
   CommandAckLostError,
   CommandNotDispatchedError,

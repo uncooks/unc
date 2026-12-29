@@ -1553,7 +1553,7 @@ describe("reopenCompletedTaskForAgent refuses conversational tasks", () => {
 });
 
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
-import { HOST_RUNTIME_CAPABILITIES } from "@/server/runtime/protocol";
+import { HOST_RUNTIME_CAPABILITIES } from "../helpers/runtime-capabilities";
 import { ensureQueuedInputOwner } from "@/server/engine/spawn-repair";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { deferredPostCommitWork } from "@/server/task-state/effects/deferred-dispatch";
@@ -1565,10 +1565,7 @@ import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-
 import { seedProjectGitToken } from "../helpers/secrets";
 import { legacyOriginId } from "@/server/git/legacy-authority";
 import { repositoryCoordinates } from "@/server/git/repo-url";
-import {
-  recoverSuccessfulFollowupInput,
-  sweepSuccessfulFollowupInputs,
-} from "@/server/engine/followup-repair";
+import { recoverSuccessfulFollowupInput } from "@/server/engine/followup-repair";
 
 describe("trigger-head recovery Archive and human follow-up", () => {
   async function queueForgeAssignment(
@@ -1943,7 +1940,7 @@ describe("trigger-head recovery Archive and human follow-up", () => {
         expect(await runtimeWakeEffects(s.taskId)).toEqual([]);
         await confirmTestAgentDataRemoval(db, runtimeId, coordinator.id);
         if (sweepRepair) {
-          await sweepSuccessfulFollowupInputs(db);
+          expect(await recoverSuccessfulFollowupInput(db, covering)).toBe("recovered");
           expect(await recoverSuccessfulFollowupInput(db, covering)).toBe("already_converged");
         } else {
           expect(await recoverSuccessfulFollowupInput(db, covering)).toBe("recovered");

@@ -1,3 +1,4 @@
+import { runResultCardProjectionRefreshBatch } from "../helpers/result-card-projection-refresh";
 import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { agentDataRemovals } from "@/server/db/schema";
@@ -167,10 +168,8 @@ import { commitResultSubmission } from "@/server/engine/results/submission";
 import { loadTaskResultViews } from "@/server/engine/results/task-view";
 import { reopenCompletedTaskForAgent } from "@/server/engine/review";
 
-import {
-  ValidationCancellationConflictError,
-  cancelValidationRound,
-} from "@/server/engine/validation-rounds";
+import { ValidationCancellationConflictError } from "@/server/engine/validation-rounds";
+import { runValidationCancellation } from "../helpers/validation-cancellation";
 import {
   GitProviderError,
   GitProviderMergeRacedError,
@@ -185,7 +184,6 @@ import { admitEvidence } from "@/server/integrations/forge/ci-demand";
 import { createForgeMachine } from "@/server/integrations/forge/machine";
 import { createForgeMachineJobs } from "@/server/integrations/forge/machine-jobs";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
-import { runResultCardProjectionRefreshSweep } from "@/server/integrations/slack/result-card-projections";
 import { setSlackRoutingClientFactory } from "@/server/integrations/slack/routing-provider";
 import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
 
@@ -3537,9 +3535,9 @@ describe("provider receipt Result reconciliation", () => {
 
         return [];
       });
-      await runResultCardProjectionRefreshSweep(db);
+      await runResultCardProjectionRefreshBatch(db);
       await runCoreResultCardPass(db);
-      await runResultCardProjectionRefreshSweep(db);
+      await runResultCardProjectionRefreshBatch(db);
       await runCoreResultCardPass(db);
       const projections = await db
         .select()
@@ -4357,7 +4355,7 @@ describe("provider receipt Result reconciliation", () => {
           repairedRoundIds: [round.roundId],
         });
       } else if (writer === "validation round cancellation") {
-        await cancelValidationRound(db, {
+        await runValidationCancellation(db, {
           roundId: round.roundId,
           target: {
             kind: "result",
