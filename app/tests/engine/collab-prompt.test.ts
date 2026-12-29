@@ -244,7 +244,7 @@ describe("collab coordinator prompt", () => {
   /**
    * `collab.md` is the only coordinator archetype reachable NON-SOLO with no
    * `[COLLEAGUES]` placeholder. A collab workflow WITH worker roles produced a
-   * coordinator holding `assign`/`ask_agent` and no idea who was on the task.
+   * coordinator holding `workers assign`/`workers ask` and no idea who was on the task.
    *
    * `withWorker: false` is the shape that matters, not an oversight: both
    * first-start paths render and launch the coordinator BEFORE
@@ -280,7 +280,7 @@ describe("collab coordinator prompt", () => {
       });
       expect(prompt).toContain("## Colleagues");
       expect(prompt).toContain("- @dev (Developer)");
-      expect(prompt).toContain("`list_agents` for their live state");
+      expect(prompt).toContain("`workers list` shows their live state");
       // Never the coordinator naming itself, which is all `agentList` holds here.
       expect(prompt).not.toContain("- @coordinator");
     } finally {

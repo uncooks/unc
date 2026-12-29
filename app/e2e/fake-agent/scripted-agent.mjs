@@ -683,12 +683,32 @@ export async function createScriptedAgent(options) {
     "update_document",
   ]);
 
-  async function callTool(name, args, calls, method = "tools/call", alias = "unc") {
+  const WORKERS_CLIENT_TOOLS = new Set([
+    "list_agents",
+    "get_agent",
+    "add_worker",
+    "stop_agent",
+    "assign",
+    "fork_agent",
+    "ask_agent",
+  ]);
+
+  async function callTool(name, args, calls, method = "tools/call", alias = "unc", client) {
     args = substituteBag(args);
     const call = { name, arguments: args, ...(alias === "unc" ? {} : { alias }) };
     calls.push(call);
     try {
       const endpoint = await mcpEndpoint(alias);
+      const tag =
+        client ??
+        (alias === "unc" && WORKERS_CLIENT_TOOLS.has(name)
+          ? "workers"
+          : name.includes("memory") ||
+              (name === "read" && String(args?.ref ?? "").startsWith("memory://"))
+            ? "mem"
+            : DOC_CLIENT_TOOLS.has(name)
+              ? "doc"
+              : undefined);
       const response = await fetch(endpoint.url, {
         method: "POST",
         headers: {
@@ -696,12 +716,7 @@ export async function createScriptedAgent(options) {
           "content-type": "application/json",
           accept: "application/json, text/event-stream",
           "mcp-protocol-version": "2024-11-05",
-          ...(name.includes("memory") ||
-          (name === "read" && String(args?.ref ?? "").startsWith("memory://"))
-            ? { "x-unc-client": "mem" }
-            : DOC_CLIENT_TOOLS.has(name)
-              ? { "x-unc-client": "doc" }
-              : {}),
+          ...(tag ? { "x-unc-client": tag } : {}),
         },
         body: JSON.stringify({
           jsonrpc: "2.0",
@@ -1004,7 +1019,14 @@ export async function createScriptedAgent(options) {
         break;
       }
       case "listsTools": {
-        const result = await callTool("tools/list", {}, calls, "tools/list", step.alias);
+        const result = await callTool(
+          "tools/list",
+          {},
+          calls,
+          "tools/list",
+          step.alias,
+          step.client,
+        );
         if (
           !Array.isArray(result?.tools) ||
           result.tools.some((tool) => typeof tool?.name !== "string")
@@ -1014,6 +1036,7 @@ export async function createScriptedAgent(options) {
         store.bag[step.saveAs ?? "tools"] = toolNames;
         await recordAudit("MCP", "tools/list", {
           toolNames,
+          ...(step.client ? { client: step.client } : {}),
           ...(step.alias ? { alias: step.alias } : {}),
         });
         break;

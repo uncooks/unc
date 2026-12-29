@@ -377,7 +377,7 @@ describe("idle-agent-dream-wake", () => {
 
   describe("rested worker review safety", () => {
     it.each([false, true])(
-      "queues one stop_agent reminder with rested coordinator=%s",
+      "queues one workers stop reminder with rested coordinator=%s",
       async (restCoordinator) => {
         const s = await seedIdleDreamTask(db);
         if (!s.worker) throw new Error("missing worker");
@@ -403,7 +403,7 @@ describe("idle-agent-dream-wake", () => {
         await handleTaskQuiescence(db, s.taskId);
         const notices = await systemInputs(s.taskId, "workers_idle_unstopped_nudge");
         expect(notices).toHaveLength(1);
-        expect(JSON.stringify(notices[0]?.payload)).toContain("stop_agent");
+        expect(JSON.stringify(notices[0]?.payload)).toContain("workers stop");
         expect(JSON.stringify(notices[0]?.payload)).not.toMatch(/alive, not stopped|live workers/);
         if (restCoordinator) {
           await runEffectSweep(db, { kinds: ["agent_spawn_request", "db_repair"] });
@@ -416,7 +416,7 @@ describe("idle-agent-dream-wake", () => {
           });
           expect(
             (await db.select().from(pendingAgentInputs)).some((p) =>
-              p.payload.includes("stop_agent"),
+              p.payload.includes("workers stop"),
             ),
           ).toBe(true);
         } else {

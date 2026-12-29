@@ -1170,8 +1170,8 @@ describe("worker idle nudge", () => {
         expect(nudgeCmds.length).toBeGreaterThanOrEqual(1);
         expect(nudgeCmds[0]?.command.text).toMatch(/incomplete todo/i);
         // Worker nudge is actionable: a stuck/waiting worker is told to signal
-        // via raise_blocker / ask_agent instead of idle-looping.
-        expect(nudgeCmds[0]?.command.text).toMatch(/raise_blocker|ask_agent/i);
+        // via raise_blocker / workers ask instead of idle-looping.
+        expect(nudgeCmds[0]?.command.text).toMatch(/raise_blocker or `workers ask`/i);
         // A validator holds no todo tool; it is told to finish its pass instead.
         if (validator) {
           expect(nudgeCmds[0]?.command.text).toContain("then complete_validation");
