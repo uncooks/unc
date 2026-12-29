@@ -226,7 +226,7 @@ describe("questions with an attached Slack conversation", () => {
     await core.drain();
     await answerQuestionAsUser(core.db, {
       taskId: core.s.taskId,
-      todoSeq: (await core.todo())?.seq,
+      todoSeq: (await core.todo()).seq,
       userWire: "user_testuser",
       answers: ["Yes"],
     });

@@ -1203,6 +1203,8 @@ describe("goal-bridge", () => {
             })
             .where(eq(tasks.id, goal.taskId));
           const spawnIncarnationId = crypto.randomUUID();
+          const executing = await resolveTaskState(db, goal.taskId);
+          if (!executing) throw new Error("goal task state missing");
           const childState = await resolveTaskState(db, child.taskId);
           if (!childState) throw new Error("child task state missing");
           await claimTaskCloseTransition(db, child.taskId, {

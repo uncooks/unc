@@ -69,7 +69,6 @@ import type { PullRequestStatus } from "@/server/git/provider-types";
 import { handleTaskQuiescence } from "@/server/engine/review";
 import { pushCoordinatorIfDirty } from "@/server/engine/push";
 import { mcpSetTaskProgress } from "@/server/engine/goal-tools";
-import { resolveTaskState } from "@/server/task-state/resolve";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import {
   buildMcpSession,

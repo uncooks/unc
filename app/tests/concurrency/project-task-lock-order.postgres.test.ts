@@ -2295,7 +2295,11 @@ describePostgres("goal child lock order", () => {
         }),
       );
       // Plain dismissal prose requires no citation-target discovery or revalidation.
-      expect(queries.length).toBe(browser ? 23 : 17);
+      // Local dismissal resolves the sequence; the browser guard carries the exact todo id.
+      expect(queries.length).toBe(browser ? 23 : 18);
+      expect(await env.readCommitted("select completed from todos where id = $1", [id])).toEqual([
+        { completed: true },
+      ]);
     });
   }
 

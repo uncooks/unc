@@ -72,7 +72,6 @@ import {
 } from "../helpers/verified-git-execution";
 import { buildMcpSession, mcpTaskState, scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import { mcpSetTaskProgress } from "@/server/engine/goal-tools";
-import { resolveTaskState } from "@/server/task-state/resolve";
 import { deferredPostCommitWork } from "@/server/task-state/effects/deferred-dispatch";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { executeDispatchPolicy } from "@/server/runtime/dispatch-policy-registry";
