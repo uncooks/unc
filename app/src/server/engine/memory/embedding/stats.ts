@@ -366,22 +366,6 @@ export function resolveSearchCalibration(
 }
 
 /**
- * Resolve the description tie-break ε for embedding `memory_search`.
- *
- * Delegates to {@link resolveSearchCalibration} and returns only the ε —
- * kept for backward-compatibility with call sites that only need ε.
- *
- * Returns `max(0, median(Δ pool))`, or `epsilon0` when the corpus yields no Δ
- * samples (cold start / too few indexable memories).
- */
-export function resolveTieBreakEpsilon(
-  input: TieBreakEpsilonInput,
-  opts: { topK?: number; epsilon0?: number; sampleSize?: number; seed?: number } = {},
-): number {
-  return resolveSearchCalibration(input, opts).epsilon;
-}
-
-/**
  * Derive summary stats from a `buildConcepts` result for the calibration UI.
  */
 export function conceptStats(result: ConceptsResult): ConceptStats {
