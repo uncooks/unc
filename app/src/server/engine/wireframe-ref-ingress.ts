@@ -69,8 +69,6 @@ export interface AssociateWireframeReferencesInput extends AuthorControlledWiref
   acceptHeldWireframeCitations?: boolean;
   /** A replay of admitted collab text requires committed coverage, never a project link alone. */
   requireHeldWireframeCitations?: boolean;
-  /** Prelock local identities removed by this setup edit together with new citations. */
-  previousSetupMarkdown?: string;
 }
 
 interface HostTaskAuthority {
@@ -298,22 +296,15 @@ async function resolveWireframeReferencesInTransaction(
   const prepared = new Map(input.preparedWireframeCitations?.map((proof) => [proof.value, proof]));
 
   if (mode.attach && !input.preparedWireframeCitationsOnly) {
-    const previousRefs =
-      input.previousSetupMarkdown === undefined
-        ? []
-        : extractWireframeReferences({
-            kind: "author_controlled_wireframe_text",
-            markdown: input.previousSetupMarkdown,
-          });
     const localSequences = [
       ...new Set(
-        [...refs.filter((ref) => !prepared.has(ref.value)), ...previousRefs]
-          .filter((ref) => ref.projectSlug === host.projectSlug)
+        refs
+          .filter((ref) => !prepared.has(ref.value) && ref.projectSlug === host.projectSlug)
           .map((ref) => ref.wireframeSequence),
       ),
     ];
     if (localSequences.length > 1) {
-      // Hold local create/remove participants in the same order as retention.
+      // Lock local participation targets in the same order as retention.
       await tx
         .select({ id: wireframes.id })
         .from(wireframes)
