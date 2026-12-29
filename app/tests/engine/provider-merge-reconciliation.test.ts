@@ -2380,7 +2380,7 @@ describe("provider receipt Result reconciliation", () => {
         ...providerMergeRepairColumns,
         id: receipt.id,
         token: claimed.repairClaimToken,
-        nextDueAt: new Date(now.getTime() + 300000),
+        outcome: { next: new Date(now.getTime() + 300000) },
       });
       expect(
         (

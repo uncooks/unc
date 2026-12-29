@@ -140,7 +140,6 @@ describe("task-owned retention row runners", () => {
       ...taskDataRetentionColumns,
       id: row.id,
       token: must(row.taskDataRetentionClaimToken, "claim"),
-      nextDueAt: null,
       now,
     });
     expect((await loadRetentionTask(db, s.taskId)).taskDataRetentionDueAt).toBeNull();
@@ -285,7 +284,6 @@ describe("task-owned retention row runners", () => {
       ...taskDataRetentionColumns,
       id: row.id,
       token: must(row.taskDataRetentionClaimToken, "claim"),
-      nextDueAt: null,
       now,
     });
     expect((await loadRetentionTask(db, child.taskId)).taskDataRetentionDueAt).toBeNull();

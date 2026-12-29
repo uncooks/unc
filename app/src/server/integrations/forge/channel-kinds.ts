@@ -11,7 +11,6 @@ import { assertSendAuthorityProof } from "../routing/registry";
 import {
   forgeAuthorityKind,
   forgeConversationKey,
-  forgeSendCoordinatesSchema,
   forgeLogicalCoordinates,
   type ForgeProvider,
 } from "./contracts";
@@ -22,25 +21,6 @@ import {
   resolveForgeDestination,
 } from "./destinations";
 
-export function forgeSendFence(provider: ForgeProvider, input: OutboundDestinationInput) {
-  if (input.subject === "task_user") throw new Error("Unsupported Forge subject");
-  const key =
-    input.subject === "connection_user"
-      ? input.connection.connectionKey
-      : forgeSendCoordinatesSchema.parse(
-          input.subject === "task_channel"
-            ? input.channelRow.coordinates
-            : input.destination.coordinates,
-        ).connectionKey;
-  return input.subject === "connection_user"
-    ? {
-        authorityKind: forgeAuthorityKind(provider),
-        lockOwner: key,
-        projectId: null,
-        subject: "connection_user" as const,
-      }
-    : { authorityKind: forgeAuthorityKind(provider), lockOwner: key, projectId: input.projectId };
-}
 export function recheckForgeSendDestination(
   tx: Parameters<ChannelOutboundSpec["recheckDestination"]>[0],
   input: OutboundDestinationInput,

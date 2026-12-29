@@ -153,7 +153,7 @@ import {
 } from "@/server/notifications/push-sender";
 import { hasRuntimeDueWork, isRuntimeQuiet, markRuntimeIdleIfQuiet } from "@/server/runtime/idle";
 import {
-  isRepositoryRuntimeWaitable,
+  repositoryRuntimeWaitableSql,
   repositoryEffectNotHeldSql,
   repositoryServingRuntimeSql,
   runtimeRepositoryDemandSql,
@@ -381,16 +381,14 @@ describe("B row-family leases", () => {
       ).toHaveLength(1);
       const current = must((await metadata(columns, id))?.token, "replacement token");
       expect(current).not.toBe(first);
-      expect(
-        await completeDueRow(db, { ...columns, id, token: first, nextDueAt: null, now: later }),
-      ).toBe(false);
+      expect(await completeDueRow(db, { ...columns, id, token: first, now: later })).toBe(false);
       await writeDeadline(columns, id, later);
       expect(
         await completeDueRow(db, {
           ...columns,
           id,
           token: current,
-          nextDueAt: new Date(later.getTime() + 5000),
+          outcome: { next: new Date(later.getTime() + 5000) },
           now: later,
         }),
       ).toBe(true);
@@ -2915,7 +2913,10 @@ describe("repository reach claim gates", () => {
         now,
         limit: 1,
       });
-    expect(await isRepositoryRuntimeWaitable(db, f.accountId, capabilities)).toBe(true);
+    const waitable = await db.execute<{ waitable: boolean }>(
+      sql`SELECT ${repositoryRuntimeWaitableSql(sql`${f.accountId}`, undefined, capabilities)} AS waitable`,
+    );
+    expect(waitable.rows[0]?.waitable).toBe(true);
     expect(await demand(incumbent)).toBe(false);
     expect(await demand(sleeper)).toBe(true);
     expect(await hasRuntimeDueWork(db, sleeper, now)).toBe(true);
@@ -2940,7 +2941,10 @@ describe("repository reach claim gates", () => {
     // Reconnecting without signing-rule reads is not progress.
     await connect(sleeper);
     await db.update(runtimes).set({ capabilities: partial }).where(eq(runtimes.id, sleeper));
-    expect(await isRepositoryRuntimeWaitable(db, f.accountId, capabilities)).toBe(false);
+    const reconnectWaitable = await db.execute<{ waitable: boolean }>(
+      sql`SELECT ${repositoryRuntimeWaitableSql(sql`${f.accountId}`, undefined, capabilities)} AS waitable`,
+    );
+    expect(reconnectWaitable.rows[0]?.waitable).toBe(false);
     expect(await hasRuntimeDueWork(db, sleeper, now)).toBe(false);
     expect(await claim()).toEqual([]);
     expect((await db.select().from(taskEffects).where(eq(taskEffects.id, id)))[0]).toMatchObject({

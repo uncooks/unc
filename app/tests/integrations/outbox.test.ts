@@ -3997,13 +3997,6 @@ function registerLifecycleProvider() {
     },
     rootRequired: () => false,
     sendAuthorityKind: "lifecycle-fixture",
-    sendFence: ({ projectId }: { projectId: string | null }) => ({
-      authorityKind: "lifecycle-fixture",
-      ...(projectId === null
-        ? { projectId: null, subject: "connection_user" as const }
-        : { projectId }),
-      lockOwner: "lifecycle",
-    }),
     recheckDestination: () => Promise.resolve({ ok: true as const }),
     label: () => "Lifecycle fixture",
   };
@@ -6155,10 +6148,6 @@ describe("forge receipt-bearing outbound handlers", () => {
         providerContacted: false,
       });
       expect(client.postComment).toHaveBeenCalledOnce();
-      expect(client.updateComment).not.toHaveBeenCalled();
-      expect(client.deleteComment).not.toHaveBeenCalled();
-      expect(client.addReaction).not.toHaveBeenCalled();
-      expect(client.removeReaction).not.toHaveBeenCalled();
     },
   );
 
@@ -6258,7 +6247,6 @@ describe("forge receipt-bearing outbound handlers", () => {
     expect(retired).toMatchObject({ status: "superseded", lastErrorCode: "retired_operation" });
     expect(outbound.supportedOps).not.toContain("status");
     expect(client.postComment).not.toHaveBeenCalled();
-    expect(client.updateComment).not.toHaveBeenCalled();
     expect(client.getCommentTarget).not.toHaveBeenCalled();
   });
   it("does not allow a Result grant to authorize a Forge post", async () => {
@@ -6652,7 +6640,6 @@ describe("provider-neutral send preparation fences", () => {
             prepareSend: prepare,
             errorCodes: ["preflight_blocked"],
             sendAuthorityKind: authorityKind,
-            sendFence: (input) => ({ ...spec.sendFence(input), authorityKind }),
           },
         },
       },

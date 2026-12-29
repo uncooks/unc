@@ -943,7 +943,6 @@ export async function completeDueRow<T extends PgTable>(
     /** If the owner is busy, leave the claim untouched for lease-expiry retry. */
     ownerLock?: "skip";
     outcome?: DueWorkOutcome;
-    nextDueAt?: Date | null;
     failed?: boolean;
     error?: Error;
     now?: Date;
@@ -954,7 +953,7 @@ export async function completeDueRow<T extends PgTable>(
       options.outcome ??
       (options.failed
         ? { retryable: options.error ? publicErrorMessage(options.error) : "execution_failed" }
-        : { next: options.nextDueAt ?? null });
+        : { next: null });
     let replacement: DueWorkOutcome | null = null;
     if (offered.fenceExternal) {
       if ("$client" in tx) throw new Error("Expected completion transaction");

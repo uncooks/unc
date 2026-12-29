@@ -2,7 +2,7 @@ import { accountIntegrations, githubAppInstallationReconciles } from "@/server/d
 import { runForgeDueUnit, forgeDueCall } from "@/server/git/forge-retry";
 import { createSqlStatementCounter } from "../helpers/sql-budget";
 import { instrumentPgliteStatements } from "../helpers/db";
-import { FORGE_OPERATION_TYPES } from "../helpers/forge-routing";
+import { forgeOperationSchemas } from "@/server/git/forge-schemas";
 import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
 import {
   GITHUB_APP_DEFAULT_EVENTS,
@@ -526,7 +526,9 @@ describe("fake GitHub ProviderOp backend", () => {
       providerOperationSchema.options
         .filter(
           (schema) =>
-            !FORGE_OPERATION_TYPES.some((type) => type === schema.shape.type.value) &&
+            !forgeOperationSchemas.some(
+              (forge) => forge.shape.type.value === schema.shape.type.value,
+            ) &&
             schema.shape.type.value !== "getMemberAccessLevel" &&
             schema.shape.type.value !== "findWebhookRegistration" &&
             !GITLAB_HOST_OPERATION_TYPES.some((type) => type === schema.shape.type.value),

@@ -1353,35 +1353,6 @@ describe("loop router", () => {
     },
   );
 
-  it("qualifies a destination's unresolved provider permission evidence", async () => {
-    setFixtureChannelDestination(apiKeyId, "permission-only", {
-      privacy: "public",
-      ownerUserId: null,
-      accessRevision: null,
-      bindingRevision: null,
-      pending: ["permission_witness"],
-    });
-    const created = await caller.create({
-      ...definition(),
-      config: {
-        title: "Create",
-        channels: [
-          {
-            provider: "fixture-channel",
-            kind: "dm",
-            destination: { connectionKey: apiKeyId, conversation: "permission-only" },
-            result: true,
-            triggerOrigin: false,
-          },
-        ],
-      },
-    });
-    expect((await previewAndLive(created.id, {})).match).toMatchObject({
-      decision: "created",
-      pending: ["permission_witness"],
-    });
-  });
-
   it("previews passive channel context and the next member's frozen aggregate without writes", async () => {
     const { integrationChannelContext } = await import("@/server/db/schema");
     const provider = getIntegrationProvider("fixture");
@@ -6780,9 +6751,6 @@ describe("loop schedule trigger", () => {
     await caller.setEnabled({ loopId: created.id, enabled: false });
     expect((await subscription(old.id)).nextFireAt).toBeNull();
     await caller.setEnabled({ loopId: created.id, enabled: true });
-    expect(
-      await tickSchedule(db, old.id, { now, generation: required(old.scheduleGeneration) }),
-    ).toMatchObject({ refused: "schedule_generation_stale" });
     await processIntegrationDelivery(db, pending.deliveryId);
     expect(
       (
@@ -9963,12 +9931,18 @@ describe("explicit forge automation Connect", () => {
       }),
     ).rejects.toMatchObject({ code: "CONFLICT" });
     await staged.setForgeRoutingDefault(defaultForm);
-    const { createSeedCatchUp } = await import("@/server/integrations/routing/loop-seeds");
-    const catchUp = createSeedCatchUp(db, "remote-forge");
-    expect((await catchUp({ maxPages: 1, pageSize: 1 })).status).toBe("scanning");
-    const resumed = createSeedCatchUp(db, "remote-forge");
-    expect((await resumed()).status).toBe("retry");
-    expect((await resumed()).status).toBe("settled");
+    const progress: import("@/server/integrations/routing/loop-seeds").SeedRecoveryProgress = {
+      providerIndex: 0,
+    };
+    await reconcileIntegrationLoopSeeds(db, {
+      mode: "remote-forge",
+      progress,
+      maxPages: 1,
+      pageSize: 1,
+    });
+    expect(progress.done).toBe(false);
+    await reconcileIntegrationLoopSeeds(db, { mode: "remote-forge", progress });
+    expect(progress.done).toBe(true);
     expect((await staged.forgeAutomation(first)).status.routingDefault).toEqual({
       savedProjectId: s.projectId,
       eligible: true,
@@ -10135,8 +10109,17 @@ describe("explicit forge automation Connect", () => {
         }
       }
       await expect(connect(input)).resolves.toMatchObject({ configured: true });
+      await db
+        .update(integrationLoopSeedStates)
+        .set({ catalogVersion: 0 })
+        .where(
+          and(
+            eq(integrationLoopSeedStates.projectId, s.projectId),
+            eq(integrationLoopSeedStates.provider, "github"),
+          ),
+        );
       const target = required(
-        (await listRemoteForgeSeedTargets(db, "github", { limit: 100, includeSettled: true }))
+        (await listRemoteForgeSeedTargets(db, "github", { limit: 100, projectId: s.projectId }))
           .targets[0],
       );
       expect(target.connection.connectionKey).toBe(input.connectionKey);

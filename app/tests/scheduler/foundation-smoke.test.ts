@@ -189,7 +189,6 @@ describe("durable scheduler foundation", () => {
         ...columns(),
         id: runtimeId,
         token: "wrong",
-        nextDueAt: null,
         now,
       }),
     ).toBe(false);
@@ -198,7 +197,7 @@ describe("durable scheduler foundation", () => {
         ...columns(),
         id: runtimeId,
         token: first.claimToken,
-        nextDueAt: new Date(now.getTime() + 5000),
+        outcome: { next: new Date(now.getTime() + 5000) },
         now,
       }),
     ).toBe(true);
@@ -230,7 +229,6 @@ describe("durable scheduler foundation", () => {
         ...columns(),
         id: runtimeId,
         token: retry.claimToken,
-        nextDueAt: null,
         now,
       }),
     ).toBe(false);

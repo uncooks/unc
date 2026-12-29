@@ -185,7 +185,6 @@ describePostgres("GitLab bot coverage concurrency", () => {
             : Promise.resolve({ denied: "transient" as const, repositoryObservations });
         },
         projects: () => Promise.resolve({ projects: [], nextCursor: null }),
-        lookup: () => Promise.reject(new Error("Unexpected lookup")),
       }));
       const fetched = barrier();
       const release = barrier();

@@ -532,19 +532,6 @@ export const forgeCommentReceiptSchema = z.strictObject({
   url: z.url(),
   authorId: forgeIdSchema,
 });
-export const forgeDeleteResultSchema = z.strictObject({
-  status: z.enum(["deleted", "alreadyAbsent"]),
-});
-export const forgeReactionSchema = z.enum([
-  "+1",
-  "-1",
-  "laugh",
-  "confused",
-  "heart",
-  "hooray",
-  "rocket",
-  "eyes",
-]);
 export const forgeMarkerSchema = z
   .string()
   .max(256)
@@ -562,21 +549,6 @@ export interface ForgeRuntimeOperations {
     input: z.infer<typeof readForgeItemInputSchema>;
     result: z.infer<typeof readForgeItemResultSchema>;
   };
-  readConversation: {
-    input: { target: ForgeTarget };
-    result: {
-      messages: {
-        id: string;
-        authorId: string | null;
-        authorName: string | null;
-        body: string;
-        createdAt: string;
-        url: string | null;
-        isBot: boolean;
-      }[];
-      truncated: boolean;
-    };
-  };
   getPostingIdentity: { input: { appSlug?: string }; result: { authorId: string; login: string } };
   getCommentTarget: {
     input: { target: ForgeTarget };
@@ -590,27 +562,6 @@ export interface ForgeRuntimeOperations {
   postComment: {
     input: { target: ForgeTarget; body: string };
     result: z.infer<typeof forgeCommentReceiptSchema>;
-  };
-  updateComment: {
-    input: { target: ForgeTarget; commentId: string; body: string };
-    result: z.infer<typeof forgeCommentReceiptSchema>;
-  };
-  deleteComment: {
-    input: { target: ForgeTarget; commentId: string };
-    result: z.infer<typeof forgeDeleteResultSchema>;
-  };
-  addReaction: {
-    input: {
-      target: ForgeTarget;
-      commentId: string;
-      reaction: z.infer<typeof forgeReactionSchema>;
-      authorId: string;
-    };
-    result: { reactionId: string };
-  };
-  removeReaction: {
-    input: { target: ForgeTarget; commentId: string; reactionId: string };
-    result: z.infer<typeof forgeDeleteResultSchema>;
   };
   findCommentByMarker: {
     input: { target: ForgeTarget; marker: string; authorId: string };

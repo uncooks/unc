@@ -868,15 +868,6 @@ export function createFakeSlackClient(options: FakeSlackOptions = {}): FakeSlack
       return Promise.resolve({ hash: `fake-view-hash-${String(viewHashSequence)}` });
     },
 
-    deleteInteractionResponse(opts) {
-      calls.push({ method: "response_url.delete", args: opts });
-      // Same refusal as the real client, for the same reason as below.
-      if (!isSlackResponseUrl(opts.responseUrl)) {
-        return Promise.reject(new SlackApiError("response_url", "invalid_response_url"));
-      }
-      return Promise.resolve();
-    },
-
     postInteractionResponse(opts) {
       calls.push({ method: "response_url", args: opts });
       // The real client refuses a non-Slack URL at the request. The fake must

@@ -33,7 +33,7 @@ import type {
 import { forgeAuthorityKind, type ForgeSendCoordinates, type ForgeProvider } from "./contracts";
 import { forgePublicCoordinatesSchema } from "./destinations";
 import { forgeConversationLabel } from "@/lib/forge-labels";
-import { forgeSendFence, recheckForgeSendDestination } from "./channel-kinds";
+import { recheckForgeSendDestination } from "./channel-kinds";
 import {
   createForgeSendPreparer,
   forgeRuntimeAbsent,
@@ -335,7 +335,6 @@ export function createForgeOutbound(
     prepareSend: createForgeSendPreparer(factory),
     rootRequired: () => false,
     sendAuthorityKind: forgeAuthorityKind(provider),
-    sendFence: (input) => forgeSendFence(provider, input),
     recheckDestination: recheckForgeSendDestination,
     resolveDisplayName(_db, input) {
       const parsed = forgePublicCoordinatesSchema.safeParse(input.coordinates);

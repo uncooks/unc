@@ -63,9 +63,7 @@ export async function prepareDeliveryAttachments(
       !preparer ||
       !Number.isSafeInteger(descriptor.size) ||
       descriptor.size < 0 ||
-      descriptor.size > preparer.policy.maxBytes ||
-      (preparer.policy.allowedMimeTypes &&
-        !preparer.policy.allowedMimeTypes.includes(descriptor.mime));
+      descriptor.size > preparer.policy.maxBytes;
     if (rejected || row.attempts >= ATTACHMENT_MAX_ATTEMPTS) {
       await db.transaction(async (tx) => {
         await lockRoutingDelivery(tx, context.delivery);

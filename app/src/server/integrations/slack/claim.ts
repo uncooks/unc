@@ -107,16 +107,12 @@ function hashToken(token: string): string {
  * `IntegrationRow` because a claim is a WORKSPACE fact — its identity keys are
  * `(accountId, provider, externalWorkspaceId, externalUserId)` — so it can be
  * issued from the connection itself, with no binding in the picture.
- * `projectId`/`id` are the issue-time binding context, which
- * `external_identity_claims` keeps as nullable audit provenance only.
  */
 export interface ClaimIssueIntegration {
   accountId: string;
   accountIntegrationId: string;
   provider: "slack";
   externalWorkspaceId: string;
-  projectId?: string | null;
-  id?: string | null;
 }
 
 interface ClaimIssueOptions {
@@ -305,8 +301,8 @@ async function issueClaimTokenInternal(
         id: claimId,
         accountId: opts.integration.accountId,
         accountIntegrationId: opts.integration.accountIntegrationId,
-        originProjectId: opts.integration.projectId ?? null,
-        originIntegrationId: opts.integration.id ?? null,
+        originProjectId: null,
+        originIntegrationId: null,
         provider: opts.integration.provider,
         externalWorkspaceId: opts.integration.externalWorkspaceId,
         externalUserId: opts.slackUser.id,

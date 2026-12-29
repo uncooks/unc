@@ -41,9 +41,6 @@ export interface GitlabHostOps {
     cursor?: GitlabProjectsCursor | null;
     pageSize?: number | null;
   }): Promise<{ projects: GitlabBotProject[]; nextCursor: GitlabProjectsCursor | null }>;
-  lookup(
-    path: string,
-  ): Promise<{ id: string; pathWithNamespace: string; defaultBranch: string | null }>;
 }
 
 export interface GitlabHostOpsInput {
@@ -69,7 +66,6 @@ export function gitlabHostOps(db: AppDbOrTx, input: GitlabHostOpsInput): GitlabH
     identity: () => provider.gitlabBotIdentity(),
     coverage: (userId) => provider.gitlabBotCoverageResult(userId),
     projects: (request) => provider.gitlabBotProjects(request),
-    lookup: (path) => provider.gitlabProjectLookup(path),
   };
 }
 

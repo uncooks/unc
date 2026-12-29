@@ -1920,12 +1920,16 @@ describe("core path", () => {
         connection,
         principalUserId: f.scaffold.userId,
         recipientProviderUserId: HUMAN,
-        sourceTaskId: f.scaffold.taskId,
         accessTarget: row.accessTarget,
         body: "Your attention is needed",
         idempotencyKey: "notice",
       };
       const notice = await f.db.transaction((tx) => createIntegrationUserNotice(tx, input));
+      expect(notice).toMatchObject({
+        sourceProjectId: null,
+        sourceTaskId: null,
+        sourceChannelId: null,
+      });
       expect((await f.db.transaction((tx) => createIntegrationUserNotice(tx, input))).id).toBe(
         notice.id,
       );
@@ -1990,7 +1994,9 @@ describe("core path", () => {
         }).toThrow("outbound_send_authority_proof_missing");
       });
       const job = createIntegrationOutboxDispatchJob(f.db);
-      for (const claim of await job.claim(f.db, { limit: 10 })) await job.run(claim);
+      const claimed = await job.claim(f.db, { limit: 10 });
+      expect(claimed.map((row) => row.id)).toContain(op.id);
+      for (const claim of claimed) await job.run(claim);
       expect(
         f.client.calls
           .filter((call) => call.method === "conversations.open")
@@ -2013,12 +2019,20 @@ describe("core path", () => {
         status: "sent",
         payload: op.payload,
       });
+      const beforeRevocationAttempts = f.client.calls.length;
       await f.db.transaction((tx) => revokeIntegrationUserNotice(tx, notice.id));
       await expect(
         f.db.transaction((tx) =>
           enqueueOutboxOp(tx, { ...send, idempotencyKey: "revoked-notice" }),
         ),
       ).rejects.toMatchObject({ code: "destination_unauthorized" });
+      expect(
+        await f.db
+          .select()
+          .from(integrationOutbox)
+          .where(eq(integrationOutbox.userNoticeId, notice.id)),
+      ).toMatchObject([{ id: op.id, status: "sent" }]);
+      expect(f.client.calls).toHaveLength(beforeRevocationAttempts);
     } finally {
       setSlackRoutingClientFactory();
       await destroyTestDatabase(f.pglite);

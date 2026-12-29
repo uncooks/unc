@@ -84,17 +84,12 @@ export function remoteForgeSeedTargetsQuery(
         isNotNull(r.forgeAutomation),
         input.projectId ? eq(r.projectId, input.projectId) : undefined,
         input.cursor ? gt(r.id, input.cursor) : input.projectId ? sql`${r.id} >= ''` : undefined,
-        input.includeSettled
-          ? undefined
-          : seedTargetPendingSql(
-              sql`${r}."project_id"`,
-              provider,
-              forgeSeedStorageKeySql(
-                sql`${r}."forge_automation"->>'connectionKey'`,
-                sql`${r}."id"`,
-              ),
-              FORGE_SEED_CATALOG_VERSION,
-            ),
+        seedTargetPendingSql(
+          sql`${r}."project_id"`,
+          provider,
+          forgeSeedStorageKeySql(sql`${r}."forge_automation"->>'connectionKey'`, sql`${r}."id"`),
+          FORGE_SEED_CATALOG_VERSION,
+        ),
       ),
     )
     .orderBy(asc(r.id))
@@ -105,7 +100,6 @@ export async function listRemoteForgeSeedTargets(
   db: AppDb,
   provider: ForgeProvider,
   input: Parameters<NonNullable<IntegrationProvider["listSeedTargets"]>>[1],
-  held?: (id: string) => void,
 ): ReturnType<NonNullable<IntegrationProvider["listSeedTargets"]>> {
   const limit = Math.max(1, Math.min(500, input.limit));
   const rows = await remoteForgeSeedTargetsQuery(db, provider, input, limit);
@@ -114,10 +108,7 @@ export async function listRemoteForgeSeedTargets(
   for (const row of page) {
     if (!row.forgeAutomation) continue;
     const frozen = await prepareForgeRemoteAuthority(db, row);
-    if (!frozen || !isForgeRemoteActivated(row, frozen)) {
-      held?.(row.remoteId);
-      continue;
-    }
+    if (!frozen || !isForgeRemoteActivated(row, frozen)) continue;
     targets.push({
       connection: {
         accountId: row.accountId,

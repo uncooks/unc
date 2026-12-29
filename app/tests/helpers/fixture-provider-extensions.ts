@@ -47,7 +47,7 @@ export function registerFixtureProviderExtensions(): void {
     },
   });
   registerAttachmentPreparer("fixture-extensions", {
-    policy: { maxBytes: 1024, allowedMimeTypes: ["text/plain"] },
+    policy: { maxBytes: 1024 },
     prepare: (descriptor) => prepare(descriptor),
   });
 }
@@ -148,14 +148,12 @@ type PreparationProvider = import("@/server/integrations/routing/registry").Inte
 export const fixturePreparation = {
   enrich: undefined as PreparationProvider["enrichOccurrence"],
   apply: undefined as PreparationProvider["applyStateFact"],
-  postCommit: undefined as PreparationProvider["runStateFactPostCommit"],
   witnessCalls: 0,
   senderCalls: 0,
   enrichCalls: 0,
   reset() {
     this.enrich = undefined;
     this.apply = undefined;
-    this.postCommit = undefined;
     this.witnessCalls = 0;
     this.senderCalls = 0;
     this.enrichCalls = 0;
@@ -200,9 +198,6 @@ export function registerFixturePreparationProvider(): void {
     resolveSender() {
       fixturePreparation.senderCalls++;
       return Promise.resolve(null);
-    },
-    runStateFactPostCommit(db, descriptors) {
-      return fixturePreparation.postCommit?.(db, descriptors) ?? Promise.resolve();
     },
     applyStateFact(tx, input) {
       if (!fixturePreparation.apply) throw new Error("Unconfigured state fixture");
@@ -284,12 +279,6 @@ export function registerFixtureIdentityProvider(): void {
       postable: false,
       rootRequired: () => false,
       sendAuthorityKind: "fixture_identity_send",
-      sendFence: (input) => ({
-        authorityKind: "fixture_identity_send",
-        projectId: null,
-        subject: "connection_user",
-        lockOwner: input.outboxRow.destination.connection.connectionKey,
-      }),
       recheckDestination: (tx, input, proof) => {
         assertSendAuthorityProof(tx, input, proof);
         return Promise.resolve({ ok: true });

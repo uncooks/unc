@@ -91,9 +91,9 @@ describe("core retention demand from owner writers", () => {
       })
       .where(eq(tasks.id, f.taskId));
     await expectRetentionRollback(db, (tx) =>
-      armConversationRetention(tx, f.taskId, { dueAt: new Date(2) }),
+      armConversationRetention(tx, f.taskId, { now: new Date(2) }),
     );
-    await db.transaction((tx) => armConversationRetention(tx, f.taskId, { dueAt: new Date(2) }));
+    await db.transaction((tx) => armConversationRetention(tx, f.taskId, { now: new Date(2) }));
     expect((await db.select().from(tasks).where(eq(tasks.id, f.taskId)))[0]).toMatchObject({
       conversationRetentionDueAt: past,
       conversationRetentionClaimToken: "active",

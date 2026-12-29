@@ -185,7 +185,6 @@ export interface MergeConflictEventPayload {
    * Used to dedupe across the pending → running → success hooks GitLab fires
    * for the same pipeline run (each carries the same MR snapshot).
    */
-  pipelineId?: number;
 }
 
 export interface MergeabilityClaim {
@@ -259,7 +258,6 @@ async function applyMergeConflictInTransaction(
       ...(headSha ? { headSha } : {}),
       prNumber: payload.prNumber,
       targetBranch: payload.targetBranch,
-      ...(payload.pipelineId == null ? {} : { pipelineId: payload.pipelineId }),
     },
   });
   if (!event) throw new Error("merge conflict event missing");

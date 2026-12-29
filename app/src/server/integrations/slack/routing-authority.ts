@@ -284,20 +284,6 @@ function compatibleSendCoordinates(
         live.data.thread_ts !== undefined))
   );
 }
-export function slackSendFence(input: OutboundDestinationInput) {
-  return input.subject === "connection_user"
-    ? {
-        authorityKind: SLACK_AUTHORITY,
-        lockOwner: input.connection.connectionKey,
-        projectId: null,
-        subject: "connection_user" as const,
-      }
-    : {
-        authorityKind: SLACK_AUTHORITY,
-        lockOwner: input.outboxRow.destination.connection.connectionKey,
-        projectId: input.projectId,
-      };
-}
 export function recheckSlackSendDestination(
   tx: Tx,
   input: OutboundDestinationInput,

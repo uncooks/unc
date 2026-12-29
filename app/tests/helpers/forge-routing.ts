@@ -196,9 +196,6 @@ export function fakeForgeClient() {
     readForgeItem: vi
       .fn<ForgeRuntimeProvider["readForgeItem"]>()
       .mockRejectedValue(new RuntimeRequiredError()),
-    readConversation: vi
-      .fn<ForgeRuntimeProvider["readConversation"]>()
-      .mockResolvedValue({ messages: [], truncated: false }),
     getPostingIdentity: vi
       .fn<ForgeRuntimeProvider["getPostingIdentity"]>()
       .mockResolvedValue({ authorId: "42", login: "unc[bot]" }),
@@ -210,20 +207,6 @@ export function fakeForgeClient() {
       authorId: "42",
       url: "https://github.com/acme/api/pull/1#issuecomment-19",
     }),
-    updateComment: vi.fn<ForgeRuntimeProvider["updateComment"]>().mockResolvedValue({
-      commentId: "19",
-      authorId: "42",
-      url: "https://github.com/acme/api/pull/1#issuecomment-19",
-    }),
-    deleteComment: vi
-      .fn<ForgeRuntimeProvider["deleteComment"]>()
-      .mockResolvedValue({ status: "deleted" }),
-    addReaction: vi
-      .fn<ForgeRuntimeProvider["addReaction"]>()
-      .mockResolvedValue({ reactionId: "23" }),
-    removeReaction: vi
-      .fn<ForgeRuntimeProvider["removeReaction"]>()
-      .mockResolvedValue({ status: "alreadyAbsent" }),
     findCommentByMarker: vi
       .fn<ForgeRuntimeProvider["findCommentByMarker"]>()
       .mockResolvedValue({ status: "notFound" }),
@@ -339,23 +322,6 @@ export async function insertForgeInbox(
   if (!row) throw new Error("missing forge inbox");
   return row;
 }
-
-export const FORGE_OPERATION_TYPES = [
-  "readConversation",
-  "getPostingIdentity",
-  "getCommentTarget",
-  "postComment",
-  "updateComment",
-  "deleteComment",
-  "addReaction",
-  "removeReaction",
-  "findCommentByMarker",
-  "getPullRequestTarget",
-  "listOpenPullRequestsByHead",
-  "resolveTagCommit",
-  "listForgeItems",
-  "readForgeItem",
-] as const;
 
 /** Explicit existing-task fixture: a published reply profile and its exact forge conversation. */
 export async function seedForgeTaskContinuation(

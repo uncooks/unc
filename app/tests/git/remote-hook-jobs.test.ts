@@ -971,7 +971,9 @@ describe("remote hook jobs", () => {
   it("wakes only the capable idle runtime for a deletion-owned hook", async () => {
     const { db, credentialWitness } = await setupVerifiedPat();
     const { createRemoteAutomation } = await import("@/server/git/remote-automation");
-    const { idle, jobs } = createRemoteAutomation(db, {
+    const { hasRuntimeDueWork, isRuntimeQuiet, markRuntimeIdleIfQuiet } =
+      await import("@/server/runtime/idle");
+    const { jobs } = createRemoteAutomation(db, {
       pending: () => Promise.resolve(false),
       claim: () => Promise.resolve(null),
       reconcile: () => Promise.resolve(null),
@@ -1008,24 +1010,24 @@ describe("remote hook jobs", () => {
       });
     await db.insert(projectHookReconciles).values({ projectId, dueAt: past });
     // The ordinary remote cleanup itself is due, not the unbound job.
-    expect(await idle.hasRuntimeDueWork(db, "ready", now)).toBe(true);
+    expect(await hasRuntimeDueWork(db, "ready", now)).toBe(true);
     await db.update(projectHookCleanups).set({ dueAt: null });
-    expect(await idle.hasRuntimeDueWork(db, "ready", now)).toBe(false);
+    expect(await hasRuntimeDueWork(db, "ready", now)).toBe(false);
     await db.update(projectHookCleanups).set({ dueAt: past });
     await db.update(projects).set({ canvasDeletionStartedAt: now });
     await db
       .insert(hardDeletionRequests)
       .values({ id: projectId, kind: "project", projectId, accountId });
     await db.update(projectHookCleanups).set({ deletionRequestId: projectId });
-    expect(await idle.hasRuntimeDueWork(db, "old", now)).toBe(false);
-    expect(await idle.hasRuntimeDueWork(db, "ready", now)).toBe(true);
-    expect(await idle.isRuntimeQuiet(db, "ready", now)).toBe(false);
+    expect(await hasRuntimeDueWork(db, "old", now)).toBe(false);
+    expect(await hasRuntimeDueWork(db, "ready", now)).toBe(true);
+    expect(await isRuntimeQuiet(db, "ready", now)).toBe(false);
     await db.update(accounts).set({ deletionStartedAt: now });
     await db.update(hardDeletionRequests).set({ dueAt: null });
     await db.insert(hardDeletionRequests).values({ id: accountId, kind: "account", accountId });
-    expect(await idle.hasRuntimeDueWork(db, "ready", now)).toBe(false);
+    expect(await hasRuntimeDueWork(db, "ready", now)).toBe(false);
     await db.update(projectHookCleanups).set({ deletionRequestId: accountId });
-    expect(await idle.hasRuntimeDueWork(db, "ready", now)).toBe(true);
+    expect(await hasRuntimeDueWork(db, "ready", now)).toBe(true);
     const capabilities = [REPOSITORY_BOUND_HOOKS_CAPABILITY];
     await connectTestRuntime(db, "ready", {
       session: registerStubRuntimeSocket("ready", capabilities),
@@ -1039,11 +1041,11 @@ describe("remote hook jobs", () => {
       session: registerStubRuntimeSocket("old", capabilities),
     });
     const at = new Date();
-    expect(await idle.hasRuntimeDueWork(db, "ready", at)).toBe(false);
-    expect(await idle.isRuntimeQuiet(db, "ready", at)).toBe(false);
-    expect(await db.transaction((tx) => idle.markRuntimeIdleIfQuiet(tx, "ready", at))).toBe(false);
+    expect(await hasRuntimeDueWork(db, "ready", at)).toBe(false);
+    expect(await isRuntimeQuiet(db, "ready", at)).toBe(false);
+    expect(await db.transaction((tx) => markRuntimeIdleIfQuiet(tx, "ready", at))).toBe(false);
     await db.update(projectHookCleanups).set({ providerDispatchLeaseUntil: past, dueAt: null });
-    expect(await idle.isRuntimeQuiet(db, "ready", at)).toBe(true);
+    expect(await isRuntimeQuiet(db, "ready", at)).toBe(true);
   });
 
   it("parks a permanent operation failure without suppressing a sibling or rotated generation", async () => {

@@ -137,7 +137,6 @@ export interface ServeStoredFileOptions {
   route: FileRoute;
   metadata: FileServingMetadata;
   hasExactCapability: boolean;
-  proxyPreviews?: boolean;
   previewTtlSeconds?: number;
   downloadTtlSeconds?: number;
 }
@@ -166,9 +165,7 @@ export async function serveStoredFile(
   if (
     storage.backend === "s3" &&
     !hasExactCapability &&
-    (download ||
-      (!(options.proxyPreviews ?? env.FILE_STORAGE_PROXY_PREVIEWS) &&
-        !mustProxyPreview(route, metadata)))
+    (download || (!env.FILE_STORAGE_PROXY_PREVIEWS && !mustProxyPreview(route, metadata)))
   ) {
     const url = await storage.signGet(key, {
       contentType: headers["Content-Type"] ?? "application/octet-stream",

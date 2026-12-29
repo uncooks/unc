@@ -118,11 +118,7 @@ export async function canDisclosePreviewTarget(
         stage: "followup",
       },
     ]);
-    return (
-      !("refused" in checked) &&
-      checked.pending.length === 0 &&
-      checked.destinations[0]?.destination.privacy === "public"
-    );
+    return !("refused" in checked) && checked.destinations[0]?.destination.privacy === "public";
   }
   const viewer = { userId: viewerUserId, accountId: inbox.accountId, projectId: target.projectId };
   for (const channel of channels) {

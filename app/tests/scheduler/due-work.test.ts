@@ -210,7 +210,6 @@ describe("due-work", () => {
           ...safetyColumns,
           id: "a",
           token: String(projected?.claimToken),
-          nextDueAt: null,
           now: NOW,
         }),
       ).toBe(true);
@@ -273,7 +272,6 @@ describe("due-work", () => {
             ...safetyColumns,
             id: "a",
             token: "foreign",
-            nextDueAt: null,
             now: NOW,
           }),
         ).toBe(false);
@@ -283,7 +281,7 @@ describe("due-work", () => {
             ...safetyColumns,
             id: "a",
             token: row.claimToken,
-            nextDueAt: offset === null ? null : at(offset),
+            outcome: { next: offset === null ? null : at(offset) },
             now: NOW,
           }),
         ).toBe(true);
@@ -297,7 +295,7 @@ describe("due-work", () => {
             ...safetyColumns,
             id: "a",
             token: row.claimToken,
-            nextDueAt: at(9000),
+            outcome: { next: at(9000) },
             now: NOW,
           }),
         ).toBe(false);
@@ -311,7 +309,6 @@ describe("due-work", () => {
         ...safetyColumns,
         id: "a",
         token: row.claimToken,
-        nextDueAt: null,
         now: NOW,
       });
       expect((await load())[0]).toMatchObject({ id: "a", safetyCheckAt: null, claimToken: null });
@@ -343,7 +340,6 @@ describe("due-work", () => {
           ...safetyColumns,
           id: "a",
           token: first.claimToken,
-          nextDueAt: null,
           now: at(61_001),
         }),
       ).toBe(false);
@@ -374,7 +370,6 @@ describe("due-work", () => {
             ...safetyColumns,
             id: "a",
             token: row.claimToken,
-            nextDueAt: null,
             now: NOW,
           });
           throw new Error("rollback");
@@ -3290,7 +3285,6 @@ describe("transactional task quiescence demand", () => {
         ...quiescenceColumns,
         id: task.taskId,
         token,
-        nextDueAt: null,
         now: at(2000),
       });
       expect(await load()).toMatchObject({ quiescenceDueAt: at(1000), quiescenceClaimToken: null });

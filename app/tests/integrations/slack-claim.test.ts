@@ -668,7 +668,11 @@ describe("self-serve claim", () => {
       if (!token) throw new Error("admin claim token missing from DM");
 
       const [row] = await db.select().from(externalIdentityClaims).limit(1);
-      expect(row?.adminIssued).toBe(true);
+      expect(row).toMatchObject({
+        adminIssued: true,
+        originProjectId: null,
+        originIntegrationId: null,
+      });
       expect(row?.deliveryPendingAt).toBeNull();
       expect((await describeClaim(db, token)).state).toBe("open");
 

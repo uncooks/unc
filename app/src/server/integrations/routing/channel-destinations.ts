@@ -102,21 +102,18 @@ export async function checkTaskChannelDestinations(
   | AuthorityRefusal
   | {
       destinations: readonly CheckedTaskChannelDestination[];
-      pending: "permission_witness"[];
     }
 > {
   const checked: CheckedTaskChannelDestination[] = [];
-  const pending = new Set<"permission_witness">();
   for (const input of uniqueDestinationInputs(inputs)) {
     const kind = channelKind(input);
     if (!kind) return { refused: "channel_kind_unknown" };
     const result = await kind.checkDestination(tx, input);
     const destination = checkedDestination(result);
     if ("refused" in destination) return destination;
-    if (!("refused" in result)) for (const item of result.pending ?? []) pending.add(item);
     checked.push({ channel: input.channel, destination });
   }
-  return { destinations: checked, pending: [...pending] };
+  return { destinations: checked };
 }
 
 export interface PreparedTaskChannelDestinations {

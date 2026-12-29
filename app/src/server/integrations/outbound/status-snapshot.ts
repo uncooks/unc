@@ -98,13 +98,9 @@ export async function completeChannelStatusSnapshot(
  * settlement per task refreshes it from the final state. A handle without a
  * dispatch collection refreshes inline.
  */
-export async function markChannelStatusDirty(
-  tx: Tx,
-  taskId: string,
-  options: { refreshReceipts?: boolean } = {},
-): Promise<void> {
-  if (demandChannelStatusSettlement(tx, taskId, options)) return;
-  await refreshChannelStatusSnapshots(tx, taskId, options);
+export async function markChannelStatusDirty(tx: Tx, taskId: string): Promise<void> {
+  if (demandChannelStatusSettlement(tx, taskId)) return;
+  await refreshChannelStatusSnapshots(tx, taskId);
 }
 
 /** Task owner tx only. Side and DM routes participate without public fanout. */

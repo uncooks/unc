@@ -858,12 +858,11 @@ describe("ask user modal", () => {
       const view = buildAskUserModal({
         questions: [{ content: "Ship it?" }],
         todoSeq: 1,
-        metadata: { v: 1, tok: "tok", r: "https://hooks.slack.com/x" },
+        metadata: { v: 1, tok: "tok" },
       });
       expect(JSON.parse(view.private_metadata as string)).toEqual({
         v: 1,
         tok: "tok",
-        r: "https://hooks.slack.com/x",
       });
     });
   });
