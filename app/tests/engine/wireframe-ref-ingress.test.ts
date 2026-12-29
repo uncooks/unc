@@ -432,11 +432,12 @@ describe("wireframe ref ingress authority", () => {
     await expect(resolveMcpWireframeReadAuthority(db, session, linked.ref)).resolves.toMatchObject({
       linked: true,
       revisionId: linked.id,
+      readAuthority: { branch: "link" },
     });
 
     await db.delete(projectLinks).where(eq(projectLinks.id, linkId));
     await expect(resolveMcpWireframeReadAuthority(db, session, linked.ref)).rejects.toThrow(
-      "wireframe is unavailable",
+      `Ref not found: ${linked.ref}`,
     );
   });
 
