@@ -110,7 +110,7 @@ export function newTodoTargetDecision(
     if (agent.pid !== null) {
       return {
         kind: "refuse",
-        message: `${wire} is shutting down, use workers assign again once it has stopped`,
+        message: `${wire} is shutting down, try again once it has stopped`,
       };
     }
     return { kind: "revive", clearStop: true, resetUserError, reserve: hasNoProcess(agent) };

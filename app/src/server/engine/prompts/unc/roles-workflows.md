@@ -45,7 +45,7 @@ Ask user if they want to build a conflict between agents into workflow, i.e. e2e
 
 A task is solo only while it has no non-validator colleague other than the coordinator. Colleagues in every state, including stopped and errored, count; validators and workflow role declarations alone do not count. A workflow can have zero worker roles and can be named `solo` with a `coordinator-solo` role, but those names do not determine task state or select a separate default prompt.
 
-The ordinary coordinator prompt tells it to refresh `workers list` before deciding to work alone, then explore, implement, test and commit directly while alone. The `workers` CLI is available whether or not colleagues have joined. When useful, the coordinator can ask the user to add colleagues through the sidebar "+" or a chat mention. Once a non-validator colleague joins, it delegates suitable work with `workers assign` and questions with `workers ask`, integrating results and doing uncovered work itself. Role prompts should focus on scope and guardrails rather than restating these mechanics.
+The ordinary coordinator prompt tells it to refresh `workers list` before deciding to work alone, then explore, implement, test and commit directly while alone. The `workers` CLI is available whether or not colleagues have joined. When useful, the coordinator can ask the user to add colleagues through the sidebar "+" or a chat mention. Once a non-validator colleague joins, it delegates suitable work with `todos assign` and questions with `todos ask`, integrating results and doing uncovered work itself. Role prompts should focus on scope and guardrails rather than restating these mechanics.
 
 ### Archive over delete
 

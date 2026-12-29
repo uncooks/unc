@@ -658,11 +658,11 @@ async function deliverGoalieChildNotice(
 }
 
 /** The goal-side question todo mirroring a child's question, or null once it is unmirrored. */
-async function loadGoalQuestionMirrorRef(
+async function loadGoalQuestionMirror(
   db: AppDb,
   goalTaskId: string,
   childQuestionId: string,
-): Promise<string | null> {
+): Promise<{ questionRef: string; questionSeq: number } | null> {
   const [mirror] = await db
     .select({ seq: todos.seq, taskNumber: tasks.number, projectSlug: projects.slug })
     .from(todos)
@@ -670,7 +670,12 @@ async function loadGoalQuestionMirrorRef(
     .innerJoin(projects, eq(projects.id, tasks.projectId))
     .where(and(eq(todos.taskId, goalTaskId), eq(todos.linkedTodoId, childQuestionId)))
     .limit(1);
-  return mirror ? formatTodoRef(mirror.projectSlug, mirror.taskNumber, mirror.seq) : null;
+  return mirror
+    ? {
+        questionRef: formatTodoRef(mirror.projectSlug, mirror.taskNumber, mirror.seq),
+        questionSeq: mirror.seq,
+      }
+    : null;
 }
 
 /** Compose and deliver a prepared goalie child notice. Strict delivery throws on a drop. */
@@ -698,9 +703,9 @@ export async function sendGoalieChildNotice(
     input = { ...childData, reason: "review", reviewHint: reviewHint?.hint ?? null };
   } else {
     // The goalie answers the goal-side mirror of the child's question.
-    const questionRef = await loadGoalQuestionMirrorRef(db, opts.goalTaskId, questionId);
-    if (questionRef === null) return "not_applicable";
-    input = { ...childData, reason: "escalation", questionRef };
+    const mirror = await loadGoalQuestionMirror(db, opts.goalTaskId, questionId);
+    if (mirror === null) return "not_applicable";
+    input = { ...childData, reason: "escalation", ...mirror };
   }
   const reviewedAttemptId = reviewHint?.hint?.kind === "result" ? reviewHint.attemptId : undefined;
   const payload = (
