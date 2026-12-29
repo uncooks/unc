@@ -27,7 +27,6 @@ import {
   receiveRemoteWebhook,
   type RemoteWebhookReceiverDeps,
 } from "@/server/git/remote-webhook-receiver";
-import { runtimeRepositoryDemandSql } from "@/server/runtime/repository-reach";
 import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
 import { ownerEvidence, reconcilePinnedCiDemand } from "./ci-demand";
 import { expireForgeCiHead } from "./ci-expiry";
@@ -38,7 +37,7 @@ import { REQUEST_KEY } from "./machine-inbox";
 import { createForgeRemoteIngress, stageVerified, type VerifiedStage } from "./remote-ingress";
 import { requestsFor } from "./request-fence";
 import { armRequest, pollRequest, retireSupersededRequests } from "./request-work";
-import { guardTagBirthsBeforeProjectCascade, recoverMachineFacts } from "./staged-repository-facts";
+import { recoverMachineFacts } from "./staged-repository-facts";
 
 /** @public Only the exclusive scheduler owns this adapter. No timers or startup side effects. */
 export function createForgeMachine(
@@ -164,10 +163,6 @@ export function createForgeMachine(
       });
     }
   }
-  async function onAccess() {
-    await refresh();
-    await tags.drain();
-  }
   async function replay() {
     await recoverRemoteHookDeliveries(db, consumer);
     await recoverMachineFacts(db);
@@ -177,12 +172,8 @@ export function createForgeMachine(
     consumer,
     ci,
     tags,
-    guardTagBirthsBeforeProjectCascade,
     committed,
-    sweep,
     refresh,
-    reconnect: onAccess,
-    accessChanged: onAccess,
     drain,
     replay,
     async restart() {
@@ -214,7 +205,5 @@ export function createForgeMachine(
       runReviewNotificationJob(db, task, now, true),
     probe: (effect: Parameters<typeof handleMergeabilityProbe>[1]) =>
       handleMergeabilityProbe(db, effect, true),
-    demand: (runtimeId: string, now?: Date, mode?: "exact" | "candidate") =>
-      runtimeRepositoryDemandSql(runtimeId, now, mode),
   };
 }

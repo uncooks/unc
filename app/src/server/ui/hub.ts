@@ -370,14 +370,6 @@ export function createUiHub(replication: () => BrowserPublicationPort = browserP
     await publishUiTaskRawLocal(db, taskId, text);
     await replication().publish(db, { type: "task-raw", taskId, text });
   }
-  async function publishUiTaskRawByVerbosity(
-    db: AppDb,
-    taskId: string,
-    texts: Readonly<Record<ChatVerbosity, string>>,
-  ): Promise<void> {
-    await publishUiTaskRawByVerbosityLocal(db, taskId, texts);
-    await replication().publish(db, { type: "task-verbosity", taskId, texts });
-  }
   function publishPtyOutput(source: PtyExecutionWitness, data: string): void {
     publishPtyOutputLocal(source, data);
     replication().pty({ source, data });
@@ -395,21 +387,6 @@ export function createUiHub(replication: () => BrowserPublicationPort = browserP
       taskId: row.taskId,
       eventId: row.id,
     });
-  }
-
-  /** True when at least one browser is currently viewing this task (has an open
-   *  `/ws/ui` socket). Used to skip snapshot recomputation for unviewed tasks. */
-  function hasUiTaskSubscribers(taskId: string): boolean {
-    const set = socketsByTaskId.get(taskId);
-    return replication().enabled || (set?.size ?? 0) > 0;
-  }
-
-  /** True when at least one browser is viewing ANY task (has an open `/ws/ui`
-   *  socket). A cheap map-size gate for fan-out paths that would otherwise query
-   *  the DB to find a target task id before they even know whether anyone's
-   *  watching (e.g. the goal-children parent push). */
-  function hasAnyUiTaskSubscribers(): boolean {
-    return replication().enabled || socketsByTaskId.size > 0;
   }
 
   /** Broadcast a pre-serialized, non-persisted control frame to one task's sockets. */
@@ -730,10 +707,7 @@ export function createUiHub(replication: () => BrowserPublicationPort = browserP
     registerUiTaskSubscriber,
     publishUiTaskEvent,
     publishUiTaskEventInTransaction,
-    hasUiTaskSubscribers,
-    hasAnyUiTaskSubscribers,
     publishUiTaskRaw,
-    publishUiTaskRawByVerbosity,
     publishPtyOutput,
     addPtyStreamer,
     reservePtyStart,
@@ -762,10 +736,7 @@ export const {
   registerUiTaskSubscriber,
   publishUiTaskEvent,
   publishUiTaskEventInTransaction,
-  hasUiTaskSubscribers,
-  hasAnyUiTaskSubscribers,
   publishUiTaskRaw,
-  publishUiTaskRawByVerbosity,
   publishPtyOutput,
   addPtyStreamer,
   reservePtyStart,

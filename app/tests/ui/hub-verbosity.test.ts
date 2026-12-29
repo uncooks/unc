@@ -355,14 +355,19 @@ describe("replicated task publications", () => {
       expect(revoked.sentMessages).toHaveLength(0);
       expect(revoked.closes).toEqual([1008]);
       expect(unrelated.sentMessages).toHaveLength(0);
-      await hubA.publishUiTaskRawByVerbosity(db, TASK_ID, {
-        concise: "concise-snapshot",
-        verbose: "verbose-snapshot",
+      await portA.publish(db, {
+        type: "task-verbosity",
+        taskId: TASK_ID,
+        texts: {
+          concise: "concise-snapshot",
+          verbose: "verbose-snapshot",
+        },
       });
       await vi.waitFor(() => {
         expect(concise.sentMessages).toEqual(["concise-snapshot"]);
       });
       expect(verbose.sentMessages.at(-1)).toBe("verbose-snapshot");
+      expect(local.sentMessages).toHaveLength(1);
       // Entity frames with an agent patch reach every authorized socket on both
       // replicas unchanged.
       await hubA.publishUiTaskRaw(db, TASK_ID, agentPatchedEntityFrame);
@@ -393,7 +398,7 @@ describe("replicated task publications", () => {
         );
       });
       expect(verbose.sentMessages.some((text) => text.includes("stale"))).toBe(false);
-      expect(local.sentMessages).toHaveLength(3);
+      expect(local.sentMessages).toHaveLength(2);
       await endpointB.disconnect();
       await hubA.publishUiTaskRaw(db, TASK_ID, "missed-snapshot");
       expect(verbose.closes).toHaveLength(0);

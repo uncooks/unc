@@ -4452,7 +4452,8 @@ describePostgres("remote webhook transport", () => {
         const { CoverageChangedError } = await import("@/server/git/coverage-changed-error");
         const { anchor } = await requireRemoteSelection(first.db, b.target);
         const { createForgeMachine } = await import("@/server/integrations/forge/machine");
-        const { runtimeRepositoryInFlightSql } = await import("@/server/runtime/repository-reach");
+        const { runtimeRepositoryDemandSql, runtimeRepositoryInFlightSql } =
+          await import("@/server/runtime/repository-reach");
         const m = createForgeMachine(first.db, { upgrade: () => Promise.resolve() });
         consumer = m.consumer;
         const raw = {
@@ -4470,8 +4471,11 @@ describePostgres("remote webhook transport", () => {
         ).toBe(200);
         const other = await createTestRuntime(first.db, { accountId });
         const wake = async (id: string, mode: "exact" | "candidate" = "exact") =>
-          (await first.db.execute(sql`select ${m.demand(id, undefined, mode)} is true as wake`))
-            .rows[0]?.wake;
+          (
+            await first.db.execute(
+              sql`select ${runtimeRepositoryDemandSql(id, undefined, mode)} is true as wake`,
+            )
+          ).rows[0]?.wake;
         const busy = async (id: string) =>
           (await first.db.execute(sql`select ${runtimeRepositoryInFlightSql(id)} as busy`)).rows[0]
             ?.busy;

@@ -131,7 +131,7 @@ import { getMcpJwtSecret, signMcpJwt } from "@/server/mcp/auth";
 import * as mcpAuthRequest from "@/server/mcp/auth-request";
 import { handleMcpRequest } from "@/server/mcp/handler";
 import { tryHandleUiUpgrade } from "@/server/ui/connection";
-import { hasUiTaskSubscribers } from "@/server/ui/hub";
+import { uiSubscriberCountForTests } from "@/server/ui/hub";
 import { hasUserSubscribers } from "@/server/ui/user-hub";
 import { tryHandleUserUpgrade } from "@/server/ui/user-connection";
 import { must, waitFor } from "./assert";
@@ -2950,7 +2950,7 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
     }
     const ui = await openBrowserSocket(`/ws/ui?taskId=${scaffold.taskId}`, account.cookie);
     await settle([ui.ws, account.user]);
-    expect(hasUiTaskSubscribers(scaffold.taskId)).toBe(true);
+    expect(uiSubscriberCountForTests(scaffold.taskId)).toBeGreaterThan(0);
     expect(hasUserSubscribers(scaffold.accountId)).toBe(true);
     return {
       account,

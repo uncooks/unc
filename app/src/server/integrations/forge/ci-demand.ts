@@ -338,7 +338,6 @@ interface Evidence {
   attemptId?: string;
   pushId?: string;
 }
-type Hint = (lane: "ci" | "delivery", id: string) => void;
 
 async function writeDemand(
   tx: Tx,
@@ -346,7 +345,7 @@ async function writeDemand(
   owner: StructuralCiOwner,
   authority: ForgeFrozenAuthority,
   replay: boolean,
-  producer?: { readerless: boolean; hint?: Hint },
+  producer?: { readerless: boolean },
 ) {
   if (owner.displaced || (owner.linked && !owner.attempt?.designation)) return false;
   if (input.pushId && input.pushId !== owner.pushId) return false;
@@ -379,8 +378,7 @@ async function writeDemand(
     for (const request of requestsFor(owner, input.sha, task?.base ?? null)) {
       if (input.artifactId && request.artifactId !== input.artifactId) continue;
       const id = await armOwnedRequest(tx, request, authority, false, producer.readerless);
-      if (id) producer.hint?.("delivery", id);
-      else if (request.designationId && input.attemptId)
+      if (!id && request.designationId && input.attemptId)
         throw Error("Missing live publication request");
     }
   } else if (owner.linked && owner.pin.provider === "gitlab" && attempt?.designation) {
@@ -411,22 +409,6 @@ async function writeDemand(
     replay,
   );
   await publish();
-  if (producer?.hint) {
-    const [head] = await tx
-      .select({ id: forgeCiHeadStates.id })
-      .from(forgeCiHeadStates)
-      .where(
-        and(
-          eq(forgeCiHeadStates.accountId, authority.accountId),
-          eq(forgeCiHeadStates.provider, authority.provider),
-          eq(forgeCiHeadStates.host, authority.repository.host),
-          eq(forgeCiHeadStates.forgeRepoId, authority.repository.id),
-          eq(forgeCiHeadStates.headSha, input.sha),
-        ),
-      );
-    if (!head) throw Error("Missing pinned demand");
-    producer.hint("ci", head.id);
-  }
   return true;
 }
 
@@ -445,7 +427,7 @@ export async function prelockEvidenceAccount(tx: Tx, projectId: string) {
 }
 
 /** False denotes inapplicable evidence, never a failed durable write. */
-export async function admitEvidence(tx: Tx, e: Evidence, hint?: Hint) {
+export async function admitEvidence(tx: Tx, e: Evidence) {
   const sha = e.sha.toLowerCase();
   const locked = await lockedCiEvidence(tx, e.taskId, sha);
   const owner = locked?.witness;
@@ -456,7 +438,6 @@ export async function admitEvidence(tx: Tx, e: Evidence, hint?: Hint) {
     : readerlessCiAuthority(locked.accountId, owner.pin);
   return writeDemand(tx, { ...e, sha }, owner, authority, false, {
     readerless: !locked.owner,
-    hint,
   });
 }
 

@@ -1,14 +1,10 @@
 import { z } from "zod";
-import { accessChanged, placeableAccount, type Attachment } from "./machine-access";
 import type { AppDb } from "@/server/db/client";
 import { startContentionRetry } from "@/server/db/retry";
 import { restartBatch, restartItem } from "@/server/git/forge-recovery";
 import { retryDirectById } from "@/server/git/remote-hook-delivery";
 import type { DueWorkJob } from "@/server/scheduler/due-work";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
-import { deferAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
-import type { Tx } from "@/server/task-state/tx";
-import { admitEvidence } from "./ci-demand";
 import { availableCiReaders } from "./ci-pinned-owners";
 import type { createForgeMachine } from "./machine";
 import { discover, type Candidate, type Lane, type Round } from "./machine-discovery";
@@ -146,11 +142,6 @@ function laneJob(lane: Lane, run: (item: Candidate) => Promise<boolean>) {
   };
 }
 
-type Evidence = { taskId: string; sha: string } & (
-  | { pushId: string }
-  | { attemptId: string }
-  | { artifactId: string }
-);
 /** @public Exclusive scheduler composition. Construct once per database; no registration here. */
 export function createForgeMachineJobs(db: AppDb, machine: Machine) {
   const { ci, tags } = machine;
@@ -221,33 +212,14 @@ export function createForgeMachineJobs(db: AppDb, machine: Machine) {
     lanes[lane].hint(id);
     wakeDueWorkJobs([name(lane)]);
   }
-  function defer(lane: Lane, id: string) {
-    return deferAfterCommit("Forge " + lane, () => {
-      committed(lane, id);
-      return Promise.resolve();
-    });
-  }
   return {
     jobs: Object.values(lanes).map((l) => l.job),
     committed,
-    defer,
-    // Placeability must durably recheck exact parked owners in the same
-    // transaction as the transition, before any optional reconnect hint.
-    placeable: placeableAccount,
     reconnect(account: string) {
       committed("parked", account);
       wakeDueWorkJobs(
         (["ci", "ciLease", "delivery", "deliveryLease", "tags", "facts"] as const).map(name),
       );
-    },
-    // The caller must not acknowledge the integration change until this finishes.
-    async accessChanged(tx: Tx, r: Attachment) {
-      await accessChanged(tx, r, (id) => defer("ci", id));
-    },
-    // Producer supplies exactly one committed witness. A refusal must not be
-    // treated as successful admission by a producer owing durable demand.
-    async evidence(tx: Tx, e: Evidence) {
-      return admitEvidence(tx, e, defer);
     },
   };
 }
