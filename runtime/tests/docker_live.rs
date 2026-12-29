@@ -152,7 +152,7 @@ fn reclaim_upstream() -> Option<PathBuf> {
 /// an agent's proxy only admits binds below its own trees, so the test brings
 /// a private copy instead.
 fn stage_helper(stage: &Path) -> unc_runtime::docker::reclaim::Reclaimer {
-    let exe = PathBuf::from(env!("CARGO_BIN_EXE_unc"));
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_runtime"));
     let staged_exe = stage.join("unc");
     std::fs::copy(&exe, &staged_exe).unwrap();
     let ldd = Command::new("ldd").arg(&exe).output().expect("ldd");

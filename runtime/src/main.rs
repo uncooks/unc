@@ -9,7 +9,7 @@ use unc_runtime::ws_client::{WsClient, WsClientConfig};
 
 #[derive(Parser, Default)]
 #[allow(clippy::large_enum_variant)]
-#[command(name = "unc")]
+#[command(name = "runtime")]
 enum Cli {
     /// Interactive CLI harness (local development).
     #[default]

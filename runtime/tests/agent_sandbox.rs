@@ -89,7 +89,7 @@ fn fixture() -> Option<&'static Fixture> {
             let sandbox = sandbox::install(&repos, &home).unwrap();
             assert!(sandbox.agent("probe").is_enforced());
             // Git starts through the real helper, as in production.
-            sandbox::exec_helper::set_helper(Some(env!("CARGO_BIN_EXE_unc").into()));
+            sandbox::exec_helper::set_helper(Some(env!("CARGO_BIN_EXE_runtime").into()));
             let outbox = home.join(".unc/outbox.jsonl");
             std::fs::write(&outbox, format!("{{\"marker\":\"{MARKER}\"}}\n")).unwrap();
             Some(Fixture {
@@ -429,7 +429,7 @@ fn tool_git_cannot_read_protected_files() {
     let repo = fx.worktree("tool-git");
     assert_eq!(
         sandbox::git_command().get_program(),
-        env!("CARGO_BIN_EXE_unc"),
+        env!("CARGO_BIN_EXE_runtime"),
         "git starts through the exec helper"
     );
     let git = |args: &[&str]| {
@@ -591,7 +591,7 @@ fn helper_drops_the_fenced_group() {
         eprintln!("skipping: no ambient CAP_SETGID or no supplementary group");
         return;
     };
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_unc"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_runtime"));
     cmd.args([sandbox::exec_helper::HELPER_ARG, "--fence", "groups"]);
     for gid in kept {
         cmd.arg("--group").arg(gid.to_string());
@@ -933,7 +933,7 @@ async fn toolchain_startup_refuses_unlink_error_and_consumes_mise_permit_before_
     .unwrap();
     std::fs::set_permissions(opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
     let launch = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_unc"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_runtime"));
         command
             .args([
                 "connect",
@@ -1010,7 +1010,7 @@ struct RuntimeChildView {
     runtime_environ: String,
 }
 
-/// Start `unc connect` against a closed port with a stub `opencode` on PATH.
+/// Start `runtime connect` against a closed port with a stub `opencode` on PATH.
 /// The boot probe runs the stub in the runtime-tool domain; the stub records
 /// its own environment and tries the runtime's.
 fn run_runtime() -> (Child, RuntimeChildView) {
@@ -1048,7 +1048,7 @@ fn run_runtime() -> (Child, RuntimeChildView) {
     .unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_unc"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_runtime"));
     cmd.arg("connect")
         .args(["--url", "ws://127.0.0.1:1/ws/runtime"])
         .args(["--runtime-id", "01J0000000000000000000SBX0"])

@@ -25,7 +25,7 @@ async fn claude_resume_sender_needs_no_node_and_stays_live_for_peer_check() {
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("start");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let mut helper = tokio::process::Command::new(env!("CARGO_BIN_EXE_unc"))
+    let mut helper = tokio::process::Command::new(env!("CARGO_BIN_EXE_runtime"))
         .arg(RESUME_HOOK_ARG)
         .arg(&socket)
         .env_clear()
@@ -104,7 +104,7 @@ impl Fixture {
     }
     fn start(&self, port: u16, adapters: &str) -> Runtime {
         let log = std::fs::File::create(self.root.path().join("runtime.log")).unwrap();
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_unc"));
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_runtime"));
         command
             .args([
                 "connect",
@@ -495,7 +495,7 @@ async fn init_launch_signer_denials_exit_78_before_storage_or_spawn() {
                 "--mode",
                 "kata",
                 "--",
-                "unc",
+                "runtime",
                 "connect",
                 "--url",
                 &format!("ws://{addr}/ws/runtime"),
