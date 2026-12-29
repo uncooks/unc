@@ -347,7 +347,7 @@ function branchAtHeadSql(sha: string | SQL) {
   )`;
 }
 
-function designationDisplaced(taskId: SQL, id: SQL, sha: string | SQL) {
+export function designationDisplaced(taskId: SQL, id: SQL, sha: string | SQL) {
   return sql`exists(select 1 from integration_inbox i where i.task_id=${taskId} and i.connection_key='forge_machine:request:v1'
      and i.payload->>'designationId'=${id} and i.payload->>'sha'=${sha}
      and (i.access_target#>>'{frozen,gitlabCiProof,status}'='displaced' or i.access_target#>>'{frozen,status}' in ('advanced','retargeted')))`;
@@ -804,7 +804,7 @@ export async function lockedCiEvidence(
   taskId: string,
   headSha: string,
   publication?: true,
-  mode: "reader" | "check" = "reader",
+  mode: "reader" | "check" | "status" = "reader",
 ) {
   const [project] = await tx
     .select({ accountId: projects.accountId, project: projects.id })
@@ -812,8 +812,10 @@ export async function lockedCiEvidence(
     .innerJoin(projects, eq(projects.id, tasks.projectId))
     .where(eq(tasks.id, taskId));
   if (!project || !/^[a-f0-9]{40}$/i.test(headSha)) return null;
-  await lockProjectCoverage(tx, project.accountId, [project.project]);
-  if (restarting()) await lockLiveProjects(tx, project.accountId, [project.project]);
+  if (mode !== "status") {
+    await lockProjectCoverage(tx, project.accountId, [project.project]);
+    if (restarting()) await lockLiveProjects(tx, project.accountId, [project.project]);
+  }
   const {
     owners: [owner],
     witness,
@@ -830,7 +832,7 @@ export async function lockedCiTask(
   taskId: string,
   headSha: string,
   publication?: true,
-  mode?: "reader" | "check",
+  mode?: "reader" | "check" | "status",
 ) {
   return (await lockedCiEvidence(tx, taskId, headSha, publication, mode))?.owner ?? null;
 }

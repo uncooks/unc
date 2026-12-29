@@ -17,9 +17,12 @@ async function coveredCi(
   sha: string,
   anchor: Date,
   now: Date,
-  mr?: { id?: string; taskId?: string; prNumber: number | null; refData: ArtifactRefData },
+  mr:
+    | { id?: string; taskId?: string; prNumber: number | null; refData: ArtifactRefData }
+    | undefined,
+  lock: boolean,
 ) {
-  const [head] = await db
+  const query = db
     .select()
     .from(forgeCiHeadStates)
     .where(
@@ -30,8 +33,8 @@ async function coveredCi(
         eq(forgeCiHeadStates.forgeRepoId, source.forgeRepoId),
         eq(forgeCiHeadStates.headSha, sha.toLowerCase()),
       ),
-    )
-    .for("share");
+    );
+  const [head] = await (lock ? query.for("share") : query);
   if (!head) return false;
   const owner = mr
     ? (await proofOwners(db, head)).find(
@@ -59,6 +62,7 @@ export async function readRemoteAuthoritativeCiReadiness(
   refData: ArtifactRefData,
   anchor: Date,
   now: Date,
+  { lock = true }: { lock?: boolean } = {},
 ): Promise<boolean> {
   if (refData.merge_conflict === "true" || refData.merge_conflict === "checking") return false;
   const [owner] = await db
@@ -123,7 +127,7 @@ export async function readRemoteAuthoritativeCiReadiness(
   } catch {
     return false;
   }
-  const [head] = await db
+  const query = db
     .select()
     .from(forgeCiHeadStates)
     .where(
@@ -134,8 +138,8 @@ export async function readRemoteAuthoritativeCiReadiness(
         eq(forgeCiHeadStates.forgeRepoId, remote.repoId),
         eq(forgeCiHeadStates.headSha, sha.data),
       ),
-    )
-    .for("share");
+    );
+  const [head] = await (lock ? query.for("share") : query);
   const common =
     head && remote.provider === "gitlab"
       ? (await episodes(db, head)).find((e) => !e.mr)
@@ -177,6 +181,7 @@ export function pinnedPrCovered(
   sha: string,
   anchor: Date,
   now: Date,
+  { lock = true }: { lock?: boolean } = {},
 ) {
   const ref = artifact.refData;
   if (ref.merge_conflict === "true" || ref.merge_conflict === "checking") return false;
@@ -188,5 +193,6 @@ export function pinnedPrCovered(
     anchor,
     now,
     pin.provider === "gitlab" ? artifact : undefined,
+    lock,
   );
 }
