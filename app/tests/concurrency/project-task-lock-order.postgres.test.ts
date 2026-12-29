@@ -197,7 +197,7 @@ import {
   runGuardedReopenCommand,
   runGuardedTerminalCommand,
 } from "@/server/task-state/terminal-writers";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { raiseNotification } from "@/server/notifications/notifications";
 import { childFailedSubjectRef } from "@/lib/notifications";

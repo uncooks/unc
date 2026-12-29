@@ -14,7 +14,7 @@ import { toTaskAvailableAction } from "@/lib/task-state/presentation-dto";
 import { setTestDb } from "@/server/db/client";
 import { mcpAskUser } from "@/server/engine/todo-create";
 import { ensureRoutingProviders } from "@/server/integrations/routing/providers";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { CommandRefusedError } from "@/server/task-state/command-outcome";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";

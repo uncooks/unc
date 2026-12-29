@@ -1,7 +1,7 @@
 import { fixtureCodePin } from "../helpers/fixtures";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { approvePlanAndRelease } from "@/server/engine/plan";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { seedValidationRound } from "../helpers/validation-v2-schema";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { completeValidationPass } from "@/server/engine/validation";

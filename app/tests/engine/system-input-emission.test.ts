@@ -13,7 +13,7 @@ import {
   nextStaleBlockersDeadline,
 } from "@/server/engine/stale-blocker-nudge";
 import { STALE_BLOCKER_MIN_AGE_MS, STALE_BLOCKER_NUDGE_THROTTLE_MS } from "@/lib/nudge-timings";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { markRuntimeReady } from "@/server/runtime/connection";
 import { RUNTIME_PROTOCOL_VERSION, type RuntimeCommandBody } from "@/server/runtime/protocol";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";

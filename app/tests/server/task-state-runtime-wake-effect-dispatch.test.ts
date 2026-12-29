@@ -73,7 +73,7 @@ import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { releaseApprovedPlan } from "@/server/engine/plan";
 import { agentInputCapability } from "@/server/engine/agent-input-capability";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import {
   FIXTURE_GIT_ROUTE,
   removeUnverifiedCheckout,

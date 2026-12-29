@@ -6,7 +6,7 @@ import { agents, runtimes } from "@/server/db/schema";
 import { toMcpTaskState, type McpTaskState } from "@/lib/task-state/external";
 import { POLL_TOOLS, maybePollLoopNudge } from "@/server/mcp/poll-loop";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import {
   createPostgresTestEnv,

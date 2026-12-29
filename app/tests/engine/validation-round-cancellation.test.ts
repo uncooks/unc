@@ -40,7 +40,7 @@ import {
 import { withNotificationPublicationTransaction } from "@/server/notifications/notifications";
 import { terminallyRemovePendingInputs } from "@/server/engine/pending-input-outbox";
 import { commitResultSubmission } from "@/server/engine/results/submission";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { createValidatorTopology, scaffoldTask } from "../helpers/fixtures";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";

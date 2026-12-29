@@ -3,7 +3,7 @@ import { updateTaskPolicy } from "../helpers/fixtures";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { ulid } from "ulid";
 import { requestGoalPlanValidation } from "@/server/engine/goal-plan-validation";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
 import { agents, plans, todos, validations } from "@/server/db/schema";

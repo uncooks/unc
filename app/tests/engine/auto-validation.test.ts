@@ -61,7 +61,7 @@ import {
   promoteDeferredValidationPasses,
   settleRoundIfTerminal,
 } from "@/server/engine/validation-rounds";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import type { TestDb } from "../helpers/db";

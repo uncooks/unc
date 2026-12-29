@@ -15,7 +15,7 @@ import {
 import { flushBackgroundWork } from "@/server/engine/background";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { actionCredentials } from "../helpers/action-envelope";
 import { attachedDocumentIds, citableDocument } from "../helpers/document-grant-fixtures";
 import {
