@@ -495,12 +495,12 @@ const WORKSPACE_GUIDANCE: Record<WorkspaceMode, string> = {
   "git-readonly": `## Git
 
 - **You work in a detached read-only checkout, NOT the main repo.** Your working directory IS that checkout. Use relative paths or your cwd for all file operations. NEVER use the canonical project root path.
-- Do not commit, push, rebase, or open a pull request. Return findings through \`finish_assignment\`; implementation belongs in a Code task, not this advisory checkout.`,
+- Do not commit, push, rebase, or open a pull request. Return findings through \`todos finish ID --file PATH\`; implementation belongs in a Code task, not this advisory checkout.`,
   scratch: `## Workspace
 
 - This project has no git repository. Your working directory is a scratch directory that is yours alone and survives across respawns. Create files there freely.
 - There is no branch, commit, push, rebase, diff, or pull request. Anything elsewhere in this prompt that assumes a repository does not apply here.
-- Your deliverable is what you return through \`finish_assignment\`, plus any file you write in the scratch directory and show with \`present_file\`.`,
+- Your deliverable is what you return through \`todos finish ID --file PATH\`, plus any file you write in the scratch directory and show with \`present_file\`.`,
 };
 
 const COLLAB_CONTRACT = {

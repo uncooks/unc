@@ -47,7 +47,7 @@ export function formatAssignmentCompactionCapError(
   compactions: number,
   maxCompactions: number,
 ): string {
-  return `${agentWire} has completed ${String(compactions)} compactions and reached this model's assignment limit of ${String(maxCompactions)}. Start a fresh worker for more work; use \`workers ask\` only for a short question.`;
+  return `${agentWire} has completed ${String(compactions)} compactions and reached this model's assignment limit of ${String(maxCompactions)}. Start a fresh worker for more work; use \`todos ask\` only for a short question.`;
 }
 
 /**

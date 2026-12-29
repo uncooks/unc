@@ -32,10 +32,18 @@ export const FAMILY_TITLES: readonly (readonly [module: string, title: string])[
  */
 export const CLI_ONLY_TOOLS: Readonly<Record<string, string>> = {
   add_worker: "Worker creation is available through `workers add`.",
-  ask_agent: "Questions between colleagues are available through `workers ask`.",
-  assign: "Assignments between colleagues are available through `workers assign`.",
+  answer_question: "Agents answer questions through `todos answer`.",
+  ask_agent: "Questions between colleagues are available through `todos ask`.",
+  assign: "Assignments between colleagues are available through `todos assign`.",
+  complete_todo: "Agents close self-tracking todos through `todos complete`.",
+  create_todo: "Self-tracking todos are created through `todos create`.",
+  finish_assignment: "Assigned agents report outcomes through `todos finish`.",
   fork_agent: "Worker forking is available through `workers fork`.",
   get_agent: "Agent details are available through `workers get`.",
+  get_todo: "A todo's body and resolution are available through `todos get`.",
   list_agents: "The task's agent roster is available through `workers list`.",
+  list_todos: "A task's todos are listed through `todos list`.",
+  raise_blocker: "Workers and validators escalate blockers through `todos raise`.",
+  resolve_blocker: "Coordinators resolve blockers through `todos resolve`.",
   stop_agent: "Worker shutdown is available through `workers stop`.",
 };

@@ -15,16 +15,16 @@ export function formatIncompleteTodosNudge(opts?: {
 }): string {
   // A validator completes its validation assignment with complete_validation.
   if (opts?.isValidator) {
-    return `You have incomplete todos and appear idle. Finish your validation pass: report findings with report_finding, then complete_validation. If you're blocked, raise_blocker.`;
+    return `You have incomplete todos and appear idle. Finish your validation pass: report findings with report_finding, then complete_validation. If you're blocked, use \`todos raise --file PATH\`.`;
   }
-  const head = `You have incomplete todos and appear idle. Use list_todos to review them.`;
+  const head = `You have incomplete todos and appear idle. Use \`todos list\` to review them.`;
   if (opts?.isCoordinator) {
     return `${head} Act on work you can do and complete resolved todos. Use ask_user for unrelated blockers.\n${FINDING_DECISION_WAIT_GUIDANCE}`;
   }
   // Worker variant: the common cause of an idle worker holding open todos is
   // that it is blocked/waiting on another agent but hasn't said so. Tell it to
   // signal that instead of idle-looping (which just re-triggers this nudge).
-  return `${head} If you're blocked or waiting on another agent, use raise_blocker or \`workers ask\` so the work can proceed — do not sit idle. Otherwise finish or complete them.`;
+  return `${head} If you're blocked or waiting on another agent, use \`todos raise --file PATH\` or \`todos ask AGENT --file PATH\` so the work can proceed — do not sit idle. Otherwise finish or complete them.`;
 }
 
 // ---------------------------------------------------------------------------
@@ -309,7 +309,7 @@ export function formatWorkersIdleUnstoppedNudge(wireNames: readonly string[]): s
     `decide one of:\n\n` +
     `1. If their work is done and integrated, call \`workers stop\` on each finished ` +
     `worker so they wrap up (memory review) and their worktrees are freed.\n` +
-    `2. If there's more to do, keep working or delegate follow-ups with \`workers assign\`.\n\n` +
+    `2. If there's more to do, keep working or delegate follow-ups with \`todos assign\`.\n\n` +
     `This is a one-time reminder for this review, not a block.`
   );
 }
@@ -416,7 +416,7 @@ export function formatLongIdleWorkersNudge(
     `${subj} been idle for a while and the task is still running:\n\n${lines}\n\n` +
     `If their work is done and integrated, \`workers stop\` each one. That is what triggers their memory-review ` +
     `dream and frees the worktree. If you still need them, give them work ` +
-    `(\`workers assign\`). Repeats at most every 30 minutes.`
+    `(\`todos assign\`). Repeats at most every 30 minutes.`
   );
 }
 
@@ -470,13 +470,13 @@ export function formatStaleBlockerNudge(
   const questionClause =
     questions.length === 0
       ? ""
-      : ` Then answer your open questions, oldest first: ${questions
+      : ` Then use \`todos answer ID --file PATH\` for your open questions, oldest first: ${questions
           .map((q) => `#${String(q.seq)} from \`${q.fromWire}\``)
           .join(", ")}.`;
   return (
     `${header}\n\n${blockerLines}\n\n` +
     `Stop starting or relaying new work. Resolve the open blockers first, oldest first: ` +
-    `\`resolve_blocker\`, or \`workers assign\` with \`--blocker ID\` to delegate the fix.${questionClause}\n\n` +
+    `\`todos resolve ID --file PATH\`, or \`todos assign AGENT --file PATH --blocker ID\` to delegate the fix.${questionClause}\n\n` +
     `If you cannot resolve a blocker yourself, escalate it with \`ask_user\` (\`parent_id\` set to the blocker's todo id) instead of holding it. ` +
     `Repeats at most every 10 minutes while a blocker stays unhandled.`
   );

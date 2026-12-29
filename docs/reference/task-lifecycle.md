@@ -84,7 +84,7 @@ With **Require plan approval** on for an ordinary task:
 3. **Approve** moves the task from **Planning** to **Running** and unblocks the coordinator.
 4. **Reject** hands the coordinator your feedback to resubmit. A rejected plan is superseded only by a new submission, never re-approved as it stands.
 
-While the Plan approval gate holds, the coordinator can ask questions and search memory. `workers assign`, `workers add`, `workers fork`, `create_todo`, and document writes stay blocked.
+While the Plan approval gate holds, the coordinator can ask questions and search memory. `todos assign`, `workers add`, `workers fork`, `todos create`, and document writes stay blocked.
 
 Manager tasks skip planning. A collab skips planning unless **Require plan approval** is on in its setup or its loop: then it starts in **Planning**, its coordinator submits a plan, and it creates child tasks only once you approve. You can return it to planning later for a fresh plan. Every other task writes a plan, wherever it came from. Outside collab, **Require plan approval** decides who accepts the plan, not whether one is written.
 

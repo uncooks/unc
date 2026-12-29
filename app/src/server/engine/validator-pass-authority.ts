@@ -38,7 +38,7 @@ export async function assertValidatorPassBinding(
   if (!agent || agent.executionGeneration !== binding.executionGeneration)
     throw new McpToolError("stale validator execution generation");
   if (await readTaskExecutionPaused(tx, { taskId: binding.taskId, agentId: binding.agentId }))
-    throw new McpToolError("Task paused by user. raise_blocker if you are blocked");
+    throw new McpToolError("Task paused by user. Use `todos raise --file PATH` if you are blocked");
   // The bound pass itself, not the validator's newest row: a queued pass waiting
   // for this validator, or an unavailable row that still names it, is newer
   // than the pass it is working on and must not look like a replacement.
