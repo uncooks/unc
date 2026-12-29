@@ -2253,7 +2253,7 @@ describe("manager MCP — loops", () => {
   });
 });
 
-async function listToolNames(token: string, client?: "workers"): Promise<Set<string>> {
+async function listToolNames(token: string, client?: "workers" | "todos"): Promise<Set<string>> {
   const res = await handleMcpRequest(
     new Request("http://localhost/mcp", {
       method: "POST",
@@ -2316,6 +2316,7 @@ describe("manager MCP — project settings", () => {
       const m = await scaffoldManager(db);
       const managerTools = await listToolNames(m.rawToken);
       expect(await listToolNames(m.rawToken, "workers")).toEqual(managerTools);
+      expect(await listToolNames(m.rawToken, "todos")).toEqual(managerTools);
       for (const name of [
         "list_agents",
         "get_agent",
@@ -2324,6 +2325,14 @@ describe("manager MCP — project settings", () => {
         "assign",
         "fork_agent",
         "ask_agent",
+        "list_todos",
+        "get_todo",
+        "create_todo",
+        "complete_todo",
+        "answer_question",
+        "raise_blocker",
+        "resolve_blocker",
+        "finish_assignment",
       ]) {
         expect(managerTools.has(name), name).toBe(false);
       }
@@ -2385,7 +2394,8 @@ describe("manager MCP — project settings", () => {
       for (const name of spawnTools) expect(regular.has(name)).toBe(true);
       await updateTaskPolicy(db, s.taskId, { kind: "manager", workflowId });
       const manager = await listToolNames(coordinatorToken, "workers");
-      expect(manager.has("assign")).toBe(true);
+      expect(manager.has("assign")).toBe(false);
+      expect((await listToolNames(coordinatorToken, "todos")).has("assign")).toBe(true);
       for (const name of spawnTools) expect(manager.has(name)).toBe(false);
     } finally {
       await destroyTestDatabase(pglite);
@@ -2959,7 +2969,7 @@ describe("composed manager coordinator authority", () => {
       // Holding the Manager role on a regular task grants no manager tools.
       const names = await listToolNames(coordToken);
       expect(names.has("assign")).toBe(false);
-      expect((await listToolNames(coordToken, "workers")).has("assign")).toBe(true);
+      expect((await listToolNames(coordToken, "todos")).has("assign")).toBe(true);
       for (const name of ["submit_plan", "submit_result", "ask_user", "fill_task_details"])
         expect(names.has(name), name).toBe(true);
       for (const name of ["create_role", "list_loops"]) expect(names.has(name), name).toBe(false);
@@ -3084,8 +3094,10 @@ describe("composed manager coordinator authority", () => {
         .where(eq(projects.id, s.projectId));
       const managerNames = await listToolNames(coordToken);
       expect(managerNames.has("restore_task")).toBe(false);
-      expect((await listToolNames(coordToken, "workers")).has("assign")).toBe(true);
-      for (const name of ["submit_result", "create_role", "create_todo", "ask_user"])
+      expect((await listToolNames(coordToken, "todos")).has("assign")).toBe(true);
+      expect(managerNames.has("create_todo")).toBe(false);
+      expect((await listToolNames(coordToken, "todos")).has("create_todo")).toBe(true);
+      for (const name of ["submit_result", "create_role", "ask_user"])
         expect(managerNames.has(name), name).toBe(true);
       for (const name of ["list_loops", "save_memory", "fill_task_details"])
         expect(managerNames.has(name), name).toBe(true);

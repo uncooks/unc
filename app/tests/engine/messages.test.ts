@@ -130,7 +130,12 @@ describe("formatStaleBlockerNudge", () => {
     expect(text).toContain("These blockers have been waiting");
     expect(text).toContain(`${"x".repeat(160)}…`);
     expect(text).not.toContain("x".repeat(161));
-    expect(text).toContain("Then answer your open questions, oldest first: #7 from `ts_2`.");
+    expect(text).toContain(
+      "`todos resolve ID --content TEXT`, or `todos assign AGENT --content TEXT --blocker ID`",
+    );
+    expect(text).toContain(
+      "Then use `todos answer ID --content TEXT` for your open questions, oldest first: #7 from `ts_2`.",
+    );
   });
 });
 
@@ -283,11 +288,20 @@ describe("goal bridge notices", () => {
 
   it("names the parent-side question todo in an escalation", () => {
     const questionRef = "unc://hub/task/7/3";
-    expect(formatGoalChildStatusNotice({ ...child, reason: "escalation", questionRef })).toBe(
-      "A goal child escalated a question. Read unc://hub/task/7/3 and use answer_question to unblock it.\nchild: unc://unc/task/12 (Repair delivery)",
+    expect(
+      formatGoalChildStatusNotice({ ...child, reason: "escalation", questionRef, questionSeq: 3 }),
+    ).toBe(
+      "A goal child escalated a question. Read unc://hub/task/7/3 and use `todos answer 3 --content TEXT` to unblock it.\nchild: unc://unc/task/12 (Repair delivery)",
     );
-    expect(formatCollabChildReviewNotice({ ...child, reason: "escalation", questionRef })).toBe(
-      "A child escalated a question. Read unc://hub/task/7/3 and use answer_question to unblock it.\nchild: unc://unc/task/12 (Repair delivery)",
+    expect(
+      formatCollabChildReviewNotice({
+        ...child,
+        reason: "escalation",
+        questionRef,
+        questionSeq: 3,
+      }),
+    ).toBe(
+      "A child escalated a question. Read unc://hub/task/7/3 and use `todos answer 3 --content TEXT` to unblock it.\nchild: unc://unc/task/12 (Repair delivery)",
     );
   });
 
@@ -385,7 +399,7 @@ describe("todo and Slack fragments", () => {
       "[assignment #5 finished] by worker: done (commit def456)",
     );
     expect(formatCascadeReadyLine(5, "worker", "done", "def456", 4)).toBe(
-      "[assignment #5 finished] by worker (re: blocker #4): done (commit def456) (use resolve_blocker on blocker #4)",
+      "[assignment #5 finished] by worker (re: blocker #4): done (commit def456) (use `todos resolve 4 --content TEXT`)",
     );
   });
 

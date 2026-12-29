@@ -189,8 +189,7 @@ test("TEAM-03 Two workers, a crash and a shutdown", async ({ page }, testInfo) =
                 "assign",
                 { agent_id: "dev_2", content: REFUSED },
                 {
-                  expectError:
-                    "dev_2 is shutting down, use workers assign again once it has stopped",
+                  expectError: "dev_2 is shutting down, try again once it has stopped",
                 },
               ),
               awaitsRelease(refusal, { busy: true, timeoutMs: 120_000 }),
@@ -254,11 +253,27 @@ test("TEAM-03 Two workers, a crash and a shutdown", async ({ page }, testInfo) =
           await capturePending("assignment-crash-gate");
           expect((await starts("dev_2"))[0]?.branch).toBe(fixture.branch("dev_2"));
           expect((await starts("dev_3"))[0]?.branch).toBe(fixture.branch("dev_3"));
+          const assignmentRows = (await todos()).todos;
+          const ownAssignment = required(
+            assignmentRows.find(
+              (todo) =>
+                todo.targetAgentId === first.id && todo.kind === "assignment" && !todo.completed,
+            ),
+            "First worker assignment",
+          );
+          const lost = required(
+            assignmentRows.find(
+              (todo) =>
+                todo.targetAgentId === second.id && todo.kind === "assignment" && !todo.completed,
+            ),
+            "Crashed worker assignment",
+          );
+          lostSeq = lost.seq;
           expect((await observer.waitForPrompt("dev_2", new RegExp(OWN))).promptText).toContain(
-            `] from coordinator: ${OWN} (use finish_assignment)`,
+            `[assignment #${ownAssignment.seq}] from coordinator: ${OWN} (use \`todos finish ${ownAssignment.seq} --content TEXT\`)`,
           );
           expect((await observer.waitForPrompt("dev_3", new RegExp(LOST))).promptText).toContain(
-            `] from coordinator: ${LOST} (use finish_assignment)`,
+            `[assignment #${lostSeq}] from coordinator: ${LOST} (use \`todos finish ${lostSeq} --content TEXT\`)`,
           );
           expect(first.sessionId).toBeTruthy();
           expect(second.sessionId).toBeTruthy();
@@ -270,11 +285,6 @@ test("TEAM-03 Two workers, a crash and a shutdown", async ({ page }, testInfo) =
           expect(await observer.prompts("dev_3", new RegExp(OWN))).toHaveLength(0);
           expect((await agent("dev")).pid).toBeNull();
           expect(await starts("dev")).toHaveLength(0);
-          const lost = (await todos()).todos.find(
-            (todo) => todo.targetAgentId === second.id && !todo.completed,
-          );
-          if (!lost) throw new Error("Crashed worker assignment missing");
-          lostSeq = lost.seq;
           await fixture.release(fresh);
           await observer.waitForTurn("coordinator", PLAN_APPROVED);
           const receipt = (
@@ -470,7 +480,9 @@ test("TEAM-03 Two workers, a crash and a shutdown", async ({ page }, testInfo) =
               (row) =>
                 row.method === "POST" &&
                 /\/prompt(?:_async)?$/.test(row.path) &&
-                row.promptText?.includes("(use finish_assignment)"),
+                /\[assignment #(\d+)\] from coordinator: [\s\S]* \(use `todos finish \1 --content TEXT`\)/.test(
+                  row.promptText ?? "",
+                ),
             ),
           ).toHaveLength(1);
           baseline = rows;
@@ -607,7 +619,7 @@ test("TEAM-03 Two workers, a crash and a shutdown", async ({ page }, testInfo) =
             .flatMap((turn) => turn.toolCalls)
             .find((call) => call.name === "assign" && call.expectedError),
         ).toMatchObject({
-          expectedError: "dev_2 is shutting down, use workers assign again once it has stopped",
+          expectedError: "dev_2 is shutting down, try again once it has stopped",
         });
         await assertScriptedTurns(fixture, ["coordinator", "dev_2", "dev_3"]);
       } finally {

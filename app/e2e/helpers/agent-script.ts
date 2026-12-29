@@ -170,7 +170,7 @@ export const commits = (
 ): ScriptStep => step("commits", { message, paths, ...options });
 export const listsTodos = (): ScriptStep => step("listsTodos");
 export const listsTools = (
-  options: { saveAs?: string; alias?: string; client?: "workers" } = {},
+  options: { saveAs?: string; alias?: string; client?: "workers" | "todos" } = {},
 ): ScriptStep => step("listsTools", options);
 export const reportsFindings = (findings: ScriptValue): ScriptStep =>
   step("reportsFindings", { findings });
@@ -386,7 +386,7 @@ export interface AgentAuditRecord {
   readonly promptText?: string;
   readonly reason?: string;
   readonly toolNames?: string[];
-  readonly client?: "workers";
+  readonly client?: "workers" | "todos";
   readonly exitCode?: number | null;
   readonly signal?: string | null;
 }

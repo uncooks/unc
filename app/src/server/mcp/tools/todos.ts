@@ -29,15 +29,10 @@ import {
   mcpResolveBlocker,
   mcpFinishAssignment,
 } from "@/server/engine/todos";
-import { mcpAskAgent, mcpRaiseBlocker, todoSeqToId } from "@/server/engine/todo-create";
+import { mcpAskAgent, mcpAssign, mcpRaiseBlocker, todoSeqToId } from "@/server/engine/todo-create";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
 import { loadRuntimeMcpIoAuthoritySnapshot } from "@/server/mcp/mutation-authority";
 import { withCommitClaimGate } from "@/server/mcp/commit-claim-gate";
-import {
-  agentFilePathInputSchema,
-  hasExactlyOneInput,
-  requireInlineInput,
-} from "@/server/mcp/path-inputs";
 import { terminallyRemovePendingInputsMatching } from "@/server/engine/pending-input-outbox";
 import { prepareTodoFiles } from "@/server/engine/todo-files";
 import { RuntimeMaterializationBuilder } from "@/server/mcp/runtime-materialization";
@@ -99,39 +94,36 @@ export function registerTodoTools(
   runTool: RunTool,
   runMutationTool: RunMutationTool = unfencedMutationRunner(db, runTool),
   runPhasedMutationTool: RunPhasedMutationTool = unfencedPhasedMutationRunner(db, runTool),
-  workersClient = false,
 ): void {
   const isCoordinator = session.role === "coordinator";
 
-  if (workersClient) {
-    server.registerTool(
-      "ask_agent",
-      {
-        description:
-          "Ask another agent on this task a question. Creates a question todo on them. You need to be idle in order to receive the answer.",
-        inputSchema: {
-          agent_id: z.string().min(1).describe("Target agent id"),
-          content: z.string().min(1).max(32768),
-          parent_id: z
-            .number()
-            .int()
-            .positive()
-            .optional()
-            .describe("Optional: id of a blocker todo you hold, for cascade context"),
-        },
+  server.registerTool(
+    "ask_agent",
+    {
+      description:
+        "Ask another agent on this task a question. Creates a question todo on them. You need to be idle in order to receive the answer.",
+      inputSchema: {
+        agent_id: z.string().min(1).describe("Target agent id"),
+        content: z.string().min(1).max(32768),
+        parent_id: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe("Optional: id of a blocker todo you hold, for cascade context"),
       },
-      async (input: { agent_id: string; content: string; parent_id?: number }, extra) =>
-        runMutationTool(
-          "ask_agent",
-          input,
-          async (db) => {
-            const { id, queued } = await mcpAskAgent(db, session, input);
-            return { id, ...(queued !== undefined ? { queued } : {}) };
-          },
-          { invocationId: mcpToolCommandId(session, "ask_agent", extra.requestId) },
-        ),
-    );
-  }
+    },
+    async (input: { agent_id: string; content: string; parent_id?: number }, extra) =>
+      runMutationTool(
+        "ask_agent",
+        input,
+        async (db) => {
+          const { id, queued } = await mcpAskAgent(db, session, input);
+          return { id, ...(queued !== undefined ? { queued } : {}) };
+        },
+        { invocationId: mcpToolCommandId(session, "ask_agent", extra.requestId) },
+      ),
+  );
 
   if (!isCoordinator) {
     server.registerTool(
@@ -156,9 +148,39 @@ export function registerTodoTools(
   // not registered for it.
   if (session.isValidator) return;
 
+  if (isCoordinator) {
+    server.registerTool(
+      "assign",
+      {
+        description:
+          "Creates an assignment todo on a worker. You need to be idle to receive their response.",
+        inputSchema: {
+          agent_id: z.string().min(1).describe("Worker agent id"),
+          content: z.string().min(1).max(32768).describe("What they should do"),
+          parent_id: z
+            .number()
+            .int()
+            .positive()
+            .optional()
+            .describe("Optional: id of an open blocker you hold"),
+        },
+      },
+      async (input: { agent_id: string; content: string; parent_id?: number }, extra) =>
+        runMutationTool(
+          "assign",
+          input,
+          async (db) => {
+            const { id, queued } = await mcpAssign(db, session, input);
+            return { id, ...(queued !== undefined ? { queued } : {}) };
+          },
+          { invocationId: mcpToolCommandId(session, "assign", extra.requestId) },
+        ),
+    );
+  }
+
   const createTodoDesc = isCoordinator
-    ? "Create a self-tracking todo (progress note) on yourself. Use `workers assign` to delegate, `workers ask` for colleagues, and `ask_user` for users."
-    : "Create a self-tracking todo (progress note) on yourself. To ask a colleague use `workers ask`; to escalate use `raise_blocker`.";
+    ? "Create a self-tracking todo (progress note) on yourself. Use `todos assign AGENT --content TEXT` to delegate, `todos ask AGENT --content TEXT` for colleagues, and `ask_user` for users."
+    : "Create a self-tracking todo (progress note) on yourself. To ask a colleague use `todos ask AGENT --content TEXT`; to escalate use `todos raise --content TEXT`.";
 
   server.registerTool(
     "create_todo",
@@ -416,42 +438,21 @@ export function registerTodoTools(
       }),
   );
 
-  const answerQuestionInputSchema =
-    session.source === "runtime"
-      ? z
-          .strictObject({
-            id: z.number().int().positive().describe("Todo id of the question"),
-            answer: z.string().min(1).max(32768).optional(),
-            answer_path: agentFilePathInputSchema.optional(),
-          })
-          .refine(
-            (input) => hasExactlyOneInput(input.answer, input.answer_path),
-            "Exactly one of answer or answer_path is required",
-          )
-      : z.strictObject({
-          id: z.number().int().positive().describe("Todo id of the question"),
-          answer: z
-            .string()
-            .min(1)
-            .max(32768)
-            .describe("Full answer — the only text the asker will see"),
-        });
   server.registerTool(
     "answer_question",
     {
       description:
-        "Answer a question addressed to you. The `answer` field is the only thing the asker receives — write the FULL answer there. Do NOT output answer in PTY",
-      inputSchema: answerQuestionInputSchema,
+        "Answer a question addressed to you. Send the full answer with `todos answer ID --content TEXT`. The asker receives the body verbatim.",
+      inputSchema: {
+        id: z.number().int().positive().describe("Todo id of the question"),
+        answer: z
+          .string()
+          .min(1)
+          .max(32768)
+          .describe("Full answer — the only text the asker will see"),
+      },
     },
-    async (rawInput: { id: number; answer?: string; answer_path?: string }) => {
-      const input = {
-        id: rawInput.id,
-        answer: requireInlineInput(
-          rawInput.answer,
-          "answer_path" in rawInput ? rawInput.answer_path : undefined,
-          "answer_path",
-        ),
-      };
+    async (input) => {
       return runMutationTool(
         "answer_question",
         input,
@@ -492,51 +493,23 @@ export function registerTodoTools(
   );
 
   if (isCoordinator) {
-    const resolveBlockerInputSchema =
-      session.source === "runtime"
-        ? z
-            .strictObject({
-              id: z.number().int().positive().describe("id of the blocker"),
-              resolution: z.string().min(1).max(32768).optional(),
-              resolution_path: agentFilePathInputSchema.optional(),
-              commit_sha: z.string().max(128).optional(),
-            })
-            .refine(
-              (input) => hasExactlyOneInput(input.resolution, input.resolution_path),
-              "Exactly one of resolution or resolution_path is required",
-            )
-        : z.strictObject({
-            id: z.number().int().positive().describe("id of the blocker"),
-            resolution: z
-              .string()
-              .min(1)
-              .max(32768)
-              .describe("your resolution — the only text the assigner will see"),
-            commit_sha: z.string().max(128).optional(),
-          });
     server.registerTool(
       "resolve_blocker",
       {
         description:
-          "Resolve a blocker todo raised by a worker. The `resolution` field is what the blocked sender receives verbatim. Do NOT output answer in PTY",
-        inputSchema: resolveBlockerInputSchema,
+          "Resolve a blocker todo raised by a worker. Send the full resolution with `todos resolve ID --content TEXT`. The blocked agent receives the body verbatim.",
+        inputSchema: {
+          id: z.number().int().positive().describe("id of the blocker"),
+          resolution: z
+            .string()
+            .min(1)
+            .max(32768)
+            .describe("Full resolution — the only text the blocked agent will see"),
+          commit_sha: z.string().max(128).optional(),
+        },
       },
-      async (rawInput: {
-        id: number;
-        resolution?: string;
-        resolution_path?: string;
-        commit_sha?: string;
-      }) => {
-        const input = {
-          id: rawInput.id,
-          resolution: requireInlineInput(
-            rawInput.resolution,
-            "resolution_path" in rawInput ? rawInput.resolution_path : undefined,
-            "resolution_path",
-          ),
-          commit_sha: rawInput.commit_sha,
-        };
-        return runPhasedMutationTool("resolve_blocker", input, (root, fence) =>
+      async (input) =>
+        runPhasedMutationTool("resolve_blocker", input, (root, fence) =>
           withCommitClaimGate(
             root,
             session,
@@ -544,56 +517,27 @@ export function registerTodoTools(
             { tool: "resolve_blocker", commitSha: input.commit_sha },
             (toolDb, beforeWrite) => mcpResolveBlocker(toolDb, session, input, { beforeWrite }),
           ),
-        );
-      },
+        ),
     );
   }
 
-  const finishAssignmentInputSchema =
-    session.source === "runtime"
-      ? z
-          .strictObject({
-            id: z.number().int().positive().describe("id of the assignment"),
-            outcome: z.string().min(1).max(32768).optional(),
-            outcome_path: agentFilePathInputSchema.optional(),
-            commit_sha: z.string().max(128).optional(),
-          })
-          .refine(
-            (input) => hasExactlyOneInput(input.outcome, input.outcome_path),
-            "Exactly one of outcome or outcome_path is required",
-          )
-      : z.strictObject({
-          id: z.number().int().positive().describe("id of the assignment"),
-          outcome: z
-            .string()
-            .min(1)
-            .max(32768)
-            .describe("Full outcome — the only text the assigner will see"),
-          commit_sha: z.string().max(128).optional(),
-        });
   server.registerTool(
     "finish_assignment",
     {
       description:
-        "Mark an assignment finished. The `outcome` field is what the assigner receives verbatim. Do NOT output answer in PTY",
-      inputSchema: finishAssignmentInputSchema,
+        "Mark an assignment finished. Send the full outcome with `todos finish ID --content TEXT`. The assigner receives the body verbatim.",
+      inputSchema: {
+        id: z.number().int().positive().describe("id of the assignment"),
+        outcome: z
+          .string()
+          .min(1)
+          .max(32768)
+          .describe("Full outcome — the only text the assigner will see"),
+        commit_sha: z.string().max(128).optional(),
+      },
     },
-    async (rawInput: {
-      id: number;
-      outcome?: string;
-      outcome_path?: string;
-      commit_sha?: string;
-    }) => {
-      const input = {
-        id: rawInput.id,
-        outcome: requireInlineInput(
-          rawInput.outcome,
-          "outcome_path" in rawInput ? rawInput.outcome_path : undefined,
-          "outcome_path",
-        ),
-        commit_sha: rawInput.commit_sha,
-      };
-      return runPhasedMutationTool("finish_assignment", input, (root, fence) =>
+    async (input) =>
+      runPhasedMutationTool("finish_assignment", input, (root, fence) =>
         withCommitClaimGate(
           root,
           session,
@@ -601,7 +545,6 @@ export function registerTodoTools(
           { tool: "finish_assignment", commitSha: input.commit_sha },
           (toolDb, beforeWrite) => mcpFinishAssignment(toolDb, session, input, { beforeWrite }),
         ),
-      );
-    },
+      ),
   );
 }

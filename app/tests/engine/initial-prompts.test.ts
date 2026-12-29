@@ -348,7 +348,7 @@ describe("manager-authority coordinator prompt composition", () => {
       const delegationTerms = [
         "`workers add",
         "`workers fork",
-        "`workers assign`",
+        "`todos assign`",
         "`workers stop",
         "Working alone or with colleagues",
         "Workers commit to their own branches",
@@ -577,7 +577,7 @@ describe("workspace-prompt", () => {
 
         expect(prompt).toContain("You work in a detached read-only checkout, NOT the main repo.");
         expect(prompt).toContain(
-          "Do not commit, push, rebase, or open a pull request. Return findings through `finish_assignment`",
+          "Do not commit, push, rebase, or open a pull request. Return findings through `todos finish ID --content TEXT`",
         );
         expect(prompt).toContain("- Go idle. The @coordinator is notified.");
         expect(prompt).toContain("Execution mode: advisory read-only detached checkout.");
@@ -757,10 +757,10 @@ describe("unified-coordinator-context", () => {
         expect(withColleagues).not.toMatch(/\[\/?ROSTER\]/);
         expect(prompt).toContain("The fallback cap is 3");
         expect(prompt).toContain("completed compactions");
-        expect(prompt).toContain("`workers assign` refuses a worker at its cap");
+        expect(prompt).toContain("`todos assign` refuses a worker at its cap");
         expect(prompt).toContain("Use a shell timeout longer than six minutes for a fork.");
         expect(prompt).toContain(
-          "If a command reports an unknown outcome, check where it directs you before repeating it.",
+          "A missing todo or late reply does not mean you can safely resend.",
         );
         expect(prompt).not.toMatch(
           /`(?:list_agents|get_agent|assign|ask_agent|add_worker|fork_agent|stop_agent)`/,

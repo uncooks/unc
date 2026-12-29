@@ -637,10 +637,10 @@ export const PLANNING_GROUP: Group = {
       symbol: "CREATE_TODO_NO_APPROVED_PLAN_WARNING",
       module: "sentinels.ts",
       onBarrel: true,
-      what: "Returned from `create_todo` when the agent starts tracking execution work before its plan is approved. A warning, not a refusal: the todo is created.",
+      what: "Returned from `todos create` when the agent starts tracking execution work before its plan is approved. A warning, not a refusal: the todo is created.",
       senders: ["server/engine/todos.ts"],
       recipient: "the calling agent, in the tool response",
-      trigger: "`create_todo` with no approved plan on the task",
+      trigger: "`todos create` with no approved plan on the task",
       branches: [],
       variants: [
         {

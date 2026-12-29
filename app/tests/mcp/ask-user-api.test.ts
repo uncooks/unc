@@ -92,6 +92,7 @@ async function callToolRaw(
         Accept: "application/json, text/event-stream",
         Authorization: `Bearer ${rawToken}`,
         "mcp-protocol-version": "2024-11-05",
+        ...(toolName === "get_todo" ? { "x-unc-client": "todos" } : {}),
       },
       body: JSON.stringify({
         jsonrpc: "2.0",

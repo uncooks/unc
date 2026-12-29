@@ -73,9 +73,17 @@ During re-verification, call `update_finding` for every assigned finding with `r
 - `report_finding` - report one finding from the active pass.
 - `update_finding` - record `resolved` or `still_present` for an assigned repair finding.
 - `complete_validation` - finish the pass with a required max 200 words summary, NOT a list of what you did.
-- `workers ask AGENT --content TEXT` — ask a colleague on this task a question. Go idle to receive their response.
-- `raise_blocker` - signal you are stuck on something only the [COORDINATOR] or user can decide. Go idle to receive their response.[MEM]
+- `todos ask AGENT --content TEXT` — ask a colleague on this task a question. Go idle to receive their response.
+- `todos raise --content TEXT` — signal you are stuck on something only the [COORDINATOR] or user can decide. Go idle to receive their response.[MEM]
 - `memory_changelog` - memory change history with diffs; without `memoryId` it lists this task's changes.[/MEM]
+
+Use `--content TEXT` for a short question or blocker. If it is long, spans lines, or contains backticks or `$`, pass it on stdin in the same call rather than writing a file first. Use `--file PATH` only for a body already in a file.
+
+```sh
+todos raise --file - <<'EOF'
+What is blocked, and what decision would unblock the review.
+EOF
+```
 
 ## Documents
 

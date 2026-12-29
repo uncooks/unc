@@ -850,7 +850,11 @@ describe("coordination steps", () => {
     }));
     const root = await makeRoot(
       script()
-        .turn(listsTools({ saveAs: "availableTools" }), listsTools({ client: "workers" }))
+        .turn(
+          listsTools({ saveAs: "availableTools" }),
+          listsTools({ client: "workers" }),
+          listsTools({ client: "todos" }),
+        )
         .build(),
     );
     const { baseUrl } = await startFake(root, mcp.url);
@@ -859,8 +863,9 @@ describe("coordination steps", () => {
     expect(mcp.calls).toEqual([
       { name: "tools/list", arguments: {} },
       { name: "tools/list", arguments: {} },
+      { name: "tools/list", arguments: {} },
     ]);
-    expect(mcp.clients).toEqual([undefined, "workers"]);
+    expect(mcp.clients).toEqual([undefined, "workers", "todos"]);
     expect((await readAgentSession(root, "branch")).bag.availableTools).toEqual([
       "submit_plan",
       "submit_result",
@@ -1061,14 +1066,14 @@ describe("coordination steps", () => {
       ]);
       expect(mcp.clients).toEqual([
         "workers",
+        "todos",
+        "todos",
         "workers",
-        "workers",
-        "workers",
         undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
+        "todos",
+        "todos",
+        "todos",
+        "todos",
       ]);
     },
   );
@@ -1362,7 +1367,7 @@ describe("behavioral case script steps", () => {
     const { baseUrl } = await startFake(root, mcp.url);
     await prompt(
       baseUrl,
-      `Context unc://recipient/task/99\n[assignment #7] from coordinator: Read ${ref} for the full content and resolution. (use finish_assignment)`,
+      `Context unc://recipient/task/99\n[assignment #7] from coordinator: Read ${ref} for the full content and resolution. (use \`todos finish 7 --content TEXT\`)`,
     );
     const [record] = await completedTurns(root);
     expect(record?.error).toBeNull();
@@ -1371,7 +1376,7 @@ describe("behavioral case script steps", () => {
   });
 
   it.each([
-    "[assignment #7] from coordinator: Short assignment. (use finish_assignment)",
+    "[assignment #7] from coordinator: Short assignment. (use `todos finish 7 --content TEXT`)",
     "Read unc://demo/task/42 for the full content and resolution.",
     "Read unc://demo/document/42-7 for the full content and resolution.",
     "Read unc://demo/task/42/7/8 for the full content and resolution.",

@@ -16,7 +16,7 @@ export function buildRuntimeConnectUrls(serverOrigin?: string): { wsUrl: string;
 }
 
 export const RUNTIME_INSTALL_COMMAND =
-  "git clone https://github.com/uncooks/unc.git && cd unc && cargo install --path runtime --locked --bin runtime --bin mem --bin doc --bin workers";
+  "git clone https://github.com/uncooks/unc.git && cd unc && cargo install --path runtime --locked --bin runtime --bin mem --bin doc --bin workers --bin todos";
 export const RUNTIME_COMPOSE_COMMAND = "docker compose --profile runtime up -d";
 
 /** Default `--repos-dir`, left unquoted so the shell expands `~`. */

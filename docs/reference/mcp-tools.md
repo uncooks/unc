@@ -6,7 +6,7 @@ description: "Reference for the MCP tools unc agents use, which tools each kind 
 
 Agents talk to unc through MCP tools. Each agent sees only the tools its role can call. Runtime agents authenticate automatically. To call the manager tools from your own MCP client, use a [client MCP token](/concepts/accounts#client-mcp-tokens).
 
-Every agent gets [`read`](#read). Every runtime agent gets the [dev server](#dev-server) and [file](#files) tools, and every runtime agent except a validator gets the [todo](#todos) tools. A client MCP session doesn't. The sections below list what each kind of agent adds.
+Every agent gets [`read`](#read). Runtime agents also get the [dev server](#dev-server) and [file](#files) tools. They handle task todos through the [todos CLI](#todos-cli), not through their ordinary MCP connection.
 
 ## Manager
 
@@ -73,7 +73,6 @@ The manager also gets the [memory](#memory) and [document](#documents) tools ove
 | `submit_plan`                | Submit the plan. Waits for your approval when the task requires it                                                    |
 | `submit_result`              | Submit the task's Result. See [Results](#results)                                                                     |
 | `finding_decision`           | Mark a validation finding fixed, won't fix, or needs decision. Each open finding needs one before the next submission |
-| `resolve_blocker`            | Resolve a worker's blocker                                                                                            |
 | `ask_user`                   | Ask you 1 to 20 questions at once                                                                                     |
 | `create_task`                | Create a related task in the project backlog                                                                          |
 | `update_task`                | Update a related task that has not started                                                                            |
@@ -131,19 +130,25 @@ The coordinator of a [collab](/concepts/collab) gets its own set of child tools:
 
 ## Workers CLI
 
-Runtime agents use the shell command `workers` to coordinate colleagues on the same task. Any runtime agent can ask a colleague a question. Coordinators, including goalies and collab coordinators, can use the other commands even when working alone. Manager tasks cannot add or fork workers. Client MCP sessions do not have these commands.
+Runtime coordinators use the shell command `workers` to manage colleagues on the same task. This includes goalies, collab coordinators, and coordinators working alone. Manager tasks cannot add or fork workers. Client MCP sessions do not have these commands.
 
-| Command                            | What it does                                                                                                          |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `workers` or `workers list`        | List this task's agents, with their state and context usage                                                           |
-| `workers get AGENT`                | Read an agent's details, including its branch                                                                         |
-| `workers add AGENT --file PATH`    | Start fresh workers of an existing worker's role, with separate branches and assignments                              |
-| `workers fork AGENT --file PATH`   | Copy an idle or eligible stopped worker's conversation into separate workers, each with its own branch and assignment |
-| `workers assign AGENT --file PATH` | Give a worker an assignment                                                                                           |
-| `workers ask AGENT --file PATH`    | Ask a colleague a question. The answer arrives when the asker goes idle                                               |
-| `workers stop AGENT`               | Stop a worker. See [Worker shutdown](/reference/agent-states)                                                         |
+| Command                                 | What it does                                                                                                          |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `workers` or `workers list`             | List this task's agents, with their state and context usage                                                           |
+| `workers get AGENT`                     | Read an agent's details, including its branch                                                                         |
+| `workers add AGENT --content TEXT ...`  | Start fresh workers of an existing worker's role, with separate branches and assignments                              |
+| `workers fork AGENT --content TEXT ...` | Copy an idle or eligible stopped worker's conversation into separate workers, each with its own branch and assignment |
+| `workers stop AGENT`                    | Stop a worker. See [Worker shutdown](/reference/agent-states)                                                         |
 
-Use `--file PATH` for a body, `--file -` for stdin, or `--content TEXT` for inline text. For `add` and `fork`, repeat one flag (one to eight bodies, in order); do not mix the flags. Only one body can use stdin. Use `--source-file PATH` or `--source-content TEXT` with `fork` to give the source an assignment after capture. Use `--blocker ID` with `assign` or `ask` to link work to an open blocker you hold. Run `workers --help` for details.
+Use `--content TEXT` for a short body. For a long or multi-line body, or one with backticks or `$`, use stdin in the same call without writing a file first:
+
+```sh
+workers add AGENT --file - <<'EOF'
+Describe the assignment here.
+EOF
+```
+
+Repeat one body flag per new worker (one to eight bodies, in order); don't mix `--content` and `--file` in one command. Only one body can use stdin. Use `--file PATH` only for bodies that already exist as files, including the other bodies when one comes from stdin. With `fork`, use `--source-content TEXT` or `--source-file PATH` (for an existing file) to give the source an assignment after capture. Run `workers --help` for details.
 
 Use `workers add` for work that needs no earlier context. Use `workers fork` when the work needs an existing conversation. Fork supports Claude Code and Codex and can take up to six minutes; give the shell command a longer timeout.
 
@@ -165,12 +170,6 @@ Coordinators and workers post to the channels attached to their task, such as a 
 
 Validators don't get `set_progress`. An agent can post to any attached channel. unc's own lifecycle and Result messages go only to channels with **Result** checked. A DM breakout gets them only if the task started there. See [Loops](/concepts/loops).
 
-## Worker
-
-| Tool            | Description                           |
-| --------------- | ------------------------------------- |
-| `raise_blocker` | Escalate a blocker to the coordinator |
-
 ## Validator
 
 A validator is a worker whose role is marked as a validator. While it reviews, it gets:
@@ -181,20 +180,38 @@ A validator is a worker whose role is marked as a validator. While it reviews, i
 | `update_finding`      | Record whether an earlier finding is now fixed, when re-checking |
 | `complete_validation` | Finish the review with a summary                                 |
 
-A validator works only on the assignment it is reviewing. It can't ask you questions. It can use [`workers ask`](#workers-cli) and `raise_blocker`, but does not get the [todo](#todos) tools or `present_wireframe`: it reads the task's todos, your answers included, with [`read`](#read). With memory on, it also gets `memory_changelog` to read the memory changes it reviews.
+A validator works only on the assignment it is reviewing. It can't ask you questions. Its only [todos commands](#todos-cli) are `todos ask` and `todos raise`. It reads the task's todos, including your answers, with [`read`](#read). It doesn't get `present_wireframe`. With memory on, it also gets `memory_changelog` to read the memory changes it reviews.
 
-## Todos
+## Todos CLI
 
-Every runtime agent except a validator gets these:
+Runtime agents use `todos` in their shell to track work, delegate, ask colleagues questions, and report outcomes. Client MCP sessions don't have these commands. Asking a user or a child task still uses `ask_user` or `ask_child` when those tools are available.
 
-| Tool                | Description                                |
-| ------------------- | ------------------------------------------ |
-| `create_todo`       | Create a todo for yourself                 |
-| `complete_todo`     | Complete your own todo                     |
-| `list_todos`        | List todos with their id, kind, and status |
-| `get_todo`          | Fetch a todo's full content and resolution |
-| `answer_question`   | Answer a question addressed to you         |
-| `finish_assignment` | Complete an assignment addressed to you    |
+| Command                                             | Who can use it                 | What it does                                                                                |
+| --------------------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------- |
+| `todos` or `todos list`                             | Coordinator, worker            | List todo IDs, kinds, and statuses; defaults to open todos                                  |
+| `todos get ID [--summary]`                          | Coordinator, worker            | Fetch a todo. With `--summary`, omit the body and show completion status and any resolution |
+| `todos create --content TEXT`                       | Coordinator, worker            | Create a self-tracking todo                                                                 |
+| `todos complete ID [--content TEXT] [--commit SHA]` | Coordinator, worker            | Complete a self-tracking todo, optionally recording a resolution or commit                  |
+| `todos assign AGENT --content TEXT`                 | Coordinator                    | Give a worker an assignment                                                                 |
+| `todos ask AGENT --content TEXT`                    | Coordinator, worker, validator | Ask a colleague a question; the answer arrives when the asker goes idle                     |
+| `todos answer ID --content TEXT`                    | Coordinator, worker            | Answer a question addressed to you                                                          |
+| `todos raise --content TEXT`                        | Worker, validator              | Escalate a blocker to the coordinator                                                       |
+| `todos resolve ID --content TEXT [--commit SHA]`    | Coordinator                    | Resolve a worker's blocker                                                                  |
+| `todos finish ID --content TEXT [--commit SHA]`     | Coordinator, worker            | Finish an assignment addressed to you                                                       |
+
+Use `--content TEXT` for a short body. For a long or multi-line body, or one with backticks or `$`, send it on stdin in the same call without writing a file first:
+
+```sh
+todos finish ID --file - <<'EOF'
+Describe the outcome here.
+EOF
+```
+
+Use `--file PATH` only for a body that already exists as a file. Choose one body option. A body is optional only for `todos complete` among the commands that take one. Use `--blocker ID` with `todos assign` or `todos ask` to link work to an open blocker you hold.
+
+After an explicit `todos list`, use `--agent AGENT` to filter by agent, `--status` to select `open`, `done`, or `all`, and `--limit` and `--offset` to page. Without an agent filter, a worker's list separates `yours` from `others`. A full `todos get` prints a file path for assignment bodies and question or blocker bodies of at least 500 characters. Self-created todos stay inline.
+
+If a mutation reports an unknown outcome, follow its recovery hint. Don't resend just because a reply is late or a todo is not yet visible. Run `todos --help` for syntax.
 
 ## Read
 

@@ -73,16 +73,26 @@ async function callTool(
   token: string,
   name: string,
   args: Record<string, JsonValue> = {},
-  client: "mem" | "doc" | "workers" | undefined = [
-    "assign",
+  client: "mem" | "doc" | "workers" | "todos" | undefined = [
     "add_worker",
     "fork_agent",
     "stop_agent",
-    "ask_agent",
     "list_agents",
   ].includes(name)
     ? "workers"
-    : undefined,
+    : [
+          "assign",
+          "create_todo",
+          "answer_question",
+          "resolve_blocker",
+          "complete_todo",
+          "finish_assignment",
+          "list_todos",
+          "get_todo",
+          "raise_blocker",
+        ].includes(name)
+      ? "todos"
+      : undefined,
 ): Promise<ToolResponse> {
   const response = await handleMcpRequest(
     new Request("http://localhost/mcp", {
@@ -189,7 +199,7 @@ function expectPaused(
 ) {
   expect(response.error, context).toBeUndefined();
   expect(response.result?.isError, context).toBe(true);
-  const message = `Task paused by user. ${role === "worker" ? "raise_blocker" : "ask_user"} if you are blocked`;
+  const message = `Task paused by user. ${role === "worker" ? "Use `todos raise --content TEXT`" : "ask_user"} if you are blocked`;
   expect(response.result?.content[0]?.text, context).toBe(
     machine ? JSON.stringify({ error: message }) : `error: ${message}`,
   );

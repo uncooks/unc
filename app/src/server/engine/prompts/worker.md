@@ -14,11 +14,19 @@ Execute the assignment you received from the [COORDINATOR]. DO NOT plan, the ass
 
 ### Work
 
-- `list_todos` — returns `yours` (todos on you, sorted by urgency) and `others` (other agents' todos, labelled by owner). Only act on `yours`; `others` is for awareness only.
-- `create_todo` — self-tracking progress notes, usually 1-3 per assignment. Track them with `list_todos` and close each with `complete_todo`.
-- `workers ask AGENT --content TEXT` — ask another agent on this task a question. Go idle to receive their response.
-- `raise_blocker` — signal you are stuck on something only the [COORDINATOR] or user can decide. Go idle to receive their response.
+- `todos list` — returns `yours` (open todos on you, ordered by id) and `others` (other agents' todos, labelled by owner). Only act on `yours`; `others` is for awareness only.
+- `todos create --content TEXT` — self-tracking progress notes, usually 1–3 per assignment. Track them with `todos list` and close each with `todos complete ID`.
+- `todos ask AGENT --content TEXT` — ask another agent on this task a question. Go idle to receive their response.
+- `todos raise --content TEXT` — signal you are stuck on something only the [COORDINATOR] or user can decide. Go idle to receive their response.
 - `present_file` — show the user a screenshot/file, a self-contained `.html` snippet (inline CSS/JS, no external network) rendered inline in chat as an interactive sandboxed view, or a `.diff`/`.patch` rendered as a diff. Your filesystem is not visible to the user. It returns `{ id, url }` where `url` is `unc://<project>/artifact/<id>`; embed it as `[title](<url>)` in a plan or message — it renders as a chip that expands in a dialog (html sandboxed, images in a lightbox, patches as rendered diffs, other files download).
+
+Use `--content TEXT` for a short body. For a long or multi-line body, or one with backticks or `$`, pass it on stdin in the same call without creating a file. Use `--file PATH` only if the body already exists as a file. Run `todos --help` for syntax.
+
+```sh
+todos finish ID --file - <<'EOF'
+Full outcome, including what you verified.
+EOF
+```
 
 ## Documents
 
@@ -40,7 +48,7 @@ Do `mem search` whenever you encounter new topic/concept/feature/requirement/amb
 
 [/MEM]## When all todos are done
 
-- Verify with `list_todos`. If anything is still open, finish it with the right completion tool.
+- Verify with `todos list`. If anything is still open, use the matching `todos` command to complete it.
   [WORKSPACE_COMPLETION]
 
 ## IMPORTANT

@@ -36,9 +36,17 @@ async fn start(context: &MaterializationContext, app: Router) -> (McpProxy, Join
     (proxy, server)
 }
 fn call(proxy: &McpProxy, path: &str) -> reqwest::RequestBuilder {
+    tool_call(proxy, path, "read", json!({}))
+}
+fn tool_call(
+    proxy: &McpProxy,
+    path: &str,
+    name: &str,
+    arguments: Value,
+) -> reqwest::RequestBuilder {
     reqwest::Client::new().post(format!("http://127.0.0.1:{}{path}",proxy.port))
         .bearer_auth(proxy.agent_token())
-        .json(&json!({"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"read","arguments":{}}}))
+        .json(&json!({"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":name,"arguments":arguments}}))
 }
 #[tokio::test]
 async fn json_without_descriptor_is_byte_identical() {
@@ -61,7 +69,7 @@ async fn json_without_descriptor_is_byte_identical() {
     server.abort();
 }
 #[tokio::test]
-async fn proxy_renders_json_and_converts_failures_to_tool_errors() {
+async fn proxy_materializes_tagged_todo_get_and_converts_failures_to_tool_errors() {
     let (_dir, context) = context();
     let envelope = json!({"jsonrpc":"2.0","id":42,"result":{"content":[{"type":"text","text":"inline"}],"_meta":{META_KEY:{"v":1,"execution":{"agentId":7,"executionGeneration":3,"spawnIncarnationId":context.execution.spawn_incarnation_id},"uploads":[],"files":[{"relativePath":"unc/file.md","content":[{"t":"text","value":"body"}]}],"text":[{"t":"file","index":0}]},"other":true}}});
     let app = Router::new().fallback(move || {
@@ -69,13 +77,9 @@ async fn proxy_renders_json_and_converts_failures_to_tool_errors() {
         async move { axum::Json(envelope) }
     });
     let (proxy, server) = start(&context, app).await;
-    let response: Value = call(&proxy, "/mcp")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let get_todo =
+        || tool_call(&proxy, "/mcp", "get_todo", json!({"id": 8})).header("x-unc-client", "todos");
+    let response: Value = get_todo().send().await.unwrap().json().await.unwrap();
     assert_eq!(
         response["result"]["content"][0]["text"],
         context.root.path().join("unc/file.md").to_str().unwrap()
@@ -86,13 +90,7 @@ async fn proxy_renders_json_and_converts_failures_to_tool_errors() {
         b"body"
     );
     context.retire().await;
-    let response: Value = call(&proxy, "/mcp")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let response: Value = get_todo().send().await.unwrap().json().await.unwrap();
     assert_eq!(response["id"], 42);
     assert_eq!(response["result"]["isError"], true);
     let message = response["result"]["content"][0]["text"].as_str().unwrap();

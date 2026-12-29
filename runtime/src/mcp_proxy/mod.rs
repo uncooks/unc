@@ -750,7 +750,19 @@ async fn proxy_handler(
         (rpc_meta.method.as_deref(), rpc_meta.tool.as_deref()),
         (
             Some("tools/call"),
-            Some("add_worker" | "ask_agent" | "assign" | "fork_agent" | "stop_agent")
+            Some(
+                "add_worker"
+                    | "answer_question"
+                    | "ask_agent"
+                    | "assign"
+                    | "complete_todo"
+                    | "create_todo"
+                    | "finish_assignment"
+                    | "fork_agent"
+                    | "raise_blocker"
+                    | "resolve_blocker"
+                    | "stop_agent"
+            )
         )
     );
     let started = std::time::Instant::now();
@@ -1268,19 +1280,6 @@ const FILE_INPUTS: &[FileInput] = &[
         "content_path",
         "content",
         PROMPT_RULE_BYTES
-    ),
-    file_input!("answer_question", "answer_path", "answer", ASSIGNMENT_BYTES),
-    file_input!(
-        "resolve_blocker",
-        "resolution_path",
-        "resolution",
-        ASSIGNMENT_BYTES
-    ),
-    file_input!(
-        "finish_assignment",
-        "outcome_path",
-        "outcome",
-        ASSIGNMENT_BYTES
     ),
 ];
 
@@ -1850,12 +1849,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("large"), vec![b'x'; ASSIGNMENT_BYTES + 1]).unwrap();
         rejects_file_call(
-            &file_call("answer_question", json!({"answer_path": "large"})),
+            &file_call("request_changes", json!({"assignment_path": "large"})),
             root.path(),
         );
         std::fs::write(root.path().join("invalid"), [0xff]).unwrap();
         rejects_file_call(
-            &file_call("answer_question", json!({"answer_path": "invalid"})),
+            &file_call("request_changes", json!({"assignment_path": "invalid"})),
             root.path(),
         );
     }

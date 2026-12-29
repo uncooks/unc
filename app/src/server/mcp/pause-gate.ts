@@ -125,8 +125,9 @@ export function mcpPauseToolPolicy(toolName: string): McpPauseToolPolicy {
 export function taskPausedToolError(
   session: Pick<ResolvedMcpSession, "role" | "isGoalie">,
 ): string {
-  const escalation = session.role === "worker" ? "raise_blocker" : "ask_user";
-  return `Task paused by user. ${escalation} if you are blocked`;
+  return session.role === "worker"
+    ? "Task paused by user. Use `todos raise --content TEXT` if you are blocked"
+    : "Task paused by user. ask_user if you are blocked";
 }
 
 export function mcpToolBlockedByPause(toolName: string): boolean {
