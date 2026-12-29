@@ -1,3 +1,4 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import { describe, expect, it } from "vitest";
 import { eq, inArray } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -6,10 +7,7 @@ import { agents, members, runtimes, userApiTokens } from "@/server/db/schema";
 import type { RuntimeAdapterEntry } from "@/server/db/json-types";
 import { buildCoordinatorInitialPrompt } from "@/server/engine/lifecycle";
 import { buildManagerContext } from "@/server/engine/manager";
-import {
-  ensureManagerTask,
-  insertClientMcpManagerAgent,
-} from "@/server/engine/manager-provisioning";
+import { ensureManagerTask } from "@/server/engine/manager-provisioning";
 import { listAccountRuntimeCatalogs } from "@/server/runtime/account-catalog";
 import { handleMcpRequest } from "@/server/mcp/handler";
 import { generatePat } from "@/server/mcp/pat";
@@ -137,7 +135,7 @@ async function managerPat(db: TestDb, fixture: ScaffoldResult): Promise<string> 
     userId: fixture.userId,
     projectId: fixture.projectId,
   });
-  const agent = await insertClientMcpManagerAgent(db, {
+  const agent = await seedClientMcpAgent(db, {
     taskId: task.id,
     roleId: fixture.coordinatorRoleId,
     agentConfig: { type: "claude", model: "none" },

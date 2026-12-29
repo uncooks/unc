@@ -28,7 +28,7 @@ import { FIXTURE_GIT_ROUTE, scaffoldVerifiedGitTask } from "../helpers/verified-
 import { sealTestSecret, unverifiedPat } from "../helpers/secrets";
 import { getEnvelopeWithIdentity, putSealedSecret } from "@/server/kbs/secrets-store";
 import { SECRET_NAMES } from "@/server/kbs/secret-names";
-import { requestGitRebase } from "@/server/trpc/routers/task-orchestration";
+import { requestGitRebase } from "@/server/engine/git-sync-action";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";

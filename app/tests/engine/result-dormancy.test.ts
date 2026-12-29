@@ -57,7 +57,6 @@ import {
   ensureAgentRunningForPendingInput,
   recoverDormantConversationWake,
   wakeConversationalTaskInTransaction,
-  wakeConversationalTask,
 } from "@/server/engine/dormancy-wake";
 import { acceptResultAttempt, requestResultChanges } from "@/server/engine/results/review";
 import { requestUserValidation } from "@/server/engine/task-colleagues";
@@ -486,7 +485,7 @@ describe("Result review dormancy", () => {
       const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "idle" });
       await seedResultReview(db, s, "retry-marker");
       await runDormancySweepForTask(db, s.taskId, dormancyDeps());
-      await wakeConversationalTask(db, s.taskId, NOW);
+      await db.transaction((tx) => wakeConversationalTaskInTransaction(tx, s.taskId, NOW));
       await confirmParkStopExited(db, s);
       const retryNotBefore = new Date(Date.now() + 60_000);
       await db
@@ -651,7 +650,7 @@ describe("Result review dormancy", () => {
               .where(eq(taskDormantEpisodeOwners.taskId, scaffold.taskId))
           )[0],
         ).toMatchObject({ returnPhase: "execute" });
-        await wakeConversationalTask(db, scaffold.taskId, NOW);
+        await db.transaction((tx) => wakeConversationalTaskInTransaction(tx, scaffold.taskId, NOW));
         if (deferred) await confirmParkStopAndRecover(db, scaffold);
         expect(await resolveTaskState(db, scaffold.taskId)).toMatchObject({
           phase: "assess",
@@ -766,7 +765,9 @@ describe("Result review dormancy", () => {
       });
       await expectCurrentResultAttempt(db, scaffold.taskId, attempt.attemptId);
 
-      expect(await wakeConversationalTask(db, scaffold.taskId, NOW)).toBe(false);
+      expect(
+        await db.transaction((tx) => wakeConversationalTaskInTransaction(tx, scaffold.taskId, NOW)),
+      ).toMatchObject({ resumed: false });
       const actionId = await memberWakeAction(db, scaffold);
       expect(
         await deliverOrQueueToAgent(db, {
@@ -1382,7 +1383,9 @@ describe("Result review dormancy", () => {
       const parked = await resolveTaskState(db, scaffold.taskId);
       if (!parked) throw new Error("task state missing after park");
 
-      await expect(wakeConversationalTask(db, scaffold.taskId, NOW)).resolves.toBe(false);
+      await expect(
+        db.transaction((tx) => wakeConversationalTaskInTransaction(tx, scaffold.taskId, NOW)),
+      ).resolves.toMatchObject({ resumed: false });
       const [repair] = await db
         .update(taskEffects)
         .set({ conversationWakeRequiresPendingInput: null })
@@ -1460,7 +1463,9 @@ describe("Result review dormancy", () => {
             ensureAgentRunningForPendingInput(db, pendingInputId),
           ).resolves.toMatchObject({ verdict: "deferred" });
         } else {
-          await expect(wakeConversationalTask(db, scaffold.taskId, NOW)).resolves.toBe(false);
+          await expect(
+            db.transaction((tx) => wakeConversationalTaskInTransaction(tx, scaffold.taskId, NOW)),
+          ).resolves.toMatchObject({ resumed: false });
         }
 
         const [repair] = await db

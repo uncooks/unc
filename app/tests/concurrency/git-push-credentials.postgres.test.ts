@@ -39,7 +39,7 @@ import * as remoteCredentials from "@/server/git/remote-credentials";
 import * as dispatchLease from "@/server/db/provider-dispatch-lease";
 import { resolvedCredentialIdentity } from "@/server/git/credential-identity";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
-import { requestGitFetch } from "@/server/trpc/routers/task-orchestration";
+import { requestGitFetch } from "@/server/engine/git-sync-action";
 import type { TaskEffectRow } from "@/server/task-state/effects/claim";
 import type { Tx } from "@/server/task-state/tx";
 import { must } from "../helpers/assert";

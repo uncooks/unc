@@ -1,3 +1,4 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { recoverExpiredEffectLeases } from "@/server/task-state/effects/recovery";
 import type { JsonValue } from "@/lib/json-value";
@@ -11,12 +12,12 @@ import { postmergeMemoryRepairGate } from "@/server/engine/results/memory-repair
 import { DORMANCY_PARK_STOP_REASON } from "@/server/engine/dormancy-wake";
 import { handleRepairCoordinatorObligation } from "@/server/engine/memory/repair-coordinator";
 import { submitResult } from "@/server/engine/results/service";
-import {
-  ensureManagerTask,
-  insertClientMcpManagerAgent,
-} from "@/server/engine/manager-provisioning";
+import { ensureManagerTask } from "@/server/engine/manager-provisioning";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
-import { startProjectHardDeletion, startAccountHardDeletion } from "@/server/engine/hard-delete";
+import {
+  startProjectHardDeletion,
+  markAccountHardDeletionStarted,
+} from "@/server/engine/hard-delete";
 import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
 import {
   handleTerminalMemoryRepair,
@@ -470,7 +471,10 @@ describePostgres("memory stage publication under independent PostgreSQL backends
       try {
         await prepared.wait;
         if (scope === "project") await startProjectHardDeletion(direct.db, [f.scaffold.projectId]);
-        else await startAccountHardDeletion(direct.db, f.scaffold.accountId);
+        else
+          await direct.db.transaction((tx) =>
+            markAccountHardDeletionStarted(tx, f.scaffold.accountId),
+          );
       } finally {
         release.release();
         await watched;
@@ -555,7 +559,10 @@ describePostgres("memory stage publication under independent PostgreSQL backends
             .where(eq(memories.id, base.id));
         const before = await rows(f);
         if (scope === "project") await startProjectHardDeletion(direct.db, [f.scaffold.projectId]);
-        else await startAccountHardDeletion(direct.db, f.scaffold.accountId);
+        else
+          await direct.db.transaction((tx) =>
+            markAccountHardDeletionStarted(tx, f.scaffold.accountId),
+          );
         expect(
           await runResultMemoryApplication(
             publisher.db,
@@ -595,7 +602,10 @@ describePostgres("memory stage publication under independent PostgreSQL backends
         ]);
         const analysis = await analyze(f);
         if (scope === "project") await startProjectHardDeletion(direct.db, [f.scaffold.projectId]);
-        else await startAccountHardDeletion(direct.db, f.scaffold.accountId);
+        else
+          await direct.db.transaction((tx) =>
+            markAccountHardDeletionStarted(tx, f.scaffold.accountId),
+          );
         await expect(publish(f, analysis)).rejects.toMatchObject({
           code: scope + "_deletion_started",
         });
@@ -635,7 +645,10 @@ describePostgres("memory stage publication under independent PostgreSQL backends
         });
         if (!effect) throw new Error("Missing terminal memory effect");
         if (scope === "project") await startProjectHardDeletion(direct.db, [f.scaffold.projectId]);
-        else await startAccountHardDeletion(direct.db, f.scaffold.accountId);
+        else
+          await direct.db.transaction((tx) =>
+            markAccountHardDeletionStarted(tx, f.scaffold.accountId),
+          );
         expect(
           await (success
             ? handleMemoryStagePublishDirect(publisher.db, effect)
@@ -673,7 +686,9 @@ describePostgres("memory stage publication under independent PostgreSQL backends
         deleting =
           scope === "project"
             ? startProjectHardDeletion(direct.db, [f.scaffold.projectId])
-            : startAccountHardDeletion(direct.db, f.scaffold.accountId);
+            : direct.db.transaction((tx) =>
+                markAccountHardDeletionStarted(tx, f.scaffold.accountId),
+              );
         await expectRowLockWait(
           env,
           direct,
@@ -3111,7 +3126,7 @@ describePostgres("memory stage publication under independent PostgreSQL backends
         userId: f.scaffold.userId,
         projectId: f.scaffold.projectId,
       });
-      const agent = await insertClientMcpManagerAgent(seed.db, {
+      const agent = await seedClientMcpAgent(seed.db, {
         taskId: managerTask.id,
         roleId: f.scaffold.coordinatorRoleId,
         agentConfig: { type: "claude", model: "opus" },
@@ -3480,7 +3495,9 @@ describePostgres("memory stage publication under independent PostgreSQL backends
         deleting =
           scope === "project"
             ? startProjectHardDeletion(direct.db, [f.scaffold.projectId])
-            : startAccountHardDeletion(direct.db, f.scaffold.accountId);
+            : direct.db.transaction((tx) =>
+                markAccountHardDeletionStarted(tx, f.scaffold.accountId),
+              );
         deletionWatched = Promise.allSettled([deleting]).then(() => undefined);
         await expectRowLockWait(
           env,
@@ -3525,7 +3542,7 @@ describePostgres("memory stage publication under independent PostgreSQL backends
       userId: f.scaffold.userId,
       projectId: f.scaffold.projectId,
     });
-    const agent = await insertClientMcpManagerAgent(seed.db, {
+    const agent = await seedClientMcpAgent(seed.db, {
       taskId: managerTask.id,
       roleId: f.scaffold.coordinatorRoleId,
       agentConfig: { type: "claude", model: "opus" },
@@ -3599,7 +3616,7 @@ describePostgres("memory stage publication under independent PostgreSQL backends
         userId: f.scaffold.userId,
         projectId: f.scaffold.projectId,
       });
-      const agent = await insertClientMcpManagerAgent(seed.db, {
+      const agent = await seedClientMcpAgent(seed.db, {
         taskId: managerTask.id,
         roleId: f.scaffold.coordinatorRoleId,
         agentConfig: { type: "claude", model: "opus" },
@@ -3639,7 +3656,10 @@ describePostgres("memory stage publication under independent PostgreSQL backends
       try {
         await entered.wait;
         if (scope === "project") await startProjectHardDeletion(direct.db, [f.scaffold.projectId]);
-        else await startAccountHardDeletion(direct.db, f.scaffold.accountId);
+        else
+          await direct.db.transaction((tx) =>
+            markAccountHardDeletionStarted(tx, f.scaffold.accountId),
+          );
       } finally {
         release.release();
         await watched;

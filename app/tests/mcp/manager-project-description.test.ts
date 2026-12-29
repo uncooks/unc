@@ -1,3 +1,4 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import { attachFixtureRepository, DEFAULT_FIXTURE_REPOSITORY } from "../helpers/fixtures";
 import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { tasks } from "@/server/db/schema";
@@ -17,10 +18,7 @@ import { ulid } from "ulid";
 import { eq } from "drizzle-orm";
 import { handleMcpRequest } from "@/server/mcp/handler";
 import { generatePat } from "@/server/mcp/pat";
-import {
-  ensureManagerTask,
-  insertClientMcpManagerAgent,
-} from "@/server/engine/manager-provisioning";
+import { ensureManagerTask } from "@/server/engine/manager-provisioning";
 import {
   accounts,
   members,
@@ -181,7 +179,7 @@ async function scaffold(db: TestDb): Promise<Scaffold> {
   });
 
   const managerTask = await ensureManagerTask(db, { userId, projectId });
-  const agent = await insertClientMcpManagerAgent(db, {
+  const agent = await seedClientMcpAgent(db, {
     taskId: managerTask.id,
     roleId: mgrRoleId,
     agentConfig: { type: "claude", model: "none" },

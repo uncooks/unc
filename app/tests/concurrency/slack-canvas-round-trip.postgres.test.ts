@@ -15,7 +15,10 @@ import {
   canvasProviderAttempt,
 } from "@/server/integrations/slack/canvas-dispatch";
 import { externalFailureCauses, externalFailureBlockedWork } from "@/server/db/schema";
-import { startAccountHardDeletion, startProjectHardDeletion } from "@/server/engine/hard-delete";
+import {
+  markAccountHardDeletionStarted,
+  startProjectHardDeletion,
+} from "@/server/engine/hard-delete";
 import { must } from "../helpers/assert";
 import { lockAccountNotDeleting } from "@/server/db/account-deletion-authority";
 import { dispatchFakeSlackAttempt } from "../helpers/fake-slack";
@@ -1443,7 +1446,9 @@ describePostgres("editable Slack Canvas round-trip races", () => {
       await entered.wait;
       try {
         if (deletion === "account")
-          await startAccountHardDeletion(second.db, row.scaffold.accountId);
+          await second.db.transaction((tx) =>
+            markAccountHardDeletionStarted(tx, row.scaffold.accountId),
+          );
         if (deletion === "project")
           await startProjectHardDeletion(second.db, [row.scaffold.projectId]);
       } finally {

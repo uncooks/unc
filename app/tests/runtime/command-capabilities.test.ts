@@ -2,7 +2,7 @@ import { HOST_RUNTIME_CAPABILITIES } from "../helpers/runtime-capabilities";
 import {
   markProjectHardDeletionStarted,
   startProjectHardDeletion,
-  startAccountHardDeletion,
+  markAccountHardDeletionStarted,
 } from "@/server/engine/hard-delete";
 import { z } from "zod";
 import { tasks } from "@/server/db/schema";
@@ -1403,7 +1403,8 @@ describe("runtime command dispatch", () => {
       } else {
         barrier.mockImplementationOnce(async (...args) => {
           const credential = await prepare(...args);
-          if (scope === "account deletion") await startAccountHardDeletion(db, accountId);
+          if (scope === "account deletion")
+            await db.transaction((tx) => markAccountHardDeletionStarted(tx, accountId));
           if (scope === "project deletion") await deletions();
           if (scope === "PAT rotation")
             await seedProjectGitToken(db, { accountId, projectId, plaintext: "fixture-rotation" });

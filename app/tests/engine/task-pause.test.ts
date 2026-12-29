@@ -1,3 +1,4 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import { fixtureCodePin } from "../helpers/fixtures";
 import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { approvePlanAndRelease } from "@/server/engine/plan";
@@ -1824,8 +1825,7 @@ it("refuses Pause and Resume for the user's PAT host through the browser command
   const { getAuth } = await import("@/server/auth/auth");
   const { createTRPCContext } = await import("@/server/trpc/context");
   const { appRouter } = await import("@/server/trpc/router");
-  const { ensureManagerTask, insertClientMcpManagerAgent } =
-    await import("@/server/engine/manager-provisioning");
+  const { ensureManagerTask } = await import("@/server/engine/manager-provisioning");
   const { headers, userId, organizationId } = await signUpAndCreateOrganization({
     auth: await getAuth(),
     email: "pause-pat@example.com",
@@ -1840,7 +1840,7 @@ it("refuses Pause and Resume for the user's PAT host through the browser command
     taskStatus: "created",
   });
   const host = await ensureManagerTask(db, { projectId: f.projectId, userId });
-  const agent = await insertClientMcpManagerAgent(db, {
+  const agent = await seedClientMcpAgent(db, {
     taskId: host.id,
     roleId: f.coordinatorRoleId,
     agentConfig: { type: "claude", model: "none" },

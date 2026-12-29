@@ -1,4 +1,3 @@
-import { hasManagerAuthority, managerAuthorityRole } from "@/lib/manager-authority";
 import { and, asc, eq, inArray, or, sql, type SQLWrapper } from "drizzle-orm";
 import {
   selectMatchingProjectItems,
@@ -11,14 +10,11 @@ import type { AgentPromptSnapshotFingerprint } from "@/server/db/json-types";
 import type { AppDb } from "@/server/db/client";
 import {
   agentRules,
-  agents,
   projectCommandGuardrails,
   projectLinks,
   memoryKinds,
   memories,
   projects,
-  roles,
-  tasks,
   type TaskKind,
 } from "@/server/db/schema";
 import { UNC_KIND_NAME } from "@/server/engine/prompts/unc";
@@ -41,36 +37,6 @@ export function classifyAgentAudience(facts: AgentAudienceFacts): AgentAudience 
     return "coordinator";
   }
   return facts.isValidator ? "validator" : "worker";
-}
-
-export async function loadAgentAudience(db: AppDb, agentId: number): Promise<AgentAudience> {
-  const rows = await db
-    .select({
-      managerRoleId: projects.managerRoleId,
-      roleId: agents.roleId,
-      wireName: agents.wireName,
-      source: agents.source,
-      isValidator: roles.isValidator,
-      taskKind: tasks.kind,
-      workflowId: tasks.workflowId,
-    })
-    .from(agents)
-    .innerJoin(tasks, eq(tasks.id, agents.taskId))
-    .innerJoin(projects, eq(projects.id, tasks.projectId))
-    .innerJoin(roles, eq(roles.id, agents.roleId))
-    .where(eq(agents.id, agentId))
-    .limit(1);
-  const row = rows[0];
-  if (!row) throw new Error("Cannot classify prompt audience for missing agent");
-  return classifyAgentAudience({
-    isManager: hasManagerAuthority({
-      ...row,
-      role: managerAuthorityRole(row),
-    }),
-    isCoordinator: row.wireName === "coordinator",
-    isValidator: row.isValidator,
-    taskKind: row.taskKind,
-  });
 }
 
 /**

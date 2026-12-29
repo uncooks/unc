@@ -141,7 +141,6 @@ import { syncInstallation } from "@/server/git/github-app/installation-sync";
 import { createFakeGithubApp, stubFakeGithubAppEnv } from "../helpers/fake-github-app";
 import {
   CommandAckLostError,
-  CommandAckTimeoutError,
   CommandPayloadTooLargeError,
   authorityForRuntime,
   isRuntimeConnected,
@@ -150,6 +149,7 @@ import {
   resetRuntimeConnectionsForTests,
   sendCommandWithAck,
 } from "@/server/runtime/connection";
+import { CommandAckTimeoutError } from "@/server/runtime/command-errors";
 import {
   RUNTIME_PROTOCOL_VERSION,
   serializeControlPlaneMessage,

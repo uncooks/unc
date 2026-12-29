@@ -1,3 +1,4 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
 import { agentDataRemovals } from "@/server/db/schema";
@@ -617,8 +618,7 @@ describe("reopenCompletedTaskForAgent", () => {
           .update(memories)
           .set({ visibility: 4, version: 3, content: "Private replacement" })
           .where(eq(memories.id, memoryId));
-        const { ensureManagerTask, insertClientMcpManagerAgent } =
-          await import("@/server/engine/manager-provisioning");
+        const { ensureManagerTask } = await import("@/server/engine/manager-provisioning");
         const { registerMemoryTools } = await import("@/server/mcp/tools/memory");
         const { call, makeMockServer, makeRunTool } =
           await import("../helpers/memory-tool-harness");
@@ -626,7 +626,7 @@ describe("reopenCompletedTaskForAgent", () => {
           userId: s.userId,
           projectId: s.projectId,
         });
-        const managerAgent = await insertClientMcpManagerAgent(db, {
+        const managerAgent = await seedClientMcpAgent(db, {
           taskId: managerTask.id,
           roleId: s.coordinatorRoleId,
           agentConfig: { type: "claude", model: "opus" },
@@ -889,8 +889,7 @@ describe("reopenCompletedTaskForAgent", () => {
           .update(memories)
           .set({ visibility: 4, version: 3, content: "Private replacement" })
           .where(eq(memories.id, memoryId));
-        const { ensureManagerTask, insertClientMcpManagerAgent } =
-          await import("@/server/engine/manager-provisioning");
+        const { ensureManagerTask } = await import("@/server/engine/manager-provisioning");
         const { registerMemoryTools } = await import("@/server/mcp/tools/memory");
         const { call, makeMockServer, makeRunTool } =
           await import("../helpers/memory-tool-harness");
@@ -898,7 +897,7 @@ describe("reopenCompletedTaskForAgent", () => {
           userId: s.userId,
           projectId: s.projectId,
         });
-        const managerAgent = await insertClientMcpManagerAgent(db, {
+        const managerAgent = await seedClientMcpAgent(db, {
           taskId: managerTask.id,
           roleId: s.coordinatorRoleId,
           agentConfig: { type: "claude", model: "opus" },

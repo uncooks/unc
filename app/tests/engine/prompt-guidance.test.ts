@@ -3,7 +3,7 @@ import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { describe, expect, it } from "vitest";
 import { subagentToolGuidance } from "@/server/engine/subagent-guidance";
 import { readFileSync } from "node:fs";
-import { buildTaskAssignment } from "@/server/engine/lifecycle";
+import { buildTaskAssignment } from "@/server/engine/messages/assignments";
 import { formatPlanValidationAssignment } from "@/server/engine/messages";
 
 /** Derives the persisted policy the way task creation does, then renders the assignment. */

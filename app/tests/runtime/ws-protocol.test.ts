@@ -1,5 +1,6 @@
 import { removalPending } from "@/server/engine/agent-data-removal";
 import * as spawnRepair from "@/server/engine/spawn-repair";
+import { agentSpawnRepairTarget } from "@/server/task-state/effects/agent-spawn-identity";
 import * as engineLifecycle from "@/server/engine/lifecycle";
 import * as userSignals from "@/server/engine/user-signals";
 import * as entityPublication from "@/server/task-state/entity-publication";
@@ -2349,7 +2350,7 @@ describe("ActiveAgents task-local failure isolation", () => {
             (effect) =>
               effect.taskId === b.taskId &&
               effect.target ===
-                spawnRepair.agentSpawnRepairTarget({ agentId: resumeBid, executionGeneration: 0 }),
+                agentSpawnRepairTarget({ agentId: resumeBid, executionGeneration: 0 }),
           ),
         ).toBe(true);
         expect(spawnClaims.some((effect) => effect.taskId === a.taskId)).toBe(false);

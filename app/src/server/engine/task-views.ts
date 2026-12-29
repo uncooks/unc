@@ -385,12 +385,6 @@ export async function resolveAgents(db: AppDb, taskId: string) {
   return withFirstStartGuidance(db, taskId, withStartOwnerFlag(rows));
 }
 
-/** Status field names of a `task.agentSlice` row: the select map plus its derived flag. */
-export const AGENT_SLICE_STATUS_FIELDS = [
-  ...Object.keys(agentSliceStatusSelect),
-  "hasStartOwner",
-] as readonly (keyof typeof agentSliceStatusSelect | "hasStartOwner")[];
-
 /** Status fields of every agent on the task, keyed by agent id order. */
 export async function resolveAgentStatusRows(db: AppDb | Tx, taskId: string) {
   const rows = await db

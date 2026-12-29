@@ -44,7 +44,6 @@ import {
   publishTaskEntityReread,
 } from "@/server/task-state/entity-publication";
 
-export { getProjectAndAccountForTask };
 import { getTaskEntityStore } from "@/server/process-task-entity-store";
 import { deferPublication } from "@/server/task-state/effects/deferred-dispatch";
 
@@ -820,29 +819,6 @@ export async function publishNoticesForUserAccounts(db: AppDb, userId: string): 
     for (const { accountId } of rows) await publishNoticesToConnectedMembers(db, accountId);
   } catch (err) {
     console.error("[user-signals] publishNoticesForUserAccounts failed:", err);
-  }
-}
-
-/**
- * Recompute and push the full notice set to every connected user of every
- * account in this process. For a long-lived instance notice (an admin broadcast,
- * an update notice) raised through `server/notices/instance.ts`, where each
- * viewer must keep their account notices beside it.
- *
- * Same pool constraints as `publishNoticesToConnectedMembers`: sequential, and
- * never inside a transaction. Shutdown does not use this; it cannot wait on the
- * pool and sends through `broadcastNoticesToAllSockets` instead.
- */
-export async function publishNoticesToAllConnected(db: AppDb): Promise<void> {
-  try {
-    await browserPublications().publish(db, { type: "notices" });
-    const pairs = listConnectedUserAccounts();
-    const issuedAt = new Date();
-    for (const { accountId, userId } of pairs) {
-      await pushNoticesToUser(db, accountId, userId, issuedAt, true);
-    }
-  } catch (err) {
-    console.error("[user-signals] publishNoticesToAllConnected failed:", err);
   }
 }
 
