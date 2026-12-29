@@ -68,7 +68,12 @@ import {
   type PostgresTestEnv,
 } from "../helpers/postgres";
 import { bindTaskToSlackConversation, seedSlackIntegration } from "../helpers/slack";
-import { deadlockCount, installTriggerGate, nowaitProbe } from "../helpers/postgres-lock-probes";
+import {
+  deadlockCount,
+  expectRowLockWait,
+  installTriggerGate,
+  nowaitProbe,
+} from "../helpers/postgres-lock-probes";
 
 interface CommitGate {
   db: AppDb;
@@ -414,12 +419,13 @@ describePostgres("editable Canvas pull commit vs document deletion", () => {
 
   /**
    * Start a pull, hold it in its provider read, and park `startDeletion` on the
-   * binding row behind a key-share lock. Then let the pull commit, open the
-   * gate, and settle both.
+   * binding row behind a key-share lock. Let the pull reach its own commit
+   * locks, then open the gate and settle both.
    */
   async function racePullAgainst<T>(
     seeded: Awaited<ReturnType<typeof seedEditableCanvas>>,
     startDeletion: () => Promise<T>,
+    documentProbe?: PostgresSession,
   ) {
     const reading = barrier();
     const finishRead = barrier();
@@ -440,23 +446,49 @@ describePostgres("editable Canvas pull commit vs document deletion", () => {
         },
       },
     );
-    await reading.wait;
+    let pending: Promise<unknown> = Promise.allSettled([pull]);
+    let gateOpen = false;
+    try {
+      await reading.wait;
+      await gate.query("BEGIN");
+      gateOpen = true;
+      await gate.query("SELECT id FROM document_bindings WHERE id = $1 FOR KEY SHARE", [
+        seeded.bindingId,
+      ]);
+      const deletion = startDeletion();
+      const settled = Promise.allSettled([pull, deletion]);
+      pending = settled;
+      await expectRowLockWait(
+        env,
+        deleter,
+        gate,
+        { table: "document_bindings", ids: [seeded.bindingId] },
+        { operation: deletion },
+      );
+      if (documentProbe) {
+        expect(
+          await nowaitProbe(
+            documentProbe,
+            "SELECT id FROM documents WHERE id = $1 FOR UPDATE NOWAIT",
+            [seeded.created.id],
+          ),
+          "the document must be unlocked while deletion waits on the binding",
+        ).toBe("acquired");
+      }
 
-    await gate.query("BEGIN");
-    await gate.query("SELECT id FROM document_bindings WHERE id = $1 FOR KEY SHARE", [
-      seeded.bindingId,
-    ]);
-    const deletion = startDeletion();
-    expect(await env.waitUntilBlocked(deleter)).toContain(gate.pid);
+      finishRead.release();
+      // The pull commit queues behind deletion on the Canvas lock or binding.
+      expect(await env.waitUntilBlocked(puller, { operation: pull })).toContain(deleter.pid);
+      await gate.query("COMMIT");
+      gateOpen = false;
 
-    finishRead.release();
-    // The pull commit queues behind deletion: on the Canvas lock deletion
-    // holds, or on the binding row behind it.
-    expect(await env.waitUntilBlocked(puller)).toContain(deleter.pid);
-    await gate.query("COMMIT");
-
-    const [pulled, deleted] = await Promise.allSettled([pull, deletion]);
-    return { pulled, deleted };
+      const [pulled, deleted] = await settled;
+      return { pulled, deleted };
+    } finally {
+      finishRead.release();
+      if (gateOpen) await gate.query("ROLLBACK");
+      await pending;
+    }
   }
 
   function expectNoDeadlock<T>(result: PromiseSettledResult<T>): void {
@@ -834,12 +866,16 @@ describePostgres("editable Canvas pull commit vs document deletion", () => {
 
   it("serializes an editable pull commit with document deletion's binding detach", async () => {
     const seeded = await seedEditableCanvas(9711, false, "library");
-    const settled = await racePullAgainst(seeded, () =>
-      deleteDocumentAsHuman(deleter.db, seeded.actor, {
-        documentId: seeded.created.id,
-        version: seeded.created.version,
-        rationale: "Delete while Slack is read back.",
-      }),
+    const probe = await env.session("document lock probe");
+    const settled = await racePullAgainst(
+      seeded,
+      () =>
+        deleteDocumentAsHuman(deleter.db, seeded.actor, {
+          documentId: seeded.created.id,
+          version: seeded.created.version,
+          rationale: "Delete while Slack is read back.",
+        }),
+      probe,
     );
     expectNoDeadlock(settled.pulled);
     expectNoDeadlock(settled.deleted);
@@ -1030,9 +1066,10 @@ describePostgres("editable Canvas pull commit vs document deletion", () => {
         { projectId: seeded.scaffold.projectId, documentId: seeded.created.id, access: false },
       ]);
 
-      const drainGate = gateBeforeCommit(mirror);
-      const deleteGate = gateBeforeCommit(deleter);
-      openBarriers.push({ release: drainGate.commit }, { release: deleteGate.commit });
+      const leader = first === "drain" ? mirror : deleter;
+      const follower = first === "drain" ? deleter : mirror;
+      const leaderGate = gateBeforeCommit(leader);
+      const probe = await env.session("binding lock probe");
       const deletion = (db: AppDb) =>
         deleteDocumentAsHuman(db, seeded.actor, {
           documentId: seeded.created.id,
@@ -1040,28 +1077,53 @@ describePostgres("editable Canvas pull commit vs document deletion", () => {
           rationale: "Delete while a sync request is drained.",
         });
 
-      // The side that commits first holds its whole lock set in an open
-      // transaction before the other side starts, so the other one must block.
-      let drain: Promise<unknown>;
-      let deleting: ReturnType<typeof deletion>;
-      if (first === "drain") {
-        drain = runCanvasSyncDrainLane(drainGate.db);
-        await drainGate.bodyDone;
-        deleting = deletion(deleter.db);
-        expect(await env.waitUntilBlocked(deleter)).toContain(mirror.pid);
-        drainGate.commit();
-      } else {
-        deleting = deletion(deleteGate.db);
-        await deleteGate.bodyDone;
-        drain = runCanvasSyncDrainLane(mirror.db);
-        expect(await env.waitUntilBlocked(mirror)).toContain(deleter.pid);
-        deleteGate.commit();
-      }
+      await gate.query("BEGIN");
+      let gateOpen = true;
+      let pending: Promise<unknown> | undefined;
+      try {
+        await gate.query("SELECT id FROM documents WHERE id = $1 FOR UPDATE", [seeded.created.id]);
+        const leading =
+          first === "drain" ? runCanvasSyncDrainLane(leaderGate.db) : deletion(leaderGate.db);
+        pending = Promise.allSettled([leading]);
+        await expectRowLockWait(
+          env,
+          leader,
+          gate,
+          { table: "documents", ids: [seeded.created.id] },
+          { operation: leading },
+        );
+        expect(
+          await nowaitProbe(
+            probe,
+            "SELECT id FROM document_bindings WHERE id = $1 FOR UPDATE NOWAIT",
+            [seeded.bindingId],
+          ),
+          "the leader must lock the binding before waiting on the document",
+        ).toBe("locked");
 
-      const settled = await Promise.allSettled([drain, deleting]);
-      settled.forEach(expectNoDeadlock);
-      expect(settled[0].status).toBe("fulfilled");
-      expect(settled[1]).toMatchObject({ status: "fulfilled", value: { released: false } });
+        await gate.query("COMMIT");
+        gateOpen = false;
+        // Hold the leader's full lock set and check the existing commit order.
+        await Promise.race([leaderGate.bodyDone, leading]);
+        const trailing =
+          first === "drain" ? deletion(follower.db) : runCanvasSyncDrainLane(follower.db);
+        const settled = Promise.allSettled([leading, trailing]);
+        pending = settled;
+        expect(await env.waitUntilBlocked(follower, { operation: trailing })).toContain(leader.pid);
+        leaderGate.commit();
+
+        const [leadingOutcome, trailingOutcome] = await settled;
+        expectNoDeadlock(leadingOutcome);
+        expectNoDeadlock(trailingOutcome);
+        const [drained, deleted] =
+          first === "drain" ? [leadingOutcome, trailingOutcome] : [trailingOutcome, leadingOutcome];
+        expect(drained.status).toBe("fulfilled");
+        expect(deleted).toMatchObject({ status: "fulfilled", value: { released: false } });
+      } finally {
+        if (gateOpen) await gate.query("ROLLBACK");
+        leaderGate.commit();
+        await pending;
+      }
       expect(
         await env.readCommitted("SELECT id FROM documents WHERE id = $1", [seeded.created.id]),
       ).toEqual([]);
