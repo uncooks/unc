@@ -50,7 +50,7 @@ enum Command {
         #[arg(long, conflicts_with = "source_content", value_name = "PATH")]
         source_file: Option<PathBuf>,
         /// Give the source a separate assignment inline
-        #[arg(long, value_name = "TEXT")]
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
         source_content: Option<String>,
     },
     /// Assign work to an agent
@@ -68,7 +68,7 @@ struct Bodies {
     #[arg(long, value_name = "PATH")]
     file: Vec<PathBuf>,
     /// Use inline text for a body
-    #[arg(long, value_name = "TEXT")]
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
     content: Vec<String>,
 }
 
@@ -299,6 +299,9 @@ async fn run(cli: Cli) -> Result<(), WorkersError> {
     })?;
     let mut stdout = io::stdout().lock();
     stdout.write_all(text.as_bytes())?;
+    if !text.ends_with('\n') {
+        stdout.write_all(b"\n")?;
+    }
     stdout.flush()?;
     Ok(())
 }
