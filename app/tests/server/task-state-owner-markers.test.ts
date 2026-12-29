@@ -23,6 +23,7 @@ import {
   runGuardedTerminalCommand,
 } from "@/server/task-state/terminal-writers";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
+import { validationCredentials } from "../helpers/action-envelope";
 import { buildMcpSession, scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 
@@ -140,12 +141,16 @@ describe("task-state owner markers", () => {
           kind,
           ...(result
             ? {
-                resultAttempt: {
-                  projectId: fixture.projectId,
-                  resultId: result.resultId,
-                  attemptId: result.attemptId,
-                  commitSha: null,
-                },
+                ingress: "browser" as const,
+                renderedRequest: (
+                  await validationCredentials(db, fixture.taskId, {
+                    kind: "result_attempt",
+                    resultId: result.resultId,
+                    attemptId: result.attemptId,
+                  })
+                ).request,
+                participantUserId: fixture.userId,
+                requesterUserId: fixture.userId,
               }
             : {}),
         });
