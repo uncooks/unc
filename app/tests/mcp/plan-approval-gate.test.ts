@@ -438,7 +438,7 @@ describe("plan-approval MCP gate", () => {
       expect(isErrorResponse(body)).toBe(true);
       const text = body.result?.content[0]?.text ?? "";
       expect(text).toMatch(/plan must be approved/i);
-      expect(body.result?._meta?.["unc/refusal"]).toBeUndefined();
+      expect(body.result?._meta?.["unc/refusal"]).toBe(true);
     } finally {
       await destroyTestDatabase(pglite);
     }

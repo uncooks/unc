@@ -221,7 +221,7 @@ describe("coordination CLI dialects", () => {
         );
         expect(denied.result?.isError, client).toBe(true);
         expect(denied.result?._meta?.["unc/refusal"], client).toBeUndefined();
-        expect(textOf(denied), client).toBe("Tool create_todo not found");
+        expect(textOf(denied), client).toBe("MCP error -32602: Tool create_todo not found");
       }
 
       const wrongRole = await rpc(
