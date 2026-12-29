@@ -3,7 +3,6 @@ import {
   serializeTaskEntityChangeFrame,
   taskEntityChangeFrameSchema,
 } from "@/lib/task-entity-frame";
-import { projectTaskStateToCard } from "@/lib/task-state/dto";
 import { type TaskEntity } from "@/lib/task-state/entity";
 import { isVisibleAtVerbosity } from "@/lib/transcript-verbosity";
 import {
@@ -37,7 +36,7 @@ import {
   uiEventWireFromRowOrNull,
 } from "@/server/ui/event-wire";
 import { describe, expect, it, vi } from "vitest";
-import { baseState } from "../lib/task-state/fixtures/state";
+import { baseState, projectTaskStateToCard } from "../lib/task-state/fixtures/state";
 
 describe("task-entity-frame", () => {
   describe("task entity change frame", () => {

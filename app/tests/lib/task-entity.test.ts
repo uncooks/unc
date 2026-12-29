@@ -8,7 +8,8 @@ import {
 } from "@/lib/task-state/entity";
 import { mergeTaskListDelta, taskMatchesListInput } from "@/lib/task-card-patch";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
-import { type TaskStateCardProjection } from "@/lib/task-state/dto";
+import type { taskStateCardProjectionSchema } from "@/lib/task-state/dto";
+import type { z } from "zod";
 import { taskCardWireSchema, type TaskCardWire } from "@/lib/user-event-wire";
 import { taskLinkStatusPresentation } from "@/lib/task-link-status";
 import { taskEntityPreset } from "../helpers/task-entity";
@@ -144,13 +145,13 @@ describe("task-entity", () => {
 
 describe("task-card-patch", () => {
   interface CardOverrides extends Partial<TaskCardWire> {
-    state?: Partial<TaskStateCardProjection>;
+    state?: Partial<z.output<typeof taskStateCardProjectionSchema>>;
     cardChangeSeq?: number;
   }
 
   function card(id: string, over: CardOverrides = {}): TaskCardWire {
     const { state: stateOverrides, cardChangeSeq, ...entityOverrides } = over;
-    const state: TaskStateCardProjection = {
+    const state: z.output<typeof taskStateCardProjectionSchema> = {
       revision: 1,
       cycle: 1,
       phase: "execute",

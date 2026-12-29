@@ -147,7 +147,6 @@ The configuration records these non-import consumers:
 - `public/sw.js`: the browser registers it by URL.
 - `e2e/fake-agent/*.mjs`: the harness and CI copy these executables into fake-agent bins.
 - `tests/helpers/replica-process.ts`: the replica helper launches it as a child process.
-- `src/server/task-state/seams/{index,api-webhooks,goals-collab,validation-completion-gate}.ts`: source-reading task-state contract tests validate the seam registry, its definition paths and lifecycle gate.
 - `drizzle.config.ts` and `src/server/db/schema.ts`: static entries keep schema/config imports checked without loading the Drizzle config and requiring database credentials.
 - `ignoreDependencies: ["oxfmt"]`: `scripts/format.mjs` and the repository pre-commit hook invoke its computed binary path.
 - `ignoreBinaries: ["magick", "setpriv", "openssl"]`: these are system executables used by icon generation and the E2E harness, not npm packages.
