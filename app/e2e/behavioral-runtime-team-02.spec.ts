@@ -48,8 +48,7 @@ const OUTCOME = "The bounded refill check is committed. ".padEnd(500, "outcome d
 const STATUS_QUESTION = "TEAM-02: which module did the refill change touch?";
 const STATUS_ANSWER = "Only src/team-refill.ts changed. ".padEnd(499, "module details ");
 const MERGE = "TEAM-02: integrate the refill check and ask the worker";
-const BAD_COMPLETION =
-  "this is an assignment — call finish_assignment with full description of your changes in outcome, don't print it to TTY";
+const BAD_COMPLETION = "this is an assignment — use `todos finish ";
 const UNINTEGRATED = /1 worker has 1 commit on their own branches/;
 const LONG_IDLE = /This worker has been idle for a while and the task is still running:/;
 
@@ -293,7 +292,15 @@ test("TEAM-02 A worker's questions, blockers and wrap-up", async ({ page }, test
         });
         await test.step("TEAM-02-Question-Chain", async () => {
           const question = await observer.waitForPrompt("coordinator", new RegExp(QUESTION));
-          expect(question.promptText).toContain(`] from dev: ${QUESTION} (use answer_question)`);
+          const seq = required(
+            (await todos()).todos.find(
+              (todo) => todo.kind === "question" && todo.content === QUESTION,
+            ),
+            "Worker question",
+          ).seq;
+          expect(question.promptText).toContain(
+            `[question #${seq}] from dev: ${QUESTION} (use \`todos answer ${seq} --file PATH\`)`,
+          );
           await expect
             .poll(async () => (await todos()).pendingUserQuestion?.content, { timeout: 40_000 })
             .toBe(USER_QUESTION);
@@ -327,8 +334,10 @@ test("TEAM-02 A worker's questions, blockers and wrap-up", async ({ page }, test
           await fixture.waitForGate(resolve);
           await fixture.waitForGate(blocked);
           const notice = await observer.waitForPrompt("coordinator", new RegExp(BLOCKER));
-          expect(notice.promptText).toContain(`] from dev: ${BLOCKER} (use resolve_blocker)`);
           const blockerSeq = (await workerBag()).blocker.id;
+          expect(notice.promptText).toContain(
+            `[blocker #${blockerSeq}] from dev: ${BLOCKER} (use \`todos resolve ${blockerSeq} --file PATH\`)`,
+          );
           // A blocker is a todo; it does not park its creator in a state of its own.
           expect((await todos()).todos.find((todo) => todo.seq === blockerSeq)).toMatchObject({
             completed: false,
@@ -463,15 +472,21 @@ test("TEAM-02 A worker's questions, blockers and wrap-up", async ({ page }, test
         await test.step("TEAM-02-Coordinator-Asks-Worker", async () => {
           await fixture.release(merge);
           const question = await observer.waitForPrompt("dev", new RegExp(STATUS_QUESTION));
+          const seq = required(
+            (await todos()).todos.find(
+              (todo) => todo.kind === "question" && todo.content === STATUS_QUESTION,
+            ),
+            "Coordinator question",
+          ).seq;
           expect(question.promptText).toContain(
-            `] from coordinator: ${STATUS_QUESTION} (use answer_question)`,
+            `[question #${seq}] from coordinator: ${STATUS_QUESTION} (use \`todos answer ${seq} --file PATH\`)`,
           );
           const answer = await observer.waitForPrompt(
             "coordinator",
             /\[question #\d+ answered\] by dev/,
           );
           await fixture.waitForGate(stop);
-          const seq = (await coordinatorBag()).agentQuestion;
+          expect((await coordinatorBag()).agentQuestion).toBe(seq);
           expect(answer.promptText).toContain(
             `[question #${seq} answered] by dev: ${STATUS_ANSWER}`,
           );
@@ -504,8 +519,14 @@ test("TEAM-02 A worker's questions, blockers and wrap-up", async ({ page }, test
             "dev",
             /TEAM-02: confirm the refill check after stopping/,
           );
+          const seq = required(
+            (await todos()).todos.find(
+              (todo) => todo.kind === "assignment" && todo.content === SECOND,
+            ),
+            "Follow-up assignment",
+          ).seq;
           expect(notice.promptText).toContain(
-            `] from coordinator: ${SECOND} (use finish_assignment)`,
+            `[assignment #${seq}] from coordinator: ${SECOND} (use \`todos finish ${seq} --file PATH\`)`,
           );
           expect(notice.promptText).not.toContain("for the full content and resolution.");
           await observer.waitForTurn("coordinator", /Refill check confirmed after revival/);
@@ -552,7 +573,12 @@ test("TEAM-02 A worker's questions, blockers and wrap-up", async ({ page }, test
           workerTurns
             .flatMap((turn) => turn.toolCalls)
             .find((call) => call.name === "complete_todo" && call.expectedError),
-        ).toMatchObject({ expectedError: BAD_COMPLETION });
+        ).toMatchObject({
+          expectedError: BAD_COMPLETION,
+          error: expect.stringContaining(
+            `${BAD_COMPLETION}${firstSeq} --file PATH\` with the full outcome, don't print it to TTY`,
+          ),
+        });
         expect(
           (await readAgentAudit(fixture.fakeAgentDir, fixture.branch("dev"))).filter(
             (row) => row.path === "/process/start",

@@ -311,7 +311,7 @@ describe("pending-input-transcript-coverage", () => {
         if (projected?.kind !== "directed") throw new Error("expected a directed row");
         expect(projected.body).toBe(content);
         if (wire.payload.type !== "SystemInput") throw new Error("expected a SystemInput");
-        expect(wire.payload.text).toContain("(use finish_assignment)");
+        expect(wire.payload.text).toContain("(use `todos finish 3 --file PATH`)");
         expect(wire.payload.text).toContain(
           "## Attached documents\n\n- Read unc://unc/document/1-27 for the attached document.",
         );

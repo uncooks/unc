@@ -2339,6 +2339,7 @@ describePostgres("goal child lock order", () => {
             Accept: "application/json, text/event-stream",
             Authorization: `Bearer ${token}`,
             "mcp-protocol-version": "2024-11-05",
+            ...(name === "answer_question" ? { "x-unc-client": "todos" } : {}),
           },
           body: JSON.stringify({
             jsonrpc: "2.0",
@@ -3552,6 +3553,7 @@ describePostgres("goal child lock order", () => {
     expect(replay.result).toEqual({
       isError: true,
       content: [{ type: "text", text: "error: todo already completed" }],
+      _meta: { "unc/refusal": true },
     });
     await flushBackgroundWork();
     await dispatchGoalAnswerPropagation(seeder.db, goal.goalTaskId, mirror.id);
@@ -4314,6 +4316,7 @@ describePostgres("goal child lock order", () => {
       childTitle: storedChild.title,
       reason: "escalation",
       questionRef: formatTodoRef(goal.session.projectSlug, goal.session.taskNumber, 1),
+      questionSeq: 1,
     });
     const pendingId = options.pending ? ulid() : null;
     if (pendingId)

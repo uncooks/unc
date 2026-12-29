@@ -893,7 +893,10 @@ it("journals linked memory provenance on the real MCP tool journal", async () =>
       input: Record<string, unknown>,
       extra: { requestId: string },
     ) => Promise<Result>;
-    const register = async (session: ReturnType<typeof buildMcpSession>) => {
+    const register = async (
+      session: ReturnType<typeof buildMcpSession>,
+      dialect: "mem" | "todos" = "mem",
+    ) => {
       const handlers = new Map<string, Handler>();
       const server = {
         registerTool(name: string, _config: object, handler: Handler) {
@@ -901,8 +904,13 @@ it("journals linked memory provenance on the real MCP tool journal", async () =>
           return {};
         },
       } as unknown as McpServer;
-      // Coordinators reach memory tools through the `mem` CLI client.
-      await registerMcpTools(server, db, session, undefined, { client: "mem" });
+      await registerMcpTools(
+        server,
+        db,
+        session,
+        undefined,
+        dialect === "mem" ? { client: "mem" } : { coordinationClient: "todos" },
+      );
       let request = 0;
       return async (name: string, input: Record<string, unknown>) => {
         request += 1;
@@ -1100,7 +1108,8 @@ it("journals linked memory provenance on the real MCP tool journal", async () =>
     });
     expect(await calls()).toEqual([read(s.projectId, 1, "patch_memory")]);
     // A non-memory tool writes no memory_calls rows.
-    await host("list_todos", {});
+    const hostTodos = await register(buildMcpSession(s, "coordinator"), "todos");
+    await hostTodos("list_todos", {});
     expect(await calls()).toEqual([]);
   } finally {
     await destroyTestDatabase(pglite);

@@ -84,7 +84,7 @@ async function rpc(
   token: string,
   method: string,
   params: Record<string, string | ToolArgs>,
-  client: "doc" | "agent" | "workers" = "doc",
+  client: "doc" | "mem" | "agent" | "workers" | "todos" = "doc",
 ): Promise<McpResponse> {
   const res = await handleMcpRequest(
     new Request("http://localhost/mcp", {
@@ -124,80 +124,130 @@ async function answerTaskToken(db: TestDb, opts: { taskNumber: number; taskSlug:
   return { scaffold: s, token };
 }
 
-const WORKER_COMMAND_TOOLS = [
-  "add_worker",
+const WORKERS_TOOLS = ["add_worker", "fork_agent", "get_agent", "list_agents", "stop_agent"];
+const SHARED_TODO_TOOLS = [
+  "answer_question",
   "ask_agent",
+  "complete_todo",
+  "create_todo",
+  "finish_assignment",
+  "get_todo",
+  "list_todos",
+];
+const CLI_TOOLS = new Set([
+  ...WORKERS_TOOLS,
+  ...SHARED_TODO_TOOLS,
   "assign",
-  "fork_agent",
-  "get_agent",
-  "list_agents",
-  "stop_agent",
-] as const;
+  "raise_blocker",
+  "resolve_blocker",
+]);
 
-describe("workers CLI dialect", () => {
-  it("adds only permitted colleague commands for each session kind", async () => {
+const isCliTool = (name: JsonValue | undefined) => typeof name === "string" && CLI_TOOLS.has(name);
+
+describe("coordination CLI dialects", () => {
+  it("adds exactly the permitted CLI tools for each role and client", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       for (const { id, session } of SESSION_ARCHETYPES) {
         const ordinary = await listSessionTools(session);
-        expect(
-          ordinary.tools
+        const listed = (tools: typeof ordinary.tools) =>
+          tools
             .map(({ name }) => name)
-            .filter((name) => WORKER_COMMAND_TOOLS.some((tool) => tool === name)),
-          id,
-        ).toEqual([]);
-        const server = createMcpServer(session);
-        await registerMcpTools(server, db, session, undefined, { workersClient: true });
-        const { tools } = await listServerTools(server);
-        const colleagueCommands = tools
-          .filter(({ name }) => WORKER_COMMAND_TOOLS.some((tool) => tool === name))
-          .map(({ name }) => name)
-          .sort();
-        const expected =
+            .filter(isCliTool)
+            .sort();
+        expect(listed(ordinary.tools), id).toEqual([]);
+
+        const workerCommands =
+          session.source !== "runtime" || session.role !== "coordinator"
+            ? []
+            : session.taskKind === "manager"
+              ? ["get_agent", "list_agents", "stop_agent"]
+              : WORKERS_TOOLS;
+        const todoCommands =
           session.source !== "runtime"
             ? []
-            : session.role === "worker"
-              ? ["ask_agent"]
-              : session.taskKind === "manager"
-                ? ["ask_agent", "assign", "get_agent", "list_agents", "stop_agent"]
-                : WORKER_COMMAND_TOOLS;
-        expect(colleagueCommands, id).toEqual(expected);
-        expect(
-          tools.filter(({ name }) => !WORKER_COMMAND_TOOLS.some((tool) => tool === name)),
-          id,
-        ).toEqual(ordinary.tools);
+            : session.isValidator
+              ? ["ask_agent", "raise_blocker"]
+              : session.role === "coordinator"
+                ? [...SHARED_TODO_TOOLS, "assign", "resolve_blocker"]
+                : [...SHARED_TODO_TOOLS, "raise_blocker"];
+
+        for (const [coordinationClient, expected] of [
+          ["workers", workerCommands],
+          ["todos", todoCommands],
+        ] as const) {
+          const label = `${id} / ${coordinationClient}`;
+          const server = createMcpServer(session);
+          await registerMcpTools(server, db, session, undefined, { coordinationClient });
+          const { tools } = await listServerTools(server);
+          expect(listed(tools), label).toEqual([...expected].sort());
+          expect(
+            tools.filter(({ name }) => !isCliTool(name)),
+            label,
+          ).toEqual(ordinary.tools);
+        }
       }
     } finally {
       await destroyTestDatabase(pglite);
     }
   });
 
-  it("does not accept an untagged call even by a coordinator", async () => {
+  it("refuses legacy and wrong-family calls with the right CLI hint and no todo write", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const { token } = await answerTaskToken(db, {
+      const { scaffold, token } = await answerTaskToken(db, {
         taskNumber: 725,
-        taskSlug: "workers-no-fallback",
+        taskSlug: "coordination-no-fallback",
       });
-      const ordinary = await rpc(
-        token,
-        "tools/call",
-        { name: "list_agents", arguments: {} },
-        "agent",
-      );
-      expect(ordinary.result?.isError).toBe(true);
-      expect(textOf(ordinary)).toContain("not found");
-      expect(ordinary.result?._meta?.["unc/refusal"]).toBeUndefined();
+      const calls = [
+        ["create_todo", { content: "Must not write" }, "agent", "todos", undefined],
+        ["create_todo", { content: "Must not write" }, "workers", "todos", true],
+        ["list_agents", {}, "agent", "workers", undefined],
+        ["list_agents", {}, "todos", "workers", true],
+      ] as const;
+      for (const [name, args, client, cli, marker] of calls) {
+        const denied = await rpc(token, "tools/call", { name, arguments: args }, client);
+        expect(denied.error).toBeUndefined();
+        expect(denied.result?.isError).toBe(true);
+        expect(denied.result?._meta?.["unc/refusal"]).toBe(marker);
+        expect(textOf(denied)).toContain(`through the \`${cli}\` CLI`);
+        expect(textOf(denied)).toContain(`\`${cli} --help\``);
+      }
 
-      const tagged = await rpc(
+      for (const client of ["mem", "doc"] as const) {
+        const denied = await rpc(
+          token,
+          "tools/call",
+          { name: "create_todo", arguments: { content: "Must not write" } },
+          client,
+        );
+        expect(denied.result?.isError, client).toBe(true);
+        expect(denied.result?._meta?.["unc/refusal"], client).toBeUndefined();
+        expect(textOf(denied), client).toBe("MCP error -32602: Tool create_todo not found");
+      }
+
+      const wrongRole = await rpc(
         token,
         "tools/call",
-        { name: "list_agents", arguments: {} },
-        "workers",
+        { name: "raise_blocker", arguments: { content: "Must not escalate" } },
+        "todos",
       );
-      expect(tagged.error).toBeUndefined();
-      expect(tagged.result?.isError).toBeUndefined();
-      expect(textOf(tagged)).toContain("coordinator");
+      expect(wrongRole.result?.isError).toBe(true);
+      expect(wrongRole.result?._meta?.["unc/refusal"]).toBe(true);
+      expect(textOf(wrongRole)).toBe(
+        "error: invalid arguments for raise_blocker\ntool: Tool raise_blocker not found",
+      );
+      expect(await db.select().from(todos).where(eq(todos.taskId, scaffold.taskId))).toEqual([]);
+
+      for (const [client, name] of [
+        ["workers", "list_agents"],
+        ["todos", "list_todos"],
+      ] as const) {
+        const tagged = await rpc(token, "tools/call", { name, arguments: {} }, client);
+        expect(tagged.error).toBeUndefined();
+        expect(tagged.result?.isError).toBeUndefined();
+        expect(textOf(tagged)).toBeTruthy();
+      }
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -216,18 +266,47 @@ describe("workers CLI dialect", () => {
       const assignment = { agent_id: worker.wireName, content: "Do work" };
       const add = { agent_id: worker.wireName, n: 1, assignments: ["Do work"] };
       const fork = { source_agent_id: worker.wireName, n: 1, assignments: ["Do work"] };
-      const cases: [string, ToolArgs, string][] = [
-        ["assign", { ...assignment, content_path: "/tmp/work.md" }, "content_path"],
-        ["add_worker", { ...add, assignment_paths: ["/tmp/work.md"] }, "assignment_paths"],
-        ["fork_agent", { ...fork, assignment_paths: ["/tmp/work.md"] }, "assignment_paths"],
+      const cases: ["workers" | "todos", string, ToolArgs, string][] = [
+        ["todos", "assign", { ...assignment, content_path: "/tmp/work.md" }, "content_path"],
         [
+          "todos",
+          "answer_question",
+          { id: 1, answer: "Answer", answer_path: "/tmp/answer.md" },
+          "answer_path",
+        ],
+        [
+          "todos",
+          "resolve_blocker",
+          { id: 1, resolution: "Resolved", resolution_path: "/tmp/resolution.md" },
+          "resolution_path",
+        ],
+        [
+          "todos",
+          "finish_assignment",
+          { id: 1, outcome: "Finished", outcome_path: "/tmp/outcome.md" },
+          "outcome_path",
+        ],
+        [
+          "workers",
+          "add_worker",
+          { ...add, assignment_paths: ["/tmp/work.md"] },
+          "assignment_paths",
+        ],
+        [
+          "workers",
+          "fork_agent",
+          { ...fork, assignment_paths: ["/tmp/work.md"] },
+          "assignment_paths",
+        ],
+        [
+          "workers",
           "fork_agent",
           { ...fork, source_assignment_path: "/tmp/work.md" },
           "source_assignment_path",
         ],
       ];
-      for (const [name, args, removedField] of cases) {
-        const response = await rpc(token, "tools/call", { name, arguments: args }, "workers");
+      for (const [client, name, args, removedField] of cases) {
+        const response = await rpc(token, "tools/call", { name, arguments: args }, client);
         expect(response.error).toBeUndefined();
         expect(response.result?.isError, name).toBe(true);
         expect(response.result?._meta?.["unc/refusal"], name).toBe(true);

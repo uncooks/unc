@@ -70,7 +70,7 @@ describe("collab coordinator prompt", () => {
         for (const moved of [
           "## Validation decisions",
           "request_validation",
-          "answer_question",
+          "`todos answer",
           'acceptance: "pending"',
           "no active children and no untriaged drafts",
           "An untriaged draft blocks",
@@ -244,7 +244,7 @@ describe("collab coordinator prompt", () => {
   /**
    * `collab.md` is the only coordinator archetype reachable NON-SOLO with no
    * `[COLLEAGUES]` placeholder. A collab workflow WITH worker roles produced a
-   * coordinator holding `workers assign`/`workers ask` and no idea who was on the task.
+   * coordinator holding `todos assign`/`todos ask` and no idea who was on the task.
    *
    * `withWorker: false` is the shape that matters, not an oversight: both
    * first-start paths render and launch the coordinator BEFORE

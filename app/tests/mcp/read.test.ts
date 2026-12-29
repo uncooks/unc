@@ -239,7 +239,7 @@ async function callRead(token: string, ref: string, client?: "doc"): Promise<Mcp
   return response.json() as Promise<McpResponse>;
 }
 
-async function toolNames(token: string, client?: "workers"): Promise<Set<string>> {
+async function toolNames(token: string, client?: "workers" | "todos"): Promise<Set<string>> {
   const response = await handleMcpRequest(
     new Request("http://localhost/mcp", {
       method: "POST",
@@ -676,39 +676,43 @@ describe("read(ref)", () => {
     try {
       const s = await scaffoldTask(db, { withWorker: true, taskNumber: 959 });
       if (!s.worker) throw new Error("worker fixture missing");
-      const assertions: Promise<Set<string>>[] = [
-        toolNames(await tokenFor(s, s.coordinator, "coordinator")),
-        toolNames(await tokenFor(s, s.worker, "worker")),
-      ];
-      const validatorDroppedTools = [
+      const coordinatorToken = await tokenFor(s, s.coordinator, "coordinator");
+      const workerToken = await tokenFor(s, s.worker, "worker");
+      const workerNames = await toolNames(workerToken);
+      const workerTodoNames = await toolNames(workerToken, "todos");
+      const workerTodoTools = [
         "list_todos",
         "get_todo",
         "create_todo",
         "complete_todo",
         "answer_question",
         "finish_assignment",
-        "present_wireframe",
       ];
-      const [, workerNames] = await Promise.all(assertions);
-      for (const names of await Promise.all(assertions)) {
+      for (const names of [await toolNames(coordinatorToken), workerNames, workerTodoNames]) {
         expect(names).toContain("read");
         expect(names).not.toContain("get_task");
         expect(names).not.toContain("get_plan");
       }
-      for (const tool of validatorDroppedTools) expect(workerNames).toContain(tool);
+      for (const tool of workerTodoTools) {
+        expect(workerNames).not.toContain(tool);
+        expect(workerTodoNames).toContain(tool);
+      }
+      expect(workerNames).toContain("present_wireframe");
 
       await makeWorkerValidator(db, s.workerRoleId);
-      const validatorNames = await toolNames(await tokenFor(s, s.worker, "worker"));
+      const validatorToken = await tokenFor(s, s.worker, "worker");
+      const validatorNames = await toolNames(validatorToken);
       expect(validatorNames).toContain("read");
       expect(validatorNames).not.toContain("get_task");
       expect(validatorNames).not.toContain("get_plan");
-      // A validator reads todos with `read`; its only colleague command is workers ask.
-      for (const tool of validatorDroppedTools) expect(validatorNames).not.toContain(tool);
-      for (const tool of ["raise_blocker", "report_finding", "complete_validation"])
+      // Canonical `read` is available to validators independently of the todos CLI.
+      for (const tool of [...workerTodoTools, "present_wireframe", "ask_agent", "raise_blocker"])
+        expect(validatorNames).not.toContain(tool);
+      for (const tool of ["report_finding", "complete_validation"])
         expect(validatorNames).toContain(tool);
-      expect(validatorNames).not.toContain("ask_agent");
-      expect(await toolNames(await tokenFor(s, s.worker, "worker"), "workers")).toEqual(
-        new Set([...validatorNames, "ask_agent"]),
+      expect(await toolNames(validatorToken, "workers")).toEqual(validatorNames);
+      expect(await toolNames(validatorToken, "todos")).toEqual(
+        new Set([...validatorNames, "ask_agent", "raise_blocker"]),
       );
 
       await db.insert(todos).values({

@@ -794,11 +794,15 @@ describe("fork_agent coordinator tool", () => {
       expect(fork2Payload).not.toContain("colleague");
 
       // Payload carries the standard assignment line: todo number +
-      // finish_assignment instruction (same contract as a regular assignment).
+      // `todos finish` instruction (same contract as a regular assignment).
       expect(fork1Payload).toMatch(/\[assignment #\d+\] from coordinator: /);
-      expect(fork1Payload).toContain("(use finish_assignment)");
+      expect(fork1Payload).toMatch(
+        /\[assignment #(\d+)\] from coordinator: [\s\S]* \(use `todos finish \1 --file PATH`\)/,
+      );
       expect(fork2Payload).toMatch(/\[assignment #\d+\] from coordinator: /);
-      expect(fork2Payload).toContain("(use finish_assignment)");
+      expect(fork2Payload).toMatch(
+        /\[assignment #(\d+)\] from coordinator: [\s\S]* \(use `todos finish \1 --file PATH`\)/,
+      );
 
       // ── ASSERTION 7: Each fork has its OWN assignment todo (kind=assignment,
       // created by the coordinator, targeting the fork) — identical to a

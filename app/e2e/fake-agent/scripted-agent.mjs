@@ -688,9 +688,20 @@ export async function createScriptedAgent(options) {
     "get_agent",
     "add_worker",
     "stop_agent",
-    "assign",
     "fork_agent",
+  ]);
+
+  const TODOS_CLIENT_TOOLS = new Set([
+    "list_todos",
+    "get_todo",
+    "create_todo",
+    "complete_todo",
+    "assign",
     "ask_agent",
+    "answer_question",
+    "raise_blocker",
+    "resolve_blocker",
+    "finish_assignment",
   ]);
 
   async function callTool(name, args, calls, method = "tools/call", alias = "unc", client) {
@@ -703,12 +714,14 @@ export async function createScriptedAgent(options) {
         client ??
         (alias === "unc" && WORKERS_CLIENT_TOOLS.has(name)
           ? "workers"
-          : name.includes("memory") ||
-              (name === "read" && String(args?.ref ?? "").startsWith("memory://"))
-            ? "mem"
-            : DOC_CLIENT_TOOLS.has(name)
-              ? "doc"
-              : undefined);
+          : alias === "unc" && TODOS_CLIENT_TOOLS.has(name)
+            ? "todos"
+            : name.includes("memory") ||
+                (name === "read" && String(args?.ref ?? "").startsWith("memory://"))
+              ? "mem"
+              : DOC_CLIENT_TOOLS.has(name)
+                ? "doc"
+                : undefined);
       const response = await fetch(endpoint.url, {
         method: "POST",
         headers: {
