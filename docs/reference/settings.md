@@ -24,7 +24,9 @@ The repository settings show only in a project with a repository.
 
 ### Cleanup command
 
-The runtime runs the command through a shell, in a git worktree that unc is keeping, for at most five minutes. It runs once per stopped execution, for example when a validator finishes or a failed task keeps its worktree for resuming. If the agent starts again and later stops, the command can run again. The runtime sweep catches missed runs. The command does not run in scratch folders or in checkouts marked for removal. Check the runtime log if the command fails.
+The runtime runs the command through a shell, in a git worktree that unc is keeping, for at most five minutes. It runs once per stopped execution, for example when a validator finishes or a failed task keeps its worktree for resuming. If the agent starts again and later stops, the command can run again. The runtime sweep catches missed runs. The command does not run in scratch folders or in checkouts marked for removal.
+
+If the command fails and the worktree has directories owned by a container user, the runtime takes them back and runs the command once more. This needs a runtime that manages its own Docker daemon, and it changes the owner of every such directory in the worktree, not only of build output. Both runs share the five minutes. When the command still fails, the end of its error output is in the runtime log, with secrets masked.
 
 Delete build output, such as `target/` or `dist/`. Leave the git state and the installed dependencies in place. For a Rust and pnpm repository:
 

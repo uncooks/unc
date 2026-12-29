@@ -55,6 +55,8 @@ export const publicFailureCopy = {
     "The dev server did not start. Check its command and logs on the runtime, then restart it",
   dev_server_crashed:
     "The dev server exited unexpectedly after it was ready. Check its logs on the runtime, then restart it",
+  cleanup_command_failed:
+    "The project's cleanup command failed. Check the runtime logs for details and the command in Project settings › General › Limits",
   push_not_started:
     "The push did not start before its deadline (the task was paused or the push was never dispatched). Push again once the task is running",
   runtime_no_report:
