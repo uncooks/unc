@@ -127,7 +127,7 @@ import {
   testSignalContext,
 } from "../helpers/runtime-signal";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
-import { drainTaskQuiescenceJobs } from "@/server/engine/task-quiescence-job";
+import { runQuiescenceForTask } from "../helpers/quiescence-job";
 import { submitResult } from "@/server/engine/results/service";
 import { ensureResultAttemptValidation } from "@/server/engine/results/validation";
 import { resolveResultPolicy } from "@/server/engine/results/policy";
@@ -137,7 +137,7 @@ import { resultAssessmentSafetyBlocker } from "@/server/engine/results/assessmen
 import {
   acceptResultAttempt,
   maybeAutoAcceptResultAttempt,
-  requestResultChanges,
+  requestResultChangesAs,
 } from "@/server/engine/results/review";
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import { recomputeTaskEntityFields } from "@/server/task-state/entity-recompute";
@@ -2395,11 +2395,11 @@ describe("user-requested lineages", () => {
           .from(taskStates)
           .where(eq(taskStates.taskId, s.taskId));
         if (state?.phase === "execute") return;
-        await requestResultChanges(db, {
+        await requestResultChangesAs(db, {
           taskId: s.taskId,
           resultId: attempt.resultId,
           attemptId: attempt.attemptId,
-          actorUserId: s.userId,
+          actor: { kind: "user", id: s.userId },
           feedback: "Change it.",
           commandId: `send-back:${attempt.attemptId}`,
         });
@@ -2499,11 +2499,11 @@ describe("user-requested lineages", () => {
         .from(taskStates)
         .where(eq(taskStates.taskId, s.taskId));
       if (state?.phase !== "execute")
-        await requestResultChanges(db, {
+        await requestResultChangesAs(db, {
           taskId: s.taskId,
           resultId: submitted.resultId,
           attemptId: submitted.attemptId,
-          actorUserId: s.userId,
+          actor: { kind: "user", id: s.userId },
           feedback: "Change it.",
           commandId: "send-back-errored",
         });
@@ -3533,7 +3533,7 @@ describe("result gate", () => {
 
 /* ——————————————————————————— Validator loss mid-plan-gate ——————————————— */
 
-describe("recoverPlanGateAfterValidatorLoss", () => {
+describe("Plan gate after validator loss", () => {
   it("producer matrix: plan-validation unavailable, requirePlanApproval=true: leaves the plan pending and pushes the user (no subagent nudge anywhere)", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -3553,6 +3553,11 @@ describe("recoverPlanGateAfterValidatorLoss", () => {
       if (!s.worker) throw new Error("expected worker");
       await db.update(agents).set({ state: "errored" }).where(eq(agents.id, s.worker.id));
       await failRunningValidationsForAgent(db, s.worker.id, 0);
+      await expect(resolveTaskState(db, s.taskId)).resolves.toMatchObject({
+        phase: "plan",
+        planGate: "awaiting_user",
+        activePlanValidationRoundId: null,
+      });
 
       // The pass is errored and its question closed; the held plan stays
       // pending for the USER (no auto-approve, no subagent fallback nudge).
@@ -3616,6 +3621,11 @@ describe("recoverPlanGateAfterValidatorLoss", () => {
       if (!s.worker) throw new Error("expected worker");
       await db.update(agents).set({ state: "errored" }).where(eq(agents.id, s.worker.id));
       await failRunningValidationsForAgent(db, s.worker.id, 0);
+      await expect(resolveTaskState(db, s.taskId)).resolves.toMatchObject({
+        phase: "plan",
+        planGate: "awaiting_user",
+        activePlanValidationRoundId: null,
+      });
 
       expect((await latestPlan(db, s.taskId))?.approvalStatus).toBe("pending");
       expect(await readTaskStatus(db, (await loadTask(db, s.taskId))?.id)).toBe("planning");
@@ -4319,7 +4329,7 @@ describe("deferred solo Result round", () => {
       expect(coordinator?.dreamingRequestedAt).toBeNull();
       expect(coordinator?.lastDreamCompletedAt).toBeInstanceOf(Date);
 
-      await drainTaskQuiescenceJobs(db, { taskId: s.taskId });
+      await runQuiescenceForTask(db, { taskId: s.taskId });
       expect(await validationsOfKind(db, s.taskId, "result")).toMatchObject([
         { status: "running", attemptId: submitted.attemptId },
       ]);
@@ -4410,11 +4420,11 @@ describe("deferred solo Result round", () => {
             commandId: "deferred-owner-accept",
           });
         else
-          await requestResultChanges(db, {
+          await requestResultChangesAs(db, {
             taskId: s.taskId,
             resultId: submitted.resultId,
             attemptId: submitted.attemptId,
-            actorUserId: s.userId,
+            actor: { kind: "user", id: s.userId },
             feedback: "Change it.",
             commandId: "deferred-owner-changes",
           });

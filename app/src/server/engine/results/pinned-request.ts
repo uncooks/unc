@@ -14,12 +14,10 @@ import { withoutSchedulerAdmission } from "@/server/scheduler/admission-context"
 import { withUnsentDispatchContention } from "@/server/task-state/effects/lock-contention";
 import type { PullRequestStatus, CreatePullRequestResult } from "@/server/git/schemas";
 import {
-  preparePinnedFence,
   pinnedGoalMode,
   type PublicationSource,
   PinnedGoalOwnerRefusal,
   type PinnedFence,
-  type PinnedOwner,
   type PinnedCall,
 } from "./pinned-publication-fence";
 import {
@@ -185,21 +183,6 @@ export async function recover(db: AppDb, f: PinnedFence, operationId: string) {
     if (!found) return null;
   }
   return found;
-}
-
-/** @public Read-only proof for a future terminal owner; no close or journal mutation. */
-export async function recoverTerminalRequest(
-  db: AppDb,
-  owner: Extract<PinnedOwner, { operationId: string }>,
-) {
-  const f = await preparePinnedFence(db, owner);
-  const evidence = await db.transaction((tx) => pinnedEvidence(tx, f));
-  if (evidence.kind !== "recover") return null;
-  const status = await recover(db, f, evidence.operation.id);
-  const current = await db.transaction((tx) => pinnedEvidence(tx, f));
-  return current.kind === "recover" && current.operation.id === evidence.operation.id
-    ? status
-    : null;
 }
 
 export function pinnedBody(id: string, body: string) {

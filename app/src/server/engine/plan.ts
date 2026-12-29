@@ -3788,45 +3788,6 @@ export async function releaseApprovedPlan(
   await releaseApprovedPlanAttempt(db, opts, authority);
 }
 
-/**
- * Validator-loss release with a durable wake claim before any live attempt.
- *
- * Each attempt resolves runtime B afresh. A reserved pending row is claimed in
- * the same transaction as the direct send, so a superseded attempt either
- * sends once and commits the claim or sends nothing and leaves the row. After
- * two authority changes, release task state without consuming the row; a later
- * idle/reconnect drain remains able to wake the approved plan.
- */
-export async function releaseApprovedPlanWithDurableWake(
-  db: AppDb,
-  opts: {
-    taskId: string;
-    targetRuntimeId: string | null;
-  },
-  resolveAuthority: (runtimeId: string) => SessionAuthority | null,
-  triggerAuthority?: SessionAuthority,
-): Promise<void> {
-  const state = triggerAuthority
-    ? await triggerAuthority.runFenced(db, (tx) => readPlanState(tx, opts.taskId))
-    : await readPlanState(db, opts.taskId);
-  if (state === undefined) return;
-  if (state?.phase === "execute") return;
-  const maxAuthorityAttempts = 2;
-  if (opts.targetRuntimeId) {
-    for (let attempt = 0; attempt < maxAuthorityAttempts; attempt += 1) {
-      const authority = resolveAuthority(opts.targetRuntimeId);
-      if (!authority) break;
-      const outcome = await releaseApprovedPlanAttempt(db, { taskId: opts.taskId }, authority);
-      if (outcome === "complete") return;
-    }
-  }
-
-  await releaseApprovedPlanAttempt(db, {
-    taskId: opts.taskId,
-    preserveReservedWake: true,
-  });
-}
-
 /** Durable phase 3 for batches whose capture fan-in outlives the tool invocation. */
 export async function recoverForkBatch(
   db: AppDb,

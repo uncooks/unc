@@ -1,5 +1,4 @@
-import { claimDueRows, mergeDueDemandSql } from "@/server/scheduler/due-work";
-import { pollRetentionColumns } from "@/server/scheduler/due-work-columns";
+import { mergeDueDemandSql } from "@/server/scheduler/due-work";
 import { schedulerAdmissionSchema } from "@/server/scheduler/admission-context";
 import { z } from "zod";
 import { defineDispatchPolicy } from "@/server/runtime/dispatch-policy";
@@ -35,7 +34,6 @@ import { isRuntimeConnected } from "@/server/runtime/connection";
 export const POLL_GUARDRAIL_LEASE_MS = 15_000;
 export const POLL_GUARDRAIL_RETENTION_DAYS = 30;
 export const POLL_GUARDRAIL_MAX_RESOLVED_PER_AGENT = 100;
-export const POLL_GUARDRAIL_MAX_RETENTION_DELETES = 500;
 
 interface ClaimedEpisode {
   id: string;
@@ -579,17 +577,6 @@ export async function deleteClaimedPollGuardrailEpisode(
     WHERE id = ${row.id} AND retention_claim_token = ${row.retentionClaimToken}
       AND ended_at IS NOT NULL
       AND coalesce(actions #>> '{interrupt,status}', '') NOT IN ('pending','claimed','dispatching')`);
-}
-
-/** Explicit maintenance entry point uses the same claimed-row protocol. */
-export async function retainPollGuardrailEpisodes(db: AppDb, now?: Date): Promise<void> {
-  const rows = await claimDueRows(db, {
-    ...pollRetentionColumns,
-    now,
-    limit: POLL_GUARDRAIL_MAX_RETENTION_DELETES,
-    extraPredicate: sql`${pollGuardrailEpisodes.endedAt} IS NOT NULL AND coalesce(${pollGuardrailEpisodes.actions} #>> '{interrupt,status}', '') NOT IN ('pending','claimed','dispatching')`,
-  });
-  for (const row of rows) await deleteClaimedPollGuardrailEpisode(db, row, now);
 }
 
 const pollInterruptDispatchPolicy = defineDispatchPolicy(

@@ -233,10 +233,8 @@ import {
 import { rebuildAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 import { requestGoalChildResultChanges } from "@/server/engine/results/review";
 import { DORMANCY_PARK_STOP_REASON } from "@/server/engine/dormancy-wake";
-import {
-  completeValidationPass,
-  scheduleReverificationForTarget,
-} from "@/server/engine/validation";
+import { completeValidationPass } from "@/server/engine/validation";
+import { openPlannedReverification } from "../helpers/planned-reverification";
 import { decideFinding, reportFinding, updateFinding } from "@/server/engine/findings";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { formatValidationFindingIds } from "@/server/engine/validation-artifacts";
@@ -7178,7 +7176,7 @@ describe("goalie request_validation provisions a validator per pass", () => {
         decisionStatus: "resolved",
       });
       await db.update(agents).set({ state: "errored" }).where(eq(agents.id, reviewer.agent.id));
-      await scheduleReverificationForTarget(db, {
+      await openPlannedReverification(db, {
         target: { kind: "result", taskId: child.taskId, ...result },
         commandId: "p5-unavailable",
       });

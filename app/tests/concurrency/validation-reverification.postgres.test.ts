@@ -2,7 +2,7 @@ import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { plans } from "@/server/db/schema";
-import { scheduleReverificationForTarget } from "@/server/engine/validation";
+import { openPlannedReverification } from "../helpers/planned-reverification";
 import { ValidationRoundRefusalError } from "@/server/engine/validation-rounds";
 import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { createValidatorTopology, scaffoldTask } from "../helpers/fixtures";
@@ -97,12 +97,12 @@ describePostgres("validation re-verification fan-out under real concurrency", ()
     await holder.query("BEGIN");
     await holder.query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", [scaffold.taskId]);
     const target = { kind: "plan" as const, taskId: scaffold.taskId, planId: currentPlanId };
-    const firstSchedule = scheduleReverificationForTarget(first.db, {
+    const firstSchedule = openPlannedReverification(first.db, {
       target,
       commandId: `reverify-first-${ulid()}`,
     });
     expect(await env.waitUntilBlocked(first)).toContain(holder.pid);
-    const secondSchedule = scheduleReverificationForTarget(second.db, {
+    const secondSchedule = openPlannedReverification(second.db, {
       target,
       commandId: `reverify-second-${ulid()}`,
     });

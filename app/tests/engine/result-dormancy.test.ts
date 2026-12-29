@@ -59,7 +59,7 @@ import {
   wakeConversationalTaskInTransaction,
   wakeConversationalTask,
 } from "@/server/engine/dormancy-wake";
-import { acceptResultAttempt, requestResultChanges } from "@/server/engine/results/review";
+import { acceptResultAttempt, requestResultChangesAs } from "@/server/engine/results/review";
 import { requestUserValidation } from "@/server/engine/task-colleagues";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { resolveTaskState } from "@/server/task-state/resolve";
@@ -1301,11 +1301,11 @@ describe("Result review dormancy", () => {
       // so the feedback has to bring the coordinator back.
       await confirmParkStopExited(db, scaffold);
 
-      await requestResultChanges(db, {
+      await requestResultChangesAs(db, {
         taskId: scaffold.taskId,
         resultId: attempt.resultId,
         attemptId: attempt.attemptId,
-        actorUserId: scaffold.userId,
+        actor: { kind: "user", id: scaffold.userId },
         feedback: "Please revise the durable answer",
         commandId: "changes-while-result-review-parked",
         expectedRevision: parked.revision,
@@ -1399,11 +1399,11 @@ describe("Result review dormancy", () => {
           : null;
       if (repairKey === null) throw new Error("conversation wake repair missing");
 
-      await requestResultChanges(db, {
+      await requestResultChangesAs(db, {
         taskId: scaffold.taskId,
         resultId: attempt.resultId,
         attemptId: attempt.attemptId,
-        actorUserId: scaffold.userId,
+        actor: { kind: "user", id: scaffold.userId },
         feedback: "Resume through the review decision",
         commandId: "changes-converge-legacy-wake",
         expectedRevision: parked.revision,

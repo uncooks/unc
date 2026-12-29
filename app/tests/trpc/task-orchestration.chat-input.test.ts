@@ -70,10 +70,7 @@ import {
 } from "@/server/engine/document-attachments";
 import { createDocumentAsHuman, saveDocumentAsHuman } from "@/server/engine/documents";
 import { recoverDormantConversationWake } from "@/server/engine/dormancy-wake";
-import {
-  recoverSuccessfulFollowupInput,
-  sweepSuccessfulFollowupInputs,
-} from "@/server/engine/followup-repair";
+import { recoverSuccessfulFollowupInput } from "@/server/engine/followup-repair";
 import { executeSpawnWorker } from "@/server/engine/lifecycle";
 import {
   consumeDeliveredInput,
@@ -885,7 +882,8 @@ describe("sendCoordinatorInput", () => {
         }),
       );
 
-      await sweepSuccessfulFollowupInputs(db);
+      if (!held?.triggeringEventId) throw new Error("missing dormant input event");
+      await recoverSuccessfulFollowupInput(db, held.triggeringEventId);
       expect(await readTaskStatus(db, s.taskId)).toBe("completed");
       expect(
         (await db.select().from(events).where(eq(events.taskId, s.taskId))).filter(
@@ -1716,13 +1714,14 @@ describe("sendCoordinatorInput", () => {
         const sources = await db
           .select()
           .from(events)
-          .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "UserChat")));
+          .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "UserChat")))
+          .orderBy(events.createdAt, events.id);
         expect(sources).toHaveLength(2);
         expect(sources.every((source) => source.followupInputEnqueuedAt === null)).toBe(true);
         expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
 
         await makeClosedFollowupDispositionReady(db, s);
-        await sweepSuccessfulFollowupInputs(db);
+        for (const source of sources) await recoverSuccessfulFollowupInput(db, source.id);
 
         const [reopened] = await db
           .select({ dedupeKey: events.dedupeKey })
@@ -1799,9 +1798,9 @@ describe("sendCoordinatorInput", () => {
           await sweepLostPendingInputDeliveries(db);
         }
 
-        await sweepSuccessfulFollowupInputs(db);
-        await sweepSuccessfulFollowupInputs(db);
-        await sweepSuccessfulFollowupInputs(db);
+        for (let replay = 0; replay < 3; replay++) {
+          for (const source of sources) await recoverSuccessfulFollowupInput(db, source.id);
+        }
 
         expect(
           await db
@@ -1903,7 +1902,7 @@ describe("sendCoordinatorInput", () => {
 
       await confirmTestAgentDataRemoval(db, runtimeId, retiring.id);
       if (!source) throw new Error("follow-up intent missing");
-      await sweepSuccessfulFollowupInputs(db);
+      await recoverSuccessfulFollowupInput(db, source.id);
       expect(await readTaskStatus(db, s.taskId)).toBe("running");
       const [replacement] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
       const [wake] = await db
@@ -1997,7 +1996,7 @@ describe("sendCoordinatorInput", () => {
         .from(pendingAgentInputs)
         .where(eq(pendingAgentInputs.triggeringEventId, source.id));
       expect(claimed?.dispatchClaimedAt).toBeInstanceOf(Date);
-      await sweepSuccessfulFollowupInputs(db);
+      await recoverSuccessfulFollowupInput(db, source.id);
       expect(
         (await db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId))).filter(
           (effect) => effect.effectKind === "runtime_wake",
@@ -2139,7 +2138,12 @@ describe("sendCoordinatorInput", () => {
         .select({ cardChangeSeq: tasks.cardChangeSeq })
         .from(tasks)
         .where(eq(tasks.id, s.taskId));
-      await sweepSuccessfulFollowupInputs(db);
+      const [event] = await db
+        .select({ id: events.id })
+        .from(events)
+        .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "UserChat")));
+      if (!event) throw new Error("follow-up intent missing");
+      await recoverSuccessfulFollowupInput(db, event.id);
 
       const taskRow = (await db.select().from(tasks).where(eq(tasks.id, s.taskId)).limit(1))[0];
       expect(await readTaskStatus(db, taskRow?.id)).toBe("running");

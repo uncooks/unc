@@ -49,7 +49,7 @@ import {
 import {
   acceptResultAttempt,
   maybeAutoAcceptResultAttempt,
-  requestResultChanges,
+  requestResultChangesAs,
 } from "@/server/engine/results/review";
 import { submitResult } from "@/server/engine/results/service";
 import { claimEffects } from "@/server/task-state/effects/claim";
@@ -231,11 +231,11 @@ describe("provider-result-document-application", () => {
           .where(eq(documentProposals.id, proposal.id)),
       ).toEqual([{ state: "pending" }]);
       await expect(
-        requestResultChanges(db, {
+        requestResultChangesAs(db, {
           taskId: scaffold.taskId,
           resultId: submitted.resultId,
           attemptId: submitted.attemptId,
-          actorUserId: scaffold.userId,
+          actor: { kind: "user", id: scaffold.userId },
           feedback: "Reject while the provider write is pending.",
           commandId: "reject-provider-application",
         }),
@@ -249,11 +249,11 @@ describe("provider-result-document-application", () => {
         })
         .where(eq(taskEffects.id, effect.id));
       await expect(
-        requestResultChanges(db, {
+        requestResultChangesAs(db, {
           taskId: scaffold.taskId,
           resultId: submitted.resultId,
           attemptId: submitted.attemptId,
-          actorUserId: scaffold.userId,
+          actor: { kind: "user", id: scaffold.userId },
           feedback: "Reject while the provider write is leased.",
           commandId: "reject-leased-provider-application",
         }),
@@ -268,11 +268,11 @@ describe("provider-result-document-application", () => {
         })
         .where(eq(taskEffects.id, effect.id));
       await expect(
-        requestResultChanges(db, {
+        requestResultChangesAs(db, {
           taskId: scaffold.taskId,
           resultId: submitted.resultId,
           attemptId: submitted.attemptId,
-          actorUserId: scaffold.userId,
+          actor: { kind: "user", id: scaffold.userId },
           feedback: "Reject while the provider write outcome is ambiguous.",
           commandId: "reject-ambiguous-provider-application",
         }),

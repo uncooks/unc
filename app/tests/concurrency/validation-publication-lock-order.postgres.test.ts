@@ -50,10 +50,8 @@ import { seedValidationFinding, seedValidationRound } from "../helpers/validatio
 import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { openRound, settleRoundIfTerminal } from "@/server/engine/validation-rounds";
 import { withRuntimeMcpMutationFence } from "@/server/mcp/mutation-authority";
-import {
-  completeValidationPass,
-  scheduleReverificationForTarget,
-} from "@/server/engine/validation";
+import { completeValidationPass } from "@/server/engine/validation";
+import { openPlannedReverification } from "../helpers/planned-reverification";
 import {
   createPostgresTestEnv,
   describePostgres,
@@ -369,7 +367,7 @@ describePostgres("validation completion on a shared runtime", () => {
         decisionStatus: "resolved",
       });
       const round = must(
-        await scheduleReverificationForTarget(seed.db, {
+        await openPlannedReverification(seed.db, {
           target: { kind: "result", taskId: second.taskId, ...submitted },
           commandId: `repair-${second.taskId}`,
         }),

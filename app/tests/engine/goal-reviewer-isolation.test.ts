@@ -55,8 +55,8 @@ import {
   completeValidationPass,
   failRunningValidationsForAgent,
   planPassesForTarget,
-  scheduleReverificationForTarget,
 } from "@/server/engine/validation";
+import { openPlannedReverification } from "../helpers/planned-reverification";
 import { mcpFindingDecision, mcpRequestValidation } from "@/server/engine/goal-tools";
 import { mcpStopAgent, mcpSubmitPlan } from "@/server/engine/plan";
 import { decideFinding, updateFinding, validationTargetGateState } from "@/server/engine/findings";
@@ -233,7 +233,7 @@ describe("goal reviewer isolation and repair availability", () => {
         const reach = decision === "answer" ? 3 : 2;
         expect(goalChecks.every((pass) => pass.lineageRootFindingIds.length === reach)).toBe(true);
         await db.update(tasks).set({ validationEffort: "off" }).where(eq(tasks.id, f.child.taskId));
-        const opened = await scheduleReverificationForTarget(db, {
+        const opened = await openPlannedReverification(db, {
           target,
           commandId: "two-originals",
         });
@@ -348,7 +348,7 @@ describe("goal reviewer isolation and repair availability", () => {
         if (failure === "errored")
           await db.update(agents).set({ state: "errored" }).where(eq(agents.id, f.a.agent.id));
         const target = { kind: "result" as const, taskId: f.child.taskId, ...result };
-        const opened = await scheduleReverificationForTarget(db, {
+        const opened = await openPlannedReverification(db, {
           target,
           commandId: "unavailable-original",
         });
@@ -812,7 +812,7 @@ async function requestRepair(db: TestDb, f: GoalFixture, members: Reviewer[]) {
       decision: "answer",
       decisionStatus: "resolved",
     });
-  const opened = await scheduleReverificationForTarget(db, {
+  const opened = await openPlannedReverification(db, {
     target: { kind: "result", taskId: f.child.taskId, ...result },
     commandId: "repair",
   });

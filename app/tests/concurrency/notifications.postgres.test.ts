@@ -26,10 +26,10 @@ import { childStatusEffects, scaffoldTask, updateTaskPolicy } from "../helpers/f
 import { ackTaskNotifications, raiseNotification } from "@/server/notifications/notifications";
 import {
   claimDueNotificationPushes,
-  runNotificationPushSender,
   sendClaimedNotificationPush,
   type NotificationPushTransport,
 } from "@/server/notifications/push-sender";
+import { sendDueTestPushes } from "../helpers/notification-push";
 import {
   barrier,
   createPostgresTestEnv,
@@ -313,7 +313,7 @@ describePostgres("notification episodes and sender claims", () => {
       await acking;
     }
     const send = vi.fn<NotificationPushTransport>(() => Promise.resolve());
-    await runNotificationPushSender(sender.db, { getTransport: () => send });
+    await sendDueTestPushes(sender.db, { getTransport: () => send });
     expect(send).not.toHaveBeenCalled();
     expect(
       await env.readCommitted(
@@ -494,7 +494,7 @@ describePostgres("notification episodes and sender claims", () => {
         await makeNotificationDue(seeder.db, push.id);
         await addNotificationSubscription(seeder.db, goal.userId, `device:${goal.taskId}`);
         const send = vi.fn<NotificationPushTransport>(() => Promise.resolve());
-        await runNotificationPushSender(seeder.db, { getTransport: () => send });
+        await sendDueTestPushes(seeder.db, { getTransport: () => send });
         expect(send).toHaveBeenCalledTimes(1);
         expect(
           await env.readCommitted(

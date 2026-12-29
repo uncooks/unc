@@ -16,7 +16,8 @@ import { readDeliverableReviewOwnerId } from "@/server/engine/task-owner-state";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { deliverOrQueueToAgent } from "@/server/engine/delivery";
-import { resumeTaskFromFailed, resumeTaskFromReview } from "@/server/engine/review";
+import { resumeTaskFromFailed } from "@/server/engine/review";
+import { resumeReviewForTest } from "../helpers/review-resume";
 import * as gitProviders from "@/server/git/provider";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import {
@@ -106,7 +107,7 @@ async function scaffoldReleasedReview(
   return { s, rt, episode, result };
 }
 
-describe("resumeTaskFromReview", () => {
+describe("resumeTaskFromReviewInTransaction", () => {
   it("wakes a released review in place: the durable wake owns the spawn and the chat stays queued", async () => {
     const probe = vi
       .spyOn(gitProviders.RuntimeGitProvider.prototype, "probe")
@@ -374,7 +375,7 @@ describe("resumeTaskFromReview", () => {
     try {
       const s = await scaffoldReviewTask(db);
 
-      const flipped = await resumeTaskFromReview(db, s.taskId, {
+      const flipped = await resumeReviewForTest(db, s.taskId, {
         userId: s.userId,
         source: "user",
       });
@@ -403,7 +404,7 @@ describe("resumeTaskFromReview", () => {
       const notifiedAt = new Date();
       await db.update(tasks).set({ ciGreenNotifiedAt: notifiedAt }).where(eq(tasks.id, s.taskId));
 
-      const flipped = await resumeTaskFromReview(db, s.taskId, {
+      const flipped = await resumeReviewForTest(db, s.taskId, {
         userId: s.userId,
         source: "user",
       });
@@ -424,7 +425,7 @@ describe("resumeTaskFromReview", () => {
     try {
       const s = await scaffoldReviewTask(db);
 
-      const flipped = await resumeTaskFromReview(db, s.taskId, {
+      const flipped = await resumeReviewForTest(db, s.taskId, {
         userId: "",
         source: "system",
       });
@@ -446,7 +447,7 @@ describe("resumeTaskFromReview", () => {
     try {
       const s = await scaffoldTask(db, { taskStatus: "running" });
 
-      const flipped = await resumeTaskFromReview(db, s.taskId, {
+      const flipped = await resumeReviewForTest(db, s.taskId, {
         userId: s.userId,
         source: "user",
       });
@@ -463,7 +464,7 @@ describe("resumeTaskFromReview", () => {
     try {
       const s = await scaffoldTask(db, { taskStatus: "planning" });
 
-      const flipped = await resumeTaskFromReview(db, s.taskId, {
+      const flipped = await resumeReviewForTest(db, s.taskId, {
         userId: s.userId,
         source: "user",
       });
@@ -480,7 +481,7 @@ describe("resumeTaskFromReview", () => {
     try {
       const s = await scaffoldTask(db, { taskStatus: "completed" });
 
-      const flipped = await resumeTaskFromReview(db, s.taskId, {
+      const flipped = await resumeReviewForTest(db, s.taskId, {
         userId: s.userId,
         source: "user",
       });
@@ -608,9 +609,9 @@ describe("resumeTaskFromReview", () => {
       const s = await scaffoldReviewTask(db);
 
       const results = await Promise.all([
-        resumeTaskFromReview(db, s.taskId, { userId: s.userId, source: "user" }),
-        resumeTaskFromReview(db, s.taskId, { userId: s.userId, source: "user" }),
-        resumeTaskFromReview(db, s.taskId, { userId: s.userId, source: "user" }),
+        resumeReviewForTest(db, s.taskId, { userId: s.userId, source: "user" }),
+        resumeReviewForTest(db, s.taskId, { userId: s.userId, source: "user" }),
+        resumeReviewForTest(db, s.taskId, { userId: s.userId, source: "user" }),
       ]);
       const winners = results.filter((r) => r).length;
       expect(winners).toBe(1);
@@ -666,7 +667,7 @@ describe("resumeTaskFromFailed", () => {
     }
   });
 
-  it("review → no-op (review is handled by resumeTaskFromReview, not this helper)", async () => {
+  it("review → no-op (review uses its own exit command)", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { taskStatus: "review" });

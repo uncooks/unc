@@ -51,11 +51,7 @@ import {
   dispatchPendingInputsForAgent,
 } from "@/server/engine/delivery";
 import type { AppDb } from "@/server/db/client";
-import {
-  acceptResultAttempt,
-  requestResultChanges,
-  requestResultChangesAs,
-} from "@/server/engine/results/review";
+import { acceptResultAttempt, requestResultChangesAs } from "@/server/engine/results/review";
 import {
   handleResultDocumentApplyEffect,
   prepareProviderResultDocumentApplicationInTransaction,
@@ -1824,25 +1820,22 @@ describePostgres("memory stage publication under independent PostgreSQL backends
             feedback: "Revise the result",
             commandId: `changes-${ulid()}`,
           };
-          await expect(requestResultChanges(direct.db, input)).rejects.toThrow(
+          const { actorUserId, ...rest } = input;
+          const changes = { ...rest, actor: { kind: "user" as const, id: actorUserId } };
+          await expect(requestResultChangesAs(direct.db, changes)).rejects.toThrow(
             "application is in progress",
           );
-          const { actorUserId, ...rest } = input;
           const leaseToken = effect.leaseToken;
           if (!leaseToken) throw new Error("Missing application lease");
           // The application-owned repair path is allowed to supersede active application work.
-          await requestResultChangesAs(
-            direct.db,
-            { ...rest, actor: { kind: "user", id: actorUserId } },
-            {
-              repairOwner: {
-                effectKind: "result_document_apply",
-                effectId: effect.id,
-                leaseToken,
-                reason: "memory_conflict",
-              },
+          await requestResultChangesAs(direct.db, changes, {
+            repairOwner: {
+              effectKind: "result_document_apply",
+              effectId: effect.id,
+              leaseToken,
+              reason: "memory_conflict",
             },
-          );
+          });
           if (change === "superseding-attempt") {
             const replacement = await commitResultSubmission(direct.db, {
               taskId: f.scaffold.taskId,
