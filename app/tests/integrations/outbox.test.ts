@@ -1,3 +1,4 @@
+import { installPendingRootClaimWithSendAuthority } from "@/server/integrations/routing/pending-root";
 import { isRevocableDisclosureDestination } from "@/server/integrations/slack/result-card-disclosure";
 import { registerDueWorkJob, idleDueWorkPollForTests } from "@/server/scheduler/due-work";
 import * as dueWorkPoke from "@/server/scheduler/due-work-poke";
@@ -1701,7 +1702,34 @@ describe("transactional integration outbox", () => {
     };
     const job = createIntegrationOutboxDispatchJob(db);
     const claims = await job.claim(db, { limit: 32 });
-    const running = job.run(required(claims.find((op) => op.id === root.id)));
+    const claimed = required(claims.find((op) => op.id === root.id));
+    const input = await readOutboundDestination(db, claimed);
+    const prepared = await prepareOutboxSendEvidence(db, claimed);
+    fixtureOutboundControls.revoked = true;
+    try {
+      await db.transaction(async (tx) => {
+        await prepareOutboxAccountAuthority(tx, claimed);
+        await expect(acquireOutboxSendAuthority(tx, input, prepared)).rejects.toThrow(
+          "destination_access_revoked",
+        );
+      });
+    } finally {
+      fixtureOutboundControls.revoked = false;
+    }
+    await db.transaction(async (tx) => {
+      await prepareOutboxAccountAuthority(tx, claimed);
+      const proof = await acquireOutboxSendAuthority(tx, input, prepared);
+      const [owner] = await tx.select().from(tasks).where(eq(tasks.id, s.taskId));
+      await expect(
+        installPendingRootClaimWithSendAuthority(tx, proof, required(owner), {
+          connection: { ...claimed.destination.connection, accountId: "foreign-account" },
+          marker: randomUUID(),
+          channelId,
+          eventTypes: ["reply"],
+        }),
+      ).rejects.toThrow("pending_root_connection_mismatch");
+    });
+    const running = job.run(claimed);
     await barrier.reached;
     const [pending] = await db
       .select()

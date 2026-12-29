@@ -2064,9 +2064,9 @@ describe("integration mailbox and payload retention", () => {
     try {
       let surfaced: Error | undefined;
       const job = createIntegrationMailboxJob(db);
-      const [entry] = await job.claim(db, { limit: 1 });
-      if (!entry) throw new Error("missing mailbox claim");
-      const outcome = await routingScheduler.executeDueWorkItem(job, entry, (error) => {
+      const [claim] = await job.claim(db, { limit: 1 });
+      if (!claim) throw new Error("missing mailbox claim");
+      const outcome = await routingScheduler.executeDueWorkItem(job, claim, (error) => {
         surfaced = error;
       });
       expect(outcome).toMatchObject({ retryable: INTERNAL_SERVER_ERROR_MESSAGE });

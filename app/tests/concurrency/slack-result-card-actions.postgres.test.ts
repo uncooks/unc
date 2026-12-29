@@ -1439,7 +1439,7 @@ describePostgres("Web question answer and pending takeover race", () => {
         }),
     );
     const answerObserved = Promise.allSettled([answering]);
-    const holdTodo = await env.session("retired todo update lock");
+    const holdTodo = await env.session("todo stamp contention");
     let taking: Promise<void> | undefined;
     let gate: CommitGate | undefined;
     try {
@@ -1489,7 +1489,13 @@ describePostgres("Web question answer and pending takeover race", () => {
         }),
       ]);
       resumeAnswer.release();
-      expect(await env.waitUntilBlocked(second, { operation: answering })).toContain(first.pid);
+      await expectRowLockWait(
+        env,
+        second,
+        first,
+        { table: "tasks", ids: [f.s.taskId] },
+        { operation: answering },
+      );
       expect((await f.todo()).pendingAnswer?.submittedAtMs).toBe(initial.submittedAtMs);
       gate.commit();
       await takingObserved;

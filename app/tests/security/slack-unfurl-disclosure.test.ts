@@ -218,7 +218,7 @@ async function processTestLinkSharedFact(
         db: deps.db,
         clientFactory: deps.clientFactory,
         signal: new AbortController().signal,
-        fence: async () => {},
+        fence: () => Promise.resolve(),
       },
       {
         accountId: integration.accountId,
@@ -313,15 +313,21 @@ async function share(
   f: Fixture,
   event: Record<string, JsonValue>,
   slackOptions: FakeSlackOptions = {},
+  expectRetry = false,
 ) {
   const client = createFakeSlackClient(slackOptions);
   registerSlackRoutingProvider(() => client);
-  await processTestLinkSharedFact(
-    { db: f.db, clientFactory: () => client, resolveOrigin: () => ORIGIN },
-    { context: f.context, event },
-  );
-  await runSlackCoreJobPass(f.db, createIntegrationOutboxDispatchJob(f.db));
-  setSlackRoutingClientFactory();
+  try {
+    const run = processTestLinkSharedFact(
+      { db: f.db, clientFactory: () => client, resolveOrigin: () => ORIGIN },
+      { context: f.context, event },
+    );
+    if (expectRetry) await expect(run).rejects.toBeInstanceOf(SlackUnfurlRetryable);
+    else await run;
+    await runSlackCoreJobPass(f.db, createIntegrationOutboxDispatchJob(f.db));
+  } finally {
+    setSlackRoutingClientFactory();
+  }
   return client;
 }
 
@@ -1214,9 +1220,12 @@ describe("conjunct 3 — externally shared channels get nothing", () => {
     async (code) => {
       if (!pglite) throw new Error("no database");
       const f = await seedAuthorized(db, pglite);
-      const client = await share(f, linkSharedEvent({ urls: [f.taskUrl] }), {
-        conversationsInfoError: code,
-      });
+      const client = await share(
+        f,
+        linkSharedEvent({ urls: [f.taskUrl] }),
+        { conversationsInfoError: code },
+        code === "network_error",
+      );
       expect(unfurlPayload(client.calls)).toBeNull();
     },
   );
@@ -2306,11 +2315,18 @@ async function dmDisclosureFixture(db: TestDb) {
   const drain = async () => {
     for (let i = 0; i < 8; i++) await runCoreResultCardPass(db);
   };
-  const paste = async (urls = [taskUrl]) =>
-    processTestLinkSharedFact(
+  let pasteNumber = 0;
+  const paste = async (urls = [taskUrl]) => {
+    const messageTs = pasteNumber === 0 ? MESSAGE_TS : `${1700000100 + pasteNumber}.000001`;
+    pasteNumber++;
+    await processTestLinkSharedFact(
       { db, clientFactory: () => fake, resolveOrigin: () => ORIGIN },
-      { context, event: linkSharedEvent({ urls, channel: "C_SHARED", user: REVIEWER_SLACK_USER }) },
+      {
+        context,
+        event: linkSharedEvent({ urls, channel: "C_SHARED", user: REVIEWER_SLACK_USER, messageTs }),
+      },
     );
+  };
   await db
     .update(tasks)
     .set({ content: "FULL TASK BODY", title: "DM-origin task title" })
@@ -2550,7 +2566,34 @@ describe("exact-entity rich unfurl disclosure", () => {
     await f.paste();
     const [old] = await db.select().from(slackUnfurlProjections);
     if (!old) throw new Error("projection missing");
-    await f.paste();
+    await db.transaction((tx) =>
+      persistSlackUnfurlProjection(tx, {
+        accountId: old.accountId,
+        accountIntegrationId: old.accountIntegrationId,
+        projectId: old.projectId,
+        taskId: old.taskId,
+        bindingId: old.bindingId,
+        bindingRevision: old.bindingRevision,
+        lifecycleRevision: old.lifecycleRevision,
+        accessRevision: old.accessRevision,
+        sharerUserId: old.sharerUserId,
+        sharerProviderUserId: old.sharerProviderUserId,
+        sourceChannelId: old.sourceChannelId,
+        sourceFingerprint: old.sourceFingerprint,
+        grantChannelId: old.grantChannelId,
+        entity: old.entity,
+        channel: old.channel,
+        messageTs: old.messageTs,
+        url: old.url,
+        urlHash: old.urlHash,
+        desired: old.desired,
+        rich: old.rich,
+        restricted: old.restricted,
+        grantId: old.grantId,
+        grantGeneration: old.grantGeneration,
+        cleanup: old.cleanup,
+      }),
+    );
     await restrictSlackUnfurlProjection(db, old.id, old.generation);
     const [current] = await db
       .select()

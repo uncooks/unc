@@ -767,10 +767,6 @@ describe("ask user modal", () => {
     return Array.isArray(view.blocks) ? view.blocks.filter(isJsonObject) : [];
   }
 
-  function state(values: Record<string, JsonValue>): JsonValue {
-    return { values };
-  }
-
   describe("the modal", () => {
     it("converts Markdown and escapes prose before placing it in mrkdwn", () => {
       const view = buildAskUserModal({

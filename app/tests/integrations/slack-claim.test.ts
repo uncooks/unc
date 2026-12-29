@@ -631,7 +631,7 @@ describe("self-serve claim", () => {
   it("describeClaim (the page's read) never consumes", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const { integration, client } = await seedForClaim(db);
+      const { integration } = await seedForClaim(db);
       const token = await issueAndExtractToken(db, integration);
 
       const first = await describeClaim(db, token);

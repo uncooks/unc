@@ -675,16 +675,17 @@ describe("usergroup state facts", () => {
         binding: { rosterScanState: "pending" },
       });
       await receiveUsergroupChange(db, integration.integration);
-      const before = await db.query.accountIntegrations.findFirst({
-        where: eq(accountIntegrations.id, integration.integration.id),
-      });
+      const demand = () =>
+        db
+          .select({ rosterScanDueAt: accountIntegrations.rosterScanDueAt })
+          .from(accountIntegrations)
+          .where(eq(accountIntegrations.id, integration.integration.id));
+      const [before] = await demand();
       // An admin editing membership can emit many distinct events.
       for (let i = 0; i < 5; i += 1) {
         await receiveUsergroupChange(db, integration.integration);
       }
-      const after = await db.query.accountIntegrations.findFirst({
-        where: eq(accountIntegrations.id, integration.integration.id),
-      });
+      const [after] = await demand();
       expect(before?.rosterScanDueAt).toBeInstanceOf(Date);
       expect(after?.rosterScanDueAt).toEqual(before?.rosterScanDueAt);
       expect(await db.select().from(slackProjectBindingSettings)).toMatchObject([
