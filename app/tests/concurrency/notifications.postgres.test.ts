@@ -333,6 +333,7 @@ describePostgres("notification episodes and sender claims", () => {
           : `goal-progress:${kind === "current goal" ? f.taskId : "missing"}`;
       const card = await raiseTestNotification(seeder.db, f, { subjectRef });
       const queries: string[] = [];
+      const receiptReads = () => queries.filter((q) => /\bfrom "provider_event_receipts"/i.test(q));
       const repairer = await env.session("subject repair", { onQuery: (q) => queries.push(q) });
       const holder = await env.session("subject owner");
       await holder.query("BEGIN");
@@ -353,12 +354,14 @@ describePostgres("notification episodes and sender claims", () => {
             expect(await env.waitUntilBlocked(repairer, { operation: repairing })).toContain(
               holder.pid,
             );
+            if (kind === "merge-blocked") expect(receiptReads()).toEqual([]);
           }
         } finally {
           await holder.query("ROLLBACK");
           await Promise.allSettled([repairing]);
         }
         expect(await repairing).toBeNull();
+        if (kind === "merge-blocked") expect(receiptReads().length).toBeGreaterThan(0);
         expect(
           await env.readCommitted("SELECT state FROM user_notifications WHERE id=$1", [card.id]),
         ).toEqual([{ state: kind === "current goal" ? "pending" : "resolved" }]);
