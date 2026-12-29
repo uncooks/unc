@@ -99,10 +99,11 @@ describe("affinity", () => {
       withRuntime: { coordinatorRuntimeId: session.runtimeId },
     });
     const incarnation = randomUUID();
-    await db
+    const [agent] = await db
       .update(agents)
       .set({ turnIncarnationId: incarnation })
-      .where(eq(agents.id, coordinator.id));
+      .where(eq(agents.id, coordinator.id))
+      .returning({ executionGeneration: agents.executionGeneration });
     const effectId = ulid();
     await db.insert(taskEffects).values({
       id: effectId,
@@ -111,7 +112,7 @@ describe("affinity", () => {
       effectKind: "runtime_stop",
       target: String(coordinator.id),
       agentId: String(coordinator.id),
-      executionGeneration: coordinator.executionGeneration,
+      executionGeneration: must(agent, "effect recipient").executionGeneration,
       spawnIncarnationId: incarnation,
       runtimeId: session.runtimeId,
       availableAt: NOW,

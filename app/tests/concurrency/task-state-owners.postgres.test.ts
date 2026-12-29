@@ -13,7 +13,7 @@ import {
   taskEntityRecomputeSelect,
 } from "@/server/task-state/entity-recompute";
 import { taskStates, tasks } from "@/server/db/schema";
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import {
   createPostgresTestEnv,

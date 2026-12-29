@@ -522,6 +522,11 @@ describe("browser command domain outcomes", () => {
         await withDbRetry(
           () =>
             db.transaction(async (tx) => {
+              await tx
+                .select({ id: tasks.id })
+                .from(tasks)
+                .where(eq(tasks.id, fixture.taskId))
+                .for("no key update");
               const ref = registerUpsertIntent(tx, input);
               refs.push(ref);
               recordBrowserCommandCursor(tx, fixture.taskId, ref);
@@ -539,6 +544,11 @@ describe("browser command domain outcomes", () => {
 
         sealBrowserCommandVersion();
         const later = await db.transaction(async (tx) => {
+          await tx
+            .select({ id: tasks.id })
+            .from(tasks)
+            .where(eq(tasks.id, fixture.taskId))
+            .for("no key update");
           const ref = registerUpsertIntent(tx, input);
           recordBrowserCommandCursor(tx, fixture.taskId, ref);
           return ref;
