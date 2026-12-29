@@ -73,7 +73,7 @@ toolchain_seed() {
 }
 EOF
 UNC_TOOLCHAINS_DIR="$smoke/hooks" UNC_DOCKER_OWNED=0 \
-  unc connect --url ws://127.0.0.1:1/ws/runtime \
+  runtime connect --url ws://127.0.0.1:1/ws/runtime \
   --runtime-id 01J0000000000000000000SMKE --repos-dir "$smoke/home/repos" \
   --workdir "$smoke/home" >"$smoke/out/runtime.log" 2>&1 &
 runtime_pid=$!

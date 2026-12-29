@@ -1803,7 +1803,7 @@ mod tests {
     /// strategy writes a real index. A worktree counts as active when its real
     /// index, HEAD or dirty set changed during the window.
     ///
-    /// `cargo build --release --bin unc && UNC_SANDBOX_HELPER=$PWD/../target/release/unc
+    /// `cargo build --release --bin runtime && UNC_SANDBOX_HELPER=$PWD/../target/release/runtime
     /// UNC_OBSERVATION_BENCH_GLOB='/home/unc/repos/worktrees/*/*' cargo test --release
     /// --lib observation_strategies_over_live_worktrees -- --ignored --nocapture`
     #[ignore = "live benchmark, run by hand in release"]

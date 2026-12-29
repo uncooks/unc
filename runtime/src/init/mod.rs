@@ -207,7 +207,7 @@ fn setup(options: &Options) -> Result<Prepared, SetupError> {
             target,
             api_key
                 .as_ref()
-                .ok_or_else(|| io::Error::other("unc connect requires UNC_RUNTIME_API_KEY"))?,
+                .ok_or_else(|| io::Error::other("runtime connect requires UNC_RUNTIME_API_KEY"))?,
             trustee.as_ref(),
         )?),
         None => None,
@@ -403,7 +403,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(opts.mode, Some(Mode::Kata));
-        assert_eq!(opts.command, vec!["unc", "connect", "--url", "ws://cp"]);
+        assert_eq!(opts.command, vec!["runtime", "connect", "--url", "ws://cp"]);
         assert!(parse(&["--mode", "unknown", "true"]).is_err());
         assert!(parse(&["--prepare", "/script", "true"]).is_err());
         assert!(parse(&["--"]).is_err());

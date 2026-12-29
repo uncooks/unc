@@ -11,14 +11,14 @@ setup() {
   id unc >/dev/null 2>&1 || skip "unc user required"
   getent group docker >/dev/null || skip "docker group required"
   INIT="${UNC_INIT_BIN:-$BATS_TEST_DIRNAME/../../target/debug/unc-init}"
-  RUNTIME="${UNC_RUNTIME_BIN:-$BATS_TEST_DIRNAME/../../target/debug/unc}"
+  RUNTIME="${UNC_RUNTIME_BIN:-$BATS_TEST_DIRNAME/../../target/debug/runtime}"
   [ -x "$INIT" ] && [ -x "$RUNTIME" ] || skip "debug binaries required"
   [ ! -e /dev/mapper/unc-store ] || skip "unc-store mapper already in use"
   FIX=$(mktemp -d /var/tmp/unc-init-live.XXXXXX)
   chmod 0755 "$FIX"
   cp "$INIT" "$FIX/unc-init"
   mkdir "$FIX/bin"
-  cp "$RUNTIME" "$FIX/bin/unc"
+  cp "$RUNTIME" "$FIX/bin/runtime"
   cp "$BATS_TEST_DIRNAME/../runtime-home.sh" "$FIX/bin/runtime-home"
   chmod +x "$FIX/bin/runtime-home"
   LOOP=
@@ -54,7 +54,7 @@ mount --bind "$fix/bin" /usr/local/bin
 url=${UNC_TEST_LIVE_CP_URL/https:/wss:}
 url=${url/http:/ws:}
 case "$url" in */ws/runtime) ;; *) url="${url%/}/ws/runtime" ;; esac
-exec "$fix/unc-init" --mode kata -- unc connect --url "$url" --runtime-id "$UNC_TEST_LIVE_RUNTIME_ID" --repos-dir /home/unc/repos
+exec "$fix/unc-init" --mode kata -- runtime connect --url "$url" --runtime-id "$UNC_TEST_LIVE_RUNTIME_ID" --repos-dir /home/unc/repos
 SH
   chmod +x "$FIX/boot"
   install -m 0600 /dev/null "$FIX/log"

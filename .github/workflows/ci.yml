@@ -334,7 +334,7 @@ jobs:
           path: target/crash-reports
           if-no-files-found: ignore
           retention-days: 7
-      - run: cargo build --bin unc
+      - run: cargo build --bin runtime
         working-directory: runtime
       # The Kata images' PID 1. test-entrypoint has no Rust toolchain and skips
       # these tests, so they run here against the binary just built.
@@ -354,16 +354,16 @@ jobs:
           sudo -E unshare -m --propagation private bats docker/tests/unc-init-root.bats
       - name: Verify and strip runtime binary
         run: |
-          test -x ../target/debug/unc
-          du -h ../target/debug/unc
-          strip ../target/debug/unc
-          test -x ../target/debug/unc
-          du -h ../target/debug/unc
+          test -x ../target/debug/runtime
+          du -h ../target/debug/runtime
+          strip ../target/debug/runtime
+          test -x ../target/debug/runtime
+          du -h ../target/debug/runtime
         working-directory: runtime
       - uses: actions/upload-artifact@v7
         with:
           name: unc-runtime-debug
-          path: target/debug/unc
+          path: target/debug/runtime
           if-no-files-found: error
           retention-days: 1
 
@@ -425,8 +425,8 @@ jobs:
           path: app/.next
       - name: Prepare runtime harness
         run: |
-          chmod +x target/debug/unc
-          test -x target/debug/unc
+          chmod +x target/debug/runtime
+          test -x target/debug/runtime
           test -x "$(git --exec-path)/git-http-backend"
           mkdir -p "$RUNNER_TEMP/unc-fake-agent-bin"
           install -m 0755 app/e2e/fake-agent/opencode.mjs "$RUNNER_TEMP/unc-fake-agent-bin/opencode"

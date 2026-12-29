@@ -135,7 +135,7 @@ start_mock() {
   MOCK_URL=$(head -n1 "$FIX/mock-url")
   export UNC_RUNTIME_API_KEY=test-api-key
   printf '%s\n' "$account" >"$FIX/bin/unc-expect"
-  cat >"$FIX/bin/unc" <<'PYTHON'
+  cat >"$FIX/bin/runtime" <<'PYTHON'
 #!/usr/bin/python3
 import fcntl, json, os, sys
 assert 'UNC_RUNTIME_API_KEY' not in os.environ
@@ -164,7 +164,7 @@ if '--version' in sys.argv:
         assert open('/home/unc/sentinel').read() == 'retained'
     print('filesystem blocks=' + str(os.statvfs('/home').f_blocks))
 PYTHON
-  chmod +x "$FIX/bin/unc"
+  chmod +x "$FIX/bin/runtime"
 }
 
 loop_device() {
@@ -180,12 +180,12 @@ loop_device() {
 }
 
 connect_boot() {
-  boot --mode kata -- unc connect --url "${MOCK_URL/http:/ws:}/ws/runtime" --runtime-id root-test --repos-dir /home/unc/repos --version "$1"
+  boot --mode kata -- runtime connect --url "${MOCK_URL/http:/ws:}/ws/runtime" --runtime-id root-test --repos-dir /home/unc/repos --version "$1"
 }
 
 @test "sealed memfd handoff works without storage in plain mode" {
   start_mock
-  run boot --mode plain -- unc connect --url "${MOCK_URL/http:/ws:}/ws/runtime" --runtime-id root-test --repos-dir /home/unc/repos
+  run boot --mode plain -- runtime connect --url "${MOCK_URL/http:/ws:}/ws/runtime" --runtime-id root-test --repos-dir /home/unc/repos
   [ "$status" -eq 0 ]
   [[ "$output" == *"sealed bootstrap accepted"* ]]
   [[ "$output" != *"test-api-key"* ]]
@@ -208,7 +208,7 @@ connect_boot() {
   export UNC_STORE_DEVICE="$FIX/store-alias"
   printf '#!/bin/sh\nset -e\nfstrim -v /var/lib/docker\n' >"$FIX/prepare"
   chmod +x "$FIX/prepare"
-  run boot --mode kata --prepare "$FIX/prepare" -- unc connect --url "${MOCK_URL/http:/ws:}/ws/runtime" --runtime-id root-test --repos-dir /home/unc/repos --version read
+  run boot --mode kata --prepare "$FIX/prepare" -- runtime connect --url "${MOCK_URL/http:/ws:}/ws/runtime" --runtime-id root-test --repos-dir /home/unc/repos --version read
   [ "$status" -eq 0 ]
   [[ "$output" == *"store=luks2 opened kid=fixture-key-0"* ]]
   [[ "$output" == *"/var/lib/docker: "*" trimmed"* ]]
@@ -362,7 +362,7 @@ connect_boot() {
   cryptsetup status unc-store
   printf '#!/bin/sh\nexit 3\n' >"$FIX/prepare"
   chmod +x "$FIX/prepare"
-  run boot --mode kata --prepare "$FIX/prepare" -- unc connect --url "${MOCK_URL/http:/ws:}/ws/runtime" --runtime-id root-test --repos-dir /home/unc/repos --version read
+  run boot --mode kata --prepare "$FIX/prepare" -- runtime connect --url "${MOCK_URL/http:/ws:}/ws/runtime" --runtime-id root-test --repos-dir /home/unc/repos --version read
   [ "$status" -eq 1 ]
   [[ "$output" == *"prepare failed"* ]]
   [[ "$output" != *"store cleanup"* ]]
@@ -431,7 +431,7 @@ open(os.path.join(os.path.dirname(sys.argv[1]), 'bin', 'unc-initdata'), 'w').wri
 PYTHON
   OTHER_LOOP=$(losetup --find --show "$FIX/initdata")
   export UNC_TEST_INITDATA_DEVICE="$OTHER_LOOP"
-  cat >"$FIX/bin/unc" <<'PYTHON'
+  cat >"$FIX/bin/runtime" <<'PYTHON'
 #!/usr/bin/python3
 import fcntl, json, os, sys
 assert 'UNC_RUNTIME_API_KEY' not in os.environ
@@ -456,7 +456,7 @@ else:
     assert open('/home/unc/sentinel').read() == 'trustee'
 print('sealed trustee bootstrap accepted')
 PYTHON
-  chmod +x "$FIX/bin/unc"
+  chmod +x "$FIX/bin/runtime"
   run connect_boot write
   [ "$status" -eq 0 ]
   [[ "$output" == *"sealed trustee bootstrap accepted"* && "$output" == *"store=luks2 formatted"* ]]

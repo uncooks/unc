@@ -5,7 +5,7 @@
 # Root prepare step run to completion by unc-init. Starts dockerd and optional
 # maintenance loops after init mounts the store; init starts the workload.
 #
-# App-agnostic on purpose: tier 1 runs `unc connect …`, tier 2 (later) runs the
+# App-agnostic on purpose: tier 1 runs `runtime connect …`, tier 2 (later) runs the
 # app/pg stack — both reuse this same base by passing their own command.
 #
 # Pin the system PATH before anything runs. The image PATH ends in store dirs

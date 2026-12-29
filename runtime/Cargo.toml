@@ -15,7 +15,7 @@ name = "unc_runtime"
 path = "src/lib.rs"
 
 [[bin]]
-name = "unc"
+name = "runtime"
 path = "src/main.rs"
 
 [[bin]]
