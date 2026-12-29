@@ -239,7 +239,7 @@ async function callRead(token: string, ref: string, client?: "doc"): Promise<Mcp
   return response.json() as Promise<McpResponse>;
 }
 
-async function toolNames(token: string): Promise<Set<string>> {
+async function toolNames(token: string, client?: "workers"): Promise<Set<string>> {
   const response = await handleMcpRequest(
     new Request("http://localhost/mcp", {
       method: "POST",
@@ -248,6 +248,7 @@ async function toolNames(token: string): Promise<Set<string>> {
         Accept: "application/json, text/event-stream",
         Authorization: `Bearer ${token}`,
         "mcp-protocol-version": "2024-11-05",
+        ...(client ? { "x-unc-client": client } : {}),
       },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
     }),
@@ -701,10 +702,14 @@ describe("read(ref)", () => {
       expect(validatorNames).toContain("read");
       expect(validatorNames).not.toContain("get_task");
       expect(validatorNames).not.toContain("get_plan");
-      // A validator reads todos with `read`; it holds no todo tool but its escalations.
+      // A validator reads todos with `read`; its only colleague command is workers ask.
       for (const tool of validatorDroppedTools) expect(validatorNames).not.toContain(tool);
-      for (const tool of ["ask_agent", "raise_blocker", "report_finding", "complete_validation"])
+      for (const tool of ["raise_blocker", "report_finding", "complete_validation"])
         expect(validatorNames).toContain(tool);
+      expect(validatorNames).not.toContain("ask_agent");
+      expect(await toolNames(await tokenFor(s, s.worker, "worker"), "workers")).toEqual(
+        new Set([...validatorNames, "ask_agent"]),
+      );
 
       await db.insert(todos).values({
         id: ulid(),

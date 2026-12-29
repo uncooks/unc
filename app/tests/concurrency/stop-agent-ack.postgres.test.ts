@@ -36,9 +36,11 @@ vi.mock("@/server/runtime/connection", { spy: true });
 vi.mock("@/server/runtime/commands", { spy: true });
 const runtimeCommand = checkedSpyOn(runtimeCommands, "sendRuntimeCommand");
 
-type Handler = (
-  input: Record<string, JsonValue>,
-) => Promise<{ content: { type: "text"; text: string }[]; isError?: true }>;
+type Handler = (input: Record<string, JsonValue>) => Promise<{
+  content: { type: "text"; text: string }[];
+  isError?: true;
+  _meta?: Record<string, unknown>;
+}>;
 
 describePostgres("stop_agent commits before runtime ACK", () => {
   let env: PostgresTestEnv;
@@ -164,6 +166,7 @@ describePostgres("stop_agent commits before runtime ACK", () => {
     { state: "working" as const, lost: false, takeover: null },
     { state: "errored" as const, lost: true, takeover: null },
     { state: "working" as const, lost: true, takeover: null },
+    { state: "working" as const, lost: "disconnect" as const, takeover: null },
     { state: "working" as const, lost: true, takeover: "generation" },
     { state: "working" as const, lost: true, takeover: "incarnation" },
     { state: "errored" as const, lost: false, takeover: "generation" },
@@ -226,9 +229,30 @@ describePostgres("stop_agent commits before runtime ACK", () => {
         server,
         actor.db,
         buildMcpSession(s, "coordinator", { runtimeId: runtime.runtimeId }),
+        undefined,
+        { workersClient: true },
       );
       const handler = handlers.get("stop_agent");
       if (!handler) throw new Error("stop_agent not registered");
+      if (lost === "disconnect") {
+        // Durable runtime presence admits the stop. Losing the live connection
+        // before send makes the command outcome unknown, not a clean refusal.
+        vi.mocked(runtimeConnection.isRuntimeConnected).mockReturnValue(false);
+        const result = await handler({ agent_id: worker.wireName });
+        expect(result).toMatchObject({
+          isError: true,
+          content: [{ type: "text", text: "error: target runtime not connected" }],
+        });
+        expect(result._meta?.["unc/refusal"]).toBeUndefined();
+        expect(
+          await env.readCommitted(
+            "SELECT shutdown_requested_at IS NOT NULL AS shutdown FROM agents WHERE id=$1",
+            [worker.id],
+          ),
+        ).toEqual([{ shutdown: true }]);
+        expect(runtimeCommand).not.toHaveBeenCalled();
+        return;
+      }
       const sent = barrier();
       const ack = barrier();
       vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
@@ -279,6 +303,7 @@ describePostgres("stop_agent commits before runtime ACK", () => {
         if (lost && state === "working") {
           expect(result.isError).toBe(true);
           expect(result.content[0]?.text).toBe("error: Internal server error");
+          expect(result._meta?.["unc/refusal"]).toBeUndefined();
         } else {
           expect(result.isError).toBeUndefined();
           expect(result.content[0]?.text).toBe(

@@ -69,7 +69,11 @@ vi.mock("@/server/engine/plan", async (importOriginal) => ({
 type Handler = (
   input: Record<string, JsonValue>,
   extra: { requestId: string },
-) => Promise<{ content: { type: "text"; text: string }[]; isError?: true }>;
+) => Promise<{
+  content: { type: "text"; text: string }[];
+  isError?: true;
+  _meta?: Record<string, unknown>;
+}>;
 
 function captureServer(): { server: McpServer; handlers: Map<string, Handler> } {
   const handlers = new Map<string, Handler>();
@@ -109,7 +113,7 @@ describe("runTool span status for a tool result that carries a failure", () => {
       const scaffold = await scaffoldTask(db, { withWorker: true });
       const session = buildMcpSession(scaffold, "coordinator", { requirePlanApproval: false });
       const { server, handlers } = captureServer();
-      await registerMcpTools(server, db, session);
+      await registerMcpTools(server, db, session, undefined, { workersClient: true });
       const addWorker = handlers.get("add_worker");
       if (!addWorker) throw new Error("add_worker was not registered");
 
@@ -154,7 +158,7 @@ describe("runTool span status for a tool result that carries a failure", () => {
       const scaffold = await scaffoldTask(db, { withWorker: true });
       const session = buildMcpSession(scaffold, "coordinator", { requirePlanApproval: false });
       const { server, handlers } = captureServer();
-      await registerMcpTools(server, db, session);
+      await registerMcpTools(server, db, session, undefined, { workersClient: true });
       const addWorker = handlers.get("add_worker");
       if (!addWorker) throw new Error("add_worker was not registered");
 
@@ -192,7 +196,7 @@ describe("runTool logging for a thrown tool error", () => {
       const scaffold = await scaffoldTask(db, { withWorker: true });
       const session = buildMcpSession(scaffold, "coordinator", { requirePlanApproval: false });
       const { server, handlers } = captureServer();
-      await registerMcpTools(server, db, session);
+      await registerMcpTools(server, db, session, undefined, { workersClient: true });
       const addWorker = handlers.get("add_worker");
       if (!addWorker) throw new Error("add_worker was not registered");
       vi.mocked(mcpAddWorker).mockRejectedValue(error);
@@ -213,6 +217,7 @@ describe("runTool logging for a thrown tool error", () => {
     );
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain("task is not planning");
+    expect(result._meta?.["unc/refusal"]).toBe(true);
     expect(emitted).toEqual([]);
     expect(stderrCalls).toBe(0);
     expect(spanState.statuses).toEqual([]);
@@ -236,6 +241,7 @@ describe("runTool logging for a thrown tool error", () => {
       }),
     );
     expect(result.content[0]?.text).toContain("Internal server error");
+    expect(result._meta?.["unc/refusal"]).toBeUndefined();
     expect(JSON.stringify(result)).not.toContain("Connection terminated unexpectedly");
     expect(emitted).toHaveLength(1);
     expect(emitted[0]?.severityText).toBe("ERROR");

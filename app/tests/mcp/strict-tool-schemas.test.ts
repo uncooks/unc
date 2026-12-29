@@ -25,16 +25,16 @@ import { eq } from "drizzle-orm";
 import * as z from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { getMcpJwtSecret, signMcpJwt } from "@/server/mcp/auth";
-import { handleMcpRequest } from "@/server/mcp/handler";
-import { closeToolSchemas } from "@/server/mcp/register-tools";
+import { createMcpServer, handleMcpRequest } from "@/server/mcp/handler";
+import { closeToolSchemas, registerMcpTools } from "@/server/mcp/register-tools";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import MarkdownIt from "markdown-it";
 import { ulid } from "ulid";
-import { type JsonObject, jsonValueSchema } from "@/lib/json-value";
+import { type JsonObject, type JsonValue, jsonValueSchema } from "@/lib/json-value";
 import { renderMarkdownToHtml } from "@/lib/markdown-render";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
-import { documents, tasks } from "@/server/db/schema";
+import { agents, documents, tasks, todos } from "@/server/db/schema";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import {
@@ -73,17 +73,18 @@ interface McpResponse {
       };
     }[];
     isError?: boolean;
+    _meta?: Record<string, unknown>;
   };
   error?: { message: string };
 }
 
-type ToolArgs = Record<string, string | number | boolean | null | undefined>;
+type ToolArgs = Record<string, JsonValue | undefined>;
 
 async function rpc(
   token: string,
   method: string,
   params: Record<string, string | ToolArgs>,
-  client: "doc" | "agent" = "doc",
+  client: "doc" | "agent" | "workers" = "doc",
 ): Promise<McpResponse> {
   const res = await handleMcpRequest(
     new Request("http://localhost/mcp", {
@@ -93,8 +94,7 @@ async function rpc(
         Accept: "application/json, text/event-stream",
         Authorization: `Bearer ${token}`,
         "mcp-protocol-version": "2024-11-05",
-        // The document CLI adds its private schema family.
-        ...(client === "doc" ? { "x-unc-client": "doc" } : {}),
+        ...(client !== "agent" ? { "x-unc-client": client } : {}),
       },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     }),
@@ -123,6 +123,144 @@ async function answerTaskToken(db: TestDb, opts: { taskNumber: number; taskSlug:
   );
   return { scaffold: s, token };
 }
+
+const WORKER_COMMAND_TOOLS = [
+  "add_worker",
+  "ask_agent",
+  "assign",
+  "fork_agent",
+  "get_agent",
+  "list_agents",
+  "stop_agent",
+] as const;
+
+describe("workers CLI dialect", () => {
+  it("adds only permitted colleague commands for each session kind", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      for (const { id, session } of SESSION_ARCHETYPES) {
+        const ordinary = await listSessionTools(session);
+        expect(
+          ordinary.tools
+            .map(({ name }) => name)
+            .filter((name) => WORKER_COMMAND_TOOLS.some((tool) => tool === name)),
+          id,
+        ).toEqual([]);
+        const server = createMcpServer(session);
+        await registerMcpTools(server, db, session, undefined, { workersClient: true });
+        const { tools } = await listServerTools(server);
+        const colleagueCommands = tools
+          .filter(({ name }) => WORKER_COMMAND_TOOLS.some((tool) => tool === name))
+          .map(({ name }) => name)
+          .sort();
+        const expected =
+          session.source !== "runtime"
+            ? []
+            : session.role === "worker"
+              ? ["ask_agent"]
+              : session.taskKind === "manager"
+                ? ["ask_agent", "assign", "get_agent", "list_agents", "stop_agent"]
+                : WORKER_COMMAND_TOOLS;
+        expect(colleagueCommands, id).toEqual(expected);
+        expect(
+          tools.filter(({ name }) => !WORKER_COMMAND_TOOLS.some((tool) => tool === name)),
+          id,
+        ).toEqual(ordinary.tools);
+      }
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("does not accept an untagged call even by a coordinator", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { token } = await answerTaskToken(db, {
+        taskNumber: 725,
+        taskSlug: "workers-no-fallback",
+      });
+      const ordinary = await rpc(
+        token,
+        "tools/call",
+        { name: "list_agents", arguments: {} },
+        "agent",
+      );
+      expect(ordinary.result?.isError).toBe(true);
+      expect(textOf(ordinary)).toContain("not found");
+      expect(ordinary.result?._meta?.["unc/refusal"]).toBeUndefined();
+
+      const tagged = await rpc(
+        token,
+        "tools/call",
+        { name: "list_agents", arguments: {} },
+        "workers",
+      );
+      expect(tagged.error).toBeUndefined();
+      expect(tagged.result?.isError).toBeUndefined();
+      expect(textOf(tagged)).toContain("coordinator");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("returns marked text refusals for removed path arguments and a busy fork source", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { scaffold, token } = await answerTaskToken(db, {
+        taskNumber: 726,
+        taskSlug: "workers-refusals",
+      });
+      const worker = scaffold.worker;
+      if (!worker) throw new Error("worker fixture missing");
+      await db.update(agents).set({ state: "working" }).where(eq(agents.id, worker.id));
+      const assignment = { agent_id: worker.wireName, content: "Do work" };
+      const add = { agent_id: worker.wireName, n: 1, assignments: ["Do work"] };
+      const fork = { source_agent_id: worker.wireName, n: 1, assignments: ["Do work"] };
+      const cases: [string, ToolArgs, string][] = [
+        ["assign", { ...assignment, content_path: "/tmp/work.md" }, "content_path"],
+        ["add_worker", { ...add, assignment_paths: ["/tmp/work.md"] }, "assignment_paths"],
+        ["fork_agent", { ...fork, assignment_paths: ["/tmp/work.md"] }, "assignment_paths"],
+        [
+          "fork_agent",
+          { ...fork, source_assignment_path: "/tmp/work.md" },
+          "source_assignment_path",
+        ],
+      ];
+      for (const [name, args, removedField] of cases) {
+        const response = await rpc(token, "tools/call", { name, arguments: args }, "workers");
+        expect(response.error).toBeUndefined();
+        expect(response.result?.isError, name).toBe(true);
+        expect(response.result?._meta?.["unc/refusal"], name).toBe(true);
+        expect(textOf(response)).toMatch(/^error: invalid arguments for /);
+        expect(textOf(response)).toContain("Unrecognized key");
+        expect(textOf(response)).toContain(removedField);
+      }
+
+      const busy = await rpc(
+        token,
+        "tools/call",
+        { name: "fork_agent", arguments: fork },
+        "workers",
+      );
+      expect(busy.result).toMatchObject({
+        isError: true,
+        _meta: { "unc/refusal": true },
+        content: [
+          {
+            type: "text",
+            text: "error: source agent must be idle to fork (or an eligible stopped worker)",
+          },
+        ],
+      });
+      expect(await db.select().from(todos).where(eq(todos.taskId, scaffold.taskId))).toEqual([]);
+      expect(await db.select().from(agents).where(eq(agents.taskId, scaffold.taskId))).toHaveLength(
+        2,
+      );
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
 
 describe("MCP tool input schemas are closed", () => {
   it("rejects a misnamed body instead of writing an empty document", async () => {

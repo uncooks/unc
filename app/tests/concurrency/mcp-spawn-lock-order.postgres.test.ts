@@ -289,6 +289,7 @@ describePostgres("MCP mutation fence and spawn lock order", () => {
       fencedRunner(actor.db, session),
       undefined,
       fencedPhasedRunner(actor.db, session),
+      true,
     );
     return handlers;
   }

@@ -38,7 +38,7 @@ interface McpTextContent {
 }
 
 interface McpToolResponse {
-  result?: { content: McpTextContent[]; isError?: boolean };
+  result?: { content: McpTextContent[]; isError?: boolean; _meta?: Record<string, unknown> };
   error?: { message: string };
 }
 
@@ -58,6 +58,9 @@ async function callTool(
         Accept: "application/json, text/event-stream",
         Authorization: `Bearer ${token}`,
         "mcp-protocol-version": "2024-11-05",
+        ...(["assign", "stop_agent", "ask_agent"].includes(toolName)
+          ? { "x-unc-client": "workers" }
+          : {}),
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -105,6 +108,7 @@ describe("plan-approval MCP gate", () => {
       expect(isErrorResponse(body)).toBe(true);
       const text = body.result?.content[0]?.text ?? "";
       expect(text).toMatch(/plan must be approved/i);
+      expect(body.result?._meta?.["unc/refusal"]).toBe(true);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -432,6 +436,7 @@ describe("plan-approval MCP gate", () => {
       expect(isErrorResponse(body)).toBe(true);
       const text = body.result?.content[0]?.text ?? "";
       expect(text).toMatch(/plan must be approved/i);
+      expect(body.result?._meta?.["unc/refusal"]).toBeUndefined();
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -496,7 +501,8 @@ describe("plan-approval MCP gate", () => {
         content: "Can you clarify the requirements?",
       });
       const text = body.result?.content[0]?.text ?? "";
-      expect(text).not.toMatch(/plan must be approved/i);
+      expect(body.result?.isError, text).toBeUndefined();
+      expect(text).toMatch(/^#[1-9]\d*(?:\tqueued)?$/);
     } finally {
       await destroyTestDatabase(pglite);
     }
