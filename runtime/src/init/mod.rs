@@ -396,7 +396,7 @@ mod tests {
             "--prepare",
             "/script",
             "--",
-            "unc",
+            "runtime",
             "connect",
             "--url",
             "ws://cp",

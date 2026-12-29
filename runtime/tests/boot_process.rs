@@ -495,7 +495,7 @@ async fn init_launch_signer_denials_exit_78_before_storage_or_spawn() {
                 "--mode",
                 "kata",
                 "--",
-                "unc",
+                "runtime",
                 "connect",
                 "--url",
                 &format!("ws://{addr}/ws/runtime"),
