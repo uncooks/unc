@@ -146,11 +146,11 @@ pub fn exit(code: i32) -> ! {
 /// from "the agent announced a call that never ran". Drop the directive to
 /// silence it everywhere in one line.
 ///
-/// `unc=info` covers `main.rs`: it lives in the binary crate, whose target is
-/// `unc`, and it opens the `runtime{runtime_id}` span around the WS session.
-/// Target directives match by prefix and the most specific one wins, so the
-/// `unc_runtime*` directives keep their own levels.
-const DEFAULT_DIRECTIVES: &str = "unc=info,unc_runtime=info,unc_runtime::adapter::codex=debug,warn";
+/// `runtime=info` enables the binary crate's events in `main.rs` and its
+/// `runtime{runtime_id}` span around the WebSocket session. Library targets
+/// use `unc_runtime`.
+const DEFAULT_DIRECTIVES: &str =
+    "runtime=info,unc_runtime=info,unc_runtime::adapter::codex=debug,warn";
 
 fn default_filter() -> EnvFilter {
     EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_DIRECTIVES))
@@ -569,18 +569,16 @@ mod tests {
         assert!(!default_filter().to_string().is_empty());
     }
 
-    /// `main.rs` opens the `runtime` span under target `unc`. Without a `unc`
-    /// directive the span and the `info!` events in `main.rs` are disabled:
-    /// stdout lines lose the `runtime{runtime_id}` prefix and OTLP gets no
-    /// `runtime` span.
+    /// Check the default levels independently of `RUST_LOG`. The boot-process
+    /// integration test exercises the actual binary's tracing target.
     #[test]
-    fn default_directives_enable_binary_crate_target() {
+    fn default_directives_set_expected_levels() {
         use tracing_subscriber::layer::SubscriberExt;
 
         let subscriber = tracing_subscriber::registry().with(EnvFilter::new(DEFAULT_DIRECTIVES));
         tracing::subscriber::with_default(subscriber, || {
-            assert!(!tracing::info_span!(target: "unc", "runtime").is_disabled());
-            assert!(tracing::debug_span!(target: "unc", "runtime").is_disabled());
+            assert!(!tracing::info_span!(target: "runtime", "runtime").is_disabled());
+            assert!(tracing::debug_span!(target: "runtime", "runtime").is_disabled());
             assert!(!tracing::info_span!(target: "unc_runtime::ws_client", "s").is_disabled());
             assert!(
                 !tracing::debug_span!(target: "unc_runtime::adapter::codex", "s").is_disabled()
