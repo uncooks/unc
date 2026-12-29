@@ -20,8 +20,6 @@ vi.mock("@tanstack/react-query", async (original) => ({
   useQueryClient: () => ({}),
 }));
 import {
-  groupProjectsByOrg,
-  sortOrgGroups,
   ProjectSourceBlock,
   SidebarTaskDescendants,
   ProjectNavBlock,
@@ -29,8 +27,10 @@ import {
   createRelatedHighlight,
   groupSourceTasks,
   scheduleCountdownRowId,
-  type ProjectRow,
 } from "@/components/app-sidebar-left";
+import { type ProjectRow } from "@/lib/sidebar-projects";
+import { sortOrgGroups } from "@/lib/sidebar-projects";
+import { groupProjectsByOrg } from "@/lib/sidebar-projects";
 import { formatScheduleCountdown } from "@/lib/schedule-time";
 import { relatedTaskChain } from "@/lib/related-task-chain";
 import {
@@ -408,17 +408,17 @@ describe("sortOrgGroups", () => {
 
 import { orderSidebarMembers } from "@/lib/sidebar-members";
 import {
-  filterTasksByParticipant,
   sidebarScopeLabel,
   desiredModeForTask,
   sidebarRouteReveal,
-  isAutoUpNext,
-  followUpParentId,
   pickArchiveNeighbor,
-  splitTaskPane,
-  tasksPaneMembers,
-  type TaskItem,
 } from "@/components/app-sidebar-left";
+import { type TaskItem } from "@/lib/task-status";
+import { tasksPaneMembers } from "@/lib/sidebar-task-view";
+import { splitTaskPane } from "@/lib/sidebar-task-view";
+import { isAutoUpNext } from "@/lib/sidebar-task-view";
+import { followUpParentId } from "@/lib/sidebar-task-view";
+import { filterTasksByParticipant } from "@/lib/sidebar-task-view";
 import { buildGoalChildTree, goalChildIndentPx } from "@/lib/goal-backlog";
 import { foldInMessage, pendingFoldInIds } from "@/lib/fold-in";
 import type { CommandOverlayEntry } from "@/lib/command-contract";

@@ -45,7 +45,7 @@ import {
   resolveTaskRuntime,
   resolveTaskRuntimeCandidates,
   pinTaskRuntime,
-  selectAccountScopedConnectedRuntime,
+  accountScopedConnectedRuntimes,
   isRuntimeReachableByProject,
   lockRuntimeReachabilityForProject,
   taskBaseBranch,
@@ -440,8 +440,8 @@ describe("Dedicated task eligibility", () => {
   });
 });
 
-describe("selectAccountScopedConnectedRuntime", () => {
-  it("returns only connected runtimes reachable by the account, never another account's, and null when none", async () => {
+describe("accountScopedConnectedRuntimes", () => {
+  it("returns only connected runtimes reachable by the account, never another account's, and no candidates when none qualify", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       // --- variant: cross-tenant isolation — account B never borrows account A's runtime ---
@@ -453,9 +453,9 @@ describe("selectAccountScopedConnectedRuntime", () => {
         });
         await markRuntimeConnected(db, rtA);
 
-        // Account B has no runtime of its own yet → null, not A's runtime.
+        // Account B has no runtime of its own yet, so it has no candidates.
         const sB = await scaffoldTask(db, { withWorker: false });
-        expect(await selectAccountScopedConnectedRuntime(db, sB.accountId)).toBeNull();
+        expect((await accountScopedConnectedRuntimes(db, sB.accountId))[0]).toBeUndefined();
 
         // Give B its own connected runtime → resolves to B's, never A's.
         const { runtimeId: rtB } = await createTestRuntime(db, {
@@ -463,12 +463,12 @@ describe("selectAccountScopedConnectedRuntime", () => {
           name: "rt-account-b",
         });
         await markRuntimeConnected(db, rtB);
-        const picked = await selectAccountScopedConnectedRuntime(db, sB.accountId);
+        const picked = (await accountScopedConnectedRuntimes(db, sB.accountId))[0];
         expect(picked?.id).toBe(rtB);
         expect(picked?.id).not.toBe(rtA);
 
         // Account A still resolves to its own.
-        const pickedA = await selectAccountScopedConnectedRuntime(db, sA.accountId);
+        const pickedA = (await accountScopedConnectedRuntimes(db, sA.accountId))[0];
         expect(pickedA?.id).toBe(rtA);
       }
 
@@ -484,7 +484,7 @@ describe("selectAccountScopedConnectedRuntime", () => {
         });
         await markRuntimeConnected(db, runtimeId);
 
-        const picked = await selectAccountScopedConnectedRuntime(db, s.accountId);
+        const picked = (await accountScopedConnectedRuntimes(db, s.accountId))[0];
         expect(picked?.id).toBe(runtimeId);
       }
 
@@ -500,7 +500,7 @@ describe("selectAccountScopedConnectedRuntime", () => {
           .update(runtimes)
           .set({ connectionLeaseAt: new Date(0) })
           .where(eq(runtimes.id, runtimeId));
-        expect(await selectAccountScopedConnectedRuntime(db, s.accountId)).toBeNull();
+        expect((await accountScopedConnectedRuntimes(db, s.accountId))[0]).toBeUndefined();
         vi.mocked(isRuntimeConnected).mockReturnValue(true);
       }
     } finally {
@@ -542,8 +542,8 @@ describe("runtime account scope", () => {
       await markRuntimeConnected(db, scoped);
 
       // Candidate selection: A sees it, B does not — despite shared membership.
-      expect((await selectAccountScopedConnectedRuntime(db, a.accountId))?.id).toBe(scoped);
-      expect(await selectAccountScopedConnectedRuntime(db, bAccountId)).toBeNull();
+      expect((await accountScopedConnectedRuntimes(db, a.accountId))[0]?.id).toBe(scoped);
+      expect((await accountScopedConnectedRuntimes(db, bAccountId))[0]).toBeUndefined();
 
       // Reachability, unlocked and locked. Both fences must agree, or arming
       // would admit a transition that dispatch then refuses forever.

@@ -5,6 +5,7 @@ import { resultDocumentProposalRef, resultDocumentRevisionDiff } from "@/compone
 import { formatDocumentProposalRef, formatResultAttemptRef } from "@/lib/unc-ref";
 import { getAuth } from "@/server/auth/auth";
 import {
+  documentChangelog,
   documentProposals,
   documents,
   members,
@@ -23,7 +24,6 @@ import {
 import {
   createDocumentAsHuman,
   mcpCreateDocument,
-  mcpPatchDocument,
   mcpUpdateDocument,
   saveDocumentAsHuman,
 } from "@/server/engine/documents";
@@ -1116,12 +1116,21 @@ describe("browser document diff reads", () => {
       body: "Two.",
       rationale: "Update task notes.",
     });
-    const patched = await mcpPatchDocument(db, session, {
+    const patched = await mcpUpdateDocument(db, session, {
       document_id: created.wire,
-      old_string: "Two.",
-      new_string: "Three.",
+      version: updated.version,
+      body: "Three.",
       rationale: "Patch task notes.",
     });
+    await db
+      .update(documentChangelog)
+      .set({ action: "patch" })
+      .where(
+        and(
+          eq(documentChangelog.documentIdSnapshot, created.id),
+          eq(documentChangelog.documentVersion, patched.version),
+        ),
+      );
     const saved = await saveDocumentAsHuman(
       db,
       { projectId: writer.projectId, userId: identity.userId },

@@ -44,8 +44,8 @@ import { defaultAccountSlackClientFactory } from "@/server/integrations/slack/cl
  * escalation path straight through a feature shipped in the same wave, not a
  * weaker verification story.
  *
- * When Slack gives us no email, no claim is ever issued (see
- * `issueClaimToken`); those people are routed to admin mapping instead.
+ * When Slack gives us no email, both admin and self-serve claim issuance
+ * refuse; an admin must map the account instead.
  * ─────────────────────────────────────────────────────────────────────────────
  */
 const bodySchema = z.object({

@@ -2,7 +2,6 @@
 
 import { z } from "zod";
 
-import { jsonValueSchema } from "@/lib/json-value";
 import { collabStartMode } from "@/lib/task-policy";
 import type { TaskKind, tasks } from "@/server/db/schema";
 
@@ -528,7 +527,6 @@ export type TaskCloneCopyColumn = TaskCloneCopyColumnFor<TaskClonePurpose>;
 
 export const taskCloneIdKindEnum = ["uuid"] as const;
 export type TaskCloneIdKind = (typeof taskCloneIdKindEnum)[number];
-export const taskCloneIdKindSchema = z.enum(taskCloneIdKindEnum);
 
 export const taskCloneAttributionEnum = ["actor"] as const;
 export type TaskCloneAttribution = (typeof taskCloneAttributionEnum)[number];
@@ -630,27 +628,12 @@ export interface TaskCloneInteractiveIdentity extends TaskCloneIdentityBase {
   readonly idempotencyKey?: never;
 }
 
-const identityBaseShape = {
-  idKind: taskCloneIdKindSchema,
-  createdBy: z.string().min(1),
-  relatedTaskId: z.string().min(1),
-  initialPhase: z.literal("setup"),
-  initialCycle: z.literal(1),
-} as const;
-
-export const taskCloneInteractiveIdentitySchema = z.strictObject(identityBaseShape).readonly();
-
 export const taskCloneMarkdownFieldEnum = ["title", "content", "brief"] as const;
 export type TaskCloneMarkdownField = (typeof taskCloneMarkdownFieldEnum)[number];
-export const taskCloneMarkdownFieldSchema = z.enum(taskCloneMarkdownFieldEnum);
 
 export interface TaskCloneUploadOwnership {
   readonly uploadedBy: string;
 }
-
-export const taskCloneUploadOwnershipSchema = z
-  .strictObject({ uploadedBy: z.string().min(1) })
-  .readonly();
 
 export type TaskCloneFields = Readonly<
   Partial<typeof tasks.$inferInsert> & {
@@ -680,39 +663,7 @@ export interface TaskCloneInteractiveSpec extends TaskCloneSpecBase {
 
 export type TaskCloneSpec = TaskCloneInteractiveSpec;
 
-const cloneFieldsSchema = z.record(z.string(), jsonValueSchema);
-
-const specBaseShape = {
-  ok: z.literal(true),
-  fields: cloneFieldsSchema,
-  markdownNeedingUploadRewrite: z.partialRecord(taskCloneMarkdownFieldSchema, z.string()),
-  uploadOwnership: taskCloneUploadOwnershipSchema,
-  derived: z.array(z.string()).readonly(),
-} as const;
-
-export const taskCloneInteractiveSpecSchema = z
-  .strictObject({
-    ...specBaseShape,
-    purpose: z.literal("interactive_duplicate"),
-    identity: taskCloneInteractiveIdentitySchema,
-  })
-  .readonly();
-
-export const taskCloneSpecSchema = z.discriminatedUnion("purpose", [
-  taskCloneInteractiveSpecSchema,
-]);
-
 export type TaskCloneResult = TaskCloneSpec | TaskCloneRejection;
-
-function projectDispositions(
-  purpose: TaskClonePurpose,
-): Readonly<Record<TaskCloneColumn, TaskCloneDisposition>> {
-  const out = {} as Record<TaskCloneColumn, TaskCloneDisposition>;
-  for (const column of TASK_CLONE_COLUMNS) {
-    out[column] = TASK_CLONE_FIELD_POLICY[column][purpose].disposition;
-  }
-  return Object.freeze(out);
-}
 
 function columnsWith(
   purpose: TaskClonePurpose,
@@ -725,22 +676,9 @@ function columnsWith(
   );
 }
 
-export const TASK_CLONE_DISPOSITIONS: Readonly<
-  Record<TaskClonePurpose, Readonly<Record<TaskCloneColumn, TaskCloneDisposition>>>
-> = Object.freeze({
-  interactive_duplicate: projectDispositions("interactive_duplicate"),
-});
-
 const DERIVED_PROJECTION: Readonly<Record<TaskClonePurpose, readonly string[]>> = Object.freeze({
   interactive_duplicate: columnsWith("interactive_duplicate", "derive"),
 });
-
-export function taskCloneColumnsWith(
-  purpose: TaskClonePurpose,
-  disposition: TaskCloneDisposition,
-): readonly string[] {
-  return columnsWith(purpose, disposition);
-}
 
 function copyColumnsFor(purpose: TaskClonePurpose): readonly TaskCloneCopyColumn[] {
   return Object.freeze(
@@ -755,10 +693,6 @@ const COPY_COLUMNS: Readonly<Record<TaskClonePurpose, readonly TaskCloneCopyColu
   Object.freeze({
     interactive_duplicate: copyColumnsFor("interactive_duplicate"),
   });
-
-export function taskCloneCopyColumns(purpose: TaskClonePurpose): readonly TaskCloneCopyColumn[] {
-  return COPY_COLUMNS[purpose];
-}
 
 function copyInto<K extends TaskCloneCopyColumn>(
   target: Partial<typeof tasks.$inferInsert>,

@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeAll, afterAll, vi, beforeEach } from "vitest";
-import { eq, sql, inArray } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { randomUUID } from "crypto";
 import type { PGlite } from "@electric-sql/pglite";
@@ -20,12 +20,7 @@ import { signUpAndCreateOrganization } from "../helpers/fixtures";
 import { seedSyntheticCorpus } from "../helpers/synthetic-corpus";
 import { ALLOWED_EMBED_MODELS } from "@/server/engine/memory/embedding/config";
 import type { MemorySettings } from "@/server/db/json-types";
-import {
-  suggestByMaterializedPageRank,
-  relatedByPageRank,
-  suggestRelatedRegions,
-  type RegionIndex,
-} from "@/server/engine/memory/embedding/related";
+import { suggestRelatedForWrite } from "@/server/engine/memory/embedding/related";
 import { buildChunkNeighborGraph } from "@/server/engine/memory/embedding/graph";
 import {
   clearChunkGraphRefresh,
@@ -561,27 +556,17 @@ describe("memory embedding tRPC endpoints", () => {
       }
     });
 
-    it("suggestByMaterializedPageRank matches relatedByPageRank for same settings", async () => {
-      // The corpus is clustered and every chunk vector is DISTINCT. The older
-      // version of this test gave five of its six memories the identical content
-      // string, so every cross-memory similarity was exactly 1.0 and the top-K
-      // selection never truncated (K=30 over 10 candidates) — the two rankers
-      // agreed because there was nothing for them to disagree about. Distinct
-      // vectors put both paths in the regime that actually matters: knnK=8 below
-      // the candidate count, so the per-chunk top-K cut is live, and no ties for
-      // the sort to resolve arbitrarily.
-      const seeded = await seedSyntheticCorpus(db, {
+    it("builds a materialized graph for a clustered corpus", async () => {
+      await seedSyntheticCorpus(db, {
         projectId,
         memories: 6,
         chunksPerMemory: 2,
         clusters: 2,
       });
-      const querySeq = seeded.seqs[0] ?? 0;
 
       // Build the materialized graph
       await buildChunkNeighborGraph(db, projectId);
 
-      // A graph with no edges would make every assertion below vacuously true.
       const edgeCount = await db
         .select({ chunkId: memoryChunkNeighbors.chunkId })
         .from(memoryChunkNeighbors)
@@ -589,224 +574,9 @@ describe("memory embedding tRPC endpoints", () => {
         .innerJoin(memories, eq(memories.id, memoryChunks.memoryId))
         .where(eq(memories.projectId, projectId));
       expect(edgeCount.length).toBeGreaterThan(0);
-
-      // Load all chunks to construct the index for relatedByPageRank
-      const allChunks = await db
-        .select({
-          memorySeq: memories.seq,
-          chunkIndex: memoryChunks.chunkIndex,
-          text: memoryChunks.text,
-          vector: memoryChunks.vector,
-        })
-        .from(memoryChunks)
-        .innerJoin(memories, eq(memories.id, memoryChunks.memoryId))
-        .where(eq(memories.projectId, projectId));
-
-      const index: RegionIndex = {
-        chunks: allChunks.map((r) => ({
-          memorySeq: r.memorySeq,
-          chunkIndex: r.chunkIndex,
-          text: r.text,
-        })),
-        vectors: allChunks.map((r) => r.vector),
-      };
-
-      // Get pure PageRank results with tight settings to expose mutual-edge bugs
-      const pureResults = relatedByPageRank(index, querySeq, {
-        knnK: 8,
-        edgeMin: 0.1, // Low threshold to ensure edges are included, making dedup issues visible
-        maxSuggestions: 5,
-      });
-
-      // Get materialized PageRank results with same settings
-      const materializedResults = await suggestByMaterializedPageRank(db, {
-        projectId,
-        visibilityBit: MEMORY_VISIBILITY_MANAGER,
-        selfMemoryId: "dummy-id",
-        querySeq,
-        queryVecs: [],
-        knnK: 8,
-        edgeMin: 0.1,
-        maxSuggestions: 5,
-      });
-
-      // Two rankers, two graphs: the pure one recomputes every similarity in JS
-      // from the same vectors, the materialized one reads `memory_chunk_neighbors`.
-      // What has to hold is the RANKING — same memories, same order.
-      expect(pureResults.length).toBeGreaterThan(0);
-      expect(materializedResults.map((r) => r.memorySeq)).toEqual(
-        pureResults.map((r) => r.memorySeq),
-      );
-
-      // Scores get a tolerance, not equality. Both sides round to 3 decimals, so
-      // `toBe` fails on a value that lands either side of a rounding boundary —
-      // and once the edges are computed by SQL rather than a JS dot product,
-      // similarities differ in the 7th decimal by construction (measured: ≤9.2e-7
-      // over 1770 pairs of 384-dim normalized vectors). A ranking that shifts
-      // enough to matter moves PPR mass far more than 0.005; float noise cannot.
-      for (let i = 0; i < pureResults.length; i++) {
-        expect(materializedResults[i]?.sim).toBeCloseTo(pureResults[i]?.sim ?? NaN, 2);
-      }
-
-      // The mutual-edge dedup this test was originally written for: an edge
-      // counted twice inflates `deg` on both endpoints and flattens the walk, so
-      // the mass distribution — not just the order — has to stay separated.
-      const sims = pureResults.map((r) => r.sim);
-      expect(new Set(sims).size).toBeGreaterThan(1);
     });
 
-    it("respects query-time knnK and edgeMin filters without reindex", async () => {
-      const m1 = await createMemoryWithChunks(
-        db,
-        projectId,
-        "Topic A",
-        "Topic A content here. More about topic A.",
-        entityKindId,
-      );
-      await createMemoryWithChunks(
-        db,
-        projectId,
-        "Topic B",
-        "Topic B content here. More about topic B.",
-        entityKindId,
-      );
-
-      // Build with default settings (knnK=30, no edgeMin at build time)
-      await buildChunkNeighborGraph(db, projectId);
-
-      // Query with tight edgeMin
-      const tightResults = await suggestByMaterializedPageRank(db, {
-        projectId,
-        visibilityBit: MEMORY_VISIBILITY_MANAGER,
-        selfMemoryId: "dummy-id",
-        querySeq: m1.seq,
-        queryVecs: [],
-        knnK: 8,
-        edgeMin: 0.95, // Very high threshold
-        maxSuggestions: 5,
-      });
-
-      // Query with loose edgeMin
-      const looseResults = await suggestByMaterializedPageRank(db, {
-        projectId,
-        visibilityBit: MEMORY_VISIBILITY_MANAGER,
-        selfMemoryId: "dummy-id",
-        querySeq: m1.seq,
-        queryVecs: [],
-        knnK: 8,
-        edgeMin: 0.1, // Very low threshold
-        maxSuggestions: 5,
-      });
-
-      // Loose should have >= results than tight (filter applied at query time)
-      expect(looseResults.length).toBeGreaterThanOrEqual(tightResults.length);
-    });
-
-    it("falls back to relatedByPageRank (cold-start) when no neighbor rows exist", async () => {
-      // Create memories but don't build the graph
-      const m1 = await createMemoryWithChunks(
-        db,
-        projectId,
-        "Entity X",
-        "Entity X description. More details about entity X.",
-        entityKindId,
-      );
-      await createMemoryWithChunks(
-        db,
-        projectId,
-        "Entity Y",
-        "Entity Y description. More details about entity Y.",
-        entityKindId,
-      );
-
-      // Verify there are no neighbor rows for this project
-      const projectChunkIds = (
-        await db
-          .select({ id: memoryChunks.id })
-          .from(memoryChunks)
-          .innerJoin(memories, eq(memories.id, memoryChunks.memoryId))
-          .where(eq(memories.projectId, projectId))
-      ).map((r) => r.id);
-
-      const neighbors = await db
-        .select({ id: memoryChunkNeighbors.chunkId })
-        .from(memoryChunkNeighbors)
-        .where(inArray(memoryChunkNeighbors.chunkId, projectChunkIds));
-      expect(neighbors.length).toBe(0);
-
-      // suggestByMaterializedPageRank should fall back to relatedByPageRank
-      const results = await suggestByMaterializedPageRank(db, {
-        projectId,
-        visibilityBit: MEMORY_VISIBILITY_MANAGER,
-        selfMemoryId: "dummy-id",
-        querySeq: m1.seq,
-        queryVecs: [],
-        knnK: 8,
-        edgeMin: 0.3,
-        maxSuggestions: 5,
-      });
-
-      // Should still return results via the fallback
-      expect(Array.isArray(results)).toBe(true);
-    });
-
-    it("overlays fresh seed edges via ANN for brand-new chunks", async () => {
-      // Create initial corpus and build graph
-      const m1 = await createMemoryWithChunks(
-        db,
-        projectId,
-        "Base Memory",
-        "Base content here. Initial foundation.",
-        entityKindId,
-      );
-      await createMemoryWithChunks(
-        db,
-        projectId,
-        "Other Memory",
-        "Other content here. Different focus.",
-        entityKindId,
-      );
-
-      await buildChunkNeighborGraph(db, projectId);
-
-      // Add a new chunk to m1 (simulating an edit/brand-new chunk not yet in the neighbor table)
-      const newChunkId = randomUUID();
-      const newChunkVector = makeTestVector("brand new chunk content");
-
-      const m1Rows = await db
-        .select({ id: memoryChunks.id })
-        .from(memoryChunks)
-        .where(eq(memoryChunks.memoryId, m1.memoryId));
-      const maxChunkIndex = Math.max(...m1Rows.map((_, i) => i), -1);
-
-      await db.insert(memoryChunks).values({
-        id: newChunkId,
-        memoryId: m1.memoryId,
-        chunkIndex: maxChunkIndex + 1,
-        kind: "entity",
-        text: "brand new chunk content",
-        charStart: 0,
-        charEnd: 24,
-        vector: newChunkVector,
-      });
-
-      // Query with the new chunk's seed vector
-      const results = await suggestByMaterializedPageRank(db, {
-        projectId,
-        visibilityBit: MEMORY_VISIBILITY_MANAGER,
-        selfMemoryId: m1.memoryId,
-        querySeq: m1.seq,
-        queryVecs: [newChunkVector],
-        knnK: 8,
-        edgeMin: 0.1,
-        maxSuggestions: 5,
-      });
-
-      // Should include suggestions via the seed overlay ANN path
-      expect(Array.isArray(results)).toBe(true);
-    });
-
-    it("cosine ranker (suggestRelatedRegions) produces results", async () => {
+    it("returns related regions without suggesting the source memory", async () => {
       const m1 = await createMemoryWithChunks(
         db,
         projectId,
@@ -814,7 +584,7 @@ describe("memory embedding tRPC endpoints", () => {
         "Source concept text here. Main topic.",
         entityKindId,
       );
-      await createMemoryWithChunks(
+      const related = await createMemoryWithChunks(
         db,
         projectId,
         "Related Concept",
@@ -832,19 +602,22 @@ describe("memory embedding tRPC endpoints", () => {
       const queryVecs = queryChunks.map((c) => c.vector);
 
       // Test cosine suggestions
-      const cosineResults = await suggestRelatedRegions(db, {
+      const { suggestions } = await suggestRelatedForWrite(db, {
         projectId,
+        ranker: "cosine",
+        knnK: 8,
+        edgeMin: 0.1,
         visibilityBit: MEMORY_VISIBILITY_MANAGER,
         selfMemoryId: m1.memoryId,
         querySeq: m1.seq,
         queryVecs,
-        threshold: 0.3,
+        threshold: -1,
         maxSuggestions: 5,
       });
 
-      expect(Array.isArray(cosineResults)).toBe(true);
+      expect(suggestions.map((result) => result.memorySeq)).toContain(related.seq);
       // Should not include the query memory itself
-      for (const result of cosineResults) {
+      for (const result of suggestions) {
         expect(result.memorySeq).not.toBe(m1.seq);
       }
     });
@@ -880,8 +653,11 @@ describe("memory embedding tRPC endpoints", () => {
         .from(memoryChunks)
         .where(eq(memoryChunks.memoryId, source.memoryId));
 
-      const results = await suggestRelatedRegions(db, {
+      const { suggestions } = await suggestRelatedForWrite(db, {
         projectId,
+        ranker: "cosine",
+        knnK: 8,
+        edgeMin: 0.1,
         visibilityBit: MEMORY_VISIBILITY_WORKER,
         selfMemoryId: source.memoryId,
         querySeq: source.seq,
@@ -890,80 +666,8 @@ describe("memory embedding tRPC endpoints", () => {
         maxSuggestions: 10,
       });
 
-      expect(results.map((result) => result.memorySeq)).toContain(visible.seq);
-      expect(results.map((result) => result.memorySeq)).not.toContain(hidden.seq);
-    });
-
-    it("does not use hidden memories as materialized PageRank bridges", async () => {
-      const source = await createMemoryWithChunks(
-        db,
-        projectId,
-        "Source",
-        "source bridge chunk",
-        entityKindId,
-      );
-      const hidden = await createMemoryWithChunks(
-        db,
-        projectId,
-        "Hidden bridge",
-        "hidden bridge chunk",
-        entityKindId,
-      );
-      const visible = await createMemoryWithChunks(
-        db,
-        projectId,
-        "Visible destination",
-        "visible destination chunk",
-        entityKindId,
-      );
-      await db
-        .update(memories)
-        .set({ visibility: MEMORY_VISIBILITY_MANAGER })
-        .where(eq(memories.id, hidden.memoryId));
-      const chunks = await db
-        .select({ id: memoryChunks.id, memoryId: memoryChunks.memoryId })
-        .from(memoryChunks)
-        .where(
-          inArray(memoryChunks.memoryId, [source.memoryId, hidden.memoryId, visible.memoryId]),
-        );
-      const chunkId = (memoryId: string): string => {
-        const id = chunks.find((chunk) => chunk.memoryId === memoryId)?.id;
-        if (id === undefined) throw new Error("missing chunk");
-        return id;
-      };
-      const sourceChunk = chunkId(source.memoryId);
-      const hiddenChunk = chunkId(hidden.memoryId);
-      const visibleChunk = chunkId(visible.memoryId);
-      await db.insert(memoryChunkNeighbors).values([
-        { chunkId: sourceChunk, neighborChunkId: hiddenChunk, sim: 0.9 },
-        { chunkId: hiddenChunk, neighborChunkId: sourceChunk, sim: 0.9 },
-        { chunkId: hiddenChunk, neighborChunkId: visibleChunk, sim: 0.9 },
-        { chunkId: visibleChunk, neighborChunkId: hiddenChunk, sim: 0.9 },
-      ]);
-
-      const workerResults = await suggestByMaterializedPageRank(db, {
-        projectId,
-        visibilityBit: MEMORY_VISIBILITY_WORKER,
-        selfMemoryId: "no-seed-overlay",
-        querySeq: source.seq,
-        queryVecs: [],
-        knnK: 8,
-        edgeMin: 0.1,
-        maxSuggestions: 10,
-      });
-      const managerResults = await suggestByMaterializedPageRank(db, {
-        projectId,
-        visibilityBit: MEMORY_VISIBILITY_MANAGER,
-        selfMemoryId: "no-seed-overlay",
-        querySeq: source.seq,
-        queryVecs: [],
-        knnK: 8,
-        edgeMin: 0.1,
-        maxSuggestions: 10,
-      });
-
-      expect(workerResults).toEqual([]);
-      expect(managerResults.map((result) => result.memorySeq)).toContain(visible.seq);
+      expect(suggestions.map((result) => result.memorySeq)).toContain(visible.seq);
+      expect(suggestions.map((result) => result.memorySeq)).not.toContain(hidden.seq);
     });
   });
 

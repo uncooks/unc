@@ -9,7 +9,7 @@ import { getAuth } from "@/server/auth/auth";
 import { appendTaskEvent, mintTaskEventId } from "@/server/engine/events";
 import { getDb } from "@/server/db/client";
 import { events } from "@/server/db/schema";
-import { uiEventWireSchema } from "@/server/ui/event-wire";
+import { uiEventWireSchema } from "@/lib/ui-event-wire";
 import { readStaleJournals } from "@/server/ui/journal-heads";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { signUpAndCreateOrganization } from "../helpers/fixtures";

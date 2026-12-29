@@ -3,6 +3,7 @@ import { createHmac } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { POST } from "@/app/api/webhooks/[projectId]/[remoteId]/route";
+import { appSecretFingerprint } from "@/server/app-secrets/aead";
 import * as secrets from "@/server/app-secrets";
 import {
   accountIntegrations,
@@ -98,7 +99,7 @@ it("creates Slack ciphertext and decrypts each secret once at the merge boundary
   const stored = must((await db.select().from(slackInstallationSecrets))[0], "Slack storage");
   expect(stored.botToken).toMatch(/^as1\.test\./);
   expect(stored.signingSecret).toMatch(/^as1\.test\./);
-  expect(stored.botTokenFingerprint).toBe(secrets.appSecretFingerprint(TOKEN));
+  expect(stored.botTokenFingerprint).toBe(appSecretFingerprint(TOKEN));
   const bot = vi.spyOn(secrets, "decryptSlackBotToken");
   const signing = vi.spyOn(secrets, "decryptSlackSigningSecret");
   const merged = mergeSlackInstallation(must(parent, "Slack parent"), stored);

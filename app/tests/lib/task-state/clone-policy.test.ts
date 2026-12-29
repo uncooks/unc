@@ -6,16 +6,15 @@ import {
   isExternallyBound,
   TASK_CLONE_ALLOWED_KINDS,
   TASK_CLONE_COLUMNS,
-  TASK_CLONE_DISPOSITIONS,
   TASK_CLONE_FIELD_POLICY,
   TASK_CLONE_IDENTITY_POLICY,
-  taskCloneColumnsWith,
-  taskCloneCopyColumns,
   taskCloneDispositionEnum,
   taskCloneInsertFields,
   taskClonePurposeEnum,
   taskCloneRejectionCodeEnum,
-  taskCloneSpecSchema,
+  type TaskCloneColumn,
+  type TaskCloneDisposition,
+  type TaskClonePurpose,
   type TaskCloneMarkdownField,
   type TaskCloneRejection,
   type TaskCloneRequest,
@@ -38,6 +37,37 @@ import {
   SOURCE_CREATOR_ID,
   uiConversationalSource,
 } from "./fixtures/clone-sources";
+
+function projectDispositions(
+  purpose: TaskClonePurpose,
+): Readonly<Record<TaskCloneColumn, TaskCloneDisposition>> {
+  const out = {} as Record<TaskCloneColumn, TaskCloneDisposition>;
+  for (const column of TASK_CLONE_COLUMNS) {
+    out[column] = TASK_CLONE_FIELD_POLICY[column][purpose].disposition;
+  }
+  return Object.freeze(out);
+}
+
+const TASK_CLONE_DISPOSITIONS: Readonly<
+  Record<TaskClonePurpose, Readonly<Record<TaskCloneColumn, TaskCloneDisposition>>>
+> = Object.freeze({
+  interactive_duplicate: projectDispositions("interactive_duplicate"),
+});
+
+function taskCloneColumnsWith(
+  purpose: TaskClonePurpose,
+  disposition: TaskCloneDisposition,
+): readonly string[] {
+  return Object.freeze(
+    TASK_CLONE_COLUMNS.filter(
+      (column) => TASK_CLONE_FIELD_POLICY[column][purpose].disposition === disposition,
+    ),
+  );
+}
+
+function taskCloneCopyColumns(purpose: TaskClonePurpose): readonly string[] {
+  return taskCloneColumnsWith(purpose, "copy");
+}
 
 function asSpec(result: TaskCloneResult): TaskCloneSpec {
   if (!result.ok) {
@@ -261,12 +291,7 @@ describe("buildTaskCloneSpec field materialization", () => {
       const source = regularUiSource;
       const spec = asSpec(buildTaskCloneSpec(requestFor(purpose, source)));
       // THE invariant that keeps the matrix and the materializer from drifting.
-      expect(Object.keys(spec.fields).sort()).toEqual(
-        [...taskCloneColumnsWith(purpose, "copy")].sort(),
-      );
-      expect([...taskCloneCopyColumns(purpose)]).toEqual([
-        ...taskCloneColumnsWith(purpose, "copy"),
-      ]);
+      expect(Object.keys(spec.fields).sort()).toEqual([...taskCloneCopyColumns(purpose)].sort());
     },
   );
 
@@ -337,13 +362,6 @@ describe("buildTaskCloneSpec field materialization", () => {
       spec.fields.title = "mutated";
     }).toThrow();
     expect(spec.fields.title).toBe(regularUiSource.title);
-  });
-
-  it("validates against the exported spec schema", () => {
-    for (const request of [interactiveRequest()]) {
-      const spec = asSpec(buildTaskCloneSpec(request));
-      expect(taskCloneSpecSchema.safeParse(spec).success).toBe(true);
-    }
   });
 });
 

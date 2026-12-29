@@ -10,7 +10,6 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { containDrawerEscape } from "@/components/ui/drawer";
 import {
-  combineRefStates,
   readTimeoutLatch,
   refQueryState,
   RefDrawerState,
@@ -38,14 +37,12 @@ import {
   RefDrawerContext,
   RequestedRefContext,
   resolveHeaderRef,
-  useHeaderRef,
   type RefDrawerContextValue,
 } from "@/components/ref-header/ref-contexts";
 import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
 import {
   RefHeader,
   RefHeaderAction,
-  RefHeaderMenu,
   type RefHeaderProps,
 } from "@/components/ref-header/ref-header";
 import { jsxNodes } from "../helpers/shallow-component";
@@ -209,16 +206,6 @@ describe("unc-ref-drawer", () => {
       expect(readTimeoutLatch(latched, true, 1)).toEqual({ stale: true, timedOut: false });
       // The request finally settling clears it too.
       expect(readTimeoutLatch(latched, false, 0)).toEqual({ stale: true, timedOut: false });
-    });
-
-    it("gates the second hop on the first", () => {
-      expect(combineRefStates("loading", "ready")).toBe("loading");
-      expect(combineRefStates("error", "ready")).toBe("error");
-      expect(combineRefStates("missing", "ready")).toBe("missing");
-      // The case that matters: the resolver said yes and the BODY's query failed.
-      // Without this the drawer reaches `ready` and renders a blank panel.
-      expect(combineRefStates("ready", "error")).toBe("error");
-      expect(combineRefStates("ready", "ready")).toBe("ready");
     });
   });
 
@@ -972,23 +959,6 @@ describe("ref header", () => {
     expect(resolveHeaderRef(undefined, "unc://p/task/1")).toBe("unc://p/task/1");
     expect(resolveHeaderRef("unc://p/task/2", "unc://p/task/1")).toBe("unc://p/task/2");
     expect(resolveHeaderRef(null, "unc://p/task/1")).toBeNull();
-    const Probe = ({ identity }: { identity: string | null | undefined }) =>
-      createElement("output", null, String(useHeaderRef(identity)));
-    const seen = [undefined, "unc://p/task/2", null].map((identity) =>
-      renderToStaticMarkup(
-        createElement(
-          RequestedRefContext.Provider,
-          { value: "unc://p/task/1" },
-          createElement(Probe, { identity }),
-        ),
-      ),
-    );
-    expect(seen).toEqual([
-      "<output>unc://p/task/1</output>",
-      "<output>unc://p/task/2</output>",
-      "<output>null</output>",
-    ]);
-
     const shown = (refValue: string | null | undefined) =>
       renderToStaticMarkup(inDrawer(header({ refValue }), "unc://proj/todo/7-1"));
     expect(shown(undefined)).toContain("unc://proj/todo/7-1");
@@ -1094,16 +1064,6 @@ describe("ref header", () => {
       /<button\b(?=[^>]*type="button")(?=[^>]*aria-pressed="true")(?=[^>]*class="[^"]*\bon\b)(?=[^>]*data-testid="history-toggle")/,
     );
     expect(toggle).toContain('<span class="ref-header-label">History</span>');
-  });
-
-  it("puts secondary actions behind one labelled ⋯ trigger", () => {
-    const html = renderToStaticMarkup(
-      createElement(RefHeaderMenu, { "data-testid": "plan-drawer-more" }),
-    );
-    expect(html).toMatch(
-      /<button\b(?=[^>]*aria-label="More actions")(?=[^>]*data-testid="plan-drawer-more")(?=[^>]*class="[^"]*iconbtn size-7)/,
-    );
-    expect(html).toContain("lucide-ellipsis");
   });
 
   describe("RefDrawerContent expand state", () => {

@@ -10,7 +10,7 @@ import {
   type PutOptions,
   type SignGetOptions,
   type StoredObject,
-} from "./file-storage";
+} from "@/server/storage/file-storage";
 import type { FileStorageBackend } from "@/server/db/schema";
 export interface MemoryStorageObject {
   bytes: Buffer;

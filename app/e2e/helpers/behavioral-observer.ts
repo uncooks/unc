@@ -1,5 +1,5 @@
 import { expect, type Page, type WebSocket } from "@playwright/test";
-import { parseUserSignalJson } from "../../src/lib/user-event-wire";
+import { parseUserSignalJson } from "../../tests/helpers/user-signals";
 import {
   readAgentAudit,
   readAgentTurns,

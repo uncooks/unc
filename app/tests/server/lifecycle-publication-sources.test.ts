@@ -13,10 +13,10 @@ import {
   type TaskOwnerMutation,
 } from "@/server/task-state/owner-mutations";
 import {
-  agentLifecycleProjectionsEqual,
   changedAgentProjectionFields,
   type AgentLifecycleProjection,
 } from "@/server/lifecycle/reducer";
+import { agentLifecycleProjectionsEqual } from "../helpers/lifecycle-projection";
 
 type AgentMutation = Extract<TaskOwnerMutation, { ownerKind: "agent" }>;
 

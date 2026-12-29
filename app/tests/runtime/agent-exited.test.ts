@@ -18,10 +18,8 @@ import {
   tryIncrementAndMaybeError,
   resetCounterForUserActionInTransaction,
 } from "@/server/engine/system-input-counter";
-import {
-  appendAndProjectAgentLifecycle,
-  verifyAgentLifecycleProjection,
-} from "@/server/lifecycle/projector";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import { verifyAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";

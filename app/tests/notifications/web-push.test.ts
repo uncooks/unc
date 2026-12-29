@@ -19,14 +19,14 @@ import {
   userPushSubscriptions,
   users,
 } from "@/server/db/schema";
-import { dbNowMinus } from "@/server/db/sql-clock";
+import { dbNowPlus } from "@/server/db/sql-clock";
 import { ackTaskNotifications, raiseNotification } from "@/server/notifications/notifications";
 import {
   claimDueNotificationPushes,
-  runNotificationPushSender,
   sendClaimedNotificationPush,
   type NotificationPushTransport,
 } from "@/server/notifications/push-sender";
+import { sendDueTestPushes } from "../helpers/notification-push";
 import {
   buildPushPayload,
   resolvePushUrl,
@@ -94,7 +94,7 @@ async function raise(db: TestDb, f: TaskFixture, title = "Progress") {
 async function due(db: TestDb, id: string) {
   await db
     .update(userNotifications)
-    .set({ pushDueAt: dbNowMinus(sql`interval '1 second'`) })
+    .set({ pushDueAt: dbNowPlus(sql`interval '-1 second'`) })
     .where(eq(userNotifications.id, id));
 }
 async function subscribe(
@@ -146,7 +146,7 @@ describe("notification push queue", () => {
       await due(db, first.id);
       await subscribe(db, f.userId);
       const send = vi.fn<NotificationPushTransport>(() => Promise.resolve());
-      await runNotificationPushSender(db, { getTransport: () => send });
+      await sendDueTestPushes(db, { getTransport: () => send });
       expect(send).toHaveBeenCalledOnce();
       const payload = JSON.parse(String(send.mock.calls[0]?.[1])) as JsonValue;
       expect(payload).toMatchObject({
@@ -184,7 +184,7 @@ describe("notification push queue", () => {
       await subscribe(db, f.userId, "device-acme", "https://acme.unc.test");
       await subscribe(db, f.userId, "device-beta", "https://beta.unc.test");
       const send = vi.fn<NotificationPushTransport>(() => Promise.resolve());
-      await runNotificationPushSender(db, { getTransport: () => send });
+      await sendDueTestPushes(db, { getTransport: () => send });
       expect(send).toHaveBeenCalledTimes(3);
       const sent = new Map(
         send.mock.calls.map(([sub, payload]) => [
@@ -212,7 +212,7 @@ describe("notification push queue", () => {
       const send = vi.fn<NotificationPushTransport>(async () => {
         await db.transaction((tx) => ackTaskNotifications(tx, f.userId, f.taskId));
       });
-      await runNotificationPushSender(db, { getTransport: () => send });
+      await sendDueTestPushes(db, { getTransport: () => send });
       expect(send).toHaveBeenCalledOnce();
       expect(await row(db, n.id)).toMatchObject({
         state: "acked",
@@ -232,7 +232,7 @@ describe("notification push queue", () => {
         payloads.push(payload);
         if (payloads.length === 1) await raise(db, f, "Revised progress");
       });
-      await runNotificationPushSender(db, { getTransport: () => send });
+      await sendDueTestPushes(db, { getTransport: () => send });
       expect(JSON.parse(must(payloads[1], "second payload"))).toMatchObject({
         notification: { title: "Revised progress" },
       });
@@ -252,7 +252,7 @@ describe("notification push queue", () => {
             .set({ notificationPrefs: { ...DEFAULT_NOTIFICATION_PREFS, goalMilestone: false } })
             .where(eq(users.id, f.userId));
         const send = vi.fn<NotificationPushTransport>(() => Promise.resolve());
-        await runNotificationPushSender(db, {
+        await sendDueTestPushes(db, {
           getTransport: () => (reason === "no VAPID" ? null : send),
         });
         expect(send).not.toHaveBeenCalled();
@@ -267,7 +267,7 @@ describe("notification push queue", () => {
       await subscribe(db, f.userId);
       await db.delete(members).where(eq(members.userId, f.userId));
       const send = vi.fn<NotificationPushTransport>(() => Promise.resolve());
-      await runNotificationPushSender(db, { getTransport: () => send });
+      await sendDueTestPushes(db, { getTransport: () => send });
       expect(send).not.toHaveBeenCalled();
       expect((await row(db, n.id)).state).toBe("resolved");
       const next = await raise(db, f);
@@ -276,7 +276,7 @@ describe("notification push queue", () => {
         .set({ subjectRef: "todo:missing" })
         .where(eq(userNotifications.id, next.id));
       await due(db, next.id);
-      await runNotificationPushSender(db, { getTransport: () => send });
+      await sendDueTestPushes(db, { getTransport: () => send });
       expect((await row(db, next.id)).state).toBe("resolved");
     }));
 
@@ -285,7 +285,7 @@ describe("notification push queue", () => {
       const n = await raise(db, f);
       await due(db, n.id);
       await subscribe(db, f.userId);
-      await runNotificationPushSender(db, {
+      await sendDueTestPushes(db, {
         getTransport: () => () =>
           Promise.reject(Object.assign(new Error("Expired subscription"), { statusCode })),
       });
@@ -310,7 +310,7 @@ describe("notification push queue", () => {
       await due(db, n.id);
       let now = new Date("2030-01-02T10:00:00Z");
       for (let attempt = 1; attempt <= 6; attempt++) {
-        await runNotificationPushSender(db, { now, getTransport: () => send });
+        await sendDueTestPushes(db, { now, getTransport: () => send });
         const current = await row(db, n.id);
         expect(current.pushAttempts).toBe(attempt);
         expect(current.pushLastError).toBe("http:503");
@@ -319,7 +319,7 @@ describe("notification push queue", () => {
         expect(current.pushClaimToken).toBeNull();
       }
       expect(send).toHaveBeenCalledTimes(12);
-      await runNotificationPushSender(db, { getTransport: () => send });
+      await sendDueTestPushes(db, { getTransport: () => send });
       expect(send).toHaveBeenCalledTimes(12);
     }));
 
@@ -332,7 +332,7 @@ describe("notification push queue", () => {
         .set({
           pushAttempts: 5,
           pushClaimToken: "expired",
-          pushClaimedUntil: dbNowMinus(sql`interval '1 second'`),
+          pushClaimedUntil: dbNowPlus(sql`interval '-1 second'`),
         })
         .where(eq(userNotifications.id, n.id));
       expect(await claimDueNotificationPushes(db)).toEqual([]);
@@ -354,7 +354,7 @@ describe("notification push queue", () => {
       const send = vi.fn<NotificationPushTransport>(() =>
         Promise.reject(Object.assign(new Error("Provider details"), { statusCode: 400 })),
       );
-      await runNotificationPushSender(db, { getTransport: () => send });
+      await sendDueTestPushes(db, { getTransport: () => send });
       expect(send).toHaveBeenCalledTimes(2);
       expect(await row(db, n.id)).toMatchObject({
         pushStatus: "failed",
@@ -372,7 +372,7 @@ describe("notification push queue", () => {
         sql`UPDATE users SET notification_prefs = '{}'::jsonb WHERE id = ${f.userId}`,
       );
       const send = vi.fn<NotificationPushTransport>(() => Promise.resolve());
-      await runNotificationPushSender(db, { getTransport: () => send });
+      await sendDueTestPushes(db, { getTransport: () => send });
       expect(send).toHaveBeenCalledOnce();
     }));
 
@@ -385,7 +385,7 @@ describe("notification push queue", () => {
         status === "network"
           ? new Error("Network details")
           : Object.assign(new Error("Provider details"), { statusCode: status });
-      await runNotificationPushSender(db, { getTransport: () => () => Promise.reject(error) });
+      await sendDueTestPushes(db, { getTransport: () => () => Promise.reject(error) });
       const current = await row(db, n.id);
       expect(current.pushStatus).toBe("queued");
       expect(current.pushAttempts).toBe(1);
@@ -405,7 +405,7 @@ describe("notification push queue", () => {
       expect(await claimDueNotificationPushes(db)).toEqual([]);
       await db
         .update(userNotifications)
-        .set({ pushClaimedUntil: dbNowMinus(sql`interval '1 second'`) })
+        .set({ pushClaimedUntil: dbNowPlus(sql`interval '-1 second'`) })
         .where(eq(userNotifications.id, n.id));
       expect(await claimDueNotificationPushes(db)).toEqual([]);
       const recovered = await row(db, n.id);
@@ -674,7 +674,7 @@ it.each([410, 503])("preserves provider HTTP %i in the queue", async (status) =>
     await subscribe(db, f.userId);
     const n = await raise(db, f);
     await due(db, n.id);
-    await runNotificationPushSender(db);
+    await sendDueTestPushes(db);
     expect(undiciFetch).toHaveBeenCalledOnce();
     expect(await db.select().from(userPushSubscriptions)).toHaveLength(status === 410 ? 0 : 1);
     expect(await row(db, n.id)).toMatchObject(

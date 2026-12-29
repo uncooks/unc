@@ -1,7 +1,7 @@
 import {
-  TASK_ENTITY_DECLARED_SOURCES,
   TASK_ENTITY_JOURNAL_SOURCES,
   taskEntityDependencySourceEnum,
+  type TaskEntityDependencySource,
 } from "@/server/task-state/entity-dependencies";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -12,6 +12,15 @@ import {
   classifyTaskStateSource,
   COMPOSITE_TASK_STATE_STORAGE_FIELDS,
 } from "../contracts/task-state-zero-writer.matcher";
+
+const TASK_ENTITY_DECLARED_SOURCES = [
+  "pending_agent_inputs",
+  "integration_inbox_deliveries",
+  "task_channels",
+  "task_participants",
+  "slack_result_card_projections.provider_warnings",
+  "project_webhook_destinations.name",
+] as const satisfies readonly TaskEntityDependencySource[];
 
 const nonOwnerTableSources = new Set<string>([
   "reducer",

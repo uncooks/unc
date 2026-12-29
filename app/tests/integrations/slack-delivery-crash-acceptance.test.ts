@@ -9,7 +9,7 @@ import {
 import { inspect } from "node:util";
 import { withSpan } from "@/server/tracing";
 import { formatArtifactRef } from "@/lib/unc-ref";
-import { MemoryFileStorage } from "@/server/storage/testing";
+import { MemoryFileStorage } from "../helpers/memory-file-storage";
 import { setFileStorageForTests } from "@/server/storage";
 import { lockPendingBlob, publishBlob, reserveBlob } from "@/server/storage/blobs";
 import { enqueueOutboxOp } from "@/server/integrations/outbound/enqueue";

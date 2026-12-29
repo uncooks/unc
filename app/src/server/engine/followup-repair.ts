@@ -10,8 +10,7 @@ import { maybeReopenCoordinatorForFollowup } from "@/server/engine/review";
 import { readTaskLifecycleState } from "@/server/engine/task-lifecycle-state";
 import { hasValidFollowupCycleOwner } from "@/server/engine/task-owner-state";
 import { formatUserWire } from "@/server/ids/wire";
-import { and, asc, eq, isNotNull, isNull, or, sql } from "drizzle-orm";
-const FOLLOWUP_REPAIR_LIMIT = 32;
+import { and, eq, isNull } from "drizzle-orm";
 
 export type SuccessfulFollowupRepairResult =
   | "recovered"
@@ -125,43 +124,4 @@ export async function recoverSuccessfulFollowupInput(
     .where(eq(pendingAgentInputs.notificationId, notificationId))
     .limit(1);
   return inserted ? "recovered" : "already_converged";
-}
-
-/** Scheduler repair for source events waiting on agent data removal or a concurrent reopen. */
-export async function sweepSuccessfulFollowupInputs(db: AppDb): Promise<void> {
-  const candidates = await db
-    .select({ id: events.id })
-    .from(events)
-    .innerJoin(taskStates, eq(taskStates.taskId, events.taskId))
-    .innerJoin(tasks, eq(tasks.id, events.taskId))
-    .where(
-      and(
-        isNull(events.followupInputEnqueuedAt),
-        sql`${events.payload}->'followupIntent'->>'kind' = 'closed_success_followup'`,
-        or(
-          and(eq(taskStates.phase, "closed"), eq(taskStates.outcome, "success")),
-          and(
-            eq(taskStates.phase, "closed"),
-            eq(taskStates.outcome, "abandoned"),
-            eq(taskStates.closureCause, "user"),
-            isNotNull(tasks.codeTarget),
-            eq(events.source, "user"),
-            eq(events.eventType, "UserChat"),
-          ),
-          eq(taskStates.phase, "execute"),
-        ),
-      ),
-    )
-    .orderBy(asc(events.createdAt), asc(events.id))
-    .limit(FOLLOWUP_REPAIR_LIMIT);
-  for (const candidate of candidates) {
-    try {
-      await recoverSuccessfulFollowupInput(db, candidate.id);
-    } catch (error) {
-      console.warn(
-        `[followup-repair] event ${candidate.id} remains pending:`,
-        error instanceof Error ? error.message : String(error),
-      );
-    }
-  }
 }

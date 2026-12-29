@@ -1,8 +1,9 @@
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
 import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { removalPending } from "@/server/engine/agent-data-removal";
 import { FOLLOWUP_REMOVAL_WAIT_CODE } from "@/server/engine/agent-data-removal-state";
 import { mockFixtureGitProbe } from "../helpers/verified-git-execution";
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { insertFixtureCredential } from "../helpers/fixture-authority";
 import { taskHeavySlicesRouter } from "@/server/trpc/routers/task-heavy-slices";
 
@@ -278,7 +279,7 @@ describePostgres("development handoff: authority fences on existing records", ()
     });
     await other.query("BEGIN");
     await other.query("SELECT id FROM task_handoffs WHERE id = $1 FOR UPDATE", [f.handoff.id]);
-    const deletion = createRepositoryDeletion(deleter.db).remove({
+    const deletion = createRemoteDeletion(deleter.db, repositoryDeletionOwner(deleter.db)).remove({
       target: { kind: "project", accountId: f.source.accountId, projectId: f.target.projectId },
       actorUserId: f.source.userId,
       forceAbandonSlackCanvases: false,
@@ -392,7 +393,7 @@ describePostgres("development handoff: authority fences on existing records", ()
                 .createCaller(browserContext(remover.db, adminId))
                 .remove({ accountId: f.source.accountId, memberId: membership.id })
             : winner === "target deletion"
-              ? createRepositoryDeletion(remover.db).remove({
+              ? createRemoteDeletion(remover.db, repositoryDeletionOwner(remover.db)).remove({
                   target: {
                     kind: "project",
                     accountId: f.source.accountId,

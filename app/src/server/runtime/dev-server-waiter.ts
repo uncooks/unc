@@ -45,7 +45,6 @@ const hints =
   process.env.VITEST === "true"
     ? createCompletionHints()
     : (globalHints.__devServerCompletionHints ??= createCompletionHints());
-export const createDevServerWaiter = createCompletionHints;
 export function registerDevServerHint(id: string, timeoutMs = DEV_SERVER_START_TIMEOUT_MS) {
   return hints.register(id, timeoutMs);
 }

@@ -1,3 +1,4 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 /* eslint-disable @typescript-eslint/no-restricted-types -- tests parse JSON-RPC responses on loose shapes, and the fenced runners below hand the handler a Drizzle transaction exactly as production does */
 import { describe, expect, it } from "vitest";
 import { and, eq, inArray } from "drizzle-orm";
@@ -404,13 +405,12 @@ run("memory writes inside the mutation fence", () => {
       expect(
         await db.select().from(memoryChangelog).where(eq(memoryChangelog.taskId, scaffold.taskId)),
       ).toEqual([]);
-      const { ensureManagerTask, insertClientMcpManagerAgent } =
-        await import("@/server/engine/manager-provisioning");
+      const { ensureManagerTask } = await import("@/server/engine/manager-provisioning");
       const task = await ensureManagerTask(db, {
         userId: scaffold.userId,
         projectId: scaffold.projectId,
       });
-      const agent = await insertClientMcpManagerAgent(db, {
+      const agent = await seedClientMcpAgent(db, {
         taskId: task.id,
         roleId: scaffold.coordinatorRoleId,
         agentConfig: { type: "claude", model: "opus" },

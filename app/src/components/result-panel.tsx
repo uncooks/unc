@@ -39,8 +39,6 @@ const RESULT_ACTION_SLICES = ["agents", "projectSetup"] as const;
 /** Read apart from the action slices, so the PR status never holds the decisions back. */
 const RESULT_ARTIFACT_SLICES = ["artifacts"] as const;
 
-export type { ResultReviewTarget };
-
 /** Where a drawer opened on the code review lands: the pass or target the
  *  entry point named, and the one finding a ref named. */
 export interface ResultReviewFocus {

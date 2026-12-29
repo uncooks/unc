@@ -23,7 +23,6 @@ import { lockProjectRow } from "@/server/engine/project-row-lock";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { resolveFollowupBase } from "@/server/engine/followup-base";
 import { requestGitFetch, requestGitRebase } from "@/server/engine/git-sync-action";
-export { requestGitFetch, requestGitRebase } from "@/server/engine/git-sync-action";
 import { extractDirectHumanTaskRefs } from "@/lib/document-ref-ingress";
 import { lockDocumentMemberProjects } from "@/server/engine/goal-document-staging";
 import { maxRecordKeys } from "@/lib/record-key-count";

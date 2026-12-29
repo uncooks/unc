@@ -13,7 +13,6 @@ import {
   wrapPrivateKey,
 } from "./hpke-node";
 import { requireMasterKey } from "./master-key";
-export { KbsUnavailableError } from "./master-key";
 
 export interface PublicAccountKey {
   accountId: string;
@@ -35,7 +34,6 @@ export interface RuntimeAttestation {
 }
 export interface KeyBroker {
   provisionAccount(tx: AppDbOrTx, accountId: string): Promise<PublicAccountKey>;
-  rotateAccountKey(tx: AppDbOrTx, accountId: string): Promise<PublicAccountKey>;
   publicKey(accountId: string): Promise<PublicAccountKey>;
   release(accountId: string, attestation: RuntimeAttestation): Promise<ReleasedAccountKey[]>;
 }
@@ -46,7 +44,7 @@ function publicProjection(
   return { accountId: row.accountId, kid: row.id, publicKey: row.publicKey, status: row.status };
 }
 
-/** Minting and rotation serialize on the account row in the caller's transaction. */
+/** Minting serializes on the account row in the caller's transaction. */
 export class LocalKbsBroker implements KeyBroker {
   constructor(private readonly db: AppDbOrTx = getDb()) {}
 
@@ -103,21 +101,6 @@ export class LocalKbsBroker implements KeyBroker {
       await this.lockAccount(tx, accountId);
       const [rechecked] = await activeKey();
       return rechecked ? publicProjection(rechecked) : await this.mint(tx, accountId, master);
-    } finally {
-      master.fill(0);
-    }
-  }
-
-  async rotateAccountKey(tx: AppDbOrTx, accountId: string): Promise<PublicAccountKey> {
-    await this.assertLocal(tx, accountId);
-    const master = requireMasterKey();
-    try {
-      await this.lockAccount(tx, accountId);
-      await tx
-        .update(accountKeys)
-        .set({ status: "retiring" })
-        .where(and(eq(accountKeys.accountId, accountId), eq(accountKeys.status, "active")));
-      return await this.mint(tx, accountId, master);
     } finally {
       master.fill(0);
     }
@@ -202,9 +185,6 @@ export class RemoteKbsBroker implements KeyBroker {
     private readonly accountId: string,
   ) {}
   provisionAccount(): Promise<PublicAccountKey> {
-    return Promise.reject(new RemoteKbsUnsupportedError());
-  }
-  rotateAccountKey(): Promise<PublicAccountKey> {
     return Promise.reject(new RemoteKbsUnsupportedError());
   }
   release(): Promise<ReleasedAccountKey[]> {

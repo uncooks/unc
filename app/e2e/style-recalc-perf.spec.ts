@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { test, expect, type Page, type Browser } from "@playwright/test";
-import { parseUserSignalJson } from "../src/lib/user-event-wire";
+import { parseUserSignalJson } from "../tests/helpers/user-signals";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
 import { loginViaApi } from "./helpers/login";

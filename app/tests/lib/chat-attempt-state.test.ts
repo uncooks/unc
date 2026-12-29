@@ -11,7 +11,6 @@ import { entry } from "../helpers/client-commands";
 import { TUI_ANSWER_ACK_TIMEOUT_MS, tuiAnswerAttemptLost } from "@/lib/tui-answer-attempt";
 import {
   resolveResultCommandAttempt,
-  resultCommandAttemptAfterFailure,
   isResultAcceptedAndClosedOutcome,
   isResultDocumentApplicationPendingOutcome,
 } from "@/lib/result-command-attempt";
@@ -371,18 +370,6 @@ describe("result-command-attempt", () => {
         payloadKey: JSON.stringify({ decision: "accept_and_merge" }),
         commandId: "command-2",
       });
-    });
-
-    it("retains identity only for ambiguous transport failures", () => {
-      const attempt = {
-        payloadKey: JSON.stringify({ feedback: "Fix it" }),
-        commandId: "feedback-command",
-      };
-      expect(resultCommandAttemptAfterFailure(attempt, undefined, undefined)).toBe(attempt);
-      expect(resultCommandAttemptAfterFailure(attempt, { code: "CONFLICT" }, undefined)).toBeNull();
-      expect(resultCommandAttemptAfterFailure(attempt, { code: "CONFLICT" }, undefined, true)).toBe(
-        attempt,
-      );
     });
 
     it("names an Accept and close only once its closure committed", () => {

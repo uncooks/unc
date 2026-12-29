@@ -160,8 +160,6 @@ import { assertSelectedBaseProvisionRecipe } from "@/server/task-state/goal-base
 /** Budget of one GitHub branch-policy evidence read, inventory included. */
 export const BRANCH_POLICY_EVIDENCE_BUDGET_MS = 8_000;
 
-export { RuntimeRequiredError } from "@/server/git/runtime-required";
-
 type ProviderError = z.infer<typeof providerOpErrorSchema>;
 interface ProviderSnapshot {
   probeOwner?: DispatchPolicy;
@@ -313,7 +311,6 @@ function unsentProviderDeadline(message: string): GitProviderError {
 
 /** Only ciphertext crosses the control plane's provider boundary. */
 export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntimeProvider {
-  readonly mergeMutationSemantics = "state_reconciled" as const;
   constructor(
     private readonly db: AppDbOrTx,
     private readonly snapshot: ProviderSnapshot,
@@ -759,16 +756,6 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       }
     }
   }
-
-  async admitRuntime(): Promise<void> {
-    await selectRuntimeForProviderOp(this.db, this.snapshot);
-  }
-  checkUserPushAccess(input: { userId: string; login: string }) {
-    return this.run(
-      { type: "checkUserPushAccess", ...input, ...this.frozenPermissionIdentity() },
-      providerOpResultSchemas.checkUserPushAccess,
-    );
-  }
   async requestReviewers(input: { number: number; userId: string; login: string }): Promise<void> {
     await this.run(
       { type: "request_reviewers", ...input, expectedRepositoryId: this.expectedRepositoryId() },
@@ -822,11 +809,6 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       );
     return reply;
   }
-  verifySavedApp(expectedRepositoryId: string) {
-    return this.run({ type: "probe", expectedRepositoryId }, providerOpResultSchemas.probe, {
-      readOnly: true,
-    });
-  }
   /** Setup callers inspect denied replies without losing the attested repository. */
   probeRepositoryIdentity() {
     return this.run(
@@ -875,12 +857,6 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       },
       providerOpResultSchemas.verifyGitPatRepository,
       { readOnly: true },
-    );
-  }
-  validateCredentials(defaultBranch: string) {
-    return this.run(
-      { type: "validateCredentials", defaultBranch },
-      providerOpResultSchemas.validateCredentials,
     );
   }
   checkBranch(branch: string) {
@@ -980,37 +956,6 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       providerOpResultSchemas.updatePullRequest,
       ref,
     );
-  }
-  createWebhook(input: Types.CreateWebhookInput, options: Types.ForgeWebhookOptions = {}) {
-    return this.run(
-      { type: "registerWebhook", ...input },
-      providerOpResultSchemas.registerWebhook,
-      options,
-    );
-  }
-  findWebhookRegistration(input: { registrationId: string; webhookUrl: string }) {
-    return this.run(
-      { type: "findWebhookRegistration", ...input },
-      providerOpResultSchemas.findWebhookRegistration,
-    );
-  }
-  async updateWebhookEvents(
-    input: Types.UpdateWebhookEventsInput,
-    options: Types.ForgeWebhookOptions = {},
-  ) {
-    await this.run(
-      { type: "updateWebhookEvents", ...input },
-      providerOpResultSchemas.updateWebhookEvents,
-      options,
-    );
-  }
-  async deleteWebhook(webhookId: string, options: Types.ForgeWebhookOptions = {}) {
-    const result = await this.run(
-      { type: "deleteWebhook", webhookId },
-      providerOpResultSchemas.deleteWebhook,
-      options,
-    );
-    return { notFound: result?.notFound ?? false };
   }
   private expectedRepositoryId(): string {
     const parsed = forgeWireIdSchema.safeParse(this.snapshot.forgeRepoId);
@@ -1207,18 +1152,6 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       90_000,
     );
   }
-  async getPullRequestChecks(ref: Types.PullRequestRef): Promise<Types.PullRequestChecks> {
-    const target = await this.getPullRequestTarget({ number: ref.number });
-    const checks = await this.readCommitChecks({
-      sha: target.headSha,
-      pullRequestNumber: ref.number,
-    });
-    return {
-      state: target.state,
-      headSha: target.headSha,
-      settlements: checks.status === "ok" ? checks.settlements : [],
-    };
-  }
   getCheckRunDetails(id: string) {
     return this.run(
       { type: "readFailedJobDetails", id, expectedRepositoryId: this.expectedRepositoryId() },
@@ -1251,24 +1184,8 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       providerOpResultSchemas.listRepoFiles,
     );
   }
-  listOpenMergeRequests(input: { targetBranch: string }) {
-    return this.run(
-      { type: "listOpenMergeRequests", ...input },
-      providerOpResultSchemas.listOpenMergeRequests,
-    );
-  }
   gitlabBotIdentity() {
     return this.run({ type: "gitlabBotIdentity" }, providerOpResultSchemas.gitlabBotIdentity);
-  }
-  async gitlabBotCoverage(userId: string) {
-    const reply = await this.gitlabBotCoverageResult(userId);
-    if ("denied" in reply)
-      throw new GitProviderError(
-        "Incomplete bot coverage evidence",
-        reply.denied === "transient" ? 503 : null,
-        reply.denied,
-      );
-    return reply;
   }
   /** A denied inventory can attest direct projects but cannot grant coverage. */
   async gitlabBotCoverageResult(userId: string) {

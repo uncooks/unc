@@ -41,7 +41,8 @@ import {
   runDueWorkJobBatch,
   type PlanCase,
 } from "@/server/scheduler/due-work";
-import { PENDING_PLAN_CASES, registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
+import { registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
+import { PENDING_PLAN_CASES } from "../helpers/pending-plan-cases";
 import { armTaskDueWork } from "@/server/scheduler/due-work-producers";
 import {
   runtimeHasReservationSql,

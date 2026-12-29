@@ -1,4 +1,5 @@
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
@@ -1068,13 +1069,13 @@ describe("remote hook registration", () => {
           .update(projectWebhookRegistrations)
           .set({ providerDispatchStartedAt: new Date(1), providerDispatchLeaseUntil: new Date(2) });
         expect(
-          await createRepositoryDeletion(db).remove({
+          await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
             ...input,
             target: { kind: "project", accountId: ACCOUNT, projectId: PROJECT },
           }),
         ).toMatchObject({ status: "deleting" });
         expect(
-          await createRepositoryDeletion(db).remove({
+          await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
             ...input,
             target: { kind: "account", accountId: ACCOUNT },
           }),

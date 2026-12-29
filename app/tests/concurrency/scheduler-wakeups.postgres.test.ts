@@ -34,8 +34,8 @@ import {
   completeWakeup,
   renewWakeupLease,
   requestDispatch,
-  wakeupTable,
 } from "@/server/scheduler/wakeups";
+import { wakeupTable } from "@/server/scheduler/dispatch-demand";
 import { DORMANCY_IDLE_TTL_MS } from "@/server/task-state/dormancy-policy";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import * as preExecution from "@/server/task-state/effects/pre-execution";

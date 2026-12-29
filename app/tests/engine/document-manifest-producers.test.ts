@@ -4,10 +4,8 @@ import * as runtimeConnection from "@/server/runtime/connection";
 import * as runtimeCommands from "@/server/runtime/commands";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
-import {
-  appendAndProjectAgentLifecycle,
-  verifyAgentLifecycleProjection,
-} from "@/server/lifecycle/projector";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import { verifyAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { and, eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";

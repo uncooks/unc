@@ -1,12 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { runtimes, schedulerWakeups } from "@/server/db/schema";
-import {
-  addWaitingRuntime,
-  claimDueWakeups,
-  completeWakeup,
-  requestDispatch,
-} from "@/server/scheduler/wakeups";
+import { claimDueWakeups, completeWakeup, requestDispatch } from "@/server/scheduler/wakeups";
 import {
   createTestDatabase,
   destroyTestDatabase,
@@ -157,14 +152,12 @@ describe("transactional runtime wakeups", () => {
     expect((await claim(at(5001))).seq).toBe(1);
   });
 
-  it("stores waiting dependencies without seq/due demand and retains dormant rows", async () => {
-    await addWaitingRuntime(db, "a", ["b", "a", "b"], { now: NOW });
-    await addWaitingRuntime(db, "a", "b", { now: NOW });
+  it("leaves stored waiters dormant and re-arms demand when requested", async () => {
+    await db.insert(schedulerWakeups).values({ runtimeId: "a", waitingRuntimeIds: ["b"] });
     expect((await load())[0]).toMatchObject({ seq: 0, dueAt: null, waitingRuntimeIds: ["b"] });
     expect(await claimDueWakeups(db, { localSessions: [session], limit: 1, now: NOW })).toEqual([]);
     await requestDispatch(db, "a", { now: NOW });
     const row = await claim();
-    await addWaitingRuntime(db, "a", ["b", "a"], { now: NOW });
     expect((await load())[0]).toMatchObject({ seq: 1, dueAt: null });
     await completeWakeup(db, "a", row.leaseToken, { nextDueAt: null, failed: false, now: NOW });
     expect((await load())[0]).toMatchObject({

@@ -49,7 +49,7 @@ import {
   dispatchPendingInputsForAgent,
   ensurePendingInputsDrainable,
 } from "@/server/engine/delivery";
-import { drainTaskQuiescenceJobs } from "@/server/engine/task-quiescence-job";
+import { runQuiescenceForTask } from "../helpers/quiescence-job";
 import * as documentManifest from "@/server/engine/document-manifest";
 
 // Counts quiescence passes that ran to completion. The two retained-input cases
@@ -1619,7 +1619,7 @@ describe("worker idle nudge", () => {
         .where(eq(agents.id, coordinatorAgentId));
       expect(idleAgent?.state).toBe("idle");
       expect(quiescence.completed).toBe(0);
-      expect(await drainTaskQuiescenceJobs(db, { taskId })).toMatchObject({
+      expect(await runQuiescenceForTask(db, { taskId })).toMatchObject({
         claimed: 1,
         failed: 0,
       });
@@ -1695,7 +1695,7 @@ describe("worker idle nudge", () => {
         .where(eq(agents.id, coordinatorAgentId));
       expect(idleAgent?.state).toBe("idle");
       expect(quiescence.completed).toBe(0);
-      expect(await drainTaskQuiescenceJobs(db, { taskId })).toMatchObject({
+      expect(await runQuiescenceForTask(db, { taskId })).toMatchObject({
         claimed: 1,
         failed: 0,
       });

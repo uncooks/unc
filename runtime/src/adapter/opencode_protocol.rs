@@ -2934,7 +2934,6 @@ mod tests {
             mcp_readiness: None,
             agent_id,
             execution_generation: None,
-            adapter_name: "opencode".into(),
             base_url: base_url.to_string(),
             spawn_model: "claude-sonnet-4-5".into(),
             spawn_effort: None,

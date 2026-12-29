@@ -3,8 +3,6 @@ import { describe, expect, it, vi } from "vitest";
 import {
   DOCUMENT_LIMITS,
   documentBodyHasAttachments,
-  applyLiteralPatch,
-  literalPatchRefusalMessage,
   normalizeDocumentBody,
 } from "@/lib/document-markdown";
 import { formatDocumentCommentsBrief } from "@/lib/document-comments-brief";
@@ -16,7 +14,6 @@ import {
   formatDocumentRetentionReasons,
 } from "@/lib/document-retention";
 import {
-  extractAgentDocumentRefs,
   extractAgentTaskRefs,
   extractDirectHumanTaskRefs,
   extractDirectHumanDocumentRefs,
@@ -53,40 +50,6 @@ describe("document-markdown", () => {
     it("leaves an empty body empty", () => {
       expect(normalizeDocumentBody("")).toBe("");
       expect(normalizeDocumentBody("\n")).toBe("");
-    });
-  });
-
-  describe("applyLiteralPatch", () => {
-    it("replaces a single occurrence literally, with no regex or replacement patterns", () => {
-      expect(applyLiteralPatch("a.b a-b", "a.b", "$& $1 $`")).toEqual({
-        kind: "replaced",
-        body: "$& $1 $` a-b",
-      });
-    });
-
-    it("refuses text that is absent", () => {
-      expect(applyLiteralPatch("hello", "missing", "x")).toEqual({ kind: "not_found" });
-      expect(applyLiteralPatch("hello", "", "x")).toEqual({ kind: "not_found" });
-    });
-
-    it("refuses text that occurs more than once and reports the count", () => {
-      expect(applyLiteralPatch("ab ab ab", "ab", "x")).toEqual({ kind: "ambiguous", count: 3 });
-    });
-
-    it("deletes the region when the replacement is empty", () => {
-      expect(applyLiteralPatch("keep drop keep", " drop", "")).toEqual({
-        kind: "replaced",
-        body: "keep keep",
-      });
-    });
-
-    it("spells refusals the way patch_memory does", () => {
-      expect(literalPatchRefusalMessage({ kind: "not_found" })).toBe(
-        "old_string was not found in the document body. It must match the existing text exactly.",
-      );
-      expect(literalPatchRefusalMessage({ kind: "ambiguous", count: 2 })).toBe(
-        "old_string is ambiguous — it matches 2 times. Add surrounding context so it matches exactly once.",
-      );
     });
   });
 });
@@ -404,38 +367,6 @@ describe("document-ref-ingress", () => {
       ).toEqual([]);
     });
   });
-
-  describe("agent document ref extraction", () => {
-    it("reads every rendered ref, linked, quoted and whole-code-span refs but not code blocks or browser links", () => {
-      expect(
-        extractAgentDocumentRefs(
-          [
-            "Read unc://alpha/document/1 and [spec](unc://alpha/document/2-3).",
-            'Use "unc://alpha/document/11" with Spec:unc://alpha/document/12.',
-            "Not [notes](unc://alpha/document/13.) nor [unc://alpha/document/14.](unc://alpha/document/14.).",
-            "",
-            "> unc://alpha/document/4",
-            "",
-            "Also `unc://alpha/document/5` and `see unc://alpha/document/6`.",
-            "",
-            "    unc://alpha/document/7",
-            "```",
-            "unc://alpha/document/8",
-            "```",
-            "https://unc.example/acme/alpha/documents/doc_9",
-            "unc://alpha/task/10",
-          ].join("\n"),
-        ).map((ref) => ref.value),
-      ).toEqual([
-        "unc://alpha/document/1",
-        "unc://alpha/document/2-3",
-        "unc://alpha/document/11",
-        "unc://alpha/document/12",
-        "unc://alpha/document/4",
-        "unc://alpha/document/5",
-      ]);
-    });
-  });
 });
 
 describe("quick-create-brief", () => {
@@ -603,9 +534,16 @@ describe("authored task refs", () => {
     expect(human.at(-1)).toMatchObject({ canonicalRef: task, accountSlug: "other" });
 
     const exact = "unc://alpha/result/3-2/1";
+    const codeRef = "unc://alpha/task/14";
+    const quote = "unc://alpha/plan/12";
     const agent = extractAgentTaskRefs(
       [
-        `See: \`${exact}\` or [attempt](${exact}).`,
+        `See [attempt](${exact}) or \`${codeRef}\`.`,
+        "",
+        `> Follow ${quote}.`,
+        "",
+        "An example: `Use unc://alpha/task/13 as a label`.",
+        "",
         "<<<provider-context",
         "unc://alpha/task/99",
         "provider-context>>>",
@@ -617,6 +555,8 @@ describe("authored task refs", () => {
     );
     expect(agent.map(({ value, ref }) => [value, ref.kind])).toEqual([
       [exact, "resultItem"],
+      [codeRef, "task"],
+      [quote, "plan"],
       [task, "task"],
     ]);
   });

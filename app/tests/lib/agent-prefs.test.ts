@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseAgentPrefs, defaultAgentPrefs, resolveSetupAgentPrefs } from "@/lib/agent-prefs";
+import { defaultAgentPrefs, resolveSetupAgentPrefs } from "@/lib/agent-prefs";
 import {
   aggregateAvailableAdapters,
   matchingCatalogModels,
@@ -12,7 +12,7 @@ import {
   resolveHarnessSettings,
   resolvePromptOutputStyle,
 } from "@/lib/harness-settings";
-import { buildAgentColorMap, coordinatorSenderColor, senderInitials } from "@/components/agent-tag";
+import { buildAgentColorMap, coordinatorSenderColor } from "@/components/agent-tag";
 
 describe("matching catalog models", () => {
   const runtimes: { status: string; availableAdapters: RuntimeAdapterEntry[] }[] = [
@@ -61,67 +61,6 @@ describe("matching catalog models", () => {
     expect(matchingCatalogModels(runtimes, "")).toHaveLength(5);
     expect(matchingCatalogModels(runtimes, "sol*")).toEqual([]);
     expect(matchingCatalogModels([], "sol, astra")).toEqual([]);
-  });
-});
-
-describe("agent-prefs", () => {
-  /**
-   * A stored prefs blob with no `effort` key parses without error and yields
-   * `effort: undefined`, deferring to the adapter or CLI default.
-   */
-
-  describe("parseAgentPrefs — effort", () => {
-    it("returns effort: undefined for a legacy prefs blob with no effort key", () => {
-      const raw = JSON.stringify({ runtimeId: "rt-1", adapterId: "claude", model: "opus" });
-      const prefs = parseAgentPrefs(raw);
-      expect(prefs.effort).toBeUndefined();
-      expect(prefs.model).toBe("opus");
-      expect(prefs.adapterId).toBe("claude");
-    });
-
-    it("parses a string effort through", () => {
-      const raw = JSON.stringify({
-        runtimeId: "rt-1",
-        adapterId: "claude",
-        model: "opus",
-        effort: "high",
-      });
-      const prefs = parseAgentPrefs(raw);
-      expect(prefs.effort).toBe("high");
-    });
-
-    it("drops a non-string effort rather than throwing", () => {
-      const raw = JSON.stringify({
-        runtimeId: "rt-1",
-        adapterId: "claude",
-        model: "opus",
-        effort: 5,
-      });
-      const prefs = parseAgentPrefs(raw);
-      expect(prefs.effort).toBeUndefined();
-    });
-
-    it("drops a null effort", () => {
-      const raw = JSON.stringify({
-        runtimeId: "rt-1",
-        adapterId: "claude",
-        model: "opus",
-        effort: null,
-      });
-      const prefs = parseAgentPrefs(raw);
-      expect(prefs.effort).toBeUndefined();
-    });
-
-    it("null raw input returns defaultAgentPrefs (still no effort)", () => {
-      const prefs = parseAgentPrefs(null);
-      expect(prefs).toEqual(defaultAgentPrefs);
-      expect(prefs.effort).toBeUndefined();
-    });
-
-    it("malformed JSON falls back to defaultAgentPrefs without throwing", () => {
-      const prefs = parseAgentPrefs("{not json");
-      expect(prefs).toEqual(defaultAgentPrefs);
-    });
   });
 });
 
@@ -640,20 +579,6 @@ describe("harness-settings", () => {
 });
 
 describe("agent-tag", () => {
-  describe("senderInitials", () => {
-    it("uses the first two letters for a single-word role", () => {
-      expect(senderInitials("coordinator")).toBe("CO");
-    });
-
-    it("uses both parts of a hyphenated role", () => {
-      expect(senderInitials("rust-dev")).toBe("RD");
-    });
-
-    it("keeps numeric wire-name suffixes distinguishable", () => {
-      expect(senderInitials("ts_2")).toBe("T2");
-    });
-  });
-
   describe("buildAgentColorMap", () => {
     it("reserves a stable non-blue color for the coordinator", () => {
       const colors = buildAgentColorMap(

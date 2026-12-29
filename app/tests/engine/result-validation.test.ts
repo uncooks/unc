@@ -22,11 +22,8 @@ import {
   taskPlanCycleClaims,
   taskResults,
 } from "@/server/db/schema";
-import {
-  failRunningValidationsForAgent,
-  planPassesForTarget,
-  scheduleReverificationForTarget,
-} from "@/server/engine/validation";
+import { failRunningValidationsForAgent, planPassesForTarget } from "@/server/engine/validation";
+import { openPlannedReverification } from "../helpers/planned-reverification";
 import { consumeDeliveredInput } from "@/server/engine/pending-input-outbox";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { createValidatorTopology, scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
@@ -94,7 +91,7 @@ describe("result-validation-availability", () => {
         };
         const passes = await planPassesForTarget(db, target);
         expect(passes).toMatchObject([{ purpose: "reverify" }]);
-        const scheduled = await scheduleReverificationForTarget(db, {
+        const scheduled = await openPlannedReverification(db, {
           target,
           commandId: "reverify-reporter",
         });
@@ -164,7 +161,7 @@ describe("result-validation-availability", () => {
         const passesBefore = await db.select({ id: validations.id }).from(validations);
         expect(await planPassesForTarget(db, target)).toEqual([]);
         expect(
-          await scheduleReverificationForTarget(db, { target, commandId: "manager-reverify" }),
+          await openPlannedReverification(db, { target, commandId: "manager-reverify" }),
         ).toBeNull();
         expect(await resolveResultPolicy(db, scaffold.taskId)).toMatchObject({
           validationRequired: false,
@@ -234,7 +231,7 @@ describe("result-validation-availability", () => {
           accountId: scaffold.accountId,
         });
         await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, runtimeId));
-        const scheduled = await scheduleReverificationForTarget(db, {
+        const scheduled = await openPlannedReverification(db, {
           target,
           commandId: "lost-reporter",
         });

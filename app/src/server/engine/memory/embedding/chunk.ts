@@ -149,11 +149,6 @@ function rawUnits(content: string): Unit[] {
   return out;
 }
 
-/** Raw CommonMark block texts (headings dropped, lists per item). */
-export function blocksOf(content: string): string[] {
-  return rawUnits(content).map((b) => b.text);
-}
-
 const words = (t: string): number => (t.match(/[A-Za-z0-9]+/g) ?? []).length;
 
 /**

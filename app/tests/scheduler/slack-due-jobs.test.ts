@@ -1,3 +1,4 @@
+import { mergeDueDemandForColumn } from "@/server/scheduler/retry-demand";
 import { must } from "../helpers/assert";
 import type { Tx } from "@/server/task-state/tx";
 import { createSlackCanvasImportSource } from "../helpers/slack-core";
@@ -45,7 +46,7 @@ import {
   externalIdentityClaims,
 } from "@/server/db/schema";
 import { type AppDb } from "@/server/db/client";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, describe, vi } from "vitest";
 import { dueWorkOutcome } from "@/server/scheduler/due-work";
 import { runHousekeepingJob } from "../helpers/slack-housekeeping";
@@ -57,11 +58,7 @@ import {
   slackInstallationTeardownJob,
   slackIdentityClaimExpiryJob,
 } from "@/server/integrations/slack/due-work/housekeeping";
-import {
-  armRosterScan,
-  armBindingTeardown,
-  armInstallationTeardown,
-} from "@/server/integrations/slack/due-work/arm";
+import { armRosterScan } from "@/server/integrations/slack/due-work/arm";
 
 describe("slack-canvas-due-work", () => {
   let db: TestDb;
@@ -815,7 +812,15 @@ describe("slack-housekeeping-due-work", () => {
     const job = slackBindingTeardownJob(db, { now: () => NOW });
     const [item] = await job.claim(db, { limit: 1, now: NOW });
     if (!item) throw new Error("missing claim");
-    await armBindingTeardown(db, [f.binding.id], at(500));
+    await db
+      .update(projectIntegrations)
+      .set({
+        teardownNextAttemptAt: mergeDueDemandForColumn(
+          projectIntegrations.teardownNextAttemptAt,
+          sql`${at(500)}::timestamptz`,
+        ),
+      })
+      .where(eq(projectIntegrations.id, f.binding.id));
     const nextDueAt = await job.run(item);
     await job.complete(item, dueWorkOutcome(nextDueAt));
     expect((await db.select().from(projectIntegrations))[0]).toMatchObject({
@@ -838,7 +843,15 @@ describe("slack-housekeeping-due-work", () => {
     const job = slackInstallationTeardownJob(db, { now: () => NOW });
     const [item] = await job.claim(db, { limit: 1, now: NOW });
     if (!item) throw new Error("missing claim");
-    await armInstallationTeardown(db, [f.integration.id], at(500));
+    await db
+      .update(accountIntegrations)
+      .set({
+        teardownNextAttemptAt: mergeDueDemandForColumn(
+          accountIntegrations.teardownNextAttemptAt,
+          sql`${at(500)}::timestamptz`,
+        ),
+      })
+      .where(eq(accountIntegrations.id, f.integration.id));
     const nextDueAt = await job.run(item);
     await job.complete(item, dueWorkOutcome(nextDueAt));
     expect(

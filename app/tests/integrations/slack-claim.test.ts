@@ -16,7 +16,6 @@ import {
   CLAIM_DELIVERY_LEASE_MS,
   describeClaim,
   issueAdminClaimToken,
-  issueClaimToken,
   redeemClaim,
   expireSlackIdentityClaims,
 } from "@/server/integrations/slack/claim";
@@ -24,16 +23,18 @@ import { loadSlackBindingContext } from "@/server/integrations/slack/access";
 import {
   createSlackClient,
   flattenSlackBindingContext,
-  SLACK_CLIENT_DEFAULT_MAX_RETRIES,
-  SLACK_CLIENT_MAX_RETRY_AFTER_MS,
   SlackApiError,
   type IntegrationRow,
   type SlackUser,
 } from "@/server/integrations/slack/client";
+import {
+  SLACK_CLIENT_DEFAULT_MAX_RETRIES,
+  SLACK_CLIENT_MAX_RETRY_AFTER_MS,
+} from "@/server/integrations/slack/client-policy";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { createFakeSlackClient, type FakeSlackClient } from "../helpers/fake-slack";
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
-import { seedSlackIntegration } from "../helpers/slack";
+import { seedSlackIntegration, seedSlackClaimHold } from "../helpers/slack";
 
 const CLAIM_EMAIL = "newcomer@corp.example";
 const CLAIM_ORIGIN = "https://unc.example";
@@ -63,25 +64,39 @@ function slackMethod(input: string | URL | Request): string {
   return new URL(href).pathname.split("/").at(-1) ?? "";
 }
 
+function hold(db: TestDb, integration: IntegrationRow, channel = "C1") {
+  return seedSlackClaimHold(db, integration, slackMember(), channel);
+}
+
 /** Issue a claim and pull the raw token out of the DM (the only place it exists). */
-async function issueAndExtractToken(
+async function issueAdminAndExtractToken(
   db: TestDb,
   integration: IntegrationRow,
   client: FakeSlackClient,
   slackUser: SlackUser = slackMember(),
 ): Promise<string> {
-  const result = await issueClaimToken(db, {
+  const result = await issueAdminClaimToken(db, {
     integration,
     slackUser,
     authTest: { user_id: "U_BOT", team_id: "T1" },
     client,
   });
-  expect(result.status).toBe("claim_sent");
+  expect(result.status).toBe("sent");
   const dm = client.callsTo("chat.postMessage").at(-1);
   const text = JSON.stringify(dm?.args ?? "");
   const match = /\/claim\/([A-Za-z0-9_-]+)/.exec(text);
   if (!match?.[1]) throw new Error(`no claim token in DM: ${text}`);
   return match[1];
+}
+
+async function issueAndExtractToken(db: TestDb, integration: IntegrationRow): Promise<string> {
+  const request = await hold(db, integration, ulid());
+  await request.arm();
+  const link = await request.link();
+  if (link.kind !== "claim") throw new Error("identity hold produced no claim link");
+  const token = new URL(link.url).pathname.split("/").at(-1);
+  if (!token) throw new Error("identity hold link has no token");
+  return token;
 }
 
 /** A user who exists in unc but is NOT a member of the bound account. */
@@ -190,13 +205,13 @@ describe("self-serve claim", () => {
         if (origin === undefined) delete process.env.UNC_PUBLIC_URL;
         else process.env.UNC_PUBLIC_URL = origin;
         await expect(
-          issueClaimToken(dbThatMustNotBeTouched, {
+          issueAdminClaimToken(dbThatMustNotBeTouched, {
             integration,
             slackUser: slackMember(),
             authTest: { user_id: "U_BOT", team_id: "T1" },
             client,
           }),
-        ).resolves.toEqual({ status: "claim_unavailable", reason: "no_public_origin" });
+        ).resolves.toEqual({ status: "unavailable", reason: "no_public_origin" });
       }
       expect(client.callsTo("conversations.open")).toHaveLength(0);
       expect(client.callsTo("chat.postMessage")).toHaveLength(0);
@@ -210,7 +225,7 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration, client } = await seedForClaim(db);
-      const token = await issueAndExtractToken(db, integration, client);
+      const token = await issueAdminAndExtractToken(db, integration, client);
       const [post] = client.callsTo("chat.postMessage");
       const body = JSON.stringify(post?.args ?? "");
       const urls = body.match(/https?:\/\/[^\s"\\]+/g) ?? [];
@@ -235,14 +250,14 @@ describe("self-serve claim", () => {
     try {
       const { integration, client } = await seedForClaim(db);
 
-      const result = await issueClaimToken(db, {
+      const result = await issueAdminClaimToken(db, {
         integration,
         slackUser: slackMember(),
         authTest: { user_id: "U_BOT", team_id: "T1" },
         client,
       });
 
-      expect(result.status).toBe("claim_sent");
+      expect(result.status).toBe("sent");
       const text = JSON.stringify(client.callsTo("chat.postMessage").at(-1)?.args);
       expect(text).toContain(`${CLAIM_ORIGIN}/claim/`);
       expect(text).not.toContain("localhost");
@@ -261,14 +276,14 @@ describe("self-serve claim", () => {
       const { integration, client } = await seedForClaim(db);
       process.env.UNC_PUBLIC_URL = "http://localhost:3000";
 
-      const result = await issueClaimToken(db, {
+      const result = await issueAdminClaimToken(db, {
         integration,
         slackUser: slackMember(),
         authTest: { user_id: "U_BOT", team_id: "T1" },
         client,
       });
 
-      expect(result).toEqual({ status: "claim_unavailable", reason: "no_public_origin" });
+      expect(result).toEqual({ status: "unavailable", reason: "no_public_origin" });
       expect(client.callsTo("chat.postMessage")).toHaveLength(0);
       expect(await db.select().from(externalIdentityClaims)).toHaveLength(0);
     } finally {
@@ -300,13 +315,13 @@ describe("self-serve claim", () => {
       for (const testCase of cases) {
         const client = createFakeSlackClient();
         await expect(
-          issueClaimToken(dbThatMustNotBeTouched, {
+          issueAdminClaimToken(dbThatMustNotBeTouched, {
             integration,
             slackUser: testCase.user,
             authTest: { user_id: "U_BOT", team_id: "T1" },
             client,
           }),
-        ).resolves.toEqual({ status: "claim_unavailable", reason: testCase.reason });
+        ).resolves.toEqual({ status: "unavailable", reason: testCase.reason });
         expect(client.calls, testCase.reason).toHaveLength(0);
       }
     } finally {
@@ -318,7 +333,7 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s, integration, client } = await seedForClaim(db);
-      const token = await issueAndExtractToken(db, integration, client);
+      const token = await issueAndExtractToken(db, integration);
 
       // The signup route creates the user from the CLAIM's email; here we stand
       // in for that step, then redeem exactly as the route does.
@@ -363,7 +378,7 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s, integration, client } = await seedForClaim(db);
-      const token = await issueAndExtractToken(db, integration, client);
+      const token = await issueAndExtractToken(db, integration);
       await db.update(users).set({ email: CLAIM_EMAIL }).where(eq(users.id, s.userId));
 
       const result = await redeemClaim(db, {
@@ -395,7 +410,7 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration, client } = await seedForClaim(db);
-      const token = await issueAndExtractToken(db, integration, client);
+      const token = await issueAndExtractToken(db, integration);
       const userId = await seedOutsideUser(db, CLAIM_EMAIL);
 
       await redeemClaim(db, { token, userId, userEmail: CLAIM_EMAIL, slackClient: () => client });
@@ -416,7 +431,7 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration, client } = await seedForClaim(db);
-      const token = await issueAndExtractToken(db, integration, client);
+      const token = await issueAndExtractToken(db, integration);
       const userId = await seedOutsideUser(db, CLAIM_EMAIL);
 
       const results = await Promise.allSettled([
@@ -452,7 +467,7 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration, client } = await seedForClaim(db);
-      const token = await issueAndExtractToken(db, integration, client);
+      const token = await issueAndExtractToken(db, integration);
       const passerby = await seedOutsideUser(db, "passerby@elsewhere.example");
 
       await expect(
@@ -478,7 +493,7 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration, client } = await seedForClaim(db);
-      const token = await issueAndExtractToken(db, integration, client);
+      const token = await issueAndExtractToken(db, integration);
       const userId = await seedOutsideUser(db, CLAIM_EMAIL);
       await db.update(externalIdentityClaims).set({ expiresAt: new Date(Date.now() - 1000) });
 
@@ -494,7 +509,7 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration, client } = await seedForClaim(db);
-      const token = await issueAndExtractToken(db, integration, client);
+      const token = await issueAndExtractToken(db, integration);
       const userId = await seedOutsideUser(db, CLAIM_EMAIL);
       const accountIntegrationId = integration.accountIntegrationId;
       if (!accountIntegrationId) throw new Error("account integration not found");
@@ -520,7 +535,7 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration, client } = await seedForClaim(db);
-      const token = await issueAndExtractToken(db, integration, client);
+      const token = await issueAndExtractToken(db, integration);
       const userId = await seedOutsideUser(db, CLAIM_EMAIL);
       client.setUser(slackMember({ is_ultra_restricted: true }));
 
@@ -541,8 +556,8 @@ describe("self-serve claim", () => {
   it("describeClaim (the page's read) never consumes", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const { integration, client } = await seedForClaim(db);
-      const token = await issueAndExtractToken(db, integration, client);
+      const { integration } = await seedForClaim(db);
+      const token = await issueAndExtractToken(db, integration);
 
       const first = await describeClaim(db, token);
       const second = await describeClaim(db, token);
@@ -564,16 +579,13 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration, client } = await seedForClaim(db);
-      const token = await issueAndExtractToken(db, integration, client);
+      const token = await issueAndExtractToken(db, integration);
 
-      const second = await issueClaimToken(db, {
-        integration,
-        slackUser: slackMember(),
-        authTest: { user_id: "U_BOT", team_id: "T1" },
-        client,
-      });
-      expect(second.status).toBe("claim_pending");
-      expect(client.callsTo("chat.postMessage")).toHaveLength(1);
+      const second = await issueAndExtractToken(db, integration);
+      expect(second).toBe(token);
+      const [claim, ...extra] = await db.select().from(externalIdentityClaims);
+      expect(claim?.adminIssued).toBe(false);
+      expect(extra).toEqual([]);
 
       // The first link still works.
       const userId = await seedOutsideUser(db, CLAIM_EMAIL);
@@ -589,10 +601,10 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration, client } = await seedForClaim(db);
-      await issueAndExtractToken(db, integration, client);
+      await issueAndExtractToken(db, integration);
       await db.update(externalIdentityClaims).set({ expiresAt: new Date(Date.now() - 1000) });
 
-      const token = await issueAndExtractToken(db, integration, client);
+      const token = await issueAndExtractToken(db, integration);
       const userId = await seedOutsideUser(db, CLAIM_EMAIL);
       await expect(
         redeemClaim(db, { token, userId, userEmail: CLAIM_EMAIL, slackClient: () => client }),
@@ -614,14 +626,14 @@ describe("self-serve claim", () => {
       client.chatPostMessage = () =>
         Promise.reject(new SlackApiError("chat.postMessage", "cannot_dm_bot"));
 
-      const result = await issueClaimToken(db, {
+      const result = await issueAdminClaimToken(db, {
         integration,
         slackUser: slackMember(),
         authTest: { user_id: "U_BOT", team_id: "T1" },
         client,
       });
 
-      expect(result).toEqual({ status: "claim_unavailable", reason: "dm_failed" });
+      expect(result).toEqual({ status: "unavailable", reason: "dm_failed" });
       expect(await db.select().from(externalIdentityClaims)).toHaveLength(0);
     } finally {
       await destroyTestDatabase(pglite);
@@ -632,25 +644,19 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration, client } = await seedForClaim(db);
-      const adminIntegration = { ...integration, selfServeClaimEnabled: false };
       await db
         .update(slackInstallationSecrets)
         .set({ selfServeClaimEnabled: false })
         .where(eq(slackInstallationSecrets.accountIntegrationId, integration.accountIntegrationId));
 
-      await expect(
-        issueClaimToken(db, {
-          integration: adminIntegration,
-          slackUser: slackMember(),
-          authTest: { user_id: "U_BOT", team_id: "T1" },
-          client,
-        }),
-      ).resolves.toEqual({ status: "claim_unavailable", reason: "self_serve_disabled" });
+      const request = await hold(db, integration);
+      await expect(request.arm()).resolves.toEqual({ expiresAt: null });
+      await expect(request.link()).resolves.toEqual({ kind: "admin_help" });
       expect(await db.select().from(externalIdentityClaims)).toHaveLength(0);
       expect(client.calls).toHaveLength(0);
 
       const issued = await issueAdminClaimToken(db, {
-        integration: adminIntegration,
+        integration,
         slackUser: slackMember(),
         authTest: { user_id: "U_BOT", team_id: "T1" },
         client,
@@ -817,7 +823,7 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration, client } = await seedForClaim(db);
-      const oldToken = await issueAndExtractToken(db, integration, client);
+      const oldToken = await issueAdminAndExtractToken(db, integration, client);
       client.calls.length = 0;
 
       let entered: (() => void) | undefined;
@@ -1057,7 +1063,7 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration, client } = await seedForClaim(db);
-      const oldToken = await issueAndExtractToken(db, integration, client);
+      const oldToken = await issueAdminAndExtractToken(db, integration, client);
       const now = new Date("2026-08-10T12:00:00.000Z");
       await db.update(externalIdentityClaims).set({
         deliveryPendingAt: new Date(now.getTime() - CLAIM_DELIVERY_LEASE_MS - 1),
@@ -1091,7 +1097,7 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration, client } = await seedForClaim(db);
-      const deliveredToken = await issueAndExtractToken(db, integration, client);
+      const deliveredToken = await issueAdminAndExtractToken(db, integration, client);
       const now = new Date();
       // The DM landed, then the sender crashed before clearing its reservation.
       await db.update(externalIdentityClaims).set({
@@ -1133,7 +1139,7 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration, client } = await seedForClaim(db);
-      await issueAndExtractToken(db, integration, client);
+      await issueAdminAndExtractToken(db, integration, client);
       const accountIntegrationId = integration.accountIntegrationId;
       if (!accountIntegrationId) throw new Error("account integration not found");
       let consumed = false;
@@ -1167,7 +1173,7 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration, client } = await seedForClaim(db);
-      const oldToken = await issueAndExtractToken(db, integration, client);
+      const oldToken = await issueAdminAndExtractToken(db, integration, client);
       const userId = await seedOutsideUser(db, CLAIM_EMAIL);
       let replacementToken: string | undefined;
       let rotated = false;
@@ -1248,7 +1254,7 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration, client } = await seedForClaim(db);
-      await issueAndExtractToken(db, integration, client);
+      await issueAdminAndExtractToken(db, integration, client);
       await db.update(externalIdentityClaims).set({ expiresAt: new Date(Date.now() - 1) });
       const rejected = createFakeSlackClient({ postMessageError: "cannot_dm_bot" });
 
@@ -1307,7 +1313,7 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration, client } = await seedForClaim(db);
-      const originalToken = await issueAndExtractToken(db, integration, client);
+      const originalToken = await issueAdminAndExtractToken(db, integration, client);
       let entered: (() => void) | undefined;
       const inPostMessage = new Promise<void>((resolve) => {
         entered = resolve;
@@ -1398,7 +1404,7 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration, client } = await seedForClaim(db);
-      const oldToken = await issueAndExtractToken(db, integration, client);
+      const oldToken = await issueAdminAndExtractToken(db, integration, client);
       let attemptedText = "";
       const realClient = createSlackClient({
         token: "xoxb-test",
@@ -1442,32 +1448,38 @@ describe("self-serve claim", () => {
     }
   });
 
-  it("surfaces a disabled integration before an automatic or admin-issued landing page can submit", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const { integration, client } = await seedForClaim(db);
-      const token = await issueAndExtractToken(db, integration, client);
-      const accountIntegrationId = integration.accountIntegrationId;
-      if (!accountIntegrationId) throw new Error("account integration not found");
-      await db
-        .update(accountIntegrations)
-        .set({ disabledAt: new Date(), disabledReason: "revoked" })
-        .where(eq(accountIntegrations.id, accountIntegrationId));
-      expect(await describeClaim(db, token)).toEqual({ state: "integration_disabled" });
-      const userId = await seedOutsideUser(db, CLAIM_EMAIL);
-      await expect(
-        redeemClaim(db, {
-          token,
-          userId,
-          userEmail: CLAIM_EMAIL,
-          slackClient: () => client,
-        }),
-      ).rejects.toThrow("integration_disabled");
-      expect(await db.select().from(externalIdentities)).toHaveLength(0);
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+  it.each(["automatic", "admin"] as const)(
+    "surfaces a disabled installation before a %s claim can submit",
+    async (issuance) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { integration, client } = await seedForClaim(db);
+        const token =
+          issuance === "admin"
+            ? await issueAdminAndExtractToken(db, integration, client)
+            : await issueAndExtractToken(db, integration);
+        const accountIntegrationId = integration.accountIntegrationId;
+        if (!accountIntegrationId) throw new Error("account integration not found");
+        await db
+          .update(accountIntegrations)
+          .set({ disabledAt: new Date(), disabledReason: "revoked" })
+          .where(eq(accountIntegrations.id, accountIntegrationId));
+        expect(await describeClaim(db, token)).toEqual({ state: "integration_disabled" });
+        const userId = await seedOutsideUser(db, CLAIM_EMAIL);
+        await expect(
+          redeemClaim(db, {
+            token,
+            userId,
+            userEmail: CLAIM_EMAIL,
+            slackClient: () => client,
+          }),
+        ).rejects.toThrow("integration_disabled");
+        expect(await db.select().from(externalIdentities)).toHaveLength(0);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("reports an unknown token as invalid", async () => {
     const { db, pglite } = await createTestDatabase();
@@ -1482,7 +1494,7 @@ describe("self-serve claim", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration, client } = await seedForClaim(db);
-      const token = await issueAndExtractToken(db, integration, client);
+      const token = await issueAdminAndExtractToken(db, integration, client);
       const userId = await seedOutsideUser(db, CLAIM_EMAIL);
       await redeemClaim(db, { token, userId, userEmail: CLAIM_EMAIL, slackClient: () => client });
 
@@ -1541,84 +1553,6 @@ describe("core path sealed identity claims", () => {
     }
   });
 
-  async function hold(db: TestDb, integration: IntegrationRow, channel = "C1") {
-    const { integrationInbox, integrationInboxDeliveries, integrationReceipts } =
-      await import("@/server/db/schema");
-    const occurrenceId = ulid();
-    const scope = {
-      accountId: integration.accountId,
-      provider: "slack",
-      connectionKey: integration.accountIntegrationId,
-      occurrenceId,
-      payloadHash: "0".repeat(64),
-    };
-    const [receipt] = await db.insert(integrationReceipts).values(scope).returning();
-    if (!receipt) throw new Error("receipt missing");
-    const actor = { providerUserId: "U1", isBot: false, machine: false };
-    const [inbox] = await db
-      .insert(integrationInbox)
-      .values({
-        ...scope,
-        eventClass: "fresh",
-        eventType: "slack.mention",
-        actor,
-        envelope: {
-          provider: "slack",
-          type: "slack.mention",
-          actor,
-          subject: { channel },
-          receivedAt: new Date().toISOString(),
-        },
-        conversationKey: `${channel}:1`,
-        payload: {},
-        receivedAt: new Date(),
-        accessTarget: { kind: "slack_installation", frozen: {} },
-      })
-      .returning();
-    if (!inbox) throw new Error("inbox missing");
-    const expiresAt = new Date(Date.now() + 86_400_000);
-    const [delivery] = await db
-      .insert(integrationInboxDeliveries)
-      .values({
-        inboxId: inbox.id,
-        accountId: integration.accountId,
-        receiptId: receipt.id,
-        status: "awaiting_identity",
-        identityHoldActive: true,
-        identityKey: `${integration.accountIntegrationId}:U1:${channel}`,
-        identityExpiresAt: expiresAt,
-      })
-      .returning();
-    if (!delivery) throw new Error("delivery missing");
-    const witness = {
-      installationId: integration.accountIntegrationId,
-      accountId: integration.accountId,
-      lifecycleRevision: integration.lifecycleRevision,
-      accessRevision: integration.accessRevision,
-      workspaceId: "T1",
-      providerUserId: "U1",
-      channelId: channel,
-      member: true,
-      user: slackMember(),
-      authTest: { user_id: "U_BOT", team_id: "T1" },
-    };
-    const { armIdentityPending, resolveHoldClaimLink } =
-      await import("@/server/integrations/slack/claim");
-    const { slackPermissionWitnessSchema } = await import("@/server/integrations/slack/sender");
-    const arm = (user: SlackUser = slackMember()) =>
-      db.transaction((tx) =>
-        armIdentityPending(tx, {
-          inbox,
-          delivery,
-          holdId: delivery.id,
-          generation: 0,
-          expiresAt,
-          witness: slackPermissionWitnessSchema.parse({ ...witness, user }),
-        }),
-      );
-    return { delivery, inbox, arm, link: () => resolveHoldClaimLink(db, delivery.id) };
-  }
-
   it.each(["claim", "admin", "email", "existing"] as const)(
     "%s mapping resumes every held conversation after commit without touching other senders",
     async (route) => {
@@ -1626,7 +1560,7 @@ describe("core path sealed identity claims", () => {
       const { registerSlackRoutingProvider, setSlackRoutingClientFactory } =
         await import("@/server/integrations/slack/routing-provider");
       const { integrationInbox, integrationInboxDeliveries } = await import("@/server/db/schema");
-      const { mapIdentityByAdmin, tryEmailAutoMatch, ensureBindingForExternalUser } =
+      const { mapIdentityByAdmin, tryEmailAutoMatch } =
         await import("@/server/integrations/slack/identity");
       try {
         const { integration, client } = await seedForClaim(db);
@@ -1670,7 +1604,14 @@ describe("core path sealed identity claims", () => {
               userId,
               provenance: "admin_mapping",
             });
-            await ensureBindingForExternalUser(db, { integration, externalUserId: "U1", client });
+            const { resumeSlackIdentityHolds } =
+              await import("@/server/integrations/slack/identity-holds");
+            await resumeSlackIdentityHolds(db, {
+              accountId: integration.accountId,
+              provider: "slack",
+              externalWorkspaceId: "T1",
+              externalUserId: "U1",
+            });
           } else if (route === "admin") {
             await mapIdentityByAdmin(db, {
               accountId: integration.accountId,
@@ -1719,7 +1660,7 @@ describe("core path sealed identity claims", () => {
         .set({ selfServeClaimEnabled: false })
         .where(eq(slackInstallationSecrets.accountIntegrationId, integration.accountIntegrationId));
       await issueAdminClaimToken(db, {
-        integration: { ...integration, selfServeClaimEnabled: false },
+        integration,
         slackUser: slackMember(),
         authTest: { user_id: "U_BOT", team_id: "T1" },
         client,
@@ -1744,9 +1685,15 @@ describe("core path sealed identity claims", () => {
       const first = await h1.arm();
       const second = await h2.arm();
       expect(first).toEqual(second);
-      expect(await db.select().from(externalIdentityClaims)).toHaveLength(1);
-      expect(await h1.link()).toEqual(await h2.link());
-      expect(await h1.link()).toMatchObject({ kind: "claim" });
+      const claims = await db.select().from(externalIdentityClaims);
+      expect(claims).toHaveLength(1);
+      const link = await h1.link();
+      expect(link).toEqual(await h2.link());
+      if (link.kind !== "claim") throw new Error("identity hold produced no claim link");
+      const token = new URL(link.url).pathname.split("/").at(-1);
+      if (!token) throw new Error("identity hold link has no token");
+      expect(claims[0]?.tokenHash).toHaveLength(64);
+      expect(JSON.stringify(claims[0])).not.toContain(token);
       expect(client.callsTo("chat.postMessage")).toHaveLength(0);
     } finally {
       await destroyTestDatabase(pglite);
@@ -1838,13 +1785,40 @@ describe("core path sealed identity claims", () => {
     }
   });
 
-  it("no Slack email produces admin-help and no token", async () => {
+  it.each([
+    { reason: "missing email", user: slackMember({ profile: {} }) },
+    { reason: "guest", user: slackMember({ is_restricted: true }) },
+    { reason: "foreign workspace", user: slackMember({ team_id: "T_OTHER" }) },
+  ])("$reason produces admin-help and no token", async ({ user }) => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { integration } = await seedForClaim(db);
       const h = await hold(db, integration);
-      expect(await h.arm(slackMember({ profile: {} }))).toEqual({ expiresAt: null });
+      expect(await h.arm(user)).toEqual({ expiresAt: null });
       expect(await h.link()).toEqual({ kind: "admin_help" });
+      expect(await db.select().from(externalIdentityClaims)).toHaveLength(0);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("does not allocate a claim when an identity is mapped after the hold is seeded", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { s, integration } = await seedForClaim(db);
+      const h = await hold(db, integration);
+      await db.insert(externalIdentities).values({
+        id: ulid(),
+        accountId: integration.accountId,
+        provider: "slack",
+        externalWorkspaceId: integration.externalWorkspaceId,
+        externalUserId: slackMember().id,
+        userId: s.userId,
+        provenance: "admin_mapping",
+        mappedByUserId: s.userId,
+      });
+
+      expect(await h.arm()).toEqual({ expiresAt: null });
       expect(await db.select().from(externalIdentityClaims)).toHaveLength(0);
     } finally {
       await destroyTestDatabase(pglite);

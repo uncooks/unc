@@ -84,11 +84,3 @@ export function hasPendingUserAttention(task: TaskAttentionInput): boolean {
     (task.phase === "plan" && task.planGate === "awaiting_user")
   );
 }
-
-export function needsAttention(task: TaskArchivalInput & TaskAttentionInput): boolean {
-  const state = "state" in task ? task.state : task;
-  return (
-    hasPendingUserAttention(task) ||
-    (state.phase === "closed" && state.outcome === "error" && !task.errorArchived)
-  );
-}

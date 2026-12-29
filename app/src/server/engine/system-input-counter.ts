@@ -353,15 +353,6 @@ export async function tryIncrementAndMaybeError(
   return { allowed, errored };
 }
 
-/**
- * Delete pending rows of counted kinds for one agent. Called on the error
- * transition (so post-recovery doesn't drain stale notifications and re-trip
- * the counter) and again on user-action reset (defensive).
- */
-export async function purgeCountedPendingForAgent(db: AppDb, agentId: number): Promise<void> {
-  await terminallyPurgeCountedPending(db, agentId);
-}
-
 /** Explicit input releases only a quota park that requires user recovery. */
 function userActionRetryMarker() {
   const disabledQuota = sql`${hasQuotaMarkerSql(AGENTS_SQL_ALIAS)} AND NOT ${quotaAutoResumeForProjectSql(

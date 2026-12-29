@@ -1097,22 +1097,6 @@ async function assertActiveResultDocumentApplicationOwnedBy(
   }
 }
 
-/** A member's change request from the browser; the diff-comment audit rides along. */
-export async function requestResultChanges(
-  db: AppDb,
-  input: RequestResultChangesInput & {
-    actorUserId: string;
-    browserDelivery?: BrowserDiffCommentDelivery;
-  },
-): Promise<ResultReviewCommandResult> {
-  const { actorUserId, browserDelivery, ...rest } = input;
-  return requestResultChangesAs(db, {
-    ...rest,
-    actor: { kind: "user", id: actorUserId },
-    browserDelivery,
-  });
-}
-
 /**
  * Request changes on the submitted attempt as a member or as the system. A
  * system actor is a provider signal (failed CI, merge conflict) on the

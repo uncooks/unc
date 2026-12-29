@@ -853,7 +853,4 @@ export async function setConnectionDefaultProject(
     });
 }
 
-export {
-  readForgeRepositoryDefaultProject,
-  setForgeRepositoryDefaultProject,
-} from "./forge-defaults";
+export { readForgeRepositoryDefaultProject } from "./forge-defaults";

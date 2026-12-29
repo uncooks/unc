@@ -125,16 +125,6 @@ impl PtyRecorder {
         })
     }
 
-    /// `true` once the size cap was hit and appending stopped.
-    pub fn truncated(&self) -> bool {
-        self.truncated
-    }
-
-    /// Record one raw PTY chunk.
-    pub fn record(&mut self, chunk: &[u8]) {
-        self.record_at(chunk, Instant::now());
-    }
-
     /// Record with the timestamp captured by the PTY reader.
     pub fn record_at(&mut self, chunk: &[u8], observed_at: Instant) {
         if self.writer.is_none() || chunk.is_empty() {
@@ -387,7 +377,7 @@ mod tests {
         let path = pty_recording_path_for(dir.path());
         {
             let mut rec = PtyRecorder::create(&path, 80, 24, "dumb", DEFAULT_MAX_BYTES).unwrap();
-            rec.record(b"hi \x1b[31mred\x1b[0m\r\n");
+            rec.record_at(b"hi \x1b[31mred\x1b[0m\r\n", Instant::now());
         }
         let lines = read_lines(&path);
         assert_eq!(lines.len(), 2);
@@ -408,8 +398,8 @@ mod tests {
         let split = 2; // 'a' + first byte of 'é'
         {
             let mut rec = PtyRecorder::create(&path, 80, 24, "dumb", DEFAULT_MAX_BYTES).unwrap();
-            rec.record(&full[..split]);
-            rec.record(&full[split..]);
+            rec.record_at(&full[..split], Instant::now());
+            rec.record_at(&full[split..], Instant::now());
         }
         let lines = read_lines(&path);
         let texts: Vec<String> = lines[1..]
@@ -433,7 +423,7 @@ mod tests {
         let path = pty_recording_path_for(dir.path());
         {
             let mut rec = PtyRecorder::create(&path, 80, 24, "dumb", DEFAULT_MAX_BYTES).unwrap();
-            rec.record(&[b'a', 0xFF, 0xFE, b'b']);
+            rec.record_at(&[b'a', 0xFF, 0xFE, b'b'], Instant::now());
         }
         let lines = read_lines(&path);
         let ev: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
@@ -447,9 +437,9 @@ mod tests {
         let cap = 200_u64;
         let mut rec = PtyRecorder::create(&path, 80, 24, "dumb", cap).unwrap();
         for _ in 0..50 {
-            rec.record(b"0123456789");
+            rec.record_at(b"0123456789", Instant::now());
         }
-        assert!(rec.truncated());
+        assert!(rec.truncated);
         drop(rec);
 
         let lines = read_lines(&path);

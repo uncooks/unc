@@ -71,9 +71,6 @@ impl Drop for WaitingGuard {
 }
 
 impl BlockingExecutor {
-    pub fn new(limit: usize) -> Self {
-        Self::named("custom", limit)
-    }
     /// An executor whose slow-job warnings name `lane`.
     pub fn named(lane: &'static str, limit: usize) -> Self {
         assert!(limit > 0, "blocking concurrency must be positive");
@@ -295,7 +292,10 @@ pub fn isolate_test_executors(main: usize, short: usize) -> TestExecutorGuard {
             .unwrap()
             .insert(
                 id,
-                (BlockingExecutor::new(main), BlockingExecutor::new(short))
+                (
+                    BlockingExecutor::named("custom", main),
+                    BlockingExecutor::named("custom", short)
+                )
             )
             .is_none(),
         "runtime already has test executors"
@@ -365,7 +365,7 @@ mod tests {
         let permits = Arc::new(Semaphore::new(1));
         let gate = Arc::new(DelayGate::default());
         let _release = ReleaseGateOnDrop(gate.clone());
-        let executor = BlockingExecutor::new(2);
+        let executor = BlockingExecutor::named("custom", 2);
         let permit = Arc::new(permits.clone().acquire_owned().await.unwrap());
         let waiter = tokio::spawn({
             let gate = gate.clone();
@@ -439,7 +439,7 @@ mod tests {
 
     #[tokio::test]
     async fn limits_concurrency() {
-        let executor = BlockingExecutor::new(2);
+        let executor = BlockingExecutor::named("custom", 2);
         let active = Arc::new(AtomicUsize::new(0));
         let maximum = Arc::new(AtomicUsize::new(0));
         let mut jobs = Vec::new();
@@ -479,7 +479,9 @@ mod tests {
         let contender = executor.run_timed(|| {
             std::process::Command::new("sh")
                 .args(["-c", "sleep 0.03"])
-                .timed_status()
+                .timed_spawn()
+                .unwrap()
+                .wait()
                 .unwrap();
         });
         tokio::pin!(contender);
@@ -507,7 +509,7 @@ mod tests {
     async fn cancelled_waiters_leave_the_waiting_count() {
         let gate = Arc::new(DelayGate::default());
         let release = ReleaseGateOnDrop(gate.clone());
-        let executor = BlockingExecutor::new(1).with_gate(gate.clone());
+        let executor = BlockingExecutor::named("custom", 1).with_gate(gate.clone());
         let running = tokio::spawn({
             let executor = executor.clone();
             async move { executor.run(|| ()).await }
@@ -532,7 +534,7 @@ mod tests {
     async fn cancellation_retains_capacity() {
         let gate = Arc::new(DelayGate::default());
         let release = ReleaseGateOnDrop(gate.clone());
-        let executor = BlockingExecutor::new(1).with_gate(gate.clone());
+        let executor = BlockingExecutor::named("custom", 1).with_gate(gate.clone());
         let first = tokio::spawn({
             let executor = executor.clone();
             async move { executor.run(|| ()).await }

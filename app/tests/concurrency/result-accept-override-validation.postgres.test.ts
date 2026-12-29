@@ -28,7 +28,7 @@ import { settleReservedMemberMerge as acceptAndMergeResult } from "../helpers/me
 import { type ProviderTerminalIngressInput } from "@/server/engine/results/provider-terminal";
 import {
   acceptResultAttempt,
-  requestResultChanges,
+  requestResultChangesAs,
   publishResultReviewPostcommit,
   recordResultReviewDocumentConflictAfterRollback,
   ResultDocumentProposalConflictError,
@@ -625,11 +625,11 @@ describePostgres("Result decisions override running validation", () => {
     const feedback = `Rework this using ${formatTaskRef(source.projectSlug, 1)} while the review runs.`;
     const [requested, completed] = await race(
       () =>
-        requestResultChanges(decider.db, {
+        requestResultChangesAs(decider.db, {
           taskId: f.task.taskId,
           resultId: f.result.resultId,
           attemptId: f.result.attemptId,
-          actorUserId: f.task.userId,
+          actor: { kind: "user", id: f.task.userId },
           feedback,
           authorControlledFeedback: feedback,
           grantsDocuments: true,

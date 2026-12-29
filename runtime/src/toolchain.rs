@@ -99,17 +99,6 @@ pub const SEED_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum lifetime of the finite cache GC phase.
 pub const GC_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Run the hook `UNC_TOOLCHAIN_HOOK` names, if any: see [`run`].
-pub async fn run_from_env() -> Option<JoinHandle<Option<ExitStatus>>> {
-    run_from_env_with_mise(None).await
-}
-
-pub async fn run_from_env_with_mise(
-    mise: Option<crate::mise_gc::StartupGc>,
-) -> Option<JoinHandle<Option<ExitStatus>>> {
-    run_from_env_with_mise_inner(mise, None, None).await
-}
-
 pub async fn run_from_env_with_mise_control(
     mise: Option<crate::mise_gc::StartupGc>,
     toolchains: Option<ToolchainState>,

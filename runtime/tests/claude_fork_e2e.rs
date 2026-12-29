@@ -30,7 +30,6 @@ use tokio::net::TcpListener;
 
 use unc_runtime::adapter::claude_jsonl::jsonl_path_for;
 use unc_runtime::engine::RuntimeEngine;
-use unc_runtime::repo::worktree_dir_for;
 use unc_runtime::types::{
     AgentId, AgentState, Command, ForkSource, GitConfig, McpConfig, McpServerEntry, Signal,
     SpawnConfig, WorktreeKind,
@@ -443,7 +442,13 @@ async fn claude_fork_session_inherits_transcript() {
     *block_memory.lock().unwrap() = true;
 
     // Compute source JSONL path for later verification.
-    let src_wt_path = worktree_dir_for(repos_dir.path(), &repo_url, "fork_src");
+    let src_wt_path = eng
+        .active_agents()
+        .await
+        .into_iter()
+        .find(|agent| agent.id == src_id)
+        .and_then(|agent| agent.worktree_path)
+        .expect("source has a worktree");
     let src_jsonl = jsonl_path_for(&src_wt_path, &src_session_id);
     assert!(
         src_jsonl.exists(),
@@ -560,8 +565,13 @@ async fn claude_fork_session_inherits_transcript() {
 
     // ---- Phase 2: Verify JSONL for all forks (assert b) ----
     let mut fork_worktree_paths: Vec<std::path::PathBuf> = Vec::new();
+    let active = eng.active_agents().await;
     for (i, fork_sid) in fork_session_ids.iter().enumerate() {
-        let fork_wt = worktree_dir_for(repos_dir.path(), &repo_url, &format!("fork_{i}"));
+        let fork_wt = active
+            .iter()
+            .find(|agent| agent.id == fork_agent_ids[i])
+            .and_then(|agent| agent.worktree_path.clone())
+            .expect("fork has a worktree");
         let fork_jsonl = jsonl_path_for(&fork_wt, fork_sid);
         assert!(
             fork_jsonl.exists(),

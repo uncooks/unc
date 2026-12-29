@@ -41,7 +41,7 @@ import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { deferredPendingInputTargets } from "@/server/task-state/effects/deferred-dispatch";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { EFFECT_HANDLERS } from "@/server/task-state/effects/routing";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { transitionAgentToLive } from "@/server/task-state/runtime-capacity";
 import { registerUserSubscriber } from "@/server/ui/user-hub";
 import {

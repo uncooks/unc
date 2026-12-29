@@ -266,8 +266,8 @@ fn production_lines() -> Vec<(String, String)> {
     out
 }
 
-/// Production code reaches git only through [`git_command`] or
-/// [`tokio_git_command`], so every hook and fsmonitor runs in the tool domain.
+/// Production code reaches git through [`git_command`] so hooks and fsmonitor
+/// run in the tool domain.
 #[test]
 fn no_production_git_bypasses_the_sandbox() {
     let offenders: Vec<String> = production_lines()

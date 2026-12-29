@@ -48,7 +48,7 @@ import { formatTaskRef } from "@/lib/unc-ref";
 import { initiateAgentShutdown } from "@/server/engine/lifecycle";
 import { releaseTodosForRetiredAgent } from "@/server/engine/agent-retire";
 import { ensurePendingInputsDrainable } from "@/server/engine/delivery";
-import { buildTaskAssignment } from "@/server/engine/lifecycle";
+import { buildTaskAssignment } from "@/server/engine/messages/assignments";
 import { resumeTaskFromFailed } from "@/server/engine/review";
 import {
   PENDING_INPUT_CLAIM_TTL_MS,
@@ -63,10 +63,7 @@ import { resolveTaskState } from "@/server/task-state/resolve";
 import { dispatchRuntimeSpawnEffectById } from "@/server/task-state/effects/runtime-spawn";
 import { executeCanonicalFirstStart } from "@/server/task-state/seams/first-start";
 import { runGuardedReopenCommand } from "@/server/task-state/terminal-writers";
-import {
-  inspectActiveAgentsSnapshot,
-  installActiveAgentsSnapshot,
-} from "@/server/runtime/state-stream-order";
+import { seedRuntimeSnapshotCursor } from "../helpers/runtime-snapshot";
 import type { RuntimeCommandBody } from "@/server/runtime/protocol";
 import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
 import { CommandAckRejectedError } from "@/server/runtime/commands";
@@ -332,12 +329,9 @@ async function installSignalEpoch(db: TestDb, fixture: ReplacementFixture): Prom
     streamEpoch: TEST_STREAM_EPOCH,
     stateSequenceHighWater: 0,
   });
-  expect(await inspectActiveAgentsSnapshot(db, fixture.authority, snapshot)).toEqual({
-    accepted: true,
-  });
   expect(
-    await db.transaction((tx) => installActiveAgentsSnapshot(tx, fixture.authority, snapshot)),
-  ).toBe(true);
+    await db.transaction((tx) => seedRuntimeSnapshotCursor(tx, fixture.authority, snapshot)),
+  ).toEqual({ installed: true });
 }
 
 async function expectedFirstBlock(db: TestDb, fixture: ReplacementFixture): Promise<string> {

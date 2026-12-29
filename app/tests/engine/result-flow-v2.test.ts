@@ -61,7 +61,7 @@ import { submitResult } from "@/server/engine/results/service";
 import { addedLineRefs } from "@/server/engine/results/diff-entity-refs";
 import { formatDiffEntityRefRefusal } from "@/server/engine/messages";
 import { indexArchive } from "@/server/engine/diff-snapshots/archive";
-import { MemoryFileStorage } from "@/server/storage/testing";
+import { MemoryFileStorage } from "../helpers/memory-file-storage";
 import { setFileStorageForTests } from "@/server/storage";
 import type { SnapshotManifest } from "@/lib/diff-snapshot";
 import JSZip from "jszip";

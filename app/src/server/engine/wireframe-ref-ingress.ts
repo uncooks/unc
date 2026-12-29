@@ -7,7 +7,6 @@ import type { WireframeReadScope } from "@/server/engine/wireframe-source";
 import { projectAccessSql } from "@/server/db/normal-work-authority";
 import {
   findWireframeCitationInTransaction,
-  releaseWireframeSetupParticipation,
   upsertWireframeParticipation,
   wireframeParticipationSql,
 } from "@/server/engine/wireframe-attachments";
@@ -18,7 +17,7 @@ import {
   type AuthorControlledWireframeText,
   type ParsedWireframeReference,
 } from "@/lib/wireframe-ref-ingress";
-import { formatWireframeRevisionRef, parseUncRef } from "@/lib/unc-ref";
+import { formatWireframeRevisionRef } from "@/lib/unc-ref";
 import type { AppDb } from "@/server/db/client";
 import {
   members,
@@ -70,8 +69,6 @@ export interface AssociateWireframeReferencesInput extends AuthorControlledWiref
   acceptHeldWireframeCitations?: boolean;
   /** A replay of admitted collab text requires committed coverage, never a project link alone. */
   requireHeldWireframeCitations?: boolean;
-  /** Prelock local identities removed by this setup edit together with new citations. */
-  previousSetupMarkdown?: string;
 }
 
 interface HostTaskAuthority {
@@ -299,22 +296,15 @@ async function resolveWireframeReferencesInTransaction(
   const prepared = new Map(input.preparedWireframeCitations?.map((proof) => [proof.value, proof]));
 
   if (mode.attach && !input.preparedWireframeCitationsOnly) {
-    const previousRefs =
-      input.previousSetupMarkdown === undefined
-        ? []
-        : extractWireframeReferences({
-            kind: "author_controlled_wireframe_text",
-            markdown: input.previousSetupMarkdown,
-          });
     const localSequences = [
       ...new Set(
-        [...refs.filter((ref) => !prepared.has(ref.value)), ...previousRefs]
-          .filter((ref) => ref.projectSlug === host.projectSlug)
+        refs
+          .filter((ref) => !prepared.has(ref.value) && ref.projectSlug === host.projectSlug)
           .map((ref) => ref.wireframeSequence),
       ),
     ];
     if (localSequences.length > 1) {
-      // Hold local create/remove participants in the same order as retention.
+      // Lock local participation targets in the same order as retention.
       await tx
         .select({ id: wireframes.id })
         .from(wireframes)
@@ -417,40 +407,6 @@ async function resolveWireframeReferencesInTransaction(
   return results;
 }
 
-/** Release only setup participation; independent usage and citations are separate. */
-export async function detachRemovedWireframeReferencesInTransaction(
-  tx: Tx,
-  input: { taskId: string; previousMarkdown: string; nextMarkdown: string },
-): Promise<boolean> {
-  const key = (ref: ParsedWireframeReference) =>
-    `${ref.projectSlug}/${String(ref.wireframeSequence)}`;
-  const parse = (markdown: string) =>
-    extractWireframeReferences({ kind: "author_controlled_wireframe_text", markdown });
-  const kept = new Set(parse(input.nextMarkdown).map(key));
-  const removed = new Map<string, ParsedWireframeReference>();
-  for (const ref of parse(input.previousMarkdown)) {
-    if (!kept.has(key(ref))) removed.set(key(ref), ref);
-  }
-  if (removed.size === 0) return false;
-
-  const host = await lockHostTask(tx, input.taskId);
-  const sequences = [...removed.values()]
-    .filter((ref) => ref.projectSlug === host.projectSlug)
-    .map((ref) => ref.wireframeSequence);
-  if (sequences.length === 0) return false;
-  const identities = await tx
-    .select({ id: wireframes.id })
-    .from(wireframes)
-    .where(and(eq(wireframes.projectId, host.projectId), inArray(wireframes.seq, sequences)))
-    .orderBy(wireframes.id)
-    .for("no key update");
-  return releaseWireframeSetupParticipation(tx, {
-    projectId: host.projectId,
-    taskId: input.taskId,
-    wireframeIds: identities.map(({ id }) => id),
-  });
-}
-
 /** Resolve every ref without creating task attachment rows. */
 export async function validateWireframeReferencesInTransaction(
   tx: Tx,
@@ -476,54 +432,6 @@ export async function unavailableForwardedWireframeRefsInTransaction(
     { attach: false, unavailableRefs },
   );
   return unavailableRefs;
-}
-
-async function resolveReadInTransaction(
-  tx: Tx,
-  input: { hostProjectId: string; accountId: string; ref: string },
-): Promise<AuthorizedWireframeReference> {
-  const parsed = parseUncRef(input.ref);
-  const ref: ParsedWireframeReference | null =
-    parsed?.kind === "wireframe"
-      ? {
-          projectSlug: parsed.projectSlug,
-          wireframeSequence: parsed.wireframeSequence,
-          revision: null,
-          source: "prose",
-          value: input.ref,
-        }
-      : parsed?.kind === "wireframeRevision"
-        ? {
-            projectSlug: parsed.projectSlug,
-            wireframeSequence: parsed.wireframeSequence,
-            revision: parsed.revision,
-            source: "prose",
-            value: input.ref,
-          }
-        : null;
-  if (!ref) throw unavailable();
-  const [host] = await tx
-    .select({ id: projects.id, accountId: projects.accountId })
-    .from(projects)
-    .where(
-      and(
-        eq(projects.id, input.hostProjectId),
-        eq(projects.accountId, input.accountId),
-        projectAccessSql(projects.id),
-      ),
-    )
-    .limit(1);
-  if (!host) throw unavailable();
-  const targetProject = await resolveTargetProject(tx, host.accountId, ref.projectSlug);
-  const linked = targetProject.id !== host.id;
-  if (
-    linked &&
-    !(await lockDirectLink(tx, { projectId: host.id, accountId: host.accountId }, targetProject.id))
-  )
-    throw unavailable();
-  const target = await resolveRevision(tx, targetProject, ref, "key share");
-  await requireParticipation(tx, target.identityId);
-  return authorized(ref, target, linked);
 }
 
 export interface AuthorizedWireframeRead extends AuthorizedWireframeReference {
@@ -570,12 +478,4 @@ export async function resolveMcpWireframeReadAuthority(
     readAuthority,
     readScope,
   };
-}
-
-/** Trusted core for non-MCP source routes that already resolved the host. */
-export async function resolveWireframeReadAuthority(
-  db: AppDb,
-  input: { hostProjectId: string; accountId: string; ref: string },
-): Promise<AuthorizedWireframeReference> {
-  return db.transaction((tx) => resolveReadInTransaction(tx, input));
 }

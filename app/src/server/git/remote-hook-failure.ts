@@ -7,13 +7,9 @@ import {
 import {
   externalCauseGate,
   externalCauseBlockedSql,
-  externalCauseKeyIdentity,
   externalCauseKeyPredicate,
-  externalFailureFromError,
-  externalFailureReport,
   externalRetryDecision,
   recordExternalFailure,
-  type ExternalAdmission,
   type ExternalCauseKey,
   type ExternalFailureReport,
   type ExternalWorkOwner,
@@ -118,15 +114,6 @@ export async function gateRemoteHookFailure(db: AppDbOrTx, input: RemoteHookFail
     );
   if (link) admission.pendingUnblock = true;
   return admission;
-}
-
-/** @public Provider/worker adapter for an exact admitted operation. */
-export function remoteHookFailureReport(admission: ExternalAdmission, error: Error) {
-  const inherited = externalFailureFromError(error);
-  return inherited &&
-    externalCauseKeyIdentity(inherited.admission.key) === externalCauseKeyIdentity(admission.key)
-    ? inherited
-    : externalFailureReport(admission, error);
 }
 
 /** Call inside the caller's claim/owner CAS transaction. */

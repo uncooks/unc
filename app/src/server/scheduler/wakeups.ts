@@ -2,7 +2,7 @@ import { WakeupLeaseLostError } from "./wakeup-lease-lost-error";
 export { WakeupLeaseLostError } from "./wakeup-lease-lost-error";
 import { flushDispatch, hasDispatchCollection } from "./dispatch-collection";
 import { clockSql, wakeupTable, type SchedulerWakeupLane } from "./dispatch-demand";
-export { requestDispatch, wakeupTable, type SchedulerWakeupLane } from "./dispatch-demand";
+export { requestDispatch, type SchedulerWakeupLane } from "./dispatch-demand";
 import { and, eq, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
@@ -29,35 +29,6 @@ export interface ClaimedWakeup extends SchedulerWakeup {
   claimedSeq: number;
   claimedConnectionId: string;
   claimedConnectionSeq: number;
-}
-
-/** Register a capacity/presence dependency without creating dispatch demand. */
-export async function addWaitingRuntime(
-  tx: AppDbOrTx,
-  runtimeId: string,
-  waitingRuntimeIds: string | readonly string[],
-  options: { now?: Date } = {},
-): Promise<void> {
-  const ids = [
-    ...new Set(typeof waitingRuntimeIds === "string" ? [waitingRuntimeIds] : waitingRuntimeIds),
-  ]
-    .filter((id) => id !== runtimeId)
-    .sort();
-  if (ids.length === 0) return;
-  const now = clockSql(options.now);
-  await tx
-    .insert(schedulerWakeups)
-    .values({ runtimeId, waitingRuntimeIds: ids, createdAt: now, updatedAt: now })
-    .onConflictDoUpdate({
-      target: schedulerWakeups.runtimeId,
-      set: {
-        waitingRuntimeIds: sql`ARRAY(SELECT DISTINCT id FROM unnest(${schedulerWakeups.waitingRuntimeIds} || ARRAY[${sql.join(
-          ids.map((id) => sql`${id}`),
-          sql`, `,
-        )}]::text[]) AS ids(id) ORDER BY id)`,
-        updatedAt: now,
-      },
-    });
 }
 
 export async function claimDueWakeups(
