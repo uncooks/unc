@@ -88,6 +88,12 @@ describe("route resolvers", () => {
         expect(project.status).toBe(307);
         expect(project.headers.get("location")).toBe(`${prefix}/${fixture.projectSlug}?tab=a%2Bb`);
       }
+
+      const missingProject = await goProject(
+        new Request("http://localhost:3000/api/go/project/missing-project"),
+        { params: Promise.resolve({ projectId: "missing-project" }) },
+      );
+      expect(missingProject.status).toBe(404);
     } finally {
       vi.unstubAllEnvs();
       await destroyTestDatabase(pglite);
