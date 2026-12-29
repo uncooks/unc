@@ -133,6 +133,13 @@ describe("user replanning", () => {
     expect(message).not.toContain("open todo");
   });
 
+  it("names the workers stop command in user and parent replanning notices", () => {
+    const guidance =
+      "Consult colleagues and integrate useful existing work before stopping workers with `workers stop AGENT`.";
+    expect(formatReplanningRequest("Revise", 0)).toContain(guidance);
+    expect(formatParentReplanningRequest(formatTaskRef("acme", 7), 3, 0)).toContain(guidance);
+  });
+
   it("asks a follow-up for its first Plan without rejecting historical work", () => {
     const message = formatReplanningRequest("Keep the edits", 1, 2, true);
     expect(message).toContain(

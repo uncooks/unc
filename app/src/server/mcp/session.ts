@@ -93,7 +93,7 @@ export interface ResolvedMcpSession {
   workflowId: string | null;
   /**
    * True when the task has no non-validator colleague in any state.
-   * Memory audience metadata only; delegation tools are always registered.
+   * Memory audience metadata only; `workers` registration does not depend on team size.
    */
   solo: boolean;
   /** Whether this session was created via the runtime JWT path or a client-MCP PAT. */
