@@ -146,7 +146,7 @@ async function scanFixture(
   deps: RosterScanDeps = {},
   options: {
     workspaceId?: string;
-    beforeRead?: (settings: typeof slackProjectBindingSettings.$inferSelect) => Promise<void>;
+    beforeRead?: (settings: typeof slackProjectBindingSettings.$inferSelect) => void;
   } = {},
 ) {
   const { db, pglite } = await createTestDatabase();
@@ -169,11 +169,11 @@ async function scanFixture(
       clientFactory: () => ({
         ...client,
         async usersList(...args) {
-          if (options.beforeRead) await options.beforeRead(await readSettings());
+          if (options.beforeRead) options.beforeRead(await readSettings());
           return client.usersList(...args);
         },
         async usergroupsList(...args) {
-          if (options.beforeRead) await options.beforeRead(await readSettings());
+          if (options.beforeRead) options.beforeRead(await readSettings());
           return client.usergroupsList(...args);
         },
       }),
@@ -254,7 +254,7 @@ describe("the registered workspace roster scan", () => {
       client,
       { now: () => new Date(++clock) },
       {
-        async beforeRead(row) {
+        beforeRead(row) {
           expect(row.rosterScanState).toBe("running");
           if (!row.rosterScanStartedAt) throw new Error("roster heartbeat missing");
           beats.push(row.rosterScanStartedAt.getTime());
