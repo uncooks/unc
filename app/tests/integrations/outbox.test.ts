@@ -1710,7 +1710,7 @@ describe("transactional integration outbox", () => {
       await db.transaction(async (tx) => {
         await prepareOutboxAccountAuthority(tx, claimed);
         await expect(acquireOutboxSendAuthority(tx, input, prepared)).rejects.toThrow(
-          "destination_access_revoked",
+          "destination_unauthorized",
         );
       });
     } finally {
