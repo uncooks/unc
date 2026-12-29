@@ -3601,12 +3601,13 @@ async function pendingInputFinalDispatchFence(
     if (
       removal &&
       !(
+        removal.scope === "checkout" &&
         current.row.kind === "memory_review" &&
         (await closureReviewHoldOpen(
           tx,
           agent,
           states.find((state) => state.taskId === agent.taskId),
-          removal,
+          removal.createdAt,
         ))
       )
     )

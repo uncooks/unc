@@ -35,7 +35,10 @@ import {
   dispatchPendingInputsForAgent,
 } from "@/server/engine/delivery";
 import { initiateCoordinatorDreaming } from "@/server/engine/lifecycle";
-import { CLOSURE_REVIEW_DREAM_HOLD_MS } from "@/server/engine/closure-review-dream";
+import {
+  CLOSURE_REVIEW_DREAM_HOLD_MS,
+  holdTeardownForClosureReviewDream,
+} from "@/server/engine/closure-review-dream";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { resultAssessmentSafetyMessage } from "@/server/engine/messages/results";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
@@ -225,11 +228,16 @@ async function reconnectIdle(db: Db, fixture: Fixture, workerId?: number) {
       connectionLeaseAt: new Date(),
     })
     .where(eq(runtimes.id, fixture.runtimeId));
+  const [coordinator] = await db
+    .select({ worktreePath: agents.worktreePath })
+    .from(agents)
+    .where(eq(agents.id, fixture.coordinator.id));
   runtimeCommand.mockClear();
   await handleRuntimeSignal(
     activeAgentsSignal([
       {
         agentId: String(fixture.coordinator.id),
+        worktreePath: coordinator?.worktreePath,
         state: "idle",
         pid: 4400,
         executionGeneration: fixture.coordinator.executionGeneration,
@@ -294,60 +302,115 @@ describe("member accept while a worker review is interrupted by a disconnect", (
   });
 });
 
+type Teardown = "checkout" | "kept scratch";
+
+/** Give the coordinator a scratch workspace, which a successful close keeps and only stops. */
+async function useWorkspace(db: Db, fixture: Fixture, teardown: Teardown) {
+  if (teardown === "checkout") return;
+  await db
+    .update(agents)
+    .set({
+      worktreePath: "/scratch",
+      executionRepo: { kind: "scratch", projectId: fixture.projectId, readOnly: false },
+    })
+    .where(eq(agents.id, fixture.coordinator.id));
+}
+
+async function scratchStop(db: Db, fixture: Fixture) {
+  const [stop] = await db
+    .select()
+    .from(taskEffects)
+    .where(
+      and(
+        eq(taskEffects.taskId, fixture.taskId),
+        eq(taskEffects.effectKind, "runtime_stop"),
+        eq(taskEffects.target, String(fixture.coordinator.id)),
+      ),
+    );
+  if (!stop) throw new Error("Missing scratch stop");
+  return stop;
+}
+
+async function teardownHeld(db: Db, fixture: Fixture, teardown: Teardown) {
+  return teardown === "checkout"
+    ? removalHeld(db, await coordinatorRemoval(db, fixture))
+    : (await holdTeardownForClosureReviewDream(db, await scratchStop(db, fixture))) !== null;
+}
+
 describe("a closed task's coordinator review across a control-plane restart", () => {
-  it("keeps the coordinator, delivers the review, then tears down", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const fixture = await seedDreamReview(db, { workerState: "unknown" });
-      await initiateCoordinatorDreaming(db, fixture.coordinator);
-      await memberAccept(db, fixture);
-      const teardown = await coordinatorRemoval(db, fixture);
-      const workerId = await startWorker(db, fixture, { state: "idle" });
-
-      await reconnectIdle(db, fixture, workerId);
-
-      expect(stoppedAgents()).toEqual([String(workerId)]);
-      expect(await removalHeld(db, teardown)).toBe(true);
-      await drainCoordinator(db, fixture);
-      const [sent] = await dreamRows(db, fixture);
-      if (!sent?.deliveryAttemptId) throw new Error("kept dream prompt was not dispatched");
-      expect(dispatchedDeliveries()).toContain(sent.deliveryAttemptId);
-
-      await coordinatorState(fixture, "working", sent.deliveryAttemptId);
-      await coordinatorState(fixture, "idle");
-      const [dreamed] = await db.select().from(agents).where(eq(agents.id, fixture.coordinator.id));
-      expect(dreamed?.lastDreamCompletedAt).toBeInstanceOf(Date);
-      expect(await removalHeld(db, teardown)).toBe(false);
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-
-  it.each(["no review marker", "past the teardown deadline"] as const)(
-    "stops the coordinator with %s",
-    async (reason) => {
+  it.each(["checkout", "kept scratch"] as const)(
+    "keeps the coordinator, delivers the review, then tears down its %s",
+    async (teardown) => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const fixture = await seedDreamReview(db);
-        if (reason === "past the teardown deadline")
-          await initiateCoordinatorDreaming(db, fixture.coordinator);
+        const fixture = await seedDreamReview(db, { workerState: "unknown" });
+        await useWorkspace(db, fixture, teardown);
+        await initiateCoordinatorDreaming(db, fixture.coordinator);
         await memberAccept(db, fixture);
-        const teardown = await coordinatorRemoval(db, fixture);
-        if (reason === "past the teardown deadline")
-          await db
-            .update(agentDataRemovals)
-            .set({ createdAt: new Date(Date.now() - CLOSURE_REVIEW_DREAM_HOLD_MS) })
-            .where(eq(agentDataRemovals.id, teardown.id));
+        const workerId = await startWorker(db, fixture, { state: "idle" });
 
-        await reconnectIdle(db, fixture);
+        await reconnectIdle(db, fixture, workerId);
 
-        expect(stoppedAgents()).toEqual([String(fixture.coordinator.id)]);
-        expect(dispatchedDeliveries()).toEqual([]);
+        expect(stoppedAgents()).toEqual([String(workerId)]);
+        expect(await teardownHeld(db, fixture, teardown)).toBe(true);
+        await drainCoordinator(db, fixture);
+        const [sent] = await dreamRows(db, fixture);
+        if (!sent?.deliveryAttemptId) throw new Error("kept dream prompt was not dispatched");
+        expect(dispatchedDeliveries()).toContain(sent.deliveryAttemptId);
+
+        await coordinatorState(fixture, "working", sent.deliveryAttemptId);
+        await coordinatorState(fixture, "idle");
+        const [dreamed] = await db
+          .select()
+          .from(agents)
+          .where(eq(agents.id, fixture.coordinator.id));
+        expect(dreamed?.lastDreamCompletedAt).toBeInstanceOf(Date);
+        expect(await teardownHeld(db, fixture, teardown)).toBe(false);
       } finally {
         await destroyTestDatabase(pglite);
       }
     },
   );
+
+  it.each([
+    { teardown: "checkout", reason: "no review marker" },
+    { teardown: "checkout", reason: "past the teardown deadline" },
+    { teardown: "kept scratch", reason: "no review marker" },
+    { teardown: "kept scratch", reason: "past the teardown deadline" },
+    { teardown: "kept scratch", reason: "a stop already sent" },
+  ] as const)("stops the coordinator with $reason ($teardown)", async ({ teardown, reason }) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const fixture = await seedDreamReview(db);
+      await useWorkspace(db, fixture, teardown);
+      if (reason !== "no review marker") await initiateCoordinatorDreaming(db, fixture.coordinator);
+      await memberAccept(db, fixture);
+      const expired = new Date(Date.now() - CLOSURE_REVIEW_DREAM_HOLD_MS);
+      if (reason === "past the teardown deadline") {
+        if (teardown === "checkout")
+          await db
+            .update(agentDataRemovals)
+            .set({ createdAt: expired })
+            .where(eq(agentDataRemovals.id, (await coordinatorRemoval(db, fixture)).id));
+        else
+          await db
+            .update(taskEffects)
+            .set({ createdAt: expired })
+            .where(eq(taskEffects.id, (await scratchStop(db, fixture)).id));
+      } else if (reason === "a stop already sent")
+        await db
+          .update(taskEffects)
+          .set({ state: "ambiguous", attemptState: "dispatched", dispatchedAt: new Date() })
+          .where(eq(taskEffects.id, (await scratchStop(db, fixture)).id));
+
+      await reconnectIdle(db, fixture);
+
+      expect(stoppedAgents()).toEqual([String(fixture.coordinator.id)]);
+      expect(dispatchedDeliveries()).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
 });
 
 describe("member accept before the coordinator review dream", () => {

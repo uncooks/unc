@@ -1,9 +1,11 @@
 import { initiateCoordinatorDreaming } from "./lifecycle";
 import { requestPendingInputDrain } from "./delivery";
 import { retractUndeliveredGoalieDreams } from "./dream-input";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { pendingAgentInputs, taskEffects } from "@/server/db/schema";
+import { pendingAgentInputs, taskEffects, type agents, type taskStates } from "@/server/db/schema";
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import { closureReviewHoldOpen, removalPending } from "./agent-data-removal-state";
 import { dbNowPlus } from "@/server/db/sql-clock";
 import { isRuntimeConnectedDb } from "@/server/runtime/presence";
 import type { TaskEffectRow } from "@/server/task-state/effects/claim";
@@ -72,6 +74,49 @@ export async function holdTeardownForClosureReviewDream(
     },
   });
   return saved ? { outcome: "retry_scheduled" } : { outcome: "lost_lease" };
+}
+
+/**
+ * When a closed task's coordinator teardown was requested, if it can still wait
+ * for the review: the checkout removal, or the unsent stop that keeps a scratch
+ * workspace. A stop that already reached the runtime no longer waits.
+ */
+async function closureTeardownRequestedAt(
+  tx: AppDbOrTx,
+  agent: typeof agents.$inferSelect,
+): Promise<Date | null> {
+  if (agent.runtimeId === null) return null;
+  const removal = await removalPending(tx, agent.runtimeId, agent.id);
+  if (removal) return removal.scope === "checkout" ? removal.createdAt : null;
+  const [stop] = await tx
+    .select({ createdAt: taskEffects.createdAt })
+    .from(taskEffects)
+    .where(
+      and(
+        eq(taskEffects.taskId, agent.taskId),
+        eq(taskEffects.effectKind, "runtime_stop"),
+        eq(taskEffects.runtimeId, agent.runtimeId),
+        eq(taskEffects.agentId, String(agent.id)),
+        eq(taskEffects.executionGeneration, agent.executionGeneration),
+        sql`${taskEffects.spawnIncarnationId} IS NOT DISTINCT FROM ${agent.turnIncarnationId}`,
+        sql`${taskEffects.payload}->'workspaceRetention'->>'worktreePath' = ${agent.worktreePath}`,
+        inArray(taskEffects.state, ["pending", "leased"]),
+        sql`${taskEffects.attemptState} IS DISTINCT FROM 'dispatched'`,
+      ),
+    )
+    .limit(1);
+  return stop?.createdAt ?? null;
+}
+
+/** The coordinator of a closed task is in, or queued for, the review its teardown waits for. */
+export async function closureReviewHoldsCoordinator(
+  tx: AppDbOrTx,
+  agent: typeof agents.$inferSelect,
+  state: Pick<typeof taskStates.$inferSelect, "phase" | "outcome">,
+): Promise<boolean> {
+  if (agent.wireName !== "coordinator" || agent.dreamingRequestedAt === null) return false;
+  const requestedAt = await closureTeardownRequestedAt(tx, agent);
+  return requestedAt !== null && (await closureReviewHoldOpen(tx, agent, state, requestedAt));
 }
 
 export async function holdClosureReviewDream(

@@ -2,7 +2,7 @@ import { declareTaskEntitySources } from "@/server/task-state/entity-source-decl
 import { DEFAULT_COMMAND_TIMEOUT_MS } from "@/server/runtime/command-timeouts";
 import { settleTransportReceipt, type TransportReceipt } from "@/server/engine/input-transport";
 import { requestAgentDataRemoval, type RemovalRequest } from "@/server/engine/agent-data-removal";
-import { closureReviewHoldOpen, removalPending } from "@/server/engine/agent-data-removal-state";
+import { closureReviewHoldsCoordinator } from "@/server/engine/closure-review-dream";
 import {
   TaskLocalRuntimeProcessingError,
   asTaskLocalRuntimeProcessingError,
@@ -213,10 +213,7 @@ async function strayOnClosedTask(
   agent: AgentRow,
   closed: ClosedTaskState | undefined,
 ): Promise<boolean> {
-  if (!closed) return false;
-  if (agent.dreamingRequestedAt === null || agent.runtimeId === null) return true;
-  const removal = await removalPending(tx, agent.runtimeId, agent.id);
-  return !removal || !(await closureReviewHoldOpen(tx, agent, closed, removal));
+  return closed !== undefined && !(await closureReviewHoldsCoordinator(tx, agent, closed));
 }
 
 /** The review marker `cur` was read with is still on the row after this snapshot's dispositions. */

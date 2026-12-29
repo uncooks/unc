@@ -48,22 +48,18 @@ export async function removalPending(
   return row;
 }
 
-/** A successfully closed task's checkout teardown still waits for its coordinator's review. */
+/** A successfully closed task's teardown, requested at `requestedAt`, still waits for its coordinator's review. */
 export async function closureReviewHoldOpen(
   tx: AppDbOrTx,
   agent: Pick<typeof agents.$inferSelect, "wireName">,
   state: Pick<typeof taskStates.$inferSelect, "phase" | "outcome"> | undefined,
-  removal: Pick<RemovalRow, "scope" | "createdAt">,
+  requestedAt: Date,
 ): Promise<boolean> {
   return (
-    removal.scope === "checkout" &&
     agent.wireName === "coordinator" &&
     state?.phase === "closed" &&
     state.outcome === "success" &&
-    (await removalHoldOpen(
-      tx,
-      new Date(removal.createdAt.getTime() + CLOSURE_REVIEW_DREAM_HOLD_MS),
-    ))
+    (await removalHoldOpen(tx, new Date(requestedAt.getTime() + CLOSURE_REVIEW_DREAM_HOLD_MS)))
   );
 }
 
