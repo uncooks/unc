@@ -2,6 +2,7 @@ import { declareTaskEntitySources } from "@/server/task-state/entity-source-decl
 import { DEFAULT_COMMAND_TIMEOUT_MS } from "@/server/runtime/command-timeouts";
 import { settleTransportReceipt, type TransportReceipt } from "@/server/engine/input-transport";
 import { requestAgentDataRemoval, type RemovalRequest } from "@/server/engine/agent-data-removal";
+import { closureReviewHoldsCoordinator } from "@/server/engine/agent-data-removal-state";
 import {
   TaskLocalRuntimeProcessingError,
   asTaskLocalRuntimeProcessingError,
@@ -73,7 +74,10 @@ import {
   publishInsertedTaskEventToUi,
 } from "@/server/engine/events";
 import { logStateDecision } from "@/server/logging/state-decisions";
-import { resumeInterruptedAgents } from "@/server/engine/lifecycle";
+import {
+  dispatchNextWorkerDreamWithRuntimeAuthority,
+  resumeInterruptedAgents,
+} from "@/server/engine/lifecycle";
 import { armTaskQuiescence, collectTaskQuiescence } from "@/server/scheduler/due-work-producers";
 import { consumptionRearmsReviewDream } from "@/server/engine/dream-eligibility";
 import { dreamInputOutstanding } from "@/server/engine/dream-input";
@@ -131,6 +135,7 @@ import {
 import { LifecycleDuplicateError, type LifecycleAppendResult } from "@/server/lifecycle/projector";
 import {
   consumeDeliveredInput,
+  settleExitedIncarnationInputs,
   terminallyRemovePendingInput,
   unclaimPendingInputsForIncarnation,
 } from "@/server/engine/pending-input-outbox";
@@ -197,6 +202,51 @@ export class ActiveAgentsTaskGroupLimitError extends Error {
   }
 }
 
+type ClosedTaskState = Pick<typeof taskStates.$inferSelect, "phase" | "outcome">;
+
+/**
+ * A process the runtime still reports for a closed task is orphaned work. The
+ * exception is the coordinator whose review the teardown is still waiting for.
+ */
+async function strayOnClosedTask(
+  tx: AppDbOrTx,
+  agent: AgentRow,
+  closed: ClosedTaskState | undefined,
+): Promise<boolean> {
+  return closed !== undefined && !(await closureReviewHoldsCoordinator(tx, agent, closed));
+}
+
+/** The review marker `cur` was read with is still on the row after this snapshot's dispositions. */
+async function dreamMarkerHeld(tx: AppDbOrTx, cur: AgentRow): Promise<boolean> {
+  if (cur.dreamingRequestedAt === null) return false;
+  const [held] = await tx
+    .select({ id: agents.id })
+    .from(agents)
+    .where(and(eq(agents.id, cur.id), eq(agents.dreamingRequestedAt, cur.dreamingRequestedAt)))
+    .limit(1);
+  return held !== undefined;
+}
+
+/**
+ * Review and stop-queue markers that end with a process the snapshot omits, as
+ * they do on its exit. An idle rest keeps its queue position. A parked row whose
+ * process was already accounted for keeps both: its queued stop waits for a wake.
+ */
+function dreamMarkersEndedByAbsence(
+  agent: AgentRow,
+): Partial<Pick<AgentRow, "dreamingRequestedAt" | "dreamingQueuedAt">> {
+  if (!LIVE_AGENT_STATES.includes(agent.state as never) && agent.processUnconfirmedAt === null)
+    return {};
+  return {
+    ...(agent.dreamingRequestedAt === null
+      ? {}
+      : { dreamingRequestedAt: agent.dreamingRequestedAt }),
+    ...(agent.dreamingQueuedAt === null || isReversibleIdleRest(agent)
+      ? {}
+      : { dreamingQueuedAt: agent.dreamingQueuedAt }),
+  };
+}
+
 /**
  * An exact-identity Idle snapshot ends a dream whose prompt the agent already
  * consumed, as the runtime Idle signal's dream-complete branch does. A worker
@@ -217,12 +267,7 @@ async function snapshotCompletesDream(
     cur.state === "errored"
   )
     return false;
-  const [held] = await tx
-    .select({ dreamingRequestedAt: agents.dreamingRequestedAt })
-    .from(agents)
-    .where(and(eq(agents.id, cur.id), eq(agents.dreamingRequestedAt, cur.dreamingRequestedAt)))
-    .limit(1);
-  if (!held) return false;
+  if (!(await dreamMarkerHeld(tx, cur))) return false;
   return !(await dreamInputOutstanding(tx, cur));
 }
 
@@ -537,14 +582,18 @@ export async function reconcileActiveAgents(
               .unionAll(candidates);
       const candidateOwners = candidateQuery.as("snapshot_candidate_owners");
       const candidateAgents = await tx
-        .select({ agent: getColumns(candidateOwners), phase: taskStates.phase })
+        .select({
+          agent: getColumns(candidateOwners),
+          phase: taskStates.phase,
+          outcome: taskStates.outcome,
+        })
         .from(candidateOwners)
         .leftJoin(taskStates, eq(taskStates.taskId, candidateOwners.taskId));
       const dbAgentById = new Map<number, AgentRow>();
-      const closedTaskIds = new Set<string>();
-      for (const { agent, phase } of candidateAgents) {
+      const closedTasks = new Map<string, ClosedTaskState>();
+      for (const { agent, phase, outcome } of candidateAgents) {
         dbAgentById.set(agent.id, agent);
-        if (phase === "closed") closedTaskIds.add(agent.taskId);
+        if (phase === "closed") closedTasks.set(agent.taskId, { phase, outcome });
       }
       const unmatchedReportedIds = snapshotIds.filter((id) => !dbAgentById.has(id));
       const otherReportedAgents =
@@ -614,8 +663,8 @@ export async function reconcileActiveAgents(
         }
         const dbState = mapWireStateToDbAgentState(snap.state);
         if (
-          closedTaskIds.has(agent.taskId) &&
-          (LIVE_AGENT_STATES.includes(dbState as never) || (snap.pid ?? null) !== null)
+          (LIVE_AGENT_STATES.includes(dbState as never) || (snap.pid ?? null) !== null) &&
+          (await strayOnClosedTask(tx, agent, closedTasks.get(agent.taskId)))
         ) {
           continue;
         }
@@ -735,10 +784,10 @@ export async function reconcileActiveAgents(
           .where(inArray(taskStates.taskId, taskIds))
           .orderBy(taskStates.taskId)
           .for("update");
-        closedTaskIds.clear();
+        closedTasks.clear();
         for (const state of states) {
           stateByTaskId.set(state.taskId, state);
-          if (state.phase === "closed") closedTaskIds.add(state.taskId);
+          if (state.phase === "closed") closedTasks.set(state.taskId, state);
         }
       }
       for (const receipt of receipts.values()) {
@@ -888,6 +937,16 @@ export async function reconcileActiveAgents(
       // no turn whose Idle would rearm that task's demand. A dream this
       // snapshot completes arms it too, since its Idle signal is superseded.
       const quiescenceArmedTaskIds = new Set<string>();
+      // A review or queued stop that ends without completing frees the review
+      // slot and the Result gate. No later Idle or exit of that process reports
+      // it, so the snapshot owes both demands.
+      const releasedReviewTaskIds = new Set<string>();
+      const releaseReview = async (taskId: string) => {
+        releasedReviewTaskIds.add(taskId);
+        if (quiescenceArmedTaskIds.has(taskId)) return;
+        quiescenceArmedTaskIds.add(taskId);
+        if (!collectTaskQuiescence(tx, taskId)) await armTaskQuiescence(tx, taskId);
+      };
       const afterCommitAgentWork: {
         agentId: number;
         taskId: string;
@@ -1252,15 +1311,10 @@ export async function reconcileActiveAgents(
 
         const dbState = mapWireStateToDbAgentState(snap.state);
         // A live agent the runtime still reports for a task that has since
-        // closed. Projecting it would propose exactly the mutation the closed
-        // phase forbids, which aborts the whole snapshot transaction — and
-        // because the runtime replays the same snapshot on every reconnect,
-        // that abort is a permanent reconnect loop rather than one lost
-        // update. The agent is orphaned work, so stop it and leave the closed
-        // task's owners alone.
+        // closed: stop it and leave the closed task's owners alone.
         if (
-          closedTaskIds.has(cur.taskId) &&
-          (LIVE_AGENT_STATES.includes(dbState as never) || (snap.pid ?? null) !== null)
+          (LIVE_AGENT_STATES.includes(dbState as never) || (snap.pid ?? null) !== null) &&
+          (await strayOnClosedTask(tx, cur, closedTasks.get(cur.taskId)))
         ) {
           reconcile(cur, reported, undefined, "task_closed");
           mismatchedSnapshotIds.add(id);
@@ -1380,6 +1434,13 @@ export async function reconcileActiveAgents(
         // dispositions above, and a dropped dream prompt releases the marker
         // without completion; only a marker still held completes.
         const dreamCompleted = await snapshotCompletesDream(tx, cur, dbState);
+        // An errored process does not finish its review, as on the live error path.
+        const dreamErrored = dbState === "errored" && (await dreamMarkerHeld(tx, cur));
+        // A queued stop keeps its place under an error or a retry park, but
+        // assessment may stop waiting for it.
+        const queuedStopParked =
+          cur.dreamingQueuedAt !== null && !LIVE_AGENT_STATES.includes(projectedState as never);
+        if (dreamErrored || queuedStopParked) await releaseReview(cur.taskId);
         // An Idle the control plane never applied (its signal superseded by
         // this snapshot's high-water) still owes the quiescence demand the live
         // Idle receipt arms in its transaction. The demand joins the snapshot's
@@ -1478,7 +1539,9 @@ export async function reconcileActiveAgents(
             ...(rearmDream || dreamCompleted
               ? { lastDreamCompletedAt: cur.lastDreamCompletedAt }
               : {}),
-            ...(dreamCompleted ? { dreamingRequestedAt: cur.dreamingRequestedAt } : {}),
+            ...(dreamCompleted || dreamErrored
+              ? { dreamingRequestedAt: cur.dreamingRequestedAt }
+              : {}),
             ...(recovered ? { lastErrorAt: cur.lastErrorAt } : {}),
             ...(clearRetry
               ? { retryNotBefore: cur.retryNotBefore, retryReason: cur.retryReason }
@@ -1501,6 +1564,7 @@ export async function reconcileActiveAgents(
             state: projectedState,
             ...(rearmDream ? { lastDreamCompletedAt: null } : {}),
             ...(dreamCompleted ? { dreamingRequestedAt: null, lastDreamCompletedAt: now } : {}),
+            ...(dreamErrored ? { dreamingRequestedAt: null } : {}),
             pid: nextPid,
             worktreePath: nextWorktreePath,
             turnIncarnationId: snapshotIncarnation,
@@ -1658,6 +1722,11 @@ export async function reconcileActiveAgents(
           });
           continue;
         }
+        const endedMarkers = dreamMarkersEndedByAbsence(agent);
+        const clearedMarkers = Object.fromEntries(
+          Object.keys(endedMarkers).map((key) => [key, null]),
+        ) as { [Key in keyof typeof endedMarkers]: null };
+        if (Object.keys(endedMarkers).length > 0) await releaseReview(agent.taskId);
         if (agent.state === "unknown" || agent.state === "errored") {
           const now = new Date();
           const mutation: TaskOwnerMutation = {
@@ -1672,6 +1741,7 @@ export async function reconcileActiveAgents(
               devServerId: agent.devServerId,
               devServerUrl: agent.devServerUrl,
               playwrightSessions: agent.playwrightSessions,
+              ...endedMarkers,
               stoppedAt: agent.stoppedAt,
               runningMs: agent.runningMs,
               runningSince: agent.runningSince,
@@ -1689,6 +1759,7 @@ export async function reconcileActiveAgents(
               devServerId: null,
               devServerUrl: null,
               playwrightSessions: null,
+              ...clearedMarkers,
               runtimeObservedState: "unknown",
               runtimeObservedAt: canonicalOwnerMutationDate(now),
               runtimeObservedSpawnIncarnationId: agent.turnIncarnationId,
@@ -1723,6 +1794,7 @@ export async function reconcileActiveAgents(
             devServerId: agent.devServerId,
             devServerUrl: agent.devServerUrl,
             playwrightSessions: agent.playwrightSessions,
+            ...endedMarkers,
             resumeNudgePending: agent.resumeNudgePending,
             stoppedAt: agent.stoppedAt,
             runningMs: agent.runningMs,
@@ -1741,6 +1813,7 @@ export async function reconcileActiveAgents(
             devServerId: null,
             devServerUrl: null,
             playwrightSessions: null,
+            ...clearedMarkers,
             resumeNudgePending: agent.state === "working" ? true : agent.resumeNudgePending,
             runtimeObservedState: "unknown",
             runtimeObservedAt: canonicalOwnerMutationDate(now),
@@ -2025,6 +2098,16 @@ export async function reconcileActiveAgents(
                 });
               }
             }
+            // An exit buffered behind this snapshot is superseded, so reminders
+            // bound to an Idle of the absent process end here.
+            if (
+              mutation !== undefined &&
+              !obsoleteReason &&
+              !snapshotSet.has(current.id) &&
+              !mismatchedSnapshotIds.has(current.id) &&
+              current.turnIncarnationId !== null
+            )
+              await settleExitedIncarnationInputs(tx, current.id, current.turnIncarnationId);
             // The snapshot is the runtime's word that the rested process is gone.
             const restAbsent =
               mutation !== undefined &&
@@ -2084,6 +2167,12 @@ export async function reconcileActiveAgents(
           }
         }
       }
+
+      for (const taskId of releasedReviewTaskIds)
+        postCommit.push({
+          taskId,
+          run: () => dispatchNextWorkerDreamWithRuntimeAuthority(db, taskId),
+        });
 
       await requestAgentDataRemoval(tx, removals);
 

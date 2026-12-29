@@ -1,6 +1,7 @@
-import { asc, inArray } from "drizzle-orm";
+import { and, asc, inArray, isNotNull, or } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import {
+  agents,
   pendingInputCancellations,
   projectIntegrations,
   runtimes,
@@ -13,7 +14,10 @@ import {
   terminalizeValidationReservationsForRuntimesInTransaction,
 } from "@/server/engine/validation-rounds";
 import { deleteSecrets } from "@/server/kbs/secrets-store";
-import { armStrandedRepairForRuntimes } from "@/server/scheduler/due-work-producers";
+import {
+  armStrandedRepairForRuntimes,
+  armTaskQuiescence,
+} from "@/server/scheduler/due-work-producers";
 import type { Tx } from "@/server/task-state/tx";
 import { lockRuntimeAuthorityGates } from "./authority-gate";
 import { invalidateRuntimeSocketAuthority } from "./connection";
@@ -79,6 +83,27 @@ interface RuntimeDeletionResult {
   pinnedTaskIds: readonly string[];
 }
 
+/**
+ * No snapshot or exit can arrive from a deleted runtime, so its agents' reviews
+ * and queued stops end here. Their tasks look again at what those reviews held.
+ * The caller holds the runtime, task and agent locks.
+ */
+async function releaseReviewsForRuntimes(tx: Tx, runtimeIds: readonly string[]): Promise<void> {
+  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Deletion settles review markers under the prelocked task and agent owners.
+  const released = await tx
+    .update(agents)
+    .set({ dreamingRequestedAt: null, dreamingQueuedAt: null })
+    .where(
+      and(
+        inArray(agents.runtimeId, [...runtimeIds]),
+        or(isNotNull(agents.dreamingRequestedAt), isNotNull(agents.dreamingQueuedAt)),
+      ),
+    )
+    .returning({ taskId: agents.taskId });
+  for (const taskId of [...new Set(released.map((agent) => agent.taskId))].sort())
+    await armTaskQuiescence(tx, taskId);
+}
+
 /** Retire exactly the runtime rows locked by the caller in this transaction. */
 export async function deleteLockedRuntimes(
   tx: Tx,
@@ -90,6 +115,7 @@ export async function deleteLockedRuntimes(
   const pinned = await tx.select({ id: tasks.id }).from(tasks).where(inArray(tasks.runtimeId, ids));
   await terminalizeValidationReservationsForRuntimesInTransaction(tx, ids, publication);
   await armStrandedRepairForRuntimes(tx, ids);
+  await releaseReviewsForRuntimes(tx, ids);
   for (const id of ids) await deleteSecrets(tx, "runtime", id);
   await tx
     .delete(pendingInputCancellations)

@@ -35,7 +35,10 @@ import {
   dispatchPendingInputsForAgent,
 } from "@/server/engine/delivery";
 import { initiateCoordinatorDreaming } from "@/server/engine/lifecycle";
-import { CLOSURE_REVIEW_DREAM_HOLD_MS } from "@/server/engine/closure-review-dream";
+import {
+  CLOSURE_REVIEW_DREAM_HOLD_MS,
+  holdTeardownForClosureReviewDream,
+} from "@/server/engine/closure-review-dream";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { resultAssessmentSafetyMessage } from "@/server/engine/messages/results";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
@@ -43,12 +46,15 @@ import { authorityForRuntime, isRuntimeConnected } from "@/server/runtime/connec
 import * as runtimeCommands from "@/server/runtime/commands";
 import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { sessionAuthority } from "@/server/runtime/session-authority";
-import { handleRuntimeSignal } from "@/server/runtime/signals";
+import { handleRuntimeSignal, handleRuntimeSocketClosed } from "@/server/runtime/signals";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { seedDreamReview as seedReview } from "../helpers/dream-review";
 import { createValidatorTopology, scaffoldTask } from "../helpers/fixtures";
+import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import {
   TEST_CONNECTION_ID,
+  TEST_SPAWN_INCARNATION_ID,
+  activeAgentsSignal,
   identifiedRuntimeSignal,
   testSignalContext,
 } from "../helpers/runtime-signal";
@@ -68,8 +74,8 @@ afterEach(() => {
 
 type Db = Awaited<ReturnType<typeof createTestDatabase>>["db"];
 
-async function seedDreamReview(db: Db) {
-  const fixture = await seedReview(db);
+async function seedDreamReview(db: Db, options?: Parameters<typeof seedReview>[1]) {
+  const fixture = await seedReview(db, options);
   await db
     .update(runtimes)
     .set({ connectionLeaseAt: new Date() })
@@ -188,6 +194,260 @@ async function coordinatorState(
     testSignalContext({ runtimeId: fixture.runtimeId, signalId: crypto.randomUUID() }),
   );
 }
+
+const WORKER_INCARNATION_ID = "00000000-0000-4000-8000-0000000000a1";
+
+/** Put the scaffold worker on the coordinator's runtime with a live process. */
+async function startWorker(
+  db: Db,
+  fixture: Fixture,
+  values: Partial<typeof agents.$inferInsert> = {},
+) {
+  const workerId = fixture.worker?.id;
+  if (workerId === undefined) throw new Error("missing worker");
+  await db
+    .update(agents)
+    .set({ runtimeId: fixture.runtimeId, pid: 4500, turnIncarnationId: WORKER_INCARNATION_ID })
+    .where(eq(agents.id, workerId));
+  await seedAgentLifecycleProjection(db, workerId);
+  if (Object.keys(values).length > 0)
+    await db.update(agents).set(values).where(eq(agents.id, workerId));
+  return workerId;
+}
+
+/** A control-plane restart: the socket closes and the same processes report idle again. */
+async function reconnectIdle(db: Db, fixture: Fixture, workerId?: number) {
+  const authority = sessionAuthority(fixture.runtimeId, TEST_CONNECTION_ID, 0);
+  await handleRuntimeSocketClosed(fixture.runtimeId, authority);
+  await db
+    .update(runtimes)
+    .set({
+      status: "connected",
+      activeConnectionId: TEST_CONNECTION_ID,
+      activeConnectionSeq: 0,
+      connectionLeaseAt: new Date(),
+    })
+    .where(eq(runtimes.id, fixture.runtimeId));
+  const [coordinator] = await db
+    .select({ worktreePath: agents.worktreePath })
+    .from(agents)
+    .where(eq(agents.id, fixture.coordinator.id));
+  runtimeCommand.mockClear();
+  await handleRuntimeSignal(
+    activeAgentsSignal([
+      {
+        agentId: String(fixture.coordinator.id),
+        worktreePath: coordinator?.worktreePath,
+        state: "idle",
+        pid: 4400,
+        executionGeneration: fixture.coordinator.executionGeneration,
+        spawnIncarnationId: TEST_SPAWN_INCARNATION_ID,
+      },
+      ...(workerId === undefined
+        ? []
+        : [
+            {
+              agentId: String(workerId),
+              state: "idle" as const,
+              pid: 4500,
+              spawnIncarnationId: WORKER_INCARNATION_ID,
+            },
+          ]),
+    ]),
+    testSignalContext({
+      runtimeId: fixture.runtimeId,
+      connectionId: TEST_CONNECTION_ID,
+      sessionAuthority: authority,
+      signalId: crypto.randomUUID(),
+    }),
+  );
+}
+
+function stoppedAgents(): string[] {
+  return runtimeCommand.mock.calls.flatMap(([, command]) =>
+    command.type === "StopAgent" ? [command.agentId] : [],
+  );
+}
+
+describe("member accept while a worker review is interrupted by a disconnect", () => {
+  it.each([
+    { name: "a running review", marker: "dreamingRequestedAt" },
+    { name: "a queued stop", marker: "dreamingQueuedAt" },
+    { name: "no review", marker: null },
+  ] as const)("with $name", async ({ marker }) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const fixture = await seedDreamReview(db, { workerState: "idle" });
+      const at = new Date(Date.now() - 1_000);
+      await startWorker(db, fixture, {
+        ...(marker === null ? {} : { [marker]: at }),
+        ...(marker === "dreamingRequestedAt" ? { shutdownRequestedAt: at } : {}),
+      });
+      await handleRuntimeSocketClosed(
+        fixture.runtimeId,
+        sessionAuthority(fixture.runtimeId, TEST_CONNECTION_ID, 0),
+      );
+
+      const accepted = memberAccept(db, fixture);
+      if (marker === null) await accepted;
+      else await expect(accepted).rejects.toThrow();
+      const [state] = await db
+        .select()
+        .from(taskStates)
+        .where(eq(taskStates.taskId, fixture.taskId));
+      expect(state?.phase).toBe(marker === null ? "closed" : "assess");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
+
+type Teardown = "checkout" | "kept scratch";
+
+/** Give the coordinator a scratch workspace, which a successful close keeps and only stops. */
+async function useWorkspace(db: Db, fixture: Fixture, teardown: Teardown) {
+  if (teardown === "checkout") return;
+  await db
+    .update(agents)
+    .set({
+      worktreePath: "/scratch",
+      executionRepo: { kind: "scratch", projectId: fixture.projectId, readOnly: false },
+    })
+    .where(eq(agents.id, fixture.coordinator.id));
+}
+
+async function scratchStop(db: Db, fixture: Fixture) {
+  const [stop] = await db
+    .select()
+    .from(taskEffects)
+    .where(
+      and(
+        eq(taskEffects.taskId, fixture.taskId),
+        eq(taskEffects.effectKind, "runtime_stop"),
+        eq(taskEffects.target, String(fixture.coordinator.id)),
+      ),
+    );
+  if (!stop) throw new Error("Missing scratch stop");
+  return stop;
+}
+
+/** The teardown was requested a full hold ago. */
+async function expireTeardown(db: Db, fixture: Fixture, teardown: Teardown) {
+  const createdAt = new Date(Date.now() - CLOSURE_REVIEW_DREAM_HOLD_MS);
+  if (teardown === "checkout")
+    await db
+      .update(agentDataRemovals)
+      .set({ createdAt })
+      .where(eq(agentDataRemovals.id, (await coordinatorRemoval(db, fixture)).id));
+  else
+    await db
+      .update(taskEffects)
+      .set({ createdAt })
+      .where(eq(taskEffects.id, (await scratchStop(db, fixture)).id));
+}
+
+async function teardownHeld(db: Db, fixture: Fixture, teardown: Teardown) {
+  return teardown === "checkout"
+    ? removalHeld(db, await coordinatorRemoval(db, fixture))
+    : (await holdTeardownForClosureReviewDream(db, await scratchStop(db, fixture))) !== null;
+}
+
+describe("a closed task's coordinator review across a control-plane restart", () => {
+  it.each(["checkout", "kept scratch"] as const)(
+    "keeps the coordinator, delivers the review, then tears down its %s",
+    async (teardown) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const fixture = await seedDreamReview(db, { workerState: "unknown" });
+        await useWorkspace(db, fixture, teardown);
+        await initiateCoordinatorDreaming(db, fixture.coordinator);
+        await memberAccept(db, fixture);
+        const workerId = await startWorker(db, fixture, { state: "idle" });
+
+        await reconnectIdle(db, fixture, workerId);
+
+        expect(stoppedAgents()).toEqual([String(workerId)]);
+        expect(await teardownHeld(db, fixture, teardown)).toBe(true);
+        await drainCoordinator(db, fixture);
+        const [sent] = await dreamRows(db, fixture);
+        if (!sent?.deliveryAttemptId) throw new Error("kept dream prompt was not dispatched");
+        expect(dispatchedDeliveries()).toContain(sent.deliveryAttemptId);
+
+        await coordinatorState(fixture, "working", sent.deliveryAttemptId);
+        await coordinatorState(fixture, "idle");
+        const [dreamed] = await db
+          .select()
+          .from(agents)
+          .where(eq(agents.id, fixture.coordinator.id));
+        expect(dreamed?.lastDreamCompletedAt).toBeInstanceOf(Date);
+        expect(await teardownHeld(db, fixture, teardown)).toBe(false);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each(["checkout", "kept scratch"] as const)(
+    "does not send the review when the %s hold expires between the claim and the send",
+    async (teardown) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const fixture = await seedDreamReview(db);
+        await useWorkspace(db, fixture, teardown);
+        await initiateCoordinatorDreaming(db, fixture.coordinator);
+        await memberAccept(db, fixture);
+        let attempts = 0;
+        runtimeCommand.mockImplementation(async (...args) => {
+          if (args[1].type === "SendInput") {
+            attempts += 1;
+            await expireTeardown(db, fixture, teardown);
+          }
+          return acceptRuntimeCommand(...args);
+        });
+
+        await reconnectIdle(db, fixture);
+        await drainCoordinator(db, fixture);
+
+        expect(attempts).toBeGreaterThan(0);
+        expect(stoppedAgents()).toEqual([]);
+        expect(await teardownHeld(db, fixture, teardown)).toBe(false);
+        expect(dispatchedDeliveries()).toEqual([]);
+        expect(await dreamRows(db, fixture)).toMatchObject([{ deliveryAttemptId: null }]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each([
+    { teardown: "checkout", reason: "no review marker" },
+    { teardown: "checkout", reason: "past the teardown deadline" },
+    { teardown: "kept scratch", reason: "no review marker" },
+    { teardown: "kept scratch", reason: "past the teardown deadline" },
+    { teardown: "kept scratch", reason: "a stop already sent" },
+  ] as const)("stops the coordinator with $reason ($teardown)", async ({ teardown, reason }) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const fixture = await seedDreamReview(db);
+      await useWorkspace(db, fixture, teardown);
+      if (reason !== "no review marker") await initiateCoordinatorDreaming(db, fixture.coordinator);
+      await memberAccept(db, fixture);
+      if (reason === "past the teardown deadline") await expireTeardown(db, fixture, teardown);
+      else if (reason === "a stop already sent")
+        await db
+          .update(taskEffects)
+          .set({ state: "ambiguous", attemptState: "dispatched", dispatchedAt: new Date() })
+          .where(eq(taskEffects.id, (await scratchStop(db, fixture)).id));
+
+      await reconnectIdle(db, fixture);
+
+      expect(stoppedAgents()).toEqual([String(fixture.coordinator.id)]);
+      expect(dispatchedDeliveries()).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+});
 
 describe("member accept before the coordinator review dream", () => {
   it("accepts and tears down a goal without owing a review dream", async () => {

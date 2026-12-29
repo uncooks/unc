@@ -11,7 +11,7 @@ import {
   RUNTIME_PROTOCOL_VERSION,
 } from "@/server/runtime/protocol";
 import { sessionAuthority } from "@/server/runtime/session-authority";
-import { handleRuntimeSocketClosed } from "@/server/runtime/signals";
+import { handleRuntimeSignal, handleRuntimeSocketClosed } from "@/server/runtime/signals";
 import {
   dispatchNextWorkerDream,
   dispatchNextWorkerDreamWithRuntimeAuthority,
@@ -19,8 +19,12 @@ import {
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { must, waitFor } from "../helpers/assert";
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
-import { createTestRuntime, seedWorkflowWithTwoAgents } from "../helpers/runtime-fixtures";
-import { signalEnvelope } from "../helpers/runtime-signal";
+import {
+  createTestRuntime,
+  seedWorkflowWithTwoAgents,
+  setRuntimeStateStream,
+} from "../helpers/runtime-fixtures";
+import { activeAgentsSignal, signalEnvelope, testSignalContext } from "../helpers/runtime-signal";
 import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 
 beforeEach(() => {
@@ -115,6 +119,42 @@ async function waitForAuthority(
   );
 }
 
+async function agentRow(db: TestDb, agentId: number) {
+  return must(
+    (await db.select().from(agents).where(eq(agents.id, agentId)).limit(1))[0],
+    `agent ${String(agentId)}`,
+  );
+}
+
+/** Runtime A returns and its snapshot lists only these processes. */
+async function reconnectRuntimeA(
+  db: TestDb,
+  runtimeId: string,
+  reported: Parameters<typeof activeAgentsSignal>[0],
+): Promise<void> {
+  const connectionId = crypto.randomUUID();
+  const streamEpoch = crypto.randomUUID();
+  await db
+    .update(runtimes)
+    .set({
+      status: "connected",
+      activeConnectionId: connectionId,
+      activeConnectionSeq: 2,
+      connectionLeaseAt: new Date(),
+    })
+    .where(eq(runtimes.id, runtimeId));
+  await setRuntimeStateStream(db, runtimeId, { epoch: streamEpoch });
+  await handleRuntimeSignal(
+    activeAgentsSignal(reported, connectionId, { streamEpoch, stateSequenceHighWater: 0 }),
+    testSignalContext({
+      runtimeId,
+      connectionId,
+      sessionAuthority: sessionAuthority(runtimeId, connectionId, 2),
+      signalId: crypto.randomUUID(),
+    }),
+  );
+}
+
 async function terminatePeers(peers: WebSocket[]): Promise<void> {
   for (const peer of peers) peer.terminate();
   await waitFor(() => peers.every((peer) => peer.readyState === WebSocket.CLOSED), {
@@ -183,7 +223,7 @@ async function seedCrossRuntimeDream(db: TestDb) {
 }
 
 describe("cross-runtime queued dream authority", () => {
-  it("dispatches a queued sibling on runtime B under B's authority when runtime A disconnects", async () => {
+  it("starts B's queued review under B's authority once A's reviewer is confirmed gone, not at A's disconnect", async () => {
     const { db, pglite } = await createTestDatabase();
     const { port, close } = await startRuntimeWsTestServer();
     const peers: WebSocket[] = [];
@@ -210,7 +250,14 @@ describe("cross-runtime queued dream authority", () => {
         fixture.runtimeA.runtimeId,
         sessionAuthority(fixture.runtimeA.runtimeId, sessionA.connectionId, 1),
       );
+      // A's reviewer may still be running, so B keeps waiting for the slot.
+      await dispatchNextWorkerDreamWithRuntimeAuthority(db, fixture.taskId);
+      expect(await agentRow(db, fixture.workerBId)).toMatchObject({
+        dreamingQueuedAt: expect.any(Date) as Date,
+        dreamingRequestedAt: null,
+      });
 
+      await reconnectRuntimeA(db, fixture.runtimeA.runtimeId, []);
       await drainPendingInputsForRuntime(db, fixture.runtimeB.runtimeId);
       await waitFor(
         () =>
@@ -261,6 +308,8 @@ describe("cross-runtime queued dream authority", () => {
           fixture.runtimeA.runtimeId,
           sessionAuthority(fixture.runtimeA.runtimeId, sessionA.connectionId, 1),
         );
+        expect((await agentRow(db, fixture.workerBId)).dreamingQueuedAt).not.toBeNull();
+        await reconnectRuntimeA(db, fixture.runtimeA.runtimeId, []);
         const stillQueued = must(
           (await db.select().from(agents).where(eq(agents.id, fixture.workerBId)).limit(1))[0],
           "queued worker B",
@@ -302,6 +351,51 @@ describe("cross-runtime queued dream authority", () => {
       }
     },
   );
+
+  it("reviews a connected worker while an earlier waiting worker is disconnected, then that worker", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const fixture = await seedCrossRuntimeDream(db);
+      const queuedAt = new Date(Date.now() - 60_000);
+      await db
+        .update(agents)
+        .set({ dreamingRequestedAt: null, shutdownRequestedAt: null, dreamingQueuedAt: queuedAt })
+        .where(eq(agents.id, fixture.workerAId));
+      const workerA = await agentRow(db, fixture.workerAId);
+      await handleRuntimeSocketClosed(fixture.runtimeA.runtimeId);
+
+      expect(await agentRow(db, fixture.workerAId)).toMatchObject({
+        state: "unknown",
+        dreamingQueuedAt: queuedAt,
+      });
+      expect((await agentRow(db, fixture.workerBId)).dreamingRequestedAt).not.toBeNull();
+
+      await reconnectRuntimeA(db, fixture.runtimeA.runtimeId, [
+        {
+          agentId: String(workerA.id),
+          state: "idle",
+          pid: 4500,
+          executionGeneration: workerA.executionGeneration,
+          spawnIncarnationId: must(workerA.turnIncarnationId, "worker A incarnation"),
+        },
+      ]);
+      await dispatchNextWorkerDreamWithRuntimeAuthority(db, fixture.taskId);
+      expect((await agentRow(db, workerA.id)).dreamingQueuedAt).toEqual(queuedAt);
+
+      // B's review ends.
+      await db
+        .update(agents)
+        .set({ dreamingRequestedAt: null, lastDreamCompletedAt: new Date() })
+        .where(eq(agents.id, fixture.workerBId));
+      await dispatchNextWorkerDreamWithRuntimeAuthority(db, fixture.taskId);
+      expect(await agentRow(db, workerA.id)).toMatchObject({
+        dreamingQueuedAt: null,
+        dreamingRequestedAt: expect.any(Date) as Date,
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
 
   it("refuses runtime A authority before the claim, so the regression cannot consume B's queue marker", async () => {
     const { db, pglite } = await createTestDatabase();

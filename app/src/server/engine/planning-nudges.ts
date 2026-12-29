@@ -78,7 +78,9 @@ export function nudgePhaseAllows(kind: string, phase: string, opts?: NudgePhaseO
 
 /**
  * The agent still rests on the Idle a bound reminder answers. A later turn,
- * exit or respawn means the agent moved on and the reminder is moot.
+ * exit or respawn means the agent moved on and the reminder is moot. A lost
+ * socket erases the observation without ending the Idle, so while the process
+ * is unconfirmed the last applied turn stands in for it.
  */
 export function nudgeIdleIsCurrent(
   agent: {
@@ -87,16 +89,20 @@ export function nudgeIdleIsCurrent(
     observedState: string | null;
     observedIncarnationId: string | null;
     observedTurnEpoch: number | null;
+    turnEpoch: number;
+    processUnconfirmedAt: Date | null;
   },
   idle: NudgeIdleBinding,
 ): boolean {
-  return (
-    agent.observedState === "idle" &&
-    agent.executionGeneration === idle.executionGeneration &&
-    agent.turnIncarnationId === idle.spawnIncarnationId &&
-    agent.observedIncarnationId === idle.spawnIncarnationId &&
-    agent.observedTurnEpoch === idle.turnEpoch
-  );
+  if (
+    agent.executionGeneration !== idle.executionGeneration ||
+    agent.turnIncarnationId !== idle.spawnIncarnationId ||
+    agent.observedIncarnationId !== idle.spawnIncarnationId
+  )
+    return false;
+  if (agent.observedState === "unknown" && agent.processUnconfirmedAt !== null)
+    return idle.turnEpoch === null || agent.turnEpoch === idle.turnEpoch;
+  return agent.observedState === "idle" && agent.observedTurnEpoch === idle.turnEpoch;
 }
 
 /** Phase plus replanning history, read together so two gates cannot disagree. */

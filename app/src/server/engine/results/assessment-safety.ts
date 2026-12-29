@@ -19,7 +19,11 @@ import {
   type SQL,
 } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { alias, QueryBuilder } from "drizzle-orm/pg-core";
+import {
+  isErroredWithoutEnabledRetrySql,
+  quotaAutoResumeForProjectSql,
+} from "@/server/db/agent-retry";
+import { alias, QueryBuilder, type AnyPgColumn } from "drizzle-orm/pg-core";
 import {
   agents,
   artifacts,
@@ -360,6 +364,27 @@ function workerGapSql(owner: GateOwner): SQL<boolean> {
   return sql<boolean>`exists (${workerGap})`;
 }
 
+/**
+ * A worker state Result assessment still counts. A disconnected worker counts
+ * only while it owes a review or a queued stop: its process may still be alive,
+ * and accepting now would skip that review.
+ */
+function countedWorkerState(
+  worker: Record<
+    "state" | "stopReason" | "processUnconfirmedAt" | "dreamingRequestedAt" | "dreamingQueuedAt",
+    AnyPgColumn
+  >,
+): SQL | undefined {
+  return or(
+    notInArray(worker.state, ["unknown", "errored"]),
+    eq(worker.stopReason, "idle_ttl"),
+    and(
+      isNotNull(worker.processUnconfirmedAt),
+      or(isNotNull(worker.dreamingRequestedAt), isNotNull(worker.dreamingQueuedAt)),
+    ),
+  );
+}
+
 /** The task's non-validator workers that Result assessment still counts. */
 function assessedWorkerFilter(
   worker: ReturnType<typeof alias<typeof agents, string>>,
@@ -369,14 +394,16 @@ function assessedWorkerFilter(
     eq(worker.taskId, owner.taskId),
     ne(worker.id, owner.coordinatorAgentId),
     eq(roles.isValidator, false),
-    or(notInArray(worker.state, ["unknown", "errored"]), eq(worker.stopReason, "idle_ttl")),
+    countedWorkerState(worker),
   );
 }
 
 /**
  * `worker_dream_pending`: a counted worker carries a queue or dream marker, or
  * an active dream wake belongs to an agent other than the coordinator and is
- * not a fork source's.
+ * not a fork source's. A wake whose live process is errored with no automatic
+ * retry keeps the agent's place for its recovery but is not waited for: only a
+ * user can end that error.
  */
 function workerDreamPendingSql(owner: GateOwner): SQL<boolean> {
   const worker = alias(agents, "gate_worker");
@@ -390,6 +417,18 @@ function workerDreamPendingSql(owner: GateOwner): SQL<boolean> {
         or(isNotNull(worker.dreamingQueuedAt), isNotNull(worker.dreamingRequestedAt)),
       ),
     );
+  // The payload names the agent only on dream wakes, so the cast is safe, and it
+  // is a primary-key probe. OFFSET 0 keeps it out of the wake scan's join plan.
+  const awaitingUser = sql`(SELECT 1 FROM ${agents} gate_wake_agent
+    WHERE gate_wake_agent.id = (${taskEffects.payload}->'dreamWake'->>'agentId')::int
+      AND gate_wake_agent.pid IS NOT NULL
+      AND ${isErroredWithoutEnabledRetrySql(
+        "gate_wake_agent",
+        quotaAutoResumeForProjectSql(
+          sql`(SELECT wt.project_id FROM ${tasks} wt WHERE wt.id = gate_wake_agent.task_id)`,
+        ),
+      )}
+    OFFSET 0)`;
   const wake = qb
     .select({ id: taskEffects.id })
     .from(taskEffects)
@@ -401,6 +440,7 @@ function workerDreamPendingSql(owner: GateOwner): SQL<boolean> {
         inArray(taskEffects.state, [...DREAM_WAKE_ACTIVE_STATES]),
         sql`${taskEffects.target} IS DISTINCT FROM (${owner.coordinatorAgentId})::text`,
         sql`${taskEffects.payload}->'dreamWake'->>'mode' IS DISTINCT FROM 'fork_source'`,
+        sql`NOT EXISTS ${awaitingUser}`,
       ),
     );
   return sql<boolean>`(exists (${marked}) OR exists (${wake}))`;
@@ -605,7 +645,7 @@ async function loadLiveUnstoppedWorkerRows(
         eq(agents.taskId, taskId),
         ne(agents.id, coordinatorAgentId),
         eq(roles.isValidator, false),
-        or(notInArray(agents.state, ["unknown", "errored"]), eq(agents.stopReason, "idle_ttl")),
+        countedWorkerState(agents),
       ),
     );
   // Sequential: a transaction handle is pinned to one connection.
