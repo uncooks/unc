@@ -13,8 +13,8 @@ use serde_json::{json, Value};
 
 use super::mock::SimpleScreenParser;
 use super::{
-    Adapter, AdapterCapabilities, HttpProtocol, InterruptMethod, PromptPattern, ScreenParser,
-    SpawnMode, StopMethod,
+    Adapter, AdapterCapabilities, HttpProtocol, InterruptMethod, ScreenParser, SpawnMode,
+    StopMethod,
 };
 use crate::adapter::opencode_protocol::OpenCodeHttpProtocol;
 use crate::types::{
@@ -61,8 +61,6 @@ impl Adapter for OpenCodeAdapter {
 
     fn capabilities(&self) -> AdapterCapabilities {
         AdapterCapabilities {
-            supports_context_length: true,
-            supports_messages: true,
             supports_guardrails: true,
         }
     }
@@ -242,10 +240,6 @@ impl Adapter for OpenCodeAdapter {
     }
 
     // ----- PTY-shaped trait methods: stubs (unreachable in Http mode) -----
-
-    fn prompt_patterns(&self) -> Vec<PromptPattern> {
-        vec![]
-    }
 
     fn format_input(&self, text: &str) -> String {
         text.to_string()

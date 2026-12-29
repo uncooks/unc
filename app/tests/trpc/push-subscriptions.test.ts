@@ -9,7 +9,7 @@ import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { signUpAndCreateOrganization, scaffoldTask } from "../helpers/fixtures";
 import { must } from "../helpers/assert";
 import { eq, sql } from "drizzle-orm";
-import { dbNowMinus } from "@/server/db/sql-clock";
+import { dbNowPlus } from "@/server/db/sql-clock";
 import { raiseNotification } from "@/server/notifications/notifications";
 import { runNotificationPushSender } from "@/server/notifications/push-sender";
 
@@ -378,7 +378,7 @@ describe("pushSubscriptions tRPC router", () => {
           url: "/task",
         });
       });
-      await db.update(userNotifications).set({ pushDueAt: dbNowMinus(sql`interval '1 second'`) });
+      await db.update(userNotifications).set({ pushDueAt: dbNowPlus(sql`interval '-1 second'`) });
       await db.insert(userPushSubscriptions).values({
         id: "error-pref-sub",
         userId,

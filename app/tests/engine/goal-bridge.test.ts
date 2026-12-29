@@ -151,7 +151,7 @@ import {
   formatParentQuestionLine,
 } from "@/server/engine/messages";
 import { formatParentReplanningRequest } from "@/server/engine/messages/replanning";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { readLifecycleOwnerIds } from "@/server/engine/task-owner-state";
 import { seedPendingDecisionFinding, seedValidationRound } from "../helpers/validation-v2-schema";
 import { dispatchParentAnswerPropagation } from "@/server/engine/parent-answer-propagation";

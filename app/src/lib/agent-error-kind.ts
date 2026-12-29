@@ -30,16 +30,6 @@ export const AGENT_ERROR_KINDS = [
 export type AgentErrorKind = (typeof AGENT_ERROR_KINDS)[number];
 
 /**
- * Kinds the runtime raises from its own observation of the CLI, never from a
- * provider failure: `permission_prompt` is the turn-stall watchdog finding a
- * permission prompt no runtime dialog handler answers. No provider error
- * classifies to these, so scripted provider failures cannot produce them.
- */
-export const RUNTIME_RAISED_ERROR_KINDS = [
-  "permission_prompt",
-] as const satisfies readonly AgentErrorKind[];
-
-/**
  * Control-plane recovery fences stored in `agents.error_type`.
  * Display normalization includes these markers alongside provider kinds.
  * Their lifetime ends through their explicit recovery or reset path.

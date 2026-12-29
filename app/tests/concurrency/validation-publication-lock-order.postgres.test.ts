@@ -47,7 +47,7 @@ import {
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { seedValidationFinding, seedValidationRound } from "../helpers/validation-v2-schema";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { openRound, settleRoundIfTerminal } from "@/server/engine/validation-rounds";
 import { withRuntimeMcpMutationFence } from "@/server/mcp/mutation-authority";
 import {

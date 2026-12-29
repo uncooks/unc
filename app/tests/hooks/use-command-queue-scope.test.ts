@@ -3,7 +3,7 @@ import type { Context, EffectCallback, Provider, ReactElement } from "react";
 import type { CommandOutbox } from "@/lib/command-outbox";
 
 const hooks = vi.hoisted(() => ({
-  contexts: new Map<object, CommandOutbox | string>(),
+  contexts: new Map<object, CommandOutbox>(),
   enqueue: vi.fn<CommandOutbox["enqueue"]>(() => Promise.resolve({ ok: true, id: "command-1" })),
   effects: [] as EffectCallback[],
   forget: vi.fn(),
@@ -16,10 +16,10 @@ vi.mock("react", async (original) => ({
   useState: <T>(initial: T) => [
     initial,
     () => {
-      /* State changes are outside queue stamping. */
+      /* No render is needed to observe enqueue calls. */
     },
   ],
-  // Effects are collected; scope tests leave outbox startup to its own tests.
+  // Collect effects without starting the provider's outbox.
   useEffect: (effect: EffectCallback) => {
     hooks.effects.push(effect);
   },
@@ -47,22 +47,13 @@ import {
   COMMAND_LOCK_WAIT_NOTICE_MS,
   CommandLockWaitNotice,
   CommandOutboxProvider,
-  CommandQueueScope,
 } from "@/components/command-outbox-provider";
 import { commandOverlay } from "@/lib/command-overlay";
 import { entry } from "../helpers/client-commands";
 import { useSubmitCommand } from "@/hooks/use-submit-command";
 import { useTaskCommand } from "@/hooks/use-task-command";
 
-// Use the providers' real context identities without mounting their effects.
-function enterScope(queueKey: string) {
-  const provider = CommandQueueScope({ queueKey, children: null }) as ReactElement<
-    { value: string },
-    Provider<string | undefined>
-  >;
-  hooks.contexts.set(provider.type, provider.props.value);
-}
-
+// Use the provider’s real context identity without mounting its effects.
 beforeEach(() => {
   hooks.contexts.clear();
   hooks.effects.length = 0;
@@ -81,55 +72,40 @@ afterEach(() => {
   hooks.contexts.clear();
 });
 
-describe("command queue scope stamping", () => {
-  it.each([undefined, "manager:project-1", "manager:project-2"])(
-    "stamps both submission hooks with scope %s",
-    (queueKey) => {
-      if (queueKey) enterScope(queueKey);
-      void useSubmitCommand()({
-        kind: "answerUserQuestion",
+describe("command submission", () => {
+  it("submits both commands to their default task queue", () => {
+    void useSubmitCommand()({
+      kind: "answerUserQuestion",
+      projectId: "project-1",
+      taskId: "manager-task",
+      ownerRef: "question-1",
+      surface: "question",
+      label: "Answering",
+      input: {
         projectId: "project-1",
         taskId: "manager-task",
-        ownerRef: "question-1",
-        surface: "question",
-        label: "Answering",
-        input: {
-          projectId: "project-1",
-          taskId: "manager-task",
-          todoSeq: 1,
-          action: { kind: "answer_question", ownerKind: "todo", ownerId: "question-1" },
-          answers: ["yes"],
-          commandId: "command-1",
-        },
-      });
-      void useTaskCommand("project-1", "manager-task", "agent", "agent-1").enqueue(
-        "stopAgent",
-        { agentId: "agent-1" },
-        "Stopping",
-        "command-2",
-      );
-      expect(hooks.enqueue.mock.calls.map(([row]) => row.queueKey)).toEqual([queueKey, queueKey]);
-      expect(hooks.enqueue.mock.calls.map(([row]) => row.taskId)).toEqual([
-        "manager-task",
-        "manager-task",
-      ]);
-      expect(hooks.enqueue.mock.calls.map(([row]) => row.kind)).toEqual([
-        "answerUserQuestion",
-        "stopAgent",
-      ]);
-    },
-  );
-
-  it("keeps a submitted key when the nearest scope changes", () => {
-    enterScope("manager:project-1");
-    const first = useTaskCommand("project-1", "manager-task", "agent", "agent-1");
-    enterScope("manager:project-2");
-    const second = useTaskCommand("project-2", "other-manager", "agent", "agent-2");
-    void first.enqueue("stopAgent", { agentId: "agent-1" }, "Stopping", "command-1");
-    void second.enqueue("stopAgent", { agentId: "agent-2" }, "Stopping", "command-2");
-    expect(hooks.enqueue.mock.calls.map(([row]) => row.queueKey)).toEqual([
-      "manager:project-1",
-      "manager:project-2",
+        todoSeq: 1,
+        action: { kind: "answer_question", ownerKind: "todo", ownerId: "question-1" },
+        answers: ["yes"],
+        commandId: "command-1",
+      },
+    });
+    void useTaskCommand("project-1", "manager-task", "agent", "agent-1").enqueue(
+      "stopAgent",
+      { agentId: "agent-1" },
+      "Stopping",
+      "command-2",
+    );
+    for (const [command] of hooks.enqueue.mock.calls) {
+      expect(command).not.toHaveProperty("queueKey");
+    }
+    expect(hooks.enqueue.mock.calls.map(([row]) => row.taskId)).toEqual([
+      "manager-task",
+      "manager-task",
+    ]);
+    expect(hooks.enqueue.mock.calls.map(([row]) => row.kind)).toEqual([
+      "answerUserQuestion",
+      "stopAgent",
     ]);
   });
 });

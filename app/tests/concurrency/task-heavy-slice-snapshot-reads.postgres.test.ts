@@ -8,7 +8,7 @@ import { loadWinningAcceptedResultWitnesses } from "@/server/engine/results/exte
 import { acceptResultAttempt } from "@/server/engine/results/review";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { taskEntityAgentReadRowsSql } from "@/server/task-state/entity-agent-read";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { taskHeavySlicesRouter } from "@/server/trpc/routers/task-heavy-slices";
 import { must } from "../helpers/assert";

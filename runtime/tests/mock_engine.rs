@@ -70,15 +70,6 @@ async fn mock_spawn_state_transitions() {
     .ok();
 }
 
-#[test]
-fn mock_adapter_script_has_prompt() {
-    let m = MockAdapter;
-    assert!(m
-        .prompt_patterns()
-        .iter()
-        .any(|p| p.line_substring.contains("ready")));
-}
-
 /// A mock agent whose PTY or stdin closes must exit, not spin on a failing
 /// `read`: an orphaned spinner outlives its test and starves the CI runner.
 #[test]

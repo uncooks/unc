@@ -1,7 +1,5 @@
-import {
-  slackCardCompletion,
-  type SlackCardCompletionTarget,
-} from "@/lib/e2e-slack-card-completion";
+import { slackCardCompletion } from "../helpers/slack-card-completion";
+import { type SlackCardCompletionTarget } from "../helpers/slack-card-completion";
 import { readSlackResultCardCompletionEvidence } from "@/server/integrations/slack/e2e-result-card-assertions";
 import * as cardProjections from "@/server/integrations/slack/result-card-projections";
 import * as userSignals from "@/server/engine/user-signals";

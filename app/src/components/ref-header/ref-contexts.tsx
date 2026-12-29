@@ -50,10 +50,6 @@ export function resolveHeaderRef(
   return identity === undefined ? requested : identity;
 }
 
-export function useHeaderRef(identity: string | null | undefined): string | null {
-  return resolveHeaderRef(identity, useContext(RequestedRefContext));
-}
-
 /**
  * Cuts a subtree off from the drawer around it. A dialog opened from inside a
  * drawer body is a React child of that drawer, so without this its header

@@ -28,7 +28,7 @@ import {
   type TaskAttention,
   type TaskMode,
 } from "@/lib/task-state/sets";
-import type { TaskState, TaskStateDeliverableReviewOwnerKind } from "@/lib/task-state/state";
+import type { TaskState } from "@/lib/task-state/state";
 import type { TaskDeliveryCode } from "@/server/db/schema";
 
 /** The date-free subset needed by every phase/tone/badge presentation. */
@@ -656,65 +656,4 @@ export function taskStateCompactLabel(
   const headline = state.outcome === null ? state.phase : `${state.phase} · ${state.outcome}`;
   const badges = taskStateBadges(state, facts).map((badge) => badge.label);
   return [headline, ...badges].join(" · ");
-}
-
-// ---------------------------------------------------------------------------
-// Revision line
-// ---------------------------------------------------------------------------
-
-/**
- * How each kind of deliverable review owner is written in the revision line.
- *
- * A `code_validation` owner renders exactly like any other validation ref, so
- * the same row reads the same way wherever it appears. A PR artifact id already
- * carries its own noun (`pr-123`), so it is shown bare rather than as
- * "artifact #pr-123" — the same choice the input-effect arm makes with a ULID.
- *
- * `satisfies Record<TaskStateDeliverableReviewOwnerKind, …>` so a third owner
- * kind cannot land without deciding how the user sees it.
- */
-const DELIVERABLE_REVIEW_OWNER_REF = {
-  code_validation: (id: string) => `validation #${id}`,
-  pr_artifact: (id: string) => id,
-  result_attempt: (id: string) => `Result attempt #${id}`,
-} satisfies Record<TaskStateDeliverableReviewOwnerKind, (id: string) => string>;
-
-/**
- * The `revision N · <ref>` line shown beside the status bar.
- *
- * Exactly one exact-owner reference is shown — the most specific one — so the
- * user can see which row an action would act on without the line turning into a
- * list. Precedence: **deliverable review owner**, then validation, then
- * question, then input effect. A state with no exact refs renders `revision N`
- * alone.
- *
- * **The review owner comes first because the line must name the row an action
- * would act on.** A non-null `deliverableReviewOwner` is precisely the row
- * `accept_deliverable`/`reject_deliverable` are bound to, and it is the decision
- * the task is waiting on.
- *
- * **`currentPlanId` is not a ref at all**, though it used to be one, ranked just
- * under the review owner. It stays set long after planning ends and nothing
- * clears it, so on a closed task — where no review owner is left to outrank it —
- * every finished task advertised the plan it was built from: a 64-character id
- * naming a row no action can act on. Every other arm here is a LIVE owner that
- * goes away when its work does; the plan was the one that never did.
- *
- * It also renders the exact ARM: a `pr_artifact` owner never reads as a
- * validation, so the line cannot suggest the wrong half of a review the DTO
- * would refuse.
- */
-export function taskStateRevisionLine(state: TaskState): string {
-  const base = `revision ${String(state.revision)}`;
-  const reviewOwner = state.deliverableReviewOwner;
-  if (reviewOwner !== null) {
-    return `${base} · ${DELIVERABLE_REVIEW_OWNER_REF[reviewOwner.kind](reviewOwner.id)}`;
-  }
-  const validationId = state.activePlanValidationRoundId ?? state.activeResultValidationRoundId;
-  if (validationId !== null) return `${base} · validation #${validationId}`;
-  const questionId = state.pendingUserQuestionIds[0];
-  if (questionId !== undefined) return `${base} · question #${questionId}`;
-  const effectId = state.pendingRuntimeInputEffectIds[0];
-  if (effectId !== undefined) return `${base} · event ${effectId}`;
-  return base;
 }

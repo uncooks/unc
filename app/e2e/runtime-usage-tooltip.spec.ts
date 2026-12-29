@@ -5,7 +5,7 @@ import { createTrpcClient } from "./helpers/trpc-client";
 import { connectFakeRuntime } from "./helpers/fake-runtime";
 import { gotoResolved } from "./helpers/nav";
 import { captureBackgroundErrors } from "./helpers/background-errors";
-import { parseUserSignalJson } from "@/lib/user-event-wire";
+import { parseUserSignalJson } from "../tests/helpers/user-signals";
 import type { RuntimeUsageByAdapter } from "@/server/db/json-types";
 
 /** The tooltip's "Checked …" text for `iso`, formatted in the page's locale and zone. */

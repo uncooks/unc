@@ -51,8 +51,8 @@ import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import {
   runtimeSpawnAttemptFromEffect,
   runtimeWakeAttemptFromEffect,
-  FIRST_START_TRANSIENT_RETRY_LIMIT,
 } from "@/server/task-state/effects/runtime-spawn";
+import { FIRST_START_TRANSIENT_RETRY_LIMIT } from "@/server/task-state/effects/first-start-retry-policy";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";

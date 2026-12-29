@@ -17,7 +17,7 @@ import { prepareInboxAdmissionAccount } from "@/server/integrations/routing/admi
 import { prepareDirectoryRoutingMetadata } from "@/server/integrations/routing/metadata-authority";
 import { lockAccountNotDeleting } from "@/server/db/account-deletion-authority";
 import { composeTaskFieldForAgent } from "@/server/integrations/routing/agent-text";
-import { MemoryFileStorage } from "@/server/storage/testing";
+import { MemoryFileStorage } from "../helpers/memory-file-storage";
 import { setFileStorageForTests } from "@/server/storage";
 import * as runtimeCommands from "@/server/runtime/commands";
 import { checkedSpyOn } from "../helpers/runtime-command-mocks";

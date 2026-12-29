@@ -3,16 +3,14 @@ import { EditorState, TextSelection } from "@milkdown/kit/prose/state";
 import { type EditorView } from "@milkdown/kit/prose/view";
 import { SlashProvider } from "@milkdown/kit/plugin/slash";
 import { describe, expect, it, vi } from "vitest";
-import { extractMentionQuery, MentionBridge } from "@/components/mention-popover";
+import { mentionTextRange } from "@/lib/milkdown-mention";
+import { MentionBridge } from "@/components/mention-popover";
 import {
   buildMentionSections,
   buildAtMentionSections,
   buildReferenceSections,
   filterAgents,
-  filterFiles,
   filterRoles,
-  filterTasks,
-  filterWireframes,
   flattenMentionSections,
   type MentionDocument,
   MentionSectionList,
@@ -23,13 +21,6 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
 describe("mention-controller", () => {
-  /**
-   * Unit tests for extractMentionQuery from mention-popover.
-   *
-   * Tests the state-machine that extracts the query string from text after an @ mention.
-   * Pure function, no side effects, works in node environment.
-   */
-
   const schema = new Schema({
     nodes: {
       doc: { content: "paragraph+" },
@@ -102,54 +93,54 @@ describe("mention-controller", () => {
     });
   });
 
-  describe("extractMentionQuery", () => {
+  describe("mentionTextRange", () => {
     it("returns null for empty string", () => {
-      const result = extractMentionQuery("", 0);
+      const result = mentionTextRange("".slice(0, 0))?.query ?? null;
       expect(result).toBeNull();
     });
 
     it("returns null when no @ before pos", () => {
-      const result = extractMentionQuery("hello world", 11);
+      const result = mentionTextRange("hello world".slice(0, 11))?.query ?? null;
       expect(result).toBeNull();
     });
 
     it("returns empty string when cursor right after @", () => {
-      const result = extractMentionQuery("@", 1);
+      const result = mentionTextRange("@".slice(0, 1))?.query ?? null;
       expect(result).toBe("");
     });
 
     it("returns query after @ at end of string", () => {
-      const result = extractMentionQuery("@foo", 4);
+      const result = mentionTextRange("@foo".slice(0, 4))?.query ?? null;
       expect(result).toBe("foo");
     });
 
     it("returns query after @ in middle of string", () => {
-      const result = extractMentionQuery("hello @foo", 10);
+      const result = mentionTextRange("hello @foo".slice(0, 10))?.query ?? null;
       expect(result).toBe("foo");
     });
 
     it("returns null when there is space after @", () => {
-      const result = extractMentionQuery("@ foo", 5);
+      const result = mentionTextRange("@ foo".slice(0, 5))?.query ?? null;
       expect(result).toBeNull();
     });
 
     it("uses last @ before pos when multiple @ present", () => {
-      const result = extractMentionQuery("@foo bar @ba", 12);
+      const result = mentionTextRange("@foo bar @ba".slice(0, 12))?.query ?? null;
       expect(result).toBe("ba");
     });
 
     it("returns partial query when cursor is mid-query", () => {
-      const result = extractMentionQuery("@foo", 2);
+      const result = mentionTextRange("@foo".slice(0, 2))?.query ?? null;
       expect(result).toBe("f");
     });
 
     it("returns query when @ is in middle of text with text after", () => {
-      const result = extractMentionQuery("text @foo text", 9);
+      const result = mentionTextRange("text @foo text".slice(0, 9))?.query ?? null;
       expect(result).toBe("foo");
     });
 
     it("returns null when cursor is before @", () => {
-      const result = extractMentionQuery("text @foo text", 4);
+      const result = mentionTextRange("text @foo text".slice(0, 4))?.query ?? null;
       expect(result).toBeNull();
     });
   });
@@ -178,7 +169,6 @@ describe("mention-popover", () => {
   const FILES = [
     { path: "src/index.ts", type: "blob" },
     { path: "src/utils.ts", type: "blob" },
-    { path: "src/components", type: "tree" },
     { path: "tests/setup.ts", type: "blob" },
     { path: "README.md", type: "blob" },
   ];
@@ -253,53 +243,59 @@ describe("mention-popover", () => {
     });
   });
 
-  describe("filterFiles", () => {
-    it("waits for a query", () => {
-      expect(filterFiles(FILES, "")).toHaveLength(0);
+  describe("reference picker files", () => {
+    const fileUrls = (
+      query: string,
+      options: { category?: "files"; files?: typeof FILES; hasRepo?: boolean } = {},
+    ) =>
+      flattenMentionSections(
+        buildReferenceSections({
+          query,
+          category: options.category,
+          files: options.files ?? FILES,
+          hasRepo: options.hasRepo ?? true,
+          hasUploads: false,
+          now: new Date("2026-10-08T12:00:00Z"),
+        }),
+      )
+        .filter((row) => row.icon === "file" && !row.category)
+        .map((row) => row.url);
+
+    it("lists file matches only with a repository and enough text for the current picker mode", () => {
+      expect(fileUrls("")).toEqual([]);
+      expect(fileUrls("s")).toEqual([]);
+      expect(fileUrls("s", { category: "files" })).toEqual(["file://tests/setup.ts"]);
+      expect(fileUrls("src", { hasRepo: false })).toEqual([]);
     });
 
-    it("returns only blob entries", () => {
-      const result = filterFiles(FILES, "s");
-      expect(result.every((f) => f.type === "blob")).toBe(true);
-      expect(result.find((f) => f.path === "src/components")).toBeUndefined();
+    it("matches the directory path as well as the filename", () => {
+      expect(fileUrls("src")).toEqual(["file://src/index.ts", "file://src/utils.ts"]);
     });
 
-    it("filters blobs by path substring", () => {
-      const result = filterFiles(FILES, "src");
-      expect(result.map((f) => f.path)).toEqual(["src/index.ts", "src/utils.ts"]);
+    it("ranks a basename prefix above a directory match", () => {
+      expect(
+        fileUrls("setup", {
+          files: [
+            { path: "setup/index.ts", type: "blob" },
+            { path: "tests/setup.ts", type: "blob" },
+          ],
+        }),
+      ).toEqual(["file://tests/setup.ts", "file://setup/index.ts"]);
     });
 
-    it("ranks a basename match above a directory match", () => {
-      const result = filterFiles(
-        [
-          { path: "setup/index.ts", type: "blob" },
-          { path: "tests/setup.ts", type: "blob" },
-        ],
-        "setup",
-      );
-      expect(result.map((f) => f.path)).toEqual(["tests/setup.ts", "setup/index.ts"]);
-    });
-
-    it("caps results at 10", () => {
-      const manyFiles = Array.from({ length: 40 }, (_, i) => ({
+    it("caps file results in the flat and category pickers", () => {
+      const files = Array.from({ length: 40 }, (_, i) => ({
         path: `src/file${String(i)}.ts`,
         type: "blob",
       }));
-      expect(filterFiles(manyFiles, "file")).toHaveLength(10);
+      expect(fileUrls("file", { files })).toHaveLength(8);
+      expect(fileUrls("file", { files, category: "files" })).toHaveLength(20);
     });
 
-    it("returns empty array when no blobs match the query", () => {
-      expect(filterFiles(FILES, "nonexistent")).toHaveLength(0);
-    });
-
-    it("matches fuzzy: sr matches src/index.ts (s...r in order)", () => {
-      const result = filterFiles(FILES, "sr");
-      expect(result.map((f) => f.path)).toContain("src/index.ts");
-    });
-
-    it("does NOT match xz against any file path (no x then z in order)", () => {
-      const result = filterFiles(FILES, "xz");
-      expect(result).toHaveLength(0);
+    it("finds in-order matches but excludes nonmatching paths", () => {
+      expect(fileUrls("sr")).toContain("file://src/index.ts");
+      expect(fileUrls("xz")).toEqual([]);
+      expect(fileUrls("nonexistent")).toEqual([]);
     });
   });
 
@@ -356,8 +352,8 @@ describe("mention-popover", () => {
 
 describe("mention-sources", () => {
   /**
-   * The task, wireframe and document sources of the `@` popover, client side:
-   * ranking and caps (`filterTasks`, `filterWireframes`), section order in
+   * The task, wireframe and document sources of the `#` popover, client side:
+   * ranking and caps in `buildReferenceSections`, section order in
    * `buildMentionSections`, and what a document row draws when the surface has
    * no `onDocumentSelect` to attach it.
    *
@@ -384,68 +380,76 @@ describe("mention-sources", () => {
     };
   }
 
-  const numbers = (rows: readonly MentionTask[]) => rows.map((row) => row.number);
+  function referenceRows(input: {
+    query: string;
+    tasks?: MentionTask[];
+    wireframes?: MentionWireframe[];
+    category?: "tasks" | "wireframes";
+  }) {
+    return flattenMentionSections(
+      buildReferenceSections({
+        ...input,
+        now: NOW,
+        hasRepo: false,
+        hasUploads: false,
+      }),
+    );
+  }
 
-  describe("filterTasks", () => {
-    // Server order: the newest title match first, the exact number last. Only the
-    // client ranking can put #12 on top here.
-    const page = [task(40, "Mentions 12 in its title"), task(7, "12 monkeys"), task(12, "Plain")];
+  describe("reference picker tasks", () => {
+    const tasks = [
+      task(40, "It mentions12 in its title"),
+      task(7, "12 monkeys"),
+      task(12, "Plain"),
+    ];
 
-    it("ranks the exact number first for #12 and for 12", () => {
-      expect(numbers(filterTasks(page, "#12"))[0]).toBe(12);
-      expect(numbers(filterTasks(page, "12"))[0]).toBe(12);
-    });
-
-    it("ranks a title prefix above a title substring after the number match", () => {
-      expect(numbers(filterTasks(page, "12"))).toEqual([12, 7, 40]);
-    });
-
-    it("matches titles case-insensitively and drops rows that match nothing", () => {
-      const rows = [task(1, "Ship the importer"), task(2, "Fix login"), task(3, "SHIP docs")];
-      expect(numbers(filterTasks(rows, "ship"))).toEqual([1, 3]);
-      expect(filterTasks(rows, "zzz")).toEqual([]);
-    });
-
-    it("keeps the server order for a bare @ and caps it at 5", () => {
-      const rows = Array.from({ length: 20 }, (_, i) => task(20 - i, `Task ${String(i)}`));
-      expect(numbers(filterTasks(rows, ""))).toEqual([20, 19, 18, 17, 16]);
-    });
-
-    it("caps a query at 10", () => {
-      const rows = Array.from({ length: 20 }, (_, i) => task(i + 100, `Deploy ${String(i)}`));
-      expect(filterTasks(rows, "deploy")).toHaveLength(10);
-    });
-
-    it("does not let a bare # outrank a title match on anything but order", () => {
-      // Every number key starts with `#`, so `#` alone ties every row: the
-      // server order survives.
-      const rows = [task(3, "c"), task(1, "a"), task(2, "b")];
-      expect(numbers(filterTasks(rows, "#"))).toEqual([3, 1, 2]);
-    });
-  });
-
-  describe("filterWireframes", () => {
-    it("ranks a title prefix above a substring above an in-order match", () => {
-      const rows = [
-        wireframe(1, "Login a checkout"),
-        wireframe(2, "Check the output"),
-        wireframe(3, "Checkout flow"),
-      ];
-      expect(filterWireframes(rows, "checkout").map((row) => row.title)).toEqual([
-        "Checkout flow",
-        "Login a checkout",
-        "Check the output",
+    it("ranks the exact task number above title matches", () => {
+      expect(referenceRows({ tasks, query: "#12" }).map((row) => row.url)).toEqual([
+        "unc://p/task/12",
+      ]);
+      expect(referenceRows({ tasks, query: "12" }).map((row) => row.url)).toEqual([
+        "unc://p/task/12",
+        "unc://p/task/7",
+        "unc://p/task/40",
       ]);
     });
 
-    it("caps a bare @ at 5 and a query at 10", () => {
-      const rows = Array.from({ length: 20 }, (_, i) => wireframe(i + 1, `Screen ${String(i)}`));
-      expect(filterWireframes(rows, "")).toHaveLength(5);
-      expect(filterWireframes(rows, "screen")).toHaveLength(10);
+    it("matches titles case-insensitively and drops rows that match nothing", () => {
+      const tasks = [task(1, "Ship the importer"), task(2, "Fix login"), task(3, "SHIP docs")];
+      expect(referenceRows({ tasks, query: "ship" }).map((row) => row.url)).toEqual([
+        "unc://p/task/3",
+        "unc://p/task/1",
+      ]);
+      expect(referenceRows({ tasks, query: "zzz" })).toEqual([]);
+    });
+
+    it("offers a category and three recent tasks on a bare #", () => {
+      const tasks = Array.from({ length: 20 }, (_, i) => task(20 - i, `Task ${String(i)}`));
+      const rows = referenceRows({ tasks, query: "" });
+      expect(rows.find((row) => row.category === "tasks")?.label).toBe("Tasks");
+      expect(rows.filter((row) => row.url).map((row) => row.url)).toEqual([
+        "unc://p/task/20",
+        "unc://p/task/19",
+        "unc://p/task/18",
+      ]);
+    });
+  });
+
+  describe("reference picker wireframes", () => {
+    it("ranks a title prefix above a word match and excludes a fuzzy-only match", () => {
+      const wireframes = [
+        wireframe(1, "ChEck the OUt"),
+        wireframe(2, "Login a checkout"),
+        wireframe(3, "Checkout flow"),
+      ];
+      expect(referenceRows({ wireframes, query: "checkout" }).map((row) => row.label)).toEqual([
+        "Checkout flow",
+        "Login a checkout",
+      ]);
     });
 
     it("returns nothing when no title matches", () => {
-      expect(filterWireframes([wireframe(1, "Login")], "xq")).toEqual([]);
+      expect(referenceRows({ wireframes: [wireframe(1, "Login")], query: "xq" })).toEqual([]);
     });
   });
 
@@ -493,24 +497,19 @@ describe("mention-sources", () => {
       expect(sections.map((section) => section.id)).not.toContain("wireframes");
     });
 
-    it("caps each new section through its filter: 5 for a bare @, 10 for a query", () => {
-      const manyTasks = Array.from({ length: 20 }, (_, i) => task(i + 1, `Alpha ${String(i)}`));
-      const manyWireframes = Array.from({ length: 20 }, (_, i) =>
+    it("caps the flat results and expands each selected category", () => {
+      const tasks = Array.from({ length: 25 }, (_, i) => task(i + 1, `Alpha ${String(i)}`));
+      const wireframes = Array.from({ length: 25 }, (_, i) =>
         wireframe(i + 1, `Alpha ${String(i)}`),
       );
-      for (const [query, cap] of [
-        ["", 5],
-        ["alpha", 10],
+      expect(referenceRows({ tasks, wireframes, query: "alpha" })).toHaveLength(8);
+      for (const [category, icon] of [
+        ["tasks", "task"],
+        ["wireframes", "wireframe"],
       ] as const) {
-        const sections = buildMentionSections({
-          tasks: filterTasks(manyTasks, query),
-          wireframes: filterWireframes(manyWireframes, query),
-          now: NOW,
-        });
-        expect(sections.map((section) => [section.id, section.rows.length])).toEqual([
-          ["tasks", cap],
-          ["wireframes", cap],
-        ]);
+        const rows = referenceRows({ tasks, wireframes, category, query: "alpha" });
+        expect(rows).toHaveLength(20);
+        expect(rows.every((row) => row.icon === icon)).toBe(true);
       }
     });
 

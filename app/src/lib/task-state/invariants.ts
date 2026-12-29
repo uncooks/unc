@@ -44,98 +44,6 @@ export const taskStateViolationCodeEnum = [
 ] as const;
 export type TaskStateViolationCode = (typeof taskStateViolationCodeEnum)[number];
 
-export interface TaskStateInvariantRule {
-  tier: "structural";
-  summary: string;
-}
-
-export const TASK_STATE_INVARIANT_RULES = {
-  outcome_requires_closed: {
-    tier: "structural",
-    summary: "Only a closed task carries an outcome or closure.",
-  },
-  closed_requires_outcome: {
-    tier: "structural",
-    summary: "A closed task carries an outcome.",
-  },
-  closed_requires_cause_matching_outcome: {
-    tier: "structural",
-    summary: "A closed task carries a closure whose outcome and cause agree.",
-  },
-  plan_gate_only_in_plan: {
-    tier: "structural",
-    summary: "Only the plan phase carries a plan gate.",
-  },
-  plan_requires_plan_gate: {
-    tier: "structural",
-    summary: "The plan phase carries a non-none plan gate.",
-  },
-  assess_mode_only_in_assess: {
-    tier: "structural",
-    summary: "Only the assess phase carries an assess mode.",
-  },
-  assess_requires_mode: {
-    tier: "structural",
-    summary: "The assess phase carries a non-none assess mode.",
-  },
-  setup_forbids_gates: {
-    tier: "structural",
-    summary: "The setup phase carries neither local gate.",
-  },
-  execute_forbids_gates: {
-    tier: "structural",
-    summary: "The execute phase carries neither local gate.",
-  },
-  closed_forbids_gates: {
-    tier: "structural",
-    summary: "The closed phase carries neither local gate.",
-  },
-  finished_at_requires_closed: {
-    tier: "structural",
-    summary: "Only a closed task carries finishedAt.",
-  },
-  closed_requires_finished_at: {
-    tier: "structural",
-    summary: "A closed task carries finishedAt.",
-  },
-  unknown_closure_cause_forbidden: {
-    tier: "structural",
-    summary: "A durable projection never uses an unknown closure cause.",
-  },
-  cycle_must_be_positive: {
-    tier: "structural",
-    summary: "Cycle is a positive integer.",
-  },
-  revision_must_be_positive: {
-    tier: "structural",
-    summary: "Revision is a positive integer.",
-  },
-  closed_forbids_live_activity: {
-    tier: "structural",
-    summary: "A closed entity has no live activity.",
-  },
-  approved_release_requires_plan_ref: {
-    tier: "structural",
-    summary: "An approved release names its current plan.",
-  },
-  attention_ref_missing: {
-    tier: "structural",
-    summary: "Question and recovery attention carry their live references.",
-  },
-  activity_ref_missing: {
-    tier: "structural",
-    summary: "Validation activity carries its live validation reference.",
-  },
-  array_not_canonical: {
-    tier: "structural",
-    summary: "Set axes are deduplicated and use canonical order.",
-  },
-  id_list_not_canonical: {
-    tier: "structural",
-    summary: "Reference id lists are deduplicated and sorted.",
-  },
-} satisfies Record<TaskStateViolationCode, TaskStateInvariantRule>;
-
 export interface TaskStateViolation {
   code: TaskStateViolationCode;
   tier: "structural";
@@ -290,15 +198,6 @@ export function checkTaskStateEntityInvariants(
   return out;
 }
 
-export function checkTaskStateInvariants(
-  state: TaskStateEntityInvariantInput,
-): TaskStateViolation[] {
-  return [
-    ...checkTaskStateStructuralInvariants(state),
-    ...checkTaskStateEntityInvariants(state),
-  ].sort((left, right) => left.code.localeCompare(right.code));
-}
-
 function addIssues(violations: readonly TaskStateViolation[], ctx: z.RefinementCtx): void {
   for (const item of violations) {
     ctx.addIssue({ code: "custom", message: `${item.code}: ${item.message}` });
@@ -317,16 +216,4 @@ export function taskStateEntityMustBeValid(
   ctx: z.RefinementCtx,
 ): void {
   addIssues(checkTaskStateEntityInvariants(state), ctx);
-}
-
-export class TaskStateInvariantError extends Error {
-  constructor(readonly violations: readonly TaskStateViolation[]) {
-    super(violations.map((item) => item.code).join(", "));
-    this.name = "TaskStateInvariantError";
-  }
-}
-
-export function assertTaskStateValid(state: TaskStateEntityInvariantInput): void {
-  const violations = checkTaskStateInvariants(state);
-  if (violations.length > 0) throw new TaskStateInvariantError(violations);
 }

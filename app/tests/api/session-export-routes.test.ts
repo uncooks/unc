@@ -19,7 +19,7 @@ import {
   reserveExportBlob,
 } from "@/server/engine/session-export-store";
 import { maintainSessionExports } from "@/server/engine/session-export-maintenance";
-import { MemoryFileStorage } from "@/server/storage/testing";
+import { MemoryFileStorage } from "../helpers/memory-file-storage";
 import { setFileStorageForTests } from "@/server/storage";
 import {
   createSessionExportWaiter,

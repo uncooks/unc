@@ -1,5 +1,9 @@
 import { CommandRecoveringError } from "@/server/task-state/command-refused-error";
 import { registerTaskCardDelete } from "@/server/task-state/card-cursor";
+import {
+  registerTaskCardUpsert as registerUpsertIntent,
+  type CursorRef,
+} from "@/server/task-state/card-cursor-intents";
 import { withDbRetry } from "@/server/db/retry";
 import { TaskTerminalLeaseBusyError } from "@/server/task-state/terminal-lease";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -15,7 +19,7 @@ import {
 import { flushBackgroundWork } from "@/server/engine/background";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { actionCredentials } from "../helpers/action-envelope";
 import { attachedDocumentIds, citableDocument } from "../helpers/document-grant-fixtures";
 import {
@@ -58,7 +62,7 @@ import {
   browserCommandMetadata,
   browserCommandContext,
   recordBrowserCommandAdmission,
-  recordBrowserCommandVersion,
+  recordBrowserCommandCursor,
   sealBrowserCommandVersion,
 } from "@/server/task-state/browser-command-context";
 import { demandTaskCardUpsert, recordTaskCardUpsert } from "@/server/task-state/card-publication";
@@ -510,26 +514,48 @@ describe("browser command domain outcomes", () => {
   });
 
   it("discards rolled-back retry versions and keeps a sealed audit version", async () => {
-    const metadata = { actorId: "actor", requestHash: "a".repeat(64) };
+    const { db, fixture, input, command } = await setup();
     await browserCommandContext.run(
-      { ...metadata, commandId: "command", taskId: "task", committedVersion: null },
+      { ...command, commandId: input.commandId, taskId: fixture.taskId, committedVersion: null },
       async () => {
-        let attempt = 0;
+        const refs: CursorRef[] = [];
         await withDbRetry(
-          () => {
-            attempt += 1;
-            recordBrowserCommandAdmission(metadata);
-            recordBrowserCommandVersion("task", 10 + attempt);
-            if (attempt === 1)
-              return Promise.reject(Object.assign(new Error("serialization"), { code: "40001" }));
-            return Promise.resolve();
-          },
+          () =>
+            db.transaction(async (tx) => {
+              await tx
+                .select({ id: tasks.id })
+                .from(tasks)
+                .where(eq(tasks.id, fixture.taskId))
+                .for("no key update");
+              const ref = registerUpsertIntent(tx, input);
+              refs.push(ref);
+              recordBrowserCommandCursor(tx, fixture.taskId, ref);
+              recordBrowserCommandAdmission(command);
+              if (refs.length === 1)
+                throw Object.assign(new Error("serialization"), { code: "40001" });
+              expect(browserCommandContext.getStore()?.committedVersionRef).toBe(ref);
+            }),
           { sleep: () => Promise.resolve(), random: () => 0 },
         );
-        expect(browserCommandContext.getStore()?.committedVersion).toBe(12);
+        expect(refs[0]?.state).toBe("discarded");
+        const version = refs[1]?.value;
+        expect(typeof version).toBe("number");
+        expect(browserCommandContext.getStore()?.committedVersion).toBe(version);
+
         sealBrowserCommandVersion();
-        recordBrowserCommandVersion("task", 15);
-        expect(browserCommandContext.getStore()?.committedVersion).toBe(12);
+        const later = await db.transaction(async (tx) => {
+          await tx
+            .select({ id: tasks.id })
+            .from(tasks)
+            .where(eq(tasks.id, fixture.taskId))
+            .for("no key update");
+          const ref = registerUpsertIntent(tx, input);
+          recordBrowserCommandCursor(tx, fixture.taskId, ref);
+          return ref;
+        });
+        expect(later.value).toBeGreaterThan(version ?? 0);
+        expect(browserCommandContext.getStore()?.lastVersion).toBe(later.value);
+        expect(browserCommandContext.getStore()?.committedVersion).toBe(version);
       },
     );
   });

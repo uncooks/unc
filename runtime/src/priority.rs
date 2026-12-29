@@ -544,11 +544,13 @@ fn workload_pids_with_index(table: &Table, children: &Children, roots: &[Root]) 
 }
 
 /// The calling thread's nice value.
+#[cfg(test)]
 pub fn current_nice() -> i32 {
     get_nice(0)
 }
 
 /// Nice of `pid`'s main thread, from `/proc/<pid>/stat`.
+#[cfg(test)]
 pub fn nice_of(pid: u32) -> Option<i32> {
     read_stat(pid).ok().map(|stat| stat.nice)
 }

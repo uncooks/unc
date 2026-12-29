@@ -1,45 +1,10 @@
 import { OwnerContext } from "./owner-context";
-import {
-  collectNotificationPublicationKeys,
-  resolveNotificationSubjects,
-} from "@/server/notifications/notifications";
 import { and, eq, or, sql } from "drizzle-orm";
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
-import { events, pendingAgentInputs, pendingAgentInputKindEnum, plans } from "@/server/db/schema";
+import { events, pendingAgentInputs, pendingAgentInputKindEnum } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
 
 import { ExactPlanApprovalOwnerConflictError } from "@/server/engine/validation-rounds";
-
-/** Approve only the exact pending Plan row locked by the approval transaction. */
-export async function approveExactPlanOwner(
-  tx: Tx,
-  input: {
-    taskId: string;
-    planId: string;
-    expectedUpdatedAt: Date;
-    updatedAt: Date;
-  },
-): Promise<void> {
-  const updated = await tx
-    .update(plans)
-    .set({ approvalStatus: "approved", updatedAt: input.updatedAt })
-    .where(
-      and(
-        eq(plans.id, input.planId),
-        eq(plans.taskId, input.taskId),
-        eq(plans.approvalStatus, "pending"),
-        eq(plans.updatedAt, input.expectedUpdatedAt),
-      ),
-    )
-    .returning({ id: plans.id });
-  if (updated.length !== 1) {
-    throw new ExactPlanApprovalOwnerConflictError("plan", input.planId, input.taskId);
-  }
-  collectNotificationPublicationKeys(
-    tx,
-    await resolveNotificationSubjects(tx, [`plan:${input.planId}`]),
-  );
-}
 
 /** Create the coordinator verdict input inside the execution-release transaction. */
 export async function createExactPlanApprovalInput(

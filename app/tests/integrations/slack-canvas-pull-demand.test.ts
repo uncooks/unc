@@ -33,10 +33,7 @@ import {
   slackCanvasBindingState,
 } from "@/server/db/schema";
 import { mcpCreateDocument } from "@/server/engine/documents";
-import {
-  attachDirectHumanDocumentRefsInTransaction,
-  prepareNormalDirectHumanDocumentRefsInTransaction,
-} from "@/server/engine/document-ref-ingress";
+import { attachDirectHumanDocumentRefsInTransaction } from "@/server/engine/document-ref-ingress";
 import { EmittedSystemInputs } from "@/server/engine/pending-input-insert";
 import { loadSlackBindingContext } from "@/server/integrations/slack/access";
 import { armCanvasImportsInTransaction } from "@/server/integrations/slack/canvas-import";
@@ -488,11 +485,9 @@ describe("requestCanvasPulls", () => {
         userId: f.s.userId,
         taskId: f.s.taskId,
         unresolvable: "throw",
-      } satisfies Parameters<typeof prepareNormalDirectHumanDocumentRefsInTransaction>[1];
-      const prepared = await prepareNormalDirectHumanDocumentRefsInTransaction(tx, refsInput);
+      } satisfies Omit<Parameters<typeof attachDirectHumanDocumentRefsInTransaction>[1], "emitted">;
       await attachDirectHumanDocumentRefsInTransaction(tx, {
         ...refsInput,
-        prepared,
         emitted: new EmittedSystemInputs(),
       });
     });

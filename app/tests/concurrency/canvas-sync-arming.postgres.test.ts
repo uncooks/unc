@@ -31,10 +31,7 @@ import {
   grantDocumentAttachmentAsHuman,
   revokeDocumentAttachmentAsHuman,
 } from "@/server/engine/document-attachments";
-import {
-  attachDirectHumanDocumentRefsInTransaction,
-  prepareNormalDirectHumanDocumentRefsInTransaction,
-} from "@/server/engine/document-ref-ingress";
+import { attachDirectHumanDocumentRefsInTransaction } from "@/server/engine/document-ref-ingress";
 import {
   createDocumentAsHuman,
   deleteDocumentAsHuman,
@@ -695,8 +692,7 @@ describePostgres("Canvas sync request arming races", () => {
             emitted: new EmittedSystemInputs(),
             documentMention: { provider: "slack" as const, originalDocumentIds: [document.id] },
           };
-          const prepared = await prepareNormalDirectHumanDocumentRefsInTransaction(tx, input);
-          return attachDirectHumanDocumentRefsInTransaction(tx, { ...input, prepared });
+          return attachDirectHumanDocumentRefsInTransaction(tx, input);
         });
       const revoke = (db: AppDb) =>
         revokeDocumentAttachmentAsHuman(db, actor, {

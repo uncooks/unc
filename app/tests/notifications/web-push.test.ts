@@ -19,7 +19,7 @@ import {
   userPushSubscriptions,
   users,
 } from "@/server/db/schema";
-import { dbNowMinus } from "@/server/db/sql-clock";
+import { dbNowPlus } from "@/server/db/sql-clock";
 import { ackTaskNotifications, raiseNotification } from "@/server/notifications/notifications";
 import {
   claimDueNotificationPushes,
@@ -94,7 +94,7 @@ async function raise(db: TestDb, f: TaskFixture, title = "Progress") {
 async function due(db: TestDb, id: string) {
   await db
     .update(userNotifications)
-    .set({ pushDueAt: dbNowMinus(sql`interval '1 second'`) })
+    .set({ pushDueAt: dbNowPlus(sql`interval '-1 second'`) })
     .where(eq(userNotifications.id, id));
 }
 async function subscribe(
@@ -332,7 +332,7 @@ describe("notification push queue", () => {
         .set({
           pushAttempts: 5,
           pushClaimToken: "expired",
-          pushClaimedUntil: dbNowMinus(sql`interval '1 second'`),
+          pushClaimedUntil: dbNowPlus(sql`interval '-1 second'`),
         })
         .where(eq(userNotifications.id, n.id));
       expect(await claimDueNotificationPushes(db)).toEqual([]);
@@ -405,7 +405,7 @@ describe("notification push queue", () => {
       expect(await claimDueNotificationPushes(db)).toEqual([]);
       await db
         .update(userNotifications)
-        .set({ pushClaimedUntil: dbNowMinus(sql`interval '1 second'`) })
+        .set({ pushClaimedUntil: dbNowPlus(sql`interval '-1 second'`) })
         .where(eq(userNotifications.id, n.id));
       expect(await claimDueNotificationPushes(db)).toEqual([]);
       const recovered = await row(db, n.id);

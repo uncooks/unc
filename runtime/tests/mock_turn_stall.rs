@@ -166,14 +166,6 @@ impl ScreenParser for BackgroundAwareParser {
         Vec::new()
     }
 
-    fn clean_content_lines(&self, content: &str) -> Vec<String> {
-        content
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect()
-    }
-
     fn detect_background_tasks(&self, screen: &str) -> bool {
         self.0.detect_background_tasks(screen)
     }
@@ -216,9 +208,6 @@ impl Adapter for BackgroundAdapter {
         session_id: Option<&str>,
     ) -> (String, Vec<String>) {
         self.0.build_command(config, scratch_dir, session_id)
-    }
-    fn prompt_patterns(&self) -> Vec<unc_runtime::adapter::PromptPattern> {
-        self.0.prompt_patterns()
     }
     fn format_input(&self, text: &str) -> String {
         self.0.format_input(text)

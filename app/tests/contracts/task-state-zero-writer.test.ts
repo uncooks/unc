@@ -10,12 +10,9 @@ async function source(relativePath: string): Promise<string> {
 
 describe("final task-state authority contract", () => {
   it("removes every Wave 5 compatibility seam", async () => {
-    const index = await source("src/server/task-state/seams/index.ts");
     const ownerMutations = await source("src/server/task-state/owner-mutations.ts");
     const planCycle = await source("src/server/task-state/plan-cycle.ts");
 
-    expect(index).not.toContain("LEGACY_TASK_STATUS_COMPATIBILITY_INVENTORY");
-    expect(index).not.toContain("DEFERRED_CLOSED_STATE_REOPEN_BYPASSES");
     expect(ownerMutations).not.toContain("taskStatusEnum");
     const taskChangesSchema = ownerMutations.slice(
       ownerMutations.indexOf("const taskChangesSchema"),

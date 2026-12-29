@@ -12,7 +12,8 @@ import {
   findRefTokens,
   refInputRuleTransaction,
 } from "@/lib/milkdown-ref-input";
-import { REF_PILL, refPillPlugins } from "@/lib/milkdown-ref-pill";
+import { refPillPlugins } from "@/lib/milkdown-ref-pill";
+import { REF_PILL } from "@/lib/ref-pill-node";
 import { headlessMilkdown, type HeadlessMilkdown } from "../helpers/milkdown-headless";
 
 describe("milkdown-code-block", () => {

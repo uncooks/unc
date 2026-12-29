@@ -5,7 +5,7 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 
 import { plans, taskStates } from "@/server/db/schema";
 import { recordPlanRejection } from "@/server/engine/plan";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { nextTaskPlanRevisionTx } from "@/server/engine/plan-serial";
 import { scaffoldTask } from "../helpers/fixtures";
 import {

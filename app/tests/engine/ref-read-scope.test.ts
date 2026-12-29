@@ -1,13 +1,11 @@
 import { eq } from "drizzle-orm";
 import { lockNormalWorkAccounts, lockNormalWorkProjects } from "@/server/db/normal-work-authority";
-import type { Tx } from "@/server/task-state/tx";
 import { extractDirectHumanTaskRefs, extractAgentTaskRefs } from "@/lib/document-ref-ingress";
 import {
   applyTaskRefAttachmentsInTransaction,
   discoverTaskRefAttachmentsInTransaction,
   lockTaskRefAttachmentAuthorityInTransaction,
   lockTaskRefAttachmentOwnersInTransaction,
-  promoteTaskRefAttachmentOwnersInTransaction,
   prelockTaskRefAttachmentsInTransaction,
   validateTaskRefAttachmentsInTransaction,
 } from "@/server/engine/task-ref-attachments";
@@ -406,7 +404,7 @@ describe("accepted task-ref attachments", () => {
     },
   );
 
-  it("promotes a resource-free physical owner prefix only after successful savepoint release", async () => {
+  it("does not inherit a rolled-back owner prefix when reconciling resource-free attachments", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const host = await scaffoldTask(db, { withWorker: false });
@@ -422,28 +420,17 @@ describe("accepted task-ref attachments", () => {
         await lockNormalWorkAccounts(tx, { accountIds: [host.accountId] });
         await lockTaskRefAttachmentAuthorityInTransaction(tx, proof);
         await lockNormalWorkProjects(tx, proof.projectIds);
-        const abandoned: Tx[] = [];
         await expect(
           tx.transaction(async (sp) => {
-            abandoned.push(sp);
             await lockTaskRefAttachmentOwnersInTransaction(sp, proof);
             throw new Error("validator set grew");
           }),
         ).rejects.toThrow("validator set grew");
-        const [rolledBack] = abandoned;
-        if (!rolledBack) throw new Error("Missing rolled-back savepoint");
-        expect(() => {
-          promoteTaskRefAttachmentOwnersInTransaction(tx, rolledBack, proof);
-        }).toThrow("requires a released savepoint");
         await expect(
           validateTaskRefAttachmentsInTransaction(tx, proof, host.taskId),
         ).rejects.toThrow("owner batch is required");
 
-        const released = await tx.transaction(async (sp) => {
-          await lockTaskRefAttachmentOwnersInTransaction(sp, proof);
-          return sp;
-        });
-        promoteTaskRefAttachmentOwnersInTransaction(tx, released, proof);
+        await lockTaskRefAttachmentOwnersInTransaction(tx, proof);
         const admission = await validateTaskRefAttachmentsInTransaction(tx, proof, host.taskId);
         await applyTaskRefAttachmentsInTransaction(tx, admission);
       });

@@ -55,13 +55,13 @@ fn bounded_fetch_https_stall_unwinds_on_socket_deadline() {
     forge.set_faults([Fault::Hold]);
     let _release = crate::blocking::ReleaseGateOnDrop(forge.hold_gate.clone());
     let start = Instant::now();
-    let result = fetch_bounded(
+    let result = fetch_with_warnings(
         &bare,
         &forge.url("repo"),
         &token(),
         Some("main"),
         NETWORK_RETRY,
-        FetchDeadline(Instant::now() + Duration::from_millis(50)),
+        Some(FetchDeadline(Instant::now() + Duration::from_millis(50))),
     );
     let error = result.result.unwrap_err();
     assert_eq!(result.attempts, 1);
@@ -72,7 +72,7 @@ fn bounded_fetch_https_stall_unwinds_on_socket_deadline() {
         "stalled read must unwind"
     );
     forge.hold_gate.release();
-    fetch(&bare, &forge.url("repo"), &token(), FAST)
+    fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
         .result
         .unwrap();
 }
@@ -127,7 +127,7 @@ fn runtime_clone(forge: &TestForge, name: &str) -> (tempfile::TempDir, std::path
     hostile_global_config();
     let dir = tempfile::tempdir().unwrap();
     let bare = dir.path().join("clone.git");
-    let attempted = clone_bare(&bare, &forge.url(name), &token(), FAST);
+    let attempted = clone_bare_controlled(&bare, &forge.url(name), &token(), FAST, None);
     attempted.result.expect("clone");
     (dir, bare)
 }
@@ -256,7 +256,9 @@ fn deleted_source_lineage_uses_exact_pre_squash_request_object() {
             .delete()
             .unwrap();
         let url = forge.url("repo");
-        fetch(&bare, &url, &token(), FAST).result.unwrap();
+        fetch_controlled(&bare, &url, &token(), FAST, None)
+            .result
+            .unwrap();
         let local = git2::Repository::open_bare(&bare).unwrap();
         assert!(local.find_commit(target).is_err());
         let from = git2::Oid::from_str(&submitted).unwrap();
@@ -313,12 +315,13 @@ fn single_ref_fetch_updates_only_requested_tracking_branch_without_tags() {
     .unwrap();
     drop(repo);
 
-    fetch_branch(
+    fetch_with_warnings(
         &bare,
         &forge.url("repo"),
         &token(),
-        "release/validation",
+        Some("release/validation"),
         FAST,
+        None,
     )
     .result
     .unwrap();
@@ -341,18 +344,28 @@ fn single_ref_fetch_updates_only_requested_tracking_branch_without_tags() {
         local.refname_to_id("refs/heads/main").unwrap().to_string(),
         initial
     );
-    assert!(
-        fetch_branch(&bare, &forge.url("repo"), &token(), "../bad", FAST)
-            .result
-            .is_err()
-    );
-    assert!(
-        fetch_branch(&bare, &forge.url("repo"), &token(), "missing", FAST)
-            .result
-            .is_err()
-    );
+    assert!(fetch_with_warnings(
+        &bare,
+        &forge.url("repo"),
+        &token(),
+        Some("../bad"),
+        FAST,
+        None
+    )
+    .result
+    .is_err());
+    assert!(fetch_with_warnings(
+        &bare,
+        &forge.url("repo"),
+        &token(),
+        Some("missing"),
+        FAST,
+        None
+    )
+    .result
+    .is_err());
     // Full-fetch callers continue to update all remote tracking branches.
-    fetch(&bare, &forge.url("repo"), &token(), FAST)
+    fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
         .result
         .unwrap();
     assert_eq!(
@@ -380,7 +393,7 @@ fn credentialed_operations_succeed_without_exposing_the_token_or_running_repo_co
     assert_eq!(repo.head().unwrap().name().ok(), Some("refs/heads/main"));
     drop(repo);
 
-    let fetched = fetch(&bare, &forge.url("repo"), &token(), FAST);
+    let fetched = fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None);
     fetched.result.expect("fetch");
     assert_eq!(fetched.attempts, 1);
 
@@ -398,7 +411,7 @@ fn credentialed_operations_succeed_without_exposing_the_token_or_running_repo_co
     let before = forge_refs(&forge, "repo");
     let main_before = forge_ref(&forge, "repo", "refs/heads/main");
 
-    let pushed = push_branch(
+    let pushed = push_branch_with_permission(
         &bare,
         &forge.url("repo"),
         &token(),
@@ -408,6 +421,7 @@ fn credentialed_operations_succeed_without_exposing_the_token_or_running_repo_co
         None,
         None,
         FAST,
+        None,
     );
     assert_eq!(pushed.result.expect("push"), head);
 
@@ -469,7 +483,7 @@ fn insteadof_rewrites_fail_closed_before_any_request() {
             &forge_base,
         ],
     );
-    let fetched = fetch(&bare, &forge.url("repo"), &token(), FAST);
+    let fetched = fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None);
     let error = fetched
         .result
         .expect_err("rewritten fetch URL must fail")
@@ -494,7 +508,7 @@ fn insteadof_rewrites_fail_closed_before_any_request() {
         ],
     );
     commit_on(&bare, "feature", "agent-work");
-    let pushed = push_branch(
+    let pushed = push_branch_with_permission(
         &bare,
         &forge.url("repo"),
         &token(),
@@ -504,6 +518,7 @@ fn insteadof_rewrites_fail_closed_before_any_request() {
         None,
         None,
         FAST,
+        None,
     );
     let error = pushed
         .result
@@ -531,7 +546,7 @@ fn a_redirect_to_another_origin_gets_no_credential() {
     let dir = tempfile::tempdir().unwrap();
     hostile_global_config();
     let bare = dir.path().join("clone.git");
-    let attempted = clone_bare(&bare, &redirecting.url("repo"), &token(), FAST);
+    let attempted = clone_bare_controlled(&bare, &redirecting.url("repo"), &token(), FAST, None);
     let error = attempted
         .result
         .expect_err("cross-origin redirect must not authenticate");
@@ -548,7 +563,7 @@ fn already_landed_requires_a_successful_fresh_fetch() {
     let forge = TestForge::start(ForgeOptions::default());
     seed_repo(&forge, "repo");
     let (_dir, bare) = runtime_clone(&forge, "repo");
-    fetch(&bare, &forge.url("repo"), &token(), FAST)
+    fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
         .result
         .unwrap();
     let head = Repository::open_bare(&bare)
@@ -563,7 +578,7 @@ fn already_landed_requires_a_successful_fresh_fetch() {
         head
     );
     forge.set_faults([Fault::Status(403)]);
-    let result = push_branch(
+    let result = push_branch_with_permission(
         &bare,
         &forge.url("repo"),
         &token(),
@@ -573,6 +588,7 @@ fn already_landed_requires_a_successful_fresh_fetch() {
         None,
         Some("main"),
         FAST,
+        None,
     );
     assert!(
         result.result.is_err(),
@@ -585,7 +601,7 @@ fn a_stale_lease_is_rejected_and_leaves_the_remote_ref_alone() {
     let forge = TestForge::start(ForgeOptions::default());
     seed_repo(&forge, "repo");
     let (_dir, bare) = runtime_clone(&forge, "repo");
-    fetch(&bare, &forge.url("repo"), &token(), FAST)
+    fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
         .result
         .unwrap();
     commit_on(&bare, "feature", "agent-work");
@@ -603,7 +619,7 @@ fn a_stale_lease_is_rejected_and_leaves_the_remote_ref_alone() {
     // forge2 serves the same repository directory as forge.
     std::os::unix::fs::symlink(forge.repo_path("repo"), forge2.repo_path("repo")).unwrap();
 
-    let pushed = push_branch(
+    let pushed = push_branch_with_permission(
         &bare,
         &forge2.url("repo"),
         &token(),
@@ -613,6 +629,7 @@ fn a_stale_lease_is_rejected_and_leaves_the_remote_ref_alone() {
         None,
         None,
         FAST,
+        None,
     );
     let error = pushed.result.expect_err("stale lease").to_string();
     assert!(error.contains("stale lease"), "{error}");
@@ -652,7 +669,7 @@ fn a_clone_keeps_tags_outside_branch_history() {
     assert_eq!(tagged.id().to_string(), released);
 
     // A later fetch keeps the tag.
-    fetch(&bare, &forge.url("repo"), &token(), FAST)
+    fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
         .result
         .unwrap();
     assert!(repo.refname_to_id("refs/tags/v1").is_ok());
@@ -665,7 +682,7 @@ fn an_invalid_branch_is_refused_before_network_io() {
     let (_dir, bare) = runtime_clone(&forge, "repo");
     let events = forge.events().len();
     for branch in ["../x", "a..b", "with space", "-", "x.lock", ""] {
-        let pushed = push_branch(
+        let pushed = push_branch_with_permission(
             &bare,
             &forge.url("repo"),
             &token(),
@@ -675,6 +692,7 @@ fn an_invalid_branch_is_refused_before_network_io() {
             None,
             None,
             FAST,
+            None,
         );
         assert!(pushed.result.is_err(), "{branch:?} accepted");
         assert_eq!(pushed.attempts, 0);
@@ -688,7 +706,7 @@ fn a_rejected_token_is_one_attempt_with_one_authenticated_request() {
     seed_repo(&forge, "repo");
     let (_dir, bare) = runtime_clone(&forge, "repo");
     let before = forge.events().len();
-    let fetched = fetch(
+    let fetched = fetch_controlled(
         &bare,
         &forge.url("repo"),
         &Credential::Token {
@@ -696,6 +714,7 @@ fn a_rejected_token_is_one_attempt_with_one_authenticated_request() {
             auth_scheme: crate::types::GitAuthScheme::GithubToken,
         },
         FAST,
+        None,
     );
     let error = fetched.result.expect_err("bad token");
     assert_eq!(fetched.attempts, 1, "{error}");
@@ -721,7 +740,7 @@ fn an_untrusted_certificate_fails_before_any_request_despite_ssl_verify_false() 
     let (_dir, bare) = runtime_clone(&trusted, "repo");
     git(&bare, &["config", "http.sslVerify", "false"]);
 
-    let fetched = fetch(&bare, &forge.url("repo"), &token(), FAST);
+    let fetched = fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None);
     let error = fetched
         .result
         .expect_err("untrusted certificate")
@@ -731,7 +750,7 @@ fn an_untrusted_certificate_fails_before_any_request_despite_ssl_verify_false() 
 
     // The trusted CA, registered through GIT_SSL_CAINFO, is accepted.
     let _ = trusted_ca();
-    fetch(&bare, &trusted.url("repo"), &token(), FAST)
+    fetch_controlled(&bare, &trusted.url("repo"), &token(), FAST, None)
         .result
         .expect("trusted fetch");
 }
@@ -747,7 +766,7 @@ fn a_503_once_is_retried() {
     hostile_global_config();
     let bare = dir.path().join("clone.git");
     git2::Repository::init_bare(&bare).unwrap();
-    let fetched = fetch(&bare, &forge.url("repo"), &token(), FAST);
+    let fetched = fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None);
     fetched.result.expect("fetch after one 503");
     assert_eq!(fetched.attempts, 2);
     let events = forge.events();
@@ -779,7 +798,7 @@ fn a_dropped_connection_once_is_retried() {
     hostile_global_config();
     let bare = dir.path().join("clone.git");
     git2::Repository::init_bare(&bare).unwrap();
-    let fetched = fetch(&bare, &forge.url("repo"), &token(), FAST);
+    let fetched = fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None);
     fetched.result.expect("fetch after a dropped connection");
     assert_eq!(fetched.attempts, 2);
     let events = forge.events();
@@ -824,11 +843,11 @@ fn scripted_statuses_keep_exhausted_class_and_attempt_count() {
         seed_repo(&forge, "repo");
         let dir = tempfile::tempdir().unwrap();
         let bare = dir.path().join("clone.git");
-        let cloned = clone_bare(&bare, &forge.url("repo"), &token(), four);
+        let cloned = clone_bare_controlled(&bare, &forge.url("repo"), &token(), four, None);
         assert_eq!(cloned.attempts, 4, "status {status}");
         cloned.result.unwrap();
         forge.set_faults([Fault::Status(status); 4]);
-        let fetched = fetch(&bare, &forge.url("repo"), &token(), four);
+        let fetched = fetch_controlled(&bare, &forge.url("repo"), &token(), four, None);
         assert_eq!(fetched.attempts, 4);
         let error = fetched.result.unwrap_err();
         assert_eq!(error.error_class(), FailureClass::Transient);
@@ -843,11 +862,12 @@ fn scripted_statuses_keep_exhausted_class_and_attempt_count() {
         });
         seed_repo(&forge, "repo");
         let dir = tempfile::tempdir().unwrap();
-        let result = clone_bare(
+        let result = clone_bare_controlled(
             &dir.path().join("clone.git"),
             &forge.url("repo"),
             &token(),
             four,
+            None,
         );
         assert_eq!(result.attempts, 1, "status {status}");
         assert_eq!(
@@ -1124,7 +1144,7 @@ fn forge_with_advanced_main(
 }
 
 fn checked_push(forge: &TestForge, bare: &Path) -> Result<String, WorktreeCliError> {
-    push_branch(
+    push_branch_with_permission(
         bare,
         &forge.url("repo"),
         &token(),
@@ -1134,6 +1154,7 @@ fn checked_push(forge: &TestForge, bare: &Path) -> Result<String, WorktreeCliErr
         None,
         Some("main"),
         FAST,
+        None,
     )
     .result
 }
@@ -1186,7 +1207,7 @@ fn a_checked_push_skips_the_check_when_the_remote_has_no_base() {
     let (forge, _dir, bare, _) = forge_with_advanced_main(ForgeOptions::default());
     let head = commit_file(&bare, "feature", "README", "feature rewrite\n");
 
-    let pushed = push_branch(
+    let pushed = push_branch_with_permission(
         &bare,
         &forge.url("repo"),
         &token(),
@@ -1196,6 +1217,7 @@ fn a_checked_push_skips_the_check_when_the_remote_has_no_base() {
         None,
         Some("absent"),
         FAST,
+        None,
     )
     .result
     .unwrap();
@@ -1271,7 +1293,7 @@ fn a_branch_moved_during_the_checked_fetch_is_never_sent() {
     let pushing = {
         let (bare, url) = (bare.clone(), forge.url("repo"));
         std::thread::spawn(move || {
-            push_branch(
+            push_branch_with_permission(
                 &bare,
                 &url,
                 &token(),
@@ -1281,6 +1303,7 @@ fn a_branch_moved_during_the_checked_fetch_is_never_sent() {
                 None,
                 Some("main"),
                 FAST,
+                None,
             )
             .result
         })
@@ -1434,11 +1457,12 @@ fn token_usernames_follow_the_auth_scheme() {
             token: TOKEN.into(),
             auth_scheme: scheme,
         };
-        clone_bare(
+        clone_bare_controlled(
             &dir.path().join("clone.git"),
             &forge.url("repo"),
             &credential,
             FAST,
+            None,
         )
         .result
         .unwrap();
@@ -1506,7 +1530,7 @@ fn github_installation_token_expiry_is_auth_rejected_without_same_token_retry() 
     };
     let root = tempfile::tempdir().unwrap();
     let bare = root.path().join("repo.git");
-    clone_bare(&bare, &forge.url("repo"), &credential, FAST)
+    clone_bare_controlled(&bare, &forge.url("repo"), &credential, FAST, None)
         .result
         .unwrap();
     let repo = git2::Repository::open_bare(&bare).unwrap();
@@ -1514,13 +1538,13 @@ fn github_installation_token_expiry_is_auth_rejected_without_same_token_retry() 
     repo.reference("refs/heads/feature", head, true, "test")
         .unwrap();
     forge.set_token("ghs_replacement_installation");
-    let fetched = fetch(&bare, &forge.url("repo"), &credential, FAST);
+    let fetched = fetch_controlled(&bare, &forge.url("repo"), &credential, FAST, None);
     assert_eq!(fetched.attempts, 1);
     assert_eq!(
         fetched.result.unwrap_err().error_class(),
         FailureClass::AuthRejected
     );
-    let pushed = push_branch(
+    let pushed = push_branch_with_permission(
         &bare,
         &forge.url("repo"),
         &credential,
@@ -1530,6 +1554,7 @@ fn github_installation_token_expiry_is_auth_rejected_without_same_token_retry() 
         None,
         None,
         FAST,
+        None,
     );
     assert_eq!(pushed.attempts, 1);
     assert_eq!(
@@ -1540,10 +1565,10 @@ fn github_installation_token_expiry_is_auth_rejected_without_same_token_retry() 
         token: "ghs_replacement_installation".into(),
         auth_scheme: crate::types::GitAuthScheme::GithubToken,
     };
-    fetch(&bare, &forge.url("repo"), &replacement, FAST)
+    fetch_controlled(&bare, &forge.url("repo"), &replacement, FAST, None)
         .result
         .unwrap();
-    push_branch(
+    push_branch_with_permission(
         &bare,
         &forge.url("repo"),
         &replacement,
@@ -1553,6 +1578,7 @@ fn github_installation_token_expiry_is_auth_rejected_without_same_token_retry() 
         None,
         None,
         FAST,
+        None,
     )
     .result
     .unwrap();
@@ -1637,7 +1663,7 @@ fn tracking_fetch_refreshes_only_the_advertised_local_default() {
         let (_dir, bare) = runtime_clone(&forge, "repo");
         let agent_head = commit_on(&bare, "feature", "local-agent-work");
         let advanced = commit_on(&forge.repo_path("repo"), default, "remote-update");
-        fetch(&bare, &forge.url("repo"), &token(), FAST)
+        fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
             .result
             .unwrap();
         let repo = Repository::open_bare(&bare).unwrap();
@@ -1676,7 +1702,7 @@ fn tracking_fetch_refreshes_only_the_advertised_local_default() {
             "test",
         )
         .unwrap();
-        fetch(&bare, &forge.url("repo"), &token(), FAST)
+        fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
             .result
             .unwrap();
         assert_eq!(origin_head().as_deref(), Some(tracking_default.as_str()));
@@ -1685,7 +1711,7 @@ fn tracking_fetch_refreshes_only_the_advertised_local_default() {
             .unwrap()
             .delete()
             .unwrap();
-        fetch(&bare, &forge.url("repo"), &token(), FAST)
+        fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
             .result
             .unwrap();
         assert_eq!(
@@ -1698,7 +1724,7 @@ fn tracking_fetch_refreshes_only_the_advertised_local_default() {
             .unwrap()
             .delete()
             .unwrap();
-        fetch(&bare, &forge.url("repo"), &token(), FAST)
+        fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
             .result
             .unwrap();
         assert_eq!(origin_head().as_deref(), Some(tracking_default.as_str()));
@@ -1711,7 +1737,7 @@ fn tracking_fetch_preserves_ahead_and_diverged_defaults_and_origin_starts_use_re
     seed_repo(&forge, "repo");
     let (dir, bare) = runtime_clone(&forge, "repo");
     let local = commit_on(&bare, "main", "local-default-work");
-    fetch(&bare, &forge.url("repo"), &token(), FAST)
+    fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
         .result
         .unwrap();
     let repo = Repository::open_bare(&bare).unwrap();
@@ -1720,7 +1746,7 @@ fn tracking_fetch_preserves_ahead_and_diverged_defaults_and_origin_starts_use_re
         local
     );
     let remote = commit_on(&forge.repo_path("repo"), "main", "remote-default-work");
-    fetch(&bare, &forge.url("repo"), &token(), FAST)
+    fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
         .result
         .unwrap();
     assert_eq!(
@@ -1735,17 +1761,26 @@ fn tracking_fetch_preserves_ahead_and_diverged_defaults_and_origin_starts_use_re
     );
 
     let followup = dir.path().join("followup");
-    crate::worktree::worktree_add_branch(&bare, &followup, "followup", "origin/main", true, false)
-        .unwrap();
+    crate::worktree::worktree_add_branch_with_eviction_policy(
+        &bare,
+        &followup,
+        "followup",
+        "origin/main",
+        true,
+        false,
+        false,
+    )
+    .unwrap();
     assert_eq!(git(&followup, &["rev-parse", "HEAD"]), remote);
     let child = dir.path().join("child");
-    crate::worktree::worktree_add_branch(
+    crate::worktree::worktree_add_branch_with_eviction_policy(
         &bare,
         &child,
         "child",
         "refs/heads/followup",
         false,
         true,
+        false,
     )
     .unwrap();
     assert_eq!(git(&child, &["rev-parse", "HEAD"]), remote);
@@ -1755,13 +1790,14 @@ fn tracking_fetch_preserves_ahead_and_diverged_defaults_and_origin_starts_use_re
         &["worktree", "remove", "--force", followup.to_str().unwrap()],
     );
     let resumed = dir.path().join("resumed");
-    crate::worktree::worktree_add_branch(
+    crate::worktree::worktree_add_branch_with_eviction_policy(
         &bare,
         &resumed,
         "followup",
         "refs/heads/main",
         false,
         true,
+        false,
     )
     .unwrap();
     assert_eq!(git(&resumed, &["rev-parse", "HEAD"]), work);
@@ -1783,7 +1819,7 @@ fn tracking_fetch_preserves_a_default_that_an_agent_workdir_holds() {
             let other = dir.path().join("worktrees/clone/scratch");
             git(&bare, &["worktree", "add", other.to_str().unwrap(), branch]);
             let first = commit_on(&forge.repo_path("repo"), branch, "first-update");
-            fetch(&bare, &forge.url("repo"), &token(), FAST)
+            fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
                 .result
                 .unwrap();
             assert_eq!(git(&bare, &["rev-parse", &local]), first);
@@ -1806,7 +1842,7 @@ fn tracking_fetch_preserves_a_default_that_an_agent_workdir_holds() {
             }
             std::fs::write(checkout.join("README"), "uncommitted work\n").unwrap();
             let second = commit_on(&forge.repo_path("repo"), branch, "second-update");
-            fetch(&bare, &forge.url("repo"), &token(), FAST)
+            fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
                 .result
                 .unwrap();
             assert_eq!(git(&bare, &["rev-parse", &local]), first);
@@ -1870,7 +1906,7 @@ fn tracking_fetch_preserves_symbolic_defaults() {
     repo.reference_symbolic("refs/heads/main", "refs/heads/feature", true, "test")
         .unwrap();
     commit_on(&forge.repo_path("repo"), "main", "remote-update");
-    fetch(&bare, &forge.url("repo"), &token(), FAST)
+    fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
         .result
         .unwrap();
     assert_eq!(
@@ -1914,7 +1950,11 @@ fn default_refresh_requires_successful_fetch_and_default_evidence() {
         token: "wrong".into(),
         auth_scheme: crate::types::GitAuthScheme::GithubToken,
     };
-    assert!(fetch(&bare, &forge.url("repo"), &bad, FAST).result.is_err());
+    assert!(
+        fetch_controlled(&bare, &forge.url("repo"), &bad, FAST, None)
+            .result
+            .is_err()
+    );
     assert_eq!(
         repo.refname_to_id("refs/heads/main").unwrap().to_string(),
         initial
@@ -1939,7 +1979,7 @@ fn explicit_remote_head_lease_rejects_prefetched_external_movement_and_deletion(
             );
         }
         let moved = commit_on(&forge.repo_path("repo"), "feature", "external-work");
-        let result = push_branch(
+        let result = push_branch_with_permission(
             &bare,
             &forge.url("repo"),
             &token(),
@@ -1949,6 +1989,7 @@ fn explicit_remote_head_lease_rejects_prefetched_external_movement_and_deletion(
             None,
             None,
             FAST,
+            None,
         )
         .result;
         let error = result.unwrap_err();
@@ -1966,7 +2007,7 @@ fn explicit_remote_head_lease_rejects_prefetched_external_movement_and_deletion(
             &forge.repo_path("repo"),
             &["update-ref", "-d", "refs/heads/feature"],
         );
-        let error = push_branch(
+        let error = push_branch_with_permission(
             &bare,
             &forge.url("repo"),
             &token(),
@@ -1976,6 +2017,7 @@ fn explicit_remote_head_lease_rejects_prefetched_external_movement_and_deletion(
             None,
             None,
             FAST,
+            None,
         )
         .result
         .unwrap_err();
@@ -1997,7 +2039,7 @@ fn explicit_remote_head_lease_pushes_and_accepts_only_exact_already_landed_head(
     let (_dir, bare) = runtime_clone(&forge, "repo");
     let local = commit_on(&bare, "feature", "task-work");
     for proof in [None, Some(local.as_str())] {
-        let result = push_branch(
+        let result = push_branch_with_permission(
             &bare,
             &forge.url("repo"),
             &token(),
@@ -2007,12 +2049,13 @@ fn explicit_remote_head_lease_pushes_and_accepts_only_exact_already_landed_head(
             proof,
             None,
             FAST,
+            None,
         )
         .result;
         assert_eq!(result.unwrap(), local);
     }
     let next = commit_on(&bare, "feature", "task-work-next");
-    let error = push_branch(
+    let error = push_branch_with_permission(
         &bare,
         &forge.url("repo"),
         &token(),
@@ -2022,6 +2065,7 @@ fn explicit_remote_head_lease_pushes_and_accepts_only_exact_already_landed_head(
         None,
         None,
         FAST,
+        None,
     )
     .result
     .unwrap_err();
@@ -2030,7 +2074,7 @@ fn explicit_remote_head_lease_pushes_and_accepts_only_exact_already_landed_head(
         WorktreeCliError::ExpectedRemoteHeadMoved { .. }
     ));
     assert_eq!(
-        push_branch(
+        push_branch_with_permission(
             &bare,
             &forge.url("repo"),
             &token(),
@@ -2039,7 +2083,8 @@ fn explicit_remote_head_lease_pushes_and_accepts_only_exact_already_landed_head(
             Some(&local),
             None,
             None,
-            FAST
+            FAST,
+            None,
         )
         .result
         .unwrap(),
@@ -2053,7 +2098,7 @@ fn explicit_remote_head_lease_blocks_implicit_adoption_and_accepts_only_matching
     let lease = seed_repo(&forge, "repo");
     let (_dir, bare) = runtime_clone(&forge, "repo");
     let push = |proof| {
-        push_branch(
+        push_branch_with_permission(
             &bare,
             &forge.url("repo"),
             &token(),
@@ -2063,6 +2108,7 @@ fn explicit_remote_head_lease_blocks_implicit_adoption_and_accepts_only_matching
             proof,
             None,
             FAST,
+            None,
         )
         .result
     };
@@ -2117,7 +2163,7 @@ fn explicit_remote_head_lease_is_typed_during_negotiation() {
         ..Default::default()
     });
     std::os::unix::fs::symlink(forge.repo_path("repo"), race_forge.repo_path("repo")).unwrap();
-    let error = push_branch(
+    let error = push_branch_with_permission(
         &bare,
         &race_forge.url("repo"),
         &token(),
@@ -2127,6 +2173,7 @@ fn explicit_remote_head_lease_is_typed_during_negotiation() {
         None,
         None,
         FAST,
+        None,
     )
     .result
     .unwrap_err();
@@ -2169,7 +2216,7 @@ fn explicit_remote_head_lease_negotiation_equality_requires_proof_not_just_a_ref
             ..Default::default()
         });
         std::os::unix::fs::symlink(remote, race_forge.repo_path("repo")).unwrap();
-        let result = push_branch(
+        let result = push_branch_with_permission(
             &bare,
             &race_forge.url("repo"),
             &token(),
@@ -2179,6 +2226,7 @@ fn explicit_remote_head_lease_negotiation_equality_requires_proof_not_just_a_ref
             proof.then_some(head.as_str()),
             None,
             FAST,
+            None,
         )
         .result;
         if proof {
@@ -2219,7 +2267,7 @@ fn explicit_remote_head_lease_reconciles_server_cas_refusal_and_already_landed()
         let hook = remote.join("hooks/pre-receive");
         std::fs::write(&hook, format!("#!/bin/sh\ncat >/dev/null\nenv -u GIT_QUARANTINE_PATH -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES git update-ref refs/heads/feature {moved}\n")).unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let result = push_branch(
+        let result = push_branch_with_permission(
             &bare,
             &forge.url("repo"),
             &token(),
@@ -2229,6 +2277,7 @@ fn explicit_remote_head_lease_reconciles_server_cas_refusal_and_already_landed()
             None,
             None,
             FAST,
+            None,
         )
         .result;
         if landed {
@@ -2254,7 +2303,7 @@ fn explicit_remote_head_lease_ambiguous_send_reconciles_or_carries_exact_attempt
         let lease = seed_repo(&forge, "repo");
         let (_dir, bare) = runtime_clone(&forge, "repo");
         let head = commit_on(&bare, "feature", "task-work");
-        let result = push_branch(
+        let result = push_branch_with_permission(
             &bare,
             &forge.url("repo"),
             &token(),
@@ -2267,6 +2316,7 @@ fn explicit_remote_head_lease_ambiguous_send_reconciles_or_carries_exact_attempt
                 attempts: 1,
                 backoffs: &[],
             },
+            None,
         )
         .result;
         if landed {
@@ -2304,7 +2354,7 @@ fn explicit_remote_head_lease_accepts_constructed_ref_branch_names() {
                 .to_string(),
             expected
         );
-        let pushed = push_branch(
+        let pushed = push_branch_with_permission(
             &bare,
             &forge.url("repo"),
             &token(),
@@ -2314,6 +2364,7 @@ fn explicit_remote_head_lease_accepts_constructed_ref_branch_names() {
             None,
             Some("main"),
             FAST,
+            None,
         )
         .result
         .unwrap();
@@ -2376,7 +2427,7 @@ fn mergeability_inspection_uses_exact_remote_refs_without_writing_them() {
         "README",
         "feature rewrite\n",
     );
-    fetch(&bare, &forge.url("repo"), &token(), FAST)
+    fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
         .result
         .unwrap();
     let before = git(&bare, &["show-ref"]);
@@ -2393,7 +2444,7 @@ fn mergeability_inspection_uses_exact_remote_refs_without_writing_them() {
         &forge.repo_path("repo"),
         &["update-ref", "refs/heads/feature", &main],
     );
-    fetch(&bare, &forge.url("repo"), &token(), FAST)
+    fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
         .result
         .unwrap();
     assert!(
@@ -2476,7 +2527,7 @@ fn preparation_clone_reports_transfer_progress_without_subprocess_credentials() 
 fn transport_init_enables_gitdir_fsync() {
     init_tls_roots();
     assert!(
-        fsync_gitdir_enabled(),
+        FSYNC_GITDIR.load(std::sync::atomic::Ordering::Acquire),
         "every libgit2 ref, object and index write must be fsynced"
     );
 }
@@ -2505,7 +2556,7 @@ fn a_fetch_heals_an_empty_remote_tracking_ref() {
     for packed in [false, true] {
         for bounded in [false, true] {
             let (_dir, bare) = runtime_clone(&forge, "repo");
-            fetch(&bare, &forge.url("repo"), &token(), FAST)
+            fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
                 .result
                 .unwrap();
             if packed {
@@ -2514,17 +2565,18 @@ fn a_fetch_heals_an_empty_remote_tracking_ref() {
             empty_loose_ref(&bare, "refs/remotes/origin/main");
             let advanced = commit_on(&origin, "main", "advance");
             let result = if bounded {
-                fetch_bounded(
+                fetch_with_warnings(
                     &bare,
                     &forge.url("repo"),
                     &token(),
                     None,
                     FAST,
-                    FetchDeadline::from_unix_ms(u64::MAX),
+                    Some(FetchDeadline::from_unix_ms(u64::MAX)),
                 )
                 .result
+                .map(|_| ())
             } else {
-                fetch(&bare, &forge.url("repo"), &token(), FAST).result
+                fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None).result
             };
             result.unwrap_or_else(|error| {
                 panic!("packed={packed} bounded={bounded}: fetch must heal: {error}")
@@ -2545,7 +2597,7 @@ fn the_healer_restores_local_refs_only_from_a_named_source() {
     let origin = forge.repo_path("repo");
     git(&origin, &["branch", "from-origin", "main"]);
     let (_dir, bare) = runtime_clone(&forge, "repo");
-    fetch(&bare, &forge.url("repo"), &token(), FAST)
+    fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
         .result
         .unwrap();
     git(&bare, &["branch", "from-packed", "main"]);
@@ -2643,7 +2695,7 @@ fn a_local_branch_heals_from_a_remote_tracking_ref_healed_in_the_same_pass() {
     git(&origin, &["branch", "topic", "main"]);
     let topic = commit_on(&origin, "topic", "topic");
     let (_dir, bare) = runtime_clone(&forge, "repo");
-    fetch(&bare, &forge.url("repo"), &token(), FAST)
+    fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
         .result
         .unwrap();
     git(&bare, &["pack-refs", "--all"]);
@@ -2689,7 +2741,7 @@ fn corrupt_tags_are_kept_until_a_fetch_proves_the_remote_restores_them() {
 
     // libgit2 reads a tag's old value only for a tag the remote advertises
     // and the fetch writes; every such tag comes back in one fetch.
-    fetch(&bare, &forge.url("repo"), &token(), FAST)
+    fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
         .result
         .unwrap();
     for (name, id) in &expected {
@@ -2704,7 +2756,7 @@ fn a_fetch_neither_reads_nor_drops_an_unadvertised_corrupt_tag() {
     let (_dir, bare) = runtime_clone(&forge, "repo");
     // A tag the remote does not advertise is never read by the fetch.
     empty_loose_ref(&bare, "refs/tags/local-only");
-    fetch(&bare, &forge.url("repo"), &token(), FAST)
+    fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
         .result
         .unwrap();
     assert_eq!(
@@ -2939,7 +2991,7 @@ fn forge_with_delta_pack(
     let clones: Vec<_> = (0..clones)
         .map(|_| {
             let (dir, bare) = runtime_clone(&forge, "repo");
-            fetch(&bare, &forge.url("repo"), &token(), FAST)
+            fetch_controlled(&bare, &forge.url("repo"), &token(), FAST, None)
                 .result
                 .unwrap();
             (dir, bare)
@@ -2978,14 +3030,14 @@ fn bounded_fetch(
     control: &OperationControl,
 ) -> Attempted<()> {
     match bound {
-        FetchBound::Deadline => fetch_bounded(
+        FetchBound::Deadline => without_fetch_warnings(fetch_with_warnings(
             bare,
             &forge.url("repo"),
             &token(),
             None,
             FAST,
-            FetchDeadline(Instant::now() + Duration::from_secs(60)),
-        ),
+            Some(FetchDeadline(Instant::now() + Duration::from_secs(60))),
+        )),
         FetchBound::Control => {
             fetch_controlled(bare, &forge.url("repo"), &token(), FAST, Some(control))
         }
@@ -3315,7 +3367,7 @@ fn same_host_redirect_cannot_connect_to_another_repository() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime
         .block_on(runtime.spawn_blocking(move || {
-            let fetched = fetch(&bare, &url, &credential, FAST).result;
+            let fetched = fetch_controlled(&bare, &url, &credential, FAST, None).result;
             assert!(fetched
                 .unwrap_err()
                 .to_string()
@@ -3657,7 +3709,9 @@ fn a_fetch_offers_the_default_branch_behind_many_newer_branches() {
     let clone = |fetched: bool, commit_graph: bool| {
         let (dir, bare) = runtime_clone(&forge, "repo");
         if fetched {
-            fetch(&bare, &url, &token(), FAST).result.unwrap();
+            fetch_controlled(&bare, &url, &token(), FAST, None)
+                .result
+                .unwrap();
         }
         if commit_graph {
             write_commit_graph(&bare);
@@ -3680,7 +3734,9 @@ fn a_fetch_offers_the_default_branch_behind_many_newer_branches() {
 
     for (case, (_dir, bare)) in &negotiated {
         let before = pack_indexes(bare);
-        fetch(bare, &url, &token(), FAST).result.unwrap();
+        fetch_controlled(bare, &url, &token(), FAST, None)
+            .result
+            .unwrap();
         let received = objects_in_new_packs(bare, &before);
         assert!(
             received < extra_objects,
@@ -3723,7 +3779,9 @@ fn a_fetch_applies_more_updated_branches_than_it_offers_haves() {
     let url = forge.url("repo");
     let origin = forge.repo_path("repo");
     let (_dir, bare) = runtime_clone(&forge, "repo");
-    fetch(&bare, &url, &token(), FAST).result.unwrap();
+    fetch_controlled(&bare, &url, &token(), FAST, None)
+        .result
+        .unwrap();
 
     for n in 0..NEWER_BRANCHES {
         advance_at(
@@ -3736,7 +3794,9 @@ fn a_fetch_applies_more_updated_branches_than_it_offers_haves() {
     advance_at(&origin, "main", "next.txt", time + 3_000);
     git(&origin, &["branch", "fresh", "dev/00"]);
     git(&origin, &["branch", "-D", "feature"]);
-    fetch(&bare, &url, &token(), FAST).result.unwrap();
+    fetch_controlled(&bare, &url, &token(), FAST, None)
+        .result
+        .unwrap();
 
     let tracking = direct_refs(&bare, "refs/remotes/origin/");
     assert_eq!(tracking, direct_refs(&origin, "refs/heads/"));
@@ -3765,7 +3825,9 @@ fn verified_transport_streams_git_and_reprobes_after_reassignment() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (bare, url, credential) = runtime
         .block_on(runtime.spawn_blocking(move || {
-            clone_bare(&bare, &url, &credential, FAST).result.unwrap();
+            clone_bare_controlled(&bare, &url, &credential, FAST, None)
+                .result
+                .unwrap();
             let lease = remote_branch_head(&bare, &url, &credential, "feature", FAST)
                 .result
                 .unwrap()
@@ -3773,7 +3835,7 @@ fn verified_transport_streams_git_and_reprobes_after_reassignment() {
                 .to_string();
             let head = commit_file(&bare, "feature", "data.txt", "a verified push");
             assert_eq!(
-                push_branch(
+                push_branch_with_permission(
                     &bare,
                     &url,
                     &credential,
@@ -3782,7 +3844,8 @@ fn verified_transport_streams_git_and_reprobes_after_reassignment() {
                     Some(&lease),
                     None,
                     None,
-                    FAST
+                    FAST,
+                    None,
                 )
                 .result
                 .unwrap(),
@@ -3799,7 +3862,9 @@ fn verified_transport_streams_git_and_reprobes_after_reassignment() {
     forge.set_faults([Fault::Reassign(32)]);
     let error = runtime
         .block_on(runtime.spawn_blocking(move || {
-            let error = fetch(&bare, &url, &credential, FAST).result.unwrap_err();
+            let error = fetch_controlled(&bare, &url, &credential, FAST, None)
+                .result
+                .unwrap_err();
             assert_eq!(
                 git(&bare, &["rev-parse", "refs/remotes/origin/feature"]),
                 expected
@@ -3837,7 +3902,9 @@ fn a_fetch_applies_branches_prunes_and_follows_only_new_tags() {
     let origin = forge.repo_path("repo");
     git(&origin, &["tag", "kept", "main"]);
     let (_dir, bare) = runtime_clone(&forge, "repo");
-    fetch(&bare, &url, &token(), FAST).result.unwrap();
+    fetch_controlled(&bare, &url, &token(), FAST, None)
+        .result
+        .unwrap();
     let kept = ref_id(&bare, "refs/tags/kept");
     let feature = ref_id(&bare, "refs/remotes/origin/feature");
 
@@ -3857,7 +3924,7 @@ fn a_fetch_applies_branches_prunes_and_follows_only_new_tags() {
 
     // An exact refresh of a branch origin no longer has fails and leaves its
     // tracking ref to the next full fetch.
-    let error = fetch_branch(&bare, &url, &token(), "feature", FAST)
+    let error = fetch_with_warnings(&bare, &url, &token(), Some("feature"), FAST, None)
         .result
         .expect_err("origin has no feature");
     assert!(
@@ -3868,7 +3935,9 @@ fn a_fetch_applies_branches_prunes_and_follows_only_new_tags() {
     );
     assert_eq!(ref_id(&bare, "refs/remotes/origin/feature"), feature);
 
-    fetch(&bare, &url, &token(), FAST).result.unwrap();
+    fetch_controlled(&bare, &url, &token(), FAST, None)
+        .result
+        .unwrap();
     let local = Repository::open_bare(&bare).unwrap();
     assert_eq!(ref_id(&bare, "refs/remotes/origin/main"), main);
     assert_eq!(ref_id(&bare, "refs/remotes/origin/topic"), topic);
@@ -3907,7 +3976,7 @@ fn a_fetch_applies_branches_prunes_and_follows_only_new_tags() {
     // A fetch without tags applies none.
     git(&origin, &["tag", "untracked", "topic"]);
     let topic = commit_on(&origin, "topic", "topic again");
-    fetch_branch(&bare, &url, &token(), "topic", FAST)
+    fetch_with_warnings(&bare, &url, &token(), Some("topic"), FAST, None)
         .result
         .unwrap();
     assert_eq!(ref_id(&bare, "refs/remotes/origin/topic"), topic);
@@ -3984,7 +4053,9 @@ fn a_remote_with_non_utf8_ref_names_clones_and_fetches_every_ref() {
     git(&origin, &["tag", "fresh", "main"]);
     update_raw_ref(&origin, b"refs/heads/caf\xe9", &main);
     update_raw_ref(&origin, b"refs/tags/fr\xe9sh", &main);
-    fetch(&bare, &url, &token(), FAST).result.unwrap();
+    fetch_controlled(&bare, &url, &token(), FAST, None)
+        .result
+        .unwrap();
     assert_eq!(
         direct_refs(&bare, "refs/remotes/origin/"),
         branches(&[("feature", &feature), ("main", &main), ("topic", &main)])
@@ -4011,7 +4082,7 @@ fn a_remote_with_non_utf8_ref_names_clones_and_fetches_every_ref() {
 
     // An exact fetch of an unrelated UTF-8 branch updates its tracking ref.
     let feature = commit_on(&origin, "feature", "feature advance");
-    fetch_branch(&bare, &url, &token(), "feature", FAST)
+    fetch_with_warnings(&bare, &url, &token(), Some("feature"), FAST, None)
         .result
         .unwrap();
     assert_eq!(ref_id(&bare, "refs/remotes/origin/feature"), feature);
@@ -4022,7 +4093,9 @@ fn a_remote_with_non_utf8_ref_names_clones_and_fetches_every_ref() {
     git_raw(&origin, &[b"symbolic-ref", b"HEAD", b"refs/heads/caf\xe9"]).unwrap();
     let local_main = ref_id(&bare, "refs/heads/main");
     let main = commit_on(&origin, "main", "advance again");
-    fetch(&bare, &url, &token(), FAST).result.unwrap();
+    fetch_controlled(&bare, &url, &token(), FAST, None)
+        .result
+        .unwrap();
     assert_eq!(ref_id(&bare, "refs/remotes/origin/main"), main);
     assert_eq!(
         origin_head().as_deref(),
@@ -4035,7 +4108,9 @@ fn a_remote_with_non_utf8_ref_names_clones_and_fetches_every_ref() {
     // ref.
     git(&origin, &["symbolic-ref", "HEAD", "refs/heads/main"]);
     git_raw(&origin, &[b"update-ref", b"-d", b"refs/heads/caf\xe9"]).unwrap();
-    fetch(&bare, &url, &token(), FAST).result.unwrap();
+    fetch_controlled(&bare, &url, &token(), FAST, None)
+        .result
+        .unwrap();
     assert_eq!(raw_ref_id(&bare, b"refs/remotes/origin/caf\xe9"), None);
     assert_eq!(ref_id(&bare, "refs/remotes/origin/main"), main);
     assert_eq!(
@@ -4167,7 +4242,7 @@ fn a_fetch_redirected_across_origins_withholds_the_credential_despite_hostile_co
     });
     let authenticated = target.authenticated_requests();
     let proxied = hostile_global_proxy().count();
-    let error = fetch(&bare, &redirecting.url("repo"), &token(), FAST)
+    let error = fetch_controlled(&bare, &redirecting.url("repo"), &token(), FAST, None)
         .result
         .expect_err("cross-origin redirect must not authenticate");
     assert!(error.to_string().contains("credential withheld"), "{error}");

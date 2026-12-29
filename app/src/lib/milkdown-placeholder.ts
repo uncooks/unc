@@ -496,14 +496,3 @@ export function listTemplatePathOptions(
   if (task) visit(task, "task", 0);
   return options;
 }
-
-/** Leaf suggestions use a concrete first array index, accepted by the path grammar. */
-export function listTemplateLeafPaths(
-  schema: PayloadSchema,
-  eventSchema: PayloadSchema = EVENT_ENVELOPE_SCHEMA,
-  taskSchema?: PayloadSchema,
-): string[] {
-  return listTemplatePathOptions(schema, eventSchema, { task: taskSchema }).map(
-    (option) => option.path,
-  );
-}

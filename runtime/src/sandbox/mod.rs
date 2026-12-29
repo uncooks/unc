@@ -548,11 +548,6 @@ pub(crate) fn git_worktree_command(worktree: &Path) -> std::process::Command {
     cmd
 }
 
-/// [`git_command`] for tokio.
-pub fn tokio_git_command() -> tokio::process::Command {
-    tokio::process::Command::from(git_command())
-}
-
 /// [`git_command`] over explicit inputs. Without a helper, git gets the
 /// tool domain's `pre_exec` hook. A fence that refuses every spawn keeps
 /// the failing hook, so spawn errors with EACCES as it does without a helper.

@@ -57,7 +57,7 @@ import { taskCreationPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { runRuntimeRetryPass } from "@/server/scheduler/tick";
 import { resumeRetryParkedAgent } from "@/server/engine/scheduled-dispatch";
-import { verifyAgentLifecycleProjection } from "@/server/lifecycle/projector";
+import { verifyAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 
 function legacyIdentifiedRuntimeSignal(signal: object): RuntimeSignal {
   const identified = identifiedRuntimeSignal(signal);

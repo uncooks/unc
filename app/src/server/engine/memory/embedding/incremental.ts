@@ -290,13 +290,3 @@ export function priorChunkTextSet(
 ): Set<string> {
   return new Set(chunkContent(content, cfg).map((c) => c.text));
 }
-
-/**
- * The vectors of the recomputed chunks whose text is NOT in the prior region set
- * — i.e. the added/changed regions of the edit. These are the query vectors for
- * related-region suggestions. For a brand-new memory, pass an empty prior set so
- * every chunk counts as new.
- */
-export function changedRegionVectors(index: ComputedIndex, priorTexts: Set<string>): number[][] {
-  return index.chunks.filter((c) => !priorTexts.has(c.text)).map((c) => c.vector);
-}

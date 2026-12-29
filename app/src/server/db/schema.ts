@@ -7559,8 +7559,9 @@ export const taskEffects = pgTable(
     effectKind: text("effect_kind").$type<TaskEffectKind>().notNull(),
     target: text("target").notNull(),
     /**
-     * Deliberately named `state`: EFFECT_LEASE_RULES.mutateCondition is pinned
-     * to the literal `state = 'leased'`; do not rename this column to status.
+     * Deliberately named `state`: raw SQL in the effect lanes, the
+     * runtime idle check and repository reach compares `state = 'leased'` as a
+     * literal, so type checking would not catch a rename to `status` there.
      */
     state: text("state").$type<TaskEffectStatus>().notNull().default("pending"),
     availableAt: timestamp("available_at", { mode: "date", withTimezone: true })

@@ -3,11 +3,13 @@ import { UNC_INTERLOCK_BOX, UNC_INTERLOCK_PATHS } from "@/components/brand-mark"
 import { createPlaceholderSlackManifest } from "@/lib/slack-manifest";
 import {
   UNC_APP_ICON_SIZE,
-  UNC_APP_ICON_THEMES,
   renderUncAppIconSvg,
   uncAppIconDataUrl,
   uncAppIconFilename,
+  type UncAppIconTheme,
 } from "@/lib/unc-app-icon";
+
+const UNC_APP_ICON_THEMES: readonly UncAppIconTheme[] = ["light", "dark"];
 
 describe("unc Slack app icon", () => {
   it("draws the shipped mark on an opaque square at Slack's minimum size", () => {

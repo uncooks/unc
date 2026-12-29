@@ -22,8 +22,6 @@ import type { ResultCommandAttempt } from "@/lib/result-command-attempt";
 import { trpc } from "@/components/providers";
 import { useComposerUploadOwnership } from "@/hooks/use-composer-upload-ownership";
 
-export { DOCUMENT_DIFF_NO_CHANGES_COPY } from "@/components/document-diff-review-view";
-
 /** The web drawer's document diff: comments go to the coordinator through tRPC. */
 export function DocumentDiffReview({
   projectId,

@@ -13,7 +13,7 @@ import { tryIncrementAndMaybeError } from "@/server/engine/system-input-counter"
 import { projectChatAttemptState } from "@/lib/chat-attempt-state";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { uiEventWireFromRowOrNull } from "@/server/ui/event-wire";
 import { actionCredentials } from "../helpers/action-envelope";
 import {
@@ -85,9 +85,8 @@ import {
 import {
   appendAndProjectAgentLifecycle,
   appendAndProjectTaskLifecycle,
-  rebuildAgentLifecycleProjection,
-  verifyAgentLifecycleProjection,
 } from "@/server/lifecycle/projector";
+import { verifyAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import {
   CommandAckTimeoutError,
@@ -750,14 +749,6 @@ describe("sendCoordinatorInput", () => {
         await expect(
           db.transaction((tx) => verifyAgentLifecycleProjection(tx, s.taskId, s.coordinator.id)),
         ).resolves.toBeUndefined();
-        const rebuilt = await db.transaction((tx) =>
-          rebuildAgentLifecycleProjection(tx, s.taskId, s.coordinator.id),
-        );
-        expect(rebuilt).toMatchObject({
-          state: owner?.state,
-          executionGeneration: owner?.executionGeneration,
-          turnIncarnationId: owner?.turnIncarnationId,
-        });
       } finally {
         await destroyTestDatabase(pglite);
       }

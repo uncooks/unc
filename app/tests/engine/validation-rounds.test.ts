@@ -60,7 +60,7 @@ import {
   recordResultValidationUnavailable,
   requestResultValidationLifecycle,
 } from "@/server/engine/result-validation-lifecycle";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { taskEntityChangeFrameSchema, type TaskEntityChangeFrame } from "@/lib/task-entity-frame";
 import { registerUiTaskSubscriber, resetUiHubForTests } from "@/server/ui/hub";

@@ -58,7 +58,8 @@ import { assignFromUser } from "@/server/engine/task-colleagues";
 import { createDocumentAsHuman } from "@/server/engine/documents";
 import { deliverOrQueueToAgent } from "@/server/engine/delivery";
 import { publishDocumentTaskChanges } from "@/server/engine/document-task-publication";
-import { parseUserSignalJson, type UserSignal } from "@/lib/user-event-wire";
+import { type UserSignal } from "@/lib/user-event-wire";
+import { parseUserSignalJson } from "../helpers/user-signals";
 import {
   committedTaskCard,
   publishTaskEntitySources,

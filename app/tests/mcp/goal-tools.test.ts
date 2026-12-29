@@ -208,7 +208,7 @@ import { startRoutedTask } from "@/server/engine/routed-task-start";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import { resolveTaskState } from "@/server/task-state/resolve";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { runGuardedReopenCommand } from "@/server/task-state/terminal-writers";
@@ -229,8 +229,8 @@ import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import {
   appendAndProjectAgentLifecycle,
   appendAndProjectTaskLifecycle,
-  rebuildAgentLifecycleProjection,
 } from "@/server/lifecycle/projector";
+import { rebuildAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 import { requestGoalChildResultChanges } from "@/server/engine/results/review";
 import { DORMANCY_PARK_STOP_REASON } from "@/server/engine/dormancy-wake";
 import {
@@ -247,7 +247,7 @@ import {
 } from "@/server/engine/messages";
 import { RESULT_DOCUMENT_APPLICATION_IN_PROGRESS_MESSAGE } from "@/lib/result-command-attempt";
 import { liveGoalAgentIds } from "@/server/engine/goal-validator-instances";
-import { hasWave1TaskRetentionPin } from "@/server/db/wave1-deletion";
+import { wave1TaskRetentionUnpinnedSql } from "@/server/db/wave1-deletion";
 import { loadTaskResultViews } from "@/server/engine/results/task-view";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { dispatchRuntimeSpawnEffectById } from "@/server/task-state/effects/runtime-spawn";
@@ -3438,7 +3438,13 @@ describe("accept_result", () => {
           .select({ taskId: resultReviews.taskId, state: resultReviews.state })
           .from(resultReviews),
       ).toEqual([{ taskId: childId, state: "pending" }]);
-      await expect(hasWave1TaskRetentionPin(db, s.taskId)).resolves.toBe(false);
+      expect(
+        (
+          await db.execute<{ unpinned: boolean }>(
+            sql`select (${wave1TaskRetentionUnpinnedSql(sql`${s.taskId}`)}) as unpinned`,
+          )
+        ).rows[0]?.unpinned,
+      ).toBe(true);
       const pendingView = await loadTaskResultViews(db, childId);
       expect(pendingView.currentResult?.attempts[0]?.reviews).toEqual([]);
 

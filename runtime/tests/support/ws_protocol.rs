@@ -11,9 +11,10 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite;
 
+use unc_runtime::adapter::AdapterInfo;
 use unc_runtime::wire::{CommandAckMessage, SignalEnvelope, WireSignal, PROTOCOL_VERSION};
 use unc_runtime::ws_client::{
-    config::AdapterInfo, WsClient, WsClientConfig, DEFAULT_CONNECT_TIMEOUT, DEFAULT_PING_INTERVAL,
+    WsClient, WsClientConfig, DEFAULT_CONNECT_TIMEOUT, DEFAULT_PING_INTERVAL,
 };
 use unc_runtime::RuntimeEngine;
 
@@ -432,7 +433,9 @@ pub(crate) fn fixture_client(client: WsClient, workdir: tempfile::TempDir) -> Te
     let workdir = Arc::new(workdir);
     #[cfg(feature = "test-support")]
     let client = client
-        .with_boot_executor(Some(unc_runtime::blocking::BlockingExecutor::new(1)))
+        .with_boot_executor(Some(unc_runtime::blocking::BlockingExecutor::named(
+            "custom", 1,
+        )))
         .with_boot_guard(workdir.clone());
     TestWsClient {
         client,
@@ -482,7 +485,6 @@ pub(crate) fn create_client_with_timeouts(
         url: url::Url::parse(&format!("ws://127.0.0.1:{port}/ws/runtime")).unwrap(),
         runtime_id: "01TEST00000000000000000000".into(),
         api_key: "test-api-key".into(),
-        attestation_mode: Default::default(),
         kbs_url: None,
         version: "0.1.0-test".into(),
         adapter_catalog: std::sync::Arc::new(unc_runtime::adapter::AdapterCatalog::new(vec![
@@ -551,7 +553,6 @@ pub(crate) fn create_client_in_workdir(
             url: url::Url::parse(&format!("ws://127.0.0.1:{port}/ws/runtime")).unwrap(),
             runtime_id: "01TEST00000000000000000000".into(),
             api_key: "test-api-key".into(),
-            attestation_mode: Default::default(),
             kbs_url: None,
             version: "0.1.0-test".into(),
             adapter_catalog: std::sync::Arc::new(unc_runtime::adapter::AdapterCatalog::empty()),
@@ -612,11 +613,14 @@ pub(crate) fn envelope_stream_barrier(envelope: &serde_json::Value) -> (uuid::Uu
     )
 }
 
-pub(crate) fn assert_snapshot_digest(envelope: &serde_json::Value, expected: &str) {
+pub(crate) fn assert_snapshot_digest(
+    envelope: &serde_json::Value,
+    expected: unc_runtime::wire::SnapshotDigest,
+) {
     let digest = envelope["signal"]["snapshotDigest"]
         .as_str()
         .expect("ActiveAgents must carry snapshotDigest");
-    assert_eq!(digest, expected);
+    assert_eq!(digest, serde_json::to_value(expected).unwrap());
     assert_eq!(digest.len(), 64);
     assert!(
         digest

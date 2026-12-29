@@ -4,7 +4,7 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 import { plans } from "@/server/db/schema";
 import { scheduleReverificationForTarget } from "@/server/engine/validation";
 import { ValidationRoundRefusalError } from "@/server/engine/validation-rounds";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { createValidatorTopology, scaffoldTask } from "../helpers/fixtures";
 import {
   createPostgresTestEnv,

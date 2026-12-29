@@ -6,12 +6,13 @@
 import {
   ACTION_OWNER_REQUIREMENT,
   ACTION_OWNER_SOURCE_BINDING,
-  actionOwnerKinds,
   type AvailableAction,
+  type taskStateCardProjectionSchema,
   type TaskActionKind,
   type TaskActionOwnerKind,
   type TaskActionOwnerRefs,
 } from "@/lib/task-state/dto";
+import type { z } from "zod";
 import type { TaskState } from "@/lib/task-state/state";
 import { must } from "../../../helpers/assert";
 
@@ -19,6 +20,30 @@ import { must } from "../../../helpers/assert";
 export const TRANSITION_ULID = "01JBQ8T2H3K4M5N6P7Q8R9S0TV";
 /** A second valid ULID, used where an effect id is rendered. */
 export const EFFECT_ULID = "01JBQ8T2H3K4M5N6P7Q8R9S0TW";
+
+export function actionOwnerKinds(kind: TaskActionKind): readonly TaskActionOwnerKind[] {
+  return ACTION_OWNER_SOURCE_BINDING[ACTION_OWNER_REQUIREMENT[kind].source].ownerKinds;
+}
+
+export function projectTaskStateToCard(
+  state: TaskState,
+): z.output<typeof taskStateCardProjectionSchema> {
+  return {
+    revision: state.revision,
+    cycle: state.cycle,
+    phase: state.phase,
+    outcome: state.outcome,
+    closure: state.closure,
+    planGate: state.planGate,
+    assessMode: state.assessMode,
+    attention: state.attention,
+    activity: state.activity,
+    mode: state.mode,
+    health: state.health,
+    paused: state.pausedAt !== null,
+    pausedBy: state.pausedBy,
+  };
+}
 
 export const FIXED_NOW = new Date("2026-01-01T00:00:00.000Z");
 

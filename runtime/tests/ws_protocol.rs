@@ -3,12 +3,12 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
+use unc_runtime::adapter::AdapterInfo;
 use unc_runtime::wire::{
     WireAgentState, WireSignal, PROTOCOL_VERSION, RUNTIME_ALREADY_CONNECTED_CLOSE_CODE,
 };
 use unc_runtime::ws_client::{
-    config::AdapterInfo, DrainOutcome, WsClient, WsClientConfig, DEFAULT_CONNECT_TIMEOUT,
-    DEFAULT_PING_INTERVAL,
+    DrainOutcome, WsClient, WsClientConfig, DEFAULT_CONNECT_TIMEOUT, DEFAULT_PING_INTERVAL,
 };
 use unc_runtime::RuntimeEngine;
 
@@ -55,7 +55,6 @@ fn create_client_with_mcp(
         url: url::Url::parse(&format!("ws://127.0.0.1:{port}/ws/runtime")).unwrap(),
         runtime_id: "01TEST00000000000000000000".into(),
         api_key: "test-api-key".into(),
-        attestation_mode: Default::default(),
         kbs_url: None,
         version: "0.1.0-test".into(),
         adapter_catalog: std::sync::Arc::new(unc_runtime::adapter::AdapterCatalog::new(vec![
@@ -206,7 +205,7 @@ async fn handshake_and_active_agents() {
     let (stream_epoch, high_water) = envelope_stream_barrier(&active_envelope);
     let empty_digest =
         unc_runtime::wire::active_agents_snapshot_digest(&[], stream_epoch, high_water);
-    assert_snapshot_digest(&active_envelope, empty_digest.as_str());
+    assert_snapshot_digest(&active_envelope, empty_digest);
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), client_handle).await;
@@ -679,7 +678,7 @@ async fn disconnected_spawn_failure_is_buffered_with_session_identity() {
     );
     let empty_digest =
         unc_runtime::wire::active_agents_snapshot_digest(&[], stream_epoch, high_water);
-    assert_snapshot_digest(&second_active, empty_digest.as_str());
+    assert_snapshot_digest(&second_active, empty_digest);
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), client_handle).await;
@@ -1331,7 +1330,6 @@ async fn the_opencode_auth_capability_follows_what_the_host_can_actually_do() {
                         .unwrap(),
                     runtime_id: "01TEST00000000000000000000".into(),
                     api_key: "test-api-key".into(),
-                    attestation_mode: Default::default(),
                     kbs_url: None,
                     version: "0.1.0-test".into(),
                     adapter_catalog: std::sync::Arc::new(

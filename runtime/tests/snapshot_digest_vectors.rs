@@ -23,12 +23,12 @@ fn vectors() -> Vec<SnapshotDigestVector> {
 fn rust_digest_matches_every_cross_language_vector() {
     for vector in vectors() {
         assert_eq!(
-            active_agents_snapshot_digest(
+            serde_json::to_value(active_agents_snapshot_digest(
                 &vector.agents,
                 vector.stream_epoch,
                 vector.state_sequence_high_water,
-            )
-            .as_str(),
+            ))
+            .unwrap(),
             vector.digest,
             "snapshot digest drifted for vector {}",
             vector.name
