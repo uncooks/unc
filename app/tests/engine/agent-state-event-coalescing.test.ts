@@ -365,7 +365,7 @@ describe("immutable runtime working AgentStateChanged history", () => {
   });
 
   it("preserves system state boundaries and another agent's working event", async () => {
-    const { db, taskId, coordinatorAgentId, workerAgentId } = await setup();
+    const { db, runtimeId, taskId, coordinatorAgentId, workerAgentId } = await setup();
 
     await sendState(runtimeId, workingPayload(workerAgentId, "Running · worker before system"));
     await sendState(runtimeId, workingPayload(coordinatorAgentId, "Running · coordinator"));
