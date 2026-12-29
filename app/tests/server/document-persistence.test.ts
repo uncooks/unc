@@ -761,7 +761,6 @@ describe("goal document terminal lifecycle", () => {
         taskId: goal.taskId,
         terminalEventId: closed.transitionId,
         commandId: ulid(),
-        expectedRevision: closed.revision,
         ingress: "browser",
         actionOwner: { ownerKind: "task", ownerId: null },
         proposal: { type: "retry_error", toPhase: "execute" },

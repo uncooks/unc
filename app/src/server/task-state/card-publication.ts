@@ -202,12 +202,8 @@ export function recordTaskCardUpsert(
 }
 
 /** Collect one owner-settlement demand; an uncollected transaction is rejected. */
-export function demandTaskCardUpsert(
-  tx: Tx,
-  target: LockedTaskCardMutation,
-  options: CardCursorRecordOptions = {},
-): Promise<void> {
-  if (!demandCardSettlement(tx, target, options)) registerTaskCardUpsert(tx, target, options);
+export function demandTaskCardUpsert(tx: Tx, target: LockedTaskCardMutation): Promise<void> {
+  if (!demandCardSettlement(tx, target)) registerTaskCardUpsert(tx, target);
   return Promise.resolve();
 }
 

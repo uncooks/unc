@@ -498,28 +498,11 @@ export async function remoteCredentialReadiness(db: AppDbOrTx, refs: readonly Re
 }
 
 /** @public Repository status includes the signing observation for its default branch. */
-export async function remoteConnections(
-  db: AppDbOrTx,
-  refs: readonly Request[],
-  observations: readonly (RemoteRef & {
-    branch: string;
-    forgeRepoId: string | null;
-    requiresSignedCommits: boolean | null;
-  })[] = [],
-) {
+export async function remoteConnections(db: AppDbOrTx, refs: readonly Request[]) {
   return (await resolve(db, refs, "automation", true)).map((r) => {
     if (!r) return null;
     const t = r.target;
-    const rules =
-      r.defaultRules ??
-      observations.find(
-        (o) =>
-          o.accountId === t.accountId &&
-          o.projectId === t.projectId &&
-          o.remoteId === t.remoteId &&
-          o.forgeRepoId === t.forgeRepoId &&
-          o.branch === t.defaultBranch,
-      );
+    const rules = r.defaultRules;
     const blocked = rules?.requiresSignedCommits === true;
     const problems = blocked
       ? [

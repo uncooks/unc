@@ -1736,20 +1736,37 @@ describe("goal child Result document staging", () => {
       number: f.source.proposal.number + 1,
       rootProposalId: otherId,
     });
+    const input = {
+      taskId: f.child.taskId,
+      resultId: f.acceptance.resultId,
+      attemptId: f.acceptance.attemptId,
+    };
+    // A Result item and its older frozen application can name different tips.
+    await f.db.insert(taskEffects).values({
+      id: ulid(),
+      taskId: input.taskId,
+      target: input.attemptId,
+      effectKind: "result_document_apply",
+      originCycle: 1,
+      state: "dead",
+      payload: { proposalIds: [otherId] },
+    });
     await expect(
       f.db.transaction((tx) =>
-        preflightResultDocumentProposalApplicationInTransaction(
-          tx,
-          {
-            taskId: f.child.taskId,
-            resultId: f.acceptance.resultId,
-            attemptId: f.acceptance.attemptId,
-          },
-          { additionalProposalIds: [otherId] },
-        ),
+        applyResultDocumentProposalsInTransaction(tx, {
+          ...input,
+          decidedByUserId: f.child.userId,
+          eventSource: "user",
+          eventAgentId: null,
+        }),
       ),
     ).rejects.toThrow("one final proposal per document");
     expect(await f.db.select().from(goalDocumentHeads)).toEqual([]);
+    const [attempt] = await f.db
+      .select()
+      .from(resultAttempts)
+      .where(eq(resultAttempts.id, f.acceptance.attemptId));
+    expect(attempt?.state).toBe("submitted");
   });
   it.each([false, true])(
     "publishes a staged head absent Result items without child live links (retained=%s)",

@@ -1,4 +1,3 @@
-import { gitlabBotCandidatesSql as candidatesSql } from "../connection-candidates";
 export { GITLAB_BOT_TOKEN_INVALID, gitlabBotCoverageEligibleSql } from "../connection-candidates";
 import { sql } from "drizzle-orm";
 import type { SealedEnvelope } from "@/lib/sealed-secret";
@@ -24,7 +23,6 @@ export async function loadGitlabBotEnvelope(
 
 export const gitlabBotCoverageSource: CoverageSource = {
   kind: "gitlab_bot",
-  candidatesSql,
   async issueCredential(db, candidate) {
     const [row] = await db
       .select({ config: accountIntegrations.config })

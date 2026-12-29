@@ -20,7 +20,10 @@ import { EFFECT_HANDLERS } from "@/server/task-state/effects/routing";
 export async function settleReservedMemberMerge(
   db: AppDb,
   input: MemberAcceptAndMergeInput,
-  hooks: MemberAcceptAndMergeHooks & { afterEffectLeased?: () => Promise<void> } = {},
+  hooks: MemberAcceptAndMergeHooks & {
+    afterCommandReserved?: () => Promise<void>;
+    afterEffectLeased?: () => Promise<void>;
+  } = {},
 ) {
   const admitted = await db.transaction((tx) => acceptAndMergeResultInTransaction(tx, input));
   assertReservedMemberMerge(admitted);

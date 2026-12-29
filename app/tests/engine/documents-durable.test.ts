@@ -671,35 +671,36 @@ describe("documents-durable", () => {
         markdown: "## State\n\nTwo.",
         rationale: "Confirm provider content.",
         cause: "test",
+        providerActorExternalId: "provider-editor",
         observedAt: new Date("2026-08-30T08:00:00.000Z"),
       };
 
-      await expect(
-        confirmProviderDocumentObservation(db, {
-          ...observationInput,
-          mappedUserId: "missing-user",
-        }),
-      ).rejects.toThrow();
-      await assertUnchanged();
-
-      await pglite.exec(`
-      CREATE FUNCTION fail_document_binding_advance() RETURNS trigger AS $$
-      BEGIN
-        RAISE EXCEPTION 'pointer advance refused';
-      END;
-      $$ LANGUAGE plpgsql;
-      CREATE TRIGGER fail_document_binding_advance
-      BEFORE UPDATE OF current_observation_id ON document_bindings
-      FOR EACH ROW EXECUTE FUNCTION fail_document_binding_advance();
-    `);
-      try {
-        await expect(confirmProviderDocumentObservation(db, observationInput)).rejects.toThrow();
-        await assertUnchanged();
-      } finally {
+      for (const [table, operation, reason] of [
+        ["document_observations", "INSERT", "observation insert refused"],
+        ["document_bindings", "UPDATE OF current_observation_id", "pointer advance refused"],
+      ] as const) {
         await pglite.exec(`
-        DROP TRIGGER IF EXISTS fail_document_binding_advance ON document_bindings;
-        DROP FUNCTION IF EXISTS fail_document_binding_advance();
-      `);
+          CREATE FUNCTION fail_provider_confirmation() RETURNS trigger AS $$
+          BEGIN
+            RAISE EXCEPTION '${reason}';
+          END;
+          $$ LANGUAGE plpgsql;
+          CREATE TRIGGER fail_provider_confirmation BEFORE ${operation} ON ${table}
+          FOR EACH ROW EXECUTE FUNCTION fail_provider_confirmation();
+        `);
+        try {
+          await expect(
+            confirmProviderDocumentObservation(db, observationInput),
+          ).rejects.toMatchObject({
+            cause: { message: reason },
+          });
+          await assertUnchanged();
+        } finally {
+          await pglite.exec(`
+            DROP TRIGGER fail_provider_confirmation ON ${table};
+            DROP FUNCTION fail_provider_confirmation();
+          `);
+        }
       }
 
       const confirmed = await confirmProviderDocumentObservation(db, observationInput);
@@ -711,6 +712,24 @@ describe("documents-durable", () => {
           observationId: confirmed.observationId,
           verifiedCurrentAt: observationInput.observedAt,
         },
+      });
+      const [observation] = await db
+        .select()
+        .from(documentObservations)
+        .where(eq(documentObservations.id, confirmed.observationId));
+      expect(observation).toMatchObject({
+        mappedUserId: null,
+        providerActorExternalId: observationInput.providerActorExternalId,
+        documentRevisionId: confirmed.document.revision.id,
+      });
+      const [revision] = await db
+        .select()
+        .from(documentRevisions)
+        .where(eq(documentRevisions.id, confirmed.document.revision.id));
+      expect(revision).toMatchObject({
+        sourceKind: "provider",
+        actorUserId: null,
+        canonicalMarkdown: observationInput.markdown,
       });
       if (!confirmed.document.resultRef) throw new Error("confirmed Result ref missing");
       await expect(

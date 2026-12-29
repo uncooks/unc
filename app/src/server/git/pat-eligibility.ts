@@ -6,7 +6,6 @@ import {
   accounts,
   projects,
   secrets,
-  type GitProvider,
 } from "@/server/db/schema";
 import { SECRET_NAMES } from "@/server/kbs/secret-names";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
@@ -18,7 +17,6 @@ interface PatRowsInput {
   /** Undefined for account inventory, null for pre-project setup. */
   projectId?: string | null;
   includeEnvelope?: true;
-  repository?: CandidateTarget;
 }
 
 /** One SQL snapshot of owners, slots and project admission. Ciphertext is opt-in. */
@@ -63,17 +61,6 @@ export function readPatRows(db: AppDbOrTx, input: PatRowsInput) {
               ),
             ),
           );
-  const repository = input.repository;
-  const repositoryMatch =
-    repository === undefined
-      ? undefined
-      : sql`${integrations.config}->>'provider' = ${repository.provider}
-          AND ${integrations.config}->>'origin' = ${repository.origin}
-          AND ${integrations.coverage} @> ${JSON.stringify([
-            repository.forgeRepoId !== undefined
-              ? { forgeRepoId: repository.forgeRepoId }
-              : { repoUrlKey: repository.repoUrlKey },
-          ])}::jsonb`;
   return db
     .select({
       id: integrations.id,
@@ -121,7 +108,6 @@ export function readPatRows(db: AppDbOrTx, input: PatRowsInput) {
         isNull(accounts.deletionStartedAt),
         liveProject,
         projectGrant,
-        repositoryMatch,
       ),
     )
     .orderBy(asc(integrations.createdAt), asc(integrations.id));
@@ -182,19 +168,3 @@ export function readPatSnapshot(row: PatSnapshotRow) {
     status: undated && status === "verified" ? "unverified" : status,
   } as const;
 }
-
-interface CandidateScope {
-  accountId: string;
-  projectId: string | null;
-  provider: GitProvider;
-  origin: string;
-}
-
-type CandidateTarget =
-  | (CandidateScope & { forgeRepoId: string; repoUrlKey?: never })
-  /** URL discovery is for pre-project setup; pinned remotes require the immutable id. */
-  | (Omit<CandidateScope, "projectId"> & {
-      projectId: null;
-      forgeRepoId?: never;
-      repoUrlKey: string;
-    });

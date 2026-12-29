@@ -924,7 +924,6 @@ describe("replacement goal-child first start", () => {
             taskId: fixture.replacementTaskId,
             terminalEventId: closedState.transitionId,
             commandId: `reopen-archived-${failureReason.slice(0, 24)}`,
-            expectedRevision: closedState.revision,
             ingress: "browser",
             actionOwner: { ownerKind: "task", ownerId: null },
             proposal: { type: "retry_error", toPhase: "execute" },

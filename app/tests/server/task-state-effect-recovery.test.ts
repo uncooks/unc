@@ -221,27 +221,29 @@ describe("task-state-effect-retry-exhaustion", () => {
     expect(await readOwner()).toEqual(before);
   });
 
-  it("keeps a failed restore CAS and expired lease from refunding or clearing evidence", async () => {
+  it("leaves the claim and retry evidence unchanged when the contention lease expired", async () => {
     const id = await seed();
     const claimed = await claim(id);
-    expect(
-      (
-        await deferEffectForContention(db, claimed, {
-          site: "restore",
-          predicate: eq(taskEffects.resultPublishStage, "create_dispatched"),
-          now: NOW,
-        })
-      ).outcome,
-    ).toBe("lost_lease");
-    expect((await row(id)).attempts).toBe(1);
     await db
       .update(taskEffects)
-      .set({ leaseExpiresAt: new Date(0) })
+      .set({
+        leaseExpiresAt: new Date(0),
+        retryLastError: "genuine prior failure",
+        retryAttempts: 2,
+      })
       .where(eq(taskEffects.id, id));
+    const before = await row(id);
+    expect(before).toMatchObject({
+      state: "leased",
+      attempts: 1,
+      leaseToken: claimed.leaseToken,
+      retryLastError: "genuine prior failure",
+      retryAttempts: 2,
+    });
     expect(
       (await deferEffectForContention(db, claimed, { site: "expired", now: NOW })).outcome,
     ).toBe("lost_lease");
-    expect((await row(id)).state).toBe("leased");
+    expect(await row(id)).toEqual(before);
   });
 
   const providerEffects: TaskEffectKind[] = [

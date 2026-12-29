@@ -1,6 +1,5 @@
 import { isLockContention } from "@/server/task-state/effects/lock-contention";
 import { appEpoch, lockCurrentBinding, type InstallationBinding } from "./installation-binding";
-import { githubAppCandidatesSql } from "../connection-candidates";
 import { and, eq } from "drizzle-orm";
 import { gitTokenBinding, sealSecret } from "@/lib/sealed-secret";
 import { accountIntegrations } from "@/server/db/schema";
@@ -117,7 +116,6 @@ export async function mintCoverageInstallationToken(
 
 export const githubAppCoverageSource: CoverageSource = {
   kind: "github_app",
-  candidatesSql: githubAppCandidatesSql,
   async issueCredential(db, candidate, input) {
     if (input.op === "webhook_admin") throw new WebhookAdminUnavailableError();
     const operation =

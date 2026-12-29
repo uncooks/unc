@@ -1803,8 +1803,7 @@ export interface CreateDocumentInput {
   kind?: string;
   body?: string;
   rationale: string;
-  placement?: DocumentPlacement;
-  task_id?: string;
+  placement?: "library";
 }
 
 interface NativeDocumentMutationOutcome {
@@ -1839,29 +1838,6 @@ async function assertFreshNativeDocumentMutationAuthority(
   if (!agent) throw new McpToolError("document agent is no longer authorized for this task");
 }
 
-const MANAGER_DOCUMENT_TASK_KINDS = ["regular", "goal", "collab"] as const;
-
-async function resolveManagerDocumentSourceTask(
-  db: AppDb | Tx,
-  session: ResolvedMcpSession,
-  taskRefValue: string,
-) {
-  const ref = parseUncRef(taskRefValue);
-  if (ref?.kind !== "task" || ref.projectSlug !== session.projectSlug) {
-    throw new McpToolError("invalid task_id");
-  }
-  const [task] = await db
-    .select({ id: tasks.id, number: tasks.number, title: tasks.title, kind: tasks.kind })
-    .from(tasks)
-    .where(and(eq(tasks.projectId, session.projectId), eq(tasks.number, ref.taskNumber)))
-    .for(TASK_ROW_LOCK)
-    .limit(1);
-  if (!task || !(MANAGER_DOCUMENT_TASK_KINDS as readonly string[]).includes(task.kind)) {
-    throw new McpToolError("task not found");
-  }
-  return task;
-}
-
 export async function mcpCreateDocument(
   db: AppDb,
   session: ResolvedMcpSession,
@@ -1875,13 +1851,7 @@ export async function mcpCreateDocument(
   const managerPlacement = input.placement;
   if (hasManagerAuthority(session)) {
     if (managerPlacement === undefined) throw new McpToolError("placement is required");
-    if (managerPlacement === "task" && input.task_id === undefined) {
-      throw new McpToolError("task_id is required for task placement");
-    }
-    if (managerPlacement === "library" && input.task_id !== undefined) {
-      throw new McpToolError("library documents do not take a task_id");
-    }
-  } else if (managerPlacement !== undefined || input.task_id !== undefined) {
+  } else if (managerPlacement !== undefined) {
     throw new McpToolError("only managers may choose document placement");
   }
   const recordManagerTaskId =
@@ -1889,8 +1859,7 @@ export async function mcpCreateDocument(
     session.source === "runtime" &&
     session.role === "coordinator" &&
     !session.isValidator &&
-    isManagerTask({ kind: session.taskKind, workflowId: session.workflowId }) &&
-    input.task_id === undefined;
+    isManagerTask({ kind: session.taskKind, workflowId: session.workflowId });
   const documentId = ulid();
   const revisionId = `revision_${ulid()}`;
 
@@ -1901,9 +1870,7 @@ export async function mcpCreateDocument(
         if (nativeOutcome) await assertFreshNativeDocumentMutationAuthority(tx, session);
         await lockProjectInsertFence(tx, session.projectId);
         const sourceTask = hasManagerAuthority(session)
-          ? input.task_id === undefined
-            ? null
-            : await resolveManagerDocumentSourceTask(tx, session, input.task_id)
+          ? null
           : ((
               await tx
                 .select({ id: tasks.id, number: tasks.number, title: tasks.title })
@@ -3516,7 +3483,6 @@ export interface ConfirmProviderDocumentObservationInput {
   providerContentHash?: string;
   providerMetadata?: CanvasObservationMetadata;
   providerActorExternalId?: string;
-  mappedUserId?: string;
   observedAt: Date;
 }
 
@@ -3559,7 +3525,7 @@ export async function confirmProviderDocumentObservation(
   const actor: ProviderDocumentMutationActor = {
     kind: "provider",
     projectId: input.projectId,
-    userId: input.mappedUserId ?? null,
+    userId: null,
   };
   const result = await withResultInputInvalidationDrain(db, () =>
     withCanvasDocumentLocks(
@@ -3746,7 +3712,7 @@ export async function confirmProviderDocumentObservation(
           providerMetadata: input.providerMetadata ?? null,
           cause: input.cause,
           providerActorExternalId: input.providerActorExternalId ?? null,
-          mappedUserId: input.mappedUserId ?? null,
+          mappedUserId: null,
           observedAt: input.observedAt,
           verifiedCurrentAt: input.observedAt,
           availability: "available",

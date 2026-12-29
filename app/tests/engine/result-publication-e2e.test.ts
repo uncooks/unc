@@ -4978,9 +4978,12 @@ describe("exact Result publication outbox", () => {
       expect(journal?.ownerKey).toBe(pinnedKey("possible", must(journal, "journal").id));
       const row = await effect(db, seeded.taskId);
       const admission = await exactCauseAdmission(db, seeded, row, "findPullRequests");
-      await recordExternalFailure(
-        db,
-        externalFailureReport(admission, new GitProviderError("private", 403, "forbidden")),
+      const cause = must(
+        await recordExternalFailure(
+          db,
+          externalFailureReport(admission, new GitProviderError("private", 403, "forbidden")),
+        ),
+        "recovery cause",
       );
       await db
         .update(taskEffects)
@@ -5016,11 +5019,7 @@ describe("exact Result publication outbox", () => {
       Object.assign(provider, recoveredRequest(status, body));
       await clearExternalFailureCauses(
         db,
-        {
-          accountId: seeded.accountId,
-          scopeKey: admission.key.scopeKey,
-          projectId: seeded.projectId,
-        },
+        { accountId: seeded.accountId, causeId: cause.id },
         "authorized test reset",
       );
       const beforeView = await effect(db, seeded.taskId);

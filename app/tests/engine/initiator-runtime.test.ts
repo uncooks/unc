@@ -225,7 +225,6 @@ describe("setup failure kernel edges", () => {
         taskId: s.taskId,
         terminalEventId: closed.transitionId,
         commandId: `test:reopen:${toPhase}:${s.taskId}`,
-        expectedRevision: closed.revision,
         ingress: "browser",
         actionOwner: { ownerKind: "task", ownerId: null },
         proposal: { type: "retry_error", toPhase },

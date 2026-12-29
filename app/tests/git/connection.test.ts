@@ -45,12 +45,8 @@ import {
   projectGitRemotes,
   secrets,
 } from "@/server/db/schema";
-import {
-  GITLAB_BOT_TOKEN_INVALID,
-  gitlabBotCoverageSource,
-  repoUrlHost,
-} from "@/server/git/gitlab-bot/coverage";
-import { gitlabBotMatchPathsSql } from "@/server/git/connection-candidates";
+import { GITLAB_BOT_TOKEN_INVALID, repoUrlHost } from "@/server/git/gitlab-bot/coverage";
+import { gitlabBotCandidatesSql, gitlabBotMatchPathsSql } from "@/server/git/connection-candidates";
 import { GITLAB_BOT_PROJECT_SPECIFICITY } from "@/server/git/connection-candidates";
 import {
   gitlabHostOps,
@@ -681,7 +677,7 @@ describe("GitLab bot coverage source", () => {
       { kind: "group", path: "a", rank: 1 },
     ]);
     const query = new PgDialect().sqlToQuery(
-      gitlabBotCoverageSource.candidatesSql({
+      gitlabBotCandidatesSql({
         projectId: sql`NULL::text`,
         accountId: sql`${ACCOUNT}::text`,
         provider: sql`'gitlab'::text`,

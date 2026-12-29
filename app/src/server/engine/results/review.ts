@@ -1031,8 +1031,6 @@ interface RequestResultChangesInput {
   attemptId: string;
   feedback: string;
   commandId: string;
-  expectedRevision?: number;
-  expectedCycle?: number;
   authorControlledFeedback?: string;
   /**
    * A browser change request grants the task the documents

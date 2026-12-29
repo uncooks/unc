@@ -868,15 +868,13 @@ export async function clearExternalFailureCauses(
   selector: {
     accountId: string | null;
     credentialKey?: string;
-    projectId?: string;
-    scopeKey?: string;
     errorClass?: string;
     causeId?: string;
   },
   _reason: string,
   signal?: AbortSignal,
 ): Promise<void> {
-  if (!selector.credentialKey && !selector.projectId && !selector.causeId)
+  if (!selector.credentialKey && !selector.causeId)
     throw new Error("External reset requires an exact selector");
   await externalMutationTransaction(
     db,
@@ -891,8 +889,6 @@ export async function clearExternalFailureCauses(
               ? isNull(causes.accountId)
               : eq(causes.accountId, selector.accountId),
             selector.credentialKey ? eq(causes.credentialKey, selector.credentialKey) : undefined,
-            selector.projectId ? eq(causes.projectId, selector.projectId) : undefined,
-            selector.scopeKey ? eq(causes.scopeKey, selector.scopeKey) : undefined,
             selector.errorClass ? eq(causes.errorClass, selector.errorClass) : undefined,
             selector.causeId ? eq(causes.id, selector.causeId) : undefined,
           ),

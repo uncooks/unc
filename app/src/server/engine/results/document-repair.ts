@@ -161,7 +161,6 @@ export async function recordResultDocumentRepairOpened(
     memoryMessage?: string;
     goalDocumentRepair?: GoalDocumentRepairRecord;
     goalDocumentResubmission?: true;
-    applicationEffectId?: string;
     applicationGeneration?: number;
   },
 ): Promise<RecordedResultDocumentRepair> {
@@ -182,8 +181,7 @@ export async function recordResultDocumentRepairOpened(
     )
     .limit(1);
   const applicationEffectId =
-    input.applicationEffectId ??
-    (input.applicationGeneration === undefined ? application?.id : undefined);
+    input.applicationGeneration === undefined ? application?.id : undefined;
   const applicationGeneration = input.applicationGeneration ?? application?.generation ?? undefined;
   const repairKey = `result-document-repair:${input.attemptId}${applicationEffectId ? `:${applicationEffectId}` : applicationGeneration !== undefined ? `:generation:${String(applicationGeneration)}` : ""}`;
   const payload: ResultDocumentRepairPayload = {

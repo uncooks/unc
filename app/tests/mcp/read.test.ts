@@ -1085,13 +1085,15 @@ describe("read(ref)", () => {
         targetType: "agent",
         targetAgentId: s.coordinator.id,
       });
-      const document = await mcpCreateDocument(db, session, {
-        title: "Read contract",
-        placement: "task",
-        task_id: formatTaskRef(s.projectSlug, s.taskNumber),
-        body: "# Body\n\nVerbatim.",
-        rationale: "Seed the read test.",
-      });
+      const document = await mcpCreateDocument(
+        db,
+        buildMcpSession(s, "coordinator", { runtimeId }),
+        {
+          title: "Read contract",
+          body: "# Body\n\nVerbatim.",
+          rationale: "Seed the read test.",
+        },
+      );
       const documentId = document.id;
       const [documentRow] = await db.select().from(documents).where(eq(documents.id, documentId));
       if (!documentRow) throw new Error("document fixture missing");
