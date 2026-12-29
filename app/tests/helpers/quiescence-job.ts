@@ -1,27 +1,37 @@
+import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { createTaskQuiescenceJob } from "@/server/engine/task-quiescence-job";
-import { executeDueWorkItem, type DueWorkBatchResult } from "@/server/scheduler/due-work";
+import { tasks } from "@/server/db/schema";
+import {
+  createTaskQuiescenceJob,
+  quiescenceClaimableSql,
+} from "@/server/engine/task-quiescence-job";
+import {
+  claimDueRows,
+  executeDueWorkItem,
+  type DueWorkBatchResult,
+} from "@/server/scheduler/due-work";
+import { quiescenceColumns } from "@/server/scheduler/due-work-columns";
 
+/** Select the fixture task without taking leases on other tasks in the test. */
 export async function runQuiescenceForTask(
   db: AppDb,
   options: { now?: Date; taskId: string },
 ): Promise<DueWorkBatchResult> {
-  const job = createTaskQuiescenceJob(db);
-  const claims = await job.claim(db, { limit: 100, now: options.now });
-  const result: DueWorkBatchResult = { claimed: 0, failed: 0, errors: [] };
-  for (const claim of claims) {
-    if (claim.row.id !== options.taskId) {
-      await db.transaction(async (tx) => {
-        for (const release of job.release?.(claim) ?? []) await release(tx);
-      });
-      continue;
-    }
-    result.claimed++;
-    const outcome = await executeDueWorkItem(job, claim);
-    if ("retryable" in outcome) {
-      result.failed++;
-      result.errors.push(outcome.error ?? new Error(outcome.retryable));
-    }
+  const leaseMs = 5 * 60_000;
+  const [row] = await claimDueRows(db, {
+    ...quiescenceColumns,
+    limit: 1,
+    now: options.now,
+    leaseMs,
+    extraPredicate: and(quiescenceClaimableSql(), eq(tasks.id, options.taskId)),
+  });
+  if (!row) return { claimed: 0, failed: 0, errors: [] };
+  const outcome = await executeDueWorkItem(createTaskQuiescenceJob(db, { leaseMs }), {
+    row,
+    now: options.now,
+  });
+  if ("retryable" in outcome) {
+    return { claimed: 1, failed: 1, errors: [outcome.error ?? new Error(outcome.retryable)] };
   }
-  return result;
+  return { claimed: 1, failed: 0, errors: [] };
 }
