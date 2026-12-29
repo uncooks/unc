@@ -1,3 +1,4 @@
+import { HOST_RUNTIME_CAPABILITIES } from "../helpers/runtime-capabilities";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { runtimeReservationCountSql } from "@/server/task-state/runtime-capacity";
 import { MAX_RUNTIME_AGENTS } from "@/lib/runtime-limits";
@@ -128,7 +129,6 @@ import {
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import type { CommandAckMessage } from "@/server/runtime/protocol";
 import {
-  HOST_RUNTIME_CAPABILITIES,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
   runtimeCommandBodySchema,
   TOOLCHAINS_CAPABILITY,

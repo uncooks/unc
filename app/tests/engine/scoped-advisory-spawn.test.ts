@@ -1,11 +1,9 @@
+import { HOST_RUNTIME_CAPABILITIES } from "../helpers/runtime-capabilities";
 import { checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { agentDataRemovals } from "@/server/db/schema";
 import { settleAgentDataRemoval } from "@/server/engine/agent-data-removal-settlement";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
-import {
-  HOST_RUNTIME_CAPABILITIES,
-  REPOSITORY_BOUND_PROVISION_CAPABILITIES,
-} from "@/server/runtime/protocol";
+import { REPOSITORY_BOUND_PROVISION_CAPABILITIES } from "@/server/runtime/protocol";
 import { type SealedEnvelope } from "@/lib/sealed-secret";
 import {
   agents,

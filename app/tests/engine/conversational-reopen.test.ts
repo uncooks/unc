@@ -1553,7 +1553,7 @@ describe("reopenCompletedTaskForAgent refuses conversational tasks", () => {
 });
 
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
-import { HOST_RUNTIME_CAPABILITIES } from "@/server/runtime/protocol";
+import { HOST_RUNTIME_CAPABILITIES } from "../helpers/runtime-capabilities";
 import { ensureQueuedInputOwner } from "@/server/engine/spawn-repair";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { deferredPostCommitWork } from "@/server/task-state/effects/deferred-dispatch";

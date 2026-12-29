@@ -56,7 +56,8 @@ import {
   type ControlPlaneToRuntimeMessage,
   type RuntimeSignal,
 } from "@/server/runtime/protocol";
-import { mapWireStateToDbAgentState, runtimeWebSocketDeps } from "@/server/runtime/signals";
+import { runtimeWebSocketDeps } from "@/server/runtime/signals";
+import { mapWireStateToDbAgentState } from "@/server/runtime/signals/agent-state";
 import { and, eq, sql } from "drizzle-orm";
 import {
   agents,
