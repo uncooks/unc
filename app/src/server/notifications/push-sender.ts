@@ -602,21 +602,3 @@ export async function sendClaimedNotificationPush(
       .where(owned(claim));
   }
 }
-
-/** Rows run concurrently so a batch cannot consume its leases waiting for I/O. */
-export async function runNotificationPushSender(
-  db: AppDb,
-  options: NotificationPushSenderOptions = {},
-): Promise<void> {
-  const claims = await claimDueNotificationPushes(db, { now: options.now });
-  await Promise.all(
-    claims.map(async (claim) => {
-      try {
-        await sendClaimedNotificationPush(db, claim, options);
-      } catch {
-        console.warn("[notification-push] claimed row failed");
-        await failClaimedPush(db, claim, "notification push execution failed");
-      }
-    }),
-  );
-}

@@ -1,3 +1,5 @@
+import type { AppDb } from "@/server/db/client";
+import { drainDueJob } from "../helpers/drain-due-job";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { formatPlanRevisionRef, formatTaskRef } from "@/lib/unc-ref";
 import { describe, expect, it, beforeEach } from "vitest";
@@ -17,8 +19,6 @@ import { DEFAULT_POLL_GUARDRAIL_SETTINGS } from "@/lib/guardrails";
 import {
   endTaskPollGuardrailEpisodes,
   POLL_GUARDRAIL_LEASE_MS,
-  POLL_GUARDRAIL_MAX_RETENTION_DELETES,
-  retainPollGuardrailEpisodes,
   sweepPollGuardrailInterrupts,
 } from "@/server/engine/poll-guardrails";
 import { deliverOrQueueToAgent } from "@/server/engine/delivery";
@@ -78,6 +78,15 @@ async function insertPollEpisode(
     endReason: args.endedAt ? (args.endReason ?? "interrupt_terminal") : null,
   });
   return id;
+}
+
+const retentionBatchLimit = 500;
+async function runPollHistoryRetention(db: AppDb, now?: Date): Promise<void> {
+  const result = await drainDueJob(db, "poll-guardrail-history-retention", now, {
+    limit: retentionBatchLimit,
+    maxBatches: 1,
+  });
+  expect(result.failed).toBe(0);
 }
 
 describe("persisted poll guardrail episodes", () => {
@@ -173,7 +182,7 @@ describe("persisted poll guardrail episodes", () => {
         claimAttempts: 1,
       });
 
-      await retainPollGuardrailEpisodes(
+      await runPollHistoryRetention(
         db,
         new Date((episode?.endedAt?.getTime() ?? Date.now()) + 31 * 86_400_000),
       );
@@ -567,7 +576,7 @@ describe("persisted poll guardrail episodes", () => {
       });
       const endedAt = episode?.endedAt?.getTime() ?? Number.NaN;
       expect(episode?.retentionDueAt?.getTime()).toBe(endedAt + 30 * 86_400_000);
-      await retainPollGuardrailEpisodes(db, new Date(endedAt + 31 * 86_400_000));
+      await runPollHistoryRetention(db, new Date(endedAt + 31 * 86_400_000));
       expect(await db.select().from(pollGuardrailEpisodes)).toEqual([]);
     } finally {
       await destroyTestDatabase(pglite);
@@ -977,7 +986,7 @@ describe("persisted poll guardrail episodes", () => {
       const worker = s.worker;
       if (!worker) throw new Error("expected worker");
       const old = new Date("2025-01-01T00:00:00.000Z");
-      const terminalRows = Array.from({ length: POLL_GUARDRAIL_MAX_RETENTION_DELETES + 1 }, () => ({
+      const terminalRows = Array.from({ length: retentionBatchLimit + 1 }, () => ({
         id: ulid(),
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -999,11 +1008,14 @@ describe("persisted poll guardrail episodes", () => {
         await db.insert(pollGuardrailEpisodes).values(terminalRows.slice(offset, offset + 100));
       }
       await insertPollEpisode(db, { taskId: s.taskId, agentId: s.coordinator.id });
+      // These deadlines precede every terminal row's deadline, even in a full batch.
+      const protectedEndedAt = new Date("2024-12-01T00:00:00.000Z");
+      const protectedIds: string[] = [];
       for (const status of ["claimed", "dispatching"] as const) {
-        await insertPollEpisode(db, {
+        const id = await insertPollEpisode(db, {
           taskId: s.taskId,
           agentId: worker.id,
-          endedAt: old,
+          endedAt: protectedEndedAt,
           endReason: "settings_changed",
           interruptDueAt: old,
           actions: {
@@ -1023,12 +1035,17 @@ describe("persisted poll guardrail episodes", () => {
             },
           },
         });
+        protectedIds.push(id);
       }
 
-      await retainPollGuardrailEpisodes(db, new Date("2026-08-12T00:00:00.000Z"));
+      await runPollHistoryRetention(db, new Date("2026-08-12T00:00:00.000Z"));
       const rows = await db.select().from(pollGuardrailEpisodes);
       expect(rows).toHaveLength(4);
       expect(rows.filter((row) => row.endedAt === null)).toHaveLength(1);
+      expect(rows.filter((row) => protectedIds.includes(row.id))).toMatchObject([
+        { retentionDueAt: new Date("2024-12-31T00:00:00.000Z"), retentionClaimToken: null },
+        { retentionDueAt: new Date("2024-12-31T00:00:00.000Z"), retentionClaimToken: null },
+      ]);
       expect(
         rows
           .map((row) => row.actions.interrupt?.status)

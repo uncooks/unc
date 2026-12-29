@@ -168,10 +168,8 @@ import { commitResultSubmission } from "@/server/engine/results/submission";
 import { loadTaskResultViews } from "@/server/engine/results/task-view";
 import { reopenCompletedTaskForAgent } from "@/server/engine/review";
 
-import {
-  ValidationCancellationConflictError,
-  cancelValidationRound,
-} from "@/server/engine/validation-rounds";
+import { ValidationCancellationConflictError } from "@/server/engine/validation-rounds";
+import { runValidationCancellation } from "../helpers/validation-cancellation";
 import {
   GitProviderError,
   GitProviderMergeRacedError,
@@ -4357,7 +4355,7 @@ describe("provider receipt Result reconciliation", () => {
           repairedRoundIds: [round.roundId],
         });
       } else if (writer === "validation round cancellation") {
-        await cancelValidationRound(db, {
+        await runValidationCancellation(db, {
           roundId: round.roundId,
           target: {
             kind: "result",

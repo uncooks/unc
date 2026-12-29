@@ -51,7 +51,6 @@ import type { TaskEntityDependencySource } from "@/server/task-state/entity-depe
 import {
   armValidationCancellationNoticeInTransaction,
   validationCancellationHeader,
-  dispatchValidationCancellationNotices,
 } from "@/server/engine/validation-cancellation-notice";
 import { validationAssignment } from "@/server/engine/validation-assignment";
 import { lockExecutingGoal } from "@/server/task-state/goal-execution";
@@ -1744,14 +1743,6 @@ export async function applyLockedValidationCancellation(
   };
 }
 
-export async function cancelValidationRoundInTransaction(
-  tx: Tx,
-  request: ValidationCancellationRequest,
-): Promise<ValidationCancellationResult> {
-  const locked = await discoverAndLockValidationCancellation(tx, request);
-  return applyLockedValidationCancellation(tx, locked);
-}
-
 interface CurrentResultValidationInput {
   taskId: string;
   reason: string;
@@ -1842,17 +1833,6 @@ export function discoverPlanDecisionValidationCancellation(
     ...input,
     policy: "plan_decision_exact_round",
   });
-}
-
-export async function cancelValidationRound(
-  db: AppDb,
-  request: ValidationCancellationRequest,
-): Promise<ValidationCancellationResult> {
-  const result = await withNotificationPublicationTransaction(db, (tx) =>
-    cancelValidationRoundInTransaction(tx, request),
-  );
-  await dispatchValidationCancellationNotices(db, request.target.taskId);
-  return result;
 }
 
 /**

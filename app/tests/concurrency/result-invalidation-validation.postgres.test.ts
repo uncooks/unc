@@ -15,7 +15,8 @@ import {
 } from "@/server/db/schema";
 import { invalidateChangedFrozenResultInputs } from "@/server/engine/results/invalidation";
 import { completeValidationPass } from "@/server/engine/validation";
-import { cancelValidationRound, openRound } from "@/server/engine/validation-rounds";
+import { openRound } from "@/server/engine/validation-rounds";
+import { runValidationCancellation } from "../helpers/validation-cancellation";
 import { resumeRetryParkedAgent } from "@/server/engine/scheduled-dispatch";
 import { createValidatorTopology, scaffoldTask } from "../helpers/fixtures";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
@@ -213,7 +214,7 @@ describePostgres("Result invalidation and validator retry races", () => {
         if (outcome.status === "rejected") throw rejectedError(outcome);
         throw new Error("validator retry settled before the selection barrier");
       }
-      await cancelValidationRound(canceller.db, {
+      await runValidationCancellation(canceller.db, {
         roundId: value.opened.roundId,
         target: {
           kind: "result",

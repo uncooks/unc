@@ -135,7 +135,7 @@ import {
   dispatchManualAgentSpawn,
 } from "@/server/engine/spawn-repair";
 import * as spawnRepairModule from "@/server/engine/spawn-repair";
-import { drainTaskQuiescenceJobs } from "@/server/engine/task-quiescence-job";
+import { runQuiescenceForTask } from "../helpers/quiescence-job";
 import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 import {
   handleRuntimeSignal,
@@ -148,11 +148,11 @@ import { readSchedulerRetryResumeCandidates } from "@/server/scheduler/tick";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import {
-  cancelValidationRound,
   openRound,
   promoteDeferredValidationPasses,
   settleRoundIfTerminal,
 } from "@/server/engine/validation-rounds";
+import { runValidationCancellation } from "../helpers/validation-cancellation";
 import { failRunningValidationsForAgent, requestValidation } from "@/server/engine/validation";
 import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
@@ -1308,7 +1308,7 @@ describe("a review dream interrupted by a provider overload on a goal-owned chil
 
     const quiesce = async () => {
       await flushBackgroundWork();
-      await drainTaskQuiescenceJobs(db, { taskId: child.taskId });
+      await runQuiescenceForTask(db, { taskId: child.taskId });
       await flushBackgroundWork();
     };
 
@@ -1928,7 +1928,7 @@ describe("scheduled retry validator authority", () => {
       agentId: value.validator.id,
       testHooks: {
         afterSelection: async () => {
-          await cancelValidationRound(value.f.db, {
+          await runValidationCancellation(value.f.db, {
             roundId: value.roundId,
             target: {
               kind: "result",

@@ -3,8 +3,7 @@ import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { plans, tasks, todos, userNotifications } from "@/server/db/schema";
-import { recoverPlanGateAfterValidatorLoss } from "@/server/engine/auto-validation";
+import { plans, tasks, todos } from "@/server/db/schema";
 import { closeExactTodoOwner } from "@/server/engine/validation-rounds";
 import { mcpAskUser } from "@/server/engine/todo-create";
 import {
@@ -15,7 +14,6 @@ import {
 } from "@/server/engine/todos";
 import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { applyTaskOwnerMutations } from "@/server/task-state/owner-mutations";
-import type { SessionAuthority } from "@/server/runtime/session-authority";
 import * as notifications from "@/server/notifications/notifications";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { buildMcpSession, scaffoldTask } from "../helpers/fixtures";
@@ -48,54 +46,6 @@ async function pendingPlan() {
   const plan = must((await db.select().from(plans).where(eq(plans.id, planId)))[0], "pending plan");
   return { f, plan };
 }
-
-describe("producer matrix: auto-validation validator loss", () => {
-  it.each([false, true])("raises the exact pending plan card, fenced=%s", async (fenced) => {
-    const { f, plan } = await pendingPlan();
-    await db.update(tasks).set({ validationEffort: "light" }).where(eq(tasks.id, f.taskId));
-    const authority: SessionAuthority = {
-      runtimeId: "test-runtime",
-      connectionId: "test-session",
-      activeConnectionSeq: 1,
-      assertHeld: () => Promise.resolve(),
-      runFenced: (connection, fn) => connection.transaction((tx) => fn(tx)),
-    };
-    await recoverPlanGateAfterValidatorLoss(db, f.taskId, fenced ? authority : undefined);
-    await expectProducedNotification(db, f, "planApproval", `plan:${plan.id}`);
-  });
-  it("effort off and rejected plan gates produce no card", async () => {
-    const { f, plan } = await pendingPlan();
-    await recoverPlanGateAfterValidatorLoss(db, f.taskId);
-    expect(await db.select().from(userNotifications)).toEqual([]);
-    await db.update(tasks).set({ validationEffort: "light" }).where(eq(tasks.id, f.taskId));
-    await db.update(plans).set({ approvalStatus: "rejected" }).where(eq(plans.id, plan.id));
-    await recoverPlanGateAfterValidatorLoss(db, f.taskId);
-    expect(await db.select().from(userNotifications)).toEqual([]);
-  });
-  it("owner transaction rollback discards the producer row and snapshot", async () => {
-    const { f } = await pendingPlan();
-    await db.update(tasks).set({ validationEffort: "light" }).where(eq(tasks.id, f.taskId));
-    const publish = vi
-      .spyOn(notifications, "publishNotificationSnapshots")
-      .mockResolvedValue(undefined);
-    vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    const authority: SessionAuthority = {
-      runtimeId: "test-runtime",
-      connectionId: "test-session",
-      activeConnectionSeq: 1,
-      assertHeld: () => Promise.resolve(),
-      runFenced: (connection, fn) =>
-        connection.transaction(async (tx) => {
-          await fn(tx);
-          expect(await tx.select().from(userNotifications)).toHaveLength(1);
-          throw new Error("owner rollback");
-        }),
-    };
-    await recoverPlanGateAfterValidatorLoss(db, f.taskId, authority);
-    expect(await db.select().from(userNotifications)).toEqual([]);
-    expect(publish).not.toHaveBeenCalled();
-  });
-});
 
 describe("resolve-writer matrix", () => {
   it("terminal closure application resolves an open user question", async () => {

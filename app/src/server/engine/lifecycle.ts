@@ -4331,7 +4331,7 @@ export async function initiateCoordinatorDreaming(
   // this function. In that window two things can invalidate the dream:
   //   - a benign PTY repaint flips the coordinator idle→working (it is mid-turn,
   //     not settled), or
-  //   - the user answers an open question, which `resumeTaskFromReview` flips
+  //   - the user answers an open question, which the review-exit command flips
   //     review→running and delivers the answer to the (still-`idle`-in-DB)
   //     coordinator.
   // Either way the coordinator is no longer settled-at-review and the dream

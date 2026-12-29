@@ -1,4 +1,4 @@
-import { drainTaskQuiescenceJobs } from "@/server/engine/task-quiescence-job";
+import { runQuiescenceForTask } from "../helpers/quiescence-job";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -94,7 +94,7 @@ async function seedHeldReviewDream(db: Db, claimAgeMs = 0) {
 
   // Idle demand is processed while the claim is still in flight.
   await armTaskQuiescence(db, fixture.taskId);
-  expect(await drainTaskQuiescenceJobs(db, { taskId: fixture.taskId })).toMatchObject({
+  expect(await runQuiescenceForTask(db, { taskId: fixture.taskId })).toMatchObject({
     claimed: 1,
     failed: 0,
   });
@@ -121,7 +121,7 @@ async function expectClaimGoneAndDreamClaimed(
       .where(eq(pendingAgentInputs.id, seeded.pendingId)),
   ).toEqual([]);
   expect(await dreamRequestedAt(db, seeded.fixture.coordinator.id)).toBeNull();
-  await drainTaskQuiescenceJobs(db, { taskId: seeded.fixture.taskId });
+  await runQuiescenceForTask(db, { taskId: seeded.fixture.taskId });
   expect(await dreamRequestedAt(db, seeded.fixture.coordinator.id)).toBeInstanceOf(Date);
 }
 
@@ -241,7 +241,7 @@ describe("ActiveAgents dropped-claim durable demand", () => {
         .where(eq(tasks.id, seeded.source.taskId));
       expect(target?.due).toBeInstanceOf(Date);
       expect(source?.due).toBeNull();
-      await drainTaskQuiescenceJobs(db, { taskId: fixture.taskId });
+      await runQuiescenceForTask(db, { taskId: fixture.taskId });
       expect(await dreamRequestedAt(db, fixture.coordinator.id)).toBeInstanceOf(Date);
     } finally {
       await destroyTestDatabase(pglite);
@@ -322,7 +322,7 @@ async function seedSentReviewDream(db: Db) {
     createdAt: new Date(Date.now() - 60 * 60 * 1000),
   });
   await armTaskQuiescence(db, fixture.taskId);
-  await drainTaskQuiescenceJobs(db, { taskId: fixture.taskId });
+  await runQuiescenceForTask(db, { taskId: fixture.taskId });
   const requestedAt = await dreamRequestedAt(db, fixture.coordinator.id);
   expect(requestedAt).toBeInstanceOf(Date);
   const [prompt] = await db

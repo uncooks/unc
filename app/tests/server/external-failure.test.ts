@@ -19,7 +19,6 @@ import {
   type ExternalAdmission,
   lockOwnersSkipLocked,
   markUnblockPending,
-  createExternalFailureUnblockSweepJob,
   externalBlockedWorkSql,
   bumpCredentialEpoch,
   classifyExternalFailure,
@@ -41,6 +40,7 @@ import {
   withExternalCause,
   type ExternalCauseKey,
 } from "@/server/external-failure";
+import { createExternalFailureUnblockSweepJob } from "@/server/external-failure/unblock-sweep";
 import {
   GitProviderError,
   ProjectRepositoryMismatchError,

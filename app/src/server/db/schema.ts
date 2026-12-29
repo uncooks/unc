@@ -2702,7 +2702,7 @@ export const tasks = pgTable(
      * Set once the "task ready for review" push has actually been sent —
      * gated on CI (see `maybeNotifyTaskReview`), not on the raw status flip.
      * Null = not yet notified. Cleared on any flip back to `running`
-     * (resumeTaskFromReview / resumeTaskFromFailed / reopenCompletedTaskForAgent)
+     * (resumeTaskFromReviewInTransaction / resumeTaskFromFailed / reopenCompletedTaskForAgent)
      * so a later review cycle can notify again once CI settles.
      */
     ciGreenNotifiedAt: timestamp("ci_green_notified_at", { mode: "date", withTimezone: true }),

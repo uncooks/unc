@@ -107,7 +107,7 @@ import {
 } from "../helpers/provider-proposal-fixtures";
 import { seedSubmittedResult, seedSubmittedGoalChildResult } from "../helpers/result-fixtures";
 import { withTaskExecutionPolicy, taskCreationPolicy } from "@/lib/task-policy";
-import { requestResultChanges } from "@/server/engine/results/review";
+import { requestResultChangesAs } from "@/server/engine/results/review";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { requestTaskReplanning } from "@/server/engine/replanning";
 import { releaseApprovedPlan } from "@/server/engine/plan";
@@ -492,11 +492,11 @@ describePostgres("project-then-tasks lock order", () => {
     const before = await deadlockCount(env, [actor, batchLocker]);
     await gate.query("BEGIN");
     await gate.query("SELECT id FROM tasks WHERE id = $1 FOR SHARE", [collab.taskId]);
-    const review = requestResultChanges(actor.db, {
+    const review = requestResultChangesAs(actor.db, {
       taskId: collab.taskId,
       resultId: submitted.resultId,
       attemptId: submitted.attemptId,
-      actorUserId: collab.userId,
+      actor: { kind: "user", id: collab.userId },
       feedback: "Revise the collab result",
       commandId: `changes-${ulid()}`,
     });

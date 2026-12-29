@@ -27,7 +27,7 @@ import {
   type ControlPlaneToRuntimeMessage,
 } from "@/server/runtime/protocol";
 import type { RuntimeRelayRequest } from "@/server/replica/runtime-port";
-import { recoverTerminalRequest, pinnedBody } from "@/server/engine/results/pinned-request";
+import { recover, pinnedBody } from "@/server/engine/results/pinned-request";
 import {
   preparePinnedFence,
   lockPinnedPublication,
@@ -13324,7 +13324,7 @@ describePostgres("account Git PAT authority races", () => {
         expect(await journal()).toEqual(rows);
         const operationId = row.id;
         async function rejectAmbiguousBodies(
-          read: typeof publish | (() => ReturnType<typeof recoverTerminalRequest>),
+          read: typeof publish | (() => ReturnType<typeof recover>),
           expected: { kind: "unresolved" } | null,
         ) {
           const marked = body;
@@ -13384,8 +13384,8 @@ describePostgres("account Git PAT authority races", () => {
           ).toEqual({ outcome: "succeeded" });
           expect(sendRuntimeCommand).toHaveBeenCalledTimes(calls);
           const cleanup = () =>
-            withProviderEffectDispatch(db, close, () =>
-              recoverTerminalRequest(db, {
+            withProviderEffectDispatch(db, close, async () => {
+              const cleanupFence = await preparePinnedFence(db, {
                 taskId,
                 projectId,
                 cycle: 1,
@@ -13393,8 +13393,9 @@ describePostgres("account Git PAT authority races", () => {
                 headBranch: "work",
                 baseBranch: "main",
                 producer: { kind: "cleanup", effect: close },
-              }),
-            );
+              });
+              return recover(db, cleanupFence, row.id);
+            });
           if (port) {
             const url = status.webUrl;
             status.webUrl = item.url = url.replace(":80/", "/");

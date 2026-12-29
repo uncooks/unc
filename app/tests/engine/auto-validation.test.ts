@@ -6,7 +6,9 @@ import {
   expectProducedNotification,
   raiseTestNotification,
   notificationRow,
+  subscribeTestNotifications,
 } from "../helpers/notifications";
+import { must } from "../helpers/assert";
 /** Validation effort gates use real owner writes and mocked runtime delivery. */
 import { actionCredentials, validationCredentials } from "../helpers/action-envelope";
 import {
@@ -99,6 +101,7 @@ import {
   legacyWorktreeStatus,
 } from "../helpers/result-probe-runtime";
 import { mcpSubmitPlan as mcpSubmitPlanRaw, recordPlanApproval } from "@/server/engine/plan";
+import { recordPlanValidationUnavailable } from "@/server/engine/plan-validation";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { completeValidationPass, failRunningValidationsForAgent } from "@/server/engine/validation";
 import {
@@ -127,7 +130,7 @@ import {
   testSignalContext,
 } from "../helpers/runtime-signal";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
-import { drainTaskQuiescenceJobs } from "@/server/engine/task-quiescence-job";
+import { runQuiescenceForTask } from "../helpers/quiescence-job";
 import { submitResult } from "@/server/engine/results/service";
 import { ensureResultAttemptValidation } from "@/server/engine/results/validation";
 import { resolveResultPolicy } from "@/server/engine/results/policy";
@@ -137,7 +140,7 @@ import { resultAssessmentSafetyBlocker } from "@/server/engine/results/assessmen
 import {
   acceptResultAttempt,
   maybeAutoAcceptResultAttempt,
-  requestResultChanges,
+  requestResultChangesAs,
 } from "@/server/engine/results/review";
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import { recomputeTaskEntityFields } from "@/server/task-state/entity-recompute";
@@ -2395,11 +2398,11 @@ describe("user-requested lineages", () => {
           .from(taskStates)
           .where(eq(taskStates.taskId, s.taskId));
         if (state?.phase === "execute") return;
-        await requestResultChanges(db, {
+        await requestResultChangesAs(db, {
           taskId: s.taskId,
           resultId: attempt.resultId,
           attemptId: attempt.attemptId,
-          actorUserId: s.userId,
+          actor: { kind: "user", id: s.userId },
           feedback: "Change it.",
           commandId: `send-back:${attempt.attemptId}`,
         });
@@ -2499,11 +2502,11 @@ describe("user-requested lineages", () => {
         .from(taskStates)
         .where(eq(taskStates.taskId, s.taskId));
       if (state?.phase !== "execute")
-        await requestResultChanges(db, {
+        await requestResultChangesAs(db, {
           taskId: s.taskId,
           resultId: submitted.resultId,
           attemptId: submitted.attemptId,
-          actorUserId: s.userId,
+          actor: { kind: "user", id: s.userId },
           feedback: "Change it.",
           commandId: "send-back-errored",
         });
@@ -3533,7 +3536,121 @@ describe("result gate", () => {
 
 /* ——————————————————————————— Validator loss mid-plan-gate ——————————————— */
 
-describe("recoverPlanGateAfterValidatorLoss", () => {
+describe("Plan gate after validator loss", () => {
+  async function runningPlanPass(db: TestDb) {
+    const s = await setup(db, {
+      taskStatus: "planning",
+      requirePlanApproval: true,
+      coordinatorState: "idle",
+      workerState: "idle",
+    });
+    await makeWorkerValidator(db, s.workerRoleId);
+    await setEffort(db, s.taskId, "light");
+    const plan = await mcpSubmitPlan(db, buildMcpSession(s, "coordinator"), "Phase 1");
+    const pass = must((await validationsOfKind(db, s.taskId, "plan"))[0], "running Plan pass");
+    expect(pass).toMatchObject({ status: "running", planId: plan.planId });
+    await flushBackgroundWork();
+    return {
+      s,
+      input: {
+        taskId: s.taskId,
+        planId: plan.planId,
+        validationId: pass.id,
+        commandId: ulid(),
+        reason: "Validator unavailable",
+        expectedValidatorExecutionGeneration: pass.validatorExecutionGeneration,
+        keepValidatorProcess: true,
+      },
+    };
+  }
+
+  it("refuses unavailable settlement for a rejected Plan with an open pass", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { s, input } = await runningPlanPass(db);
+      // Keep the delayed pass live so the locked Plan status decides the outcome.
+      await db.update(plans).set({ approvalStatus: "rejected" }).where(eq(plans.id, input.planId));
+      const before = await resolveTaskState(db, s.taskId);
+      expect(before).toMatchObject({ phase: "plan", currentPlanId: input.planId });
+      expect(before?.planGate).not.toBe("awaiting_user");
+
+      await expect(recordPlanValidationUnavailable(db, input)).rejects.toThrow(
+        "current plan is not pending",
+      );
+      expect(await resolveTaskState(db, s.taskId)).toEqual(before);
+      expect((await latestPlan(db, s.taskId))?.approvalStatus).toBe("rejected");
+      expect(await validationsOfKind(db, s.taskId, "plan")).toMatchObject([{ status: "running" }]);
+      expect(
+        await db
+          .select()
+          .from(userNotifications)
+          .where(
+            and(
+              eq(userNotifications.taskId, s.taskId),
+              eq(userNotifications.category, "planApproval"),
+            ),
+          ),
+      ).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("rolls back the unavailable settlement card without publishing a snapshot", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { s, input } = await runningPlanPass(db);
+      const subjectRef = `plan:${input.planId}`;
+      const subscriber = subscribeTestNotifications(s);
+      try {
+        const transaction = db.transaction.bind(db);
+        const rollback = new Error("rollback unavailable settlement");
+        const trap = vi.spyOn(db, "transaction").mockImplementation((run, config) =>
+          transaction(async (tx) => {
+            const result = await run(tx);
+            const [pass] = await tx
+              .select({ status: validations.status })
+              .from(validations)
+              .where(eq(validations.id, input.validationId));
+            if (pass?.status !== "unavailable") return result;
+            expect(
+              await tx
+                .select()
+                .from(userNotifications)
+                .where(eq(userNotifications.taskId, s.taskId)),
+            ).toMatchObject([{ category: "planApproval", subjectRef, state: "pending" }]);
+            throw rollback;
+          }, config),
+        );
+        try {
+          await expect(recordPlanValidationUnavailable(db, input)).rejects.toBe(rollback);
+        } finally {
+          trap.mockRestore();
+        }
+        await flushBackgroundWork();
+        expect(await db.select().from(userNotifications)).toEqual([]);
+        expect(subscriber.clients).toEqual([[], []]);
+        expect(await validationsOfKind(db, s.taskId, "plan")).toMatchObject([
+          { status: "running" },
+        ]);
+
+        await recordPlanValidationUnavailable(db, input);
+        const card = await expectProducedNotification(db, s, "planApproval", subjectRef);
+        for (const frames of subscriber.clients) {
+          expect(frames).toEqual([
+            expect.objectContaining({
+              cards: [expect.objectContaining({ id: card.id, category: "planApproval" })],
+            }),
+          ]);
+        }
+      } finally {
+        subscriber.close();
+      }
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("producer matrix: plan-validation unavailable, requirePlanApproval=true: leaves the plan pending and pushes the user (no subagent nudge anywhere)", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -3553,6 +3670,11 @@ describe("recoverPlanGateAfterValidatorLoss", () => {
       if (!s.worker) throw new Error("expected worker");
       await db.update(agents).set({ state: "errored" }).where(eq(agents.id, s.worker.id));
       await failRunningValidationsForAgent(db, s.worker.id, 0);
+      await expect(resolveTaskState(db, s.taskId)).resolves.toMatchObject({
+        phase: "plan",
+        planGate: "awaiting_user",
+        activePlanValidationRoundId: null,
+      });
 
       // The pass is errored and its question closed; the held plan stays
       // pending for the USER (no auto-approve, no subagent fallback nudge).
@@ -3616,6 +3738,11 @@ describe("recoverPlanGateAfterValidatorLoss", () => {
       if (!s.worker) throw new Error("expected worker");
       await db.update(agents).set({ state: "errored" }).where(eq(agents.id, s.worker.id));
       await failRunningValidationsForAgent(db, s.worker.id, 0);
+      await expect(resolveTaskState(db, s.taskId)).resolves.toMatchObject({
+        phase: "plan",
+        planGate: "awaiting_user",
+        activePlanValidationRoundId: null,
+      });
 
       expect((await latestPlan(db, s.taskId))?.approvalStatus).toBe("pending");
       expect(await readTaskStatus(db, (await loadTask(db, s.taskId))?.id)).toBe("planning");
@@ -4319,7 +4446,7 @@ describe("deferred solo Result round", () => {
       expect(coordinator?.dreamingRequestedAt).toBeNull();
       expect(coordinator?.lastDreamCompletedAt).toBeInstanceOf(Date);
 
-      await drainTaskQuiescenceJobs(db, { taskId: s.taskId });
+      await runQuiescenceForTask(db, { taskId: s.taskId });
       expect(await validationsOfKind(db, s.taskId, "result")).toMatchObject([
         { status: "running", attemptId: submitted.attemptId },
       ]);
@@ -4410,11 +4537,11 @@ describe("deferred solo Result round", () => {
             commandId: "deferred-owner-accept",
           });
         else
-          await requestResultChanges(db, {
+          await requestResultChangesAs(db, {
             taskId: s.taskId,
             resultId: submitted.resultId,
             attemptId: submitted.attemptId,
-            actorUserId: s.userId,
+            actor: { kind: "user", id: s.userId },
             feedback: "Change it.",
             commandId: "deferred-owner-changes",
           });

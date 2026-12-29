@@ -181,7 +181,6 @@ import {
 } from "@/server/lifecycle/projector";
 import { getMcpJwtSecret, signMcpJwt } from "@/server/mcp/auth";
 import { formatTaskSessionClaim } from "@/server/mcp/session-claim";
-import { withNotificationPublicationTransaction } from "@/server/notifications/notifications";
 import { reportPublicFailure } from "@/server/public-error";
 import { isRuntimeConnected } from "@/server/runtime/connection";
 import { isRuntimeConnectedDb } from "@/server/runtime/presence";
@@ -1019,34 +1018,6 @@ class ReviewExitStaleError extends Error {
     super(message);
     this.name = "ReviewExitStaleError";
   }
-}
-
-export async function resumeTaskFromReview(
-  db: AppDb,
-  taskId: string,
-  opts: {
-    userId: string;
-    source: EventSource;
-    commandId?: string;
-    expectedRevision?: number;
-    ingress?: CommandIngress;
-  },
-): Promise<boolean> {
-  const transition = await withReviewExitPrelockRetry(db, () =>
-    withNotificationPublicationTransaction(db, async (tx) =>
-      resumeTaskFromReviewInTransaction(tx, taskId, {
-        ...opts,
-        validationPrelock: await prelockReviewExitValidation(tx, taskId),
-      }),
-    ),
-  );
-  if (transition === null || transition.replayed) return false;
-  await publishCommittedTaskMutationWithoutPreImage(db, {
-    taskId,
-    signals: [...ASSESSMENT_RESUME_SIGNALS],
-  });
-  await publishAssessmentResumePostcommit(db, taskId, transition, { dispatchNotice: true });
-  return true;
 }
 
 /**

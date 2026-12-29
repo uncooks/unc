@@ -26,12 +26,9 @@ import {
   validationRounds,
   validations,
 } from "@/server/db/schema";
-import {
-  cancelValidationRound,
-  cancelValidationRoundInTransaction,
-  openRound,
-  settleRoundIfTerminal,
-} from "@/server/engine/validation-rounds";
+import { openRound, settleRoundIfTerminal } from "@/server/engine/validation-rounds";
+import { applyValidationCancellation } from "../helpers/validation-cancellation";
+import { runValidationCancellation } from "../helpers/validation-cancellation";
 import { sweepObsoleteValidationRounds } from "@/server/engine/validation-cancellation-repair";
 import {
   dispatchValidationCancellationNotices,
@@ -506,7 +503,7 @@ describe("validation round cancellation persistence", () => {
         title: "Finding on the active pass over the obsolete attempt",
       });
 
-      await cancelValidationRound(value.db, {
+      await runValidationCancellation(value.db, {
         roundId: value.round.roundId,
         target: cancellationTarget(value),
         policy: "obsolete_target_wide",
@@ -576,7 +573,7 @@ describe("validation round cancellation persistence", () => {
     });
 
     try {
-      await cancelValidationRound(database.db, {
+      await runValidationCancellation(database.db, {
         roundId: active.roundId,
         target: { kind: "plan", taskId: scaffold.taskId, planId },
         policy: "plan_decision_exact_round",
@@ -690,7 +687,7 @@ describe("validation round cancellation persistence", () => {
         .from(pendingAgentInputs)
         .where(eq(pendingAgentInputs.id, "unrelated-input"));
 
-      await cancelValidationRound(value.db, {
+      await runValidationCancellation(value.db, {
         roundId: value.round.roundId,
         target: cancellationTarget(value),
         policy: "standalone_exact_round",
@@ -927,7 +924,7 @@ describe("validation round cancellation persistence", () => {
         notificationId: "successor-unrelated-input",
       });
 
-      await cancelValidationRound(value.db, {
+      await runValidationCancellation(value.db, {
         roundId: value.round.roundId,
         target: cancellationTarget(value),
         policy: "standalone_exact_round",
@@ -985,7 +982,7 @@ describe("validation round cancellation persistence", () => {
         title: "Close once",
       });
 
-      await cancelValidationRound(value.db, {
+      await runValidationCancellation(value.db, {
         roundId: value.round.roundId,
         target: cancellationTarget(value),
         policy: "standalone_exact_round",
@@ -999,7 +996,7 @@ describe("validation round cancellation persistence", () => {
         .where(eq(taskEffects.taskId, value.scaffold.taskId));
       const firstInputs = await value.db.select().from(pendingAgentInputs);
 
-      await cancelValidationRound(value.db, {
+      await runValidationCancellation(value.db, {
         roundId: value.round.roundId,
         target: cancellationTarget(value),
         policy: "standalone_exact_round",
@@ -1013,7 +1010,7 @@ describe("validation round cancellation persistence", () => {
       expect(await value.db.select().from(taskEffects)).toHaveLength(firstEffects.length);
       expect(await value.db.select().from(pendingAgentInputs)).toHaveLength(firstInputs.length);
       await expect(
-        cancelValidationRound(value.db, {
+        runValidationCancellation(value.db, {
           roundId: value.round.roundId,
           target: cancellationTarget(value),
           policy: "standalone_exact_round",
@@ -1022,7 +1019,7 @@ describe("validation round cancellation persistence", () => {
         }),
       ).rejects.toThrow(/conflict/);
       await expect(
-        cancelValidationRound(value.db, {
+        runValidationCancellation(value.db, {
           roundId: value.round.roundId,
           target: cancellationTarget(value),
           policy: "standalone_exact_round",
@@ -1038,7 +1035,7 @@ describe("validation round cancellation persistence", () => {
   it("binds a replacement round to fresh instances while the cancelled ones recycle", async () => {
     const value = await cancellationFixture();
     try {
-      await cancelValidationRound(value.db, {
+      await runValidationCancellation(value.db, {
         roundId: value.round.roundId,
         target: cancellationTarget(value),
         policy: "standalone_exact_round",
@@ -1145,7 +1142,7 @@ describe("validation round cancellation persistence", () => {
         })
         .where(eq(agents.id, completedValidator.id));
 
-      await cancelValidationRound(value.db, {
+      await runValidationCancellation(value.db, {
         roundId: value.round.roundId,
         target: cancellationTarget(value),
         policy: "standalone_exact_round",
@@ -1204,7 +1201,7 @@ describe("validation round cancellation persistence", () => {
         title: "Cancellation wins",
       });
 
-      await cancelValidationRound(value.db, {
+      await runValidationCancellation(value.db, {
         roundId: value.round.roundId,
         target: cancellationTarget(value),
         policy: "standalone_exact_round",
@@ -1255,7 +1252,7 @@ describe("validation cancellation notice to a closed recipient", () => {
   /** Cancel the round in a transaction that arms its notice effect without dispatching it. */
   async function cancelWithoutDispatch(value: Value): Promise<void> {
     await withNotificationPublicationTransaction(value.db, (tx) =>
-      cancelValidationRoundInTransaction(tx, {
+      applyValidationCancellation(tx, {
         roundId: value.round.roundId,
         target: cancellationTarget(value),
         policy: "standalone_exact_round",
@@ -1508,7 +1505,7 @@ describe("validation cancellation bulk pending-input removal", () => {
     try {
       await addAssignmentOwners(value);
       const { claim, runtimeId } = await claimFirstAssignment(value);
-      await cancelValidationRound(value.db, {
+      await runValidationCancellation(value.db, {
         roundId: value.round.roundId,
         target: cancellationTarget(value),
         policy: "standalone_exact_round",

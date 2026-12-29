@@ -87,7 +87,6 @@ import {
   bumpCredentialEpoch,
   clearExternalFailureCause,
   clearExternalFailureCauses,
-  createExternalFailureUnblockSweepJob,
   externalCauseGate,
   externalFailureReport,
   linkBlockedWork,
@@ -100,6 +99,7 @@ import {
   type ExternalAdmission,
   type BlockedExternalWork,
 } from "@/server/external-failure";
+import { createExternalFailureUnblockSweepJob } from "@/server/external-failure/unblock-sweep";
 import { GitProviderError } from "@/server/git/errors";
 import { nodes, planRoot, type ExplainRow } from "../helpers/postgres-plan";
 import {

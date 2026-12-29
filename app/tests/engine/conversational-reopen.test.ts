@@ -1565,10 +1565,7 @@ import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-
 import { seedProjectGitToken } from "../helpers/secrets";
 import { legacyOriginId } from "@/server/git/legacy-authority";
 import { repositoryCoordinates } from "@/server/git/repo-url";
-import {
-  recoverSuccessfulFollowupInput,
-  sweepSuccessfulFollowupInputs,
-} from "@/server/engine/followup-repair";
+import { recoverSuccessfulFollowupInput } from "@/server/engine/followup-repair";
 
 describe("trigger-head recovery Archive and human follow-up", () => {
   async function queueForgeAssignment(
@@ -1943,7 +1940,7 @@ describe("trigger-head recovery Archive and human follow-up", () => {
         expect(await runtimeWakeEffects(s.taskId)).toEqual([]);
         await confirmTestAgentDataRemoval(db, runtimeId, coordinator.id);
         if (sweepRepair) {
-          await sweepSuccessfulFollowupInputs(db);
+          expect(await recoverSuccessfulFollowupInput(db, covering)).toBe("recovered");
           expect(await recoverSuccessfulFollowupInput(db, covering)).toBe("already_converged");
         } else {
           expect(await recoverSuccessfulFollowupInput(db, covering)).toBe("recovered");

@@ -82,7 +82,8 @@ import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestratio
 import { taskActionsContext } from "../helpers/action-envelope";
 import { REVIEW_RELEASE_GRACE_MS } from "@/server/task-state/review-release-grace";
 import { ensureDeliverableReviewFixture, seedVerifiedCi } from "../helpers/task-review-state";
-import { handleTaskQuiescence, resumeTaskFromReview } from "@/server/engine/review";
+import { handleTaskQuiescence } from "@/server/engine/review";
+import { resumeReviewForTest } from "../helpers/review-resume";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { readTaskStatus } from "../helpers/task-lifecycle";
 import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
@@ -1235,7 +1236,7 @@ describe("maybeFireWorkersIdleUnstoppedNudge", () => {
     expect(await maybeFireWorkersIdleUnstoppedNudge(db, s.taskId, coord, 1)).toBe(true);
     expect(await maybeFireWorkersIdleUnstoppedNudge(db, s.taskId, coord, 1)).toBe(false);
 
-    expect(await resumeTaskFromReview(db, s.taskId, { userId: s.userId, source: "user" })).toBe(
+    expect(await resumeReviewForTest(db, s.taskId, { userId: s.userId, source: "user" })).toBe(
       true,
     );
     expect((await ensureDeliverableReviewFixture(db, s.taskId)).flippedToReview).toBe(true);
@@ -1278,7 +1279,7 @@ describe("maybeFireWorkersIdleUnstoppedNudge", () => {
       expect(fired2).toBe(false);
 
       // A fresh canonical assess episode, not a legacy event, re-arms it.
-      expect(await resumeTaskFromReview(db, s.taskId, { userId: s.userId, source: "user" })).toBe(
+      expect(await resumeReviewForTest(db, s.taskId, { userId: s.userId, source: "user" })).toBe(
         true,
       );
       await enterDeliverableReview(db, s.taskId);
