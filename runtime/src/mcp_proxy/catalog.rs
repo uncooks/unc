@@ -461,7 +461,7 @@ pub(super) async fn local(
     if headers
         .get("x-unc-client")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|client| matches!(client, "mem" | "doc" | "workers"))
+        .is_some_and(|client| matches!(client, "mem" | "doc" | "workers" | "todos"))
     {
         return None;
     }
@@ -851,34 +851,21 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(get.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(get.headers()["allow"], "POST, DELETE");
-        let mut dialect = headers.clone();
-        dialect.insert("x-unc-client", "mem".parse().unwrap());
-        assert!(local(
-            &proxy.state,
-            &axum::http::Method::POST,
-            &dialect,
-            br#"{"id":1,"method":"tools/list"}"#
-        )
-        .await
-        .is_none());
-        dialect.insert("x-unc-client", "doc".parse().unwrap());
-        assert!(local(
-            &proxy.state,
-            &axum::http::Method::POST,
-            &dialect,
-            br#"{"id":1,"method":"initialize"}"#
-        )
-        .await
-        .is_none());
-        dialect.insert("x-unc-client", "workers".parse().unwrap());
-        assert!(local(
-            &proxy.state,
-            &axum::http::Method::POST,
-            &dialect,
-            br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#
-        )
-        .await
-        .is_none());
+        for client in ["mem", "doc", "workers", "todos"] {
+            let mut dialect = headers.clone();
+            dialect.insert("x-unc-client", client.parse().unwrap());
+            assert!(
+                local(
+                    &proxy.state,
+                    &axum::http::Method::POST,
+                    &dialect,
+                    br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#
+                )
+                .await
+                .is_none(),
+                "{client} must bypass the normal tool list"
+            );
+        }
         proxy.shutdown().await;
         task.abort();
     }

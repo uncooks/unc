@@ -31,9 +31,9 @@ COPY runtime/ ./runtime/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/build/target \
-    cargo build --release --bin runtime --bin mem --bin doc --bin workers --bin unc-init && \
+    cargo build --release --bin runtime --bin mem --bin doc --bin workers --bin todos --bin unc-init && \
     mkdir -p /build/bin && \
-    cp target/release/runtime target/release/mem target/release/doc target/release/workers target/release/unc-init /build/bin/
+    cp target/release/runtime target/release/mem target/release/doc target/release/workers target/release/todos target/release/unc-init /build/bin/
 
 # --- Runner ---
 FROM buildpack-deps:bookworm
@@ -199,6 +199,7 @@ COPY --from=builder /build/bin/runtime /usr/local/bin/runtime
 COPY --from=builder /build/bin/mem /usr/local/bin/mem
 COPY --from=builder /build/bin/doc /usr/local/bin/doc
 COPY --from=builder /build/bin/workers /usr/local/bin/workers
+COPY --from=builder /build/bin/todos /usr/local/bin/todos
 # PID 1 of the Kata images layered on this one (Dockerfile.kata-base).
 COPY --from=builder /build/bin/unc-init /usr/local/bin/unc-init
 # Creates the toolchain dirs in HOME at start; agents cannot create them.
