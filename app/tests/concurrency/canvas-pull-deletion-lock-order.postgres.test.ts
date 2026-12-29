@@ -25,7 +25,7 @@ import {
   createDocumentAsHuman,
   deleteDocumentAsHuman,
   mcpCreateDocument,
-  mcpDeleteDocument,
+  promoteDocumentAsHuman,
 } from "@/server/engine/documents";
 import { lockProviderBindingContext } from "@/server/integrations/access";
 import {
@@ -167,7 +167,11 @@ describePostgres("editable Canvas pull commit vs document deletion", () => {
    * binding pins its document (imported here, owned ones once conversion
    * reaches `grant_pending`), since its observations hold the binding to it.
    */
-  async function seedEditableCanvas(taskNumber: number, owned = false) {
+  async function seedEditableCanvas(
+    taskNumber: number,
+    owned = false,
+    placement: "library" | "task" = "task",
+  ) {
     const scaffold = await scaffoldTask(seeder.db, {
       taskNumber,
       taskSlug: `canvas-pull-delete-${String(taskNumber)}`,
@@ -182,11 +186,20 @@ describePostgres("editable Canvas pull commit vs document deletion", () => {
     const session = buildMcpSession(scaffold, "coordinator", {
       taskDeliveryCode: "not_required",
     });
-    const created = await mcpCreateDocument(seeder.db, session, {
+    const actor = { projectId: scaffold.projectId, userId: scaffold.userId };
+    const input = {
       title: "Pull versus delete",
       body: "## Goal\n\nShip safely.",
       rationale: "Seed the pull and delete race.",
-    });
+    };
+    const created =
+      placement === "library"
+        ? await createDocumentAsHuman(seeder.db, actor, {
+            ...input,
+            placement,
+            kind: "general",
+          })
+        : await mcpCreateDocument(seeder.db, session, input);
     const blocks = splitMarkdownBlocks(created.body).map((markdown, index) => ({
       id: `S_${String(index + 1)}`,
       tag: markdown.startsWith("#") ? "h2" : "p",
@@ -266,7 +279,7 @@ describePostgres("editable Canvas pull commit vs document deletion", () => {
         });
       }
     });
-    return { scaffold, session, created, bindingId, integration, canvasId, ref };
+    return { scaffold, session, actor, created, bindingId, integration, canvasId, ref };
   }
 
   it("real remirror acquires final provider UPDATE before project binding and work ownership", async () => {
@@ -820,18 +833,18 @@ describePostgres("editable Canvas pull commit vs document deletion", () => {
   );
 
   it("serializes an editable pull commit with document deletion's binding detach", async () => {
-    const seeded = await seedEditableCanvas(9711);
+    const seeded = await seedEditableCanvas(9711, false, "library");
     const settled = await racePullAgainst(seeded, () =>
-      mcpDeleteDocument(deleter.db, seeded.session, {
-        document_id: seeded.created.wire,
+      deleteDocumentAsHuman(deleter.db, seeded.actor, {
+        documentId: seeded.created.id,
         version: seeded.created.version,
         rationale: "Delete while Slack is read back.",
       }),
     );
     expectNoDeadlock(settled.pulled);
     expectNoDeadlock(settled.deleted);
-    // Deletion held the Canvas lock first. The binding pins the document, so
-    // deletion refuses and rolls back, and the pull commits after it.
+    // Deletion queued first on the binding. The live provider binding keeps
+    // deletion from proceeding, and the pull commits after the refusal.
     expect(settled.deleted.status).toBe("rejected");
     expect(
       settled.deleted.status === "rejected" && settled.deleted.reason instanceof Error
@@ -842,8 +855,8 @@ describePostgres("editable Canvas pull commit vs document deletion", () => {
     expectPulledAfter(seeded, settled.pulled, state);
     // Deletion at the pulled version still follows the pin rules.
     await expect(
-      mcpDeleteDocument(deleter.db, seeded.session, {
-        document_id: seeded.created.wire,
+      deleteDocumentAsHuman(deleter.db, seeded.actor, {
+        documentId: seeded.created.id,
         version: seeded.created.version + 1,
         rationale: "Delete after the pull.",
       }),
@@ -881,7 +894,7 @@ describePostgres("editable Canvas pull commit vs document deletion", () => {
    * conversation and its document has reconcile work for a Canvas that does
    * not exist yet.
    */
-  async function seedOneWayMirror(taskNumber: number) {
+  async function seedOneWayMirror(taskNumber: number, placement: "task" | "library") {
     const suffix = `mirror${String(taskNumber)}`;
     const scaffold = await scaffoldTask(seeder.db, {
       taskNumber,
@@ -912,11 +925,20 @@ describePostgres("editable Canvas pull commit vs document deletion", () => {
       .update(slackCanvasBindingState)
       .set({ refId: ref.id })
       .where(eq(slackCanvasBindingState.bindingId, bindingId));
-    return { scaffold, session, created, bindingId };
+    const actor = { projectId: scaffold.projectId, userId: scaffold.userId };
+    const document =
+      placement === "library"
+        ? await promoteDocumentAsHuman(seeder.db, actor, {
+            documentId: created.id,
+            version: created.version,
+            rationale: "Keep the mirrored document in the Library.",
+          })
+        : created;
+    return { scaffold, actor, created: document, bindingId };
   }
 
   it("serializes a mirror pass's lease commit with document deletion's binding detach", async () => {
-    const seeded = await seedOneWayMirror(9713);
+    const seeded = await seedOneWayMirror(9713, "library");
     const client = createFakeSlackClient({ canvasId: "F_MIRROR_DELETE" });
     const creating = barrier();
     const finishCreate = barrier();
@@ -946,12 +968,11 @@ describePostgres("editable Canvas pull commit vs document deletion", () => {
     finishCreate.release();
     expect(await env.waitUntilBlocked(mirror)).toContain(gate.pid);
 
-    // Detach rearms that work row. It queues behind the pass on the Canvas
-    // lock and the binding the pass already holds. A pass that locked the
-    // work row first would leave both free, and deletion would lock the
-    // binding the pass then needs: 40P01 once the gate opens.
-    const deletion = mcpDeleteDocument(deleter.db, seeded.session, {
-      document_id: seeded.created.wire,
+    // Detach rearms the work row, but first waits on the pass's binding lock.
+    // Reversing the pass's lock order would let deletion take the binding
+    // and close a cycle when the work gate opens.
+    const deletion = deleteDocumentAsHuman(deleter.db, seeded.actor, {
+      documentId: seeded.created.id,
       version: seeded.created.version,
       rationale: "Delete while the Canvas is created.",
     });
@@ -959,8 +980,9 @@ describePostgres("editable Canvas pull commit vs document deletion", () => {
     await gate.query("COMMIT");
 
     const [swept, deleted] = await Promise.allSettled([sweep, deletion]);
+    expectNoDeadlock(swept);
     expectNoDeadlock(deleted);
-    expect(deleted.status).toBe("fulfilled");
+    expect(deleted).toMatchObject({ status: "fulfilled", value: { released: false } });
     expect(swept).toMatchObject({ status: "fulfilled", value: { processed: 1 } });
 
     // The create committed before deletion detached the binding, which does
@@ -1003,7 +1025,7 @@ describePostgres("editable Canvas pull commit vs document deletion", () => {
   it.each(["drain", "delete"] as const)(
     "serializes a sync-request drain with document deletion when %s commits first",
     async (first) => {
-      const seeded = await seedOneWayMirror(first === "drain" ? 9714 : 9715);
+      const seeded = await seedOneWayMirror(first === "drain" ? 9714 : 9715, "library");
       await requestCanvasSync(seeder.db, [
         { projectId: seeded.scaffold.projectId, documentId: seeded.created.id, access: false },
       ]);
@@ -1012,8 +1034,8 @@ describePostgres("editable Canvas pull commit vs document deletion", () => {
       const deleteGate = gateBeforeCommit(deleter);
       openBarriers.push({ release: drainGate.commit }, { release: deleteGate.commit });
       const deletion = (db: AppDb) =>
-        mcpDeleteDocument(db, seeded.session, {
-          document_id: seeded.created.wire,
+        deleteDocumentAsHuman(db, seeded.actor, {
+          documentId: seeded.created.id,
           version: seeded.created.version,
           rationale: "Delete while a sync request is drained.",
         });
@@ -1021,7 +1043,7 @@ describePostgres("editable Canvas pull commit vs document deletion", () => {
       // The side that commits first holds its whole lock set in an open
       // transaction before the other side starts, so the other one must block.
       let drain: Promise<unknown>;
-      let deleting: Promise<unknown>;
+      let deleting: ReturnType<typeof deletion>;
       if (first === "drain") {
         drain = runCanvasSyncDrainLane(drainGate.db);
         await drainGate.bodyDone;
@@ -1038,7 +1060,8 @@ describePostgres("editable Canvas pull commit vs document deletion", () => {
 
       const settled = await Promise.allSettled([drain, deleting]);
       settled.forEach(expectNoDeadlock);
-      expect(settled.every((result) => result.status === "fulfilled")).toBe(true);
+      expect(settled[0].status).toBe("fulfilled");
+      expect(settled[1]).toMatchObject({ status: "fulfilled", value: { released: false } });
       expect(
         await env.readCommitted("SELECT id FROM documents WHERE id = $1", [seeded.created.id]),
       ).toEqual([]);
@@ -1065,7 +1088,7 @@ describePostgres("editable Canvas pull commit vs document deletion", () => {
   it.each(["drain", "retention"] as const)(
     "serializes a sync-request drain with task retention when %s commits first",
     async (first) => {
-      const seeded = await seedOneWayMirror(first === "drain" ? 9716 : 9717);
+      const seeded = await seedOneWayMirror(first === "drain" ? 9716 : 9717, "task");
       await requestCanvasSync(seeder.db, [
         { projectId: seeded.scaffold.projectId, documentId: seeded.created.id, access: false },
       ]);

@@ -32,7 +32,6 @@ import {
   mcpListDocuments,
   promoteDocumentAsHuman,
   mcpCreateDocument,
-  mcpDeleteDocument,
   mcpUpdateDocument,
   saveDocumentAsHuman,
   resolveMcpDocumentRead,
@@ -1000,7 +999,8 @@ describe("documents-human-audit", () => {
       ).toEqual([{ retentionState: "pinned" }]);
     });
 
-    it("atomically audits agent create, update and deletion with rationale and body patches", async () => {
+    it("audits agent writes and member promotion and deletion with rationale and body patches", async () => {
+      const human = { projectId: s.projectId, userId: s.userId };
       const created = await mcpCreateDocument(db, session, {
         title: "Agent audit",
         kind: "tech-spec",
@@ -1015,33 +1015,51 @@ describe("documents-human-audit", () => {
         rationale: "Use the accepted title.",
       });
       expect(updated).toMatchObject({ title: "Agent audit renamed", version: created.version + 1 });
-      const patched = await mcpUpdateDocument(db, session, {
+      const edited = await mcpUpdateDocument(db, session, {
         document_id: created.wire,
         version: updated.version,
         body: "## Goals\n\nAfter.",
         rationale: "Record the approved goal.",
       });
-      await mcpDeleteDocument(db, session, {
-        document_id: created.wire,
-        version: patched.version,
-        rationale: "The user requested permanent removal.",
+      const promoted = await promoteDocumentAsHuman(db, human, {
+        documentId: created.id,
+        version: edited.version,
+        rationale: "Keep the edited spec in the Library.",
       });
+      await expect(
+        deleteDocumentAsHuman(db, human, {
+          documentId: promoted.id,
+          version: promoted.version,
+          rationale: "The user requested permanent removal.",
+        }),
+      ).resolves.toMatchObject({ released: false, version: promoted.version + 1 });
 
       const rows = await db
         .select()
         .from(documentChangelog)
         .where(eq(documentChangelog.documentIdSnapshot, created.id))
         .orderBy(asc(documentChangelog.documentVersion));
-      expect(rows.map((row) => row.action)).toEqual(["create", "update", "update", "delete"]);
+      expect(rows.map((row) => row.action)).toEqual([
+        "create",
+        "update",
+        "update",
+        "promote",
+        "delete",
+      ]);
       expect(rows.map((row) => row.rationale)).toEqual([
         "Start the durable spec.",
         "Use the accepted title.",
         "Record the approved goal.",
+        "Keep the edited spec in the Library.",
         "The user requested permanent removal.",
       ]);
-      expect(rows.every((row) => row.agentId === s.coordinator.id && row.userId === null)).toBe(
-        true,
-      );
+      expect(rows.map(({ agentId, userId }) => ({ agentId, userId }))).toEqual([
+        { agentId: s.coordinator.id, userId: null },
+        { agentId: s.coordinator.id, userId: null },
+        { agentId: s.coordinator.id, userId: null },
+        { agentId: null, userId: s.userId },
+        { agentId: null, userId: s.userId },
+      ]);
       // Create: the whole body arrives as additions; the title is a null → value change.
       expect(rows[0]?.diff).toMatchObject({
         type: "document",
@@ -1058,19 +1076,19 @@ describe("documents-human-audit", () => {
       expect(rows[2]?.diff.body?.patch).toContain("-Before.");
       expect(rows[2]?.diff.body?.patch).toContain("+After.");
       expect(rows[2]?.diff).not.toHaveProperty("title");
-      expect(rows[3]).toMatchObject({
+      expect(rows[4]).toMatchObject({
         documentId: null,
         documentIdSnapshot: created.id,
         projectId: s.projectId,
-        documentVersion: patched.version + 1,
+        documentVersion: promoted.version + 1,
       });
       // Delete: the prose is recoverable from the audit log as a patch to nothing.
-      expect(rows[3]?.diff).toMatchObject({
+      expect(rows[4]?.diff).toMatchObject({
         title: { old: "Agent audit renamed", new: null },
         kind: { old: "tech-spec", new: null },
       });
-      expect(rows[3]?.diff.body?.patch).toContain("-## Goals");
-      expect(rows[3]?.diff.body?.patch).toContain("-After.");
+      expect(rows[4]?.diff.body?.patch).toContain("-## Goals");
+      expect(rows[4]?.diff.body?.patch).toContain("-After.");
       expect(await db.select().from(documents).where(eq(documents.id, created.id))).toHaveLength(0);
     });
 

@@ -89,7 +89,7 @@ import { markBindingWork } from "@/server/integrations/provider-binding-detach";
 import { decodeSlackEntities } from "@/server/integrations/slack/blocks";
 import {
   mcpCreateDocument as createDocument,
-  mcpDeleteDocument as deleteDocument,
+  deleteDocumentAsHuman,
   getExactDocumentRevision,
   resolveMcpDocumentRead,
   mcpUpdateDocument as updateDocument,
@@ -4501,15 +4501,23 @@ describe("Slack canvas document mirror", () => {
         refId: ref.id,
         principalId: "C111",
       });
-      await deleteDocument(db, session, {
-        document_id: doc.wire,
+      const actor = { projectId: scaffold.projectId, userId: scaffold.userId };
+      const promoted = await promoteDocumentAsHuman(db, actor, {
+        documentId: doc.id,
         version: doc.version,
-        rationale: "Delete a document while Canvas provisioning is pending.",
+        rationale: "Keep the document in the Library.",
       });
+      await expect(
+        deleteDocumentAsHuman(db, actor, {
+          documentId: promoted.id,
+          version: promoted.version,
+          rationale: "Delete a document while Canvas provisioning is pending.",
+        }),
+      ).resolves.toMatchObject({ released: false });
       expect((await readCanvasBindingRow(db, bindingId))?.binding.documentId).toBeNull();
       expect(await readCanvasWorkRow(db, bindingId)).toMatchObject({
         abandon: false,
-        targetVersion: doc.version + 1,
+        targetVersion: promoted.version + 1,
       });
 
       const harness = createCanvasHarness();

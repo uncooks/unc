@@ -517,27 +517,6 @@ async function assertNativeMutationAllowed(db: AppDb | Tx, doc: LiveDocumentRow)
 }
 
 /**
- * Lock the session task's state FOR SHARE when the document is that task's own
- * task-placement document, and return its phase. `assertWritable` reads it;
- * writers that lock bindings or the document call this first.
- */
-async function lockWritableSourceTaskState(
-  db: AppDb | Tx,
-  doc: Pick<DocumentRow, "placement" | "sourceTaskId">,
-  session: ResolvedMcpSession,
-): Promise<string | undefined> {
-  if (hasManagerAuthority(session)) return undefined;
-  if (doc.placement !== "task" || doc.sourceTaskId !== session.taskId) return undefined;
-  const [sourceState] = await db
-    .select({ phase: taskStates.phase })
-    .from(taskStates)
-    .where(eq(taskStates.taskId, session.taskId))
-    .limit(1)
-    .for("share");
-  return sourceState?.phase;
-}
-
-/**
  * The access a non-manager task's agent has to one document: `edit` for its own
  * live task-placement document or an effective edit attachment, `read` for any
  * other same-project document or effective attachment, `null` when it cannot
@@ -3816,12 +3795,6 @@ export async function confirmProviderDocumentObservation(
   };
 }
 
-export interface DeleteDocumentInput {
-  document_id: string;
-  version: number;
-  rationale: string;
-}
-
 export interface DeleteDocumentAsHumanInput {
   documentId: string;
   version: number;
@@ -3931,19 +3904,16 @@ async function writeDocumentDelete(
   return deleteVersion;
 }
 
-async function deleteDocumentCore(
+export async function deleteDocumentAsHuman(
   db: AppDb,
-  actor: DocumentMutationActor,
-  input: { documentId: string; version: number; rationale: string; wire: boolean },
-  session?: ResolvedMcpSession,
+  human: HumanDocumentActor,
+  input: DeleteDocumentAsHumanInput,
 ): Promise<DeletedDocumentResult> {
+  const actor = humanActor(human);
   const rationale =
-    actor.kind === "human" && input.rationale.trim() === ""
+    input.rationale.trim() === ""
       ? DEFAULT_MEMBER_DELETE_RATIONALE
       : assertRationale(input.rationale);
-  if (input.wire && session === undefined) {
-    throw new McpToolError("agent session required");
-  }
 
   let result: DeletedDocumentResult | null = null;
   for (let attempt = 1; attempt <= MAX_OWNER_LOCK_ATTEMPTS && result === null; attempt++) {
@@ -3952,23 +3922,9 @@ async function deleteDocumentCore(
         // Read the owner without a row lock, acquire the canvas lock, then lock
         // and recheck the document. A concurrent move retries with its new
         // owner rather than deleting while holding the wrong advisory lock.
-        const resolve = (sp: Tx, lock: boolean) =>
-          input.wire && session !== undefined
-            ? resolveDocument(sp, session, input.documentId, lock ? { lock: true } : undefined)
-            : resolveDocumentById(
-                sp,
-                actor.projectId,
-                input.documentId,
-                lock ? { lock: true } : undefined,
-              );
-        const observed = await resolve(tx, false);
+        const observed = await resolveDocumentById(tx, actor.projectId, input.documentId);
         await lockCanvasTasksInTransaction(tx, observed.taskId === null ? [] : [observed.taskId]);
         const heldKeys = await lockDocumentKeyRows(tx, observed);
-        if (actor.kind === "agent" && session !== undefined) {
-          // `assertWritable` reads the source task's state FOR SHARE. Take it
-          // here, with the other task rows, before bindings and the document.
-          await lockWritableSourceTaskState(tx, observed, session);
-        }
         // Bindings lock before the document row, outside the savepoint, so a
         // kept document still holds them after the savepoint rolls back.
         // Unpinned owned bindings lose their document in the savepoint and
@@ -3979,20 +3935,16 @@ async function deleteDocumentCore(
         // on the document being deleted.
         await lockDocumentBindingRows(tx, observed.projectId, observed.id);
         const checked = async (sp: Tx) => {
-          const doc = await resolve(sp, true);
+          const doc = await resolveDocumentById(sp, actor.projectId, input.documentId, {
+            lock: true,
+          });
           if (doc.taskId !== observed.taskId || !documentKeysHeld(heldKeys, doc)) {
             throw new DocumentOwnerChangedError();
           }
-          if (actor.kind === "agent" && session !== undefined) {
-            await assertWritable(sp, doc, session);
-            if (doc.placement === "library") {
-              throw new McpToolError("only a project member may delete a library document");
-            }
-          }
-          if (actor.kind === "human" && doc.placement !== "library") {
+          if (doc.placement !== "library") {
             throw new McpToolError("only Library documents can be deleted by a project member");
           }
-          if (actor.kind === "human" && doc.retentionState === "released") {
+          if (doc.retentionState === "released") {
             throw new McpToolError(
               `Document ${String(doc.seq)} was already deleted from the Library`,
             );
@@ -4021,10 +3973,7 @@ async function deleteDocumentCore(
         const reasons = await documentPinReasons(tx, doc.id);
         // The last pin went while the savepoint rolled back: delete it on a fresh attempt.
         if (reasons.length === 0 && pins.length > 0) throw new DocumentOwnerChangedError();
-        if (
-          actor.kind !== "human" ||
-          !reasons.every((reason) => RELEASABLE_PIN_REASONS.has(reason))
-        ) {
+        if (!reasons.every((reason) => RELEASABLE_PIN_REASONS.has(reason))) {
           throw pinnedRefusal(doc.seq, reasons);
         }
         assertVersion(doc);
@@ -4212,40 +4161,4 @@ export async function sweepReleasedDocuments(db: AppDb, signal?: AbortSignal): P
     });
   }
   return deleted.length;
-}
-
-export async function mcpDeleteDocument(
-  db: AppDb,
-  session: ResolvedMcpSession,
-  input: DeleteDocumentInput,
-): Promise<{ id: string; version: number; deleted: true }> {
-  const deleted = await deleteDocumentCore(
-    db,
-    actorFromSession(session),
-    {
-      documentId: input.document_id,
-      version: input.version,
-      rationale: input.rationale,
-      wire: true,
-    },
-    session,
-  );
-  return {
-    id: formatDocumentRef(session.projectSlug, deleted.seq),
-    version: deleted.version,
-    deleted: true,
-  };
-}
-
-export async function deleteDocumentAsHuman(
-  db: AppDb,
-  actor: HumanDocumentActor,
-  input: DeleteDocumentAsHumanInput,
-): Promise<DeletedDocumentResult> {
-  return deleteDocumentCore(db, humanActor(actor), {
-    documentId: input.documentId,
-    version: input.version,
-    rationale: input.rationale,
-    wire: false,
-  });
 }
