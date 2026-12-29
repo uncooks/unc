@@ -78,6 +78,18 @@ if [ -w "$CGROUP_ROOT/cgroup.subtree_control" ]; then
   fi
 fi
 
+# Docker networks take the uplink's MTU. dockerd defaults to 1500 whatever the uplink has, and a
+# container on a larger MTU advertises a TCP segment size the uplink cannot carry: large downloads
+# then depend on the sender acting on ICMP "fragmentation needed", and hang when it does not.
+# --mtu covers the default bridge only; the network option covers networks created later.
+DOCKERD_MTU_ARGS=()
+if mtu="$(default_route_mtu)" && is_uint "$mtu"; then
+  DOCKERD_MTU_ARGS=(--mtu="$mtu" --default-network-opt="bridge=com.docker.network.driver.mtu=$mtu")
+  log "docker network MTU: $mtu"
+else
+  warn "could not read the default route's MTU; docker networks keep MTU 1500"
+fi
+
 # 4. Supervise dockerd: restart on crash so a daemon death doesn't silently
 #    leave the runtime up with no engine (the readiness/liveness probes also
 #    gate on `docker info` — with no DOCKER_HOST in the pod env those probes now
@@ -88,7 +100,7 @@ fi
     # nice 19: containerd, the shims and every agent container (test
     # databases, compose stacks) inherit the workload tier, below the
     # runtime (0) and the harness CLIs (5). See runtime/src/priority.rs.
-    nice -n 19 dockerd >>/var/log/dockerd.log 2>&1 || log "dockerd exited ($?) — restarting"
+    nice -n 19 dockerd "${DOCKERD_MTU_ARGS[@]}" >>/var/log/dockerd.log 2>&1 || log "dockerd exited ($?) — restarting"
     sleep 1
   done
 ) &

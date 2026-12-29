@@ -90,6 +90,37 @@ shim_fstrim() {
   [[ "$(cat "$UNC_INIT_WARNINGS")" == *"fstrim /var/lib/docker failed: fstrim: /var/lib/docker: the discard operation is not supported"* ]]
 }
 
+# --- docker network MTU -------------------------------------------------------------------------
+
+# seed_route <iface> <destination> <mask> — append a /proc/net/route row.
+seed_route() {
+  mkdir -p "$PROC_ROOT/net"
+  printf '%s\t%s\t0101FEA9\t0003\t0\t0\t0\t%s\t0\t0\t0\n' "$1" "$2" "$3" >>"$PROC_ROOT/net/route"
+}
+
+# seed_mtu <iface> <mtu>
+seed_mtu() {
+  mkdir -p "$SYS_ROOT/class/net/$1"
+  echo "$2" >"$SYS_ROOT/class/net/$1/mtu"
+}
+
+@test "default_route_mtu reads the default route's interface, not another one" {
+  seed_route docker0 000011AC 0000FFFF
+  seed_route eth0 00000000 00000000
+  seed_mtu docker0 1500
+  seed_mtu eth0 1350
+  [ "$(default_route_mtu)" = 1350 ]
+}
+
+@test "default_route_mtu fails without a default route or a readable MTU" {
+  run ! default_route_mtu
+  seed_route docker0 000011AC 0000FFFF
+  seed_mtu docker0 1500
+  run ! default_route_mtu
+  seed_route eth0 00000000 00000000
+  run ! default_route_mtu
+}
+
 # --- page-cache reclaim -------------------------------------------------------------------------
 
 @test "reclaim_cache_once drops page cache only above the minimum" {
