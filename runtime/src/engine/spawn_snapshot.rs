@@ -23,7 +23,7 @@
 //! other way.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::{json, Value};
 
@@ -264,11 +264,6 @@ fn mask_config_override(arg: &str) -> Option<String> {
     Some(format!("{key}=\"{REDACTED}\""))
 }
 
-/// Path of the snapshot dir under an artifacts dir. Used by the exporter.
-pub fn spawn_snapshot_dir_for(artifacts_dir: &Path) -> PathBuf {
-    artifacts_dir.join(SNAPSHOT_DIR_NAME)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,7 +464,7 @@ mod tests {
         )
         .await;
 
-        let dir = spawn_snapshot_dir_for(arts.path());
+        let dir = arts.path().join(SNAPSHOT_DIR_NAME);
         assert_eq!(
             std::fs::read_to_string(dir.join(PROMPT_FILE_NAME)).unwrap(),
             "you are a worker"

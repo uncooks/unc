@@ -11,8 +11,6 @@ use axum::http::{HeaderMap, Method};
 use futures_util::StreamExt;
 
 pub const HEADER_DEADLINE: Duration = Duration::from_secs(10);
-pub const METADATA_BODY_LIMIT: usize = 256 * 1024;
-pub const REFRESH_BODY_LIMIT: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct PublicTransportOptions {

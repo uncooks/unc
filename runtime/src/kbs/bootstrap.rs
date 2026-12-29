@@ -156,12 +156,6 @@ impl Admission {
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
             .and_then(|v| v["exp"].as_u64())
     }
-    pub fn local_keypair(&self) -> &RuntimeKeypair {
-        match &self.mode {
-            AdmissionMode::Local { keypair: key, .. } => key,
-            AdmissionMode::Trustee(_) => panic!("local key requested for Trustee admission"),
-        }
-    }
 }
 #[derive(Debug, thiserror::Error)]
 pub enum FetchError {
@@ -773,10 +767,19 @@ mod tests {
         assert_eq!(api_key.as_str(), "key");
         assert_eq!(*opened.account_keys.get("kid").unwrap().private, [42; 32]);
         assert_eq!(opened.account_id, "account");
-        assert_eq!(
-            opened.local_keypair().public,
-            admitted.local_keypair().public
-        );
+        let AdmissionMode::Local {
+            keypair: opened_key,
+        } = &opened.mode
+        else {
+            panic!("expected local admission");
+        };
+        let AdmissionMode::Local {
+            keypair: admitted_key,
+        } = &admitted.mode
+        else {
+            panic!("expected local admission");
+        };
+        assert_eq!(opened_key.public, admitted_key.public);
         let mut wrong = target.clone();
         wrong.runtime_id = "different".into();
         assert!(BootstrapPayload::decode(&bytes)
@@ -881,7 +884,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(keys.len(), 2);
+        assert_eq!(keys.iter().count(), 2);
         assert_eq!(keys.sealing_context("old").unwrap().active_kid, "new");
     }
     #[test]

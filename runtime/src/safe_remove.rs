@@ -1583,7 +1583,7 @@ mod tests {
 
                 // PTY agent.
                 let out = base.join(format!("pty-{tag}"));
-                let (_pty, _rx) = crate::pty::PtySession::spawn(
+                let (_pty, _rx) = crate::pty::PtySession::spawn_recorded(
                     "sh",
                     &["-c".to_owned(), PROBE_SCRIPT.to_owned()],
                     None,
@@ -1591,6 +1591,8 @@ mod tests {
                         ("FD".to_owned(), fd.to_string().into()),
                         ("OUT".to_owned(), out.display().to_string().into()),
                     ],
+                    None,
+                    &crate::sandbox::Restriction::None,
                 )
                 .await
                 .unwrap();

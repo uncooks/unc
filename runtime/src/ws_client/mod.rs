@@ -18,7 +18,6 @@ mod resources;
 mod telemetry;
 
 use crate::kbs::{
-    attester::SoftwareAttester,
     bootstrap::{self, Admission, AdmissionMode, ConnectTarget, FetchError},
     client::{ControlPlaneKbs, HandshakeAck, KbsClient},
     key_store::AccountKeyStore,
@@ -1098,10 +1097,9 @@ impl WsClient {
         // admission remains observable after the PoP exchange.
         let mut stopping = self.command_shutdown.subscribe();
         let broker = match &admission.mode {
-            AdmissionMode::Local { keypair: key, .. } => Some(ControlPlaneKbs::from_private_key(
-                key.private.clone(),
-                Box::new(SoftwareAttester::new(self.config.api_key.clone())),
-            )?),
+            AdmissionMode::Local { keypair: key, .. } => {
+                Some(ControlPlaneKbs::from_private_key(key.private.clone())?)
+            }
             AdmissionMode::Trustee(_) => None,
         };
         let credential = match &admission.mode {
@@ -3052,7 +3050,6 @@ mod tests {
                     .unwrap(),
                 runtime_id: "01TEST00000000000000000000".into(),
                 api_key: "test-api-key".into(),
-                attestation_mode: Default::default(),
                 kbs_url: None,
                 version: "test".into(),
                 adapter_catalog: Arc::new(AdapterCatalog::empty()),
@@ -3367,7 +3364,6 @@ mod tests {
                 url: url::Url::parse(&format!("ws://127.0.0.1:{port}/ws/runtime")).unwrap(),
                 runtime_id: runtime_id.into(),
                 api_key: "test-api-key".into(),
-                attestation_mode: Default::default(),
                 kbs_url: None,
                 version: "test".into(),
                 adapter_catalog: Arc::new(AdapterCatalog::empty()),
@@ -3581,7 +3577,6 @@ mod tests {
                 url: url::Url::parse(&format!("ws://{address}/ws/runtime")).unwrap(),
                 runtime_id: RUNTIME_ID.into(),
                 api_key: "test-api-key".into(),
-                attestation_mode: Default::default(),
                 kbs_url: None,
                 version: "test".into(),
                 adapter_catalog: Arc::new(AdapterCatalog::empty()),
@@ -3771,7 +3766,6 @@ mod tests {
                     url: url::Url::parse("ws://127.0.0.1:1/ws/runtime").unwrap(),
                     runtime_id: "01TEST00000000000000000000".into(),
                     api_key: "test-api-key".into(),
-                    attestation_mode: Default::default(),
                     kbs_url: None,
                     version: "test".into(),
                     adapter_catalog: Arc::new(AdapterCatalog::empty()),
@@ -3799,8 +3793,13 @@ mod tests {
             let mut command: WireCommand =
                 serde_json::from_value(wrapped["command"].clone()).unwrap();
             let mut keys = AccountKeyStore::default();
-            keys.insert(test_kbs::KID.into(), test_kbs::account_private())
-                .unwrap();
+            keys.insert_released(
+                test_kbs::KID.into(),
+                test_kbs::KID.into(),
+                crate::kbs::client::KeyStatus::Active,
+                test_kbs::account_private(),
+            )
+            .unwrap();
             command.open_secrets(&keys).unwrap();
             let command = client.maybe_start_mcp_proxy(command).await.unwrap();
             let WireCommand::SpawnAgent {
@@ -3936,7 +3935,6 @@ mod tests {
                 url: url::Url::parse("ws://127.0.0.1:1/ws/runtime").unwrap(),
                 runtime_id: "01TEST00000000000000000000".into(),
                 api_key: "test-api-key".into(),
-                attestation_mode: Default::default(),
                 kbs_url: None,
                 version: "test".into(),
                 adapter_catalog: Arc::new(AdapterCatalog::empty()),
@@ -4048,7 +4046,6 @@ mod tests {
                 url: url::Url::parse("ws://127.0.0.1:1/ws/runtime").unwrap(),
                 runtime_id: "01TEST00000000000000000000".into(),
                 api_key: "test-api-key".into(),
-                attestation_mode: Default::default(),
                 kbs_url: None,
                 version: "test".into(),
                 adapter_catalog: Arc::new(AdapterCatalog::empty()),
@@ -4117,7 +4114,6 @@ mod tests {
                 url: url::Url::parse("ws://127.0.0.1:1/ws/runtime").unwrap(),
                 runtime_id: "01TEST00000000000000000000".into(),
                 api_key: "test-api-key".into(),
-                attestation_mode: Default::default(),
                 kbs_url: None,
                 version: "test".into(),
                 adapter_catalog: Arc::new(AdapterCatalog::empty()),
@@ -4780,7 +4776,6 @@ mod tests {
                 url: url::Url::parse("ws://127.0.0.1:1/ws/runtime").unwrap(),
                 runtime_id: "01TEST00000000000000000000".into(),
                 api_key: "test-api-key".into(),
-                attestation_mode: Default::default(),
                 kbs_url: None,
                 version: "test".into(),
                 adapter_catalog: Arc::new(AdapterCatalog::empty()),
@@ -5027,7 +5022,6 @@ mod tests {
                 url: url::Url::parse(&format!("ws://127.0.0.1:{port}/ws/runtime")).unwrap(),
                 runtime_id: "01TEST00000000000000000000".into(),
                 api_key: "test-api-key".into(),
-                attestation_mode: Default::default(),
                 kbs_url: None,
                 version: "test".into(),
                 adapter_catalog: Arc::new(AdapterCatalog::empty()),
@@ -5482,7 +5476,6 @@ mod tests {
                 url: url::Url::parse(&format!("ws://127.0.0.1:{port}/ws/runtime")).unwrap(),
                 runtime_id: "01TEST00000000000000000000".into(),
                 api_key: "test-api-key".into(),
-                attestation_mode: Default::default(),
                 kbs_url: None,
                 version: "test".into(),
                 adapter_catalog: Arc::new(AdapterCatalog::empty()),
@@ -5849,7 +5842,6 @@ mod tests {
                 url: url::Url::parse(&format!("ws://127.0.0.1:{port}/ws/runtime")).unwrap(),
                 runtime_id: "01TEST00000000000000000000".into(),
                 api_key: "test-api-key".into(),
-                attestation_mode: Default::default(),
                 kbs_url: None,
                 version: "test".into(),
                 adapter_catalog: Arc::new(AdapterCatalog::empty()),
@@ -6286,7 +6278,6 @@ mod tests {
                 url: url::Url::parse(&format!("ws://127.0.0.1:{port}/ws/runtime")).unwrap(),
                 runtime_id: "01TEST00000000000000000000".into(),
                 api_key: "test-api-key".into(),
-                attestation_mode: Default::default(),
                 kbs_url: None,
                 version: "test".into(),
                 adapter_catalog: Arc::new(AdapterCatalog::empty()),
@@ -6419,7 +6410,6 @@ mod tests {
                 url: url::Url::parse("ws://127.0.0.1:1/ws/runtime").unwrap(),
                 runtime_id: "01TEST00000000000000000000".into(),
                 api_key: "test-api-key".into(),
-                attestation_mode: Default::default(),
                 kbs_url: None,
                 version: "test".into(),
                 adapter_catalog: Arc::new(AdapterCatalog::empty()),
@@ -6439,8 +6429,13 @@ mod tests {
         );
         let tunnels = Arc::new(std::sync::Mutex::new(TunnelMap::new()));
         let mut keys = AccountKeyStore::default();
-        keys.insert(test_kbs::KID.into(), test_kbs::account_private())
-            .unwrap();
+        keys.insert_released(
+            test_kbs::KID.into(),
+            test_kbs::KID.into(),
+            crate::kbs::client::KeyStatus::Active,
+            test_kbs::account_private(),
+        )
+        .unwrap();
         let command = serde_json::json!({"type":"FetchRepo","agentId":"1"});
         repo.check_owner_refusals(
             &client,
@@ -6590,7 +6585,6 @@ mod tests {
                 url: url::Url::parse("ws://127.0.0.1:1/ws/runtime").unwrap(),
                 runtime_id: "01TEST00000000000000000000".into(),
                 api_key: "test-api-key".into(),
-                attestation_mode: Default::default(),
                 kbs_url: None,
                 version: "test".into(),
                 adapter_catalog: Arc::new(AdapterCatalog::empty()),
@@ -6610,8 +6604,13 @@ mod tests {
         );
         let tunnels = Arc::new(std::sync::Mutex::new(TunnelMap::new()));
         let mut keys = AccountKeyStore::default();
-        keys.insert(test_kbs::KID.into(), test_kbs::account_private())
-            .unwrap();
+        keys.insert_released(
+            test_kbs::KID.into(),
+            test_kbs::KID.into(),
+            crate::kbs::client::KeyStatus::Active,
+            test_kbs::account_private(),
+        )
+        .unwrap();
         let command =
             serde_json::json!({"type":"RefreshWorktree","agentId":"1","defaultBranch":"main"});
         repo.check_owner_refusals(&client, &keys, &tunnels, &command, "Git store does not own")
@@ -6762,8 +6761,13 @@ mod tests {
         });
         let workdir = tempfile::tempdir().unwrap();
         let mut keys = AccountKeyStore::default();
-        keys.insert(test_kbs::KID.into(), test_kbs::account_private())
-            .unwrap();
+        keys.insert_released(
+            test_kbs::KID.into(),
+            test_kbs::KID.into(),
+            crate::kbs::client::KeyStatus::Active,
+            test_kbs::account_private(),
+        )
+        .unwrap();
         for allow_private_upstreams in [false, true] {
             let (_shutdown_tx, shutdown_rx) = watch::channel(false);
             let client = WsClient::new(
@@ -6771,7 +6775,6 @@ mod tests {
                     url: url::Url::parse("ws://127.0.0.1:1/ws/runtime").unwrap(),
                     runtime_id: "01TEST00000000000000000000".into(),
                     api_key: "test-api-key".into(),
-                    attestation_mode: Default::default(),
                     kbs_url: None,
                     version: "test".into(),
                     adapter_catalog: Arc::new(AdapterCatalog::empty()),
@@ -6835,7 +6838,6 @@ mod tests {
                 url: url::Url::parse("ws://127.0.0.1:1/ws/runtime").unwrap(),
                 runtime_id: "01TEST00000000000000000000".into(),
                 api_key: "test-api-key".into(),
-                attestation_mode: Default::default(),
                 kbs_url: None,
                 version: "test".into(),
                 adapter_catalog: Arc::new(AdapterCatalog::empty()),
@@ -6855,8 +6857,13 @@ mod tests {
         );
 
         let mut keys = AccountKeyStore::default();
-        keys.insert(test_kbs::KID.into(), test_kbs::account_private())
-            .unwrap();
+        keys.insert_released(
+            test_kbs::KID.into(),
+            test_kbs::KID.into(),
+            crate::kbs::client::KeyStatus::Active,
+            test_kbs::account_private(),
+        )
+        .unwrap();
         let text=serde_json::json!({"v":wire::PROTOCOL_VERSION,"kind":"command","commandId":"sealed-admission","command":{"type":"ProvideAuthInput","adapterType":"codex","input":test_kbs::sealed("admission-secret")}}).to_string();
         let (work_tx, mut work_rx) = mpsc::channel(4);
         let (first_tx, mut first_rx) = mpsc::channel(4);
@@ -6979,7 +6986,7 @@ mod tests {
         assert!(!second_rx.recv().await.unwrap().accepted);
         // Disconnect clears session keys while the worker is still blocked.
         keys.clear();
-        assert!(keys.is_empty());
+        assert!(keys.iter().next().is_none());
         let work = work_rx.recv().await.unwrap();
         assert!(
             work_rx.try_recv().is_err(),
@@ -7080,7 +7087,6 @@ mod tests {
                 url: url::Url::parse("ws://127.0.0.1:1/ws/runtime").unwrap(),
                 runtime_id: "01TEST00000000000000000000".into(),
                 api_key: "test-api-key".into(),
-                attestation_mode: Default::default(),
                 kbs_url: None,
                 version: "test".into(),
                 adapter_catalog: Arc::new(AdapterCatalog::empty()),
@@ -7126,8 +7132,13 @@ mod tests {
             "gitToken":test_kbs::sealed_for("renewed-token", crate::kbs::envelope::SecretBinding::new("git-token", "https://github.com", "")),
         }}).to_string();
         let mut keys = AccountKeyStore::default();
-        keys.insert(test_kbs::KID.into(), test_kbs::account_private())
-            .unwrap();
+        keys.insert_released(
+            test_kbs::KID.into(),
+            test_kbs::KID.into(),
+            crate::kbs::client::KeyStatus::Active,
+            test_kbs::account_private(),
+        )
+        .unwrap();
         let (work_tx, mut work_rx) = mpsc::channel(4);
         let (ack_tx, mut ack_rx) = mpsc::channel(4);
         let tunnels = Arc::new(std::sync::Mutex::new(TunnelMap::new()));
@@ -7154,8 +7165,13 @@ mod tests {
         assert!(work_rx.try_recv().is_err());
         let mut changed: serde_json::Value = serde_json::from_str(&text).unwrap();
         changed["commandId"] = serde_json::json!("fresh-renewal-with-no-waiter");
-        keys.insert(test_kbs::KID.into(), test_kbs::account_private())
-            .unwrap();
+        keys.insert_released(
+            test_kbs::KID.into(),
+            test_kbs::KID.into(),
+            crate::kbs::client::KeyStatus::Active,
+            test_kbs::account_private(),
+        )
+        .unwrap();
         client
             .admit_command(
                 "account",

@@ -17,10 +17,6 @@ pub fn silent_finite_client(total: Duration) -> Result<reqwest::Client, reqwest:
     streaming_builder(total).timeout(total).build()
 }
 
-pub fn streaming_client(read_idle: Duration) -> Result<reqwest::Client, reqwest::Error> {
-    streaming_builder(read_idle).build()
-}
-
 fn streaming_builder(read_idle: Duration) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
@@ -35,7 +31,6 @@ mod tests {
     fn builders_return_results_without_fallback() {
         assert!(finite_client(MCP_RPC_TIMEOUT).is_ok());
         assert!(silent_finite_client(MCP_RPC_TIMEOUT).is_ok());
-        assert!(streaming_client(HTTP_READ_TIMEOUT).is_ok());
         // Exercise reqwest's builder-error path through the same builder chain.
         assert!(streaming_builder(HTTP_READ_TIMEOUT)
             .user_agent("invalid\nheader")
