@@ -1,5 +1,78 @@
-import { vi } from "vitest";
+import { expect, vi } from "vitest";
 import { contentionRetryClock, SHARED_CONTENTION_RETRY } from "@/server/db/retry";
+
+import { awaitGateBeforeSettle, makeGate } from "./db-gate";
+import { type SqlStatementCounter } from "./sql-budget";
+
+/** Park numbered backoffs before advancing their monotonic clock. */
+export function gateContentionBackoffs(count: number) {
+  let now = 0;
+  let index = 0;
+  const gates = Array.from({ length: count }, makeGate);
+  const clock = vi.spyOn(contentionRetryClock, "now").mockImplementation(() => now);
+  const sleep = vi.spyOn(contentionRetryClock, "sleep").mockImplementation(async (ms) => {
+    const gate = gates[index++];
+    if (gate) {
+      gate.arrive();
+      await gate.released;
+    }
+    now += ms;
+  });
+  const gateAt = (step: number) => {
+    const gate = gates[step - 1];
+    if (!gate) throw new Error(`No backoff gate ${step}`);
+    return gate;
+  };
+  return {
+    sleep,
+    advance: (ms: number) => {
+      now += ms;
+    },
+    wait: <T>(step: number, run: Promise<T>) =>
+      awaitGateBeforeSettle(gateAt(step), run, `Forge backoff ${step}`),
+    finishBefore: <T>(step: number, run: Promise<T>) =>
+      Promise.race([
+        run,
+        gateAt(step).reached.then(() => {
+          throw new Error(`Forge run reached unexpected backoff ${step}`);
+        }),
+      ]),
+    release: (step: number) => {
+      gateAt(step).release();
+    },
+    releaseAll: () => {
+      for (const gate of gates) gate.release();
+    },
+    [Symbol.dispose]() {
+      clock.mockRestore();
+      sleep.mockRestore();
+    },
+  };
+}
+
+export const FORGE_MEASURED_BACKOFFS = 6;
+
+/** Compare the whole measured window and the transaction shape at each backoff. */
+export function expectForgeProbeBudget(counter: SqlStatementCounter, steps: number) {
+  expect(counter.counts()).toMatchObject({
+    statements: 4 * steps,
+    reads: steps,
+    rollbacks: 0,
+    commits: steps,
+    writes: 0,
+  });
+  for (let step = 0; step < steps; step++) {
+    const statements = counter.queries
+      .slice(4 * step, 4 * step + 4)
+      .map(({ sql }) => sql.trim().replace(/\s+/g, " ").toLowerCase());
+    expect(statements, `gated step ${step + 1}`).toEqual([
+      "begin",
+      "set local lock_timeout = '1ms'",
+      expect.stringMatching(/\bselect\b[\s\S]*\bskip locked\b/),
+      "commit",
+    ]);
+  }
+}
 
 /**
  * Drive `retryWhileBusy` defaults from a fake clock that only sleeps advance,

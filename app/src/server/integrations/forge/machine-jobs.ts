@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { AppDb } from "@/server/db/client";
 import { startContentionRetry } from "@/server/db/retry";
-import { restartBatch, restartItem } from "@/server/git/forge-recovery";
+import { probeForgeTaskLocks, restartBatch, restartItem } from "@/server/git/forge-recovery";
 import { retryDirectById } from "@/server/git/remote-hook-delivery";
 import type { DueWorkJob } from "@/server/scheduler/due-work";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
@@ -47,7 +47,7 @@ async function filterReaders(db: AppDb, rows: Candidate[], signal?: AbortSignal)
   for (const [row, ids] of byRow) if (!ids.some((id) => available.has(id))) row.action = null;
 }
 
-function laneJob(lane: Lane, run: (item: Candidate) => Promise<boolean>) {
+function laneJob(db: AppDb, lane: Lane, run: (item: Candidate) => Promise<boolean>) {
   const hints = new Set<string>(),
     retries = new Set<string>(),
     active = new Set<string>();
@@ -119,9 +119,16 @@ function laneJob(lane: Lane, run: (item: Candidate) => Promise<boolean>) {
         // Lanes poll on one shared cadence and take the same task row without
         // waiting. Left for the next poll, colliding items would collide again.
         const retry = startContentionRetry();
-        do {
+        let result = await attempt();
+        while (result.contended && !signal?.aborted && (await retry.next()) && !signal?.aborted) {
+          if (result.taskLocks?.length) {
+            const waiting = await probeForgeTaskLocks(db, result.taskLocks);
+            if (signal?.aborted || !retry.hasTimeLeft()) break;
+            if (waiting) continue;
+          }
           progress.done = false;
-        } while ((await attempt()) && !signal?.aborted && (await retry.next()) && !signal?.aborted);
+          result = await attempt();
+        }
         return { next: null };
       } finally {
         active.delete(item.id);
@@ -175,30 +182,32 @@ export function createForgeMachineJobs(db: AppDb, machine: Machine) {
   }
   const lanes = {
     direct: laneJob(
+      db,
       "direct",
       async ({ id }) => !!(await retryDirectById(db, machine.consumer, id)),
     ),
-    facts: laneJob("facts", async ({ id }) => {
+    facts: laneJob(db, "facts", async ({ id }) => {
       await recoverMachineFacts(db, id);
       return false;
     }),
-    reservations: laneJob("reservations", async ({ id }) => {
+    reservations: laneJob(db, "reservations", async ({ id }) => {
       await recoverTagReservations(db, id);
       return false;
     }),
-    tags: laneJob("tags", async ({ id }) => {
+    tags: laneJob(db, "tags", async ({ id }) => {
       const claim = await tags.claim(id);
       if (!claim) return false;
       return tags.run(claim);
     }),
-    ciWake: laneJob("ciWake", offline),
-    ciLeaseWake: laneJob("ciLeaseWake", offline),
-    ci: laneJob("ci", check),
-    ciLease: laneJob("ciLease", check),
-    parked: laneJob("parked", check),
-    delivery: laneJob("delivery", deliver),
-    deliveryLease: laneJob("deliveryLease", deliver),
+    ciWake: laneJob(db, "ciWake", offline),
+    ciLeaseWake: laneJob(db, "ciLeaseWake", offline),
+    ci: laneJob(db, "ci", check),
+    ciLease: laneJob(db, "ciLease", check),
+    parked: laneJob(db, "parked", check),
+    delivery: laneJob(db, "delivery", deliver),
+    deliveryLease: laneJob(db, "deliveryLease", deliver),
     retention: laneJob(
+      db,
       "retention",
       async ({ id }) => !!(await machine.expireRemoteHookDeliveries(db, { id })),
     ),

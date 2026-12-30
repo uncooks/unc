@@ -8,6 +8,7 @@ import {
   settleResponse,
   restartItem,
   RetiredOwner,
+  withForgeTaskLock,
 } from "@/server/git/forge-recovery";
 import { dueProofSql, tagProofLiveSql } from "./tag-work";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -237,11 +238,13 @@ async function prove(
   const original = s.owner ?? (await tagOwner(tx, s.target, p.tag, head, s.interval));
   if (!original || (s.head && s.head !== head)) throw new RoutingRefusal("owner_unverified");
   await lockForgeRemoteTargets(tx, [s.target, { accountId: s.target.accountId, ...original }]);
-  await tx
-    .select({ id: tasks.id })
-    .from(tasks)
-    .where(eq(tasks.id, original.taskId))
-    .for(TASK_ROW_LOCK, { noWait: true });
+  await withForgeTaskLock({ ids: [original.taskId], excludeClosed: false, exactTask: true }, () =>
+    tx
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(eq(tasks.id, original.taskId))
+      .for(TASK_ROW_LOCK, { noWait: true }),
+  );
   await lockTagRepository(tx, s.repo);
   if (
     birth.excluded.includes(digest([birth.birth, head])) ||
@@ -360,19 +363,21 @@ export function tagJob(
     });
   }
   async function run(c: Claim) {
-    bindClaim(async (tx) => {
-      const [live] = await tx
-        .select({ id: inbox.id })
-        .from(inbox)
-        .where(
-          and(
-            eq(inbox.id, c.id),
-            sql`${inbox.accessTarget}#>>'{frozen,claim,token}'=${c.token} and (${inbox.accessTarget}#>>'{frozen,claim,until}')::bigint > extract(epoch from clock_timestamp())*1000`,
-          ),
-        );
-      if (!live) throw new RetiredOwner();
-      await lockLiveProjects(tx, c.s.target.accountId, [c.s.target.projectId]);
-    });
+    const liveLease = (marginMs = 0) =>
+      and(
+        eq(inbox.id, c.id),
+        sql`${inbox.accessTarget}#>>'{frozen,claim,token}'=${c.token}
+          and (${inbox.accessTarget}#>>'{frozen,claim,until}')::bigint
+            > extract(epoch from clock_timestamp())*1000 + ${marginMs}::bigint`,
+      );
+    bindClaim(
+      async (tx) => {
+        const [live] = await tx.select({ id: inbox.id }).from(inbox).where(liveLease());
+        if (!live) throw new RetiredOwner();
+        await lockLiveProjects(tx, c.s.target.accountId, [c.s.target.projectId]);
+      },
+      (marginMs) => sql`exists(select 1 from ${inbox} where ${liveLease(marginMs)})`,
+    );
     try {
       if (c.expired) {
         return await settle(c, undefined, "tag_proof_expired");

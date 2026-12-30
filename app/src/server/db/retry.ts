@@ -111,6 +111,8 @@ export const contentionRetryClock = {
 
 /** The deadline of one contended operation, stepped by the caller after each busy failure. */
 export interface ContentionRetrySchedule {
+  /** Recheck the deadline after any work between backoff and the next attempt. */
+  hasTimeLeft(): boolean;
   /**
    * Wait the next backoff after a busy failure. Resolves false, without
    * waiting further, when no attempt may start before the deadline.
@@ -133,7 +135,9 @@ export function startContentionRetry(
   const now = options.now ?? (() => contentionRetryClock.now());
   const deadline = now() + budgetMs;
   let retries = 0;
+  const hasTimeLeft = () => now() < deadline;
   return {
+    hasTimeLeft,
     async next() {
       if (options.maxRetries !== undefined && retries >= options.maxRetries) return false;
       const remaining = deadline - now();
@@ -144,7 +148,7 @@ export function startContentionRetry(
       );
       retries += 1;
       await sleep(Math.min(delay, remaining));
-      return now() < deadline;
+      return hasTimeLeft();
     },
   };
 }
