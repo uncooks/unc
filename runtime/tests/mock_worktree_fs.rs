@@ -963,8 +963,8 @@ impl CrashedAgent {
     }
 }
 
-/// No fetch reads local branches, so a start restores the ones it uses itself,
-/// before it judges the checkout.
+/// A fetch does not reliably notice a corrupt local branch, so a start restores
+/// the ones it uses itself, before it judges the checkout.
 #[tokio::test]
 async fn a_start_on_an_existing_clone_restores_its_empty_branch() {
     let mut agent = CrashedAgent::new().await;
@@ -1018,7 +1018,8 @@ async fn a_start_on_an_existing_clone_restores_its_empty_branch() {
 }
 
 /// When only the fetch of the start brings a source, the branch comes back
-/// after it, and the checkout is kept rather than replaced.
+/// after it, and the checkout is kept rather than replaced. With a corrupt tag
+/// too, the repair inside the retried fetch is what restores the branch.
 #[tokio::test]
 async fn a_resume_keeps_its_checkout_when_the_fetch_restores_its_branch() {
     use std::os::unix::fs::MetadataExt;
@@ -1030,15 +1031,27 @@ async fn a_resume_keeps_its_checkout_when_the_fetch_restores_its_branch() {
         &agent.path,
         &["push", &origin, &format!("HEAD:refs/heads/{branch}")],
     );
-    agent.forget_branch(branch);
-    agent.empty_branch(branch);
+    git_output(agent.origin.path(), &["tag", "v1"]);
+    let tagged = git_head(agent.origin.path());
     let before = fs::metadata(&agent.path).unwrap();
 
-    let outcome = agent.resume().await;
-    agent.assert_kept(&outcome);
-    let after = fs::metadata(&agent.path).unwrap();
-    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
-    agent.stop(&id).await;
+    for corrupt_tag in [false, true] {
+        agent.forget_branch(branch);
+        agent.empty_branch(branch);
+        if corrupt_tag {
+            fs::write(agent.bare.join("refs/tags/v1"), "").unwrap();
+        }
+
+        let outcome = agent.resume().await;
+        agent.assert_kept(&outcome);
+        let after = fs::metadata(&agent.path).unwrap();
+        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        assert_eq!(
+            git_output(&agent.bare, &["rev-parse", "refs/tags/v1"]),
+            tagged
+        );
+        agent.stop(&id).await;
+    }
 }
 
 #[tokio::test]

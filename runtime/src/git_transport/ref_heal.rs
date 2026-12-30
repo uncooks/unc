@@ -6,9 +6,10 @@
 //! a source that names its value, under git's own `<ref>.lock` protocol, so a
 //! concurrent git or libgit2 writer either wins the lock or is refused.
 //!
-//! A failed fetch repairs every loose ref with [`heal_corrupt_refs`]. No fetch
-//! reads local branches, so an agent start repairs the refs it is about to use
-//! with [`heal_named_refs`], whose cost does not grow with the clone.
+//! A fetch that fails on a corrupt ref repairs every loose ref with
+//! [`heal_corrupt_refs`]. A corrupt local branch does not reliably fail one: a
+//! fetch skips it or only warns. So an agent start repairs the refs it is about
+//! to use with [`heal_named_refs`], whose cost does not grow with the clone.
 //!
 //! Remote-tracking refs are dropped: git falls back to `packed-refs` and the
 //! next fetch recreates them. Other refs come back from their newest reflog
@@ -58,9 +59,10 @@ pub fn heal_corrupt_refs(git_dir: &Path, fetch_named: &str) -> HealReport {
     heal_refs(git_dir, refs, Some(fetch_named))
 }
 
-/// Repair those of the named refs that are unreadable loose files, and read no
-/// other ref. A ref behind a symlinked folder is skipped: its file may lie
-/// outside the clone whose lock the caller holds.
+/// Repair those of the named refs that are unreadable loose files. No other ref
+/// is checked or changed; a repair may read the reflog, `packed-refs` and the
+/// origin copy of a named ref as its source. A ref behind a symlinked folder is
+/// skipped: its file may lie outside the clone whose lock the caller holds.
 pub fn heal_named_refs(bare: &PinnedRoot, names: &[impl AsRef<str>]) -> HealReport {
     let mut folders = Vec::new();
     let mut refs = Vec::new();

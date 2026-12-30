@@ -12017,11 +12017,12 @@ async fn perform_spawn_inner(
                             }
                         );
                     if !exact && !cancelled() {
-                        let report = heal_named_refs(resolved.bare(), &start_refs(&gc.worktree));
-                        // A restored branch can make the prior checkout usable;
-                        // replacing it would delete its uncommitted files.
-                        if !report.healed.is_empty() && prior_workspace.is_some() {
-                            healthy = healthy || healthy_to_reuse(&wt_path, &gc.worktree);
+                        heal_named_refs(resolved.bare(), &start_refs(&gc.worktree));
+                        // This repair or one inside the fetch can have made the
+                        // prior checkout usable; replacing it would delete its
+                        // uncommitted files.
+                        if !healthy && prior_workspace.is_some() {
+                            healthy = healthy_to_reuse(&wt_path, &gc.worktree);
                         }
                     }
                 }
