@@ -11,6 +11,7 @@ import {
   bindClaim,
   settleResponse,
   withForgeOwnerCheck,
+  withForgeTaskLock,
   RetiredOwner,
 } from "@/server/git/forge-recovery";
 import { randomUUID } from "node:crypto";
@@ -95,11 +96,13 @@ export async function retireSupersededRequests(
     await lockLiveProjects(tx, scope.account, [scope.project]);
   }
   if (!memberCloseOwner)
-    await tx
-      .select({ id: tasks.id })
-      .from(tasks)
-      .where(eq(tasks.id, taskId))
-      .for(TASK_ROW_LOCK, restarting() ? { noWait: true } : undefined);
+    await withForgeTaskLock({ ids: [taskId], excludeClosed: false, exactTask: true }, () =>
+      tx
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(eq(tasks.id, taskId))
+        .for(TASK_ROW_LOCK, restarting() ? { noWait: true } : undefined),
+    );
   // Only a task lifecycle handoff owns retained proof outside the selected poll.
   if (!selected) {
     // A PR can own proof without a poll or Result. Closure ends that ownership,
@@ -461,20 +464,21 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
   if (!claim) return false;
   const r = claim.request;
   const fence = { request: r, deliveryId: id, token: claim.token };
-  const liveLease = and(
-    eq(work.id, id),
-    eq(work.claimToken, claim.token),
-    sql`${work.claimUntil}>clock_timestamp()`,
-  );
-  const owned = and(liveLease, eq(work.status, "pending"));
+  const liveLease = (marginMs = 0) =>
+    and(
+      eq(work.id, id),
+      eq(work.claimToken, claim.token),
+      sql`${work.claimUntil}>clock_timestamp() + ${marginMs} * interval '1 millisecond'`,
+    );
+  const owned = (marginMs = 0) => and(liveLease(marginMs), eq(work.status, "pending"));
   const nextPoll = sql`coalesce(${work.dueAt},clock_timestamp()+interval '30 seconds')`;
   let terminalLock = false;
   const guard = async (tx: Tx) => {
-    const [live] = await tx.select({ id: work.id }).from(work).where(owned);
+    const [live] = await tx.select({ id: work.id }).from(work).where(owned());
     if (!live) throw new RetiredOwner();
     await lockLiveProjects(tx, claim.account, [r.projectId], terminalLock);
   };
-  bindClaim(guard);
+  bindClaim(guard, (marginMs) => sql`exists(select 1 from ${work} where ${owned(marginMs)})`);
   let committed = false;
   let responded = false;
   try {
@@ -587,7 +591,7 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
         const [released] = await tx
           .update(work)
           .set({ claimToken: null, claimUntil: null, dueAt: nextPoll })
-          .where(liveLease)
+          .where(liveLease())
           .returning({ id: work.id });
         if (!released) throw new CoverageChangedError();
         return true;
@@ -793,7 +797,7 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
             ? { status: "settled" as const, settledAt: now, decision: "ignored" as const }
             : {}),
         })
-        .where(liveLease)
+        .where(liveLease())
         .returning();
       if (!released) {
         // assertRequest holds this exact token's row through terminal
@@ -889,7 +893,7 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
           .from(work)
           .innerJoin(inbox, eq(inbox.id, work.inboxId))
           .where(
-            and(owned, eq(inbox.connectionKey, REQUEST_KEY), liveRequestOwnerSql(sql`${inbox}`)),
+            and(owned(), eq(inbox.connectionKey, REQUEST_KEY), liveRequestOwnerSql(sql`${inbox}`)),
           )
           .for("update", { of: work, noWait: true });
         if (!isDeepStrictEqual(pending?.payload, r)) return null;
@@ -897,7 +901,7 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
           await tx
             .update(work)
             .set({ claimToken: null, claimUntil: null, dueAt: null })
-            .where(owned);
+            .where(owned());
           return null;
         }
         const [restored] = await tx
@@ -908,7 +912,7 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
             claimUntil: sql`case when ${work.dueAt} is null then ${claim.expiredUntil}::timestamptz end`,
             dueAt: sql`coalesce(${work.dueAt},${claim.due})`,
           })
-          .where(owned)
+          .where(owned())
           .returning({ until: work.claimUntil });
         if (!restored) throw new RetiredOwner();
         return restored.until ? ("deliveryLease" as const) : ("delivery" as const);
@@ -940,7 +944,7 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
               ? sql`coalesce(${work.dueAt},clock_timestamp()+interval '30 seconds')`
               : sql`clock_timestamp()+interval '30 seconds'`,
         })
-        .where(restarting() ? owned : and(eq(work.id, id), eq(work.claimToken, claim.token)))
+        .where(restarting() ? owned() : and(eq(work.id, id), eq(work.claimToken, claim.token)))
         .returning();
       if (item) {
         await tx

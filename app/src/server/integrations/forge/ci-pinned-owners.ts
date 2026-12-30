@@ -1,6 +1,6 @@
 import type { JsonObject } from "@/lib/json-value";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
-import { lockLiveProjects, restarting } from "@/server/git/forge-recovery";
+import { lockLiveProjects, restarting, withForgeTaskLock } from "@/server/git/forge-recovery";
 import { readCiRun } from "@/lib/ci-status";
 import { and, asc, desc, eq, inArray, ne, sql, type SQL } from "drizzle-orm";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -628,20 +628,18 @@ export async function lockedCiOwners(
       structural,
       ...(await loopParticipants()),
     };
+  const taskIds = candidates.filter((c) => c.remoteId && pins.has(c.remoteId)).map((c) => c.id);
   const taskQuery = tx
     .select()
     .from(tasks)
-    .where(
-      and(
-        participating,
-        inArray(
-          tasks.id,
-          candidates.filter((c) => c.remoteId && pins.has(c.remoteId)).map((c) => c.id),
-        ),
-      ),
-    )
+    .where(and(participating, inArray(tasks.id, taskIds)))
     .orderBy(...parentFirstTaskOrder);
-  const taskRows = await (lockOwner ? taskQuery.for(TASK_ROW_LOCK, { noWait: true }) : taskQuery);
+  const taskRows = await (lockOwner
+    ? withForgeTaskLock(
+        { ids: taskIds, excludeClosed: participating !== undefined, exactTask: "taskId" in scope },
+        () => taskQuery.for(TASK_ROW_LOCK, { noWait: true }),
+      )
+    : taskQuery);
   for (const task of taskRows) {
     const entry = task.remoteId ? pins.get(task.remoteId) : null;
     if (!entry || task.projectId !== entry.coordinates.projectId) continue;
