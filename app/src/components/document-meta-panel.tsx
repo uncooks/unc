@@ -355,11 +355,13 @@ export function DocumentMetaActions({ viewId }: { viewId: string }) {
   const projectId = view?.document.projectId ?? "";
   const documentId = view?.document.id ?? "";
 
-  const refresh = async ({ projectId, documentId }: AttachmentOwner) => {
+  const refresh = async ({ projectId }: AttachmentOwner) => {
     await Promise.all([
       utils.document.list.invalidate({ projectId }),
       utils.document.groupCounts.invalidate({ projectId }),
-      utils.document.get.invalidate({ projectId, documentId }),
+      // By project: a drawer opened from a link reads the document by its
+      // number, so its query holds no document id to match.
+      utils.document.get.invalidate({ projectId }),
     ]);
   };
   function clearError(action: AttachmentAction) {
