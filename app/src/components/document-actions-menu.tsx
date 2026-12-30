@@ -5,6 +5,7 @@ import { ArrowUp } from "lucide-react";
 import { ArrowUpToLine, MoreHorizontal, Trash2 } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
+import { actionSurfaceIsVisible } from "@/lib/action-surface";
 import type { MilkdownComposerHandle } from "@/components/milkdown-editor";
 import { ProseInput } from "@/components/prose-input";
 import { trpc } from "@/components/providers";
@@ -50,7 +51,10 @@ export function DocumentActionsMenu({ viewId }: { viewId: string }) {
   const [promotePending, setPromotePending] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteRationale, setDeleteRationale] = useState("");
-  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<{ documentId: string; message: string } | null>(
+    null,
+  );
+  const deleteHost = useRef<HTMLDivElement>(null);
   // The button reads the editor live; the rationale state lags it by 200ms.
   const deleteComposer = useRef<MilkdownComposerHandle | null>(null);
   const projectId = view?.document.projectId ?? "";
@@ -71,9 +75,12 @@ export function DocumentActionsMenu({ viewId }: { viewId: string }) {
     if (refusal === null) {
       setDeleteOpen(false);
       setDeleteRationale("");
-    } else {
-      setDeleteError(refusal);
-    }
+    } else if (
+      deleteHost.current?.dataset.documentId === document.id &&
+      actionSurfaceIsVisible(deleteHost.current)
+    ) {
+      setDeleteError({ documentId: document.id, message: refusal });
+    } else toast.error(refusal);
   };
 
   return (
@@ -133,9 +140,6 @@ export function DocumentActionsMenu({ viewId }: { viewId: string }) {
         open={promoteOpen}
         onOpenChange={setPromoteOpen}
         onPendingChange={setPromotePending}
-        onPromoted={() => {
-          view.setMutationError(null);
-        }}
         projectId={projectId}
         documentId={document.id}
         seq={document.seq}
@@ -151,7 +155,7 @@ export function DocumentActionsMenu({ viewId }: { viewId: string }) {
           setDeleteError(null);
         }}
       >
-        <AlertDialogContent>
+        <AlertDialogContent ref={deleteHost} data-document-id={document.id}>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete doc_{String(document.seq)}?</AlertDialogTitle>
             <AlertDialogDescription>
@@ -174,13 +178,17 @@ export function DocumentActionsMenu({ viewId }: { viewId: string }) {
             composerRef={deleteComposer}
             disabled={view.deletePending}
           />
-          {deleteError ? (
-            <p className="text-sm text-destructive" role="alert">
-              {deleteError}
+          {deleteError?.documentId === document.id ? (
+            <p
+              className="text-sm text-destructive"
+              role="alert"
+              data-testid="document-delete-refusal"
+            >
+              {deleteError.message}
             </p>
           ) : null}
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogCancel disabled={view.deletePending}>Cancel</AlertDialogCancel>
             <AlertDialogAction
               variant="destructive"
               disabled={view.deletePending}

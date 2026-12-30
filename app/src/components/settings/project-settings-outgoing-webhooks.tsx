@@ -9,8 +9,9 @@ import { getQueryKey } from "@trpc/react-query";
 import { useSettingSource } from "@/hooks/use-setting-source";
 import { useAsyncControl } from "@/hooks/use-async-control";
 
+import { actionSurfaceIsVisible } from "@/lib/action-surface";
 import { errorText } from "@/lib/error-text";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { formatDistanceToNow } from "date-fns";
 import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
@@ -318,7 +319,9 @@ export function ProjectSettingsOutgoingWebhooks({ projectId }: { projectId: stri
   const subview = useSettingsSubview();
   const utils = trpc.useUtils();
   const [deleteTarget, setDeleteTarget] = useState<Destination | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<{ id: string; message: string } | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const deleteDialog = useRef<HTMLDivElement>(null);
   const remove = trpc.outgoingWebhooks.delete.useMutation();
   async function refresh() {
     await utils.outgoingWebhooks.list.invalidate({ projectId });
@@ -340,14 +343,20 @@ export function ProjectSettingsOutgoingWebhooks({ projectId }: { projectId: stri
     });
   }
   async function deleteDestination() {
-    if (!deleteTarget) return;
-    setError(null);
+    if (!deleteTarget || deleting) return;
+    const { id } = deleteTarget;
+    setDeleteError(null);
+    setDeleting(true);
     try {
-      await remove.mutateAsync({ id: deleteTarget.id });
+      await remove.mutateAsync({ id });
       await refresh();
       setDeleteTarget(null);
-    } catch (e) {
-      setError(errorText(e, "Could not save the webhook"));
+    } catch (error) {
+      const message = errorText(error, "Could not delete the webhook");
+      if (actionSurfaceIsVisible(deleteDialog.current)) setDeleteError({ id, message });
+      else toast.error(message);
+    } finally {
+      setDeleting(false);
     }
   }
   const columns = [
@@ -378,9 +387,9 @@ export function ProjectSettingsOutgoingWebhooks({ projectId }: { projectId: stri
         ) : undefined
       }
     >
-      {error || query.error ? (
+      {query.error ? (
         <p role="alert" className="text-13 text-destructive">
-          {error ?? query.error?.message}
+          {query.error.message}
         </p>
       ) : null}
       {query.isLoading ? (
@@ -447,6 +456,7 @@ export function ProjectSettingsOutgoingWebhooks({ projectId }: { projectId: stri
                           <DropdownMenuItem
                             variant="destructive"
                             onClick={() => {
+                              setDeleteError(null);
                               setDeleteTarget(destination);
                             }}
                           >
@@ -479,10 +489,12 @@ export function ProjectSettingsOutgoingWebhooks({ projectId }: { projectId: stri
       <AlertDialog
         open={deleteTarget !== null}
         onOpenChange={(open) => {
-          if (!open) setDeleteTarget(null);
+          if (open || deleting) return;
+          setDeleteError(null);
+          setDeleteTarget(null);
         }}
       >
-        <AlertDialogContent>
+        <AlertDialogContent ref={deleteDialog}>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete outgoing webhook?</AlertDialogTitle>
             <AlertDialogDescription>
@@ -490,16 +502,25 @@ export function ProjectSettingsOutgoingWebhooks({ projectId }: { projectId: stri
               destination.
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {deleteError && deleteError.id === deleteTarget?.id ? (
+            <p
+              role="alert"
+              className="text-13 text-destructive"
+              data-testid="outgoing-webhook-delete-error"
+            >
+              {deleteError.message}
+            </p>
+          ) : null}
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogCancel disabled={deleting}>Cancel</AlertDialogCancel>
             <AlertDialogAction
-              disabled={remove.isPending}
+              disabled={deleting}
               onClick={(event) => {
                 event.preventDefault();
                 void deleteDestination();
               }}
             >
-              <PendingIcon pending={remove.isPending} icon={Trash2} />
+              <PendingIcon pending={deleting} icon={Trash2} />
               Delete
             </AlertDialogAction>
           </AlertDialogFooter>

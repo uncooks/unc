@@ -1,5 +1,6 @@
 "use client";
 
+import { actionSurfaceIsVisible } from "@/lib/action-surface";
 import { errorDetail, errorText } from "@/lib/error-text";
 import type { inferRouterOutputs } from "@trpc/server";
 import { useRouter } from "next/navigation";
@@ -72,6 +73,13 @@ export class StaleEditorProviderContinuationError extends Error {
   constructor() {
     super("stale_editor_provider_continuation");
     this.name = "StaleEditorProviderContinuationError";
+  }
+}
+
+class CanvasUnlinkedError extends Error {
+  constructor() {
+    super("This document is no longer linked to a Slack Canvas. Live editing has stopped.");
+    this.name = "CanvasUnlinkedError";
   }
 }
 
@@ -392,14 +400,12 @@ function LoadedDocumentEditor({
     unsaved ? DOCUMENT_RATIONALE_DEFAULTS.create : DOCUMENT_RATIONALE_DEFAULTS.update,
   );
   const [conflict, setConflict] = useState<string | null>(null);
-  const [mutationError, setMutationError] = useState<string | null>(null);
-  // A failed save, shown beside the Save controls where the author is looking.
-  // `mutationError` carries it too, for the metadata panel, which also shows
-  // delete refusals.
+  const [syncStop, setSyncStop] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const saveBar = useRef<HTMLDivElement>(null);
   const failSave = (message: string) => {
-    setMutationError(message);
-    setSaveError(message);
+    if (actionSurfaceIsVisible(saveBar.current)) setSaveError(message);
+    else toast.error(message);
   };
   const [isReloading, setIsReloading] = useState(false);
   const composerRef = useRef<MilkdownComposerHandle | null>(null);
@@ -474,7 +480,7 @@ function LoadedDocumentEditor({
       setSaveError(null);
     },
     onSuccess: async (saved, submitted) => {
-      setMutationError(null);
+      setSyncStop(null);
       // Revisions too: the metadata panel lists them from its own query, and
       // a save is exactly what adds one.
       await Promise.all([
@@ -507,9 +513,10 @@ function LoadedDocumentEditor({
     },
     onError: (error) => {
       if (error.data?.code === "CONFLICT") {
-        setConflict(
-          "This document changed after you opened it. Reload the latest version before saving again.",
-        );
+        const message =
+          "This document changed after you opened it. Reload the latest version before saving again.";
+        if (actionSurfaceIsVisible(saveBar.current)) setConflict(message);
+        else toast.error(message);
       } else failSave(error.message);
     },
   });
@@ -518,7 +525,7 @@ function LoadedDocumentEditor({
       setSaveError(null);
     },
     onSuccess: async (created, submitted) => {
-      setMutationError(null);
+      setSyncStop(null);
       setCreatedDocument({ id: created.id, seq: created.seq });
       setBase({
         version: created.version,
@@ -553,7 +560,6 @@ function LoadedDocumentEditor({
   // the published view.
   const remove = trpc.document.delete.useMutation({
     onSuccess: async (result) => {
-      setMutationError(null);
       await Promise.all([
         utils.document.list.invalidate({ projectId: document.projectId }),
         utils.document.groupCounts.invalidate({ projectId: document.projectId }),
@@ -569,8 +575,6 @@ function LoadedDocumentEditor({
         setConflict(
           "This document changed after you opened it. Reload the latest version before deleting it.",
         );
-      } else {
-        setMutationError(error.message);
       }
     },
   });
@@ -633,7 +637,6 @@ function LoadedDocumentEditor({
       });
       return null;
     } catch (error) {
-      // `onError` has already put the refusal in the conflict or error banner.
       return errorText(error, "Could not delete the document");
     }
   }, []);
@@ -651,8 +654,6 @@ function LoadedDocumentEditor({
       activeEditableCanvas,
       nativeEditable,
       baseVersion,
-      mutationError,
-      setMutationError,
       deleteDocument,
       deletePending: remove.isPending,
       mirrorDegraded,
@@ -668,7 +669,6 @@ function LoadedDocumentEditor({
       activeEditableCanvas,
       nativeEditable,
       baseVersion,
-      mutationError,
       deleteDocument,
       remove.isPending,
       mirrorDegraded,
@@ -781,11 +781,10 @@ function LoadedDocumentEditor({
       });
       providerContinuationFence.current.assertCurrent(continuation);
       if (pulled.kind === "not_provider_backed") {
-        setMutationError(
-          "This document is no longer linked to a Slack Canvas. Live editing has stopped.",
-        );
+        const error = new CanvasUnlinkedError();
+        setSyncStop(error.message);
         setProviderStopped(true);
-        throw new Error("provider_document_unavailable");
+        throw error;
       }
       if (
         pulled.kind !== "content_changed" &&
@@ -866,11 +865,15 @@ function LoadedDocumentEditor({
       void syncProviderRef
         .current(continuation)
         .catch((error) => {
-          if (error instanceof Error && isStaleEditorProviderError(error)) return;
+          if (
+            error instanceof CanvasUnlinkedError ||
+            (error instanceof Error && isStaleEditorProviderError(error))
+          )
+            return;
           if (error instanceof Error && error.message.includes("provider_pull_busy")) return;
           if (providerContinuationFence.current.isCurrent(continuation)) {
             setProviderStopped(true);
-            setMutationError(
+            setSyncStop(
               `Slack Canvas sync failed: ${errorDetail(error)}. Live editing has stopped.`,
             );
           }
@@ -904,9 +907,7 @@ function LoadedDocumentEditor({
   const currentRationale = () => rationaleRef.current?.getMarkdown() ?? rationale;
   const nativeWrite = useAsyncWrite({
     key: `${documentId}:native-save`,
-    write: async (request: ReturnType<typeof documentSaveInput>) => {
-      await update.mutateAsync(request);
-    },
+    write: update.mutateAsync,
   });
   const providerWrite = useAsyncWrite({
     key: `${document.id}:canvas-save`,
@@ -932,7 +933,6 @@ function LoadedDocumentEditor({
     if (!base.observationId) return { ok: false };
     const typedRationale = currentRationale();
     const continuation = beginProviderSave();
-    setMutationError(null);
     setSaveError(null);
     try {
       const commandId = `canvas-editor:${crypto.randomUUID()}`;
@@ -1031,16 +1031,21 @@ function LoadedDocumentEditor({
         setRemoteOverwriteNotice(false);
       }
       setRemoteWarning(false);
+      setSyncStop(null);
       return { ok: true };
     } catch (error) {
-      if (error instanceof Error && isStaleEditorProviderError(error)) return { ok: false };
+      if (
+        error instanceof CanvasUnlinkedError ||
+        (error instanceof Error && isStaleEditorProviderError(error))
+      )
+        return { ok: false };
       if (!providerContinuationFence.current.isCurrent(continuation)) return { ok: false };
       const message = errorText(error, "Canvas save failed");
       if (/unavailable|authority|binding|revoked|disabled|health/i.test(message)) {
         setProviderStopped(true);
       }
       failSave(message);
-      return { ok: false, error: new Error(message) };
+      return { ok: false };
     } finally {
       finishProviderContinuation(continuation);
     }
@@ -1075,7 +1080,12 @@ function LoadedDocumentEditor({
         rationale: currentRationale(),
       },
     );
-    void nativeWrite.submit(request);
+    void nativeWrite.track(
+      update.mutateAsync(request).then(
+        () => ({ ok: true }),
+        () => ({ ok: false }),
+      ),
+    );
   };
   // Cmd/Ctrl+Enter in the body runs the Save button the footer shows, and
   // does nothing while that button is disabled.
@@ -1102,6 +1112,15 @@ function LoadedDocumentEditor({
     }
     setEditing(true);
   };
+  const syncNotice = syncStop ? (
+    <Alert
+      variant="destructive"
+      className="shrink-0 wrap-anywhere"
+      data-testid="document-canvas-sync-stop"
+    >
+      <AlertDescription>{syncStop}</AlertDescription>
+    </Alert>
+  ) : null;
   if (!editMode) {
     const shownRevisionId = selectedRevisionId ?? document.revision.id;
     const current = shownRevisionId === document.revision.id;
@@ -1119,7 +1138,14 @@ function LoadedDocumentEditor({
         actingTaskId={actingTaskId}
         snapshot={snapshot}
         current={current}
-        notice={document.released ? <DocumentReleasedNotice /> : undefined}
+        notice={
+          syncNotice || document.released ? (
+            <>
+              {document.released ? <DocumentReleasedNotice /> : null}
+              {syncNotice}
+            </>
+          ) : undefined
+        }
         onFirstComment={
           current
             ? () => {
@@ -1241,15 +1267,8 @@ function LoadedDocumentEditor({
       {document.released ? <DocumentReleasedNotice /> : null}
 
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-        {/* The notices OVERLAY the body rather than sitting above it.
-            Out-of-flow was not enough: an element above the scroller shrinks it
-            and pushes its top edge down by its own height, so the line under
-            the caret still moved — measured at exactly the notice's height.
-            Overlaid, the scroller's box never changes, which is the only way a
-            notice arriving mid-keystroke leaves your text where it was. Padding
-            the body to reserve room would be the same displacement, just always
-            on. `pointer-events-none` on the strip so the document underneath
-            stays clickable; each notice takes them back for its own controls. */}
+        {/* Conflict and remote-edit notices overlay the body so a notice arriving
+            during a write does not move the text. A sync stop belongs by Save. */}
         <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-col gap-2 p-5">
           {conflict ? (
             <Alert
@@ -1273,11 +1292,6 @@ function LoadedDocumentEditor({
               </AlertDescription>
             </Alert>
           ) : null}
-
-          {/* `mutationError` is rendered by `DocumentMetaPanel`, not here: the
-              same state serves save refusals and delete refusals, and delete
-              lives in the panel. Two hosts would mean two elements carrying
-              `document-mutation-refusal`. */}
 
           {remoteWarning ? (
             <Alert
@@ -1352,6 +1366,7 @@ function LoadedDocumentEditor({
           save never stalls on the field, and the author replaces it when the
           change deserves a reason of its own. Promote and Delete are in the
           header's `DocumentActionsMenu`. */}
+      {syncNotice ? <div className="shrink-0 px-5 pt-2">{syncNotice}</div> : null}
       {saveError ? (
         <p
           role="alert"
@@ -1361,7 +1376,7 @@ function LoadedDocumentEditor({
           {saveError}
         </p>
       ) : null}
-      <div className="comment-bar px-5" data-testid="document-save-bar">
+      <div ref={saveBar} className="comment-bar px-5" data-testid="document-save-bar">
         <div className="comment-bar-note async-delegate" {...editorAsync}>
           <ProseInput
             ariaLabel="Save rationale"
