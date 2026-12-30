@@ -537,7 +537,7 @@ export function MentionPopover({
         hasRows={totalItems > 0}
       />
       {failedSources.map((source) => (
-        <div key={source} role="status" className="px-2.5 py-1.5 text-13 text-danger">
+        <div key={source} role="status" className="px-2.5 py-1.5 text-13 text-destructive">
           {source} could not be loaded.
         </div>
       ))}

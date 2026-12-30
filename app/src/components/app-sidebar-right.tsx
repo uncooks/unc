@@ -2513,7 +2513,7 @@ function TaskRightSidebar() {
     return (
       <RightSidebarShell ariaLabel="Task details">
         <div className="flex flex-col items-center gap-3 px-4 py-8 text-center">
-          <p className="text-xs text-danger">Task details could not be loaded.</p>
+          <p className="text-xs text-destructive">Task details could not be loaded.</p>
           <Button size="sm" variant="outline" onClick={() => void heavySlices.refetch()}>
             <RotateCcw className="size-3.5" /> Retry
           </Button>

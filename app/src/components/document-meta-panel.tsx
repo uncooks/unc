@@ -290,6 +290,11 @@ interface AttachmentOwner {
   taskId: string;
 }
 
+/** The drawer's Details scroll, so a refusal under the buttons can land below the fold. */
+function revealRefusal(node: HTMLElement | null) {
+  node?.scrollIntoView({ block: "nearest" });
+}
+
 /**
  * The attachment actions — Attach / Update access / Detach with the role and
  * agent-access inputs they read — for the sidebar footer. Promote and Delete
@@ -538,8 +543,9 @@ export function DocumentMetaActions({ viewId }: { viewId: string }) {
         return entry?.owner === owner ? (
           <p
             key={action}
+            ref={revealRefusal}
             role="alert"
-            className="mt-1 text-13 text-danger wrap-anywhere"
+            className="mt-1 scroll-mb-4 text-13 text-destructive wrap-anywhere"
             data-testid="document-mutation-refusal"
           >
             {entry.message}

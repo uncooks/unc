@@ -603,7 +603,7 @@ export function PlanApprovalView({
   const actionsError = heavySlices.error ? (
     <div
       role="alert"
-      className="flex w-full items-center justify-between gap-2 text-13 text-danger"
+      className="flex w-full items-center justify-between gap-2 text-13 text-destructive"
       data-testid="plan-actions-error"
     >
       <span>Plan actions could not be loaded.</span>
