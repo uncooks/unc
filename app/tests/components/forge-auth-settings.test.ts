@@ -1200,11 +1200,12 @@ const link: LinkedAccountView = {
   canReconnect: false,
   link: { forgeLogin: "joe", linkedAt: "2026-10-18T00:00:00.000Z" },
 };
-const visibleSettingsControl = {
+const visibleSettingsControlGeometry = {
   isConnected: true,
   closest: () => null,
   getClientRects: () => [{ width: 40 }],
-} as object as HTMLDivElement;
+};
+const visibleSettingsControl = visibleSettingsControlGeometry as object as HTMLDivElement;
 
 interface ScopedFormNode {
   ref?: { current: HTMLElement | null };
@@ -2776,7 +2777,7 @@ describe("Trustee key rotation settings", () => {
     if (!open || !ref || typeof ref === "function")
       throw new Error("Missing rotation dialog controls");
     ref.current = {
-      ...visibleSettingsControl,
+      ...visibleSettingsControlGeometry,
       dataset: { kid: activeKid },
     } as object as HTMLFormElement;
     mocks.kbsRotate.mockRejectedValueOnce(new Error("kbs_rotation_failed"));

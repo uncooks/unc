@@ -528,6 +528,61 @@ async function loginAndOpenTask(page: Page): Promise<void> {
   await gotoResolved(page, `${origin()}/api/go/task/${sourceTaskId}`);
 }
 
+async function measureCanvasOverflow(page: Page, panelRequired: boolean) {
+  const overflowTargets = [
+    { label: "html", locator: page.locator("html"), required: true },
+    { label: "body", locator: page.locator("body"), required: true },
+    {
+      label: "sidebar wrapper",
+      locator: page.locator('[data-slot="sidebar-wrapper"]'),
+      required: true,
+    },
+    {
+      label: "sidebar inset",
+      locator: page.locator('[data-slot="sidebar-inset"]'),
+      required: true,
+    },
+    { label: "document page", locator: page.getByTestId("document-page"), required: true },
+    {
+      label: "provider details",
+      locator: page.getByTestId("document-provider-details"),
+      required: panelRequired,
+    },
+    // The rail's padded scroller, not the revision section: every sidebar
+    // row bleeds its hover fill 10px past the section box by design (the
+    // shared `.sb-row` / `SectionMoreRow` geometry), and that bleed lives in
+    // the scroller's padding. Overflow that matters is overflow of the
+    // scroller.
+    {
+      label: "right sidebar body",
+      locator: page.locator(".rside-body"),
+      required: false,
+    },
+    {
+      label: "revision card",
+      locator: page.getByTestId("document-revision-card"),
+      required: false,
+    },
+  ];
+  for (const target of overflowTargets) {
+    const widths = await target.locator.evaluateAll((elements) =>
+      elements.map((element) => ({
+        clientWidth: element.clientWidth,
+        scrollWidth: element.scrollWidth,
+      })),
+    );
+    if (target.required) {
+      expect(widths.length, `${target.label} must be present`).toBeGreaterThan(0);
+    }
+    for (const width of widths) {
+      expect(
+        width.scrollWidth,
+        `${target.label} must not overflow horizontally`,
+      ).toBeLessThanOrEqual(width.clientWidth);
+    }
+  }
+}
+
 /**
  * `expectedSidebarTitle` is the SAVED title the left sidebar's document row must
  * be showing. That row is fed by the sidebar's own document list queries, which
@@ -658,62 +713,6 @@ async function expectFullPageCanvasScreenshot(
       }
     `,
   });
-  // Capture the provider rail on desktop and its explicitly opened mobile drawer.
-  const measureOverflow = async (panelRequired: boolean) => {
-    const overflowTargets = [
-      { label: "html", locator: page.locator("html"), required: true },
-      { label: "body", locator: page.locator("body"), required: true },
-      {
-        label: "sidebar wrapper",
-        locator: page.locator('[data-slot="sidebar-wrapper"]'),
-        required: true,
-      },
-      {
-        label: "sidebar inset",
-        locator: page.locator('[data-slot="sidebar-inset"]'),
-        required: true,
-      },
-      { label: "document page", locator: page.getByTestId("document-page"), required: true },
-      {
-        label: "provider details",
-        locator: page.getByTestId("document-provider-details"),
-        required: panelRequired,
-      },
-      // The rail's padded scroller, not the revision section: every sidebar
-      // row bleeds its hover fill 10px past the section box by design (the
-      // shared `.sb-row` / `SectionMoreRow` geometry), and that bleed lives in
-      // the scroller's padding. Overflow that matters is overflow of the
-      // scroller.
-      {
-        label: "right sidebar body",
-        locator: page.locator(".rside-body"),
-        required: false,
-      },
-      {
-        label: "revision card",
-        locator: page.getByTestId("document-revision-card"),
-        required: false,
-      },
-    ];
-    for (const target of overflowTargets) {
-      const widths = await target.locator.evaluateAll((elements) =>
-        elements.map((element) => ({
-          clientWidth: element.clientWidth,
-          scrollWidth: element.scrollWidth,
-        })),
-      );
-      if (target.required) {
-        expect(widths.length, `${target.label} must be present`).toBeGreaterThan(0);
-      }
-      for (const width of widths) {
-        expect(
-          width.scrollWidth,
-          `${target.label} must not overflow horizontally`,
-        ).toBeLessThanOrEqual(width.clientWidth);
-      }
-    }
-  };
-
   // A task reference is stored in the document as its WIRE form (`task_12`) and
   // is repainted as the short label (`#12`) on a later tick. Both are correct
   // states of the same link, so a capture taken between them differs from one
@@ -723,7 +722,7 @@ async function expectFullPageCanvasScreenshot(
 
   await page.setViewportSize({ width: 1280, height: 900 });
   await stabilizeEvidence();
-  await measureOverflow(true);
+  await measureCanvasOverflow(page, true);
   await expect(page).toHaveScreenshot(`${name}-desktop.png`, {
     animations: "disabled",
     caret: "hide",
@@ -733,7 +732,7 @@ async function expectFullPageCanvasScreenshot(
   await page.getByRole("button", { name: "Open document panel" }).click();
   await expect(page.getByRole("dialog", { name: "Document panel" })).toBeVisible();
   await stabilizeEvidence();
-  await measureOverflow(true);
+  await measureCanvasOverflow(page, true);
   await expect(page).toHaveScreenshot(`${name}-390.png`, {
     animations: "disabled",
     caret: "hide",
@@ -1680,11 +1679,21 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await page.clock.fastForward(20_000);
     expect(await providerPullCount(page)).toBe(pullsAtRefusal);
-    await expectFullPageCanvasScreenshot(
-      page,
-      "editable-canvas-provider-unavailable",
-      "Slack title from editor B",
-    );
+    for (const [width, height, suffix] of [
+      [1280, 900, "desktop"],
+      [390, 844, "390"],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      // Keep the real scroll layout so the frame includes the notice above Save.
+      await expect(refusal).toBeInViewport({ ratio: 1 });
+      await measureCanvasOverflow(page, width === 1280);
+      await expect
+        .soft(page)
+        .toHaveScreenshot(`editable-canvas-provider-unavailable-${suffix}.png`, {
+          animations: "disabled",
+          caret: "hide",
+        });
+    }
   });
 
   test("in-flight Canvas polling cannot update a stale editor", async ({ page }) => {

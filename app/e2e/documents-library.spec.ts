@@ -464,9 +464,9 @@ test("attachment refusals belong to open Details, and fall back to one toast aft
   const inline = panel.getByTestId("document-mutation-refusal");
   const notice = page.locator("[data-sonner-toast]").filter({ hasText: REFUSAL_MESSAGE });
   for (const [procedure, name] of [
-    ["document.attach", "Attach to task"],
     ["document.updateAttachmentAccess", "Update access"],
     ["document.detach", "Detach"],
+    ["document.attach", "Attach to task"],
   ]) {
     if (!procedure || !name) throw new Error("Missing attachment action");
     const button = panel.getByRole("button", { name, exact: true });
