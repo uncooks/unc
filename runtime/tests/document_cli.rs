@@ -495,47 +495,59 @@ async fn lost_reply_leaves_pending_request_and_resumed_refusal_explains_ambiguit
 
 #[tokio::test]
 async fn failed_readback_reports_a_successful_writes_exact_ref() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("input.md");
-    std::fs::write(&path, "new body").unwrap();
-    let reference = "unc://alpha/document/7-3";
-    let (origin, calls, server) = serve(vec![
-        tool_result(json!({"result_ref":reference}), None),
-        http_error(StatusCode::GATEWAY_TIMEOUT, ""),
-    ])
-    .await;
-    let output = doc(
-        &origin,
-        root.path(),
-        &[
-            "create",
-            "--title",
-            "New",
-            "--file",
-            path.to_str().unwrap(),
-            "--rationale",
-            "test",
-        ],
-    )
-    .await;
-    assert_eq!(output.status.code(), Some(1));
-    let message = stderr(&output);
-    assert!(
-        message.contains("write succeeded")
-            && message.contains(reference)
-            && message.contains("504"),
-        "{message}"
-    );
-    assert!(!message.contains("Outcome unknown"), "{message}");
-    assert!(root
-        .path()
-        .join("alpha/doc/.doc-pending-mutation.json")
-        .exists());
-    let calls = calls.lock().await;
-    assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0]["params"]["name"], "create_document");
-    assert_eq!(calls[1]["params"]["arguments"]["ref"], reference);
-    server.abort();
+    for upstream_error in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("input.md");
+        std::fs::write(&path, "new body").unwrap();
+        let reference = "unc://alpha/document/7-3";
+        let expected_path = root.path().join("alpha/doc/7-3.md");
+        let (readback, reason) = if upstream_error {
+            (http_error(StatusCode::GATEWAY_TIMEOUT, ""), "504")
+        } else {
+            let mut reply = read_reply(reference, &expected_path, "new body");
+            reply.write = None;
+            (reply, "document file error")
+        };
+        let (origin, calls, server) = serve(vec![
+            tool_result(json!({"result_ref":reference}), None),
+            readback,
+        ])
+        .await;
+        let output = doc(
+            &origin,
+            root.path(),
+            &[
+                "create",
+                "--title",
+                "New",
+                "--file",
+                path.to_str().unwrap(),
+                "--rationale",
+                "test",
+            ],
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let message = stderr(&output);
+        assert!(
+            message.contains(&format!(
+                "write succeeded: {reference}; could not read it back:"
+            )) && message.contains(reason),
+            "{message}"
+        );
+        assert!(!message.contains("Outcome unknown"), "{message}");
+        assert!(!expected_path.exists());
+        assert!(root
+            .path()
+            .join("alpha/doc/.doc-pending-mutation.json")
+            .exists());
+        let calls = calls.lock().await;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["params"]["name"], "create_document");
+        assert_eq!(calls[1]["params"]["arguments"]["ref"], reference);
+        server.abort();
+    }
 }
 
 #[tokio::test]

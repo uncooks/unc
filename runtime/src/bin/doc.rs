@@ -26,7 +26,7 @@ enum DocError {
     #[error("write succeeded: {reference}; could not read it back: {source}")]
     ReadAfterWrite {
         reference: String,
-        source: DocumentClientError,
+        source: Box<DocError>,
     },
     #[error("")]
     Reported,
@@ -131,23 +131,24 @@ async fn run_mutation(
         }
         MutationBusinessResponse::Success(value) => {
             let result = parse_mutation_result(value).map_err(DocError::UnknownMutation)?;
-            let guard = LocalEditGuard::protect(&agent_dir()?, &result.result_ref, false)?;
-            let read = client.read(&result.result_ref).await.map_err(|source| {
-                DocError::ReadAfterWrite {
-                    reference: result.result_ref.clone(),
-                    source,
-                }
-            })?;
-            if read.exact_ref != result.result_ref {
-                return Err(DocError::ReadAfterWrite {
-                    reference: result.result_ref,
-                    source: DocumentClientError::InvalidResponse(
+            let path = async {
+                let guard = LocalEditGuard::protect(&agent_dir()?, &result.result_ref, false)?;
+                let read = client.read(&result.result_ref).await?;
+                if read.exact_ref != result.result_ref {
+                    return Err(DocumentClientError::InvalidResponse(
                         "document mutation read returned a different exact ref".to_string(),
-                    ),
-                });
+                    )
+                    .into());
+                }
+                record_read_file(&read.path, &read.exact_ref, &guard)?;
+                guard.restore()?;
+                Ok::<_, DocError>(read.path)
             }
-            record_read_file(&read.path, &read.exact_ref, &guard)?;
-            guard.restore()?;
+            .await
+            .map_err(|source| DocError::ReadAfterWrite {
+                reference: result.result_ref.clone(),
+                source: Box::new(source),
+            })?;
             let label = match result.kind {
                 DocumentRefKind::Revision { .. } => "revision",
                 DocumentRefKind::Proposal { .. } => "proposal",
@@ -156,7 +157,7 @@ async fn run_mutation(
             let mut stdout = std::io::stdout().lock();
             writeln!(stdout, "{label}: {}", result.result_ref)
                 .map_err(DocumentClientError::File)?;
-            writeln!(stdout, "file: {}", read.path.display()).map_err(DocumentClientError::File)?;
+            writeln!(stdout, "file: {}", path.display()).map_err(DocumentClientError::File)?;
             if pending.request.tool == "update_document" {
                 let fields: Vec<_> = ["title", "kind", "body"]
                     .into_iter()
