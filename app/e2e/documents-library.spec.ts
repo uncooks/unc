@@ -493,15 +493,21 @@ test("attachment refusals belong to open Details, and fall back to one toast aft
     } finally {
       await gate.dispose();
     }
-    await button.click();
-    if (procedure === "document.attach") {
-      await expect(panel.getByRole("button", { name: "Detach", exact: true })).toBeVisible();
-    } else if (procedure === "document.detach") {
-      await expect(
-        panel.getByRole("button", { name: "Attach to task", exact: true }),
-      ).toBeVisible();
+    if (procedure === "document.updateAttachmentAccess") {
+      const accessFact = panel
+        .getByText("Agent access", { exact: true })
+        .locator("..")
+        .filter({ hasNot: page.getByRole("combobox") });
+      await expect(accessFact.getByText("Edit", { exact: true })).toBeVisible();
+      await panel.getByRole("combobox", { name: `Agent access for ${document.title}` }).click();
+      await page.getByRole("option", { name: "Read", exact: true }).click();
+      await expect(accessFact.getByText("Edit", { exact: true })).toBeVisible();
+      await button.click();
+      await expect(accessFact.getByText("Read only", { exact: true })).toBeVisible();
     } else {
-      await expect(button).toBeEnabled();
+      await button.click();
+      const nextAction = procedure === "document.attach" ? "Detach" : "Attach to task";
+      await expect(panel.getByRole("button", { name: nextAction, exact: true })).toBeVisible();
     }
   }
 });
