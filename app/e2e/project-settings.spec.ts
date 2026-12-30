@@ -2207,7 +2207,9 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       });
       await page.reload();
       await openSettings(page, project.id, viewport);
-      await expect(callout).toContainText("Then restore repository access and Refresh.");
+      await expect(callout).toHaveText(
+        "Branch main requires signed commits; unc cannot push to it. Restore repository access first. Then remove the rule or change the default branch, and Refresh.",
+      );
       await expect(section.getByTestId("settings-connection-refresh")).toHaveCount(0);
     });
 

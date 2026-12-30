@@ -14751,6 +14751,36 @@ describePostgres("account Git PAT authority races", () => {
     }
   });
 
+  it.each(["direct", "relay"] as const)(
+    "a rule refresh skips a branch whose %s send finds the account busy and reads the next",
+    async (channel) => {
+      const f = await ruleRefresh("pat");
+      // The reservation shares the account; only the send needs it exclusively.
+      const sent = interceptRemoteSend(channel, async () => {
+        await holder.query("begin");
+        await holder.query("select id from accounts where id=$1 for share", [accountId]);
+      });
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+        await holder.query("rollback");
+        return {
+          ...(await acceptRuntimeCommand(...args)),
+          result: { ok: true, value: { requiresSignedCommits: false } },
+        };
+      });
+      try {
+        await expect(f.refresh()).resolves.toEqual({ unread: ["main"], stopped: null });
+      } finally {
+        await holder.query("rollback");
+      }
+      expect(sent).not.toHaveBeenCalled();
+      expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command)).toMatchObject([
+        { op: { type: "branch_rules", branch: "main" } },
+        { op: { type: "branch_rules", branch: "release/v2" } },
+      ]);
+      expect(await f.rules()).toEqual({ main: true, "release/v2": false });
+    },
+  );
+
   it.each(["member", "project"] as const)(
     "keeps the cleared default and says why a relayed rule read was refused: %s",
     async (loss) => {

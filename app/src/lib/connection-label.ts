@@ -87,15 +87,18 @@ export function remoteProblemMessage(problem: ConnectionProblem): string {
   return problem.code === NO_CREDENTIAL_PROBLEM ? REMOTE_NO_CREDENTIAL_MESSAGE : problem.message;
 }
 
-/** The same callout while the remote's Refresh is hidden: it names what brings Refresh back. */
+/** The same callout while the remote's Refresh is hidden: what blocks every other step comes first. */
 export function unrefreshableProblemMessage(
   problem: ConnectionProblem,
   conflicted: boolean,
 ): string {
   const message = remoteProblemMessage(problem);
   if (problem.code !== SIGNED_COMMITS_REQUIRED) return message;
-  const first = conflicted ? "resolve the identity conflict" : "restore repository access";
-  return message.replace(/, then Refresh\.$/, `. Then ${first} and Refresh.`);
+  const first = conflicted ? "Resolve the identity conflict" : "Restore repository access";
+  return message.replace(
+    SIGNED_COMMITS_SETTINGS_SUFFIX,
+    ` requires signed commits; unc cannot push to it. ${first} first. Then remove the rule or change the default branch, and Refresh.`,
+  );
 }
 
 /** Form-level error when nothing covers a repository and no token was given. */

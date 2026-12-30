@@ -35,7 +35,7 @@ import { isRuntimeAbsentError, RuntimeRequiredError } from "./runtime-required";
 import { lockRemoteActor, lockRemoteSetupDispatch } from "./setup-actor";
 import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import { GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY } from "@/server/runtime/protocol";
-import { limitLockWaits } from "@/server/runtime/authority-gate";
+import { limitLockWaits, withLimitedLockWaits } from "@/server/runtime/authority-gate";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import {
   isLockContention,
@@ -207,7 +207,7 @@ interface SettlementOptions {
 async function lockSettlement(tx: Tx, anchor: RemoteAnchor, options?: SettlementOptions) {
   const { accountId, projectId } = settlementTarget(anchor);
   const actor = options?.actor;
-  if (options?.firstStart || actor) await limitLockWaits(tx);
+  if (options?.firstStart) await limitLockWaits(tx);
   await lockProjectCoverage(tx, accountId, [projectId], {
     sessionGate: actor ? () => lockRemoteSetupDispatch(tx, anchor, actor) : undefined,
   });
@@ -560,7 +560,6 @@ async function refreshStopReason(
 ): Promise<NonNullable<SettingsRefreshResult["stopped"]>> {
   try {
     await db.transaction(async (tx) => {
-      await limitLockWaits(tx);
       await lockRemoteSetupDispatch(tx, anchor, {
         ...actor,
         branchEdit: { ...actor.branchEdit, deadline: 0 },
@@ -589,10 +588,12 @@ async function refreshStopReason(
  * stop the others. Losing access, membership or the admitted setup does.
  */
 export async function refreshSettingsBranchRules(
-  db: AppDb,
+  root: AppDb,
   admitted: SettingsRefresh,
 ): Promise<SettingsRefreshResult> {
   assertRuntimeIoOutsideTransaction("ProviderOp");
+  // The provider passes this bound on to the send, also on another replica.
+  const db = withLimitedLockWaits(root);
   const { anchor, branches } = admitted;
   const unread: string[] = [];
   for (const branch of branches) {
