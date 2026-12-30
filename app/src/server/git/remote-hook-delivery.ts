@@ -46,6 +46,9 @@ interface Claim {
   receipt: Receipt;
   token: string;
 }
+/** Coverage locks do not wait, so both the claim and the admission restart whole when one is busy. */
+const RETRY_BUSY_LOCKS = { extraRetryableCodes: new Set(["55P03"]) };
+
 type Admission = { claimed: Claim } | { outcome: RemoteHookAdmissionOutcome };
 
 const owner = (ref: RemoteRef) =>
@@ -410,7 +413,11 @@ async function runDirect(
 ): Promise<RemoteHookAdmissionOutcome> {
   const claimedInput = readEnvelope(claim.receipt);
   try {
-    return await db.transaction((tx) => admitDirect(tx, claim, consumer, at));
+    // Each attempt rechecks the claim and current authority in a fresh transaction.
+    return await withDbRetry(
+      () => db.transaction((tx) => admitDirect(tx, claim, consumer, at)),
+      RETRY_BUSY_LOCKS,
+    );
   } catch (error) {
     await db.transaction(async (tx) => {
       if (
@@ -441,7 +448,7 @@ async function ingest(
       db.transaction((tx) =>
         claimDirect(tx, input, false, undefined, undefined, consumer.firstBind),
       ),
-    { extraRetryableCodes: new Set(["55P03"]) },
+    RETRY_BUSY_LOCKS,
   );
   return "claimed" in admission ? runDirect(db, admission.claimed, consumer) : admission.outcome;
 }
