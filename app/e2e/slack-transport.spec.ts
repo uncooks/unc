@@ -95,6 +95,7 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
   let neverIntegrationId = "";
   let runtime: FakeRuntime;
   let recentWorkspaceId = "";
+  const lookupRefusal = "The test directory refused this member ID";
   let backgroundErrors: ReturnType<typeof captureBackgroundErrors>;
 
   test.beforeEach(({ page }) => {
@@ -102,7 +103,9 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
   });
 
   test.afterEach(async () => {
-    await backgroundErrors.expectNone();
+    await backgroundErrors.expectAllowed([
+      /tRPC error BAD_REQUEST: The test directory refused this member ID: .*directory\.lookupExternalUser/,
+    ]);
     backgroundErrors.dispose();
   });
 
@@ -1205,7 +1208,39 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
     const form = page.getByTestId("settings-slack-identity-form");
     await expect(form).toContainText("More");
     await expect(form).toContainText("Copy member ID");
-    await form.getByTestId("settings-slack-member-id").fill("U_FAKE_MEMBER");
+    const memberId = form.getByTestId("settings-slack-member-id");
+    const lookupButton = form.getByTestId("settings-slack-member-lookup");
+    await page.route(
+      /\/api\/trpc\/directory\.lookupExternalUser(?:\?|$)/,
+      async (route) => {
+        const error = {
+          error: {
+            json: {
+              message: lookupRefusal,
+              code: -32600,
+              data: { code: "BAD_REQUEST", httpStatus: 400, path: "directory.lookupExternalUser" },
+            },
+          },
+        };
+        await route.fulfill({
+          json: new URL(route.request().url()).searchParams.has("batch") ? [error] : error,
+        });
+      },
+      { times: 1 },
+    );
+    await memberId.fill("U_REFUSED_MEMBER");
+    await lookupButton.click();
+    await expect(memberId).toHaveAttribute("aria-invalid", "true");
+    const id = await memberId.getAttribute("aria-describedby");
+    expect(id).toBeTruthy();
+    await expect(form.locator(`[id="${id ?? "missing"}"]`)).toHaveText(
+      `Could not look up that Slack member: ${lookupRefusal}`,
+    );
+    await expect(form.getByRole("alert").filter({ hasText: lookupRefusal })).toHaveCount(1);
+    await expect(form.getByTestId("settings-slack-lookup-error")).toHaveCount(0);
+    await memberId.fill("U_FAKE_MEMBER");
+    await expect(memberId).not.toHaveAttribute("aria-invalid", "true");
+    await expect(form.getByText(lookupRefusal, { exact: false })).toHaveCount(0);
     await form.getByTestId("settings-slack-member-lookup").click();
     await expect(form.getByTestId("settings-slack-lookup-result")).toContainText("U_FAKE_MEMBER");
 

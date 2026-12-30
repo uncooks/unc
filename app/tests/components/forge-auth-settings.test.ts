@@ -1,6 +1,8 @@
+import { deferred } from "../helpers/client-commands";
 import {
   KbsKeyGenerations,
   KbsRotationForm,
+  KbsSettingsPanel,
   kbsSettingsErrorMessage,
 } from "@/components/settings/kbs-settings-panel";
 import OnboardingPage from "@/app/onboarding/page";
@@ -31,6 +33,7 @@ import {
 } from "@/components/settings/linked-accounts-view";
 import {
   GitlabInstanceDetailView,
+  GitlabInstanceSubview,
   gitlabInstanceErrorMessage,
 } from "@/components/settings/gitlab-instance-settings";
 import { forgeSignInErrorMessage, linkedAccountErrorMessage } from "@/lib/forge-auth-errors";
@@ -38,7 +41,10 @@ import { githubAppManifestErrorMessage } from "@/lib/github-app-manifest-return"
 import { ForgeSignInOptions } from "@/components/forge-sign-in-options";
 import { ForgotPasswordForm, ResetPasswordForm } from "@/components/password-reset-forms";
 import { UncSignInButton } from "@/components/unc-cloud/unc-sign-in-button";
-import { reconnectForgeLink } from "@/components/settings/linked-accounts-settings";
+import {
+  LinkedAccountsSettings,
+  reconnectForgeLink,
+} from "@/components/settings/linked-accounts-settings";
 import { setTenantHostBridge } from "@/lib/tenant-host-bridge";
 import type { TenantHost } from "@/lib/tenant-host";
 import { safeNextPath } from "@/lib/safe-next-path";
@@ -111,6 +117,17 @@ import { isNonPersistedQuery } from "@/lib/client-cache/policy";
 import { repositoryCoordinates } from "@/server/git/repo-url";
 
 const mocks = vi.hoisted(() => ({
+  createGitlabInstance: vi.fn<(input: object) => Promise<void>>(),
+  linkedUnlink: vi.fn<(input: { providerId: string }) => Promise<void>>(),
+  cloudUnlink: vi.fn<() => Promise<void>>(),
+  linkedRows: [] as LinkedAccountView[],
+  hasCloudLink: false,
+  kbsStatus: null as Parameters<typeof KbsKeyGenerations>[0]["status"] | null,
+  kbsRegister: vi.fn<(input: object) => Promise<void>>(),
+  kbsRetry: vi.fn<(input: object) => Promise<void>>(),
+  kbsRotate: vi.fn<(input: { expectedKid: string }) => Promise<void>>(),
+  kbsRetire: vi.fn<(input: { accountId: string; kid: string }) => Promise<void>>(),
+
   remotesProbe: vi.fn(),
   remotesCoverageInvalidate: vi.fn(() => Promise.resolve()),
   /** The project remotes coverage answer and when it was fetched. */
@@ -462,7 +479,12 @@ vi.mock("@/components/providers", () => ({
         list: { invalidate: () => Promise.resolve() },
       },
       directory: { listAccountIntegrations: { invalidate: () => Promise.resolve() } },
-      runtime: { repositoryStatus: { invalidate: () => Promise.resolve() } },
+      runtime: {
+        repositoryStatus: { invalidate: () => Promise.resolve() },
+        envSealingKey: { invalidate: () => Promise.resolve() },
+        authSealingKey: { invalidate: () => Promise.resolve() },
+      },
+      linkedAccounts: { list: { invalidate: () => Promise.resolve() } },
       accountGitPat: {
         list: {
           invalidate: mocks.pat.invalidateList,
@@ -474,7 +496,9 @@ vi.mock("@/components/providers", () => ({
         listForProject: { invalidate: mocks.pat.invalidateForProject },
       },
       account: {
+        kbsStatus: { invalidate: () => Promise.resolve(), getData: () => mocks.kbsStatus },
         publicKey: {
+          invalidate: () => Promise.resolve(),
           fetch: () =>
             Promise.resolve({
               accountId: "a",
@@ -514,7 +538,22 @@ vi.mock("@/components/providers", () => ({
       save: { useMutation: () => ({ mutateAsync: mocks.saveProgress }) },
       replaceOnboardingRuntime: { useMutation: () => ({ mutateAsync: vi.fn(), isPending: false }) },
     },
-    uncCloud: { prepareLink: { useMutation: () => ({ mutateAsync: mocks.prepareLink }) } },
+    uncCloud: {
+      prepareLink: { useMutation: () => ({ mutateAsync: mocks.prepareLink }) },
+      unlink: {
+        useMutation: (callbacks?: { onError?: (error: Error) => void }) => ({
+          isPending: false,
+          mutateAsync: async () => {
+            try {
+              await mocks.cloudUnlink();
+            } catch (error) {
+              callbacks?.onError?.(error as Error);
+              throw error;
+            }
+          },
+        }),
+      },
+    },
     projectRemotes: {
       coverage: {
         useQuery: () => ({
@@ -561,10 +600,87 @@ vi.mock("@/components/providers", () => ({
       },
     },
     account: {
-      kbsStatus: { useQuery: () => ({ data: { pending: false } }) },
+      kbsStatus: { useQuery: () => ({ data: mocks.kbsStatus ?? { pending: false } }) },
+      retryHostedKey: {
+        useMutation: (callbacks?: { onError?: (error: Error) => Promise<void> | void }) => ({
+          isPending: false,
+          mutate: (input: object) => {
+            void mocks.kbsRetry(input).catch(async (error: Error) => {
+              await callbacks?.onError?.(error);
+            });
+          },
+        }),
+      },
+      registerKbsKey: {
+        useMutation: (callbacks?: {
+          onError?: (error: Error, input: object) => Promise<void> | void;
+        }) => ({
+          isPending: false,
+          mutateAsync: async (input: object) => {
+            try {
+              await mocks.kbsRegister(input);
+            } catch (error) {
+              await callbacks?.onError?.(error as Error, input);
+              throw error;
+            }
+          },
+        }),
+      },
+      rotateKbsKey: {
+        useMutation: (callbacks?: {
+          onError?: (error: Error, input: { expectedKid: string }) => Promise<void> | void;
+        }) => ({
+          isPending: false,
+          mutateAsync: async (input: { expectedKid: string }) => {
+            try {
+              await mocks.kbsRotate(input);
+            } catch (error) {
+              await callbacks?.onError?.(error as Error, input);
+              throw error;
+            }
+          },
+        }),
+      },
+      retireKbsKey: {
+        useMutation: (callbacks?: {
+          onError?: (error: Error, input: object) => Promise<void> | void;
+        }) => {
+          const mutateAsync = async (input: { accountId: string; kid: string }) => {
+            try {
+              await mocks.kbsRetire(input);
+            } catch (error) {
+              await callbacks?.onError?.(error as Error, input);
+              throw error;
+            }
+          };
+          return {
+            isPending: false,
+            mutateAsync,
+            mutate: (input: { accountId: string; kid: string }) => {
+              void mutateAsync(input).catch(() => undefined);
+            },
+          };
+        },
+      },
+      confirmKbsRetirement: { useMutation: () => ({ isPending: false, mutate: vi.fn() }) },
       listMine: { useQuery: () => ({ data: [{ id: "a", slug: "confirmed-org", role: "owner" }] }) },
     },
     linkedAccounts: {
+      list: {
+        useQuery: () => ({
+          data: {
+            rows: mocks.linkedRows,
+            hasPassword: true,
+            uncCloud: {
+              visibility: { state: "hidden" },
+              link: mocks.hasCloudLink
+                ? { orgSlug: "cloud", scopes: [], reauthRequired: false }
+                : null,
+            },
+          },
+        }),
+      },
+      unlink: { useMutation: () => ({ mutateAsync: mocks.linkedUnlink }) },
       forgeLinkAvailability: {
         useQuery: ({ repoUrl }: { repoUrl: string }, { enabled }: { enabled: boolean }) => ({
           data: enabled
@@ -578,6 +694,16 @@ vi.mock("@/components/providers", () => ({
             : undefined,
         }),
       },
+    },
+    accountGitlabInstance: {
+      prepare: {
+        useMutation: () => ({
+          mutate: vi.fn(),
+          data: { id: "reservation", redirectUri: "https://unc.example.test/api/auth/callback" },
+          isPending: false,
+        }),
+      },
+      create: { useMutation: () => ({ mutateAsync: mocks.createGitlabInstance }) },
     },
     accountGitlabBot: {
       probe: { useMutation: () => ({ mutateAsync: mocks.probeBot }) },
@@ -687,6 +813,16 @@ const { LoginForm } = await import("@/components/login-form");
 const mutationClient = new QueryClient();
 
 beforeEach(() => {
+  mocks.createGitlabInstance.mockReset();
+  mocks.linkedUnlink.mockReset();
+  mocks.cloudUnlink.mockReset();
+  mocks.linkedRows = [];
+  mocks.hasCloudLink = false;
+  mocks.kbsStatus = null;
+  mocks.kbsRegister.mockReset();
+  mocks.kbsRetry.mockReset().mockResolvedValue(undefined);
+  mocks.kbsRotate.mockReset();
+  mocks.kbsRetire.mockReset();
   mocks.appConfigured = false;
   mocks.appRefreshError = null;
   mocks.createdPublic = false;
@@ -1064,6 +1200,166 @@ const link: LinkedAccountView = {
   canReconnect: false,
   link: { forgeLogin: "joe", linkedAt: "2026-10-18T00:00:00.000Z" },
 };
+const visibleSettingsControl = {
+  isConnected: true,
+  closest: () => null,
+  getClientRects: () => [{ width: 40 }],
+} as object as HTMLDivElement;
+
+interface ScopedFormNode {
+  ref?: { current: HTMLElement | null };
+  id?: string;
+  children?: ReactNode;
+  error?: string | null;
+  onClick?: () => void;
+  onChange?: (value: string) => void;
+  onSubmit?: (event: { preventDefault: () => void }) => void;
+  "data-testid"?: string;
+}
+
+function mountScopedForm(render: () => ReactNode) {
+  mocks.stateValues = new Map();
+  mocks.liveStores = true;
+  let tree: ReactNode;
+  function Capture() {
+    mocks.stateCursor = 0;
+    tree = render();
+    return tree;
+  }
+  const html = () => renderToStaticMarkup(createElement(Capture));
+  const controls = <P extends object>() => {
+    html();
+    return jsxNodes<P>(tree);
+  };
+  return {
+    html,
+    controls,
+    control: (predicate: (props: ScopedFormNode) => boolean) => {
+      const match = controls<ScopedFormNode>().find(({ props }) => predicate(props));
+      if (!match) throw new Error("Missing settings control");
+      return match.props;
+    },
+  };
+}
+
+it("puts GitLab URL refusals on the input and drops only stale field refusals", async () => {
+  using errorToast = vi.spyOn(toast, "error").mockReturnValue(1);
+  const form = mountScopedForm(() => GitlabInstanceSubview({ accountId: "a", onDone: vi.fn() }));
+  const input = (id: string) => form.control((props) => props.id === id);
+  const submit = () =>
+    form.control((props) => !!props.onSubmit).onSubmit?.({ preventDefault: vi.fn() });
+  const host = form.control((props) => !!props.onSubmit).ref;
+  if (!host) throw new Error("Missing GitLab instance form ref");
+  host.current = visibleSettingsControl;
+  const url = "gitlab-instance-url";
+  const duplicate = gitlabInstanceErrorMessage("host_exists");
+  input(url).onChange?.("https://old.example.test");
+  input("gitlab-instance-application-id").onChange?.("123");
+  input("gitlab-instance-secret").onChange?.("test-only-value");
+
+  mocks.createGitlabInstance.mockRejectedValueOnce(new Error("host_exists"));
+  submit();
+  await vi.waitFor(() => {
+    expect(input(url).error).toBe(duplicate);
+  });
+  expect(text(form.html()).split(duplicate)).toHaveLength(2);
+  expect(errorToast).not.toHaveBeenCalled();
+  input(url).onChange?.("https://edited.example.test");
+  expect(text(form.html())).not.toContain(duplicate);
+
+  const stale = deferred<undefined>();
+  mocks.createGitlabInstance.mockReturnValueOnce(stale.promise);
+  submit();
+  await vi.waitFor(() => {
+    expect(mocks.createGitlabInstance).toHaveBeenCalledTimes(2);
+  });
+  input(url).onChange?.("https://other.example.test");
+  expect(form.html()).toContain('data-async="saving"');
+  stale.reject(new Error("host_exists"));
+  await vi.waitFor(() => {
+    expect(form.html()).not.toContain('data-async="saving"');
+  });
+  expect(text(form.html())).not.toContain(duplicate);
+  expect(errorToast).not.toHaveBeenCalled();
+
+  const general = deferred<undefined>();
+  mocks.createGitlabInstance.mockReturnValueOnce(general.promise);
+  submit();
+  await vi.waitFor(() => {
+    expect(mocks.createGitlabInstance).toHaveBeenCalledTimes(3);
+  });
+  input(url).onChange?.("https://new.example.test");
+  general.reject(new Error("invalid_reservation"));
+  const message = gitlabInstanceErrorMessage("invalid_reservation");
+  await vi.waitFor(() => {
+    expect(text(form.html()).split(message)).toHaveLength(2);
+  });
+  expect(input(url).error).toBeFalsy();
+  expect(errorToast).not.toHaveBeenCalled();
+});
+
+it("keys unlink failures to the provider, including unc cloud, and toasts a late failure once for a missing row", async () => {
+  using errorToast = vi.spyOn(toast, "error").mockReturnValue(1);
+  mocks.linkedRows = [
+    { ...link, canUnlink: true },
+    { ...link, kind: "github", providerId: "github", displayName: "GitHub", canUnlink: true },
+  ];
+  mocks.hasCloudLink = true;
+  const form = mountScopedForm(() => LinkedAccountsSettings({ email: "member@example.test" }));
+  const linkedView = () => {
+    const props = form
+      .controls<Parameters<typeof LinkedAccountsView>[0]>()
+      .find(({ type }) => type === LinkedAccountsView)?.props;
+    if (!props) throw new Error("Missing linked accounts view");
+    return props;
+  };
+  linkedView().onRowRef?.("gitlab:instance", visibleSettingsControl);
+  linkedView().onRowRef?.("unc_cloud", visibleSettingsControl);
+  const clickProvider = (providerId: string) => {
+    linkedView().onUnlink(providerId);
+  };
+  function rowContains(provider: string, message: string) {
+    const container = form
+      .html()
+      .split(`data-testid="linked-account-${provider}"`)[1]
+      ?.split(/data-testid="linked-account-(?:github|gitlab:instance|unc_cloud)"/)[0];
+    expect(container).toContain(message);
+    expect(text(form.html()).split(message)).toHaveLength(2);
+  }
+
+  mocks.linkedUnlink.mockRejectedValueOnce(new Error("SESSION_NOT_FRESH"));
+  clickProvider("gitlab:instance");
+  await vi.waitFor(() => {
+    rowContains("gitlab:instance", "Sign in again to unlink this account.");
+  });
+  expect(errorToast).not.toHaveBeenCalled();
+  const cloud = form
+    .controls<Parameters<typeof LinkedAccountsView>[0]>()
+    .find(({ type }) => type === LinkedAccountsView)?.props.cloudAccount;
+  const unlinkCloud = findByTestId(cloud?.action, "linked-account-unlink-unc_cloud");
+  expect(unlinkCloud).not.toBeNull();
+  mocks.cloudUnlink.mockRejectedValueOnce(new Error("cloud fixture refusal"));
+  unlinkCloud?.onClick?.();
+  await vi.waitFor(() => {
+    rowContains("unc_cloud", "Couldn&#x27;t unlink unc cloud");
+  });
+  expect(text(form.html())).not.toContain("Sign in again to unlink this account.");
+
+  const pending = deferred<undefined>();
+  mocks.linkedUnlink.mockReturnValueOnce(pending.promise);
+  clickProvider("gitlab:instance");
+  await vi.waitFor(() => {
+    expect(mocks.linkedUnlink).toHaveBeenCalledTimes(2);
+  });
+  mocks.linkedRows = mocks.linkedRows.filter((route) => route.providerId !== "gitlab:instance");
+  linkedView().onRowRef?.("gitlab:instance", null);
+  pending.reject(new Error("SESSION_NOT_FRESH"));
+  await vi.waitFor(() => {
+    expect(errorToast).toHaveBeenCalledExactlyOnceWith("Sign in again to unlink this account.");
+  });
+  expect(text(form.html())).not.toContain("Sign in again to unlink this account.");
+});
+
 function linkedRows(rows: LinkedAccountView[], hasPassword = false) {
   return renderToStaticMarkup(
     createElement(LinkedAccountsView, {
@@ -2322,7 +2618,23 @@ describe("Connect existing installation view", () => {
     mocks.githubLinked = true;
     const props = { accountId: "a", installationHint: "99", onDone: () => undefined };
     const html = renderToStaticMarkup(createElement(GithubAppConnectSubview, props));
-    expect(text(html)).toContain("cannot access the returned installation");
+    const warning = html.indexOf("cannot access the returned installation");
+    expect(warning).toBeGreaterThan(html.indexOf("<legend"));
+    expect(warning).toBeLessThan(html.indexOf('name="github-installation"'));
+    expect(text(html)).toContain("Choose an accessible installation below.");
+    const installations = mocks.availableInstallations;
+    mocks.availableInstallations = installations.filter(({ boundElsewhere }) => boundElsewhere);
+    expect(text(renderToStaticMarkup(createElement(GithubAppConnectSubview, props)))).not.toContain(
+      "Choose an accessible installation below.",
+    );
+    mocks.availableInstallations = installations;
+    const available = renderToStaticMarkup(
+      createElement(GithubAppConnectSubview, {
+        ...props,
+        installationHint: "42",
+      }),
+    );
+    expect(text(available)).not.toContain("cannot access the returned installation");
     expect(html).toMatch(/data-testid="settings-github-app-connect-submit"[^>]*disabled/);
     mocks.installationError = new Error("link_reauth");
     expect(text(renderToStaticMarkup(createElement(GithubAppConnectSubview, props)))).toContain(
@@ -2417,6 +2729,174 @@ describe("Trustee key rotation settings", () => {
     publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     signature: "synthetic-authority-signature",
   };
+  it("keeps a provisioning refusal with Retry and clears it on a second press", async () => {
+    using errorToast = vi.spyOn(toast, "error").mockReturnValue(1);
+    mocks.kbsStatus = status({ pending: true });
+    const panel = mountScopedForm(() =>
+      KbsSettingsPanel({ accountId: "account", canManage: true }),
+    );
+    const retry = panel.control((props) => props.children === "Retry provisioning");
+    if (!retry.ref) throw new Error("Missing provisioning button ref");
+    retry.ref.current = visibleSettingsControl;
+    mocks.kbsRetry.mockRejectedValueOnce(new Error("Authority did not provision the account key"));
+    retry.onClick?.();
+    await vi.waitFor(() => {
+      const html = panel.html();
+      const line = html.indexOf('data-testid="kbs-provisioning-error"');
+      expect(line).toBeGreaterThan(html.indexOf("Retry provisioning"));
+      expect(text(html).split("Authority did not provision the account key")).toHaveLength(2);
+      expect(html).not.toContain('id="kbs-bundle-error"');
+    });
+    expect(errorToast).not.toHaveBeenCalled();
+    panel.control((props) => props.children === "Retry provisioning").onClick?.();
+    expect(panel.html()).not.toContain('data-testid="kbs-provisioning-error"');
+  });
+
+  it("routes a rotation refusal only to the active dialog and clears on reopen", async () => {
+    using errorToast = vi.spyOn(toast, "error").mockReturnValue(1);
+    mocks.kbsStatus = status();
+    const panel = mountScopedForm(() =>
+      KbsSettingsPanel({ accountId: "account", canManage: true }),
+    );
+    const startRotation = () => {
+      const generations = panel
+        .controls<Parameters<typeof KbsKeyGenerations>[0]>()
+        .find(({ type }) => type === KbsKeyGenerations);
+      if (!generations) throw new Error("Missing generation controls");
+      generations.props.onRotate(activeKid);
+    };
+    const dialog = () =>
+      panel
+        .controls<Parameters<typeof KbsRotationForm>[0]>()
+        .find(({ type }) => type === KbsRotationForm)?.props;
+
+    startRotation();
+    const open = dialog();
+    const ref = open?.formRef;
+    if (!open || !ref || typeof ref === "function")
+      throw new Error("Missing rotation dialog controls");
+    ref.current = {
+      ...visibleSettingsControl,
+      dataset: { kid: activeKid },
+    } as object as HTMLFormElement;
+    mocks.kbsRotate.mockRejectedValueOnce(new Error("kbs_rotation_failed"));
+    open.onSubmit({ accountId: "account", expectedKid: activeKid });
+    const message = kbsSettingsErrorMessage("kbs_rotation_failed");
+    await vi.waitFor(() => {
+      expect(dialog()?.error).toBe(message);
+    });
+    expect(panel.html()).not.toContain('data-testid="kbs-provisioning-error"');
+    expect(errorToast).not.toHaveBeenCalled();
+    dialog()?.onCancel();
+    expect(dialog()).toBeUndefined();
+    startRotation();
+    expect(dialog()?.error).toBeFalsy();
+  });
+
+  it("keeps a held hosted retirement refusal with the same key as the phase advances", async () => {
+    using errorToast = vi.spyOn(toast, "error").mockReturnValue(1);
+    mocks.kbsStatus = status({ rotation: rotation({ phase: "ready", converged: true }) });
+    const panel = mountScopedForm(() =>
+      KbsSettingsPanel({ accountId: "account", canManage: true }),
+    );
+    const response = deferred<undefined>();
+    mocks.kbsRetire.mockReturnValueOnce(response.promise);
+    const press = () => {
+      const row = panel
+        .controls<Parameters<typeof KbsKeyGenerations>[0]>()
+        .find(({ type }) => type === KbsKeyGenerations);
+      const ref = row?.props.progressRef;
+      if (!row || !ref || typeof ref === "function")
+        throw new Error("Missing key generation controls");
+      ref.current = visibleSettingsControl;
+      row.props.onRetire(oldKid);
+    };
+    press();
+    expect(mocks.kbsRetire).toHaveBeenCalledExactlyOnceWith({ accountId: "account", kid: oldKid });
+    mocks.kbsStatus = status({
+      rotation: rotation({ phase: "awaiting_authority", converged: true }),
+    });
+    panel.html();
+    response.reject(new Error("kbs_retirement_pending"));
+    const copy = kbsSettingsErrorMessage("kbs_retirement_pending");
+    await vi.waitFor(() => {
+      const html = panel.html();
+      const progress = html.indexOf('data-testid="kbs-rotation-progress"');
+      expect(progress).toBeGreaterThan(-1);
+      expect(html.indexOf('data-testid="kbs-retirement-error"')).toBeGreaterThan(progress);
+      expect(text(html).split(copy)).toHaveLength(2);
+      expect(html).toContain('data-testid="kbs-retire-retry"');
+    });
+    expect(errorToast).not.toHaveBeenCalled();
+    press();
+    expect(panel.html()).not.toContain('data-testid="kbs-retirement-error"');
+  });
+
+  it("clears bundle errors on edit and drops only a stale value refusal", async () => {
+    using errorToast = vi.spyOn(toast, "error").mockReturnValue(1);
+    mocks.kbsStatus = status({ hosted: false, pending: true });
+    const panel = mountScopedForm(() =>
+      KbsSettingsPanel({ accountId: "account", canManage: true }),
+    );
+    const bundle = JSON.stringify({ ...draft, accountId: "account" });
+    const edit = (value: string) => {
+      const field = panel
+        .controls<{
+          id?: string;
+          ref?: { current: HTMLElement | null };
+          onChange?: (event: { target: { value: string } }) => void;
+        }>()
+        .find(({ props }) => props.id === "kbs-bundle");
+      if (!field?.props.ref) throw new Error("Missing bundle textarea ref");
+      field.props.ref.current = visibleSettingsControl;
+      field.props.onChange?.({ target: { value } });
+    };
+    const register = () => {
+      const button = panel
+        .controls<ScopedFormNode>()
+        .find(
+          ({ props }) =>
+            Array.isArray(props.children) && props.children.includes("Register account key"),
+        );
+      if (!button?.props.onClick) throw new Error("Missing registration button");
+      button.props.onClick();
+    };
+    edit("{");
+    register();
+    expect(panel.html()).toMatch(/<textarea[^>]*aria-describedby="kbs-bundle-error"/);
+    expect(panel.html()).toContain("Paste a valid signed account key bundle");
+    edit(bundle);
+    expect(panel.html()).not.toContain('id="kbs-bundle-error"');
+
+    const stale = deferred<undefined>();
+    mocks.kbsRegister.mockReturnValueOnce(stale.promise);
+    register();
+    await vi.waitFor(() => {
+      expect(mocks.kbsRegister).toHaveBeenCalledTimes(1);
+    });
+    edit(bundle.replace("synthetic-authority-signature", "corrected-bundle"));
+    expect(panel.html()).toContain('data-async="saving"');
+    stale.reject(new Error("Invalid account key bundle"));
+    await vi.waitFor(() => {
+      expect(panel.html()).not.toContain('data-async="saving"');
+    });
+    expect(panel.html()).not.toContain("Invalid account key bundle");
+    expect(errorToast).not.toHaveBeenCalled();
+
+    const general = deferred<undefined>();
+    mocks.kbsRegister.mockReturnValueOnce(general.promise);
+    register();
+    await vi.waitFor(() => {
+      expect(mocks.kbsRegister).toHaveBeenCalledTimes(2);
+    });
+    edit(bundle);
+    general.reject(new Error("Registration authority unavailable"));
+    await vi.waitFor(() => {
+      expect(text(panel.html()).split("Registration authority unavailable")).toHaveLength(2);
+    });
+    expect(errorToast).not.toHaveBeenCalled();
+  });
+
   function form(hosted: boolean, options: Partial<Parameters<typeof KbsRotationForm>[0]> = {}) {
     const onSubmit = vi.fn();
     const onInvalid = vi.fn();

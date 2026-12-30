@@ -6,6 +6,7 @@ import { useAsyncControl } from "@/hooks/use-async-control";
 import { useEditorSubmission } from "@/hooks/use-editor-submission";
 import { useSettingSource } from "@/hooks/use-setting-source";
 
+import { actionSurfaceIsVisible } from "@/lib/action-surface";
 import { errorText } from "@/lib/error-text";
 import { TemplateEventSchemaContext } from "@/components/template-field-editor";
 
@@ -229,6 +230,17 @@ function LoopEditorForm({
   const [validationAttempted, setValidationAttempted] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
   const [confirm, setConfirm] = useState<"delete" | "rotate" | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const [confirmError, setConfirmError] = useState<{
+    action: "delete" | "rotate";
+    message: string;
+  } | null>(null);
+  const confirmHost = useRef<HTMLDivElement>(null);
+
+  function openConfirm(action: "delete" | "rotate") {
+    setConfirmError(null);
+    setConfirm(action);
+  }
   const [reveal, setReveal] = useState<JsonValue | null>(null);
   const [revealDraft, setRevealDraft] = useState<LoopEditorState | null>(null);
   const submission = useEditorSubmission(`loop:${projectId}:${initialLoopId ?? "new"}`);
@@ -385,9 +397,8 @@ function LoopEditorForm({
     (!normalizedBranch.ok ||
       (needsBranchCheck &&
         (checkingBranch || branchCheck.isError || branchCheck.data?.exists !== true)));
-  const busy =
-    preparing || create.isPending || publish.isPending || remove.isPending || rotate.isPending;
-  const disabled = !canWrite || remove.isPending || rotate.isPending;
+  const busy = preparing || create.isPending || publish.isPending || confirming;
+  const disabled = !canWrite || confirming;
   const creating = loopId === null && submission.asyncProps["data-async"] === "saving";
   const workflowOptions = (workflows.data ?? []).filter((w) => !w.isGoalWorkflow);
   // Collab loop runs submit a Plan only with plan approval on, for either product.
@@ -479,7 +490,7 @@ function LoopEditorForm({
     try {
       await navigator.clipboard.writeText(value);
     } catch {
-      setError("Could not copy to clipboard");
+      toast.error("Could not copy to clipboard");
     }
   }
   // badInput signals incomplete numeric text; NaN records it as an invalid max.
@@ -583,7 +594,9 @@ function LoopEditorForm({
         for (const read of readers.current.values()) read();
         if (loopDraftKey(liveState.current) === loopDraftKey(draft)) onDone();
       } catch (caught) {
-        setError(errorText(caught, "Could not save loop", loopReasonLabel));
+        const message = errorText(caught, "Could not save loop", loopReasonLabel);
+        if (actionSurfaceIsVisible(formRef.current)) setError(message);
+        else toast.error(message);
         throw caught;
       } finally {
         setPreparing(false);
@@ -599,17 +612,19 @@ function LoopEditorForm({
   }
 
   async function confirmed() {
-    if (!loopId || !canWrite) return;
-    setError(null);
+    if (!loopId || !canWrite || !confirm || confirming) return;
+    const action = confirm;
+    setConfirming(true);
+    setConfirmError(null);
     try {
-      if (confirm === "delete") {
+      if (action === "delete") {
         await remove.mutateAsync({ loopId });
         await Promise.all([
           utils.loop.get.invalidate({ loopId }, { refetchType: "none" }),
           utils.loop.list.invalidate({ projectId }),
         ]);
         onDone();
-      } else if (confirm === "rotate") {
+      } else {
         const result = await rotate.mutateAsync({ loopId });
         setReveal(result.revealOnce);
         await Promise.all([
@@ -619,8 +634,11 @@ function LoopEditorForm({
       }
       setConfirm(null);
     } catch (caught) {
-      setError(errorText(caught, "Operation failed", loopReasonLabel));
-      setConfirm(null);
+      const message = errorText(caught, "Operation failed", loopReasonLabel);
+      if (actionSurfaceIsVisible(confirmHost.current)) setConfirmError({ action, message });
+      else toast.error(message);
+    } finally {
+      setConfirming(false);
     }
   }
   const subview = useSettingsSubview();
@@ -798,15 +816,6 @@ function LoopEditorForm({
           className="settings-col flex flex-col gap-8"
           data-testid="loop-editor"
         >
-          {error && (
-            <div
-              role="alert"
-              className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-13 text-destructive break-words"
-              data-testid="loop-editor-error"
-            >
-              {error}
-            </div>
-          )}
           {!canWrite && (
             <p className="text-xs text-t3">
               Read-only — only account owners and admins can edit loops.
@@ -1072,7 +1081,7 @@ function LoopEditorForm({
                         className="btn btn-ghost"
                         disabled={disabled}
                         onClick={() => {
-                          setConfirm("rotate");
+                          openConfirm("rotate");
                         }}
                         data-testid="loop-rotate-secret"
                       >
@@ -1999,7 +2008,7 @@ function LoopEditorForm({
                     disabled={busy}
                     data-testid="loop-delete"
                     onClick={() => {
-                      setConfirm("delete");
+                      openConfirm("delete");
                     }}
                   >
                     Remove
@@ -2023,10 +2032,12 @@ function LoopEditorForm({
         <AlertDialog
           open={confirm !== null}
           onOpenChange={(open) => {
-            if (!open) setConfirm(null);
+            if (open || confirming) return;
+            setConfirm(null);
+            setConfirmError(null);
           }}
         >
-          <AlertDialogContent>
+          <AlertDialogContent ref={confirmHost}>
             <AlertDialogHeader>
               <AlertDialogTitle>
                 {confirm === "delete" ? "Remove loop?" : "Rotate secret?"}
@@ -2037,9 +2048,19 @@ function LoopEditorForm({
                   : "The current secret stops working immediately. The replacement is revealed only once."}
               </AlertDialogDescription>
             </AlertDialogHeader>
+            {confirmError && confirmError.action === confirm ? (
+              <p
+                role="alert"
+                className="text-13 text-destructive wrap-anywhere"
+                data-testid="loop-editor-confirm-error"
+              >
+                {confirmError.message}
+              </p>
+            ) : null}
             <AlertDialogFooter>
-              <AlertDialogCancel>Cancel</AlertDialogCancel>
+              <AlertDialogCancel disabled={confirming}>Cancel</AlertDialogCancel>
               <AlertDialogAction
+                disabled={confirming || !canWrite}
                 onClick={() => {
                   void confirmed();
                 }}

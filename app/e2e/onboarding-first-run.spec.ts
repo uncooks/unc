@@ -1,3 +1,4 @@
+import { gateCommandProcedure, REFUSAL_MESSAGE } from "./helpers/command-outbox";
 import { githubAppManifestErrorMessage } from "@/lib/github-app-manifest-return";
 import { z } from "zod";
 import { jsonValueSchema, type JsonValue } from "@/lib/json-value";
@@ -579,7 +580,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     await statusRequested;
     await expect(
       page
-        .getByRole("alert")
+        .getByTestId("onboarding-signup-error")
         .filter({ hasText: "Organization creation failed (HTTP 500): bootstrap_failed" }),
     ).toBeVisible();
     await expect(register).toBeEnabled();
@@ -609,7 +610,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     await retryRoute.fulfill({ status: 500, json: { error: "bootstrap_failed" } });
     await expect(
       page
-        .getByRole("alert")
+        .getByTestId("onboarding-signup-error")
         .filter({ hasText: "Organization creation failed (HTTP 500): bootstrap_failed" }),
     ).toBeVisible();
     await expect(register).toBeEnabled();
@@ -852,10 +853,25 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
   await page.getByRole("button", { name: "Replace runtime", exact: true }).click();
   await expect(page.getByRole("alertdialog")).toBeVisible();
   await capture("onboarding-connect-replace");
+  const replaceDialog = page.getByRole("alertdialog", { name: "Replace runtime?" });
+  const replaceGate = await gateCommandProcedure(page, "bootstrap.replaceOnboardingRuntime");
+  try {
+    await replaceDialog.getByRole("button", { name: "Replace", exact: true }).click();
+    await expect.poll(() => replaceGate.calls.length).toBe(1);
+    await expect(replaceDialog.getByRole("button", { name: "Cancel", exact: true })).toBeDisabled();
+    await page.keyboard.press("Escape");
+    await expect(replaceDialog).toBeVisible();
+    replaceGate.release("refuse");
+    await expect(replaceDialog.getByTestId("onboarding-replace-error")).toHaveText(REFUSAL_MESSAGE);
+    await expect(page.getByText(REFUSAL_MESSAGE, { exact: true })).toHaveCount(1);
+  } finally {
+    await replaceGate.dispose();
+  }
   await page.getByRole("alertdialog").getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(page.getByRole("alertdialog")).not.toBeVisible();
   await page.getByRole("button", { name: "Replace runtime", exact: true }).click();
-  await page.getByRole("alertdialog").getByRole("button", { name: "Replace", exact: true }).click();
+  await expect(replaceDialog.getByTestId("onboarding-replace-error")).toHaveCount(0);
+  await replaceDialog.getByRole("button", { name: "Replace", exact: true }).click();
   await expect(page.getByTestId("settings-runtime-api-key")).toBeVisible();
   const id = await page.getByTestId("settings-runtime-id").inputValue();
   const apiKey = await page.getByTestId("settings-runtime-api-key").inputValue();
@@ -1541,6 +1557,21 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     expect(await client.project.listForAccount.query({ accountId })).toHaveLength(0);
     await expect(createProject).toBeEnabled();
     await capture("onboarding-project-repo-less");
+    for (const action of [projectBack, page.getByRole("button", { name: "Skip", exact: true })]) {
+      const saveGate = await gateCommandProcedure(page, "bootstrap.save");
+      try {
+        await action.click();
+        await expect.poll(() => saveGate.calls.length).toBe(1);
+        saveGate.release("refuse");
+        const refusal = page.getByTestId("onboarding-project-step-error");
+        await expect(refusal).toHaveText(REFUSAL_MESSAGE);
+        await expect(page.getByText(REFUSAL_MESSAGE, { exact: true })).toHaveCount(1);
+        await expect(projectHeading).toBeVisible();
+        await expect(action).toBeEnabled();
+      } finally {
+        await saveGate.dispose();
+      }
+    }
     await projectBack.click();
     await expect(gitHeading).toBeVisible();
     await expectSources("pat");
@@ -1628,6 +1659,48 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     await expect
       .poll(async () => (await client.bootstrap.status.query()).progress?.draft.slug)
       .toBe("web-app");
+    await page.route(
+      /\/api\/trpc\/projectRemotes\.probeOnboarding(?:\?|$)/,
+      async (route) => {
+        const error = {
+          error: {
+            json: {
+              message: "repository_runtime_required",
+              code: -32012,
+              data: {
+                code: "PRECONDITION_FAILED",
+                httpStatus: 412,
+                path: "projectRemotes.probeOnboarding",
+              },
+            },
+          },
+        };
+        await route.fulfill({
+          json: new URL(route.request().url()).searchParams.has("batch") ? [error] : error,
+        });
+      },
+      { times: 1 },
+    );
+    await createProject.click();
+    const reconnect = page.getByTestId("repository-runtime-required");
+    const connectRuntime = reconnect.getByRole("button", {
+      name: "Connect a runtime",
+      exact: true,
+    });
+    await expect(connectRuntime).toBeVisible();
+    const connectGate = await gateCommandProcedure(page, "bootstrap.save");
+    try {
+      await connectRuntime.click();
+      await expect.poll(() => connectGate.calls.length).toBe(1);
+      connectGate.release("refuse");
+      await expect(reconnect.getByTestId("onboarding-connect-runtime-error")).toHaveText(
+        REFUSAL_MESSAGE,
+      );
+      await expect(page.getByTestId("onboarding-project-step-error")).toHaveCount(0);
+      await expect(page.getByText(REFUSAL_MESSAGE, { exact: true })).toHaveCount(1);
+    } finally {
+      await connectGate.dispose();
+    }
     const createSent = page.waitForRequest((sent) =>
       procedures(sent).includes("projectRemotes.createOnboarding"),
     );

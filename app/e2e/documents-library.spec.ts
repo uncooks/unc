@@ -1,3 +1,4 @@
+import { gateCommandProcedure, REFUSAL_MESSAGE } from "./helpers/command-outbox";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import { holdSelectionChange } from "./helpers/editor";
 import { loginViaApi } from "./helpers/login";
@@ -435,6 +436,76 @@ test("document panel promotes a task document and freezes an attachment's revisi
   await expect(page.getByRole("button", { name: "Attach to task" })).toBeVisible();
 });
 
+test("attachment refusals belong to open Details, and fall back to one toast after it closes", async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(90_000);
+  const { client, project, projectSlug, document, suffix } = await setupDocumentProject(
+    page,
+    request,
+  );
+  const host = await client.task.create.mutate({
+    projectId: project.id,
+    slug: `drawer-attach-${suffix}`,
+    title: "Open attachment controls",
+    content: `Read [the handbook](unc://${projectSlug}/document/${String(document.seq)}).`,
+    deliverable: "answer",
+    requirePlanApproval: false,
+  });
+  await gotoResolved(page, `/api/go/task/${host.id}`);
+  const expand = page.getByRole("button", { name: "Expand description" });
+  if (await expand.isVisible()) await expand.click();
+  await page.getByRole("link", { name: "the handbook", exact: true }).click();
+  const drawer = page.getByTestId("document-drawer");
+  const details = drawer.getByRole("button", { name: /^Details/ });
+  await details.click();
+  const panel = drawer.getByTestId("document-meta-panel");
+  const inline = panel.getByTestId("document-mutation-refusal");
+  const notice = page.locator("[data-sonner-toast]").filter({ hasText: REFUSAL_MESSAGE });
+  for (const [procedure, name] of [
+    ["document.attach", "Attach to task"],
+    ["document.updateAttachmentAccess", "Update access"],
+    ["document.detach", "Detach"],
+  ]) {
+    if (!procedure || !name) throw new Error("Missing attachment action");
+    const button = panel.getByRole("button", { name, exact: true });
+    const gate = await gateCommandProcedure(page, procedure);
+    try {
+      await button.click();
+      await expect.poll(() => gate.calls.length).toBe(1);
+      gate.release("refuse");
+      await expect(inline).toHaveText(REFUSAL_MESSAGE);
+      await expect(page.getByText(REFUSAL_MESSAGE, { exact: true })).toHaveCount(1);
+      await expect(notice).toHaveCount(0);
+
+      gate.hold();
+      await button.click();
+      await expect.poll(() => gate.calls.length).toBe(2);
+      await expect(inline).toHaveCount(0);
+      await details.click();
+      await expect(details).toHaveAttribute("aria-expanded", "false");
+      gate.release("refuse");
+      await expect(notice).toHaveCount(1);
+      await details.click();
+      await expect(inline).toHaveCount(0);
+      await expect(notice).toHaveCount(0, { timeout: 15_000 });
+    } finally {
+      await gate.dispose();
+    }
+    await button.click();
+    if (procedure === "document.attach") {
+      await expect(panel.getByRole("button", { name: "Detach", exact: true })).toBeVisible();
+    } else if (procedure === "document.detach") {
+      await expect(
+        panel.getByRole("button", { name: "Attach to task", exact: true }),
+      ).toBeVisible();
+    } else {
+      await expect(button).toBeEnabled();
+    }
+  }
+});
+
 test("provider-backed document reports verification facts and refuses native writes", async ({
   page,
   request,
@@ -482,14 +553,14 @@ test("provider-backed document reports verification facts and refuses native wri
     details.getByTestId("document-provider-details-provider-revision-identity"),
   ).toHaveText("Not reported");
 
-  // Retention refuses a delete with its reason, in the panel that offered it.
+  // Retention refusal stays with the delete action.
   await page.goto(documentUrl(seed, projectSlug, pinnedDocument.seq));
   await page.getByTestId("document-actions").click();
   await page.getByTestId("document-delete").click();
   await page.getByLabel("Delete rationale").fill("Attempt a pinned delete.");
   await page.getByRole("button", { name: "Delete document" }).click();
-  await expect(page.getByTestId("document-mutation-refusal")).toContainText("retention");
-  // The refusal also stays in the open dialog, beside the rationale it refused.
+  await expect(page.getByTestId("document-mutation-refusal")).toHaveCount(0);
+  // The dialog keeps the rationale for retry.
   const deleteDialog = page.getByRole("alertdialog", { name: /Delete doc_/ });
   await expect(deleteDialog).toBeVisible();
   await expect(deleteDialog.getByRole("alert")).toContainText("retention");
@@ -890,17 +961,13 @@ test("document drawer Save: the button and Mod-Enter close the drawer, and a fai
     timeout: 20_000,
   });
   await expect(drawer).toBeVisible();
-  // The refusal has to be readable where the author is looking. In the drawer
-  // it renders inside the collapsed Details disclosure, so nothing on screen
-  // says the save failed.
-  await expect
-    .soft(drawer.getByRole("alert"), "a failed drawer save shows no visible error")
-    .toBeVisible({ timeout: 5_000 });
   const details = drawer.getByRole("button", { name: /^Details/ });
-  if ((await details.getAttribute("aria-expanded")) !== "true") await details.click();
-  await expect(drawer.getByTestId("document-mutation-refusal")).toContainText(
+  await expect(details).toHaveAttribute("aria-expanded", "false");
+  await expect(drawer.getByTestId("document-save-refusal")).toContainText(
     "Couldn't complete the request. Please try again shortly.",
   );
+  await expect(drawer.getByTestId("document-save-refusal")).toBeVisible();
+  await expect(drawer.getByTestId("document-mutation-refusal")).toHaveCount(0);
   await expect(body).toContainText("Kept through a failure.");
   await expect(rationale).toHaveText("Retry save");
   expect(await version()).toBe(start + 2);

@@ -8,7 +8,7 @@ import type { OnboardingDraft, OnboardingDraftPatch } from "@/lib/onboarding";
 import { type SealedSecretInput } from "@/lib/sealed-secret";
 
 import { RepositoryRuntimeRequired } from "@/components/repository-runtime-required";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type Ref } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { getQueryKey } from "@trpc/react-query";
 import { toast } from "sonner";
@@ -165,6 +165,9 @@ export function ProjectCreateForm({
     onBack: (revision: number) => void;
     /** Back to the runtime step from the revision the form's own flush saved. */
     onConnectRuntime: (revision: number) => void;
+    connectRuntimeButtonRef?: Ref<HTMLButtonElement>;
+    connectRuntimeError?: string | null;
+    stepError?: string | null;
   };
   repository?: OnboardingProjectRepository | null;
   accountId: string;
@@ -772,6 +775,8 @@ export function ProjectCreateForm({
           failure={verification.failure}
           onOpenIntegrations={onOpenIntegrations}
           onConnectRuntime={connectRuntime}
+          connectRuntimeButtonRef={onboarding?.connectRuntimeButtonRef}
+          connectRuntimeError={onboarding?.connectRuntimeError}
           testId="new-project-verification-error"
         />
       ) : null}
@@ -791,6 +796,15 @@ export function ProjectCreateForm({
             testId="new-project-reconcile-failed"
           />
         </div>
+      ) : null}
+      {onboarding?.stepError ? (
+        <p
+          role="alert"
+          className="mt-4 text-13 text-destructive wrap-anywhere"
+          data-testid="onboarding-project-step-error"
+        >
+          {onboarding.stepError}
+        </p>
       ) : null}
       {/* Back rides the left slot — the same slot the workflow and role forms
           give to Archive: an action on the thing being edited, not on the

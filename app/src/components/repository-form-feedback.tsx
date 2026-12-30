@@ -1,5 +1,6 @@
 "use client";
 
+import type { Ref } from "react";
 import { RepositoryRuntimeRequired } from "@/components/repository-runtime-required";
 import type { RemoteFormFailure } from "@/hooks/use-remote-verification";
 
@@ -43,14 +44,26 @@ export function RemoteFormFailureNotice({
   failure,
   onOpenIntegrations,
   onConnectRuntime,
+  connectRuntimeButtonRef,
+  connectRuntimeError,
   testId,
 }: {
   failure: RemoteFormFailure;
   onOpenIntegrations?: () => void;
   onConnectRuntime?: () => void;
+  connectRuntimeButtonRef?: Ref<HTMLButtonElement>;
+  connectRuntimeError?: string | null;
   testId: string;
 }) {
-  if (failure.kind === "runtime") return <RepositoryRuntimeRequired onConnect={onConnectRuntime} />;
+  if (failure.kind === "runtime") {
+    return (
+      <RepositoryRuntimeRequired
+        onConnect={onConnectRuntime}
+        buttonRef={connectRuntimeButtonRef}
+        error={connectRuntimeError}
+      />
+    );
+  }
   return (
     <div
       role="alert"

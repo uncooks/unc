@@ -21,8 +21,7 @@ type DocumentGetOutput = inferRouterOutputs<AppRouter>["document"]["get"];
  * shows is editor-local state that `document.get` cannot supply anyway:
  * `providerStopped` is what turns a live binding's availability into
  * "unavailable" after the poll gives up, `activeEditableCanvas` decides whether
- * the document reads as editable or read-only, and `mutationError` is one state
- * serving both the save and the delete refusal.
+ * the document reads as editable or read-only.
  */
 export interface DocumentViewState {
   document: DocumentGetOutput;
@@ -37,8 +36,6 @@ export interface DocumentViewState {
   nativeEditable: boolean;
   /** Version the open draft was loaded at — what a delete must CAS against. */
   baseVersion: number;
-  mutationError: string | null;
-  setMutationError: (message: string | null) => void;
   /**
    * Delete and canvas-rebuild stay OWNED by the editor and are exposed as
    * callbacks, because both reach into state the header menu and the panel

@@ -1,3 +1,4 @@
+import { toast } from "sonner";
 import { readFileSync } from "node:fs";
 import ts from "@typescript/typescript6";
 import {
@@ -21,11 +22,15 @@ const channelRpc = vi.hoisted(() => ({
   query: vi.fn(),
   invalidate: vi.fn(),
   detach: vi.fn(),
-  onDetach: undefined as { onError: (error: Error) => void } | undefined,
+  onDetach: undefined as
+    | { onError: (error: Error, variables: { taskId: string; channelId: string }) => void }
+    | undefined,
 }));
+vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 vi.mock("react", async (original) => ({
   ...(await original<typeof import("react")>()),
   useState: sidebarHooks.hooks.useState,
+  useRef: sidebarHooks.hooks.useRef,
 }));
 vi.mock("@/components/providers", async (original) => {
   const actual = await original<typeof import("@/components/providers")>();
@@ -103,6 +108,7 @@ import { SidebarChangeRowContent } from "@/components/sidebar-change-row";
 import { Tooltip } from "@/components/ui/tooltip";
 
 interface TestElementProps {
+  ref?: (node: HTMLLIElement | null) => void;
   children?: ReactNode;
   disabled?: boolean;
   onChange?: (event: ChangeEvent<HTMLInputElement>) => void;
@@ -787,10 +793,16 @@ describe("right sidebar Channels section", () => {
     const detachButton = (tree: ReactNode) =>
       findElement(tree, (el) => el.props["aria-label"] === "Detach example/project #14");
     expect(detachButton(section())).toBeDefined();
-    channelRpc.onDetach?.onError(new Error("channel_not_manual"));
+    channelRpc.onDetach?.onError(new Error("channel_not_manual"), {
+      taskId: "task-1",
+      channelId: "issue",
+    });
     expect(channelRpc.invalidate).toHaveBeenCalledExactlyOnceWith({ taskId: "task-1" });
     // Another tab's detach won: settled, so no refusal outlives the row.
-    channelRpc.onDetach?.onError(new Error("channel_closed"));
+    channelRpc.onDetach?.onError(new Error("channel_closed"), {
+      taskId: "task-1",
+      channelId: "issue",
+    });
     expect(channelRpc.invalidate).toHaveBeenCalledTimes(2);
     expect(findElement(section(), (el) => el.props.role === "alert")).toBeUndefined();
     channelRpc.data = {
@@ -858,14 +870,53 @@ describe("right sidebar Channels section", () => {
     );
   });
 
-  it("reports a refused detach inline", () => {
+  it("reports a refused detach on the initiating row and clears it on retry", () => {
     channelRpc.data = { channels: rows };
     const render = sidebarHooks.mount();
     const section = () => render(() => TaskChannelsSection({ taskId: "task-1" }));
-    section();
-    channelRpc.onDetach?.onError(new Error("Could not reach the forge"));
-    expect(findElement(section(), (el) => el.props.role === "alert")?.props.children).toBe(
+    const retry = () =>
+      findElement(
+        section(),
+        (el) => el.props["aria-label"] === "Detach example/project #14",
+      )?.props.onClick?.();
+    const issue = findElement(section(), (el) => el.props["data-testid"] === "task-channel-issue");
+    issue?.props.ref?.({
+      isConnected: true,
+      closest: () => null,
+      getClientRects: () => [{ width: 20 }],
+    } as object as HTMLLIElement);
+    retry();
+    channelRpc.onDetach?.onError(new Error("Could not reach the forge"), {
+      taskId: "task-1",
+      channelId: "issue",
+    });
+    const tree = section();
+    const row = findElement(tree, (el) => el.props["data-testid"] === "task-channel-issue");
+    expect(findElement(row, (el) => el.props.role === "alert")?.props.children).toBe(
       "Could not reach the forge",
     );
+    expect(findAllElements(tree, (el) => el.props.role === "alert")).toHaveLength(1);
+    expect(toast.error).not.toHaveBeenCalled();
+    retry();
+    expect(findAllElements(section(), (el) => el.props.role === "alert")).toHaveLength(0);
+  });
+
+  it("reports a late detach failure once as a toast if the row disappeared", () => {
+    channelRpc.data = { channels: rows };
+    const render = sidebarHooks.mount();
+    const section = () => render(() => TaskChannelsSection({ taskId: "task-1" }));
+    findElement(
+      section(),
+      (el) => el.props["aria-label"] === "Detach example/project #14",
+    )?.props.onClick?.();
+    const failure = channelRpc.onDetach;
+    channelRpc.data = { channels: rows.filter((row) => row.id !== "issue") };
+    section();
+    failure?.onError(new Error("Could not reach the forge"), {
+      taskId: "task-1",
+      channelId: "issue",
+    });
+    expect(findAllElements(section(), (el) => el.props.role === "alert")).toHaveLength(0);
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith("Could not reach the forge");
   });
 });

@@ -11,6 +11,7 @@ import {
 } from "@/lib/server-reachability";
 import { replaceEqualDeep, useQueryClient } from "@tanstack/react-query";
 import { getQueryKey } from "@trpc/react-query";
+import { actionSurfaceIsVisible } from "@/lib/action-surface";
 import { settleObservedReads } from "@/lib/authoritative-read";
 import { errorText } from "@/lib/error-text";
 import { Check, FolderGit2, GitBranch, Plug, Server, UserPlus } from "lucide-react";
@@ -40,6 +41,8 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useMounted } from "@/hooks/use-mounted";
+import { useEventCallback } from "@/hooks/use-event-callback";
+import { toast } from "sonner";
 import { authClient } from "@/lib/auth-client";
 import { slugifyHandle } from "@/lib/slugify-handle";
 import { normalizeAccountSlug } from "@/lib/account-slug";
@@ -60,6 +63,14 @@ type RouterInputs = inferRouterInputs<AppRouter>;
 
 type Progress = NonNullable<RouterOutputs["bootstrap"]["status"]["progress"]>;
 type BootStatus = RouterOutputs["bootstrap"]["status"];
+type SetupAction =
+  | "signup"
+  | "runtime-skip"
+  | "connect"
+  | "replace"
+  | "project-back"
+  | "project-connect-runtime"
+  | "project-skip";
 
 /**
  * Setup progress only moves forward, whichever read answers last: a status
@@ -269,10 +280,14 @@ function OnboardingContent() {
     orgTouched || orgHandle || !progress || !sessionEmail
       ? orgHandle
       : normalizeAccountSlug(sessionEmail.split("@")[0]?.split("+")[0] ?? "");
-  const [error, setError] = useState<Error | string | null>(null);
+  const [actionErrors, setActionErrors] = useState<Partial<Record<SetupAction, string>>>({});
   const [projectCreating, setProjectCreating] = useState(false);
-  const displayedError = requestErrorMessage(error) ?? requestErrorMessage(boot.error);
+  const bootError = requestErrorMessage(boot.error);
   const [replaceOpen, setReplaceOpen] = useState(false);
+  const stepBodyRef = useRef<HTMLDivElement>(null);
+  const replaceDialogRef = useRef<HTMLDivElement>(null);
+  const connectRuntimeButtonRef = useRef<HTMLButtonElement>(null);
+  const pendingTransitions = useRef(new Set<string>());
   const [createdRuntime, setCreatedRuntime] = useState<CreatedRuntimePayload | null>(null);
   const queue = useRef<Promise<Progress | undefined>>(Promise.resolve(undefined));
   const getRevision = useCallback(() => {
@@ -409,7 +424,6 @@ function OnboardingContent() {
           if (observed && (!observed.progress || observed.progress.revision > result.revision))
             return undefined;
           if (progressRef.current.revision > result.revision) return undefined;
-          setError(null);
           progressRef.current = result;
           utils.bootstrap.status.setData(undefined, (old) =>
             old ? { ...old, progress: result.completedAt ? null : result } : old,
@@ -440,42 +454,132 @@ function OnboardingContent() {
       null,
     [save],
   );
-  /** Leaves the Project step, only from the progress the Project form's own flush saved. */
-  const backFromProject = useCallback(
-    (step: "git" | "connect" | "runtime", revision: number) => {
-      void save({ step }, undefined, revision)
-        .then((saved) => {
-          if (saved === undefined) void refresh();
-        })
-        .catch((e: Error) => {
-          setError(e);
-        });
-    },
-    [save, refresh],
-  );
-  const go = useCallback(
-    (step: "git" | "project" | "connect" | "runtime") => {
-      void save({ step }).catch((e: Error) => {
-        setError(e);
-      });
-    },
-    [save],
-  );
   const current = progress
     ? ["organization", "runtime", "connect", "git", "project"].indexOf(progress.step)
     : 0;
-  const [errorStep, setErrorStep] = useState(current);
-  if (errorStep !== current) {
-    setErrorStep(current);
-    setError(null);
+  // Account signup and organization creation share a surface. Other actions
+  // belong to the step's runtime/account or the particular Project form.
+  const owner =
+    current === 0
+      ? "signup"
+      : JSON.stringify([
+          progress?.step,
+          progress?.accountId,
+          progress?.runtimeId,
+          current === 4 ? externalRevision : null,
+        ]);
+  const [errorOwner, setErrorOwner] = useState(owner);
+  if (errorOwner !== owner) {
+    setErrorOwner(owner);
+    setActionErrors({});
     setFieldErrors({});
+    setReplaceOpen(false);
   }
+  const setActionMessage = (action: SetupAction, message: string | undefined) => {
+    setActionErrors((errors) => ({
+      ...errors,
+      ...(action === "project-back" || action === "project-skip"
+        ? { "project-back": undefined, "project-skip": undefined }
+        : {}),
+      [action]: message,
+    }));
+  };
+  const clearActionError = (action: SetupAction) => {
+    setActionMessage(action, undefined);
+  };
+  const loading =
+    !mounted ||
+    boot.isLoading ||
+    session.isPending ||
+    (boot.data && !boot.data.isFirstRun && !progress && !verificationSentTo);
   const runtimeQuery = trpc.runtime.list.useQuery(undefined, {
     enabled: progress?.step === "connect",
     refetchInterval: progress?.step === "connect" ? 1000 : false,
   });
   const runtime = runtimeQuery.data?.find((r) => r.id === progress?.runtimeId);
   const runtimeConnected = runtime?.status === "connected" && runtime.socketConnected;
+  const replaceAvailable =
+    progress?.step === "connect" &&
+    createdRuntime?.id !== progress.runtimeId &&
+    !runtime?.connectedAt;
+  if (replaceOpen && !replaceAvailable) {
+    setReplaceOpen(false);
+    clearActionError("replace");
+  }
+  const reportActionError = useEventCallback(
+    (origin: string, action: SetupAction, error: Error | string) => {
+      const message = requestErrorMessage(error);
+      if (!message) return;
+      // A completed or superseded step can be in the cache before React
+      // commits the replacement controls.
+      const observed = utils.bootstrap.status.getData();
+      const latest = observed?.progress;
+      const ownerGone =
+        observed !== undefined &&
+        (action === "signup"
+          ? latest
+            ? latest.step !== "organization"
+            : !observed.isFirstRun
+          : !latest ||
+            latest.step !== progress?.step ||
+            latest.accountId !== progress.accountId ||
+            latest.runtimeId !== progress.runtimeId ||
+            (latest.step === "project" &&
+              latest.revision > (progressRef.current?.revision ?? progress.revision)));
+      const host =
+        action === "replace"
+          ? replaceDialogRef.current
+          : action === "project-connect-runtime"
+            ? connectRuntimeButtonRef.current
+            : stepBodyRef.current;
+      if (
+        origin !== owner ||
+        ownerGone ||
+        !actionSurfaceIsVisible(host) ||
+        loading ||
+        (action === "replace" &&
+          (!replaceAvailable ||
+            !replaceOpen ||
+            !!utils.runtime.list.getData()?.find((row) => row.id === progress.runtimeId)
+              ?.connectedAt))
+      ) {
+        toast.error(message);
+        return;
+      }
+      setActionMessage(action, message);
+    },
+  );
+
+  /** Leaves the Project step only from the progress the form's flush saved. */
+  const backFromProject = (
+    action: "project-back" | "project-connect-runtime",
+    step: "git" | "connect" | "runtime",
+    revision: number,
+  ) => {
+    clearActionError(action);
+    void save({ step }, undefined, revision)
+      .then((saved) => {
+        if (saved === undefined) void refresh();
+      })
+      .catch((e: Error) => {
+        reportActionError(owner, action, e);
+      });
+  };
+  const go = useEventCallback((step: "git" | "runtime", action: "runtime-skip" | "connect") => {
+    const origin = owner;
+    // The automatic transition and a press can share the same in-flight write.
+    const transition = JSON.stringify([origin, step]);
+    if (pendingTransitions.current.has(transition)) return;
+    pendingTransitions.current.add(transition);
+    clearActionError(action);
+    void save({ step })
+      .catch((e: Error) => {
+        reportActionError(origin, action, e);
+      })
+      .finally(() => {
+        pendingTransitions.current.delete(transition);
+      });
+  });
   const orgs = trpc.account.listMine.useQuery(undefined, { enabled: !!progress?.accountId });
   useEffect(() => {
     // Signup awaiting verification has a user but no session yet, so the
@@ -499,12 +603,12 @@ function OnboardingContent() {
   ]);
   useEffect(() => {
     if (progress?.step === "connect" && !progress.runtimeId) {
-      go("runtime");
+      go("runtime", "connect");
       return;
     }
     if (progress?.step !== "connect" || !runtimeConnected) return;
     const t = setTimeout(() => {
-      go("git");
+      go("git", "connect");
     }, 1000);
     return () => {
       clearTimeout(t);
@@ -527,7 +631,7 @@ function OnboardingContent() {
       return;
     }
     setPending(true);
-    setError(null);
+    clearActionError("signup");
     setFieldErrors({});
     try {
       if (!progress) {
@@ -591,7 +695,11 @@ function OnboardingContent() {
       await refresh();
       router.refresh();
     } catch (e) {
-      setError(e instanceof Error ? e : errorText(e, "Could not complete setup"));
+      reportActionError(
+        owner,
+        "signup",
+        e instanceof Error ? e : errorText(e, "Could not complete setup"),
+      );
       // Recovery reads must leave the form available for another submission.
       void refresh();
     } finally {
@@ -599,15 +707,29 @@ function OnboardingContent() {
       setRegistering(false);
     }
   }
+  async function replaceRuntime() {
+    if (replaceMutation.isPending || !replaceAvailable || !replaceOpen) return;
+    clearActionError("replace");
+    try {
+      const created = await replaceMutation.mutateAsync({ revision: getRevision() });
+      progressRef.current = created.progress;
+      setCreatedRuntime(created);
+      setReplaceOpen(false);
+      await refresh();
+    } catch (e) {
+      reportActionError(
+        owner,
+        "replace",
+        e instanceof Error ? e : errorText(e, "Could not complete setup"),
+      );
+      void refresh();
+    }
+  }
+
   const organizationOnly = !!progress && !registering;
   // With email verification the account step stops at the inbox, so the
   // organization is created after the link signs the user in.
   const collectOrganization = !!progress || !boot.data?.emailVerification;
-  const loading =
-    !mounted ||
-    boot.isLoading ||
-    session.isPending ||
-    (boot.data && !boot.data.isFirstRun && !progress && !verificationSentTo);
   return (
     // Outside the (app) layout, so it carries its own zero-delay provider.
     <TooltipProvider delay={0}>
@@ -626,14 +748,14 @@ function OnboardingContent() {
               ))}
             </nav>
           </div>
-          <div className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4 sm:p-6">
+          <div ref={stepBodyRef} className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4 sm:p-6">
             {loading ? (
               <SettingsLoading />
             ) : (
               <>
-                {displayedError ? (
+                {bootError ? (
                   <p role="alert" className="mb-4 text-13 text-destructive wrap-anywhere">
-                    {displayedError}
+                    {bootError}
                   </p>
                 ) : null}
                 {current === 0 && verificationSentTo ? (
@@ -770,6 +892,15 @@ function OnboardingContent() {
                           </div>
                         </SettingsRow>
                       ) : null}
+                      {actionErrors.signup ? (
+                        <p
+                          role="alert"
+                          className="mt-4 text-13 text-destructive wrap-anywhere"
+                          data-testid="onboarding-signup-error"
+                        >
+                          {actionErrors.signup}
+                        </p>
+                      ) : null}
                       <div className="mt-4 flex justify-end">
                         <button
                           className="btn btn-primary"
@@ -793,13 +924,14 @@ function OnboardingContent() {
                     <RuntimeCreateForm
                       accountId={progress.accountId}
                       onboarding={() => ({ revision: getRevision() })}
+                      onboardingSkipError={actionErrors["runtime-skip"]}
                       onCreated={(created) => {
-                        setError(null);
+                        clearActionError("runtime-skip");
                         setCreatedRuntime(created);
                         void refresh();
                       }}
                       onCancel={() => {
-                        go("git");
+                        go("git", "runtime-skip");
                       }}
                       cancelLabel="Skip"
                     />
@@ -822,14 +954,31 @@ function OnboardingContent() {
                         <p>
                           The runtime key is shown only once and was lost when the page reloaded.
                         </p>
-                        <AlertDialog open={replaceOpen} onOpenChange={setReplaceOpen}>
-                          <AlertDialogContent>
+                        <AlertDialog
+                          open={replaceOpen}
+                          onOpenChange={(open) => {
+                            if (!open && !replaceMutation.isPending) {
+                              setReplaceOpen(false);
+                              clearActionError("replace");
+                            }
+                          }}
+                        >
+                          <AlertDialogContent ref={replaceDialogRef}>
                             <AlertDialogHeader>
                               <AlertDialogTitle>Replace runtime?</AlertDialogTitle>
                               <AlertDialogDescription>
                                 Its current key will stop working.
                               </AlertDialogDescription>
                             </AlertDialogHeader>
+                            {actionErrors.replace ? (
+                              <p
+                                role="alert"
+                                className="text-13 text-destructive wrap-anywhere"
+                                data-testid="onboarding-replace-error"
+                              >
+                                {actionErrors.replace}
+                              </p>
+                            ) : null}
                             <AlertDialogFooter>
                               <AlertDialogCancel disabled={replaceMutation.isPending}>
                                 Cancel
@@ -838,21 +987,7 @@ function OnboardingContent() {
                                 variant="destructive"
                                 disabled={replaceMutation.isPending}
                                 onClick={() => {
-                                  void replaceMutation
-                                    .mutateAsync({ revision: getRevision() })
-                                    .then(
-                                      async (created) => {
-                                        progressRef.current = created.progress;
-                                        setCreatedRuntime(created);
-                                        setError(null);
-                                        setReplaceOpen(false);
-                                        await refresh();
-                                      },
-                                      (e: Error) => {
-                                        setError(e);
-                                        void refresh();
-                                      },
-                                    );
+                                  void replaceRuntime();
                                 }}
                               >
                                 <PendingIcon pending={replaceMutation.isPending} icon={RefreshCw} />
@@ -873,13 +1008,23 @@ function OnboardingContent() {
                         </span>
                       )}
                     </SettingsRow>
+                    {actionErrors.connect ? (
+                      <p
+                        role="alert"
+                        className="mt-4 text-13 text-destructive wrap-anywhere"
+                        data-testid="onboarding-connect-error"
+                      >
+                        {actionErrors.connect}
+                      </p>
+                    ) : null}
                     <div className="mt-4 flex justify-end gap-2">
-                      {createdRuntime?.id !== progress.runtimeId && !runtime?.connectedAt ? (
+                      {replaceAvailable ? (
                         <button
                           type="button"
                           className="btn btn-ghost"
                           disabled={replaceMutation.isPending}
                           onClick={() => {
+                            clearActionError("replace");
                             setReplaceOpen(true);
                           }}
                         >
@@ -892,7 +1037,7 @@ function OnboardingContent() {
                         className="btn btn-ghost"
                         data-testid="onboarding-connect-skip"
                         onClick={() => {
-                          go("git");
+                          go("git", "connect");
                         }}
                       >
                         {runtime?.connectedAt ? "Continue" : "Skip"}
@@ -944,15 +1089,24 @@ function OnboardingContent() {
                         refresh,
                         reconcile,
                         onBack: (revision) => {
-                          backFromProject("git", revision);
+                          backFromProject("project-back", "git", revision);
                         },
                         // A runtime is connected on its own step, or set up again when it was skipped.
                         onConnectRuntime: (revision) => {
-                          backFromProject(progress.runtimeId ? "connect" : "runtime", revision);
+                          backFromProject(
+                            "project-connect-runtime",
+                            progress.runtimeId ? "connect" : "runtime",
+                            revision,
+                          );
                         },
+                        connectRuntimeButtonRef,
+                        connectRuntimeError: actionErrors["project-connect-runtime"] ?? null,
+                        stepError:
+                          actionErrors["project-back"] ?? actionErrors["project-skip"] ?? null,
                       }}
                       cancelLabel="Skip"
                       onCancel={(skippedAt) => {
+                        clearActionError("project-skip");
                         void save(
                           { complete: true },
                           { composedRevision: skippedAt, step: "project" },
@@ -971,7 +1125,7 @@ function OnboardingContent() {
                             );
                           })
                           .catch((e: Error) => {
-                            setError(e);
+                            reportActionError(owner, "project-skip", e);
                           });
                       }}
                       onCreated={(project) => {

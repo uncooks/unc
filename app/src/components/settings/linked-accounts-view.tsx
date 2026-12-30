@@ -58,6 +58,7 @@ export function LinkedAccountsView({
   onReconnect,
   onSetPassword,
   error,
+  onRowRef,
 }: {
   accounts: readonly LinkedAccountView[];
   cloudAccount?: { description: string; action: ReactNode };
@@ -68,8 +69,20 @@ export function LinkedAccountsView({
   onUnlink: (providerId: string) => void;
   onReconnect: (providerId: string) => void;
   onSetPassword: () => void;
-  error?: string | null;
+  error?: { providerId: string; message: string } | null;
+  onRowRef?: (providerId: string, row: HTMLDivElement | null) => void;
 }) {
+  function rowError(providerId: string) {
+    return error?.providerId === providerId ? (
+      <p
+        role="alert"
+        className="mt-1 pl-10 text-12 text-destructive wrap-anywhere"
+        data-testid="linked-account-error"
+      >
+        {error.message}
+      </p>
+    ) : null;
+  }
   return (
     <SettingsSection
       title="Linked accounts"
@@ -110,6 +123,9 @@ export function LinkedAccountsView({
           return (
             <div
               key={account.providerId}
+              ref={(row) => {
+                onRowRef?.(account.providerId, row);
+              }}
               className="py-2"
               data-testid={`linked-account-${account.providerId}`}
             >
@@ -192,6 +208,7 @@ export function LinkedAccountsView({
                   ) : null
                 }
               />
+              {rowError(account.providerId)}
               {account.link && !account.canUnlink ? (
                 <p className="mt-1 pl-10 text-12 text-amber-600 dark:text-amber-400">
                   This is your only way to sign in. Link another account or{" "}
@@ -209,21 +226,23 @@ export function LinkedAccountsView({
           );
         })}
         {cloudAccount && (
-          <div className="py-2" data-testid="linked-account-unc_cloud">
+          <div
+            className="py-2"
+            ref={(row) => {
+              onRowRef?.("unc_cloud", row);
+            }}
+            data-testid="linked-account-unc_cloud"
+          >
             <AccountIdentityRow
               icon={<UncCloudIcon className="text-t3" />}
               label="unc cloud"
               description={cloudAccount.description}
               action={cloudAccount.action}
             />
+            {rowError("unc_cloud")}
           </div>
         )}
       </div>
-      {error ? (
-        <p role="alert" className="mt-4 text-12 text-destructive">
-          {error}
-        </p>
-      ) : null}
     </SettingsSection>
   );
 }
