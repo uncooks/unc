@@ -408,11 +408,10 @@ export function ResultDecisions({
       : []),
   ];
 
-  if (
+  // No decision to take here: only a notice can still render.
+  const noDecision =
     !publicationOpening &&
-    (readOnly || (reviewTarget?.attemptId !== attempt.id && !result.mergeIssue))
-  )
-    return actionsNotice ? <div className={className}>{actionsNotice}</div> : null;
+    (readOnly || (reviewTarget?.attemptId !== attempt.id && !result.mergeIssue));
   // A running validation already shows its spinner, so it adds no line here.
   const acceptAwaits =
     result.memberAcceptBlock === null ? null : ACCEPT_AWAITS_COPY[result.memberAcceptBlock];
@@ -420,7 +419,7 @@ export function ResultDecisions({
   // button, disabled, with the reason on it. The split button lists only what
   // can run now, so this one stands beside it.
   const withheld =
-    readOnly || attempt.id !== result.currentAttemptId
+    noDecision || readOnly || attempt.id !== result.currentAttemptId
       ? null
       : acceptAwaits !== null
         ? {
@@ -443,7 +442,7 @@ export function ResultDecisions({
             }
           : null;
   const decisionButtons =
-    primary === null ? null : (
+    noDecision || readOnly || primary === null ? null : (
       <SplitButton
         // A new primary decision is a new control: a designation landing
         // while Accept holds focus must not let Enter send a merge.
@@ -488,11 +487,12 @@ export function ResultDecisions({
         }
       />
     );
-  const applicationIssue = readOnly ? null : attempt.documentApplicationIssue;
+  const applicationIssue =
+    readOnly || attempt.id !== result.currentAttemptId ? null : attempt.documentApplicationIssue;
   const mergeRejection =
     !readOnly && result.mergeIssue?.kind === "rejected" ? result.mergeIssue : null;
   const hasNotices = Boolean(applicationIssue) || mergeRejection !== null;
-  const hasButtons = withheld !== null || (!readOnly && decisionButtons !== null);
+  const hasButtons = withheld !== null || decisionButtons !== null;
   // One row: what went wrong with the last decision on the left, the decisions
   // on the right. A notice takes the row alone where there is no decision.
   const decisionRow =
@@ -535,10 +535,16 @@ export function ResultDecisions({
                 )}
               </ControlHint>
             ) : null}
-            {readOnly ? null : decisionButtons}
+            {decisionButtons}
           </div>
         ) : null}
       </>
+    ) : null;
+  if (noDecision)
+    return decisionRow ? (
+      <div className={cn("flex flex-wrap items-center justify-end gap-2", className)}>
+        {decisionRow}
+      </div>
     ) : null;
   return (
     <div
