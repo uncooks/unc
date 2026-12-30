@@ -11646,6 +11646,8 @@ async fn perform_spawn_inner(
         let is_resume = legacy.is_some() || (fork_from.is_none() && session_id.is_some());
         let review_checkout =
             review_target.is_some() || spawn.legacy_park.is_some() || prior_review.is_some();
+        // A review or parked checkout is reused or refused, never replaced.
+        let keep_checkout = review_checkout || legacy.is_some();
         let pin_fresh_add = cfg!(target_os = "linux")
             && signal_tx.durable_store().is_some()
             && engine
@@ -11852,9 +11854,7 @@ async fn perform_spawn_inner(
                 .await?
             };
             let prior_execution = if let (Some(resolved), Some(_)) = (
-                prior_store
-                    .as_ref()
-                    .filter(|_| !healthy && !review_checkout),
+                prior_store.as_ref().filter(|_| !healthy && !keep_checkout),
                 &prior_workspace,
             ) {
                 crate::blocking::with_operation_lifetime(
@@ -12048,8 +12048,7 @@ async fn perform_spawn_inner(
                 if cancelled() {
                     return Ok(None);
                 }
-                // A verified review checkout is kept or refused, never replaced.
-                if review_checkout && prior_workspace.is_some() && !healthy {
+                if keep_checkout && prior_workspace.is_some() && !healthy {
                     return Err(review::mismatch());
                 }
                 // The namespace must still designate the same admitted bare and

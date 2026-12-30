@@ -1935,6 +1935,8 @@ async fn v35_first_use_resumes_the_exact_park_before_allocation() {
         "plan",
         "review",
         "unknown",
+        "unknown-fetched",
+        "unknown-detour",
         "changed-origin",
         "wrong-path",
         "replacement",
@@ -1971,8 +1973,16 @@ async fn v35_first_use_resumes_the_exact_park_before_allocation() {
                 &base,
             ],
         );
-        if matches!(case, "review" | "plan") {
+        if matches!(case, "review" | "plan" | "unknown-detour") {
             git_output(&cwd, &["checkout", "--detach"]);
+        }
+        if matches!(case, "unknown-fetched" | "unknown-detour") {
+            // Only origin can restore the assigned branch.
+            let name = "refs/heads/task/validator";
+            git_output(&origin, &["branch", "task/validator", &base]);
+            git_output(&bare, &["update-ref", "-d", name]);
+            fs::create_dir_all(bare.join("refs/heads/task")).unwrap();
+            fs::write(bare.join(name), "").unwrap();
         }
         let original = PinnedRoot::admit(&cwd, false).unwrap();
         write_v35_parked_exit(root.path(), runtime_id, &repos, &cwd, &bare, &id, token);
@@ -2012,7 +2022,7 @@ async fn v35_first_use_resumes_the_exact_park_before_allocation() {
         };
         spawn.execution_generation = Some(1);
         spawn.spawn_incarnation_id = Some(uuid::Uuid::new_v4());
-        if case != "unknown" {
+        if !case.starts_with("unknown") {
             spawn.assigned_branch_only =
                 matches!(case, "ordinary" | "missing-volume" | "replacement");
             spawn.legacy_park = Some(unc_runtime::types::LegacyPark {
@@ -2048,7 +2058,10 @@ async fn v35_first_use_resumes_the_exact_park_before_allocation() {
             assert!(!layout.bare_path().exists());
             assert!(!layout.worktree_path(&id.0).unwrap().exists());
         }
-        if matches!(case, "clean" | "ordinary" | "plan" | "review" | "unknown") {
+        if matches!(
+            case,
+            "clean" | "ordinary" | "plan" | "review" | "unknown" | "unknown-fetched"
+        ) {
             assert_eq!(checkout_path(&outcome), cwd, "{case}");
             assert_eq!(
                 original.identity().unwrap(),
@@ -2071,6 +2084,12 @@ async fn v35_first_use_resumes_the_exact_park_before_allocation() {
                 matches!(outcome, Signal::SpawnFailed { .. }),
                 "{case}: {outcome:?}"
             );
+            if case != "replacement" {
+                assert_eq!(
+                    original.identity().unwrap(),
+                    PinnedRoot::admit(&cwd, false).unwrap().identity().unwrap()
+                );
+            }
             assert_eq!(fs::read_dir(repos.join("worktrees")).unwrap().count(), 1);
             assert_eq!(
                 fs::read_dir(&repos)
