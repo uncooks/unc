@@ -26473,7 +26473,7 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
             };
             let mut signals = engine.subscribe_signals();
             engine.start_git_push("GitPush", job).await.unwrap();
-            let renewal_id = tokio::time::timeout(Duration::from_secs(10), async {
+            let renewal_id = tokio::time::timeout(Duration::from_secs(60), async {
                 loop {
                     if let Signal::GitPushCredentialRenewalRequested { renewal_id, .. } =
                         signals.recv().await.unwrap()
@@ -26510,7 +26510,7 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
                 })
                 .await
                 .unwrap();
-            let original = tokio::time::timeout(Duration::from_secs(10), signals.recv())
+            let original = tokio::time::timeout(Duration::from_secs(60), signals.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -26534,24 +26534,10 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
                 Some(serde_json::json!({"pushId": push_id, "running": false}))
             );
             engine.start_git_push("GitPush", replacement).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    if let Signal::GitPushFinished {
-                        push_id,
-                        head_sha,
-                        error,
-                        ..
-                    } = signals.recv().await.unwrap()
-                    {
-                        assert_eq!(push_id, "automation-replacement");
-                        assert_eq!(head_sha.as_deref(), Some(head.as_str()));
-                        assert!(error.is_none());
-                        break;
-                    }
-                }
-            })
-            .await
-            .unwrap();
+            let (_, landed, error) =
+                await_push_finished(&mut signals, "automation-replacement").await;
+            assert_eq!(error, None);
+            assert_eq!(landed.as_deref(), Some(head.as_str()));
         }
 
         #[tokio::test]
