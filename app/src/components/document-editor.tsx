@@ -1142,7 +1142,7 @@ function LoadedDocumentEditor({
           syncNotice || document.released ? (
             <>
               {document.released ? <DocumentReleasedNotice /> : null}
-              {syncNotice}
+              {syncNotice ? <div className="mx-5 mt-3 shrink-0">{syncNotice}</div> : null}
             </>
           ) : undefined
         }

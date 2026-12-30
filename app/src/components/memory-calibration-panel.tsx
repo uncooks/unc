@@ -4,7 +4,7 @@ import { PendingIcon } from "@/components/ui/pending-icon";
 import { errorText } from "@/lib/error-text";
 import { useState } from "react";
 import { formatDistanceToNow } from "date-fns";
-import { AlertCircle, CheckCircle2, ChevronRight, RefreshCw } from "lucide-react";
+import { CheckCircle2, ChevronRight, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { trpc } from "@/components/providers";
 import { Button } from "@/components/ui/button";
@@ -337,6 +337,15 @@ export function MemoryCalibrationPanel({ projectId, onClose }: MemoryCalibration
       settings.indexedWith.minWords !== settings.chunk.minWords ||
       sortedJoin(settings.indexedWith.blacklist) !== sortedJoin(settings.chunk.blacklist));
 
+  // Coverage gap outranks drift: unindexed memories are invisible to search
+  // entirely, and nothing backfills them but a Reindex.
+  const indexAttention =
+    embeddingStatus && embeddingStatus.unindexedMemoryCount > 0
+      ? `${String(embeddingStatus.unindexedMemoryCount)} of ${String(embeddingStatus.indexableMemoryCount)} memories are not embedded — search cannot return them. Run Reindex.`
+      : drift
+        ? "Settings differ from last reindex — run Reindex to apply."
+        : null;
+
   return (
     <form
       onSubmit={(e) => {
@@ -352,20 +361,8 @@ export function MemoryCalibrationPanel({ projectId, onClose }: MemoryCalibration
           <SettingsLoading />
         ) : (
           <>
-            {/* Coverage gap outranks drift: unindexed memories are invisible to
-                  search entirely, and nothing backfills them but a Reindex. */}
-            {embeddingStatus && embeddingStatus.unindexedMemoryCount > 0 ? (
-              <div className="mb-4 flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-attention">
-                <AlertCircle className="size-3.5 shrink-0" />
-                {embeddingStatus.unindexedMemoryCount} of {embeddingStatus.indexableMemoryCount}{" "}
-                memories are not embedded — search cannot return them. Run Reindex.
-              </div>
-            ) : drift ? (
-              <div className="mb-4 flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-attention">
-                <AlertCircle className="size-3.5 shrink-0" />
-                Settings differ from last reindex — run Reindex to apply.
-              </div>
-            ) : settings?.indexedWith ? (
+            {/* What a Reindex would fix is said beside its button, in the footer. */}
+            {indexAttention === null && settings?.indexedWith ? (
               <div className="mb-4 flex items-center gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-400">
                 <CheckCircle2 className="size-3.5 shrink-0" />
                 Index is up to date.
@@ -725,9 +722,10 @@ export function MemoryCalibrationPanel({ projectId, onClose }: MemoryCalibration
             <PendingIcon pending={reindexing} icon={RefreshCw} className="size-3.5" />
             Reindex
           </Button>
-          {/* The progress and the embedding status share one grid cell, and the
-              one not shown is `invisible`: the cell is as wide as the longer
-              line in both states, so the footer keeps its size and wrapping. */}
+          {/* The progress and the index status share one grid cell, and the one
+              not shown is `invisible`: the cell is as wide as the longer line in
+              both states, so the footer keeps its size and wrapping. A reason to
+              reindex takes the place of the counts. */}
           <div className="grid text-[10px]">
             <span
               className={cn("col-start-1 row-start-1 text-t3", !reindexing && "invisible")}
@@ -737,14 +735,19 @@ export function MemoryCalibrationPanel({ projectId, onClose }: MemoryCalibration
                 ? `Reindexing ${String(reindexProgress?.processed ?? 0)}/${String(reindexProgress?.total ?? 0)}…`
                 : "Reindexing 0/0…"}
             </span>
-            {embeddingStatus ? (
+            {indexAttention !== null ? (
               <span
+                role="status"
                 className={cn(
-                  "col-start-1 row-start-1",
-                  embeddingStatus.unindexedMemoryCount > 0 ? "text-attention" : "text-t3",
+                  "col-start-1 row-start-1 max-w-80 text-12 text-attention",
                   reindexing && "invisible",
                 )}
+                data-testid="memory-index-attention"
               >
+                {indexAttention}
+              </span>
+            ) : embeddingStatus ? (
+              <span className={cn("col-start-1 row-start-1 text-t3", reindexing && "invisible")}>
                 {embeddingStatus.lastEmbeddedAt
                   ? // Coverage first: the timestamp alone reads "healthy" even when
                     // most of the corpus is missing from the index.

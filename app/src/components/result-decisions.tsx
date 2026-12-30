@@ -5,8 +5,10 @@ import { useTaskDetailReadiness } from "@/hooks/use-task-detail-readiness";
 
 import { useComposerUploadOwnership } from "@/hooks/use-composer-upload-ownership";
 import { useRetainTranscriptRow } from "@/contexts/transcript-row-state";
-import { useRef, useState } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { trpc } from "@/components/providers";
+import { Button } from "@/components/ui/button";
+import { ControlHint } from "@/components/ui/control-hint";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   ResultPublicationConfirmation,
@@ -82,6 +84,7 @@ export function ResultDecisions({
   context,
   readOnly = false,
   className,
+  actionsNotice,
   onClose,
 }: {
   projectId: string;
@@ -95,6 +98,9 @@ export function ResultDecisions({
   /** Preserve an open confirmation when the host transitions to history. */
   readOnly?: boolean;
   className?: string;
+  /** The host failed to load the actions these buttons depend on: a line of the
+   *  decision row, and all that renders where there is no decision to take. */
+  actionsNotice?: ReactNode;
   /** Closes the drawer after a review command is persisted on this device. Absent inline. */
   onClose?: () => void;
 }) {
@@ -402,16 +408,41 @@ export function ResultDecisions({
       : []),
   ];
 
-  if (
+  // No decision to take here: only a notice can still render.
+  const noDecision =
     !publicationOpening &&
-    (readOnly || (reviewTarget?.attemptId !== attempt.id && !result.mergeIssue))
-  )
-    return null;
+    (readOnly || (reviewTarget?.attemptId !== attempt.id && !result.mergeIssue));
   // A running validation already shows its spinner, so it adds no line here.
   const acceptAwaits =
     result.memberAcceptBlock === null ? null : ACCEPT_AWAITS_COPY[result.memberAcceptBlock];
+  // The decision this Result withholds until its pull request exists: its
+  // button, disabled, with the reason on it. The split button lists only what
+  // can run now, so this one stands beside it.
+  const withheld =
+    noDecision || readOnly || attempt.id !== result.currentAttemptId
+      ? null
+      : acceptAwaits !== null
+        ? {
+            label: "Accept",
+            icon: Check,
+            reason: acceptAwaits,
+            testId: "result-accept-blocked",
+            reasonTestId: "result-accept-awaits-publication",
+          }
+        : result.memberAcceptBlock === null && result.memberMergeAwaitsPublication
+          ? {
+              label: "Accept and merge",
+              icon: GitMerge,
+              reason:
+                result.memberMergeAwaitsPublication === "failed"
+                  ? "Accept and merge needs this Result's pull request; it becomes available once publication succeeds."
+                  : "Accept and merge becomes available once this Result's pull request is published.",
+              testId: "result-accept-and-merge-blocked",
+              reasonTestId: "result-merge-awaits-publication",
+            }
+          : null;
   const decisionButtons =
-    primary === null ? null : (
+    noDecision || readOnly || primary === null ? null : (
       <SplitButton
         // A new primary decision is a new control: a designation landing
         // while Accept holds focus must not let Enter send a merge.
@@ -456,6 +487,65 @@ export function ResultDecisions({
         }
       />
     );
+  const applicationIssue =
+    readOnly || attempt.id !== result.currentAttemptId ? null : attempt.documentApplicationIssue;
+  const mergeRejection =
+    !readOnly && result.mergeIssue?.kind === "rejected" ? result.mergeIssue : null;
+  const hasNotices = Boolean(applicationIssue) || mergeRejection !== null;
+  const hasButtons = withheld !== null || decisionButtons !== null;
+  // One row: what went wrong with the last decision on the left, the decisions
+  // on the right. A notice takes the row alone where there is no decision.
+  const decisionRow =
+    actionsNotice || hasNotices || hasButtons ? (
+      <>
+        {actionsNotice}
+        {hasNotices ? (
+          <div className="flex min-w-0 grow flex-col gap-1 text-13 @min-[360px]:basis-64">
+            {applicationIssue ? (
+              <p role="status" className="text-t2" data-testid="result-document-application-issue">
+                {applicationIssue}
+              </p>
+            ) : null}
+            {mergeRejection ? (
+              <p role="alert" className="text-danger" data-testid="result-merge-rejected">
+                <ResultMergeIssueText issue={mergeRejection} />
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+        {hasButtons ? (
+          <div className="flex max-w-full flex-wrap items-center justify-end gap-2">
+            {withheld ? (
+              <ControlHint
+                hint={withheld.reason}
+                role="status"
+                testId={withheld.reasonTestId}
+                focusLabel={withheld.label}
+              >
+                {(describedBy) => (
+                  <Button
+                    variant="outline"
+                    disabled
+                    aria-describedby={describedBy}
+                    data-testid={withheld.testId}
+                  >
+                    <withheld.icon aria-hidden />
+                    {withheld.label}
+                  </Button>
+                )}
+              </ControlHint>
+            ) : null}
+            {decisionButtons}
+          </div>
+        ) : null}
+      </>
+    ) : null;
+  if (noDecision)
+    return decisionRow ? (
+      <div className={cn("flex flex-wrap items-center justify-end gap-2", className)}>
+        {decisionRow}
+      </div>
+    ) : null;
   return (
     <div
       ref={rootRef}
@@ -464,39 +554,6 @@ export function ResultDecisions({
       className={cn("flex flex-col gap-2", className)}
       data-testid="result-decisions"
     >
-      {!readOnly && attempt.documentApplicationIssue ? (
-        <p role="status" className="text-sm text-muted-foreground">
-          {attempt.documentApplicationIssue}
-        </p>
-      ) : null}
-      {!readOnly && acceptAwaits !== null && attempt.id === result.currentAttemptId ? (
-        <p
-          role="status"
-          className="text-sm text-muted-foreground"
-          data-testid="result-accept-awaits-publication"
-        >
-          {acceptAwaits}
-        </p>
-      ) : null}
-      {!readOnly &&
-      result.memberAcceptBlock === null &&
-      result.memberMergeAwaitsPublication &&
-      attempt.id === result.currentAttemptId ? (
-        <p
-          role="status"
-          className="text-sm text-muted-foreground"
-          data-testid="result-merge-awaits-publication"
-        >
-          {result.memberMergeAwaitsPublication === "failed"
-            ? "Accept and merge needs this Result's pull request; it becomes available once publication succeeds."
-            : "Accept and merge becomes available once this Result's pull request is published."}
-        </p>
-      ) : null}
-      {!readOnly && result.mergeIssue?.kind === "rejected" ? (
-        <p role="alert" className="text-13 text-danger" data-testid="result-merge-rejected">
-          <ResultMergeIssueText issue={result.mergeIssue} />
-        </p>
-      ) : null}
       {hasReview ? (
         <CommentLayerProvider value={layers}>
           <CommentBar
@@ -519,11 +576,11 @@ export function ResultDecisions({
               "data-uploading": note.uploading ? "true" : undefined,
               onClick: note.runPrimary,
             }}
-            decisions={decisionButtons}
+            decisions={decisionRow}
           />
         </CommentLayerProvider>
-      ) : !readOnly && decisionButtons ? (
-        <div className="flex flex-wrap items-center justify-end gap-2">{decisionButtons}</div>
+      ) : decisionRow ? (
+        <div className="flex flex-wrap items-center justify-end gap-2">{decisionRow}</div>
       ) : null}
       <Dialog
         open={publicationOpening !== null}
