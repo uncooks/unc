@@ -48,8 +48,21 @@ async fn spawn_scratch_agent_for(
     sig: &mut tokio::sync::broadcast::Receiver<Signal>,
     agent_id: &str,
     session_id: Option<String>,
-    (generation, incarnation): (u64, uuid::Uuid),
+    identity: (u64, uuid::Uuid),
 ) -> Signal {
+    match scratch_spawn_outcome(eng, sig, agent_id, session_id, identity).await {
+        Some(spawned @ Signal::AgentSpawned { .. }) => spawned,
+        outcome => panic!("expected AgentSpawned, got {outcome:?}"),
+    }
+}
+
+async fn scratch_spawn_outcome(
+    eng: &RuntimeEngine,
+    sig: &mut tokio::sync::broadcast::Receiver<Signal>,
+    agent_id: &str,
+    session_id: Option<String>,
+    (generation, incarnation): (u64, uuid::Uuid),
+) -> Option<Signal> {
     eng.handle_command(Command::SpawnAgent {
         task_id: "1".into(),
         agent_id: AgentId::new(agent_id),
@@ -76,14 +89,17 @@ async fn spawn_scratch_agent_for(
     .await
     .expect("spawn");
 
-    match wait_for(sig, Duration::from_secs(10), |s| {
-        matches!(s, Signal::AgentSpawned { .. } | Signal::SpawnFailed { .. })
+    wait_for(sig, Duration::from_secs(10), |s| {
+        matches!(
+            s,
+            Signal::AgentSpawned { agent_id: id, execution_generation, spawn_incarnation_id, .. }
+                | Signal::SpawnFailed { agent_id: id, execution_generation, spawn_incarnation_id, .. }
+                if id.0 == agent_id
+                    && *execution_generation == Some(generation)
+                    && *spawn_incarnation_id == Some(incarnation)
+        )
     })
     .await
-    {
-        Some(spawned @ Signal::AgentSpawned { .. }) => spawned,
-        outcome => panic!("expected AgentSpawned, got {outcome:?}"),
-    }
 }
 
 fn spawned_parts(sig: &Signal) -> (u32, Option<std::path::PathBuf>, Option<String>) {
@@ -157,6 +173,60 @@ async fn scratch_agent_runs_in_its_own_directory() {
     let _ = pid;
 
     stop(&eng, "701").await;
+}
+
+#[tokio::test]
+async fn scratch_spawn_refuses_to_replace_a_regular_file() {
+    let repos_dir = tempfile::tempdir().unwrap();
+    let eng = RuntimeEngine::new().with_repos_dir(Some(repos_dir.path().to_path_buf()));
+    eng.install_durable_signal_store_at(
+        repos_dir.path(),
+        "01TEST00000000000000000000",
+        repos_dir.path().join("codex-home"),
+    )
+    .await
+    .unwrap();
+    let mut sig = eng.subscribe_signals();
+    let scratch = unc_runtime::repo::scratch_workspace_dir_for(repos_dir.path(), "702");
+    fs::create_dir_all(scratch.parent().unwrap()).unwrap();
+    fs::write(&scratch, b"keep this file").unwrap();
+
+    let outcome = scratch_spawn_outcome(&eng, &mut sig, "702", None, (1, uuid::Uuid::nil())).await;
+    if matches!(outcome, Some(Signal::AgentSpawned { .. })) {
+        stop(&eng, "702").await;
+    }
+    assert!(fs::symlink_metadata(&scratch).unwrap().is_file());
+    assert_eq!(fs::read(&scratch).unwrap(), b"keep this file");
+    let not_directory =
+        std::io::Error::from_raw_os_error(rustix::io::Errno::NOTDIR.raw_os_error()).to_string();
+    assert!(
+        matches!(&outcome, Some(Signal::SpawnFailed { error, .. }) if error.contains(&not_directory)),
+        "expected the regular file to block spawn, got {outcome:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !eng.active_agents().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a published failure must release the spawn reservation");
+
+    // No WebSocket client acknowledges the failure here, so an exact stop
+    // settles it. Its cleanup must also leave the occupied path alone.
+    stop(&eng, "702").await;
+    eng.assert_spawn_settled_for_test(&AgentId::new("702"))
+        .await;
+    assert_eq!(fs::read(&scratch).unwrap(), b"keep this file");
+
+    fs::remove_file(&scratch).unwrap();
+    let replacement = (2, uuid::Uuid::new_v4());
+    let spawned = spawn_scratch_agent_for(&eng, &mut sig, "702", None, replacement).await;
+    assert_eq!(
+        spawned_parts(&spawned).1.as_deref(),
+        Some(scratch.as_path())
+    );
+    assert!(scratch.is_dir());
+    stop_execution(&eng, "702", replacement).await;
 }
 
 #[tokio::test]

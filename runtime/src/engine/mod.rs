@@ -2631,12 +2631,7 @@ impl RuntimeEngine {
                         // publication. Keep the address with no unlink proof;
                         // cleanup must still check the occupied path.
                         None => match root.directory_identity(relative) {
-                            Err(error)
-                                if git_worktree
-                                    && error.kind() == std::io::ErrorKind::NotADirectory =>
-                            {
-                                None
-                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => None,
                             result => result?,
                         },
                     };
