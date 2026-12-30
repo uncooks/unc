@@ -22,6 +22,7 @@ import { captureBackgroundErrors } from "./helpers/background-errors";
 import { startFakeGitLabProvider, type FakeGitLabProvider } from "./helpers/fake-gitlab";
 import {
   ACCESS_DENIED_MESSAGE,
+  NO_CREDENTIAL_MESSAGE,
   RemoteFixtures,
   SETUP_CHANGED_MESSAGE,
   createRealProject,
@@ -1694,13 +1695,14 @@ test.describe("Project settings — project remotes on the fixture contract", ()
           notices,
         }),
       );
+    // Notices of one level keep their order, and the bar shows the first.
     await push([
+      notice,
       {
         ...notice,
         message: "Old project token advice",
         action: { ...notice.action, remoteId: undefined },
       },
-      notice,
     ]);
     const card = page.getByTestId("notice-bar");
     await expect(card).toContainText(notice.message);
@@ -1933,6 +1935,7 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       await expect(blocked).toBeVisible();
       await expect(review).toHaveCount(0);
       f.conflict(project.id, "origin", "a".repeat(64));
+      await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
       await review.click();
       const dialog = page.getByRole("dialog").filter({ has: confirm }).last();
       await expect(dialog).toContainText(url);
@@ -2411,6 +2414,82 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       await expect(section.getByTestId("project-remote-recovery-origin")).toBeVisible();
       expect(inputsOf(f, "projectRemotes.add")).toEqual([
         expect.objectContaining({ name: "primary", projectId: project.id }),
+      ]);
+    });
+
+    test(`a quarantined repository is verified, or removed and added again (${viewport})`, async ({
+      page,
+    }) => {
+      const f = await start(page);
+      const project = await realProject(page, "recovered");
+      const url = repoUrl(`${project.slug}-app`);
+      const quarantined = {
+        name: "origin",
+        repoUrl: url,
+        state: "quarantined",
+        defaultBranch: "develop",
+      } as const;
+      f.repository(url);
+      const first = f.seedRemote(project, quarantined);
+      f.leaveHook(project.id, "origin");
+      f.deletedBranches.add("develop");
+      await openSettings(page, project.id, viewport);
+      const section = await remotesSection(page);
+      const row = section.getByTestId("project-remote-recovery-origin");
+      await expect(row).toContainText("Verify it to attach it, or remove it.");
+      const version = f.versionOf(project.id);
+
+      // Nothing covers it yet: the refusal stays in the row, and nothing changes.
+      await row.getByTestId("project-remote-verify-origin").click();
+      await expect(row.getByTestId("project-remote-verify-problem")).toHaveText(
+        NO_CREDENTIAL_MESSAGE,
+        { timeout: UI_TIMEOUT },
+      );
+      expect(f.versionOf(project.id)).toBe(version);
+
+      f.grant(url, APP);
+      const held = f.hold("verify");
+      await row.getByTestId("project-remote-verify-origin").click();
+      await held.arrived;
+      await expect(row.getByTestId("project-remote-verify-origin")).toBeDisabled();
+      await expect(row.getByTestId("project-remote-verify-problem")).toHaveCount(0);
+      held.release();
+      await expect(section.getByTestId("project-remote-url")).toHaveText(url, {
+        timeout: UI_TIMEOUT,
+      });
+      await expect(row).toHaveCount(0);
+      await expect(
+        page.getByText("Branch develop no longer exists, so the default branch is now main."),
+      ).toBeVisible();
+      await expect(section).toContainText(
+        "Webhook deletion could not be confirmed for origin (previous attachment).",
+      );
+      const target = { accountId: seed.organizationId, projectId: project.id, version };
+      expect(inputsOf(f, "projectRemotes.verify")).toEqual([
+        { ...target, remoteId: first },
+        { ...target, remoteId: first },
+      ]);
+
+      // Removing one frees its name and URL.
+      const other = await realProject(page, "released");
+      f.seedRemote(other, { ...quarantined, defaultBranch: "main" });
+      await openSettings(page, other.id, viewport);
+      await section.getByTestId("project-remote-remove-origin").click();
+      const dialog = page.getByTestId("project-remote-remove-dialog");
+      await expect(dialog).toContainText("become available again");
+      await dialog.getByTestId("project-remote-remove-submit").click();
+      await expect(dialog).toHaveCount(0, { timeout: UI_TIMEOUT });
+      await expect(row).toHaveCount(0);
+      const form = await openAttach(page);
+      await form.getByTestId("project-remote-url-input").fill(url);
+      await expectCovered(form, "project-remote-coverage");
+      await form.getByTestId("project-remote-submit").click();
+      await expect(section.getByTestId("project-remote-url")).toHaveText(url, {
+        timeout: UI_TIMEOUT,
+      });
+      expect(f.remotesOf(other.id).map(({ name, state }) => ({ name, state }))).toEqual([
+        { name: "origin", state: "retired" },
+        { name: "origin", state: "attached" },
       ]);
     });
 
@@ -3415,6 +3494,59 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     });
   });
 
+  test("a verification that answers after its project was left says nothing in the next one", async ({
+    page,
+  }) => {
+    const f = await start(page);
+    const left = await realProject(page, "left");
+    const opened = await realProject(page, "opened");
+    for (const project of [left, opened]) {
+      const url = repoUrl(`${project.slug}-app`);
+      f.grant(url, APP);
+      f.seedRemote(project, {
+        name: "origin",
+        repoUrl: url,
+        state: "quarantined",
+        defaultBranch: project === left ? "develop" : "main",
+      });
+    }
+    f.deletedBranches.add("develop");
+    await openSettings(page, left.id, "desktop");
+    const section = await remotesSection(page);
+    const held = f.hold("verify");
+    await section.getByTestId("project-remote-verify-origin").click();
+    await held.arrived;
+    await page.keyboard.press("Escape");
+    await openProjectSettings(page, opened.id);
+    await expect(section).toContainText(`${opened.slug}-app`, { timeout: UI_TIMEOUT });
+
+    // A notice can time out before the test looks, so record each one as it appears.
+    const notices = await page.evaluateHandle(() => {
+      const seen: string[] = [];
+      const known = new WeakSet<Element>();
+      new MutationObserver(() => {
+        for (const notice of document.querySelectorAll("[data-sonner-toast]")) {
+          if (known.has(notice)) continue;
+          known.add(notice);
+          seen.push(notice.textContent);
+        }
+      }).observe(document.body, { childList: true, subtree: true });
+      return seen;
+    });
+    // The first project's own reads still settle; only its notice is dropped.
+    const released = held.release();
+    await expect
+      .poll(() => f.callsTo("project.list", released).length, { timeout: UI_TIMEOUT })
+      .toBeGreaterThan(0);
+    // This verification settles after the first one, so its notice would follow the other.
+    await section.getByTestId("project-remote-verify-origin").click();
+    await expect
+      .poll(() => notices.evaluate((seen) => seen.at(-1)), { timeout: UI_TIMEOUT })
+      .toBe("Repository verified.");
+    expect(await notices.jsonValue()).toEqual(["Repository verified."]);
+    expect(f.remotesOf(left.id).map(({ state }) => state)).toEqual(["retired", "attached"]);
+  });
+
   test("a delayed read after an unconfirmed add waits for the newer read queued behind it and publishes nothing older", async ({
     page,
   }) => {
@@ -3439,10 +3571,11 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     await late.arrived;
     // Another tab removes the added remote, and this tab reads the remotes again on return.
     f.retire(project.id, "docs");
+    // The page reads the project's links and its remotes in one step, a moment after the signal.
     const refreshed = f.mark();
     await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
     await expect
-      .poll(() => callsFor(f, "project.get", project.id, refreshed).length, { timeout: UI_TIMEOUT })
+      .poll(() => f.callsTo("project.listLinks", refreshed).length, { timeout: UI_TIMEOUT })
       .toBeGreaterThan(0);
     // The refresh of the same view queues behind the held read: nothing more is sent yet.
     expect(callsFor(f, "projectRemotes.get", project.id, before)).toHaveLength(1);
@@ -3492,10 +3625,11 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     await form.getByTestId("project-remote-submit").click();
     await late.arrived;
     // This tab reads the remotes again on return; that read queues behind the held one.
+    // The page reads the project's links and its remotes in one step, a moment after the signal.
     const refreshed = f.mark();
     await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
     await expect
-      .poll(() => callsFor(f, "project.get", project.id, refreshed).length, { timeout: UI_TIMEOUT })
+      .poll(() => f.callsTo("project.listLinks", refreshed).length, { timeout: UI_TIMEOUT })
       .toBeGreaterThan(0);
     expect(callsFor(f, "projectRemotes.get", project.id, before)).toHaveLength(1);
     late.release();
@@ -3503,10 +3637,12 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     // Another tab removes the added remote; its signal cancels the read now out, and the
     // read replacing it queues behind that request.
     f.retire(project.id, "docs");
+    // The held request carries the links read as well, so this signal is one that also reads
+    // the organizations: that read goes out in the same step as the new read of the remotes.
     const signalled = f.mark();
-    await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
+    await publishUserSignal(page, { kind: "projectListChanged", accountId: seed.organizationId });
     await expect
-      .poll(() => callsFor(f, "project.get", project.id, signalled).length, {
+      .poll(() => f.callsTo("account.listMine", signalled).length, {
         timeout: UI_TIMEOUT,
       })
       .toBeGreaterThan(0);

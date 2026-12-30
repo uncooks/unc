@@ -21,7 +21,12 @@ import { liveRecoveryBinding } from "./forge-due-sql";
 import { pendingWork } from "./pending-repository-work";
 import { legacyOriginId, matchesClone } from "./legacy-authority";
 import { executionGitRepository } from "./verified-repository-owner";
-import { effectiveGitRepoUrl, sameRepositoryUrl } from "./repo-url";
+import {
+  effectiveGitRepoUrl,
+  repositoryCoordinates,
+  repositoryIdentityKey,
+  sameRepositoryUrl,
+} from "./repo-url";
 import { assertRemoteCoverageHeld, remoteConnections } from "./remote-connection";
 import { hasPendingForgeRepositoryFacts } from "@/server/integrations/forge/staged-repository-facts";
 import { settingsVersion, type lockRemoteSettings } from "./remote-settings-lock";
@@ -30,6 +35,62 @@ export { lockRemoteSettings, stale } from "./remote-settings-lock";
 
 type Remote = typeof remotes.$inferSelect;
 type Settings = Awaited<ReturnType<typeof lockRemoteSettings>>;
+
+/** The reservation key of a URL, or null when it names no repository. */
+function urlKey({ repoUrl, gitProvider }: Pick<Remote, "repoUrl" | "gitProvider">) {
+  return repositoryIdentityKey(repoUrl, gitProvider)?.toLowerCase() ?? null;
+}
+
+/** URL comparison for rows without a repository ID. It finds work to settle, never proves identity. */
+function namesRepository(remote: Remote, repoUrl: string) {
+  if (repoUrl === remote.repoUrl) return true;
+  const key = urlKey(remote);
+  return key !== null && key === urlKey({ repoUrl, gitProvider: remote.gitProvider });
+}
+
+/** Conversion stores the row ID as the origin of a URL it cannot parse. Work checks need the real one. */
+function withTransportOrigin(remote: Remote): Remote {
+  if (remote.forgeRepoId) return remote;
+  try {
+    const { origin } = repositoryCoordinates(effectiveGitRepoUrl(remote.repoUrl));
+    return { ...remote, origin };
+  } catch {
+    return remote;
+  }
+}
+
+/** Every spelling of the repository URL that work in this project recorded. */
+async function recordedUrls(tx: Tx, remote: Remote) {
+  if (remote.forgeRepoId) return [remote.repoUrl];
+  const legacy = sql`t.project_id=${remote.projectId} and t.remote_id is null`;
+  const { rows } = await tx.execute<{ url: string }>(sql`
+    select code_target#>>'{repository,repoUrl}' url from tasks t where ${legacy}
+    union select p.repo_url from git_push_requests p join tasks t on t.id=p.task_id where ${legacy}
+    union select e.payload->>'repoUrl' from task_effects e join tasks t on t.id=e.task_id where ${legacy}
+    union select e.payload#>>'{repository,repoUrl}' from task_effects e join tasks t on t.id=e.task_id where ${legacy}
+    union select repo_id from pr_reconciles where project_id=${remote.projectId}`);
+  const urls = rows.map((row) => row.url).filter((url) => url && namesRepository(remote, url));
+  return [...new Set([remote.repoUrl, ...urls])];
+}
+
+/**
+ * Removed rows whose work must settle before their repository is attached again.
+ * `repo` is the proven repository, or a row without a repository ID.
+ */
+export function matchingHistory(
+  history: Remote[],
+  repo: Pick<Remote, "repoUrl" | "gitProvider" | "origin" | "forgeRepoId">,
+) {
+  const key = urlKey(repo);
+  return history.filter(
+    (r) =>
+      (key !== null && (r.repoUrlKey === key || (!r.forgeRepoId && urlKey(r) === key))) ||
+      (repo.forgeRepoId !== null &&
+        r.origin === repo.origin &&
+        r.gitProvider === repo.gitProvider &&
+        r.forgeRepoId === repo.forgeRepoId),
+  );
+}
 
 export async function orphanedHooks(
   tx: Tx,
@@ -108,14 +169,12 @@ export async function remoteViews(
       ),
     )
     .orderBy(remotes.id);
-  const orphaned = allowRecovery
-    ? await orphanedHooks(
-        tx,
-        accountId,
-        owners.map((p) => p.id),
-        rows,
-      )
-    : null;
+  const orphaned = await orphanedHooks(
+    tx,
+    accountId,
+    owners.map((p) => p.id),
+    rows,
+  );
   const visible = rows.filter((r) => r.state !== "retired");
   const connections = await remoteConnections(
     tx,
@@ -126,13 +185,20 @@ export async function remoteViews(
   return owners.map((project) => {
     const all = groups.get(project.id) ?? [];
     const warnings = all
-      .filter((r) => r.state === "retired" && orphaned?.remoteIds.has(r.id))
+      .filter(
+        (r) =>
+          r.state === "retired" &&
+          // Any member can verify a quarantined row, so any member sees what that left behind.
+          (allowRecovery || !r.forgeRepoId) &&
+          orphaned.remoteIds.has(r.id),
+      )
       .map((r) =>
         all.some((other) => other.id !== r.id && other.name === r.name)
           ? r.name + " (previous attachment)"
           : r.name,
       );
-    if (orphaned?.historicalProjects.has(project.id)) warnings.push("historical project hooks");
+    if (allowRecovery && orphaned.historicalProjects.has(project.id))
+      warnings.push("historical project hooks");
     const active = all.filter((r) => r.state !== "retired");
     return {
       projectId: project.id,
@@ -186,7 +252,7 @@ function matchesPublication(remote: Remote) {
 }
 
 // The coverage/account fence makes ownership stable across receipt, inbox and outbox handoffs.
-export function pendingScope(row: Remote, deletion = false) {
+export function pendingScope(row: Remote, deletion = false, urls = [row.repoUrl]) {
   const { id, projectId, accountId, origin, forgeRepoId, gitProvider } = row;
   // An isolated route can own local work without identifying a provider endpoint.
   const host = URL.parse(origin)?.host ?? null;
@@ -302,7 +368,7 @@ export function pendingScope(row: Remote, deletion = false) {
     ),
     pr_reconciles as (
       select * from pr_reconciles where project_id=${projectId}
-        and (${pin(sql`task_id`)} or (${noPin(sql`task_id`)} and (repo_id=${forgeRepoId} or repo_id=${row.repoUrl})))
+        and (${pin(sql`task_id`)} or (${noPin(sql`task_id`)} and (repo_id=${forgeRepoId} or ${inArray(sql`repo_id`, urls)})))
     ),
     provider_event_receipts as (
       select * from provider_event_receipts r where project_id=${projectId} and r.provider=${gitProvider}
@@ -342,14 +408,16 @@ async function executionClaims(tx: Tx, remote: Remote) {
     if (!snapshot) return true;
     if (snapshot.kind === "scratch") return false;
     const owner = executionGitRepository(snapshot)?.verifiedOwner;
-    if (owner)
+    if (owner && remote.forgeRepoId)
       return (
         owner.provider === remote.gitProvider &&
         owner.forgeOrigin === remote.origin &&
         owner.repositoryId === remote.forgeRepoId
       );
-    if (snapshot.verifiedOwner) return true;
+    if (!owner && snapshot.verifiedOwner) return true;
     try {
+      if (!remote.forgeRepoId)
+        return namesRepository(remote, effectiveGitRepoUrl(snapshot.repoUrl));
       return matchesClone(remote, effectiveGitRepoUrl(snapshot.repoUrl), snapshot.gitProvider);
     } catch {
       // Ambiguous historical ownership must be reconciled before retirement.
@@ -358,22 +426,22 @@ async function executionClaims(tx: Tx, remote: Remote) {
   });
 }
 
-async function taskBlocker(tx: Tx, remote: Remote) {
+async function taskBlocker(tx: Tx, remote: Remote, urls: string[], recovering: boolean) {
   const claims = await executionClaims(tx, remote);
   const related = or(
     eq(tasks.remoteId, remote.id),
     and(
       eq(tasks.projectId, remote.projectId),
       isNull(tasks.remoteId),
-      sql`(${tasks.codeTarget}#>>'{repository,repoUrl}' = ${remote.repoUrl}
+      sql`(${inArray(sql`${tasks.codeTarget}#>>'{repository,repoUrl}'`, urls)}
          or (${tasks.codeTarget}#>>'{repository,forgeRepoId}' = ${remote.forgeRepoId} and ${tasks.codeTarget}#>>'{repository,provider}'=${remote.gitProvider}
             and split_part(${tasks.codeTarget}#>>'{repository,repoUrl}','/',3)=${URL.parse(remote.origin)?.host ?? null})
-         or exists(select from git_push_requests p where p.task_id=${tasks.id} and p.repo_url=${remote.repoUrl})
+         or exists(select from git_push_requests p where p.task_id=${tasks.id} and ${inArray(sql`p.repo_url`, urls)})
          or exists(select from result_attempt_publications p where p.task_id=${tasks.id} and ${matchesPublication(remote)})
          or exists(select from forge_self_operations op where op.task_id=${tasks.id} and op.host=${URL.parse(remote.origin)?.host ?? null} and op.repo_id=${remote.forgeRepoId})
          or exists(select from task_effects e where e.task_id=${tasks.id}
-           and (e.payload->>'repoUrl'=${remote.repoUrl} or e.payload#>>'{pinned,remoteId}'=${remote.id}
-             or e.payload#>>'{repository,repoUrl}'=${remote.repoUrl} or e.payload->>'remoteId'=${remote.id})))`,
+           and (${inArray(sql`e.payload->>'repoUrl'`, urls)} or e.payload#>>'{pinned,remoteId}'=${remote.id}
+             or ${inArray(sql`e.payload#>>'{repository,repoUrl}'`, urls)} or e.payload->>'remoteId'=${remote.id})))`,
     ),
     inArray(
       tasks.id,
@@ -412,8 +480,9 @@ async function taskBlocker(tx: Tx, remote: Remote) {
       return "Settle pending task publication, effects, subscriptions and cleanup first.";
     if (
       t.phase !== "closed" ||
-      !(t.outcome === "abandoned" || (t.outcome === "error" && t.archived)) ||
-      (t.codeTarget && (await readCodeTargetRecoveryClosedOwner(tx, t.id)))
+      (!recovering &&
+        (!(t.outcome === "abandoned" || (t.outcome === "error" && t.archived)) ||
+          (t.codeTarget && (await readCodeTargetRecoveryClosedOwner(tx, t.id)))))
     )
       return "Close live, queued or resumable tasks using this repository, including linked work.";
   }
@@ -481,12 +550,23 @@ async function hasForgeStartDemand(tx: Tx, row: Remote) {
   return result.rows.length > 0;
 }
 
-export async function removalBlockers(tx: Tx, settings: Settings, row: Remote) {
+/**
+ * `recovering` lets closed tasks pass: a task without a proven repository never
+ * resumes, so it would hold its quarantined repository forever.
+ */
+export async function removalBlockers(
+  tx: Tx,
+  settings: Settings,
+  stored: Remote,
+  recovering = !stored.forgeRepoId,
+) {
+  const row = withTransportOrigin(stored);
+  const urls = await recordedUrls(tx, row);
   const blockers: string[] = [];
   if (row.isDefault && settings.rows.some((r) => r.state === "attached" && r.id !== row.id))
     blockers.push("Choose another default remote first.");
   assertRemoteCoverageHeld(tx, row.accountId);
-  if (row.forgeAutomation)
+  if (row.forgeAutomation && row.state !== "quarantined")
     blockers.push("Disconnect Forge automation before removal, even if it is suspended.");
   if (
     await hasPendingForgeRepositoryFacts(tx, {
@@ -496,25 +576,25 @@ export async function removalBlockers(tx: Tx, settings: Settings, row: Remote) {
     })
   )
     blockers.push("Finish pending repository observations before removal.");
-  const task = await taskBlocker(tx, row);
+  const task = await taskBlocker(tx, row, urls, recovering);
   if (task) blockers.push(task);
-  blockers.push(...(await remoteWorkBlockers(tx, row)));
+  blockers.push(...(await remoteWorkBlockers(tx, row, false, urls)));
   return blockers;
 }
 
-export async function remoteWorkBlockers(tx: Tx, row: Remote, deletion = false) {
+export async function remoteWorkBlockers(tx: Tx, row: Remote, deletion = false, urls?: string[]) {
   const blockers: string[] = [];
   if (await hasForgeStartDemand(tx, row))
     blockers.push("Finish or cancel the pending Forge assignment before removal.");
   const mail = await forgeMailHolds(tx, row);
   if (mail?.queued) blockers.push("Drain or cancel queued Forge mailbox input before removal.");
   if (mail?.pending) blockers.push("Settle pending Forge agent input before removal.");
-  const [pending] = (await pendingWork(tx, pendingScope(row, deletion))).rows;
+  const [pending] = (await pendingWork(tx, pendingScope(row, deletion, urls))).rows;
   if (
     !pending &&
     (
       await tx.execute(
-        sql`${pendingScope(row, deletion)} select 1 from forge_self_operations op where ${pinnedWritePendingSql()} limit 1`,
+        sql`${pendingScope(row, deletion, urls)} select 1 from forge_self_operations op where ${pinnedWritePendingSql()} limit 1`,
       )
     ).rows.length
   )

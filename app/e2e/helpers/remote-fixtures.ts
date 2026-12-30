@@ -59,7 +59,8 @@ export const SETUP_CHANGED_MESSAGE = "Repository setup changed. Reload and verif
 export const ACCESS_DENIED_MESSAGE =
   "Could not verify repository access. Check Integrations and retry.";
 const RUNTIME_REQUIRED_CODE = "repository_runtime_required";
-const NO_CREDENTIAL_MESSAGE = "No eligible credential. Check repository coverage in Integrations.";
+export const NO_CREDENTIAL_MESSAGE =
+  "No eligible credential. Check repository coverage in Integrations.";
 const DEFAULT_REMOTE_BLOCKER = "Choose another default remote first.";
 
 /** One tRPC operation as the browser sent it. */
@@ -142,7 +143,8 @@ interface FixtureRemote {
   repoUrl: string;
   gitProvider: RemoteRow["gitProvider"];
   origin: string;
-  forgeRepoId: string;
+  /** A quarantined row has none: nothing proved which repository it is. */
+  forgeRepoId: string | null;
   defaultBranch: string;
   state: RemoteRow["state"];
   isDefault: boolean;
@@ -151,6 +153,8 @@ interface FixtureRemote {
   conflict?: string | null;
   cleanup?: NonNullable<Outputs["removalPreflight"]["retirement"]>;
   blockers: string[];
+  /** A provider hook whose deletion nobody can confirm once this row retires. */
+  oldHook?: true;
 }
 
 /** The native connection the saved first-run draft names. */
@@ -215,6 +219,7 @@ function remoteProcedure(name: string): RemoteProcedure | null {
     "createOnboarding",
     "add",
     "reverify",
+    "verify",
   ];
   return names.find((candidate) => candidate === name) ?? null;
 }
@@ -422,6 +427,8 @@ export class RemoteFixtures {
   private socketReady = false;
   private readonly projects = new Map<string, FixtureProject>();
   private readonly grants: Grant[] = [];
+  /** Branches the forge no longer has. */
+  readonly deletedBranches = new Set<string>();
   private readonly repositories = new Map<string, { forgeRepoId: string; defaultBranch: string }>();
   private readonly faults = new Map<RemoteProcedure, Fault[]>();
   private readonly served: { path: string; code: string; message: string; status: number }[] = [];
@@ -553,7 +560,7 @@ export class RemoteFixtures {
       repoUrl: coordinates.repoUrl,
       gitProvider: coordinates.gitProvider,
       origin: coordinates.origin,
-      forgeRepoId: known.forgeRepoId,
+      forgeRepoId: state === "quarantined" ? null : known.forgeRepoId,
       defaultBranch: seed.defaultBranch ?? known.defaultBranch,
       state,
       isDefault:
@@ -591,6 +598,11 @@ export class RemoteFixtures {
     const remote = this.remoteNamed(projectId, name);
     remote.cleanup = status;
     if (status.kind === "settled") this.requireProject(projectId).serial++;
+  }
+
+  /** The row still names a provider hook that unc has no authority to delete. */
+  leaveHook(projectId: string, name: string): void {
+    this.remoteNamed(projectId, name).oldHook = true;
   }
 
   /** A removal blocker on one remote, at the same settings version. */
@@ -727,7 +739,13 @@ export class RemoteFixtures {
 
   private view(project: FixtureProject): RemotesView {
     const visible = project.remotes.filter((remote) => remote.state !== "retired");
+    const orphanedHooks = project.remotes
+      .filter((remote) => remote.state === "retired" && remote.oldHook)
+      .map(({ name }) =>
+        visible.some((row) => row.name === name) ? `${name} (previous attachment)` : name,
+      );
     return {
+      ...(orphanedHooks.length ? { orphanedHooks } : {}),
       projectId: project.id,
       slug: project.slug,
       version: this.version(project),
@@ -775,7 +793,7 @@ export class RemoteFixtures {
 
   private removalTarget(project: FixtureProject, remoteId: string) {
     const remote = project.remotes.find((row) => row.id === remoteId);
-    if (remote?.state === "retiring") return remote;
+    if (remote?.state === "retiring" || remote?.state === "quarantined") return remote;
     return this.attachedTarget(project, remoteId);
   }
 
@@ -1177,6 +1195,22 @@ export class RemoteFixtures {
         "This conflict changed. Reload the project before verifying again.",
       );
     },
+    verify: ({ accountId, projectId, version, remoteId }) => {
+      this.assertAccount(accountId);
+      const project = this.settingsAt(projectId, version);
+      const row = this.removalTarget(project, remoteId);
+      if (row.state !== "quarantined") throw new Refusal("CONFLICT", SETUP_CHANGED_MESSAGE);
+      const { repoUrl, defaultBranch } = this.preview(row.repoUrl, projectId);
+      const exists = !this.deletedBranches.has(row.defaultBranch);
+      row.state = "retired";
+      const branch = exists ? row.defaultBranch : defaultBranch;
+      const next = this.seedRemote(project, { name: row.name, repoUrl, defaultBranch: branch });
+      return Promise.resolve({
+        remoteId: next,
+        defaultBranch: branch,
+        missingBranch: exists ? null : row.defaultBranch,
+      });
+    },
     remove: ({ accountId, projectId, version, remoteId }) => {
       this.assertAccount(accountId);
       const project = this.settingsAt(projectId, version);
@@ -1185,7 +1219,7 @@ export class RemoteFixtures {
       if (blockers.length) throw new Refusal("PRECONDITION_FAILED", blockers.join(" "));
       target.isDefault = false;
       if (target.cleanup && target.cleanup.kind !== "settled") {
-        if (target.state === "attached") project.serial++;
+        if (target.state !== "retiring") project.serial++;
         target.state = "retiring";
         return Promise.resolve({ blockers: [], retirement: target.cleanup });
       }

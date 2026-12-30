@@ -17,6 +17,12 @@ export interface RemoteOwner {
 }
 export type RemoteTarget = Inputs["remove"];
 export type Retirement = Outputs["removalPreflight"]["retirement"];
+export type VerifiedRemote = Outputs["verify"];
+/** What the write answered, for the callers that show it. */
+interface RemoteWriteAnswer {
+  retirement?: Retirement;
+  verified?: VerifiedRemote;
+}
 
 /**
  * How a remote write ended. `uncertain` may sit on a committed write whose
@@ -24,7 +30,7 @@ export type Retirement = Outputs["removalPreflight"]["retirement"];
  * decides from them, never by sending the write again.
  */
 export type RemoteWriteResult =
-  | { kind: "done"; retirement?: Retirement }
+  | ({ kind: "done" } & RemoteWriteAnswer)
   /** Nothing was written. `error` is the refusal as received, for callers that classify it. */
   | { kind: "refused"; code: string; message: string; error: Error }
   | { kind: "uncertain" };
@@ -251,12 +257,12 @@ async function settle<T extends object>(
   write: () => Promise<T>,
   library: boolean,
   ownsRead?: OwnsRead,
-  retirement?: (answer: T) => Retirement,
+  details?: (answer: T) => RemoteWriteAnswer,
 ): Promise<RemoteWriteResult> {
   let result: RemoteWriteResult;
   try {
     const answer = await write();
-    result = retirement ? { kind: "done", retirement: retirement(answer) } : { kind: "done" };
+    result = { kind: "done", ...details?.(answer) };
   } catch (error) {
     // A missing procedure means the served contract changed: re-resolve it.
     const outcome = writeOutcome(error);
@@ -328,7 +334,18 @@ export function removeRemote(
     () => utils.client.projectRemotes.remove.mutate(target),
     true,
     ownsRead,
-    (answer) => answer.retirement,
+    ({ retirement }) => ({ retirement }),
+  );
+}
+
+export function verifyRemote(utils: TrpcUtils, target: RemoteTarget): Promise<RemoteWriteResult> {
+  return settle(
+    utils,
+    target,
+    () => utils.client.projectRemotes.verify.mutate(target),
+    true,
+    undefined,
+    (verified) => ({ verified }),
   );
 }
 

@@ -42,6 +42,7 @@ import {
   type SetupRequest,
 } from "@/server/git/remote-connection";
 import {
+  checkSetupBranch,
   confirmRemoteProbe,
   probeRemote,
   recoverRemoteRepository,
@@ -49,11 +50,12 @@ import {
 import {
   remoteViews,
   orphanedHooks,
+  matchingHistory,
   removalBlockers,
   lockRemoteSettings,
   stale,
 } from "@/server/git/remote-settings";
-import { repositoryCoordinates } from "@/server/git/repo-url";
+import { effectiveGitRepoUrl, repositoryCoordinates } from "@/server/git/repo-url";
 import { type RemoteHookRetirementStatus } from "@/server/git/remote-hook-cleanup";
 import { remoteLifecycle } from "@/server/git/remote-lifecycle";
 import { armRemoteHookReconcile } from "@/server/git/remote-hook-jobs";
@@ -385,17 +387,183 @@ async function readViews(db: AppDb, userId: string, accountId: string, projectId
 }
 
 type PendingOwner = (tx: Tx, ref: RemoteRef) => Promise<boolean>;
+type RemoteRow = typeof projectGitRemotes.$inferSelect;
+type Settings = Awaited<ReturnType<typeof lockRemoteSettings>>;
+
 async function checkWork(
   tx: Tx,
-  settings: Awaited<ReturnType<typeof lockRemoteSettings>>,
-  row: typeof projectGitRemotes.$inferSelect,
+  settings: Settings,
+  row: RemoteRow,
   pending: PendingOwner,
+  recovering?: boolean,
 ) {
-  const reasons = await removalBlockers(tx, settings, row);
+  const reasons = await removalBlockers(tx, settings, row, recovering);
   if (await pending(tx, { accountId: row.accountId, projectId: row.projectId, remoteId: row.id }))
     reasons.push("Finish pending repository deliveries before removal.");
   return reasons;
 }
+
+/** Work on removed rows that must settle before `repo` can be attached again. */
+async function checkHistory(
+  tx: Tx,
+  settings: Settings,
+  repo: Parameters<typeof matchingHistory>[1],
+  pending: PendingOwner,
+  replacing = false,
+) {
+  const history = matchingHistory(settings.history, repo);
+  // Migrated rows share the quarantine exception for closed tasks. Rows a user removed do not.
+  const recovery = replacing || history.some((r) => !r.forgeRepoId);
+  const reasons = new Set<string>();
+  for (const prior of history) {
+    const migrated = prior.name === "history-" + prior.id;
+    const recovering = !prior.forgeRepoId || (recovery && migrated);
+    for (const reason of await checkWork(tx, settings, prior, pending, recovering))
+      reasons.add(reason);
+  }
+  return [...reasons];
+}
+
+function refuseWork(reasons: string[]) {
+  if (reasons.length)
+    throw new TRPCError({ code: "PRECONDITION_FAILED", message: reasons.join(" ") });
+}
+
+/** Attach a proven repository. `replaced` is the row this same transaction retired. */
+async function attach(
+  tx: Tx,
+  settings: Settings,
+  input: { accountId: string; projectId: string; name?: string },
+  proof: Awaited<ReturnType<typeof confirm>>,
+  pending: PendingOwner,
+  replaced?: RemoteRow,
+) {
+  const rows = settings.rows.filter((r) => r.id !== replaced?.id);
+  const { repoUrlKey } = repositoryCoordinates(proof.repoUrl);
+  if (rows.length && !input.name)
+    throw new TRPCError({ code: "BAD_REQUEST", message: "Enter a remote name." });
+  if (
+    rows.some(
+      (r) =>
+        r.name === input.name ||
+        r.repoUrlKey === repoUrlKey ||
+        (r.origin === proof.origin &&
+          r.gitProvider === proof.gitProvider &&
+          r.forgeRepoId === proof.forgeRepoId),
+    )
+  )
+    throw new TRPCError({
+      code: "CONFLICT",
+      message: "Remote name or repository already in use.",
+    });
+  refuseWork(await checkHistory(tx, settings, proof, pending, !!replaced));
+  return insertProjectRemote(tx, {
+    accountId: input.accountId,
+    projectId: input.projectId,
+    ...proof,
+    name: input.name,
+    state: "attached",
+  });
+}
+
+async function retire(
+  tx: Tx,
+  ref: { accountId: string; projectId: string; remoteId: string },
+  row: RemoteRow,
+) {
+  const { cleanup } = remoteLifecycle();
+  const retirement: RemoteHookRetirementStatus =
+    row.state === "retiring"
+      ? await cleanup.retirementStatus(tx, ref)
+      : await cleanup.beginRetirement(tx, ref);
+  if (retirement.kind === "settled")
+    await retireProjectRemote(tx, { ...ref, id: ref.remoteId }, "retired");
+  return retirement;
+}
+
+/** The HTTPS clone URL of a quarantined row, or a refusal that names the way out. */
+function recoveryUrl(row: RemoteRow) {
+  try {
+    return repositoryCoordinates(effectiveGitRepoUrl(row.repoUrl)).repoUrl;
+  } catch {
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message: "The saved repository URL cannot be used. Remove it, then add the repository again.",
+    });
+  }
+}
+
+/** The saved branch in a form the provider can check, or a refusal that names the way out. */
+function recoveryBranch(row: RemoteRow) {
+  const branch = normalizeBranchName(row.defaultBranch);
+  if (branch.ok && branch.value) return branch.value;
+  throw new TRPCError({
+    code: "PRECONDITION_FAILED",
+    message:
+      "The saved default branch name cannot be used. Remove this repository, then add it again.",
+  });
+}
+
+/** Replace a quarantined row with a new attachment of the repository its URL proves to be. */
+async function verifyQuarantined(
+  pending: PendingOwner,
+  db: AppDb,
+  userId: string,
+  input: z.infer<typeof target>,
+) {
+  const { accountId, projectId, remoteId, version } = input;
+  const locked = async (tx: Tx) => {
+    const settings = await lockRemoteSettings(tx, input, version);
+    const row = settings.rows.find((r) => r.id === remoteId);
+    if (row?.state !== "quarantined") stale();
+    return { settings, row };
+  };
+  const saved = await db.transaction(async (tx) => {
+    await lockRemoteActor(tx, accountId, userId);
+    return (await locked(tx)).row;
+  });
+  const repoUrl = recoveryUrl(saved);
+  const branch = recoveryBranch(saved);
+  const prepared = await prepare(db, userId, { accountId, projectId, repoUrl });
+  if (!prepared.handle) stale();
+  // Settle the branch before the write, so no task can pin a temporary default.
+  // Only the provider's own "no such branch" selects its default instead.
+  let { defaultBranch } = prepared.preview;
+  let missingBranch: string | null = null;
+  if (branch !== defaultBranch) {
+    const exists = await checkSetupBranch(db, prepared.handle, { userId }, branch).catch(
+      setupError,
+    );
+    if (exists) defaultBranch = branch;
+    else missingBranch = branch;
+  }
+  const attached = await db.transaction(async (tx) => {
+    const proof = await confirm(tx, prepared, async () => {
+      await lockRemoteActor(tx, accountId, userId);
+    });
+    const { settings, row } = await locked(tx);
+    refuseWork(await checkWork(tx, settings, row, pending));
+    if ((await retire(tx, input, row)).kind !== "settled")
+      throw new TRPCError({
+        code: "PRECONDITION_FAILED",
+        message: "An earlier webhook operation is still running. Try again shortly.",
+      });
+    const next = await attach(
+      tx,
+      settings,
+      { accountId, projectId, name: row.name },
+      { ...proof, defaultBranch },
+      pending,
+      row,
+    );
+    await confirm(tx, prepared);
+    await armRemoteHookReconcile(tx, { accountId, projectId, remoteId: next.id });
+    return next;
+  });
+  await publishProjectChanged(db, projectId);
+  return { remoteId: attached.id, defaultBranch, missingBranch };
+}
+
 async function publishRoutingPeers(
   db: AppDb,
   ref: { accountId: string; projectId: string; remoteId: string },
@@ -458,12 +626,16 @@ async function change(
     if (removal && settings.history.some((r) => r.id === remoteId))
       return { blockers: [], retirement: { kind: "settled" as const, orphan: await orphan() } };
     const row = settings.rows.find((r) => r.id === remoteId);
-    if (!row || (row.state !== "attached" && !(removal && row.state === "retiring"))) stale();
+    if (!row || (row.state !== "attached" && !removal)) stale();
     let retirement: RemoteHookRetirementStatus | null = null;
     const ref = { accountId, projectId, id: remoteId };
     if (action.kind === "default") await setDefaultProjectRemote(tx, ref);
     else {
       const reasons = await checkWork(tx, settings, row, pending);
+      // Name every obstacle to adding the repository again while the URL still identifies it.
+      if (!row.forgeRepoId)
+        for (const reason of await checkHistory(tx, settings, row, pending, true))
+          if (!reasons.includes(reason)) reasons.push(reason);
       if (action.kind === "preflight") {
         const status =
           row.state === "retiring"
@@ -474,13 +646,8 @@ async function change(
           retirement: status,
         };
       }
-      if (reasons.length)
-        throw new TRPCError({ code: "PRECONDITION_FAILED", message: reasons.join(" ") });
-      retirement =
-        row.state === "retiring"
-          ? await remoteLifecycle().cleanup.retirementStatus(tx, input)
-          : await remoteLifecycle().cleanup.beginRetirement(tx, input);
-      if (retirement.kind === "settled") await retireProjectRemote(tx, ref, "retired");
+      refuseWork(reasons);
+      retirement = await retire(tx, input, row);
     }
     return {
       blockers: [],
@@ -612,6 +779,9 @@ export function createProjectRemotesRouter(pending: PendingOwner) {
           await publishProjectChanged(ctx.db, input.projectId);
         return { blockers: [] };
       }),
+    verify: protectedProcedure
+      .input(target)
+      .mutation(({ ctx, input }) => verifyQuarantined(pending, ctx.db, ctx.session.user.id, input)),
     /**
      * Only admission refuses. Branches are saved one by one, so a refresh that
      * ends early answers with what stopped it instead of an error.
@@ -708,32 +878,7 @@ export function createProjectRemotesRouter(pending: PendingOwner) {
             await lockRemoteActor(tx, accountId, userId);
           });
           const settings = await lockRemoteSettings(tx, input, version);
-          const { rows, history } = settings;
-          const { repoUrlKey } = repositoryCoordinates(proof.repoUrl);
-          if (rows.length && !name)
-            throw new TRPCError({ code: "BAD_REQUEST", message: "Enter a remote name." });
-          const matches = (r: typeof projectGitRemotes.$inferSelect) =>
-            r.repoUrlKey === repoUrlKey ||
-            (r.origin === proof.origin &&
-              r.gitProvider === proof.gitProvider &&
-              r.forgeRepoId === proof.forgeRepoId);
-          if (rows.some((r) => r.name === name || matches(r)))
-            throw new TRPCError({
-              code: "CONFLICT",
-              message: "Remote name or repository already in use.",
-            });
-          for (const prior of history.filter(matches)) {
-            const reasons = await checkWork(tx, settings, prior, pending);
-            if (reasons.length)
-              throw new TRPCError({ code: "PRECONDITION_FAILED", message: reasons.join(" ") });
-          }
-          const row = await insertProjectRemote(tx, {
-            accountId,
-            projectId,
-            ...proof,
-            name,
-            state: "attached",
-          });
+          const row = await attach(tx, settings, { accountId, projectId, name }, proof, pending);
           await confirm(tx, prepared);
           await armRemoteHookReconcile(tx, { accountId, projectId, remoteId: row.id });
           return row.id;

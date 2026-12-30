@@ -117,8 +117,11 @@ export async function setDefaultProjectRemote(tx: Tx, target: Target) {
 /** The caller must fence dependent work and settle cleanup before final retirement. */
 export async function retireProjectRemote(tx: Tx, target: Target, next: "retiring" | "retired") {
   const row = await lockedRemote(tx, target);
-  if (row.state !== (next === "retiring" ? "attached" : "retiring"))
-    throw new Error("Invalid remote transition");
+  const allowed =
+    next === "retiring"
+      ? row.state === "attached" || row.state === "quarantined"
+      : row.state === "retiring";
+  if (!allowed) throw new Error("Invalid remote transition");
   if (row.isDefault) {
     const [other] = await tx
       .select({ id: remotes.id })
@@ -129,6 +132,14 @@ export async function retireProjectRemote(tx: Tx, target: Target, next: "retirin
   }
   await tx
     .update(remotes)
-    .set({ state: next, isDefault: false, updatedAt: dbNow() })
+    .set({
+      state: next,
+      isDefault: false,
+      // Automation saved on a quarantined row is inactive, and settings offer no disconnect for it.
+      ...(row.state === "quarantined"
+        ? { forgeAutomation: null, forgeAutomationEpoch: randomUUID() }
+        : {}),
+      updatedAt: dbNow(),
+    })
     .where(eq(remotes.id, row.id));
 }
