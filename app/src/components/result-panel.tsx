@@ -236,6 +236,19 @@ export function ResultPanel({
   // A named finding owns the reveal; the section must not override it.
   const reviewRef = useRevealTarget(review?.focusFindingRef ? null : reviewKey, "start");
 
+  const actionsNotice = heavySlices.error ? (
+    <div
+      role="alert"
+      className="flex w-full items-center justify-between gap-2 text-13 text-danger"
+      data-testid="result-actions-error"
+    >
+      <span>Result actions could not be loaded.</span>
+      <Button size="sm" variant="outline" onClick={() => void heavySlices.refetch()}>
+        Retry
+      </Button>
+    </div>
+  ) : null;
+
   return (
     // One rhythm for the drawer: every section — the submission, the review,
     // the history, the decision — sits 40px from the next, and none adds
@@ -248,14 +261,6 @@ export function ResultPanel({
       aria-label={`${result.wire} review`}
       data-testid="result-panel"
     >
-      {heavySlices.error ? (
-        <div className="flex items-center justify-between gap-2 text-xs text-danger">
-          <span>Result actions could not be loaded.</span>
-          <Button size="sm" variant="outline" onClick={() => void heavySlices.refetch()}>
-            Retry
-          </Button>
-        </div>
-      ) : null}
       {/* The submission: what the attempt says, then what it handed over,
           then what became of its validation and pull request — all of it the
           attempt's own. It opens the drawer, under the header that names the
@@ -354,13 +359,15 @@ export function ResultPanel({
       {reviewable && !readOnly && heavySlices.sliceStates.actions.data === undefined ? (
         // The decision row before the context it decides on has loaded: its
         // buttons' shape, not buttons that cannot act yet.
-        <SkeletonStatus
-          className="flex flex-wrap items-center justify-end gap-2"
-          data-testid="result-decisions-loading"
-        >
-          <Skeleton className="h-8 w-32" />
-          <Skeleton className="h-8 w-24" />
-        </SkeletonStatus>
+        (actionsNotice ?? (
+          <SkeletonStatus
+            className="flex flex-wrap items-center justify-end gap-2"
+            data-testid="result-decisions-loading"
+          >
+            <Skeleton className="h-8 w-32" />
+            <Skeleton className="h-8 w-24" />
+          </SkeletonStatus>
+        ))
       ) : (
         <ResultDecisions
           projectId={projectId}
@@ -370,6 +377,7 @@ export function ResultPanel({
           reviewTarget={reviewTarget}
           context={heavySlices.data ?? null}
           readOnly={readOnly}
+          actionsNotice={actionsNotice}
           onClose={onClose}
         />
       )}
