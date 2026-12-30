@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { connectFakeRuntime, diffSnapshotFixture, type FakeRuntime } from "./helpers/fake-runtime";
 import { loginViaApi } from "./helpers/login";
 import { gotoResolved } from "./helpers/nav";
@@ -1014,6 +1014,34 @@ test.describe("Result review", () => {
 
     const resultDrawer = page.getByRole("dialog", { name: "Result" });
     const publicationPending = "Pull request creation is in progress.";
+    const expectPublicationHint = async (panel: Locator, reason: string) => {
+      const card = page.getByTestId("task-chat-view").getByTestId("result-card");
+      for (const surface of [panel, card]) {
+        await expect(surface.getByText(reason, { exact: true })).toHaveCount(1);
+        const hint = surface.getByRole("group", {
+          name: "Accept",
+          exact: true,
+          includeHidden: true,
+        });
+        await expect(
+          hint.getByRole("button", { name: "Accept", exact: true, includeHidden: true }),
+        ).toBeDisabled();
+        const copy = hint.getByTestId("result-accept-awaits-publication");
+        await expect(copy).toHaveText(reason);
+        const descriptionId = await copy.getAttribute("id");
+        expect(descriptionId).toBeTruthy();
+        await expect(hint).toHaveAttribute("aria-describedby", descriptionId ?? "");
+        await expect(copy).toHaveClass(/\bsr-only\b/);
+      }
+      await expect(page.getByText(reason, { exact: true })).toHaveCount(2);
+      const trigger = panel.getByRole("group", { name: "Accept", exact: true });
+      await expect(trigger).toHaveAccessibleDescription(reason);
+      await trigger.hover();
+      const tooltip = page.locator('[data-slot="tooltip-content"][data-open]');
+      await expect(tooltip).toBeVisible();
+      await expect(tooltip).toHaveText(reason);
+      await page.mouse.move(0, 0);
+    };
 
     // A task that does not publish says nothing about publication: there is no
     // "Designation: not applicable" line to find, and its absence IS the
@@ -1060,16 +1088,7 @@ test.describe("Result review", () => {
     panel = await openResult(designationPendingTaskId);
     await expect(panel.getByText(publicationPending)).toBeVisible();
     const pendingReason = "Accept becomes available once this Result's pull request is published.";
-    const pendingHint = panel.getByRole("group", { name: "Accept", exact: true });
-    await expect(pendingHint.getByRole("button", { name: "Accept", exact: true })).toBeDisabled();
-    await expect(pendingHint).toHaveAccessibleDescription(pendingReason);
-    await expect(panel.getByTestId("result-accept-awaits-publication")).toHaveText(pendingReason);
-    await expect(page.getByText(pendingReason, { exact: true })).toHaveCount(1);
-    await pendingHint.hover();
-    await expect(page.locator('[data-slot="tooltip-content"][data-open]')).toHaveText(
-      pendingReason,
-    );
-    await page.mouse.move(0, 0);
+    await expectPublicationHint(panel, pendingReason);
     await expect(panel.getByTestId("result-accept-chevron")).toHaveCount(0);
     await expect(panel.getByRole("button", { name: "Retry publication" })).toHaveCount(0);
     await captureBoth("result-review-designation-pending");
@@ -1079,14 +1098,7 @@ test.describe("Result review", () => {
     await expect(panel.getByText("The provider rejected this designation.")).toBeVisible();
     const failedReason =
       "Accept needs this Result's pull request; it becomes available once publication succeeds.";
-    const failedHint = panel.getByRole("group", { name: "Accept", exact: true });
-    await expect(failedHint.getByRole("button", { name: "Accept", exact: true })).toBeDisabled();
-    await expect(failedHint).toHaveAccessibleDescription(failedReason);
-    await expect(panel.getByTestId("result-accept-awaits-publication")).toHaveText(failedReason);
-    await expect(page.getByText(failedReason, { exact: true })).toHaveCount(1);
-    await failedHint.hover();
-    await expect(page.locator('[data-slot="tooltip-content"][data-open]')).toHaveText(failedReason);
-    await page.mouse.move(0, 0);
+    await expectPublicationHint(panel, failedReason);
     await expect(panel.getByTestId("result-accept-chevron")).toHaveCount(0);
     await expect(panel.getByRole("button", { name: "Retry publication" })).toBeVisible();
     await captureBoth("result-review-designation-failed");
