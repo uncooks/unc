@@ -507,7 +507,7 @@ export function ResultDecisions({
               </p>
             ) : null}
             {mergeRejection ? (
-              <p role="alert" className="text-danger" data-testid="result-merge-rejected">
+              <p role="alert" className="text-destructive" data-testid="result-merge-rejected">
                 <ResultMergeIssueText issue={mergeRejection} />
               </p>
             ) : null}

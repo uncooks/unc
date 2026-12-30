@@ -290,6 +290,11 @@ interface AttachmentOwner {
   taskId: string;
 }
 
+/** The drawer's Details scroll, so a refusal under the buttons can land below the fold. */
+function revealRefusal(node: HTMLElement | null) {
+  node?.scrollIntoView({ block: "nearest" });
+}
+
 /**
  * The attachment actions — Attach / Update access / Detach with the role and
  * agent-access inputs they read — for the sidebar footer. Promote and Delete
@@ -355,11 +360,13 @@ export function DocumentMetaActions({ viewId }: { viewId: string }) {
   const projectId = view?.document.projectId ?? "";
   const documentId = view?.document.id ?? "";
 
-  const refresh = async ({ projectId, documentId }: AttachmentOwner) => {
+  const refresh = async ({ projectId }: AttachmentOwner) => {
     await Promise.all([
       utils.document.list.invalidate({ projectId }),
       utils.document.groupCounts.invalidate({ projectId }),
-      utils.document.get.invalidate({ projectId, documentId }),
+      // By project: a drawer opened from a link reads the document by its
+      // number, so its query holds no document id to match.
+      utils.document.get.invalidate({ projectId }),
     ]);
   };
   function clearError(action: AttachmentAction) {
@@ -536,8 +543,9 @@ export function DocumentMetaActions({ viewId }: { viewId: string }) {
         return entry?.owner === owner ? (
           <p
             key={action}
+            ref={revealRefusal}
             role="alert"
-            className="mt-1 text-13 text-danger wrap-anywhere"
+            className="mt-1 scroll-mb-4 text-13 text-destructive wrap-anywhere"
             data-testid="document-mutation-refusal"
           >
             {entry.message}

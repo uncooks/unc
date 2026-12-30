@@ -127,7 +127,7 @@ export function TaskChannelsSection({ taskId }: { taskId: string }) {
               {refusal?.taskId === taskId && refusal.channelId === channel.id ? (
                 <p
                   role="alert"
-                  className="mt-1 wrap-anywhere text-12 text-danger"
+                  className="mt-1 wrap-anywhere text-12 text-destructive"
                   data-testid="task-channel-detach-error"
                 >
                   {refusal.message}
