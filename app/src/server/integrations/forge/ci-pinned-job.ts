@@ -458,24 +458,24 @@ function readerProjects({ owners, loopReaders }: Claim) {
 
 function bindCiClaim(claim: Claim, phase: "reader" | "resume") {
   const { row, fence } = claim;
-  bindClaim(async (tx) => {
-    const [live] = await tx
-      .select({ id: heads.id })
-      .from(heads)
-      .where(
-        and(
-          eq(heads.id, row.id),
-          eq(heads.accountId, row.accountId),
-          eq(heads.headSha, fence.sha),
-          eq(heads.claimToken, fence.claimToken),
-          sql`${heads.claimUntil}>clock_timestamp()`,
-        ),
-      );
-    if (!live) throw new RetiredOwner();
-    // Resumed completion locks projects during release or participant validation.
-    // A surviving reader can own fresh demand after another project retires.
-    await lockLiveProjects(tx, row.accountId, phase === "reader" ? readerProjects(claim) : []);
-  });
+  const liveLease = (marginMs = 0) =>
+    and(
+      eq(heads.id, row.id),
+      eq(heads.accountId, row.accountId),
+      eq(heads.headSha, fence.sha),
+      eq(heads.claimToken, fence.claimToken),
+      sql`${heads.claimUntil}>clock_timestamp() + ${marginMs} * interval '1 millisecond'`,
+    );
+  bindClaim(
+    async (tx) => {
+      const [live] = await tx.select({ id: heads.id }).from(heads).where(liveLease());
+      if (!live) throw new RetiredOwner();
+      // Resumed completion locks projects during release or participant validation.
+      // A surviving reader can own fresh demand after another project retires.
+      await lockLiveProjects(tx, row.accountId, phase === "reader" ? readerProjects(claim) : []);
+    },
+    (marginMs) => sql`exists(select 1 from ${heads} where ${liveLease(marginMs)})`,
+  );
 }
 
 async function run(

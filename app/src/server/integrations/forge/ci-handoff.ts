@@ -1,6 +1,7 @@
 import { currentRequests } from "@/server/integrations/forge/current-requests";
 import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
 import { artifactCiHostSql } from "@/server/engine/results/pinned-pr-key";
+import { withForgeTaskLock } from "@/server/git/forge-recovery";
 import { isDeepStrictEqual } from "node:util";
 import { lockTaskBatch, taskNotClosedSql } from "@/server/task-state/task-batch-locks";
 import { recomputeTaskEntityFieldsBatch } from "@/server/task-state/entity-recompute";
@@ -171,10 +172,10 @@ export async function lockPinnedCiProjection(
         .orderBy(projects.id)
         .for("share", { of: projects, noWait: true })
     : [];
-  const locked = await lockTaskBatch(
-    tx,
-    live.map((t) => t.id),
-    { noWait: true, excludeClosed: true },
+  const taskIds = live.map((t) => t.id);
+  const locked = await withForgeTaskLock(
+    { ids: taskIds, excludeClosed: true, exactTask: false },
+    () => lockTaskBatch(tx, taskIds, { noWait: true, excludeClosed: true }),
   );
   const read = () =>
     recomputeTaskEntityFieldsBatch(

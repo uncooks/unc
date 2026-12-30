@@ -1,9 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
 import type { AppDb } from "@/server/db/client";
 import { describeDbError } from "@/server/db/error";
-import { startContentionRetry } from "@/server/db/retry";
+import { contentionRetryClock, startContentionRetry } from "@/server/db/retry";
 import { RowLockBusyError } from "@/server/db/row-lock-busy";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import { ExternalCauseBusyError } from "@/server/external-failure/mutation-busy";
@@ -22,6 +22,7 @@ export const busy = (error: Parameters<typeof describeDbError>[0]) =>
 interface Attempt {
   yield: () => void;
   current?: (tx: Tx) => Promise<void>;
+  live?: (marginMs: number) => SQL;
 }
 const recovery = new AsyncLocalStorage<Attempt>();
 export const restarting = () => recovery.getStore() !== undefined;
@@ -44,7 +45,7 @@ export async function withForgeOwnerCheck<T>(
 
 // Serial until a captured response needs DB-only retries. Let later items
 // progress at that point, and join all continuations before returning.
-// Resolves true when an item gave way to a busy local lock and can try again.
+// Reports whether an item gave way to a busy local lock and can try again.
 export async function restartBatch(enumerate: () => Promise<void>, signal?: AbortSignal) {
   const failures: Error[] = [];
   const pending: Promise<void>[] = [];
@@ -61,12 +62,13 @@ export async function restartBatch(enumerate: () => Promise<void>, signal?: Abor
     await Promise.all(pending);
   });
   if (failures.length) throw new AggregateError(failures, "Forge restart failed");
-  return group.contended;
+  return { contended: group.contended, taskLocks: group.taskLocks };
 }
 export interface RecoveryGroup {
   pending: Promise<void>[];
   failures: Error[];
   contended: boolean;
+  taskLocks?: TaskLockHint[] | null;
   signal?: AbortSignal;
 }
 const batch = new AsyncLocalStorage<RecoveryGroup>();
@@ -87,11 +89,15 @@ export function recordContention(
   group = batch.getStore(),
 ) {
   if (
-    group &&
-    !group.signal?.aborted &&
-    (busy(error) || error instanceof UnsentDispatchContentionError)
+    !group ||
+    group.signal?.aborted ||
+    !(busy(error) || error instanceof UnsentDispatchContentionError)
   )
-    group.contended = true;
+    return;
+  group.contended = true;
+  const hint = error instanceof Error ? taskLocksByError.get(error) : undefined;
+  if (!hint?.exactTask) group.taskLocks = null;
+  else if (group.taskLocks !== null) (group.taskLocks ??= []).push(hint);
 }
 
 export async function restartItem<T>(run: () => Promise<T>, group = batch.getStore()) {
@@ -159,10 +165,76 @@ export async function checkClaim(tx: Tx) {
   await recovery.getStore()?.current?.(tx);
 }
 
-export function bindClaim(current: NonNullable<Attempt["current"]>) {
+export function bindClaim(current: NonNullable<Attempt["current"]>, live?: Attempt["live"]) {
   const item = recovery.getStore();
-  if (item) item.current = current;
+  if (item) {
+    item.current = current;
+    item.live = live;
+  }
 }
+
+interface TaskLockHint {
+  ids: readonly string[];
+  excludeClosed: boolean;
+  exactTask: boolean;
+}
+
+const taskLocksByError = new WeakMap<object, TaskLockHint>();
+
+export async function withForgeTaskLock<T>(hint: TaskLockHint, lock: () => PromiseLike<T>) {
+  try {
+    return await lock();
+  } catch (error) {
+    if (error instanceof Error && hint.ids.length && busy(error)) taskLocksByError.set(error, hint);
+    throw error;
+  }
+}
+
+/** Advisory only: release task locks before the authoritative transaction takes its prefix. */
+export async function probeForgeTaskLocks(
+  db: AppDb,
+  hints: readonly TaskLockHint[],
+  live?: SQL,
+): Promise<boolean> {
+  const byId = new Map<string, boolean>();
+  for (const hint of hints)
+    for (const id of hint.ids) byId.set(id, (byId.get(id) ?? true) && hint.excludeClosed);
+  if (!byId.size) return false;
+  const ids = [...byId].map(([id, exclude_closed]) => ({ id, exclude_closed }));
+  try {
+    return await withExpectedLockContention(() =>
+      db.transaction(async (tx) => {
+        await boundWait(tx);
+        const { rows } = await tx.execute<{ waiting: boolean }>(sql`
+          WITH requested AS MATERIALIZED (
+            SELECT t.id,
+              EXISTS (SELECT 1 FROM projects p
+                WHERE p.id = t.project_id AND p.canvas_deletion_started_at IS NOT NULL) AS deleting,
+              (r.exclude_closed AND EXISTS (SELECT 1 FROM task_states s
+                WHERE s.task_id = t.id AND s.phase = 'closed')) AS excluded
+            FROM tasks t
+            JOIN jsonb_to_recordset(${JSON.stringify(ids)}::jsonb) AS r(id text, exclude_closed boolean)
+              ON r.id = t.id
+          ), locked AS MATERIALIZED (
+            SELECT t.id FROM tasks t JOIN requested r ON r.id = t.id
+            WHERE NOT r.deleting AND NOT r.excluded
+            FOR NO KEY UPDATE OF t SKIP LOCKED
+          )
+          SELECT (${live ?? sql`true`})
+            AND NOT EXISTS (SELECT 1 FROM requested WHERE deleting)
+            AND EXISTS (SELECT 1 FROM requested r WHERE NOT r.excluded
+              AND NOT EXISTS (SELECT 1 FROM locked l WHERE l.id = r.id)) AS waiting
+        `);
+        return rows[0]?.waiting === true;
+      }),
+    );
+  } catch (error) {
+    if (error instanceof Error && busy(error)) return false;
+    throw error;
+  }
+}
+
+const FULL_SETTLEMENT_INTERVAL_MS = 5_000;
 
 // Never wrap provider I/O or publication. Each attempt starts after rollback
 // and revalidates the live lease. The database clock determines lease expiry.
@@ -172,6 +244,8 @@ export async function settleResponse<T>(db: AppDb, run: (tx: Tx) => Promise<T>) 
   if (!item?.current) return db.transaction(run);
   const retry = startContentionRetry({ budgetMs: Infinity });
   for (;;) {
+    let taskLock: TaskLockHint | undefined;
+    let failedAt: number;
     try {
       return await machineTransaction(db, async (tx) => {
         await item.current?.(tx);
@@ -180,8 +254,23 @@ export async function settleResponse<T>(db: AppDb, run: (tx: Tx) => Promise<T>) 
     } catch (error) {
       throwIfForgeBatchAborted();
       if (!busy(error)) throw error;
+      taskLock = error instanceof Error ? taskLocksByError.get(error) : undefined;
+      failedAt = taskLock ? contentionRetryClock.now() : 0;
       item.yield();
+    }
+    const fullAttemptDue = () =>
+      contentionRetryClock.now() - failedAt >= FULL_SETTLEMENT_INTERVAL_MS;
+    for (;;) {
       await retry.next();
+      throwIfForgeBatchAborted();
+      if (!taskLock || fullAttemptDue()) break;
+      const waiting = await probeForgeTaskLocks(
+        db,
+        [taskLock],
+        item.live?.(FULL_SETTLEMENT_INTERVAL_MS),
+      );
+      throwIfForgeBatchAborted();
+      if (!waiting || fullAttemptDue()) break;
     }
   }
 }
