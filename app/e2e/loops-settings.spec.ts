@@ -772,8 +772,10 @@ test.describe("Loops settings", () => {
       runtime = f.runtime;
       await page.setViewportSize({ width, height: 900 });
       const notice = page.getByTestId("forge-automation-notice");
-      const configure = notice.getByTestId("forge-automation-configure");
-      const change = notice.getByTestId("forge-automation-change");
+      const repositorySettings = notice.getByRole("button", { name: "Repository & Git" });
+      const row = page.getByTestId("forge-automation-row");
+      const configure = row.getByRole("button", { name: "Configure", exact: true });
+      const change = row.getByTestId("forge-automation-change");
       await expect(notice).toHaveCount(0);
       const forge = await f.client.e2e.seedForgeConnection.mutate({
         projectId: f.project.id,
@@ -788,8 +790,8 @@ test.describe("Loops settings", () => {
       });
       await reopenLoops(page, f);
       await expect(notice).toContainText("Forge automation not configured");
-      await expect(configure).toBeEnabled();
-      await expect(configure).toHaveClass(/btn-attention/);
+      await expect(repositorySettings).toBeEnabled();
+      await expect(repositorySettings).toHaveClass(/btn-attention/);
       await expect(page.getByRole("button", { name: "Forge events", exact: true })).toHaveClass(
         /btn-ghost/,
       );
@@ -803,9 +805,14 @@ test.describe("Loops settings", () => {
         await member.page.setViewportSize({ width, height: 900 });
         const memberNotice = member.page.getByTestId("forge-automation-notice");
         await expect(memberNotice).toContainText("Forge automation not configured");
-        await expect(memberNotice.getByTestId("forge-automation-configure")).toHaveCount(0);
         await expect(memberNotice).toContainText(
           "Choose a runtime, workflows and member to activate forge automation.",
+        );
+        await memberNotice.getByRole("button", { name: "Repository & Git" }).click();
+        const memberRow = member.page.getByTestId("forge-automation-row");
+        await expect(memberRow).toContainText("Ask an organization admin to manage automation.");
+        await expect(memberRow.getByRole("button", { name: "Configure", exact: true })).toHaveCount(
+          0,
         );
       } finally {
         await member.context.close();
@@ -829,6 +836,8 @@ test.describe("Loops settings", () => {
         results: { ProviderOp: { probe } },
       });
       await reopenLoops(page, f);
+      await repositorySettings.click();
+      await expect(configure).toBeEnabled();
       await configure.click();
       const form = page.getByTestId("forge-automation-form");
       await expect(page.getByText("Connect forge automation", { exact: true })).toBeVisible();
@@ -873,7 +882,6 @@ test.describe("Loops settings", () => {
           exact: true,
         }),
       ).toBeVisible();
-      const row = page.getByTestId("forge-automation-row");
       for (const name of ["Reconnect", "Change", "Edit loops"])
         await expect(row.getByRole("button", { name, exact: true })).toHaveClass(/btn-ghost/);
       if (width < 640) {
@@ -888,7 +896,7 @@ test.describe("Loops settings", () => {
           )
           .toBe(true);
       }
-      await row.getByTestId("forge-automation-change").click();
+      await change.click();
       await expect(form.getByRole("combobox", { name: "Runtime", exact: true })).toContainText(
         "Incoming runtime",
       );
@@ -971,6 +979,7 @@ test.describe("Loops settings", () => {
         roleIds: [],
       });
       if (!replacement) throw new Error("Missing replacement workflow");
+      await repositorySettings.click();
       await change.click();
       await expect(
         form.getByRole("combobox", { name: "Code workflow", exact: true }),
