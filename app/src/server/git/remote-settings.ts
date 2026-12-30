@@ -48,7 +48,7 @@ function namesRepository(remote: Remote, repoUrl: string) {
   return key !== null && key === urlKey({ repoUrl, gitProvider: remote.gitProvider });
 }
 
-/** Conversion stores the row ID as the origin of an HTTP URL. Work checks need the real one. */
+/** Conversion stores the row ID as the origin of a URL it cannot parse. Work checks need the real one. */
 function withTransportOrigin(remote: Remote): Remote {
   if (remote.forgeRepoId) return remote;
   try {

@@ -493,6 +493,17 @@ function recoveryUrl(row: RemoteRow) {
   }
 }
 
+/** The saved branch in a form the provider can check, or a refusal that names the way out. */
+function recoveryBranch(row: RemoteRow) {
+  const branch = normalizeBranchName(row.defaultBranch);
+  if (branch.ok && branch.value) return branch.value;
+  throw new TRPCError({
+    code: "PRECONDITION_FAILED",
+    message:
+      "The saved default branch name cannot be used. Remove this repository, then add it again.",
+  });
+}
+
 /** Replace a quarantined row with a new attachment of the repository its URL proves to be. */
 async function verifyQuarantined(
   pending: PendingOwner,
@@ -511,23 +522,20 @@ async function verifyQuarantined(
     await lockRemoteActor(tx, accountId, userId);
     return (await locked(tx)).row;
   });
-  const prepared = await prepare(db, userId, { accountId, projectId, repoUrl: recoveryUrl(saved) });
+  const repoUrl = recoveryUrl(saved);
+  const branch = recoveryBranch(saved);
+  const prepared = await prepare(db, userId, { accountId, projectId, repoUrl });
+  if (!prepared.handle) stale();
   // Settle the branch before the write, so no task can pin a temporary default.
+  // Only the provider's own "no such branch" selects its default instead.
   let { defaultBranch } = prepared.preview;
   let missingBranch: string | null = null;
-  if (prepared.handle && saved.defaultBranch !== defaultBranch) {
-    const branch = normalizeBranchName(saved.defaultBranch);
-    try {
-      if (
-        branch.ok &&
-        branch.value &&
-        (await checkSetupBranch(db, prepared.handle, { userId }, branch.value))
-      )
-        defaultBranch = branch.value;
-      else missingBranch = saved.defaultBranch;
-    } catch (error) {
-      setupError(error as Error);
-    }
+  if (branch !== defaultBranch) {
+    const exists = await checkSetupBranch(db, prepared.handle, { userId }, branch).catch(
+      setupError,
+    );
+    if (exists) defaultBranch = branch;
+    else missingBranch = branch;
   }
   const attached = await db.transaction(async (tx) => {
     const proof = await confirm(tx, prepared, async () => {

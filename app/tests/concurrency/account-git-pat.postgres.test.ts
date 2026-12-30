@@ -8679,6 +8679,22 @@ describePostgres("account Git PAT authority races", () => {
       expect(await verify()).toMatchObject({ defaultBranch: "main", missingBranch: "develop" });
     });
 
+    it("refuses a saved branch name that cannot be checked, and never calls it deleted", async () => {
+      await create();
+      await branchRuntime();
+      await quarantine();
+      const checks = answerBranch({ exists: false });
+      for (const branch of ["feature/" + "a".repeat(250), "feature..x"]) {
+        await writer.query("update project_git_remotes set default_branch=$1", [branch]);
+        await unchanged(verify, {
+          code: "PRECONDITION_FAILED",
+          message: /branch name cannot be used\. Remove this repository/,
+        });
+      }
+      expect(checks).toEqual([]);
+      expect(await old()).toMatchObject({ state: "quarantined", defaultBranch: "feature..x" });
+    });
+
     it("offers no temporary branch while the check is out, and goes stale on a settings change", async () => {
       await create();
       await branchRuntime();
