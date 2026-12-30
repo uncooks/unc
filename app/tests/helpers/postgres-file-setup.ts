@@ -6,8 +6,8 @@ afterAll(async () => {
   await closeAllPostgresFilePools(expect.getState().testPath);
 });
 
-// The first `onTestFinished` callback of a case runs last, after every
-// `afterEach` and every callback of the spec, so those can still use the sessions.
+// Registered before any spec hook, so it runs after every `afterEach` and every
+// `onTestFinished` callback of the spec, which can all still use the sessions.
 beforeEach(({ onTestFinished, task }) => {
   onTestFinished(postgresCaseGuard().begin(task.name));
 });

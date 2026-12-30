@@ -1427,6 +1427,7 @@ interface Backend {
 }
 const BACKEND = "SELECT pid, backend_start::text AS started FROM pg_stat_activity";
 const OWN_BACKEND = `${BACKEND} WHERE pid = pg_backend_pid()`;
+const LEFTOVER_ADMIN = `case-leftover-admin-${String(process.pid)}`;
 
 describePostgres("case-owned resources", () => {
   let env: PostgresTestEnv;
@@ -1466,6 +1467,12 @@ describePostgres("case-owned resources", () => {
       leftover = await createPostgresTestEnv({
         label: "case_leftover",
         schema: { kind: "ddl", sql: "" },
+        // A custom template brings its own administration backend.
+        templateBuild: {
+          name: "unused_template",
+          applicationName: LEFTOVER_ADMIN,
+          bootstrap: () => Promise.resolve(),
+        },
       });
       caseBackends.push(
         ...(await own.query<Backend>(OWN_BACKEND)),
@@ -1488,6 +1495,9 @@ describePostgres("case-owned resources", () => {
             [caseBackends.map(({ pid }) => String(pid)), caseBackends.map((b) => b.started)],
           ),
         )
+        .toEqual([]);
+      await expect
+        .poll(() => shared.query(`${BACKEND} WHERE application_name = $1`, [LEFTOVER_ADMIN]))
         .toEqual([]);
       expect(await shared.query<Backend>(OWN_BACKEND)).toEqual(sharedBackend);
       await leftover?.destroy();

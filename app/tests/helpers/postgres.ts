@@ -1181,12 +1181,13 @@ async function createPostgresTestEnvImpl(
   const adminKey = `${owner}\0${requireUrl()}`;
   const baseUrl = requireUrl();
   const custom = opts.templateBuild !== undefined;
-  let administration = custom ? undefined : fileAdmins.get(adminKey);
-  if (!administration) {
-    administration = newAdmin(baseUrl, custom, owner, opts.templateBuild?.applicationName);
-    if (!custom) fileAdmins.set(adminKey, administration);
-  }
-  const adminOwner = administration;
+  const fileAdmin = fileAdmins.get(adminKey) ?? newAdmin(baseUrl, false, owner);
+  fileAdmins.set(adminKey, fileAdmin);
+  // A custom template is built on its own backend, which ends with the creation;
+  // the file's administration drops the environment later.
+  const creator = custom
+    ? newAdmin(baseUrl, true, owner, opts.templateBuild?.applicationName)
+    : fileAdmin;
 
   const isApp = opts.schema.kind === "app";
   const scratchName = scratchDatabaseName(opts.label);
@@ -1195,7 +1196,7 @@ async function createPostgresTestEnvImpl(
   const state = { created: false };
 
   try {
-    await adminOwner.run(async (admin) => {
+    await creator.run(async (admin) => {
       if (isApp) {
         const template = await ensureTemplateDatabase(
           admin,
@@ -1203,7 +1204,7 @@ async function createPostgresTestEnvImpl(
           opts.templateBuild ?? ordinaryTemplateBuild,
         );
         await createFromTemplate(admin, scratchName, template, () => {
-          adminOwner.retry();
+          creator.retry();
         });
       } else {
         await admin.query(`CREATE SCHEMA ${quoteIdent(scratchName)}`);
@@ -1220,19 +1221,17 @@ async function createPostgresTestEnvImpl(
       }
     });
   } catch (err) {
-    try {
-      if (state.created)
-        await adminOwner.run(async (admin) => {
-          await admin.query(
-            isApp
-              ? `DROP DATABASE IF EXISTS ${quoteIdent(scratchName)} WITH (FORCE)`
-              : `DROP SCHEMA IF EXISTS ${quoteIdent(scratchName)} CASCADE`,
-          );
-        });
-    } finally {
-      if (custom) await adminOwner.close();
-    }
+    if (state.created)
+      await fileAdmin.run(async (admin) => {
+        await admin.query(
+          isApp
+            ? `DROP DATABASE IF EXISTS ${quoteIdent(scratchName)} WITH (FORCE)`
+            : `DROP SCHEMA IF EXISTS ${quoteIdent(scratchName)} CASCADE`,
+        );
+      });
     throw err;
+  } finally {
+    if (custom) await creator.close();
   }
 
   const searchPath = isApp ? null : scratchName;
@@ -1574,20 +1573,14 @@ async function createPostgresTestEnvImpl(
             );
         },
         async () => {
-          try {
-            await adminOwner.run(async (admin) => {
-              if (isApp) {
-                await capturePostgresServerStats(admin, scratchName);
-                await admin.query(
-                  `DROP DATABASE IF EXISTS ${quoteIdent(scratchName)} WITH (FORCE)`,
-                );
-              } else {
-                await admin.query(`DROP SCHEMA IF EXISTS ${quoteIdent(scratchName)} CASCADE`);
-              }
-            });
-          } finally {
-            if (custom) await adminOwner.close();
-          }
+          await fileAdmin.run(async (admin) => {
+            if (isApp) {
+              await capturePostgresServerStats(admin, scratchName);
+              await admin.query(`DROP DATABASE IF EXISTS ${quoteIdent(scratchName)} WITH (FORCE)`);
+            } else {
+              await admin.query(`DROP SCHEMA IF EXISTS ${quoteIdent(scratchName)} CASCADE`);
+            }
+          });
         },
       ]);
     },
