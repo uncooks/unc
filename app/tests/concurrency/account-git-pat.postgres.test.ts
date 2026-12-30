@@ -14751,6 +14751,27 @@ describePostgres("account Git PAT authority races", () => {
     }
   });
 
+  it.each(["accounts", "projects"] as const)(
+    "refuses a rule refresh as busy while another writer holds its %s row",
+    async (table) => {
+      const f = await ruleRefresh("pat");
+      await holder.query("begin");
+      try {
+        await holder.query(`select id from ${table} where id=$1 for update`, [
+          table === "accounts" ? accountId : PROJECT,
+        ]);
+        await expect(f.refresh()).rejects.toMatchObject({
+          code: "CONFLICT",
+          message: "busy, try again",
+        });
+      } finally {
+        await holder.query("rollback");
+      }
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
+      expect(await f.rules()).toEqual({ main: true, "release/v2": true });
+    },
+  );
+
   it.each(["direct", "relay"] as const)(
     "a rule refresh skips a branch whose %s send finds the account busy and reads the next",
     async (channel) => {

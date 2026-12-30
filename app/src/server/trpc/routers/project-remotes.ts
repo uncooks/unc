@@ -13,6 +13,7 @@ import { normalizeBranchName } from "@/lib/git-ref";
 import { sealedSecretInputSchema, type SealedSecretInput } from "@/lib/sealed-secret";
 import { projectSlugFieldSchema } from "@/lib/slug-regex";
 import type { AppDb } from "@/server/db/client";
+import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
 import { projectGitRemotes, PROJECT_DESCRIPTION_MAX } from "@/server/db/schema";
 import {
   publishProjectChanged,
@@ -180,6 +181,8 @@ function setupError(error: Error): never {
   )
     throw new TRPCError({ code: "PRECONDITION_FAILED", message: "repository_runtime_required" });
   if (error instanceof CoverageChangedError) stale();
+  // Contention says nothing about access: the base procedure answers it as busy.
+  if (error instanceof LockContentionBusyError) throw error;
   if (error instanceof TRPCError) {
     if (error.code === "PRECONDITION_FAILED")
       throw new TRPCError({ code: "BAD_REQUEST", message: error.message });

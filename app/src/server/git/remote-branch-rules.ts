@@ -4,6 +4,7 @@ import { GITHUB_APP_ADMINISTRATION_READ_REQUIRED } from "@/lib/connection-label"
 import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
 import type { AppDb } from "@/server/db/client";
 import { withLockSite } from "@/server/db/error";
+import { withDbRetry } from "@/server/db/retry";
 import { projectBranchRules, type GitProvider } from "@/server/db/schema";
 import { dbNow } from "@/server/db/sql-clock";
 import { assertRuntimeIoOutsideTransaction } from "@/server/db/transaction-scope";
@@ -505,13 +506,16 @@ export interface SettingsRefreshResult {
   stopped: "access" | "changed" | "member" | null;
 }
 
-/** Admit a member's refresh of the remote's default branch and its other recorded bases. */
+/**
+ * Admit a member's refresh of the remote's default branch and its other
+ * recorded bases. Setup held by another writer refuses as busy; nothing is saved.
+ */
 export async function admitSettingsRefresh(
   db: AppDb,
   ref: RemoteRef,
   userId: string,
 ): Promise<SettingsRefresh> {
-  return db.transaction(async (tx) => {
+  const admit = async (tx: Tx): Promise<SettingsRefresh> => {
     const member = await lockRemoteActor(tx, ref.accountId, userId);
     const { version } = await lockRemoteSettings(tx, ref);
     await lockBranchTarget(tx, ref, version);
@@ -534,6 +538,9 @@ export async function admitSettingsRefresh(
       branches: [...new Set([defaultBranch, ...known.map(({ branch }) => branch)])],
       actor: { userId, branchEdit: { memberId: member.id, version, appGeneration } },
     };
+  };
+  return withDbRetry(() => withLimitedLockWaits(db).transaction(admit), {
+    extraRetryableCodes: new Set(["55P03"]),
   });
 }
 
