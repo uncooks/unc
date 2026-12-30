@@ -11,6 +11,9 @@ import {
 
 // Isolated worker fixtures can exercise the exact predicates before rollout.
 export async function installRepairIndexes(session: PostgresSession) {
+  // Report the fixture's inserts before ANALYZE. Reported later, they make
+  // autovacuum analyze these tables again between two measurements.
+  await session.query("select pg_stat_force_next_flush()");
   await session.query(`
     CREATE INDEX IF NOT EXISTS task_input_mailbox_repair_idx ON task_input_mailbox (sequence,id)
       WHERE presentation->'obligation' IS NOT NULL AND drained_at IS NULL AND due_at IS NULL AND retry_gave_up_at IS NULL;

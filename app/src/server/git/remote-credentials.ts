@@ -382,10 +382,24 @@ export function pinnedProvider(
   return provider(db, anchor, undefined, { kind: "publication", call });
 }
 
+/** A member's settings request, fenced at token issue, dispatch and save. */
+export type RemoteSettingsActor = SetupActor & {
+  branchEdit: NonNullable<SetupActor["branchEdit"]>;
+};
+
+/** Rule reads of a Settings refresh. Losing `actor`'s authority stops them unsent. */
+export function createSettingsRuleProvider(
+  db: AppDb,
+  anchor: RemoteAnchor,
+  actor: RemoteSettingsActor,
+): Pick<RuntimeGitProvider, "branchRules" | "branchPolicyEvidence"> {
+  return provider(db, anchor, undefined, { kind: "setup", actor });
+}
+
 export async function observeDefaultBranch(
   db: AppDb,
   anchor: RemoteAnchor,
-  actor: SetupActor & { branchEdit: NonNullable<SetupActor["branchEdit"]> },
+  actor: RemoteSettingsActor,
   branch: string,
 ) {
   let used: ResolvedGitCredential | undefined;

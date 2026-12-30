@@ -1,12 +1,15 @@
+import { TRPCError } from "@trpc/server";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { GITHUB_APP_ADMINISTRATION_READ_REQUIRED } from "@/lib/connection-label";
-import { normalizeBranchName } from "@/lib/git-ref";
+import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
 import type { AppDb } from "@/server/db/client";
 import { withLockSite } from "@/server/db/error";
+import { withDbRetry } from "@/server/db/retry";
 import { projectBranchRules, type GitProvider } from "@/server/db/schema";
 import { dbNow } from "@/server/db/sql-clock";
 import { assertRuntimeIoOutsideTransaction } from "@/server/db/transaction-scope";
 import { CoverageChangedError } from "./coverage-changed-error";
+import { readGithubAppCredentialGeneration } from "./github-app/config";
 import {
   GithubAppAdministrationReadRequiredError,
   GitProviderError,
@@ -21,32 +24,25 @@ import {
   type RemoteRef,
 } from "./remote-connection";
 import type { RuntimeGitProvider } from "./provider";
-import { createRemoteProvider, type SelectedBranchProvider } from "./remote-credentials";
-import type { RemoteHookTarget } from "./remote-hook-contracts";
+import {
+  createRemoteProvider,
+  createSettingsRuleProvider,
+  SETUP_PROOF_TTL_MS,
+  type RemoteSettingsActor,
+  type SelectedBranchProvider,
+} from "./remote-credentials";
+import { lockBranchTarget, lockRemoteSettings } from "./remote-settings-lock";
 import { isRuntimeAbsentError, RuntimeRequiredError } from "./runtime-required";
+import { lockRemoteActor, lockRemoteSetupDispatch } from "./setup-actor";
 import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import { GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY } from "@/server/runtime/protocol";
-import { limitLockWaits } from "@/server/runtime/authority-gate";
+import { limitLockWaits, withLimitedLockWaits } from "@/server/runtime/authority-gate";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
-import { withUnsentDispatchContention } from "@/server/task-state/effects/lock-contention";
+import {
+  isLockContention,
+  withUnsentDispatchContention,
+} from "@/server/task-state/effects/lock-contention";
 import type { Tx } from "@/server/task-state/tx";
-
-interface RemoteBranchTarget extends Pick<RemoteHookTarget, "forgeRepoId"> {
-  defaultBranch: string;
-  anchor: RemoteAnchor;
-}
-
-function branchName(raw: string): string {
-  const branch = normalizeBranchName(raw);
-  if (!branch.ok || !branch.value) throw new GitProviderError("Invalid branch name.");
-  return branch.value;
-}
-
-async function branchTarget(db: AppDb, ref: RemoteRef): Promise<RemoteBranchTarget> {
-  const scope = await remoteBranchRuleSelection(db, ref);
-  if (!scope.anchor) throw new CoverageChangedError();
-  return { ...scope, anchor: scope.anchor };
-}
 
 /**
  * Hold the signing rules of `branches` until this transaction ends, and return
@@ -137,7 +133,6 @@ export function classifyRuleReadFailure(error: Error): { readError: RuleReadErro
 async function observeSigningRule(
   provider: Pick<RuntimeGitProvider, "branchRules">,
   branch: string,
-  scoped = true,
 ): Promise<{
   required: boolean | null;
   readError: RuleReadError;
@@ -147,7 +142,7 @@ async function observeSigningRule(
   try {
     const { requiresSignedCommits: required, credentialRejected } =
       await provider.branchRules(branch);
-    if (scoped && credentialRejected) {
+    if (credentialRejected) {
       const refusal = new GitProviderError(
         "GitHub rejected the signing policy credential.",
         401,
@@ -185,6 +180,17 @@ async function observeBranchPolicyEvidence(
   }
 }
 
+/** An ordinary rule read, else the evidence, which also decides an unprotected GitHub branch. */
+async function observeSigningPolicy(
+  provider: Pick<RuntimeGitProvider, "branchRules" | "branchPolicyEvidence">,
+  branch: string,
+) {
+  const ordinary = await observeSigningRule(provider, branch);
+  if (ordinary.required !== null) return { ...ordinary, runtimeAbsent: false };
+  const { policy, runtimeAbsent } = await observeBranchPolicyEvidence(provider, branch);
+  return { required: policy, readError: ordinary.readError, runtimeAbsent };
+}
+
 interface SettlementOptions {
   branchIndependent?: true;
   /**
@@ -192,6 +198,22 @@ interface SettlementOptions {
    * as unsent, so its owner retries.
    */
   firstStart?: true;
+  /** A Settings refresh: its member, settings version and issuer must still hold. */
+  actor?: RemoteSettingsActor;
+  /** An inconclusive read still stores why, while its reservation is current. */
+  recordReadError?: true;
+}
+
+/** Lock what a rule transaction depends on, before it reserves or settles. */
+async function lockSettlement(tx: Tx, anchor: RemoteAnchor, options?: SettlementOptions) {
+  const { accountId, projectId } = settlementTarget(anchor);
+  const actor = options?.actor;
+  if (options?.firstStart) await limitLockWaits(tx);
+  await lockProjectCoverage(tx, accountId, [projectId], {
+    sessionGate: actor ? () => lockRemoteSetupDispatch(tx, anchor, actor) : undefined,
+  });
+  if (actor) await lockBranchTarget(tx, anchor, actor.branchEdit.version, true);
+  await finishRemoteFence(tx, anchor, undefined, "read", options);
 }
 
 /** The rule transactions contain no provider call, so contention in one never follows its send. */
@@ -212,11 +234,9 @@ async function reserveSigningObservation(
   branch: string,
   options?: SettlementOptions,
 ) {
-  const { accountId, projectId, remoteId } = settlementTarget(anchor);
+  const { projectId, remoteId } = settlementTarget(anchor);
   const reserve = async (tx: Tx) => {
-    if (options?.firstStart) await limitLockWaits(tx);
-    await lockProjectCoverage(tx, accountId, [projectId]);
-    await finishRemoteFence(tx, anchor, undefined, "read", options);
+    await lockSettlement(tx, anchor, options);
     const {
       rows: [row],
     } = await tx.execute<{
@@ -238,59 +258,12 @@ async function reserveSigningObservation(
   return reservation;
 }
 
-async function settleSigningObservation(
-  db: AppDb,
-  anchor: RemoteAnchor,
-  branch: string,
-  read: () => ReturnType<typeof observeSigningRule>,
-  options?: SettlementOptions,
-) {
-  assertRuntimeIoOutsideTransaction("ProviderOp");
-  const { accountId, projectId, remoteId, forgeRepoId } = settlementTarget(anchor);
-  const reservation = await reserveSigningObservation(db, anchor, branch, options);
-
-  // Provider I/O is outside the reservation and settlement transactions.
-  const { required, readError } = await read();
-  const effective = required ?? reservation.requiresSignedCommits;
-
-  return db.transaction(async (tx) => {
-    await lockProjectCoverage(tx, accountId, [projectId]);
-    await finishRemoteFence(tx, anchor, undefined, "read", options);
-    const [applied] = await tx
-      .update(projectBranchRules)
-      .set({ requiresSignedCommits: effective, readError })
-      .where(
-        and(
-          eq(projectBranchRules.projectId, projectId),
-          eq(projectBranchRules.remoteId, remoteId),
-          eq(projectBranchRules.branch, branch),
-          sql`${projectBranchRules.checkedAt} = ${reservation.checkedAt}::timestamptz`,
-        ),
-      )
-      .returning({
-        required: projectBranchRules.requiresSignedCommits,
-        checkedAt: sql<string>`to_char(${projectBranchRules.checkedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
-      });
-    // Only the owner of the current reservation can commit its response.
-    if (!applied) throw new CoverageChangedError();
-    await assertAccessRevisions(tx, [anchor]);
-    return {
-      accountId,
-      projectId,
-      remoteId,
-      forgeRepoId,
-      branch,
-      checkedAt: applied.checkedAt,
-      requiresSignedCommits: applied.required,
-    };
-  });
-}
-
 /**
  * The guarded settlement for online callers: creating a missing base branch,
- * Git sync and goal base amendment, and a publication's reread of a recorded
- * rule. `observed` is this caller's own observation (`null` when it
- * read nothing definitive); `stored` is the durable rule after it. A definitive
+ * Git sync and goal base amendment, a publication's reread of a recorded
+ * rule, and a Settings refresh. `observed` is this caller's own observation (`null` when it
+ * read nothing definitive); `stored` is the durable rule after it, and
+ * `committed` says whether this caller's observation is what it holds. A definitive
  * observation is stored only while this caller's reservation is current;
  * `null` stores nothing. A reservation superseded with the fence intact
  * re-reserves and reads again, at most `SIGNING_SETTLEMENT_ATTEMPTS` times:
@@ -305,9 +278,14 @@ async function settleOnlineSigningObservation(
   branch: string,
   read: () => ReturnType<typeof observeSigningRule>,
   options?: SettlementOptions,
-): Promise<{ observed: boolean | null; stored: boolean | null; contended: boolean }> {
+): Promise<{
+  observed: boolean | null;
+  stored: boolean | null;
+  committed: boolean;
+  contended: boolean;
+}> {
   assertRuntimeIoOutsideTransaction("ProviderOp");
-  const { accountId, projectId, remoteId } = settlementTarget(anchor);
+  const { projectId, remoteId } = settlementTarget(anchor);
   const current = and(
     eq(projectBranchRules.projectId, projectId),
     eq(projectBranchRules.remoteId, remoteId),
@@ -319,15 +297,16 @@ async function settleOnlineSigningObservation(
     const { required, readError, refusal } = await read();
     const settled = await reportRuleContention(options, () =>
       db.transaction(async (tx) => {
-        if (options?.firstStart) await limitLockWaits(tx);
-        await lockProjectCoverage(tx, accountId, [projectId]);
-        await finishRemoteFence(tx, anchor, undefined, "read", options);
+        await lockSettlement(tx, anchor, options);
         const [applied] =
-          required === null
+          required === null && !options?.recordReadError
             ? []
             : await tx
                 .update(projectBranchRules)
-                .set({ requiresSignedCommits: required, readError })
+                .set({
+                  readError,
+                  ...(required === null ? {} : { requiresSignedCommits: required }),
+                })
                 .where(
                   and(
                     current,
@@ -350,9 +329,14 @@ async function settleOnlineSigningObservation(
     // Preserve a mixed reply's veto before refusing access, outside the transaction.
     if (refusal) throw refusal;
     if (settled.applied || required)
-      return { observed: required, stored: settled.stored, contended: false };
+      return {
+        observed: required,
+        stored: settled.stored,
+        committed: required !== null && settled.applied === true,
+        contended: false,
+      };
     if (attempt >= SIGNING_SETTLEMENT_ATTEMPTS)
-      return { observed: null, stored: settled.stored, contended: true };
+      return { observed: null, stored: settled.stored, committed: false, contended: true };
   }
 }
 
@@ -374,11 +358,9 @@ export async function settleSelectedMissingBranchPolicy(
     anchor,
     branch,
     async () => {
-      const ordinary = await observeSigningRule(provider, branch);
-      if (ordinary.required !== null) return ordinary;
-      const read = await observeBranchPolicyEvidence(provider, branch);
+      const read = await observeSigningPolicy(provider, branch);
       evidence.runtimeAbsent = read.runtimeAbsent;
-      return { required: read.policy, readError: ordinary.readError };
+      return read;
     },
     { branchIndependent: true, firstStart: true },
   );
@@ -508,26 +490,136 @@ async function rereadSigningRule(
   return read.runtimeAbsent ? null : false;
 }
 
-function refresh(db: AppDb, ref: RemoteRef, { anchor }: RemoteBranchTarget, branch: string) {
-  return settleSigningObservation(db, anchor, branch, async () => {
-    const provider = await createRemoteProvider(db, ref, anchor);
-    return observeSigningRule(provider, branch, false);
+/** What a Settings refresh was admitted with. Every branch must still find it unchanged. */
+interface SettingsRefresh {
+  anchor: RemoteAnchor;
+  branches: string[];
+  actor: Omit<RemoteSettingsActor, "branchEdit"> & {
+    branchEdit: Omit<RemoteSettingsActor["branchEdit"], "deadline">;
+  };
+}
+
+export interface SettingsRefreshResult {
+  /** Branches whose saved rule could not be read again and was kept. */
+  unread: string[];
+  /** Why the refresh ended before its last branch; branches settled earlier stay saved. */
+  stopped: "access" | "changed" | "member" | null;
+}
+
+/**
+ * Admit a member's refresh of the remote's default branch and its other
+ * recorded bases. Setup held by another writer refuses as busy; nothing is saved.
+ */
+export async function admitSettingsRefresh(
+  db: AppDb,
+  ref: RemoteRef,
+  userId: string,
+): Promise<SettingsRefresh> {
+  const admit = async (tx: Tx): Promise<SettingsRefresh> => {
+    const member = await lockRemoteActor(tx, ref.accountId, userId);
+    const { version } = await lockRemoteSettings(tx, ref);
+    await lockBranchTarget(tx, ref, version);
+    const { anchor, defaultBranch } = await remoteBranchRuleSelection(tx, ref);
+    if (!anchor) throw new CoverageChangedError();
+    const known = await tx
+      .select({ branch: projectBranchRules.branch })
+      .from(projectBranchRules)
+      .where(
+        and(
+          eq(projectBranchRules.projectId, ref.projectId),
+          eq(projectBranchRules.remoteId, ref.remoteId),
+        ),
+      )
+      .orderBy(projectBranchRules.branch);
+    const appGeneration =
+      anchor.kind === "github_app" ? await readGithubAppCredentialGeneration(tx) : null;
+    return {
+      anchor,
+      branches: [...new Set([defaultBranch, ...known.map(({ branch }) => branch)])],
+      actor: { userId, branchEdit: { memberId: member.id, version, appGeneration } },
+    };
+  };
+  return withDbRetry(() => withLimitedLockWaits(db).transaction(admit), {
+    extraRetryableCodes: new Set(["55P03"]),
   });
 }
 
-/** Recheck the remote's default and previously observed bases, never another remote's bases. */
-export async function refreshRemoteSettingsBranchRules(db: AppDb, ref: RemoteRef): Promise<void> {
+/** The admitted actor for one branch: only its deadline is new. */
+async function branchActor(db: AppDb, { actor }: SettingsRefresh): Promise<RemoteSettingsActor> {
+  const {
+    rows: [clock],
+  } = await db.execute<{ nowMs: number }>(
+    sql`select (extract(epoch from clock_timestamp()) * 1000)::float8 "nowMs"`,
+  );
+  if (!clock) throw new Error("Database clock is unavailable");
+  const deadline = clock.nowMs + SETUP_PROOF_TTL_MS;
+  return { ...actor, branchEdit: { ...actor.branchEdit, deadline } };
+}
+
+/**
+ * Why a branch failed, read again from the admitted authority. The error of a
+ * relayed or sanitized refusal does not say which part of it was lost.
+ */
+async function refreshStopReason(
+  db: AppDb,
+  { anchor, actor }: SettingsRefresh,
+  error: Error,
+): Promise<NonNullable<SettingsRefreshResult["stopped"]>> {
+  try {
+    await db.transaction(async (tx) => {
+      await lockRemoteSetupDispatch(tx, anchor, {
+        ...actor,
+        branchEdit: { ...actor.branchEdit, deadline: 0 },
+      });
+      await lockBranchTarget(tx, anchor, actor.branchEdit.version, true);
+    });
+  } catch (lost) {
+    if (lost instanceof TRPCError && lost.code === "FORBIDDEN") return "member";
+    if (
+      lost instanceof TRPCError ||
+      lost instanceof CoverageChangedError ||
+      lost instanceof AccountDeletionStartedError
+    )
+      return "changed";
+    if (!isLockContention(lost as Error)) throw lost;
+  }
+  if (error instanceof CoverageChangedError) return "changed";
+  if (error instanceof GitProviderError) return "access";
+  // Wrapped, so no typed refusal claims that nothing was saved.
+  throw new Error("Branch rule refresh failed", { cause: error });
+}
+
+/**
+ * Read an admitted remote's rules again, one branch at a time. A branch that
+ * could not be read, was superseded or is locked keeps its rule and does not
+ * stop the others. Losing access, membership or the admitted setup does.
+ */
+export async function refreshSettingsBranchRules(
+  root: AppDb,
+  admitted: SettingsRefresh,
+): Promise<SettingsRefreshResult> {
   assertRuntimeIoOutsideTransaction("ProviderOp");
-  const scope = await branchTarget(db, ref);
-  const known = await db
-    .select({ branch: projectBranchRules.branch })
-    .from(projectBranchRules)
-    .where(
-      and(
-        eq(projectBranchRules.projectId, ref.projectId),
-        eq(projectBranchRules.remoteId, ref.remoteId),
-      ),
-    );
-  const branches = new Set([scope.defaultBranch, ...known.map(({ branch }) => branch)]);
-  for (const branch of branches) await refresh(db, ref, scope, branchName(branch));
+  // The provider passes this bound on to the send, also on another replica.
+  const db = withLimitedLockWaits(root);
+  const { anchor, branches } = admitted;
+  const unread: string[] = [];
+  for (const branch of branches) {
+    try {
+      const actor = await branchActor(db, admitted);
+      const provider = createSettingsRuleProvider(db, anchor, actor);
+      const { committed } = await settleOnlineSigningObservation(
+        db,
+        anchor,
+        branch,
+        () => observeSigningPolicy(provider, branch),
+        { actor, recordReadError: true },
+      );
+      if (!committed) unread.push(branch);
+    } catch (error) {
+      if (!isLockContention(error as Error))
+        return { unread, stopped: await refreshStopReason(db, admitted, error as Error) };
+      unread.push(branch);
+    }
+  }
+  return { unread, stopped: null };
 }

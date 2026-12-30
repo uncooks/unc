@@ -83,6 +83,7 @@ import {
   SCOPED_GITLAB_CI,
   PINNED_GITLAB_CI,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+  GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY,
 } from "@/server/runtime/protocol";
 import {
   forgeCiHeadStates as heads,
@@ -159,7 +160,7 @@ import {
   sendGitPushSshPermission,
   startCoordinatorPush,
 } from "@/server/engine/git-push-requests";
-import { observeDefaultSigningRule } from "../helpers/remote-branch-rules";
+import { observeSelectedSigningRule } from "../helpers/remote-branch-rules";
 import { effectiveGitRepoUrl, repositoryCoordinates } from "@/server/git/repo-url";
 import { readPatCoverage } from "../helpers/pat-coverage";
 import {
@@ -191,8 +192,15 @@ import {
 import { handleRuntimeSignal } from "@/server/runtime/signals";
 import { lockExternalCauseMutation } from "@/server/external-failure/mutation-fence";
 import { actionCredentials, taskActionsContext } from "../helpers/action-envelope";
-import { withSpentContentionBudget, useFakeContentionClock } from "../helpers/contention-clock";
-import { installAttemptCounter, isTaskRowLock } from "../helpers/postgres-lock-probes";
+import {
+  withSpentContentionBudget,
+  useFakeContentionClock,
+  gateContentionBackoffs,
+  FORGE_MEASURED_BACKOFFS,
+  expectForgeProbeBudget,
+} from "../helpers/contention-clock";
+import { createSqlStatementCounter } from "../helpers/sql-budget";
+import { installAttemptCounter, isTaskRowLock, nowaitProbe } from "../helpers/postgres-lock-probes";
 import { awaitGateBeforeSettle, makeGate } from "../helpers/db-gate";
 import {
   assertSessionConnectionFree,
@@ -1091,11 +1099,12 @@ describePostgres("SSH final permission against repository replacement and signed
   }
 
   function publishRule(f: SshFixture) {
-    return observeDefaultSigningRule(writer.db, {
-      accountId: f.accountId,
-      projectId: f.projectId,
-      remoteId: f.remote.id,
-    });
+    const { accountId, projectId } = f;
+    return observeSelectedSigningRule(
+      writer.db,
+      { accountId, projectId, remoteId: f.remote.id },
+      "main",
+    );
   }
 
   async function readRule(f: SshFixture) {
@@ -4693,6 +4702,7 @@ describePostgres("account Git PAT authority races", () => {
     "pinned %s dispatches with its task held, then retries locked settlement",
     async (lane) => {
       const f = await pinnedFixture();
+      f.hooks.mergeable = true;
       const id = lane === "ci" ? f.id : await armFixtureRequest(f);
       await writer.query("update forge_ci_head_states set due_at=to_timestamp(1) where id=$1", [
         f.id,
@@ -4705,11 +4715,10 @@ describePostgres("account Git PAT authority races", () => {
       const [item] = await job.claim(reader.db, { limit: 1 });
       if (!item) throw Error("missing item");
       expect(item).toMatchObject({ id });
-      const retry = makeGate();
-      using pause = vi.spyOn(contentionRetryClock, "sleep").mockImplementation(async () => {
-        retry.arrive();
-        await retry.released;
-      });
+      const steps = FORGE_MEASURED_BACKOFFS;
+      using backoffs = gateContentionBackoffs(steps + 1);
+      const counter = createSqlStatementCounter();
+      const trace = instrumentPostgresPool(reader.db.$client, { observe: counter.observe });
       const expected = lane === "ci" ? "readCommitChecks" : "getPullRequest";
       const hold = async () => {
         await holder.query("begin");
@@ -4725,22 +4734,333 @@ describePostgres("account Git PAT authority races", () => {
         if (lane === "delivery") await hold();
         const pending = executeMachine(job, item);
         try {
-          await awaitGateBeforeSettle(retry, pending, "settlement contention");
+          await backoffs.wait(1, pending);
+          counter.reset();
+          for (let step = 1; step <= steps; step++) {
+            backoffs.release(step);
+            await backoffs.wait(step + 1, pending);
+          }
+          expectForgeProbeBudget(counter, steps);
           expect(f.sends).toEqual([expected]);
           expect(await f.pr()).not.toHaveProperty(lane === "ci" ? "ci_build" : "merge_conflict");
+          counter.reset();
         } finally {
           await holder.query("rollback");
-          retry.release();
+          backoffs.releaseAll();
           await Promise.allSettled([pending]);
         }
         expect(await pending).toEqual({ next: null });
       } finally {
+        trace.restore();
         await holder.query("rollback");
       }
-      expect(pause).toHaveBeenCalled();
+      expect(backoffs.sleep).toHaveBeenCalledTimes(steps + 1);
       if (lane === "ci") expect(ci).toHaveBeenCalledOnce();
       expect(f.sends).toEqual([expected]);
+      if (lane === "ci") {
+        expect(await f.read()).toMatchObject({
+          generation: 1,
+          inventoryStatus: "passed",
+          claimToken: null,
+        });
+        expect(await f.pr()).toMatchObject({ ci_build: "success" });
+      } else {
+        expect(
+          counter.queries.filter((q) =>
+            /^update "integration_inbox" set "access_target" = jsonb_set/i.test(q.sql),
+          ),
+        ).toHaveLength(1);
+        expect(
+          await writer.query(
+            "select i.access_target#>>'{frozen,status}' as verdict, d.claim_token from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id where d.id=$1",
+            [id],
+          ),
+        ).toEqual([{ verdict: "mergeable", claim_token: null }]);
+        expect(await f.pr()).toMatchObject({ merge_conflict: "false" });
+      }
       expect(await job.claim(reader.db, { limit: 1 })).toEqual([]);
+    },
+  );
+
+  async function captureScheduledSettlement(
+    f: Fixture,
+    lane: "ci" | "delivery",
+    hold: () => Promise<void>,
+    dispatchFixture = f,
+  ) {
+    const id = lane === "ci" ? f.id : await armFixtureRequest(f);
+    await writer.query("update forge_ci_head_states set due_at=to_timestamp(1) where id=$1", [
+      f.id,
+    ]);
+    const api = createForgeMachineJobs(reader.db, machine());
+    const job = must(
+      api.jobs.find((j) => j.name === `forge-pinned-${lane}`),
+      lane,
+    );
+    const [item] = await job.claim(reader.db, { limit: 1 });
+    expect(item).toMatchObject({ id });
+    dispatchFixture.hooks.after = async () => {
+      dispatchFixture.hooks.after = undefined;
+      await holder.query("begin");
+      await hold();
+    };
+    return {
+      id,
+      run: (signal?: AbortSignal) =>
+        signal ? job.run(must(item, lane), signal) : executeMachine(job, must(item, lane)),
+    };
+  }
+
+  it.each([
+    { lane: "ci", loss: "replacement" },
+    { lane: "ci", loss: "expiry" },
+    { lane: "delivery", loss: "replacement" },
+    { lane: "delivery", loss: "expiry" },
+  ] as const)(
+    "pinned $lane stops at the full guard after lease $loss with its task held",
+    async ({ lane, loss }) => {
+      const f = await pinnedFixture();
+      const { id, run } = await captureScheduledSettlement(f, lane, () => lockFixtureTask(f));
+      const table = lane === "ci" ? "forge_ci_head_states" : "integration_inbox_deliveries";
+      const snapshot = () =>
+        writer.query(
+          lane === "ci"
+            ? "select * from forge_ci_head_states where id=$1"
+            : "select to_jsonb(d) delivery, i.access_target from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id where d.id=$1",
+          [id],
+        );
+      const counter = createSqlStatementCounter();
+      const trace = instrumentPostgresPool(reader.db.$client, { observe: counter.observe });
+      using backoffs = gateContentionBackoffs(2);
+      const pending = run();
+      try {
+        await backoffs.wait(1, pending);
+        const held = await snapshot();
+        await writer.query(
+          `update ${table} set ${
+            loss === "expiry" ? "claim_until=to_timestamp(1)" : "claim_token='successor'"
+          } where id=$1`,
+          [id],
+        );
+        const invalid = await snapshot();
+        expect(invalid).not.toEqual(held);
+        counter.reset();
+        backoffs.release(1);
+        expect(await backoffs.finishBefore(2, pending)).toEqual({ next: null });
+        expect(counter.queries.map((q) => q.sql).join("\n")).toMatch(
+          new RegExp(`select "[^"]+" from "${table}" where [^\n]*"claim_token"`, "i"),
+        );
+        expect(counter.counts().rollbacks).toBeGreaterThanOrEqual(1);
+        expect(counter.queries.some((q) => isTaskRowLock(q.sql) && /nowait/i.test(q.sql))).toBe(
+          false,
+        );
+        expect(await snapshot()).toEqual(invalid);
+        expect(await f.pr()).not.toHaveProperty(lane === "ci" ? "ci_build" : "merge_conflict");
+        expect(f.sends).toEqual([lane === "ci" ? "readCommitChecks" : "getPullRequest"]);
+      } finally {
+        await holder.query("rollback");
+        backoffs.releaseAll();
+        await Promise.allSettled([pending]);
+        trace.restore();
+      }
+    },
+  );
+
+  it.each([
+    "cadence",
+    "task table",
+    "non-task row",
+    "free task with shared project",
+    "abort",
+  ] as const)("pinned CI settlement retries safely under %s", async (scenario) => {
+    const f = await pinnedFixture();
+    const { run } = await captureScheduledSettlement(f, "ci", async () => {
+      if (scenario === "non-task row") {
+        await holder.query("select id from artifacts where id=$1 for update", [f.artifactId]);
+      } else await lockFixtureTask(f);
+    });
+    const counter = createSqlStatementCounter();
+    using backoffs = gateContentionBackoffs(4);
+    const controller = new AbortController();
+    let abortOnProbe = false;
+    const trace = instrumentPostgresPool(reader.db.$client, {
+      observe(event) {
+        counter.observe(event);
+        if (abortOnProbe && event.type === "query-end" && event.query?.kind === "commit")
+          controller.abort(new Error("cancelled after probe"));
+      },
+    });
+    const pending = run(scenario === "abort" ? controller.signal : undefined);
+    try {
+      await backoffs.wait(1, pending);
+      if (scenario === "free task with shared project") {
+        await holder.query("rollback");
+        await holder.query("begin");
+        await holder.query("select id from projects where id=$1 for share", [f.projectId]);
+      }
+      if (scenario === "task table")
+        await holder.query("lock table tasks in access exclusive mode");
+      if (scenario === "cadence") backoffs.advance(4_000);
+      counter.reset();
+      abortOnProbe = scenario === "abort";
+      backoffs.release(1);
+      if (scenario === "abort") {
+        expect(await backoffs.finishBefore(2, pending)).toEqual({ next: null });
+        expect(controller.signal.aborted).toBe(true);
+        expectForgeProbeBudget(counter, 1);
+        expect(await f.read()).toMatchObject({ generation: 0, inventoryStatus: null });
+      } else if (scenario === "free task with shared project") {
+        expect(await backoffs.finishBefore(2, pending)).toEqual({ next: null });
+        expect(counter.queries[2]?.sql).toMatch(/skip locked/i);
+      } else {
+        await backoffs.wait(2, pending);
+        if (scenario === "cadence") {
+          expectForgeProbeBudget(counter, 1);
+          counter.reset();
+          backoffs.advance(1_000);
+          backoffs.release(2);
+          await backoffs.wait(3, pending);
+          expect(counter.counts()).toMatchObject({ rollbacks: 1 });
+          expect(counter.queries.some((q) => isTaskRowLock(q.sql) && /nowait/i.test(q.sql))).toBe(
+            true,
+          );
+          counter.reset();
+          backoffs.release(3);
+          await backoffs.wait(4, pending);
+          expectForgeProbeBudget(counter, 1);
+        } else if (scenario === "task table") {
+          expect(counter.queries[2]?.sql).toMatch(/skip locked/i);
+          expect(counter.counts().rollbacks).toBeGreaterThanOrEqual(2);
+        } else {
+          expect(counter.counts()).toMatchObject({ commits: 0, rollbacks: 1 });
+          expect(counter.queries.at(-2)?.sql).toMatch(/from "artifacts".*for update nowait/i);
+        }
+        expect(await f.read()).toMatchObject({ generation: 0, inventoryStatus: null });
+      }
+      expect(f.sends).toEqual(["readCommitChecks"]);
+    } finally {
+      await holder.query("rollback");
+      backoffs.releaseAll();
+      await Promise.allSettled([pending]);
+      trace.restore();
+    }
+    if (scenario !== "abort") {
+      expect(await pending).toEqual({ next: null });
+      expect(await f.read()).toMatchObject({
+        generation: 1,
+        inventoryStatus: "passed",
+        claimToken: null,
+      });
+      expect(f.sends).toEqual(["readCommitChecks"]);
+    }
+  });
+
+  it.each(["deleting project", "near expiry"] as const)(
+    "pinned CI rechecks a held peer on the next backoff (%s)",
+    async (scenario) => {
+      const f = await pinnedFixture();
+      const auxiliary = await pinnedFixture("github", {
+        skipDemand: true,
+        otherToken: true,
+        mr: 8,
+      });
+      if (scenario === "deleting project") {
+        expect(await auxiliary.demand()).toBe(true);
+        expect((await f.read()).projectIds).toEqual(
+          expect.arrayContaining([f.projectId, auxiliary.projectId]),
+        );
+      } else {
+        // The artifact projects the verdict, but the aggregate has demand only
+        // from the original project.
+        expect((await f.read()).projectIds).toEqual([f.projectId]);
+      }
+      const { run } = await captureScheduledSettlement(
+        f,
+        "ci",
+        async () => {
+          if (scenario === "deleting project") await lockFixtureTask(f);
+          await lockFixtureTask(auxiliary);
+        },
+        auxiliary,
+      );
+      const counter = createSqlStatementCounter();
+      const trace = instrumentPostgresPool(reader.db.$client, {
+        observe: counter.observe,
+        captureParameters: (statement) => isTaskRowLock(statement),
+      });
+      trace.start();
+      using backoffs = gateContentionBackoffs(3);
+      const pending = run();
+      try {
+        await backoffs.wait(1, pending);
+        if (scenario === "near expiry") {
+          const refusal = trace.queries.findLast(
+            (q) => isTaskRowLock(q.sql) && /skip locked/i.test(q.sql),
+          );
+          expect(refusal?.parameters).toContain(auxiliary.taskId);
+          expect(refusal?.parameters).toContain(f.taskId);
+        }
+        // Witness that both locked-task paths actually gate before changing anything.
+        counter.reset();
+        backoffs.release(1);
+        await backoffs.wait(2, pending);
+        expectForgeProbeBudget(counter, 1);
+        if (scenario === "deleting project") {
+          await writer.query(
+            "update projects set canvas_deletion_started_at=clock_timestamp() where id=$1",
+            [auxiliary.projectId],
+          );
+        } else {
+          // Freeze only the worker's lease clock during this retry; a slow host
+          // cannot turn the 4-second margin into actual lease expiry.
+          await writer.query("create schema retry_clock");
+          await writer.query("create table retry_clock.sample as select clock_timestamp() as at");
+          await writer.query(`
+            create function retry_clock.clock_timestamp() returns timestamptz language sql
+            as $$ select at from retry_clock.sample $$
+          `);
+          await writer.query(`
+            create function retry_clock.now() returns timestamptz language sql
+            as $$ select at from retry_clock.sample $$
+          `);
+          await writer.query(
+            "update forge_ci_head_states set claim_until=(select at+interval '4 seconds' from retry_clock.sample) where id=$1",
+            [f.id],
+          );
+          await reader.query("set search_path to retry_clock, public, pg_catalog");
+          await writer.query(
+            "update artifacts set ref_data=jsonb_set(ref_data,'{headSha}',to_jsonb($2::text)) where id=$1",
+            [auxiliary.artifactId, later],
+          );
+        }
+        counter.reset();
+        backoffs.release(2);
+        expect(await backoffs.finishBefore(3, pending)).toEqual({ next: null });
+        if (scenario === "deleting project") {
+          expect(
+            counter.queries.some((q) => /from "?projects"?[^]*for share nowait/i.test(q.sql)),
+          ).toBe(true);
+          expect(await f.read()).toMatchObject({ generation: 0, inventoryStatus: null });
+        } else {
+          expect(await f.read()).toMatchObject({
+            generation: 1,
+            inventoryStatus: "passed",
+            claimToken: null,
+          });
+          expect(await f.pr()).toMatchObject({ ci_build: "success" });
+          expect(
+            await nowaitProbe(writer, "select id from tasks where id=$1 for no key update nowait", [
+              auxiliary.taskId,
+            ]),
+          ).toBe("locked");
+        }
+        expect(auxiliary.sends).toEqual(["readCommitChecks"]);
+      } finally {
+        await holder.query("rollback");
+        backoffs.releaseAll();
+        await Promise.allSettled([pending]);
+        trace.restore();
+      }
     },
   );
 
@@ -15057,6 +15377,9 @@ describePostgres("account Git PAT authority races", () => {
     await connectTestRuntime(writer.db, runtimeId, {
       session: registerStubRuntimeSocket(runtimeId, [
         "repository-bound-branches-v1",
+        "repository-bound-reads-v1",
+        "branch-rule-credentials-v1",
+        GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY,
         "settings-branch-proof-v1",
       ]),
     });
@@ -15069,6 +15392,143 @@ describePostgres("account Git PAT authority races", () => {
     vi.mocked(sendRuntimeCommand).mockClear();
     return { ref, target, read, save, switchDefault };
   }
+
+  /** A Settings refresh of the default `main` and of `release/v2`, both saved as signed. */
+  async function ruleRefresh(source: "pat" | "app") {
+    const { ref } = await branchEdit(source);
+    await writer.db.insert(projectBranchRules).values(
+      ["main", "release/v2"].map((branch) => ({
+        projectId: PROJECT,
+        remoteId: ref.remoteId,
+        repoUrl: REPO,
+        gitProvider: "github" as const,
+        branch,
+        requiresSignedCommits: true,
+        checkedAt: new Date("2026-01-01T00:00:00Z"),
+      })),
+    );
+    return {
+      refresh: () => remoteApi().refreshBranchRules(ref),
+      rules: async () =>
+        Object.fromEntries(
+          (
+            await writer.db
+              .select()
+              .from(projectBranchRules)
+              .where(eq(projectBranchRules.remoteId, ref.remoteId))
+          ).map((row) => [row.branch, row.requiresSignedCommits]),
+        ),
+    };
+  }
+
+  it.each([
+    ["member", "the first token request", 1],
+    ["member", "the evidence token request", 2],
+    ["issuer", "the next branch's token request", 3],
+  ] as const)("stops a rule refresh on %s loss before %s", async (loss, _boundary, lostAt) => {
+    try {
+      const f = await ruleRefresh("app");
+      await withMintServer(
+        // Tokens without Administration read leave each read undecided and unsent.
+        () => 200,
+        async (posts) => {
+          await expect(f.refresh()).resolves.toEqual({
+            unread: lostAt === 3 ? ["main"] : [],
+            stopped: loss === "member" ? "member" : "changed",
+          });
+          expect(posts()).toBe(lostAt - 1);
+          expect(sendRuntimeCommand).not.toHaveBeenCalled();
+          expect(await f.rules()).toEqual({ main: true, "release/v2": true });
+        },
+        async (attempt) => {
+          if (attempt !== lostAt) return;
+          if (loss === "member") await revokeReader();
+          else
+            await writer.db.delete(instanceSettings).where(eq(instanceSettings.key, "github_app"));
+        },
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(["accounts", "projects"] as const)(
+    "refuses a rule refresh as busy while another writer holds its %s row",
+    async (table) => {
+      const f = await ruleRefresh("pat");
+      await holder.query("begin");
+      try {
+        await holder.query(`select id from ${table} where id=$1 for update`, [
+          table === "accounts" ? accountId : PROJECT,
+        ]);
+        await expect(f.refresh()).rejects.toMatchObject({
+          code: "CONFLICT",
+          message: "busy, try again",
+        });
+      } finally {
+        await holder.query("rollback");
+      }
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
+      expect(await f.rules()).toEqual({ main: true, "release/v2": true });
+    },
+  );
+
+  it.each(["direct", "relay"] as const)(
+    "a rule refresh skips a branch whose %s send finds the account busy and reads the next",
+    async (channel) => {
+      const f = await ruleRefresh("pat");
+      // The reservation shares the account; only the send needs it exclusively.
+      const sent = interceptRemoteSend(channel, async () => {
+        await holder.query("begin");
+        await holder.query("select id from accounts where id=$1 for share", [accountId]);
+      });
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+        await holder.query("rollback");
+        return {
+          ...(await acceptRuntimeCommand(...args)),
+          result: { ok: true, value: { requiresSignedCommits: false } },
+        };
+      });
+      try {
+        await expect(f.refresh()).resolves.toEqual({ unread: ["main"], stopped: null });
+      } finally {
+        await holder.query("rollback");
+      }
+      expect(sent).not.toHaveBeenCalled();
+      expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command)).toMatchObject([
+        { op: { type: "branch_rules", branch: "main" } },
+        { op: { type: "branch_rules", branch: "release/v2" } },
+      ]);
+      expect(await f.rules()).toEqual({ main: true, "release/v2": false });
+    },
+  );
+
+  it.each(["member", "project"] as const)(
+    "keeps the cleared default and says why a relayed rule read was refused: %s",
+    async (loss) => {
+      const f = await ruleRefresh("pat");
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => ({
+        ...(await acceptRuntimeCommand(...args)),
+        result: { ok: true, value: { requiresSignedCommits: false } },
+      }));
+      const lose = vi.fn(async () => {
+        if (loss === "member") await revokeReader();
+        else
+          await writer.db
+            .update(projects)
+            .set({ canvasDeletionStartedAt: new Date() })
+            .where(eq(projects.id, PROJECT));
+      });
+      const sent = interceptRemoteSend("relay", lose);
+      await expect(f.refresh()).resolves.toEqual({
+        unread: [],
+        stopped: loss === "member" ? "member" : "changed",
+      });
+      expect(lose).toHaveBeenCalledOnce();
+      expect(sent).not.toHaveBeenCalled();
+      expect(await f.rules()).toEqual({ main: false, "release/v2": true });
+    },
+  );
 
   it("prevents a stale settings token POST after admission: issuer", async () => {
     const signal = vi.spyOn(userSignals, "publishProjectChanged");

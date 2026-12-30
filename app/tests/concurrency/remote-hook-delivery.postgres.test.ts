@@ -72,7 +72,7 @@ import { GithubAppApiError } from "@/server/git/github-app/client";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { handleGithubAppWebhook } from "@/server/git/github-app/app-webhook";
 import { createRemoteGithubAppInstallationReceiver } from "@/server/git/github-app/remote-webhook-fanout";
-import { createGitPat } from "@/server/git/pat-lifecycle";
+import { createGitPat, replaceGitPat } from "@/server/git/pat-lifecycle";
 import { lockRemoteSettings, removalBlockers } from "@/server/git/remote-settings";
 import { setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { lockRemoteCoverage, requireRemoteSelection } from "@/server/git/remote-connection";
@@ -180,7 +180,14 @@ import {
   remoteHookDelivery,
 } from "@/server/git/remote-hook-delivery";
 import { createRemoteProvider } from "@/server/git/remote-credentials";
-import { SHARED_POLICY_ATTEMPTS, useFakeContentionClock } from "../helpers/contention-clock";
+import {
+  SHARED_POLICY_ATTEMPTS,
+  useFakeContentionClock,
+  gateContentionBackoffs,
+  FORGE_MEASURED_BACKOFFS,
+  expectForgeProbeBudget,
+} from "../helpers/contention-clock";
+import { createSqlStatementCounter } from "../helpers/sql-budget";
 import { digest, legacyOriginId } from "@/server/git/legacy-authority";
 import { remoteLifecycle } from "@/server/git/remote-lifecycle";
 import type {
@@ -209,7 +216,7 @@ import {
   FAKE_GITHUB_APP_CREDENTIALS,
   stubFakeGithubAppEnv,
 } from "../helpers/fake-github-app";
-import { heldDelivery, installTriggerGate } from "../helpers/postgres-lock-probes";
+import { heldDelivery, installTriggerGate, nowaitProbe } from "../helpers/postgres-lock-probes";
 import { confirmTestAgentDataRemoval, createTestRuntime } from "../helpers/runtime-fixtures";
 import {
   testSignalContext,
@@ -4373,6 +4380,80 @@ describePostgres("remote webhook transport", () => {
         expect(await jobs.claim("tags")).toEqual([]);
       },
     );
+    it.each(["replacement", "expiry"] as const)(
+      "held tag settlement runs the full guard after JSON lease %s",
+      async (loss) => {
+        const { b, taskId } = await preparePinnedPrOwner("comment.created", headSha);
+        const s = scheduler();
+        consumer = s.machine.consumer;
+        expect((await signedDirect(b, "tag-backoff", githubTag(), "push")).status).toBe(200);
+        const [item] = await s.claim("tags");
+        const id = must(item, "tag proof").id;
+        const locker = await env.session("tag settlement");
+        const commands = await import("@/server/runtime/commands");
+        const send = commands.sendRuntimeCommand;
+        const tagReads = () => operations.filter((o) => o.op.type === "resolveTagCommit");
+        const dispatch = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(
+          async (...args) => {
+            const result = await send(...args);
+            if (
+              args[1].type === "ProviderOp" &&
+              args[1].op.type === "resolveTagCommit" &&
+              tagReads().length === 2
+            ) {
+              await locker.query("begin");
+              await locker.query("select id from tasks where id=$1 for no key update", [taskId]);
+            }
+            return result;
+          },
+        );
+        using backoffs = gateContentionBackoffs(3);
+        const counter = createSqlStatementCounter();
+        const trace = instrumentPostgresPool(second.db.$client, { observe: counter.observe });
+        const pending = executeMachine(s.job("tags"), must(item, "tag proof"));
+        try {
+          await backoffs.wait(1, pending);
+          counter.reset();
+          backoffs.release(1);
+          await backoffs.wait(2, pending);
+          expectForgeProbeBudget(counter, 1);
+          const invalid = await first.query(
+            "update integration_inbox set access_target=jsonb_set(access_target,$2::text[],$3::jsonb) where id=$1 returning access_target",
+            [
+              id,
+              ["frozen", "claim", loss === "expiry" ? "until" : "token"],
+              loss === "expiry" ? "1" : JSON.stringify("successor"),
+            ],
+          );
+          expect(invalid).toHaveLength(1);
+          counter.reset();
+          backoffs.release(2);
+          expect(await backoffs.finishBefore(3, pending)).toEqual({ next: null });
+          expect(
+            counter.queries.some((q) =>
+              /select "id" from "integration_inbox" where .*frozen,claim,token/i.test(q.sql),
+            ),
+          ).toBe(true);
+          expect(counter.counts().rollbacks).toBeGreaterThanOrEqual(1);
+          expect(
+            await first.query("select access_target from integration_inbox where id=$1", [id]),
+          ).toEqual(invalid);
+          expect(
+            await first.query(
+              "select id from integration_inbox where connection_key='forge-confirmed-tag:v1'",
+            ),
+          ).toEqual([]);
+          expect(tagReads()).toHaveLength(2);
+        } finally {
+          dispatch.mockRestore();
+          await locker.query("rollback");
+          backoffs.releaseAll();
+          await Promise.allSettled([pending]);
+          trace.restore();
+        }
+      },
+    );
+
     it("held tag restart yields after claim at physical dispatch without starting a retry episode", async () => {
       const { b, taskId } = await gitlabReleaseOwner();
       const { createForgeMachine } = await import("@/server/integrations/forge/machine");
@@ -5254,6 +5335,164 @@ describePostgres("remote webhook transport", () => {
         "select i.task_id,i.payload->>'sha' sha,d.xmin::text from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id where i.connection_key='forge_machine:request:v1' order by 1,2",
       ),
     });
+
+    async function stagedFactsForBackoff(twoRecipients = false, basePush = false) {
+      const { add } = await signedReviewOwners();
+      const owner = await add(1);
+      const recipient = twoRecipients ? await add(2, baseBranch, true) : undefined;
+      consumer = createForgeRemoteIngress({
+        stageVerified: (_, d) => Promise.resolve(d.binding),
+      });
+      const { githubWebhookPayload } = await import("../helpers/fake-forge-webhooks");
+      const payload: JsonObject = basePush
+        ? {
+            repository: itemRepo,
+            sender: actor,
+            ref: "refs/heads/" + baseBranch,
+            after: "c".repeat(40),
+            before: "1".repeat(40),
+          }
+        : {
+            ...githubWebhookPayload("check_run", { headSha }),
+            repository: itemRepo,
+            sender: actor,
+          };
+      expect(
+        (await signedNative("facts-backoff", payload, 42, basePush ? "push" : "check_run")).status,
+      ).toBe(200);
+      const { job, claim } = scheduler();
+      const [item] = await claim("facts");
+      return {
+        owner,
+        recipient,
+        add,
+        run: () => executeMachine(job("facts"), must(item, "facts candidate")),
+      };
+    }
+
+    it("machine facts gates repeated retries for its held recipient", async () => {
+      const { owner, run } = await stagedFactsForBackoff();
+      const steps = FORGE_MEASURED_BACKOFFS;
+      using backoffs = gateContentionBackoffs(steps + 1);
+      const counter = createSqlStatementCounter();
+      const trace = instrumentPostgresPool(second.db.$client, { observe: counter.observe });
+      await first.query("begin");
+      let pending: ReturnType<typeof run> | undefined;
+      try {
+        await first.query("select id from tasks where id=$1 for no key update", [owner]);
+        pending = run();
+        await backoffs.wait(1, pending);
+        counter.reset();
+        for (let step = 1; step <= steps; step++) {
+          backoffs.release(step);
+          await backoffs.wait(step + 1, pending);
+        }
+        expectForgeProbeBudget(counter, steps);
+        expect(await machineFacts()).toMatchObject([{ done: null }]);
+        expect(await machineWork()).toEqual({ heads: [], requests: [] });
+      } finally {
+        await first.query("rollback");
+        backoffs.releaseAll();
+        await Promise.allSettled([pending]);
+        trace.restore();
+      }
+      expect(await pending).toEqual({ next: null });
+      expect(backoffs.sleep).toHaveBeenCalledTimes(steps + 1);
+      expect(await machineFacts()).toMatchObject([{ done: "handed_off" }]);
+      const armed = await machineWork();
+      expect(armed).toMatchObject({
+        heads: [{ head_sha: headSha, demand_revision: 2 }],
+        requests: [{ task_id: owner, sha: headSha }],
+      });
+      await recoverMachineFacts(first.db);
+      expect(await machineWork()).toEqual(armed);
+    });
+
+    it.each(["closed recipient", "moved projection peer", "probe crosses deadline"] as const)(
+      "machine facts rechecks a %s in the same lane invocation",
+      async (scenario) => {
+        const { owner, recipient, add, run } = await stagedFactsForBackoff(
+          scenario === "closed recipient",
+          scenario === "moved projection peer",
+        );
+        const held = scenario === "moved projection peer" ? await add(2, baseBranch, true) : owner;
+        const live = recipient ?? owner;
+        // The base-push fact has no head-wide CI probe of its own. Only
+        // the projection of the frozen recipient's head needs the new peer.
+        if (scenario === "moved projection peer")
+          expect(await machineFacts()).toMatchObject([{ recipients: [{ taskId: owner }] }]);
+        const observer = await env.session("facts state");
+        const counter = createSqlStatementCounter();
+        using backoffs = gateContentionBackoffs(2);
+        let probeFinished = false;
+        const trace = instrumentPostgresPool(second.db.$client, {
+          observe(event) {
+            counter.observe(event);
+            if (
+              scenario === "probe crosses deadline" &&
+              event.type === "query-end" &&
+              event.query?.kind === "commit" &&
+              counter.queries.some((q) => /skip locked/i.test(q.sql))
+            ) {
+              probeFinished = true;
+              backoffs.advance(2_000);
+            }
+          },
+        });
+        await first.query("begin");
+        let pending: ReturnType<typeof run> | undefined;
+        try {
+          await first.query("select id from tasks where id=$1 for no key update", [held]);
+          pending = run();
+          await backoffs.wait(1, pending);
+          counter.reset();
+          if (scenario === "closed recipient") {
+            await observer.query(
+              "update task_states set phase='closed',outcome='abandoned',closure_cause='user',finished_at=date_trunc('milliseconds',clock_timestamp()) where task_id=$1",
+              [held],
+            );
+          } else if (scenario === "moved projection peer") {
+            await observer.query(
+              "update artifacts set ref_data=jsonb_set(ref_data,'{headSha}',to_jsonb($2::text)) where task_id=$1",
+              [held, "d".repeat(40)],
+            );
+          } else {
+            // A successful probe with no remaining blocker would let a full rerun
+            // start if the lane checked the deadline only before the probe.
+            await first.query("rollback");
+          }
+          backoffs.release(1);
+          expect(await backoffs.finishBefore(2, pending)).toEqual({ next: null });
+          expect(backoffs.sleep).toHaveBeenCalledOnce();
+          if (scenario === "probe crosses deadline") {
+            expect(probeFinished).toBe(true);
+            expectForgeProbeBudget(counter, 1);
+            expect(await machineFacts()).toMatchObject([{ done: null }]);
+            expect(await machineWork()).toEqual({ heads: [], requests: [] });
+          } else {
+            expect(
+              await nowaitProbe(
+                observer,
+                "select id from tasks where id=$1 for no key update nowait",
+                [held],
+              ),
+            ).toBe("locked");
+            expect(await machineFacts()).toMatchObject([{ done: "handed_off" }]);
+            expect(await machineWork()).toMatchObject({
+              heads: [{ head_sha: headSha, demand_revision: 2 }],
+              requests: [{ task_id: live, sha: headSha }],
+            });
+          }
+          if (scenario === "moved projection peer")
+            expect(counter.queries[0]?.sql).toMatch(/^select .*from "integration_inbox"/i);
+        } finally {
+          await first.query("rollback");
+          backoffs.releaseAll();
+          await Promise.allSettled([pending]);
+          trace.restore();
+        }
+      },
+    );
 
     it.each(["direct", "installation"])(
       "machine signed %s delivery commits its recipients under a busy owner and arms it once",
@@ -10182,6 +10421,233 @@ describePostgres("remote webhook transport", () => {
         }
       },
     );
+
+    async function stagedGitlab() {
+      const row = await remote("a", "ra", "shared", "gitlab");
+      await installPat(row);
+      await activate(row);
+      consumer = createForgeRemoteIngress({ stageVerified });
+      return row;
+    }
+    /** Holds the account's integrations from just after a delivery is claimed until `free`. */
+    function useBusyAfterClaim(inspect: () => Promise<void>) {
+      const { sleep, restore } = useFakeContentionClock();
+      /** Backoffs already spent when each transaction starts. The first one claims. */
+      const starts: number[] = [];
+      const db = new Proxy<typeof first.db>(first.db, {
+        get(target, key, receiver) {
+          if (key !== "transaction")
+            return Reflect.get(target, key, receiver) as AppDb[keyof AppDb];
+          return async <T>(body: (tx: Tx) => Promise<T>) => {
+            if (starts.length === 1) {
+              await inspect();
+              await second.query("begin");
+              await second.query(
+                "select id from account_integrations where account_id=$1 for update",
+                [accountId],
+              );
+            }
+            starts.push(sleep.mock.calls.length);
+            return target.transaction(body);
+          };
+        },
+      });
+      const free = () => second.query("rollback");
+      return {
+        db,
+        sleep,
+        startsAfterClaim: () => starts.slice(1),
+        free,
+        async end() {
+          restore();
+          await free();
+        },
+      };
+    }
+    const signedGitlabKey = (id: string) => "gitlab-local:" + digest([generation, id]);
+    const jobHook = (row: Remote, db?: typeof first.db) =>
+      signedDirect(
+        row,
+        "job",
+        {
+          object_kind: "build",
+          project_id: 100,
+          project: { id: 100, web_url: row.target.repoUrl },
+          pipeline_id: 99,
+          build_id: 31,
+          build_status: "failed",
+          ref: headBranch,
+          sha: headSha,
+        },
+        "Job Hook",
+        db,
+      );
+    const stagedFacts = () =>
+      first.query<{ id: string; state: string }>(
+        "select id,access_target#>>'{frozen,machine,state}' state from integration_inbox",
+      );
+
+    it("admits a claimed GitLab job once when a busy integration frees within the budget", async () => {
+      const row = await stagedGitlab();
+      let reserved: Awaited<ReturnType<typeof stagedFacts>> = [];
+      let claimed: Awaited<ReturnType<typeof receipt>> | undefined;
+      const busy = useBusyAfterClaim(async () => {
+        reserved = await stagedFacts();
+        claimed = await receipt(signedGitlabKey("job"));
+      });
+      busy.sleep.mockImplementationOnce(async () => {
+        await busy.free();
+      });
+      try {
+        const response = await jobHook(row, busy.db);
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({ status: "admitted" });
+        expect(busy.startsAfterClaim()).toEqual([0, 1]);
+      } finally {
+        await busy.end();
+      }
+      expect(claimed?.status).toBe("claimed");
+      expect(reserved).toMatchObject([{ state: "reserved" }]);
+      const facts = reserved.map(({ id }) => ({ id, state: "admitted" }));
+      expect(await stagedFacts()).toEqual(facts);
+      const done = await receipt(signedGitlabKey("job"));
+      expect(done).toMatchObject({
+        id: claimed?.id,
+        status: "done",
+        lastError: null,
+        retryAttempts: 0,
+      });
+      expect(await (await jobHook(row)).json()).toEqual({ status: "duplicate" });
+      expect(await stagedFacts()).toEqual(facts);
+      expect(await receipt(signedGitlabKey("job"))).toEqual(done);
+      expect(await first.db.$count(webhookDeliveries)).toBe(1);
+    });
+
+    it("recovers a claimed GitLab job at lease expiry when the integration stays busy", async () => {
+      const row = await stagedGitlab();
+      let token: string | null = null;
+      const busy = useBusyAfterClaim(async () => {
+        token = (await receipt(signedGitlabKey("job"))).claimToken;
+      });
+      try {
+        expect((await jobHook(row, busy.db)).status).toBe(500);
+        // Every admission attempt, then the one transaction that tries to record the failure.
+        expect(busy.startsAfterClaim()).toEqual(
+          Array.from({ length: SHARED_POLICY_ATTEMPTS + 1 }, (_, slept) => slept),
+        );
+      } finally {
+        await busy.end();
+      }
+      const claimed = await receipt(signedGitlabKey("job"));
+      expect(token).not.toBeNull();
+      expect(claimed).toMatchObject({ status: "claimed", claimToken: token, nextAttemptAt: null });
+      const [fact] = await stagedFacts();
+      expect(fact?.state).toBe("reserved");
+      const recoverAt = (at?: Date) =>
+        recoverRemoteHookDeliveries(first.db, consumer, at && { now: at });
+      const idle = { retried: 0, failed: 0 };
+      expect(await recoverAt()).toEqual(idle);
+      const expiry = must(claimed.leaseUntil, "claim lease");
+      expect(await recoverAt(expiry)).toEqual({ retried: 1, failed: 0 });
+      expect(await receipt(signedGitlabKey("job"))).toMatchObject({
+        id: claimed.id,
+        status: "done",
+        lastError: null,
+      });
+      expect(await stagedFacts()).toEqual([{ id: fact?.id, state: "admitted" }]);
+      expect(await recoverAt(expiry)).toEqual(idle);
+    });
+
+    it.each(["hook", "credential"])(
+      "rejects a claimed GitLab note whose %s changed while the integration was busy",
+      async (changed) => {
+        const row = await stagedGitlab();
+        const key = signedGitlabKey("91");
+        let claimed: Awaited<ReturnType<typeof receipt>> | undefined;
+        const busy = useBusyAfterClaim(async () => {
+          claimed = await receipt(key);
+        });
+        busy.sleep.mockImplementationOnce(async () => {
+          await busy.free();
+          if (changed === "hook")
+            await second.db
+              .update(projectGitRemotes)
+              .set({ webhookInstalledGeneration: randomUUID() })
+              .where(eq(projectGitRemotes.id, row.target.remoteId));
+          else {
+            const [stored] = await second.db.select().from(accountIntegrations);
+            const pat = must(stored, "PAT");
+            await replaceGitPat(second.db, {
+              accountId,
+              actorUserId: userId,
+              integrationId: pat.id,
+              lifecycleRevision: pat.lifecycleRevision,
+              accessRevision: pat.accessRevision,
+              token: await sealTestSecret(
+                second.db,
+                accountId,
+                "replacement-pat",
+                gitTokenBinding(row.target.origin),
+              ),
+            });
+          }
+        });
+        try {
+          const response = await signedDirect(
+            row,
+            "91",
+            {
+              object_kind: "note",
+              project: { id: 100, web_url: row.target.repoUrl },
+              user: { id: actor.id, username: actor.login },
+              issue: { iid: 10, title: "Issue" },
+              object_attributes: {
+                action: "create",
+                noteable_type: "Issue",
+                author_id: actor.id,
+                id: 91,
+                note: "@unc implement note",
+                created_at: revisionTime,
+              },
+            },
+            "Note Hook",
+            busy.db,
+          );
+          expect(response.status).toBe(404);
+          expect(await response.json()).toEqual({ status: "rejected" });
+          expect(busy.startsAfterClaim()).toEqual([0, 1]);
+        } finally {
+          await busy.end();
+        }
+        const bound = must(claimed, "claimed receipt");
+        expect(bound.status).toBe("claimed");
+        expect(readEnvelope(bound).forgeRouting?.occurrences).toMatchObject([
+          { routing: { createProjectId: "a" } },
+        ]);
+        expect(await receipt(key)).toMatchObject({
+          id: bound.id,
+          status: "done",
+          lastError: "rejected",
+        });
+        expect(await deliveries()).toEqual([]);
+      },
+    );
+
+    it("does not repeat an admission that fails without contention", async () => {
+      const row = await remote("a", "ra", "shared");
+      const clock = useFakeContentionClock();
+      const failing = vi.fn(() => Promise.reject(new Error("consumer failed")));
+      try {
+        await expect(remoteHookDelivery.ingest(first.db, direct(row), failing)).rejects.toThrow(
+          "consumer failed",
+        );
+        expect(failing).toHaveBeenCalledOnce();
+        expect(clock.sleep).not.toHaveBeenCalled();
+      } finally {
+        clock.restore();
+      }
+      expect(await receipt("same-id")).toMatchObject({ status: "failed", retryAttempts: 1 });
+    });
 
     it("reads a repository while a delivery holds it", async () => {
       const row = await remote("a", "ra", "shared");

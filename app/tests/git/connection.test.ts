@@ -1,13 +1,11 @@
 import {
   assertSelectedSigningRule,
   observeDefaultSigningRule,
+  refreshAsMember,
   observeSelectedSigningRule,
 } from "../helpers/remote-branch-rules";
 import { remoteBranchRuleSelection } from "@/server/git/remote-connection";
-import {
-  recheckRecordedSigningRules,
-  refreshRemoteSettingsBranchRules,
-} from "@/server/git/remote-branch-rules";
+import { recheckRecordedSigningRules } from "@/server/git/remote-branch-rules";
 import {
   currentRemoteSelection,
   remoteConnections,
@@ -761,6 +759,8 @@ describe("remote signed-commit readiness", () => {
   const sibling = "https://github.com/acme/sibling";
 
   beforeEach(async () => {
+    stubFakeGithubAppEnv(vi.stubEnv);
+    vi.spyOn(RuntimeGitProvider.prototype, "branchPolicyEvidence").mockResolvedValue(null);
     await db.insert(projectGitRemotes).values([
       {
         id: first.remoteId,
@@ -833,11 +833,11 @@ describe("remote signed-commit readiness", () => {
     );
     await expect(assertSelectedSigningRule(db, second, "release/other")).resolves.toBeUndefined();
     rules.mockClear();
-    await refreshRemoteSettingsBranchRules(db, first);
+    await refreshAsMember(db, first);
     expect(rules.mock.calls).toEqual([["main"], ["release/v2"]]);
 
     rules.mockResolvedValue({ requiresSignedCommits: false });
-    await refreshRemoteSettingsBranchRules(db, first);
+    await refreshAsMember(db, first);
     expect(await remoteConnections(db, [first])).toMatchObject([{ ready: true, warnings: [] }]);
     expect(
       await db.select().from(projectBranchRules).where(isNull(projectBranchRules.remoteId)),

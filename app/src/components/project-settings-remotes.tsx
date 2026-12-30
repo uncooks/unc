@@ -60,12 +60,17 @@ import {
   UNVERIFIED_REPOSITORY_MESSAGE,
   useRemoteVerification,
 } from "@/hooks/use-remote-verification";
-import { NOT_CONNECTED_LABEL, remoteProblemMessage } from "@/lib/connection-label";
+import {
+  NOT_CONNECTED_LABEL,
+  remoteProblemMessage,
+  unrefreshableProblemMessage,
+} from "@/lib/connection-label";
 import { errorText } from "@/lib/error-text";
 import {
   UNCONFIRMED_REMOTE_CHANGE,
   addRemote,
   readRemotes,
+  refreshRemoteBranchRules,
   refreshRemoteReads,
   removeRemote,
   reverifyRemote,
@@ -372,7 +377,12 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
         <RemoteBranchRow owner={owner} remote={remote} version={view.version} editable />
         <BranchNameTemplateField project={project} />
         <RemoteIdentity key={remote.id} remote={remote} owner={owner} />
-        <RemoteConnectionRow remote={remote} onOpenIntegration={openIntegrations} />
+        <RemoteConnectionRow
+          key={remote.id + "-connection"}
+          owner={owner}
+          remote={remote}
+          onOpenIntegration={openIntegrations}
+        />
         <LifecycleRows key={remote.id + "-actions"} owner={owner} remote={remote} />
         {recovery}
       </>
@@ -660,18 +670,59 @@ function IdentityReview({
   );
 }
 
+const REFRESH_STOPPED = {
+  access: "Refresh stopped early: the forge refused this connection's access.",
+  changed: "Refresh stopped early: the repository setup changed. Check it, then Refresh again.",
+  member: "Refresh stopped early: you no longer have access to this organization.",
+};
+
 function RemoteConnectionRow({
+  owner,
   remote,
   onOpenIntegration,
 }: {
+  owner: RemoteOwner;
   remote: ProjectRemote;
   onOpenIntegration?: (integrationId: string) => void;
 }) {
+  const utils = trpc.useUtils();
+  const [refreshing, setRefreshing] = useState(false);
   if (!remote.connection) return null;
+  // A read needs one selected credential and a repository whose identity is settled.
+  const refreshable = remote.connection.kind !== null && !remote.conflicted;
+
+  async function refresh(): Promise<void> {
+    setRefreshing(true);
+    try {
+      const { result, answer } = await refreshRemoteBranchRules(utils, {
+        accountId: owner.accountId,
+        projectId: owner.projectId,
+        remoteId: remote.id,
+      });
+      if (result.kind === "refused") toast.error(result.message);
+      else if (result.kind === "uncertain" || !answer) toast.error(UNCONFIRMED_REMOTE_CHANGE);
+      else {
+        if (answer.stopped) toast.error(REFRESH_STOPPED[answer.stopped]);
+        if (answer.unread.length)
+          toast.warning(
+            `Couldn't read the rules of ${answer.unread.join(", ")}. Try Refresh again.`,
+          );
+      }
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
   return (
     <ProjectConnectionRow
       connection={remote.connection}
-      problemText={remoteProblemMessage}
+      problemText={(problem) =>
+        refreshable
+          ? remoteProblemMessage(problem)
+          : unrefreshableProblemMessage(problem, remote.conflicted)
+      }
+      onRefresh={refreshable ? () => void refresh() : undefined}
+      refreshing={refreshing}
       openAnyIntegration
       onOpenIntegration={onOpenIntegration}
     />
@@ -898,7 +949,12 @@ function ManageRemoteSubview({
         description="New tasks on this remote start from it."
       />
       <RemoteIdentity key={remote.id} remote={remote} owner={owner} />
-      <RemoteConnectionRow remote={remote} onOpenIntegration={onOpenIntegrations} />
+      <RemoteConnectionRow
+        key={remote.id + "-connection"}
+        owner={owner}
+        remote={remote}
+        onOpenIntegration={onOpenIntegrations}
+      />
       <LifecycleRows key={remote.id + "-actions"} owner={owner} remote={remote} />
     </div>
   );

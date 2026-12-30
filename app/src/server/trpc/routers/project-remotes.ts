@@ -5,6 +5,7 @@ import {
 } from "@/server/integrations/forge/automation-input";
 import { hasStagedMutation } from "@/server/engine/deletion-work";
 import { canRecover, lockRemoteActor, type SetupActor } from "@/server/git/setup-actor";
+import { admitSettingsRefresh, refreshSettingsBranchRules } from "@/server/git/remote-branch-rules";
 import { saveRemoteDefaultBranch } from "@/server/git/remote-default-branch";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
@@ -12,6 +13,7 @@ import { normalizeBranchName } from "@/lib/git-ref";
 import { sealedSecretInputSchema, type SealedSecretInput } from "@/lib/sealed-secret";
 import { projectSlugFieldSchema } from "@/lib/slug-regex";
 import type { AppDb } from "@/server/db/client";
+import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
 import { projectGitRemotes, PROJECT_DESCRIPTION_MAX } from "@/server/db/schema";
 import {
   publishProjectChanged,
@@ -181,6 +183,8 @@ function setupError(error: Error): never {
   )
     throw new TRPCError({ code: "PRECONDITION_FAILED", message: "repository_runtime_required" });
   if (error instanceof CoverageChangedError) stale();
+  // Contention says nothing about access: the base procedure answers it as busy.
+  if (error instanceof LockContentionBusyError) throw error;
   if (error instanceof TRPCError) {
     if (error.code === "PRECONDITION_FAILED")
       throw new TRPCError({ code: "BAD_REQUEST", message: error.message });
@@ -770,6 +774,22 @@ export function createProjectRemotesRouter(pending: PendingOwner) {
     verify: protectedProcedure
       .input(target)
       .mutation(({ ctx, input }) => verifyQuarantined(pending, ctx.db, ctx.session.user.id, input)),
+    /**
+     * Only admission refuses. Branches are saved one by one, so a refresh that
+     * ends early answers with what stopped it instead of an error.
+     */
+    refreshBranchRules: protectedProcedure
+      .input(owner.extend({ remoteId: id }))
+      .mutation(async ({ ctx, input }) => {
+        const admitted = await admitSettingsRefresh(ctx.db, input, ctx.session.user.id).catch(
+          setupError,
+        );
+        try {
+          return await refreshSettingsBranchRules(ctx.db, admitted);
+        } finally {
+          await publishProjectChanged(ctx.db, input.projectId);
+        }
+      }),
     removalPreflight: protectedProcedure
       .input(target)
       .query(({ ctx, input }) =>

@@ -449,8 +449,15 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         ? [PINNED_PUBLICATION_CAPABILITY, "pinned-merge-v1"]
         : this.snapshot.baseProvision
           ? REPOSITORY_BOUND_PROVISION_CAPABILITIES
-          : this.snapshot.setupActor && op.type === "checkBranch"
-            ? ["settings-branch-proof-v1"]
+          : this.snapshot.setupActor &&
+              (this.snapshot.setupActor.branchEdit || op.type === "checkBranch")
+            ? [
+                "settings-branch-proof-v1",
+                // A refused credential must stop the refresh, so its reply must report one.
+                ...(op.type === "branch_rules" && this.snapshot.provider === "github"
+                  ? [BRANCH_RULE_CREDENTIALS_CAPABILITY]
+                  : []),
+              ]
             : undefined;
     for (let attempt = 0; ; attempt += 1) {
       if (options.signal?.aborted) throw unsentProviderDeadline("Repository operation cancelled");
@@ -1468,7 +1475,10 @@ function checkRemoteOperation(
   }
   if (
     actor?.branchEdit &&
-    (actor.onboarding || actor.recovery || !anchor.remoteId || op.type !== "checkBranch")
+    (actor.onboarding ||
+      actor.recovery ||
+      !anchor.remoteId ||
+      (op.type !== "checkBranch" && op.type !== "branch_rules"))
   )
     throw new CoverageChangedError();
   if (anchor.purpose !== (actor?.recovery ? "recovery" : "automation"))

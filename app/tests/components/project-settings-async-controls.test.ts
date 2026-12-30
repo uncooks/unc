@@ -253,7 +253,6 @@ vi.mock("@/components/providers", () => {
           _def: () => ({ path: ["project", "get"] }),
           useQuery: () => ({ data: queryClient.getQueryData(projectKey) }),
         },
-        refreshBranchRules: mutate,
         update: {
           useMutation: () => ({
             mutateAsync: (
