@@ -5,6 +5,7 @@ import { connectFakeRuntime, type FakeRuntime } from "./helpers/fake-runtime";
 import { storedSealedEnvelope } from "./helpers/sealed-secrets";
 import { fakeGitLabRuntimeResults } from "./helpers/fake-gitlab-runtime";
 import { test, expect, type Locator, type Page } from "@playwright/test";
+import { SIGNED_COMMITS_REQUIRED, SIGNED_COMMITS_SETTINGS_SUFFIX } from "@/lib/connection-label";
 import { computeLast4 } from "@/lib/sealed-secret";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
@@ -2160,6 +2161,56 @@ test.describe("Project settings — project remotes on the fixture contract", ()
         "data-highlighted",
         "true",
       );
+    });
+
+    test(`Refresh rereads a remote's branch rules, and only where a connection can (${viewport})`, async ({
+      page,
+    }) => {
+      const f = await start(page);
+      const project = await realProject(page, "refresh");
+      const signed = {
+        code: SIGNED_COMMITS_REQUIRED,
+        message: `Branch main${SIGNED_COMMITS_SETTINGS_SUFFIX}`,
+      };
+      const connection = {
+        kind: "pat" as const,
+        integrationId: "refresh-pat",
+        label: "Account PAT · acme-rf",
+        ready: false,
+        problems: [signed],
+        warnings: [],
+        branchRules: true as const,
+        sshReady: false,
+      };
+      const remoteId = f.seedRemote(project, {
+        name: "origin",
+        repoUrl: repoUrl(`${project.slug}-signed`),
+        connection,
+      });
+      await openSettings(page, project.id, viewport);
+      const section = await remotesSection(page);
+      const callout = section.getByTestId(`settings-connection-problem-${signed.code}`);
+      await expect(callout).toHaveText(signed.message);
+      await shot(page, "settings-signed-rule", viewport, section);
+      await section.getByTestId("settings-connection-refresh").click();
+      await expect(callout).toHaveCount(0);
+      const sent = f.callsTo("projectRemotes.refreshBranchRules");
+      expect(sent.map((call) => call.input)).toEqual([
+        { accountId: seed.organizationId, projectId: project.id, remoteId },
+      ]);
+
+      Object.assign(connection, {
+        kind: null,
+        integrationId: null,
+        ready: false,
+        problems: [signed],
+      });
+      await page.reload();
+      await openSettings(page, project.id, viewport);
+      await expect(callout).toHaveText(
+        "Branch main requires signed commits; unc cannot push to it. Restore repository access first. Then remove the rule or change the default branch, and Refresh.",
+      );
+      await expect(section.getByTestId("settings-connection-refresh")).toHaveCount(0);
     });
 
     test(`a credential-bearing URL is refused locally in New project and Attach (${viewport})`, async ({

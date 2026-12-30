@@ -79,6 +79,7 @@ import {
   SCOPED_GITLAB_CI,
   PINNED_GITLAB_CI,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+  GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY,
 } from "@/server/runtime/protocol";
 import {
   forgeCiHeadStates as heads,
@@ -153,7 +154,7 @@ import {
   sendGitPushSshPermission,
   startCoordinatorPush,
 } from "@/server/engine/git-push-requests";
-import { observeDefaultSigningRule } from "../helpers/remote-branch-rules";
+import { observeSelectedSigningRule } from "../helpers/remote-branch-rules";
 import { effectiveGitRepoUrl, repositoryCoordinates } from "@/server/git/repo-url";
 import { readPatCoverage } from "../helpers/pat-coverage";
 import {
@@ -1085,11 +1086,12 @@ describePostgres("SSH final permission against repository replacement and signed
   }
 
   function publishRule(f: SshFixture) {
-    return observeDefaultSigningRule(writer.db, {
-      accountId: f.accountId,
-      projectId: f.projectId,
-      remoteId: f.remote.id,
-    });
+    const { accountId, projectId } = f;
+    return observeSelectedSigningRule(
+      writer.db,
+      { accountId, projectId, remoteId: f.remote.id },
+      "main",
+    );
   }
 
   async function readRule(f: SshFixture) {
@@ -14674,6 +14676,9 @@ describePostgres("account Git PAT authority races", () => {
     await connectTestRuntime(writer.db, runtimeId, {
       session: registerStubRuntimeSocket(runtimeId, [
         "repository-bound-branches-v1",
+        "repository-bound-reads-v1",
+        "branch-rule-credentials-v1",
+        GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY,
         "settings-branch-proof-v1",
       ]),
     });
@@ -14686,6 +14691,143 @@ describePostgres("account Git PAT authority races", () => {
     vi.mocked(sendRuntimeCommand).mockClear();
     return { ref, target, read, save, switchDefault };
   }
+
+  /** A Settings refresh of the default `main` and of `release/v2`, both saved as signed. */
+  async function ruleRefresh(source: "pat" | "app") {
+    const { ref } = await branchEdit(source);
+    await writer.db.insert(projectBranchRules).values(
+      ["main", "release/v2"].map((branch) => ({
+        projectId: PROJECT,
+        remoteId: ref.remoteId,
+        repoUrl: REPO,
+        gitProvider: "github" as const,
+        branch,
+        requiresSignedCommits: true,
+        checkedAt: new Date("2026-01-01T00:00:00Z"),
+      })),
+    );
+    return {
+      refresh: () => remoteApi().refreshBranchRules(ref),
+      rules: async () =>
+        Object.fromEntries(
+          (
+            await writer.db
+              .select()
+              .from(projectBranchRules)
+              .where(eq(projectBranchRules.remoteId, ref.remoteId))
+          ).map((row) => [row.branch, row.requiresSignedCommits]),
+        ),
+    };
+  }
+
+  it.each([
+    ["member", "the first token request", 1],
+    ["member", "the evidence token request", 2],
+    ["issuer", "the next branch's token request", 3],
+  ] as const)("stops a rule refresh on %s loss before %s", async (loss, _boundary, lostAt) => {
+    try {
+      const f = await ruleRefresh("app");
+      await withMintServer(
+        // Tokens without Administration read leave each read undecided and unsent.
+        () => 200,
+        async (posts) => {
+          await expect(f.refresh()).resolves.toEqual({
+            unread: lostAt === 3 ? ["main"] : [],
+            stopped: loss === "member" ? "member" : "changed",
+          });
+          expect(posts()).toBe(lostAt - 1);
+          expect(sendRuntimeCommand).not.toHaveBeenCalled();
+          expect(await f.rules()).toEqual({ main: true, "release/v2": true });
+        },
+        async (attempt) => {
+          if (attempt !== lostAt) return;
+          if (loss === "member") await revokeReader();
+          else
+            await writer.db.delete(instanceSettings).where(eq(instanceSettings.key, "github_app"));
+        },
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(["accounts", "projects"] as const)(
+    "refuses a rule refresh as busy while another writer holds its %s row",
+    async (table) => {
+      const f = await ruleRefresh("pat");
+      await holder.query("begin");
+      try {
+        await holder.query(`select id from ${table} where id=$1 for update`, [
+          table === "accounts" ? accountId : PROJECT,
+        ]);
+        await expect(f.refresh()).rejects.toMatchObject({
+          code: "CONFLICT",
+          message: "busy, try again",
+        });
+      } finally {
+        await holder.query("rollback");
+      }
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
+      expect(await f.rules()).toEqual({ main: true, "release/v2": true });
+    },
+  );
+
+  it.each(["direct", "relay"] as const)(
+    "a rule refresh skips a branch whose %s send finds the account busy and reads the next",
+    async (channel) => {
+      const f = await ruleRefresh("pat");
+      // The reservation shares the account; only the send needs it exclusively.
+      const sent = interceptRemoteSend(channel, async () => {
+        await holder.query("begin");
+        await holder.query("select id from accounts where id=$1 for share", [accountId]);
+      });
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+        await holder.query("rollback");
+        return {
+          ...(await acceptRuntimeCommand(...args)),
+          result: { ok: true, value: { requiresSignedCommits: false } },
+        };
+      });
+      try {
+        await expect(f.refresh()).resolves.toEqual({ unread: ["main"], stopped: null });
+      } finally {
+        await holder.query("rollback");
+      }
+      expect(sent).not.toHaveBeenCalled();
+      expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command)).toMatchObject([
+        { op: { type: "branch_rules", branch: "main" } },
+        { op: { type: "branch_rules", branch: "release/v2" } },
+      ]);
+      expect(await f.rules()).toEqual({ main: true, "release/v2": false });
+    },
+  );
+
+  it.each(["member", "project"] as const)(
+    "keeps the cleared default and says why a relayed rule read was refused: %s",
+    async (loss) => {
+      const f = await ruleRefresh("pat");
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => ({
+        ...(await acceptRuntimeCommand(...args)),
+        result: { ok: true, value: { requiresSignedCommits: false } },
+      }));
+      const lose = vi.fn(async () => {
+        if (loss === "member") await revokeReader();
+        else
+          await writer.db
+            .update(projects)
+            .set({ canvasDeletionStartedAt: new Date() })
+            .where(eq(projects.id, PROJECT));
+      });
+      const sent = interceptRemoteSend("relay", lose);
+      await expect(f.refresh()).resolves.toEqual({
+        unread: [],
+        stopped: loss === "member" ? "member" : "changed",
+      });
+      expect(lose).toHaveBeenCalledOnce();
+      expect(sent).not.toHaveBeenCalled();
+      expect(await f.rules()).toEqual({ main: false, "release/v2": true });
+    },
+  );
 
   it("prevents a stale settings token POST after admission: issuer", async () => {
     const signal = vi.spyOn(userSignals, "publishProjectChanged");

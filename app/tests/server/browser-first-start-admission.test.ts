@@ -3,6 +3,7 @@ import {
   type RuntimeCommandBody,
 } from "@/server/runtime/protocol";
 import { must } from "../helpers/assert";
+import { stubFakeGithubAppEnv } from "../helpers/fake-github-app";
 import { saveStableBranch } from "../helpers/remote-branch-edit";
 import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import * as commands from "@/server/runtime/commands";
@@ -549,6 +550,7 @@ describe("first-start durable admission", () => {
       const oldWinner = await seedPinnedInstallation(db, s.accountId, "19", "o/b", {
         administration: true,
       });
+      stubFakeGithubAppEnv(vi.stubEnv);
       expect(await observeDefaultSigningRule(db, ref)).toBe(true);
       expect(
         await db

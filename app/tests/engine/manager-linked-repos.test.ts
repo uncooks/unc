@@ -1,5 +1,5 @@
 import { spawnRepoExpiry } from "@/server/engine/spawn-repository-credentials";
-import { fakeStoredGithubApp } from "../helpers/fake-github-app";
+import { fakeStoredGithubApp, stubFakeGithubAppEnv } from "../helpers/fake-github-app";
 import { saveStableBranch } from "../helpers/remote-branch-edit";
 import {
   defaultProjectRemote,
@@ -1143,6 +1143,7 @@ it("captures a linked read-only checkout even when its default requires signed c
     const s = await scaffold(db);
     const { original, oldWinner, expected } = await convertLinkedFixture(db, s);
     const ref = { accountId: s.accountId, projectId: original.projectId, remoteId: original.id };
+    stubFakeGithubAppEnv(vi.stubEnv);
     expect(await observeDefaultSigningRule(db, ref)).toBe(true);
     expect(rules).toHaveBeenCalledExactlyOnceWith(original.defaultBranch);
     const caller = taskOrchestrationRouter.createCaller({
