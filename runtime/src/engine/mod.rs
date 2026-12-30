@@ -11762,6 +11762,7 @@ async fn perform_spawn_inner(
                     if let Some(gate) = repair_gate {
                         gate.wait();
                     }
+                    let mut branch_needs_fetch = false;
                     if let Some(store) = &resolved {
                         // The held lock is that of the reserved store only.
                         if store.layout() != &selection.layout {
@@ -11770,7 +11771,11 @@ async fn perform_spawn_inner(
                         // A corrupt branch makes its checkout look unusable, and
                         // a resume may not fetch at all.
                         if !aborted.iter().any(|flag| flag.load(Ordering::SeqCst)) {
-                            heal_named_refs(store.bare(), &start_refs(&worktree_kind));
+                            let report = heal_named_refs(store.bare(), &start_refs(&worktree_kind));
+                            if let WorktreeKind::Branch { branch, .. } = &worktree_kind {
+                                let name = format!("refs/heads/{branch}");
+                                branch_needs_fetch = report.unrecoverable.contains(&name);
+                            }
                         }
                     }
                     let mut tip = None;
@@ -11827,7 +11832,9 @@ async fn perform_spawn_inner(
                             &path,
                             prior.is_some(),
                         )?;
-                        if prior.is_some() && !healthy {
+                        // Only the fetch can still restore the branch; the
+                        // checkout is judged again after it.
+                        if prior.is_some() && !healthy && !branch_needs_fetch {
                             return Err(review::mismatch());
                         }
                     }
@@ -11835,9 +11842,12 @@ async fn perform_spawn_inner(
                 })
                 .await?
             };
-            let prior_execution = if let (Some(resolved), Some(_)) =
-                (prior_store.as_ref().filter(|_| !healthy), &prior_workspace)
-            {
+            let prior_execution = if let (Some(resolved), Some(_)) = (
+                prior_store
+                    .as_ref()
+                    .filter(|_| !healthy && !review_checkout),
+                &prior_workspace,
+            ) {
                 crate::blocking::with_operation_lifetime(
                     Arc::new((spawn_registration.clone(), repo_guard.clone())),
                     async {
@@ -12006,8 +12016,8 @@ async fn perform_spawn_inner(
                         &preparation,
                     )?;
                     // The fetch may have brought the only source of a corrupt
-                    // branch. Exact starts compare local refs with what they
-                    // were before it.
+                    // branch. Remote-head and exact-commit starts judge the
+                    // branch and the checkout by their own rules instead.
                     let exact = remote_mode
                         || matches!(
                             &gc.worktree,
@@ -12028,6 +12038,10 @@ async fn perform_spawn_inner(
                 }
                 if cancelled() {
                     return Ok(None);
+                }
+                // A verified review checkout is kept or refused, never replaced.
+                if review_checkout && prior_workspace.is_some() && !healthy {
+                    return Err(review::mismatch());
                 }
                 // The namespace must still designate the same admitted bare and
                 // checkout before any script or Git command can replace files.

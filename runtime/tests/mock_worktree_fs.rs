@@ -1780,6 +1780,79 @@ async fn review_checkout_detaches_validator_worktree_across_spawn_live_and_resum
     }
 }
 
+/// A parked review checkout on its branch is never replaced. When only the
+/// fetch can restore that branch, the wake waits for it before it refuses.
+#[tokio::test]
+async fn a_parked_review_checkout_wakes_once_the_fetch_restores_its_branch() {
+    use std::os::unix::fs::MetadataExt;
+    let origin = tempfile::tempdir().unwrap();
+    init_repo(origin.path());
+    let url = origin.path().to_str().unwrap();
+    git_output(origin.path(), &["branch", "release"]);
+    let sha = git_head(origin.path());
+    let repos = tempfile::tempdir().unwrap();
+    let engine = durable_engine(repos.path()).await;
+    let mut signals = engine.subscribe_signals();
+    let id = AgentId::new("parked-review");
+    let command = review_spawn_command(&id, url, &sha, 1, uuid::Uuid::new_v4(), None);
+    let path = checkout_path(&spawn_outcome(&engine, &mut signals, command).await);
+    stop_agent(&engine, &mut signals, &id).await;
+
+    let name = "refs/heads/task/validator";
+    let bare = std::path::PathBuf::from(git_output(
+        &path,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ));
+    git_output(&path, &["symbolic-ref", "HEAD", name]);
+    git_output(&bare, &["update-ref", "-d", name]);
+    assert!(!bare.join("logs").join(name).exists());
+    fs::create_dir_all(bare.join("refs/heads/task")).unwrap();
+    fs::write(bare.join(name), "").unwrap();
+    fs::write(path.join("seed.txt"), "uncommitted work").unwrap();
+    let before = fs::metadata(&path).unwrap();
+
+    for (generation, published) in [(2, false), (3, true)] {
+        if published {
+            git_output(origin.path(), &["branch", "task/validator", &sha]);
+        }
+        let mut command =
+            review_spawn_command(&id, url, &sha, generation, uuid::Uuid::new_v4(), None);
+        let Command::SpawnAgent {
+            git:
+                Some(GitConfig {
+                    worktree:
+                        WorktreeKind::Branch {
+                            review_head_sha, ..
+                        },
+                    ..
+                }),
+            ..
+        } = &mut command
+        else {
+            unreachable!();
+        };
+        *review_head_sha = None;
+        let outcome = spawn_outcome(&engine, &mut signals, command).await;
+        if published {
+            assert_eq!(checkout_path(&outcome), path);
+            assert_eq!(git_output(&path, &["symbolic-ref", "HEAD"]), name);
+            assert_eq!(git_head(&path), sha);
+        } else {
+            assert!(
+                matches!(outcome, Signal::SpawnFailed { ref error, .. } if error.contains("ReviewCheckoutFailed")),
+                "{outcome:?}"
+            );
+        }
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        assert_eq!(
+            fs::read_to_string(path.join("seed.txt")).unwrap(),
+            "uncommitted work"
+        );
+    }
+    stop_agent(&engine, &mut signals, &id).await;
+}
+
 // Git records physical checkout paths and the session verifier rejects symlink components.
 fn v35_tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()

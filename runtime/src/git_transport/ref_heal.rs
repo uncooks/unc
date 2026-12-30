@@ -9,7 +9,8 @@
 //! A fetch that fails on a corrupt ref repairs every loose ref with
 //! [`heal_corrupt_refs`]. A corrupt local branch does not reliably fail one: a
 //! fetch skips it or only warns. So an agent start repairs the refs it is about
-//! to use with [`heal_named_refs`], whose cost does not grow with the clone.
+//! to use with [`heal_named_refs`]. While those are sound, its cost does not
+//! grow with the clone; a repair may search `packed-refs`.
 //!
 //! Remote-tracking refs are dropped: git falls back to `packed-refs` and the
 //! next fetch recreates them. Other refs come back from their newest reflog
