@@ -647,7 +647,7 @@ export function GithubAppConnectSubview({
             </ControlHint>
           ))}
           {installations.data?.length === 0 ? (
-            <p className="text-13 text-t3">
+            <p className="text-13 text-t2">
               No accessible installations. Install the App on GitHub, then retry.
             </p>
           ) : null}

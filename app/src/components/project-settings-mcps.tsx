@@ -337,11 +337,7 @@ export function AccountMcpServerForm({
                   className="w-full"
                 />
                 {clearUrlCredentials ? (
-                  <p
-                    id={`${fieldId}-url-note`}
-                    role="status"
-                    className="text-sm text-muted-foreground"
-                  >
+                  <p id={`${fieldId}-url-note`} role="status" className="text-sm text-t2">
                     Changing the URL clears the stored bearer token and static headers. Re-enter any
                     credentials you want to send to the new URL. Re-enter or remove every stored
                     header before saving.

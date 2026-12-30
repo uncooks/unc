@@ -170,6 +170,7 @@ export function KbsKeyGenerations({
                   {canManage ? (
                     <Button
                       variant="ghost"
+                      className="self-start"
                       disabled={pending}
                       data-testid="kbs-retire-retry"
                       onClick={() => {
@@ -190,6 +191,7 @@ export function KbsKeyGenerations({
                   {canManage ? (
                     <Button
                       variant="ghost"
+                      className="self-start"
                       disabled={pending}
                       data-testid="kbs-retire-confirm"
                       onClick={() => {
@@ -204,6 +206,7 @@ export function KbsKeyGenerations({
             ) : canManage ? (
               <Button
                 variant="ghost"
+                className="self-start"
                 disabled={pending || !rotation.converged}
                 data-testid="kbs-retire"
                 onClick={() => {

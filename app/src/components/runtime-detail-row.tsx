@@ -679,6 +679,7 @@ export function RuntimeEnvVarForm({
     : key && !valid
       ? "Use letters, numbers, and underscores. Do not start with a number."
       : null;
+  const fieldRow = "grid grid-cols-1 gap-1.5 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)] sm:gap-4";
 
   return (
     <form
@@ -716,8 +717,8 @@ export function RuntimeEnvVarForm({
         });
       }}
     >
-      <SettingsRow label="Name" htmlFor="runtime-env-name">
-        <div className="min-w-0 flex-1">
+      <SettingsRow label="Name" htmlFor="runtime-env-name" className={fieldRow}>
+        <div className="min-w-0">
           <Input
             {...submission.asyncProps}
             id="runtime-env-name"
@@ -741,6 +742,7 @@ export function RuntimeEnvVarForm({
       <SettingsRow
         label="Value"
         htmlFor="runtime-env-value"
+        className={fieldRow}
         description={
           storedRow === null
             ? "The value is sealed before it leaves your browser."
