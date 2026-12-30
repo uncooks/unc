@@ -568,6 +568,25 @@ async function compensateProvenFailure(
   );
 }
 
+async function readFirstStartAssignment(db: AppDb, attempt: RuntimeSpawnAttempt) {
+  const [assignment] = await db
+    .select({
+      id: pendingAgentInputs.id,
+      deliveryAttemptId: pendingAgentInputs.deliveryAttemptId,
+      sentSpawnIncarnationId: pendingAgentInputs.sentSpawnIncarnationId,
+    })
+    .from(pendingAgentInputs)
+    .where(
+      and(
+        eq(pendingAgentInputs.taskId, attempt.taskId),
+        eq(pendingAgentInputs.targetAgentId, attempt.agentId),
+        like(pendingAgentInputs.notificationId, "first-start-assignment:%"),
+      ),
+    )
+    .limit(1);
+  return assignment;
+}
+
 async function readLockedFirstStartSpawnOwners(
   tx: Tx,
   input: {
@@ -2236,24 +2255,25 @@ async function handleRuntimeStartAttempt(
           : String(error);
       const errorText = String(error);
       if (attempt.firstStart === true) {
+        if (error instanceof ForgeStartDenied) {
+          // Recovery launches the coordinator for any input it still owns, so the
+          // refused assignment leaves the queue before the agent is marked errored.
+          const assignment = await readFirstStartAssignment(db, attempt);
+          try {
+            if (assignment)
+              await terminallyRemovePendingInput(db, {
+                identity: pendingInputTerminalRemovalIdentity(assignment),
+                reason: "dropped",
+                cause: "refused",
+              });
+          } catch (busy) {
+            if (!(busy instanceof TaskTerminalLeaseBusyError)) throw busy;
+            return { outcome: "retryable", error: busy.message };
+          }
+        }
         const replacementFailure = replacementStartFailureReason(errorText);
         if (replacementFailure !== null) {
-          const [assignment] = await db
-            .select({
-              id: pendingAgentInputs.id,
-              deliveryAttemptId: pendingAgentInputs.deliveryAttemptId,
-              sentSpawnIncarnationId: pendingAgentInputs.sentSpawnIncarnationId,
-            })
-            .from(pendingAgentInputs)
-            .where(
-              and(
-                eq(pendingAgentInputs.taskId, attempt.taskId),
-                eq(pendingAgentInputs.targetAgentId, attempt.agentId),
-                like(pendingAgentInputs.notificationId, "first-start-assignment:%"),
-              ),
-            )
-            .limit(1);
-
+          const assignment = await readFirstStartAssignment(db, attempt);
           const repairId = assignment
             ? await armReplacementStartFailureRepair(db, {
                 taskId: attempt.taskId,

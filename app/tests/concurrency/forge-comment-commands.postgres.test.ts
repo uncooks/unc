@@ -1,4 +1,3 @@
-import { taskRouter } from "@/server/trpc/routers/task";
 import { encryptAppSecret } from "@/server/app-secrets";
 import { describeDbError } from "@/server/db/error";
 import { forgeRoutingEvidenceSchema } from "@/server/integrations/forge/remote-ingress-contracts";
@@ -63,6 +62,7 @@ import * as remoteRouting from "@/server/integrations/forge/remote-routing";
 import { integrationInboxDeliveries } from "@/server/db/schema";
 import { fakeForgeClient } from "../helpers/forge-routing";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
+import * as routedStart from "@/server/engine/routed-task-start";
 import { linkedAccountsRouter } from "@/server/trpc/routers/linked-accounts";
 import { directoryRouter } from "@/server/trpc/routers/directory";
 import { removeGitlabBot } from "@/server/git/gitlab-bot/lifecycle";
@@ -936,7 +936,10 @@ describePostgres("forge comment command commit order", () => {
         release.release();
       }
       await processing;
-    } else await processStagedForgeDelivery(first.db, delivery.id);
+    } else {
+      if (createWins) vi.spyOn(routedStart, "startRoutedTask").mockResolvedValueOnce("waiting");
+      await processStagedForgeDelivery(first.db, delivery.id);
+    }
     await drain();
     const results = await seed.db.select().from(integrationInboxDeliveries);
     expect(results.map((d) => d.id).sort()).toEqual(copies.map((c) => c.delivery.id).sort());
@@ -1011,9 +1014,9 @@ describePostgres("forge comment command commit order", () => {
     expect(await seed.db.select().from(pendingAgentInputs)).toEqual([]);
     if (createWins) {
       const taskId = must(settled.taskId, "created deployment task");
-      const projectId = fixture.projectId;
-      expect(tasksAfter.find((t) => t.id === taskId)).toMatchObject({
-        autoStartRequestedAt: null,
+      const created = tasksAfter.find((t) => t.id === taskId);
+      expect(created?.autoStartRequestedAt).toBeInstanceOf(Date);
+      expect(created).toMatchObject({
         createdBy: fixture.userId,
         runtimeId: choices.runtimeId,
       });
@@ -1030,25 +1033,15 @@ describePostgres("forge comment command commit order", () => {
       expect(
         vi.mocked(sendRuntimeCommand).mock.calls.filter(([, cmd]) => cmd.type === "SpawnAgent"),
       ).toEqual([]);
-      const browser = taskRouter.createCaller(context);
-      const { cardChangeSeq } = await browser.repositorySetup({ projectId, taskId });
-      const started = await browser.startTask({
-        projectId,
-        taskId,
-        expectedCardChangeSeq: cardChangeSeq,
-        commandId: randomUUID(),
-        runtimeId: choices.runtimeId,
-        adapterType: "claude",
-        model: "sonnet",
-        action: { kind: "start_task", ownerKind: "task", ownerId: null },
-      });
-      expect(started.commandOutcome).toMatchObject({ state: "accepted", replayed: false });
-      expect(await spawns()).toMatchObject([{ agentId: String(started.agentId) }]);
+      expect(await routedStart.startRoutedTask(first.db, taskId)).toBe("started");
+      const [coordinator] = await selectedAgents();
+      const agentId = must(coordinator, "deployment coordinator").id;
+      expect(await spawns()).toMatchObject([{ agentId: String(agentId) }]);
       expect(await seed.db.select().from(pendingAgentInputs)).toMatchObject([
-        { taskId, kind: "task_assignment", targetAgentId: started.agentId },
+        { taskId, kind: "task_assignment", targetAgentId: agentId },
       ]);
       expect(await selectedAgents()).toMatchObject([
-        { id: started.agentId, runtimeId: choices.runtimeId, wireName: "coordinator" },
+        { id: agentId, runtimeId: choices.runtimeId, wireName: "coordinator" },
         { wireName: "dev", runtimeId: null },
       ]);
     }

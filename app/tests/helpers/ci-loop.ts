@@ -162,6 +162,7 @@ export async function ciLoopFixture(
   return {
     ...task,
     ...ref,
+    runtimeId: choices.runtimeId,
     loop,
     integrationId,
     drain,
