@@ -78,7 +78,7 @@ const columns = () => ({
 });
 
 describe("durable scheduler foundation", () => {
-  it("merges leased producer demand and keeps dormant waiting dependencies", async () => {
+  it("merges leased producer demand and deletes the finished wakeup", async () => {
     await db.transaction((tx) => requestDispatch(tx, [runtimeId, null, runtimeId], { now }));
     const [first] = await claim();
     expect(first?.seq).toBe(1);
@@ -104,15 +104,9 @@ describe("durable scheduler foundation", () => {
     expect(await claim(new Date(now.getTime() + 4999))).toEqual([]);
     const [second] = await claim(new Date(now.getTime() + 5000));
     if (!second) throw new Error("missing future claim");
-    await db
-      .update(schedulerWakeups)
-      .set({ waitingRuntimeIds: ["waiting"] })
-      .where(eq(schedulerWakeups.runtimeId, runtimeId));
+    expect(second.seq).toBe(2);
     await completeWakeup(db, runtimeId, second.leaseToken, { failed: false, nextDueAt: null, now });
-    const [dormant] = await db.select().from(schedulerWakeups);
-    expect(dormant?.dueAt).toBeNull();
-    expect(dormant?.waitingRuntimeIds).toEqual(["waiting"]);
-    expect(dormant?.seq).toBe(2);
+    expect(await db.select().from(schedulerWakeups)).toEqual([]);
   });
 
   it("recovers an expired lease without producer demand and fences replaced sessions", async () => {

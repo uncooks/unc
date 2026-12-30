@@ -152,26 +152,14 @@ describe("transactional runtime wakeups", () => {
     expect((await claim(at(5001))).seq).toBe(1);
   });
 
-  it("leaves stored waiters dormant and re-arms demand when requested", async () => {
-    await db.insert(schedulerWakeups).values({ runtimeId: "a", waitingRuntimeIds: ["b"] });
-    expect((await load())[0]).toMatchObject({ seq: 0, dueAt: null, waitingRuntimeIds: ["b"] });
+  it("leaves a wakeup without a due time unclaimed until demand re-arms it", async () => {
+    await db.insert(schedulerWakeups).values({ runtimeId: "a" });
+    expect((await load())[0]).toMatchObject({ seq: 0, dueAt: null });
     expect(await claimDueWakeups(db, { localSessions: [session], limit: 1, now: NOW })).toEqual([]);
     await requestDispatch(db, "a", { now: NOW });
     const row = await claim();
     expect((await load())[0]).toMatchObject({ seq: 1, dueAt: null });
     await completeWakeup(db, "a", row.leaseToken, { nextDueAt: null, failed: false, now: NOW });
-    expect((await load())[0]).toMatchObject({
-      waitingRuntimeIds: ["b"],
-      dueAt: null,
-      leaseToken: null,
-    });
-    await db
-      .update(schedulerWakeups)
-      .set({ waitingRuntimeIds: [] })
-      .where(eq(schedulerWakeups.runtimeId, "a"));
-    await requestDispatch(db, "a", { now: NOW });
-    const final = await claim();
-    await completeWakeup(db, "a", final.leaseToken, { nextDueAt: null, failed: false, now: NOW });
     expect(await load()).toEqual([]);
   });
 
