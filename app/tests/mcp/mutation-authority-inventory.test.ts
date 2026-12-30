@@ -22,6 +22,23 @@ import { okJson, unfencedMemoryMutationRunner, type RunTool } from "@/server/mcp
 import { captures, registeredToolNames, toolSources } from "../../scripts/mcp-tools/registrations";
 
 describe("runtime-backed MCP mutation inventory", () => {
+  it("limits the runtime gateway retry allow-list to classified read-only tools", () => {
+    const rust = fs.readFileSync(
+      new URL("../../../runtime/src/mcp_proxy/forwarding.rs", import.meta.url),
+      "utf8",
+    );
+    const list =
+      /^pub\(super\) const GATEWAY_RETRY_TOOLS:\s*&\[&str\]\s*=\s*&\[((?:\s*"[^"\n]+"\s*,)*\s*)\];/m.exec(
+        rust,
+      )?.[1];
+    expect(list, "Expected GATEWAY_RETRY_TOOLS to be a Rust list of string literals").toBeDefined();
+    const tools = captures(list ?? "", /"([^"]+)"/g);
+    expect(new Set(tools).size, "GATEWAY_RETRY_TOOLS contains duplicate entries").toBe(
+      tools.length,
+    );
+    expect(tools).toEqual([...RUNTIME_BACKED_MCP_READ_ONLY_TOOLS].sort());
+  });
+
   it("gives every actual registration an explicit pause disposition", () => {
     expect(Object.keys(MCP_PAUSE_TOOL_POLICIES).sort()).toEqual(
       [...new Set(registeredToolNames(toolSources()))].sort(),
