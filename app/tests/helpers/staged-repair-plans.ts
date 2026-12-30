@@ -11,14 +11,10 @@ import {
 
 // Isolated worker fixtures can exercise the exact predicates before rollout.
 export async function installRepairIndexes(session: PostgresSession) {
-  // A background ANALYZE between two measurements can make a sequential scan of
-  // these small tables cheaper than the index. The fixture owns their statistics.
+  // Report the fixture's inserts before ANALYZE. Reported later, they make
+  // autovacuum analyze these tables again between two measurements.
+  await session.query("select pg_stat_force_next_flush()");
   await session.query(`
-    ALTER TABLE integration_inbox SET (autovacuum_enabled=false);
-    ALTER TABLE integration_inbox_deliveries SET (autovacuum_enabled=false);
-    ALTER TABLE task_input_mailbox SET (autovacuum_enabled=false);
-    ALTER TABLE pending_agent_inputs SET (autovacuum_enabled=false);
-    ALTER TABLE task_states SET (autovacuum_enabled=false);
     CREATE INDEX IF NOT EXISTS task_input_mailbox_repair_idx ON task_input_mailbox (sequence,id)
       WHERE presentation->'obligation' IS NOT NULL AND drained_at IS NULL AND due_at IS NULL AND retry_gave_up_at IS NULL;
     CREATE INDEX IF NOT EXISTS integration_inbox_deliveries_hold_expiry_idx ON integration_inbox_deliveries (identity_expires_at,id)
