@@ -20,6 +20,7 @@ import { Input } from "@/components/ui/input";
 import { SettingsFormActions, SettingsRow, SettingsSection } from "@/components/ui/settings";
 import { Spinner } from "@/components/ui/spinner";
 import { useEditorSubmission } from "@/hooks/use-editor-submission";
+import { actionSurfaceIsVisible } from "@/lib/action-surface";
 import { errorText } from "@/lib/error-text";
 import type { GitlabInstanceIntegrationView } from "./integration-settings-views";
 
@@ -121,7 +122,7 @@ export function GitlabInstanceSubview({
             const fieldRefusal = URL_ERROR_CODES.has(code);
             if (!fieldRefusal || urlGeneration.current === submittedUrl) {
               const message = gitlabInstanceErrorMessage(code);
-              if (!submittedForm?.isConnected || submittedForm.closest("[hidden], [inert]")) {
+              if (!actionSurfaceIsVisible(submittedForm)) {
                 toast.error(message);
               } else if (fieldRefusal) {
                 setUrlError(message);

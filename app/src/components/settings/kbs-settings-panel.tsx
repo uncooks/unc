@@ -8,6 +8,7 @@ import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
 import type { AppRouter } from "@/server/trpc/router";
 import { toast } from "sonner";
 import { trpc } from "@/components/providers";
+import { actionSurfaceIsVisible } from "@/lib/action-surface";
 import { accountKeyBundleSchema } from "@/lib/kbs-account-key";
 import { DialogField, SettingsSection, SettingsRow, SettingsTable } from "@/components/ui/settings";
 import { TableCell, TableRow } from "@/components/ui/table";
@@ -51,10 +52,6 @@ export function kbsSettingsErrorMessage(message: string): string {
   if (message === "kbs_key_pending")
     return "The account key is not registered yet. Retry provisioning or register a signed bundle.";
   return message;
-}
-
-function visible(node: HTMLElement | null): boolean {
-  return !!node?.isConnected && !node.closest("[hidden], [inert]");
 }
 
 function KeyDate({ value }: { value: Date | null }) {
@@ -448,7 +445,7 @@ export function KbsSettingsPanel({
     onError: async (failure) => {
       const current = await statusAfterFailure();
       const message = kbsSettingsErrorMessage(failure.message);
-      if (current?.pending && current.hosted && visible(retryButtonRef.current)) {
+      if (current?.pending && current.hosted && actionSurfaceIsVisible(retryButtonRef.current)) {
         setProvisioningError(message);
       } else {
         toast.error(message);
@@ -472,7 +469,7 @@ export function KbsSettingsPanel({
       const field = failure.message === "Invalid account key bundle";
       if (field && !registration.matches()) return;
       const message = kbsSettingsErrorMessage(failure.message);
-      if (current?.pending && !current.hosted && visible(bundleFieldRef.current)) {
+      if (current?.pending && !current.hosted && actionSurfaceIsVisible(bundleFieldRef.current)) {
         setBundleError({ message, field });
       } else {
         toast.error(message);
@@ -492,14 +489,15 @@ export function KbsSettingsPanel({
       if (field && !rotation.matches()) return;
       const message = kbsSettingsErrorMessage(failure.message);
       const form = rotationFormRef.current;
-      if (visible(form) && form?.dataset.kid === expectedKid) setRotationError({ message, field });
+      if (actionSurfaceIsVisible(form) && form?.dataset.kid === expectedKid)
+        setRotationError({ message, field });
       else toast.error(message);
     },
   });
   const retirementFailed = async (failure: { message: string }, { kid }: { kid: string }) => {
     const current = await statusAfterFailure();
     const message = kbsSettingsErrorMessage(failure.message);
-    if (current?.rotation?.retiringKid === kid && visible(progressRef.current)) {
+    if (current?.rotation?.retiringKid === kid && actionSurfaceIsVisible(progressRef.current)) {
       setRetirementError({ kid, message });
     } else {
       toast.error(message);

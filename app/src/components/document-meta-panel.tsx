@@ -368,13 +368,15 @@ export function DocumentMetaActions({ viewId }: { viewId: string }) {
   function reportFailure(action: AttachmentAction, target: AttachmentOwner, message: string) {
     const targetOwner = JSON.stringify([target.projectId, target.documentId, target.taskId]);
     const host = actions.current;
+    if (host?.dataset.attachmentOwner === targetOwner && action !== "detach") {
+      setSubmitted((current) => (current?.owner === targetOwner ? undefined : current));
+    }
     if (
       host?.dataset.attachmentOwner === targetOwner &&
       actionSurfaceIsVisible(
         host.querySelector<HTMLElement>(`[data-attachment-action="${action}"]`),
       )
     ) {
-      if (action !== "detach") setSubmitted(undefined);
       setErrors((current) => ({ ...current, [action]: { owner: targetOwner, message } }));
     } else toast.error(message);
   }
