@@ -48,7 +48,11 @@ import { externalFailureCauses, resultAttempts, taskResults } from "@/server/db/
 import { classifySelfActivity } from "@/server/integrations/routing/self-activity";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { continuePinnedPublication } from "@/server/engine/push";
-import { insertPendingEffect, loadBaselineLifecycleEvent } from "../helpers/postgres-task-state";
+import {
+  insertPendingEffect,
+  insertTaskWithBaselineState,
+  loadBaselineLifecycleEvent,
+} from "../helpers/postgres-task-state";
 import { withProviderEffectDispatch } from "@/server/task-state/effects/provider-dispatch";
 import { projectGitRemotes, forgeSelfOperations, forgeCiHeadStates } from "@/server/db/schema";
 import { text } from "node:stream/consumers";
@@ -90,6 +94,8 @@ import {
 import { createForgeMachine } from "@/server/integrations/forge/machine";
 import { ensureRoutingProviders } from "@/server/integrations/routing/providers";
 import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
+import { forgeConnectionKey } from "@/server/integrations/forge/contracts";
+import { verifyRetainedForgeRoutingOrigin } from "@/server/integrations/forge/remote-routing-owner";
 import { withForgeRemotePublication } from "@/server/integrations/forge/remote-publication";
 import { createLoop } from "@/server/integrations/routing/loop-publication";
 import { prepareLoopCreation } from "@/server/integrations/routing/metadata-authority";
@@ -2562,8 +2568,7 @@ describePostgres("account Git PAT authority races", () => {
     const actor = { providerUserId: "7", isBot: false, machine: false };
     const { prepareForgeRemoteAuthority } =
       await import("@/server/integrations/forge/remote-authority");
-    const { forgeAuthorityKind, forgeConnectionKey } =
-      await import("@/server/integrations/forge/contracts");
+    const { forgeAuthorityKind } = await import("@/server/integrations/forge/contracts");
     const authority = await prepareForgeRemoteAuthority(db, {
       accountId,
       projectId,
@@ -8150,6 +8155,385 @@ describePostgres("account Git PAT authority races", () => {
     );
     return { accountId, projectId: PROJECT, remoteId: row.id };
   }
+
+  describe("verifies a quarantined repository", () => {
+    const owner = { accountId, projectId: PROJECT };
+    const oldId = legacyOriginId(owner);
+    /** The row the settings conversion writes when it cannot prove the repository. */
+    async function quarantine(
+      repoUrl = REPO,
+      set: Partial<typeof projectGitRemotes.$inferInsert> = {},
+    ) {
+      let known;
+      try {
+        known = repositoryCoordinates(repoUrl);
+      } catch {
+        known = null;
+      }
+      await writer.db.insert(projectGitRemotes).values({
+        ...owner,
+        id: oldId,
+        name: "origin",
+        state: "quarantined",
+        repoUrl,
+        repoUrlKey: known?.repoUrlKey ?? oldId,
+        origin: known?.origin ?? oldId,
+        gitProvider: repoUrl.includes("gitlab") ? "gitlab" : "github",
+        defaultBranch: "main",
+        ...set,
+      });
+    }
+    async function history(repoUrl = REPO) {
+      const id = "11111111-1111-4111-8111-111111111111";
+      await writer.db.insert(projectGitRemotes).values({
+        ...owner,
+        ...repositoryCoordinates(repoUrl),
+        id,
+        name: "history-" + id,
+        state: "retired",
+        forgeRepoId: "41",
+        defaultBranch: "main",
+      });
+      return id;
+    }
+    /** An unpinned task records its repository as an address only. */
+    async function task(id: string, number: number, remoteId: string | null, repoUrl?: string) {
+      const roleId = "verify-role";
+      const workflowId = "verify-workflow";
+      await writer.query(
+        `insert into roles (id, project_id, name, description, system_prompt, agent)
+         values ($1, $2, 'Coordinator', '', '', '{"type":"claude","model":"sonnet"}') on conflict do nothing`,
+        [roleId, PROJECT],
+      );
+      await writer.query(
+        "insert into workflows (id, project_id, name, coordinator_role_id) values ($1, $2, $1, $3) on conflict do nothing",
+        [workflowId, PROJECT, roleId],
+      );
+      const fixture = { accountId, userId: actorUserId, projectId: PROJECT, roleId, workflowId };
+      await insertTaskWithBaselineState(writer, fixture, { taskId: id, number });
+      await writer.query(
+        "update tasks set remote_id=$2, base_branch=$3, code_target=$4 where id=$1",
+        [
+          id,
+          remoteId,
+          remoteId && "main",
+          repoUrl ? JSON.stringify({ repository: { provider: "github", repoUrl } }) : null,
+        ],
+      );
+    }
+    const finish = (id: string) =>
+      writer.query(
+        "update task_states set phase='closed', outcome='success', closure_cause='user', finished_at=now() where task_id=$1",
+        [id],
+      );
+    async function branchRuntime() {
+      const { runtimeId } = await createTestRuntime(writer.db, { accountId });
+      await connectTestRuntime(writer.db, runtimeId, {
+        session: registerStubRuntimeSocket(runtimeId, [
+          "repository-bound-reads-v1",
+          "repository-bound-branches-v1",
+          "settings-branch-proof-v1",
+        ]),
+      });
+    }
+    async function target(remoteId = oldId) {
+      return { ...owner, remoteId, version: (await remoteApi().get(owner)).version };
+    }
+    const verify = async () => remoteApi().verify(await target());
+    const old = () => readProjectRemote(writer.db, { ...owner, id: oldId });
+    async function unchanged(operation: () => Promise<object>, refusal: object) {
+      const before = { row: await old(), version: (await remoteApi().get(owner)).version };
+      await expect(operation()).rejects.toMatchObject(refusal);
+      const { version } = await remoteApi().get(owner);
+      expect({ row: await old(), version }).toEqual(before);
+    }
+    /** Branch replies in this block; the shared stub always finds the branch. */
+    function answerBranch(
+      answer: { exists: boolean } | "fail",
+      gate?: ReturnType<typeof makeGate>,
+    ) {
+      const send = vi.mocked(sendRuntimeCommand);
+      const base = send.getMockImplementation();
+      if (!base) throw new Error("Missing runtime stub");
+      const checks: object[] = [];
+      send.mockImplementation(async (...args) => {
+        const command = args[1];
+        if (command.type !== "ProviderOp" || command.op.type !== "checkBranch")
+          return base(...args);
+        checks.push(command.op);
+        const ack = await acceptRuntimeCommand(...args);
+        if (gate) {
+          gate.arrive();
+          await gate.released;
+        }
+        return {
+          ...ack,
+          result:
+            answer === "fail"
+              ? { ok: false, error: { class: "transient", message: "unavailable" } }
+              : { ok: true, value: answer },
+        };
+      });
+      return checks;
+    }
+
+    it("replaces the row for a plain member and leaves the old hook visible", async () => {
+      await create();
+      await task("finished", 1, null, REPO);
+      await finish("finished");
+      await quarantine(REPO, { webhookId: "77" });
+      await writer.query("update project_git_remotes set forge_automation='{}'");
+      await writer.db.update(members).set({ role: "member" });
+      const result = await verify();
+      expect(result).toEqual({
+        remoteId: expect.any(String) as string,
+        defaultBranch: "main",
+        missingBranch: null,
+      });
+      expect(result.remoteId).not.toBe(oldId);
+      expect(await old()).toMatchObject({
+        state: "retired",
+        forgeRepoId: null,
+        webhookId: null,
+        forgeAutomation: null,
+      });
+      const next = await readProjectRemote(writer.db, { ...owner, id: result.remoteId });
+      expect(next).toMatchObject({
+        name: "origin",
+        state: "attached",
+        isDefault: true,
+        forgeRepoId: "41",
+        repoUrl: REPO,
+        webhookId: null,
+        forgeAutomation: null,
+      });
+      expect(
+        await writer.db
+          .select({ dueAt: projectHookReconciles.dueAt })
+          .from(projectHookReconciles)
+          .where(eq(projectHookReconciles.remoteId, result.remoteId)),
+      ).toEqual([{ dueAt: expect.any(Date) as Date }]);
+      expect(await remoteApi().get(owner)).toMatchObject({
+        orphanedHooks: ["origin (previous attachment)"],
+        remotes: [{ id: result.remoteId }],
+      });
+    });
+
+    it.each(["pat", "app", "gitlab group"] as const)(
+      "keeps an existing saved branch (%s)",
+      async (source) => {
+        const repoUrl = source === "gitlab group" ? GITLAB_REPO : REPO;
+        if (source === "pat") await create();
+        else if (source === "app") {
+          await app("90");
+          await storeIssuer();
+        } else await seedRecoveryGroupBot("gitlab.example");
+        await branchRuntime();
+        await quarantine(repoUrl, { defaultBranch: "develop" });
+        const checks = answerBranch({ exists: true });
+        const run = async () => {
+          const result = await verify();
+          expect(result).toMatchObject({ defaultBranch: "develop", missingBranch: null });
+          expect(
+            await readProjectRemote(writer.db, { ...owner, id: result.remoteId }),
+          ).toMatchObject({ defaultBranch: "develop", forgeRepoId: "41", state: "attached" });
+        };
+        if (source === "app") await withMintServer(() => 200, run);
+        else await run();
+        expect(checks).toEqual([
+          { type: "checkBranch", branch: "develop", expectedRepositoryId: "41" },
+        ]);
+      },
+    );
+
+    it("reports a deleted branch, and refuses when it cannot be checked", async () => {
+      await create();
+      await branchRuntime();
+      await quarantine(REPO, { defaultBranch: "develop" });
+      const send = vi.mocked(sendRuntimeCommand);
+      const base = send.getMockImplementation();
+      answerBranch("fail");
+      await unchanged(verify, { code: "BAD_REQUEST" });
+      if (base) send.mockImplementation(base);
+      answerBranch({ exists: false });
+      expect(await verify()).toMatchObject({ defaultBranch: "main", missingBranch: "develop" });
+    });
+
+    it("offers no temporary branch while the check is out, and goes stale on a settings change", async () => {
+      await create();
+      await branchRuntime();
+      await quarantine(REPO, { defaultBranch: "develop" });
+      const gate = makeGate();
+      answerBranch({ exists: true }, gate);
+      const operation = verify();
+      try {
+        await awaitGateBeforeSettle(gate, operation, "branch reply");
+        await assertSessionConnectionFree(reader);
+        expect(await writer.query("select state, default_branch from project_git_remotes")).toEqual(
+          [{ state: "quarantined", default_branch: "develop" }],
+        );
+        await attachRemote(GITLAB_REPO, "41");
+      } finally {
+        gate.release();
+      }
+      await expect(operation).rejects.toMatchObject({ code: "CONFLICT" });
+      expect(await old()).toMatchObject({ state: "quarantined", defaultBranch: "develop" });
+    });
+
+    it("refuses strangers, stale settings, missing access, duplicates and unusable URLs", async () => {
+      await quarantine();
+      await unchanged(verify, { code: "BAD_REQUEST" });
+      await create();
+      const edit = await target();
+      await unchanged(() => remoteApi().verify({ ...edit, version: "stale" }), {
+        code: "CONFLICT",
+      });
+      await writer.db.insert(users).values({
+        id: "stranger",
+        email: "stranger@fixtures.test",
+        name: "Stranger",
+      });
+      const stranger = settingsCaller(reader.db, "stranger");
+      await unchanged(() => stranger.verify(edit), { code: "FORBIDDEN" });
+      await unchanged(() => stranger.remove(edit), { code: "FORBIDDEN" });
+
+      // The same repository under another URL only shows once its ID is proven.
+      await writer.db.insert(projectGitRemotes).values({
+        ...owner,
+        ...repositoryCoordinates(OTHER_REPO),
+        id: "renamed",
+        name: "renamed",
+        state: "attached",
+        forgeRepoId: "41",
+        defaultBranch: "main",
+      });
+      await unchanged(verify, { code: "CONFLICT", message: /already in use/ });
+      await expect(remoteApi().verify(await target("renamed"))).rejects.toMatchObject({
+        code: "CONFLICT",
+      });
+      await writer.db.delete(projectGitRemotes).where(eq(projectGitRemotes.id, "renamed"));
+      await writer.query("update project_git_remotes set repo_url=$1", [REPO + "/tree/main"]);
+      await unchanged(verify, { code: "PRECONDITION_FAILED", message: /Remove it/ });
+    });
+
+    it("is held by open work on migrated history, as Add is, and never by finished work", async () => {
+      await create();
+      const pin = await history();
+      await task("pinned", 1, pin);
+      await quarantine("http://github.com/team/app");
+      await unchanged(verify, { code: "PRECONDITION_FAILED", message: /resumable tasks/ });
+      await finish("pinned");
+
+      // A leftover worktree names the repository by its HTTPS address.
+      await task("leftover", 4, null);
+      await finish("leftover");
+      await writer.db.insert(agents).values({
+        taskId: "leftover",
+        roleId: "verify-role",
+        state: "unknown",
+        agentConfig: { type: "claude", model: "sonnet" },
+        worktreePath: "/worktree",
+        branchName: "local",
+        wireName: "worker",
+        executionProjectId: PROJECT,
+        executionRepo: {
+          kind: "git",
+          projectId: PROJECT,
+          repoUrl: REPO,
+          gitProvider: "github",
+          defaultBranch: "main",
+          readOnly: false,
+        },
+      });
+      await unchanged(verify, { code: "PRECONDITION_FAILED", message: /workspace cleanup/ });
+      await writer.query("update agents set worktree_path='' where task_id='leftover'");
+      expect(await remoteApi().remove(await target())).toMatchObject({
+        retirement: { kind: "settled" },
+      });
+      const add = async () => {
+        const preview = await remoteApi().probe({ ...owner, repoUrl: REPO });
+        const { version } = await remoteApi().get(owner);
+        return remoteApi().add({ ...owner, version, preview, name: "origin" });
+      };
+      await task("late", 2, pin);
+      await expect(add()).rejects.toMatchObject({ message: /resumable tasks/ });
+      await finish("late");
+      const { remoteId } = await add();
+
+      // Once recovered, the repository follows the ordinary closed-task rule.
+      await task("current", 3, remoteId);
+      await finish("current");
+      await expect(remoteApi().remove(await target(remoteId))).rejects.toThrow(/resumable tasks/);
+    });
+
+    it("keeps finished history binding for a repository that was never quarantined", async () => {
+      await create();
+      await task("pinned", 1, await history());
+      await finish("pinned");
+      const preview = await remoteApi().probe({ ...owner, repoUrl: REPO });
+      const { version } = await remoteApi().get(owner);
+      await expect(
+        remoteApi().add({ ...owner, version, preview, name: "origin" }),
+      ).rejects.toMatchObject({ message: /resumable tasks/ });
+    });
+
+    it("lets a corrected URL be added after an unusable one is removed", async () => {
+      await create();
+      await quarantine(REPO + "/tree/main");
+      expect(await remoteApi().remove(await target())).toMatchObject({
+        retirement: { kind: "settled" },
+      });
+      const preview = await remoteApi().probe({ ...owner, repoUrl: REPO });
+      const { version } = await remoteApi().get(owner);
+      const { remoteId } = await remoteApi().add({ ...owner, version, preview, name: "origin" });
+      expect((await remoteApi().get(owner)).remotes).toMatchObject([
+        { id: remoteId, name: "origin", state: "attached" },
+      ]);
+    });
+
+    it("does not adopt Forge conversations from before the upgrade", async () => {
+      await app("90");
+      await storeIssuer();
+      await branchRuntime();
+      await quarantine();
+      const owns = async (remoteId: string) => {
+        const authority = await prepareForgeRemoteAuthority(writer.db, { ...owner, remoteId });
+        if (!authority) throw new Error("Missing attachment authority");
+        const { anchor } = authority;
+        const frozen = {
+          provider: authority.provider,
+          accountId,
+          config: authority.config,
+          repository: authority.repository,
+          lifecycleRevision: anchor.lifecycleRevision,
+          accessRevision: anchor.accessRevision,
+          secretId: null,
+          secretUpdatedAt: null,
+        };
+        return writer.db.transaction((tx) =>
+          verifyRetainedForgeRoutingOrigin(tx, authority, {
+            accessTarget: { kind: "github_repository", frozen },
+            connectionKey: forgeConnectionKey(authority.provider, authority.config),
+            projectId: PROJECT,
+          }),
+        );
+      };
+      await withMintServer(
+        () => 200,
+        async () => {
+          expect(await owns((await verify()).remoteId)).toBe(false);
+        },
+      );
+      // The same evidence would match an attachment that kept the converted ID.
+      await writer.query("update project_git_remotes set state='retired', is_default=false");
+      await writer.query(
+        "update project_git_remotes set state='attached', is_default=true, forge_repo_id='41' where id=$1",
+        [oldId],
+      );
+      expect(await owns(oldId)).toBe(true);
+    });
+  });
+
   // Shared publication transitions need one authority each. Keep both when the
   // credential path or race changes, e.g. scalar rollover and goal promotion.
   it.each([
@@ -10244,7 +10628,6 @@ describePostgres("account Git PAT authority races", () => {
             .update(projectGitRemotes)
             .set({ forgeAutomation: { ...automation, repositoryId: "43" } })
             .where(eq(projectGitRemotes.id, replacement.id));
-          const { insertTaskWithBaselineState } = await import("../helpers/postgres-task-state");
           const { installLegacyTaskStatusPreset } = await import("../helpers/task-state-preset");
           const same = scenario === "review-reuse-same";
           const userId = same ? actorUserId : secondUser;

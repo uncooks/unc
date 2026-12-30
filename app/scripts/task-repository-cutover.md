@@ -7,6 +7,7 @@ Deploy the application, workers, relays and runtimes as one matched release. Reh
 3. With the original keys, `UNC_PUBLIC_URL` and `UNC_ACCOUNT_SUBDOMAINS` configured, run `pnpm db:migrate` from the application package. Keep ingress closed. This requires only database access; migration neither contacts providers nor modifies volumes. The runner checks the drain before copying repository owners. The repository copy and its ledger entry commit together. The retirement tail then installs `20261220201649_retire_scalar_repository_seed_triggers`, followed by `20261220201653_drop_scalar_project_git_columns`. The tail retains attachment and Slack invalidation and removes the project Git columns.
 4. If interrupted, keep everything stopped and rerun `pnpm db:migrate` with the same build and configuration. The additive token type and account schema may already be committed even when the runner refuses conversion. Do not edit the journal.
 5. On success, start the matched release and reopen ingress and writes. No separate verification or activation step is required.
+6. A repository that the migration could not confirm is shown as **Quarantined** in the project settings under Repository & Git, and new Code tasks cannot use it. **Verify** attaches it; any organization member can do this once an integration covers the repository. **Remove** frees its name and URL; this takes an organization admin or owner.
 
 ## Isolated rehearsal only
 

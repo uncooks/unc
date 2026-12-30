@@ -1044,6 +1044,22 @@ export async function probeRemote(
   return result;
 }
 
+/** Check a branch of the repository a probe just proved, before any attachment exists. */
+export async function checkSetupBranch(
+  db: AppDb,
+  handle: Awaited<ReturnType<typeof probeRemote>>,
+  actor: SetupActor,
+  branch: string,
+) {
+  const proof = proofs.get(handle);
+  if (!proof) throw new CoverageChangedError();
+  const { exists } = await provider(db, proof.anchor, undefined, {
+    kind: "setup",
+    actor,
+  }).checkBranch(branch, proof.repoId);
+  return exists;
+}
+
 /** @public Call first in READ COMMITTED create/attach; persist only the returned coordinates in that transaction. */
 export async function confirmRemoteProbe(
   tx: Tx,

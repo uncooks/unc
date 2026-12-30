@@ -21,6 +21,7 @@ import { captureBackgroundErrors } from "./helpers/background-errors";
 import { startFakeGitLabProvider, type FakeGitLabProvider } from "./helpers/fake-gitlab";
 import {
   ACCESS_DENIED_MESSAGE,
+  NO_CREDENTIAL_MESSAGE,
   RemoteFixtures,
   SETUP_CHANGED_MESSAGE,
   createRealProject,
@@ -2360,6 +2361,82 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       await expect(section.getByTestId("project-remote-recovery-origin")).toBeVisible();
       expect(inputsOf(f, "projectRemotes.add")).toEqual([
         expect.objectContaining({ name: "primary", projectId: project.id }),
+      ]);
+    });
+
+    test(`a quarantined repository is verified, or removed and added again (${viewport})`, async ({
+      page,
+    }) => {
+      const f = await start(page);
+      const project = await realProject(page, "recovered");
+      const url = repoUrl(`${project.slug}-app`);
+      const quarantined = {
+        name: "origin",
+        repoUrl: url,
+        state: "quarantined",
+        defaultBranch: "develop",
+      } as const;
+      f.repository(url);
+      const first = f.seedRemote(project, quarantined);
+      f.leaveHook(project.id, "origin");
+      f.deletedBranches.add("develop");
+      await openSettings(page, project.id, viewport);
+      const section = await remotesSection(page);
+      const row = section.getByTestId("project-remote-recovery-origin");
+      await expect(row).toContainText("Verify it to attach it, or remove it.");
+      const version = f.versionOf(project.id);
+
+      // Nothing covers it yet: the refusal stays in the row, and nothing changes.
+      await row.getByTestId("project-remote-verify-origin").click();
+      await expect(row.getByTestId("project-remote-verify-problem")).toHaveText(
+        NO_CREDENTIAL_MESSAGE,
+        { timeout: UI_TIMEOUT },
+      );
+      expect(f.versionOf(project.id)).toBe(version);
+
+      f.grant(url, APP);
+      const held = f.hold("verify");
+      await row.getByTestId("project-remote-verify-origin").click();
+      await held.arrived;
+      await expect(row.getByTestId("project-remote-verify-origin")).toBeDisabled();
+      await expect(row.getByTestId("project-remote-verify-problem")).toHaveCount(0);
+      held.release();
+      await expect(section.getByTestId("project-remote-url")).toHaveText(url, {
+        timeout: UI_TIMEOUT,
+      });
+      await expect(row).toHaveCount(0);
+      await expect(
+        page.getByText("Branch develop no longer exists, so the default branch is now main."),
+      ).toBeVisible();
+      await expect(section).toContainText(
+        "Webhook deletion could not be confirmed for origin (previous attachment).",
+      );
+      const target = { accountId: seed.organizationId, projectId: project.id, version };
+      expect(inputsOf(f, "projectRemotes.verify")).toEqual([
+        { ...target, remoteId: first },
+        { ...target, remoteId: first },
+      ]);
+
+      // Removing one frees its name and URL.
+      const other = await realProject(page, "released");
+      f.seedRemote(other, { ...quarantined, defaultBranch: "main" });
+      await openSettings(page, other.id, viewport);
+      await section.getByTestId("project-remote-remove-origin").click();
+      const dialog = page.getByTestId("project-remote-remove-dialog");
+      await expect(dialog).toContainText("become available again");
+      await dialog.getByTestId("project-remote-remove-submit").click();
+      await expect(dialog).toHaveCount(0, { timeout: UI_TIMEOUT });
+      await expect(row).toHaveCount(0);
+      const form = await openAttach(page);
+      await form.getByTestId("project-remote-url-input").fill(url);
+      await expectCovered(form, "project-remote-coverage");
+      await form.getByTestId("project-remote-submit").click();
+      await expect(section.getByTestId("project-remote-url")).toHaveText(url, {
+        timeout: UI_TIMEOUT,
+      });
+      expect(f.remotesOf(other.id).map(({ name, state }) => ({ name, state }))).toEqual([
+        { name: "origin", state: "retired" },
+        { name: "origin", state: "attached" },
       ]);
     });
 

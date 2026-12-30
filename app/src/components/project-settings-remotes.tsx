@@ -71,6 +71,7 @@ import {
   reverifyRemote,
   setDefaultRemote,
   updateRemoteBranch,
+  verifyRemote,
   watchRetirement,
   type ProjectRemote,
   type ProjectRemotesView,
@@ -100,6 +101,10 @@ const RECOVERY_STATE_LABEL: Record<string, string> = {
 /** A repository URL in lists and dialogs, where the scheme is noise. */
 function shortRepositoryUrl(url: string): string {
   return url.replace(/^https:\/\//, "");
+}
+
+function recoverySummary(remote: ProjectRemote): string {
+  return `${shortRepositoryUrl(remote.repoUrl)} · ${RECOVERY_STATE_LABEL[remote.state] ?? remote.state}`;
 }
 
 /**
@@ -148,7 +153,7 @@ export function useProjectRemotes(owner: RemoteOwner) {
   return {
     view,
     attached: view?.remotes.filter((remote) => remote.state === "attached") ?? [],
-    /** Only retiring rows can resume removal. */
+    /** Quarantined rows can be verified or removed; retiring rows resume removal. */
     recovery: view?.remotes.filter((remote) => remote.state !== "attached") ?? [],
     pending: query.isPending,
     error: view ? null : error,
@@ -270,26 +275,30 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
     }));
   }
 
-  const recovery = remotes.recovery.map((remote) => (
-    <SettingsRow
-      key={remote.id}
-      label={<span className="text-t3">{remote.name}</span>}
-      description={`${shortRepositoryUrl(remote.repoUrl)} · ${RECOVERY_STATE_LABEL[remote.state] ?? remote.state}`}
-      className={STACK_NARROW}
-      data-testid={`project-remote-recovery-${remote.name}`}
-    >
-      {view && remote.state === "retiring" ? (
-        <RemoveRemoteDialog
-          key={view.version}
-          owner={owner}
-          remote={remote}
-          view={view}
-          last={false}
-          open
-        />
-      ) : null}
-    </SettingsRow>
-  ));
+  const recovery = remotes.recovery.map((remote) =>
+    view && remote.state === "quarantined" ? (
+      <QuarantinedRow key={remote.id} owner={owner} remote={remote} view={view} />
+    ) : (
+      <SettingsRow
+        key={remote.id}
+        label={<span className="text-t3">{remote.name}</span>}
+        description={recoverySummary(remote)}
+        className={STACK_NARROW}
+        data-testid={`project-remote-recovery-${remote.name}`}
+      >
+        {view && remote.state === "retiring" ? (
+          <RemoveRemoteDialog
+            key={view.version}
+            owner={owner}
+            remote={remote}
+            view={view}
+            last={false}
+            open
+          />
+        ) : null}
+      </SettingsRow>
+    ),
+  );
   let body: ReactNode;
   if (remotes.pending) body = <SettingsLoading />;
   else if (!view)
@@ -423,6 +432,104 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
       ) : null}
       {body}
     </SettingsSection>
+  );
+}
+
+/** A repository the settings conversion could not confirm: verify it, or remove it. */
+function QuarantinedRow({
+  owner,
+  remote,
+  view,
+}: {
+  owner: RemoteOwner;
+  remote: ProjectRemote;
+  view: ProjectRemotesView;
+}) {
+  const utils = trpc.useUtils();
+  const [verifying, setVerifying] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+
+  async function verify(): Promise<void> {
+    if (verifying) return;
+    setVerifying(true);
+    setProblem(null);
+    const result = await verifyRemote(utils, {
+      ...owner,
+      version: view.version,
+      remoteId: remote.id,
+    });
+    setVerifying(false);
+    if (result.kind === "refused") setProblem(result.message);
+    else if (result.kind === "uncertain") setProblem(UNCONFIRMED_REMOTE_CHANGE);
+    else if (result.verified?.missingBranch)
+      // The attached repository has replaced this row, so the row cannot say it.
+      toast.warning(
+        `Repository verified. Branch ${result.verified.missingBranch} no longer exists, so the default branch is now ${result.verified.defaultBranch}.`,
+      );
+    else toast.success("Repository verified.");
+  }
+
+  return (
+    <SettingsRow
+      label={<span className="text-t3">{remote.name}</span>}
+      description={
+        <>
+          <span className="block wrap-anywhere">{recoverySummary(remote)}</span>
+          <span className="block">
+            unc could not confirm this repository during an upgrade. Verify it to attach it, or
+            remove it.
+          </span>
+          {problem ? (
+            <span
+              role="alert"
+              className="block text-[var(--tone-error)]"
+              data-testid="project-remote-verify-problem"
+            >
+              {problem}
+            </span>
+          ) : null}
+        </>
+      }
+      className={STACK_NARROW}
+      data-testid={`project-remote-recovery-${remote.name}`}
+    >
+      <span className="flex shrink-0 flex-wrap items-center gap-2">
+        <button
+          type="button"
+          className="btn btn-success"
+          data-testid={`project-remote-verify-${remote.name}`}
+          disabled={verifying}
+          onClick={() => {
+            void verify();
+          }}
+        >
+          {verifying ? <Spinner className="size-4" /> : null}
+          Verify
+        </button>
+        <button
+          type="button"
+          className="btn btn-danger"
+          data-testid={`project-remote-remove-${remote.name}`}
+          disabled={verifying}
+          onClick={() => {
+            setRemoving(true);
+          }}
+        >
+          Remove
+        </button>
+      </span>
+      <RemoveRemoteDialog
+        owner={owner}
+        remote={remote}
+        view={view}
+        last={false}
+        open={removing}
+        onClose={() => {
+          setRemoving(false);
+        }}
+      />
+    </SettingsRow>
   );
 }
 
@@ -1197,6 +1304,11 @@ function RemoveRemoteDialog({
             <p className="text-13 text-t2">
               It is this project&apos;s only repository. The project returns to no Git: new tasks
               work in a scratch workspace. {TASK_HISTORY_KEPT}
+            </p>
+          ) : remote.state === "quarantined" ? (
+            <p className="text-13 text-t2">
+              The name {remote.name} and {shortRepositoryUrl(remote.repoUrl)} become available
+              again. {TASK_HISTORY_KEPT}
             </p>
           ) : (
             <p className="text-13 text-t2">

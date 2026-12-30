@@ -2441,7 +2441,7 @@ export const projectGitRemotes = pgTable(
       "project_git_remotes_state_check",
       sql`${t.state} IN ('attached','retiring','retired','quarantined')
       AND (NOT ${t.isDefault} OR ${t.state} = 'attached')
-      AND (${t.state} = 'quarantined' OR ${t.forgeRepoId} IS NOT NULL)`,
+      AND (${t.state} <> 'attached' OR ${t.forgeRepoId} IS NOT NULL)`,
     ),
     check(
       "project_git_remotes_identity_check",

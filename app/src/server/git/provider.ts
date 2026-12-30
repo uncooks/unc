@@ -449,7 +449,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         ? [PINNED_PUBLICATION_CAPABILITY, "pinned-merge-v1"]
         : this.snapshot.baseProvision
           ? REPOSITORY_BOUND_PROVISION_CAPABILITIES
-          : this.snapshot.setupActor?.branchEdit
+          : this.snapshot.setupActor && op.type === "checkBranch"
             ? ["settings-branch-proof-v1"]
             : undefined;
     for (let attempt = 0; ; attempt += 1) {
@@ -859,9 +859,16 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       { readOnly: true },
     );
   }
-  checkBranch(branch: string) {
+  /** Setup has no attachment yet, so its caller supplies the repository ID it just proved. */
+  checkBranch(branch: string, provenRepositoryId?: string) {
     return this.run(
-      { type: "checkBranch", branch, ...this.frozenPermissionIdentity() },
+      {
+        type: "checkBranch",
+        branch,
+        ...(provenRepositoryId
+          ? { expectedRepositoryId: provenRepositoryId }
+          : this.frozenPermissionIdentity()),
+      },
       providerOpResultSchemas.checkBranch,
     );
   }
@@ -1508,6 +1515,14 @@ function checkRemoteOperation(
     )
       return;
     if (
+      op.type === "checkBranch" &&
+      actor &&
+      !actor.recovery &&
+      op.expectedRepositoryId &&
+      (!anchor.forgeRepoId || op.expectedRepositoryId === anchor.forgeRepoId)
+    )
+      return;
+    if (
       op.type === "verifyGitPatRepository" &&
       op.expectedRepositoryId &&
       (!anchor.forgeRepoId || op.expectedRepositoryId === anchor.forgeRepoId)
@@ -1738,7 +1753,9 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               (await finishRemoteFence(
                 tx,
                 anchor,
-                !setupActor?.recovery && op.type === "verifyGitPatRepository"
+                !setupActor?.recovery &&
+                  (op.type === "verifyGitPatRepository" ||
+                    (op.type === "checkBranch" && anchor.remoteId === null))
                   ? op.expectedRepositoryId
                   : undefined,
                 "read",
@@ -1746,7 +1763,9 @@ const remoteDispatchPolicy = defineDispatchPolicy(
                   branchIndependent:
                     forgeCommand !== null ||
                     op.type === "resolveTagCommit" ||
-                    (op.type === "checkBranch" && !setupActor?.branchEdit) ||
+                    (op.type === "checkBranch" &&
+                      anchor.remoteId !== null &&
+                      !setupActor?.branchEdit) ||
                     op.type === "checkUserPushAccess" ||
                     (anchor.remoteId !== null && op.type === "branch_rules")
                       ? true

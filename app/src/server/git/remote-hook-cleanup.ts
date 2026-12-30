@@ -1732,10 +1732,8 @@ export function createRemoteHookCleanup(deps: {
       throw new Error("Remote belongs to a missing or deleting project");
     const { remote } = owner;
     if (remote.state === "retired") return readDrain(tx, remote, await dueWorkTime(tx));
-    if (remote.state !== "attached" && remote.state !== "retiring")
-      throw new Error("Remote cannot be retired");
     if (await deps.admission.hasPending(tx, ref)) return { kind: "pending", notBefore: null };
-    if (remote.state === "attached")
+    if (remote.state !== "retiring")
       await retireProjectRemote(tx, { ...ref, id: ref.remoteId }, "retiring");
     const now = await dueWorkTime(tx);
     await tx

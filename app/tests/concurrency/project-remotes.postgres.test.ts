@@ -132,7 +132,7 @@ import {
 import { proveBotWriteAccess, seedGitlabBot } from "../helpers/fake-gitlab-bot";
 import { setTestDb } from "@/server/db/client";
 import { and, eq, sql } from "drizzle-orm";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import {
   accounts,
@@ -3569,6 +3569,245 @@ describePostgres("project remote storage", () => {
     const old = encryptAppSecret({ ...ref, table: "projects", rowId: attached.projectId }, "hook");
     expect(() => decryptAppSecret(ref, old)).toThrow();
     expect(decryptAppSecret(ref, encryptAppSecret(ref, "hook"))).toBe("hook");
+  });
+
+  it("keeps the state rules when a row without a repository ID retires", async () => {
+    const { db } = first;
+    const row = await db.transaction((tx) =>
+      insertProjectRemote(tx, { ...repo, state: "quarantined", forgeRepoId: null }),
+    );
+    await first.query("update project_git_remotes set forge_automation='{}' where id=$1", [row.id]);
+    for (const change of [
+      "state='attached'",
+      "state='unknown'",
+      "is_default=true",
+      "state='retired',is_default=true",
+    ])
+      await expect(
+        first.query("update project_git_remotes set " + change + " where id=$1", [row.id]),
+        change,
+      ).rejects.toMatchObject({ code: "23514", constraint: "project_git_remotes_state_check" });
+    await expect(db.transaction((tx) => retireProjectRemote(tx, row, "retired"))).rejects.toThrow(
+      "Invalid remote transition",
+    );
+    await db.transaction((tx) => retireProjectRemote(tx, row, "retiring"));
+    const retiring = await readProjectRemote(db, row);
+    expect(retiring).toMatchObject({ state: "retiring", forgeAutomation: null });
+    expect(retiring?.forgeAutomationEpoch).not.toBe(row.forgeAutomationEpoch);
+    await db.transaction((tx) => retireProjectRemote(tx, row, "retired"));
+    expect(await readProjectRemote(db, row)).toMatchObject({ state: "retired", forgeRepoId: null });
+  });
+
+  describe("removes a converted quarantine", () => {
+    type Fixture = Awaited<ReturnType<typeof seedProjectFixture>>;
+    const clone = "https://github.com/team/repo.git";
+    let fixture: Fixture;
+    let ref: { accountId: string; projectId: string };
+    let number = 0;
+    beforeEach(async () => {
+      fixture = await seedProjectFixture(first);
+      ref = { accountId: fixture.accountId, projectId: fixture.projectId };
+      await first.db.insert(members).values({
+        id: "quarantine-member",
+        organizationId: fixture.accountId,
+        userId: fixture.userId,
+        createdAt: new Date(),
+        role: "admin",
+      });
+    });
+    const api = () => remoteSettingsCaller(first, fixture.userId);
+
+    /** The row the settings conversion writes when it cannot prove the repository. */
+    async function quarantine(
+      repoUrl: string,
+      set: Partial<typeof projectGitRemotes.$inferInsert> = {},
+    ) {
+      const id = legacyOriginId(ref);
+      let known;
+      try {
+        known = repositoryCoordinates(repoUrl);
+      } catch {
+        known = null;
+      }
+      await first.db.insert(projectGitRemotes).values({
+        ...ref,
+        id,
+        name: "origin",
+        state: "quarantined",
+        repoUrl,
+        repoUrlKey: known?.repoUrlKey ?? id,
+        origin: known?.origin ?? id,
+        gitProvider: "github",
+        defaultBranch: "main",
+        ...set,
+      });
+      return id;
+    }
+    async function history(repoUrl = clone, forgeRepoId = "42") {
+      const id = "11111111-1111-4111-8111-111111111111";
+      await first.db.insert(projectGitRemotes).values({
+        ...ref,
+        ...repositoryCoordinates(repoUrl),
+        id,
+        name: "history-" + id,
+        state: "retired",
+        forgeRepoId,
+        defaultBranch: "main",
+      });
+      return id;
+    }
+    /** `pin` or `url` is what the task still records of its repository. */
+    async function task(evidence: { pin?: string; url?: string }) {
+      const id = await insertTaskWithBaselineState(first, fixture, { number: ++number });
+      await first.query("update tasks set remote_id=$2, code_target=$3 where id=$1", [
+        id,
+        evidence.pin ?? null,
+        evidence.url
+          ? JSON.stringify({ repository: { provider: "github", repoUrl: evidence.url } })
+          : null,
+      ]);
+      return id;
+    }
+    const finish = (id: string) =>
+      first.query(
+        "update task_states set phase='closed', outcome='success', closure_cause='user', finished_at=now() where task_id=$1",
+        [id],
+      );
+    async function target(remoteId: string) {
+      return { ...ref, remoteId, version: (await api().get(ref)).version };
+    }
+    const state = async (id: string) => (await readProjectRemote(first.db, { ...ref, id }))?.state;
+    const settled = { blockers: [], retirement: { kind: "settled" } };
+    const open = /Close live, queued or resumable tasks/;
+
+    it("with saved automation, an old webhook and finished work, and tells every member about the hook", async () => {
+      const done = await task({ url: clone });
+      const id = await quarantine(clone, { webhookId: "77" });
+      await first.query("update project_git_remotes set forge_automation='{}' where id=$1", [id]);
+      const edit = await target(id);
+      expect(await api().removalPreflight(edit)).toMatchObject({
+        blockers: [expect.stringMatching(open)],
+      });
+      await expect(api().remove(edit)).rejects.toThrow(open);
+      expect(await target(id)).toEqual(edit);
+      await finish(done);
+
+      await first.query("update members set role='member' where user_id=$1", [fixture.userId]);
+      await expect(api().remove(edit)).rejects.toMatchObject({ code: "FORBIDDEN" });
+      expect(await target(id)).toEqual(edit);
+      await first.query("update members set role='admin' where user_id=$1", [fixture.userId]);
+      await expect(api().remove({ ...edit, version: "stale" })).rejects.toMatchObject({
+        code: "CONFLICT",
+      });
+      expect(await api().removalPreflight(edit)).toEqual({ blockers: [], retirement: null });
+      expect(await api().remove(edit)).toMatchObject({
+        ...settled,
+        retirement: { orphan: true },
+      });
+      expect(await readProjectRemote(first.db, { ...ref, id })).toMatchObject({
+        state: "retired",
+        webhookId: null,
+        forgeAutomation: null,
+      });
+
+      // Other abandoned hooks stay with the people who can act on them.
+      await first.db.insert(projectHookCleanups).values({
+        ...ref,
+        id: "unassigned",
+        repoUrl: clone + "-different",
+        provider: "github",
+        hookId: "78",
+        completedAt: new Date(),
+        outcome: "gave_up",
+        orphanReportedAt: new Date(),
+      });
+      expect((await api().get(ref)).orphanedHooks).toEqual(["origin", "historical project hooks"]);
+      await first.query("update members set role='member' where user_id=$1", [fixture.userId]);
+      expect((await api().get(ref)).orphanedHooks).toEqual(["origin"]);
+      await first.query("update project_git_remotes set forge_repo_id='42' where id=$1", [id]);
+      expect(await api().get(ref)).not.toHaveProperty("orphanedHooks");
+    });
+
+    it.each([
+      ["https://github.com/team/repo.git", "https://github.com/Team/repo"],
+      ["http://github.com/team/repo", "https://github.com/team/repo.git"],
+    ])(
+      "only after open work recorded under another spelling closes (%s, %s)",
+      async (saved, url) => {
+        const queued = await task({ url });
+        const elsewhere = await task({ url: "https://github.com/team/unrelated" });
+        const id = await quarantine(saved);
+        expect((await api().removalPreflight(await target(id))).blockers).toEqual([
+          expect.stringMatching(open),
+        ]);
+        await finish(queued);
+        expect(await api().remove(await target(id))).toMatchObject(settled);
+        expect(
+          await first.query("select phase from task_states where task_id=$1", [elsewhere]),
+        ).not.toEqual([{ phase: "closed" }]);
+      },
+    );
+
+    it.each(["legacy", "proven"] as const)(
+      "only after a leftover worktree of an HTTP repository is cleaned (%s checkout)",
+      async (evidence) => {
+        const taskId = await task({});
+        await finish(taskId);
+        const id = await quarantine("http://github.com/team/repo");
+        await first.db.insert(agents).values({
+          taskId,
+          roleId: fixture.roleId,
+          state: "unknown",
+          agentConfig: { type: "claude", model: "sonnet" },
+          worktreePath: "/worktree",
+          branchName: "local",
+          wireName: "worker",
+          executionProjectId: fixture.projectId,
+          executionRepo: {
+            kind: "git",
+            projectId: fixture.projectId,
+            repoUrl: "https://github.com/team/repo.git",
+            gitProvider: "github",
+            defaultBranch: "main",
+            readOnly: false,
+            ...(evidence === "proven" && {
+              effectiveRepoUrl: "https://github.com/team/repo.git",
+              verifiedOwner: {
+                provider: "github",
+                forgeOrigin: "https://github.com",
+                repositoryId: "42",
+              },
+            }),
+          },
+        });
+        await expect(api().remove(await target(id))).rejects.toThrow(/workspace cleanup/);
+        expect(await state(id)).toBe("quarantined");
+        await first.query("update agents set worktree_path='', pid=null where task_id=$1", [
+          taskId,
+        ]);
+        expect(await api().remove(await target(id))).toMatchObject(settled);
+      },
+    );
+
+    it("only after open work pinned to its migrated history closes", async () => {
+      const pin = await history();
+      const pinned = await task({ pin });
+      const id = await quarantine("http://github.com/team/repo");
+      const edit = await target(id);
+      expect((await api().removalPreflight(edit)).blockers).toEqual([expect.stringMatching(open)]);
+      await expect(api().remove(edit)).rejects.toThrow(open);
+      await finish(pinned);
+      expect(await api().remove(edit)).toMatchObject(settled);
+    });
+
+    it("without relaxing the closed-task rule for an attached repository", async () => {
+      const { id } = await first.db.transaction((tx) =>
+        insertProjectRemote(tx, { ...repo, ...ref }),
+      );
+      await finish(await task({ pin: id }));
+      await expect(api().remove(await target(id))).rejects.toThrow(open);
+      expect(await state(id)).toBe("attached");
+    });
   });
 
   async function seedGithubPat(
