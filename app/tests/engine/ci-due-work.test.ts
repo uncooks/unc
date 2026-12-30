@@ -8,6 +8,7 @@ import { resetServerEnvCache } from "@/env/server";
 import { extractUploadIds } from "@/lib/upload-refs";
 import {
   accountIntegrations,
+  agents,
   artifacts,
   externalFailureCauses,
   fileBlobs,
@@ -15,16 +16,25 @@ import {
   integrationInbox,
   integrationInboxDeliveries,
   pendingAgentInputs,
+  projectGitRemotes,
   projectLoops,
   projectSubscriptions,
+  runtimes,
+  taskEffects,
+  taskStates,
   tasks,
   uploads,
 } from "@/server/db/schema";
+import { flushBackgroundWork } from "@/server/engine/background";
+import { sweepOwnerlessPendingInputs } from "@/server/engine/pending-input-outbox";
+import * as routedStart from "@/server/engine/routed-task-start";
 import { gitHubCheckRunSettlement } from "@/server/git/ci-settlement";
 import { GitProviderError } from "@/server/git/errors";
 import { RuntimeGitProvider } from "@/server/git/provider";
+import { remoteWorkBlockers } from "@/server/git/remote-settings";
 import {
   connectRemoteForgeAutomation,
+  disconnectRemoteForgeAutomation,
   getRemoteForgeAutomationStatus,
 } from "@/server/integrations/forge/automation";
 import {
@@ -36,15 +46,21 @@ import { admitEvidence } from "@/server/integrations/forge/ci-demand";
 import { createForgeMachine } from "@/server/integrations/forge/machine";
 import { createForgeMachineJobs } from "@/server/integrations/forge/machine-jobs";
 import { CI_KEY } from "@/server/integrations/forge/machine-inbox";
-import { readCommitChecksValueSchema } from "@/server/runtime/protocol";
+import * as runtimeCommands from "@/server/runtime/commands";
+import { readCommitChecksValueSchema, RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
 import { setFileStorageForTests } from "@/server/storage";
 import { MemoryFileStorage } from "../helpers/memory-file-storage";
+import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
+import { NORMAL_RUNTIME_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
 import { externalFailureRouter } from "@/server/trpc/routers/external-failure";
+import { taskRouter } from "@/server/trpc/routers/task";
 import { ciInventory, ciLoopFixture } from "../helpers/ci-loop";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
 import { forgeAutomationChoices } from "../helpers/forge-routing";
+import { checkedSpyOn, runSendBoundary } from "../helpers/runtime-command-mocks";
+import { connectTestRuntime } from "../helpers/runtime-fixtures";
 import { readUploadText } from "../helpers/upload-storage";
 
 const head = "a".repeat(40);
@@ -400,9 +416,9 @@ describe.each(["github", "gitlab"] as const)("CI of a %s commit no live task own
     resetServerEnvCache();
   });
 
-  function failuresFor(f: Awaited<ReturnType<typeof ciLoopFixture>>) {
+  function viewer(f: Awaited<ReturnType<typeof ciLoopFixture>>) {
     const now = new Date();
-    return externalFailureRouter.createCaller({
+    return {
       db,
       session: {
         session: {
@@ -424,8 +440,10 @@ describe.each(["github", "gitlab"] as const)("CI of a %s commit no live task own
           updatedAt: now,
         },
       },
-    });
+    };
   }
+  const failuresFor = (f: Awaited<ReturnType<typeof ciLoopFixture>>) =>
+    externalFailureRouter.createCaller(viewer(f));
 
   it("makes one task with its log attached, and repeats add nothing", async () => {
     const f = await ciLoopFixture(db, provider);
@@ -449,6 +467,174 @@ describe.each(["github", "gitlab"] as const)("CI of a %s commit no live task own
     expect(await f.created()).toHaveLength(1);
     expect(details).toHaveBeenCalledOnce();
   });
+
+  /** Coordinators of the loop's only task, with the state an unstarted task keeps in setup. */
+  async function startOf(f: Awaited<ReturnType<typeof ciLoopFixture>>) {
+    const task = required(await f.created());
+    const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, task.id));
+    const owned = await db.select().from(agents).where(eq(agents.taskId, task.id));
+    return {
+      task,
+      phase: state?.phase,
+      requested: task.autoStartRequestedAt !== null,
+      coordinators: owned.filter((agent) => agent.wireName === "coordinator"),
+    };
+  }
+
+  /** The loop's task before its first start attempt, as when the kick after routing is lost. */
+  async function queuedStart(f: Awaited<ReturnType<typeof ciLoopFixture>>) {
+    await f.hook();
+    await f.read();
+    vi.spyOn(routedStart, "startRoutedTask").mockResolvedValueOnce("waiting");
+    await f.route();
+    const start = await startOf(f);
+    expect(start).toMatchObject({ phase: "setup", requested: true, coordinators: [] });
+    return start.task;
+  }
+
+  /** Accept every command and record the ones that pass their send checks. */
+  function acceptCommands() {
+    const sent: string[] = [];
+    checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(async (...args) => {
+      await runSendBoundary(args, () => void sent.push(args[1].type));
+      return {
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: String(args[4]),
+        accepted: true,
+      };
+    });
+    return sent;
+  }
+
+  it("starts the task on its own", async () => {
+    const sent = acceptCommands();
+    const f = await ciLoopFixture(db, provider);
+    await f.hook();
+    await f.read();
+    await f.route();
+    const start = await startOf(f);
+    expect(start).toMatchObject({ phase: "plan", requested: false });
+    expect(start.coordinators).toHaveLength(1);
+    expect(start.task.createdBy).toBe(f.userId);
+    await flushBackgroundWork();
+    expect(sent.filter((type) => type === "SpawnAgent")).toHaveLength(1);
+  });
+
+  it("starts a queued task on the next attempt", async () => {
+    acceptCommands();
+    const f = await ciLoopFixture(db, provider);
+    const task = await queuedStart(f);
+    expect(await routedStart.startRoutedTask(db, task.id)).toBe("started");
+    const start = await startOf(f);
+    expect(start).toMatchObject({ phase: "plan", requested: false });
+    expect(start.coordinators).toHaveLength(1);
+  });
+
+  it.each(["loop switched off", "repository access revoked"])(
+    "cancels a queued start with its %s",
+    async (change) => {
+      const sent = acceptCommands();
+      const f = await ciLoopFixture(db, provider);
+      const task = await queuedStart(f);
+      if (change === "loop switched off")
+        await db.update(projectLoops).set({ enabled: false }).where(eq(projectLoops.id, f.loop.id));
+      else await f.revoke();
+      expect(await routedStart.startRoutedTask(db, task.id)).toBe("skipped");
+      expect(await startOf(f)).toMatchObject({
+        phase: "setup",
+        requested: false,
+        coordinators: [],
+      });
+
+      const browser = taskRouter.createCaller(viewer(f));
+      const ref = { projectId: f.projectId, taskId: task.id };
+      const { cardChangeSeq } = await browser.repositorySetup(ref);
+      await expect(
+        browser.startTask({
+          ...ref,
+          runtimeId: f.runtimeId,
+          expectedCardChangeSeq: cardChangeSeq,
+          adapterType: "claude",
+          model: "sonnet",
+          action: { kind: "start_task", ownerKind: "task", ownerId: null },
+          commandId: randomUUID(),
+        }),
+      ).rejects.toThrow("Forge start authority is no longer available");
+      expect(await startOf(f)).toMatchObject({ phase: "setup", coordinators: [] });
+      expect(sent).toEqual([]);
+    },
+  );
+
+  it("holds repository removal until a queued start is cancelled", async () => {
+    acceptCommands();
+    const f = await ciLoopFixture(db, provider);
+    const task = await queuedStart(f);
+    expect(task.remoteId).toBeNull();
+    const pending = "Finish or cancel the pending Forge assignment before removal.";
+    const blockers = () =>
+      db.transaction(async (tx) => {
+        const remote = required(
+          await tx.select().from(projectGitRemotes).where(eq(projectGitRemotes.id, f.remoteId)),
+        );
+        return remoteWorkBlockers(tx, remote);
+      });
+    expect(await blockers()).toContain(pending);
+    const ref = { accountId: f.accountId, projectId: f.projectId, remoteId: f.remoteId };
+    const { status } = await getRemoteForgeAutomationStatus(db, ref, f.userId);
+    await disconnectRemoteForgeAutomation(db, { ...ref, expectedEpoch: status.epoch }, f.userId);
+    expect(await blockers()).toContain(pending);
+    expect(await routedStart.startRoutedTask(db, task.id)).toBe("skipped");
+    expect(await blockers()).not.toContain(pending);
+  });
+
+  it.each([
+    ["other", "loop switched off"],
+    ["code", "loop switched off"],
+    ["code", "only repository grant removed"],
+  ] as const)(
+    "never launches a %s task with its %s while its runtime sleeps",
+    async (product, change) => {
+      const sent = acceptCommands();
+      const f = await ciLoopFixture(db, provider, { product });
+      const task = await queuedStart(f);
+      expect(task.remoteId).toBe(product === "code" ? f.remoteId : null);
+      await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, f.runtimeId));
+      expect(await routedStart.startRoutedTask(db, task.id)).toBe("started");
+      expect(sent).toEqual([]);
+      const started = await startOf(f);
+      expect(started.coordinators).toHaveLength(1);
+      expect(started.phase).toBe("plan");
+
+      if (change === "loop switched off")
+        await db.update(projectLoops).set({ enabled: false }).where(eq(projectLoops.id, f.loop.id));
+      else await f.revoke();
+      await connectTestRuntime(db, f.runtimeId);
+      // The refused launch, then every pass that could revive a coordinator with input.
+      for (let pass = 0; pass < 3; pass++) {
+        await db
+          .update(taskEffects)
+          .set({ availableAt: sql`clock_timestamp() - interval '1 second'` })
+          .where(and(eq(taskEffects.taskId, task.id), eq(taskEffects.state, "pending")));
+        await runEffectSweep(db, { kinds: NORMAL_RUNTIME_EFFECT_KINDS });
+        await sweepOwnerlessPendingInputs(db, { runtimeId: f.runtimeId });
+        await flushBackgroundWork();
+      }
+      expect(sent).not.toContain("SpawnAgent");
+      const refused = await startOf(f);
+      expect(refused.task.integrationProvenance?.forgeAssignment?.refused).toBe(true);
+      expect(
+        await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, task.id)),
+      ).toEqual([]);
+      const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, task.id));
+      expect(state).toMatchObject({ phase: "closed", outcome: "error" });
+      const launches = await db
+        .select({ state: taskEffects.state })
+        .from(taskEffects)
+        .where(and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "runtime_spawn")));
+      expect(launches).toEqual([{ state: "dead" }]);
+    },
+  );
 
   it.each(["switched off", "subscribed through another connection"])(
     "reads nothing for a loop %s",

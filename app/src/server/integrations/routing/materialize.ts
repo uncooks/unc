@@ -403,27 +403,26 @@ export async function materializeIntegrationTask(
     codeTarget?.baseBranch ??
     (config.product === "code" ? (baseBranch ?? destination?.anchor.defaultBranch ?? null) : null);
   const edit = stagedRoutingSource(inbox)?.inbox;
-  const forgeStart =
-    remote && !inbox.actor.machine && !inbox.actor.isBot
-      ? {
-          deliveryId: delivery.id,
-          ...(edit
-            ? {
-                edit: {
-                  accessTarget: edit.accessTarget,
-                  actor: edit.actor,
-                  eventType: edit.eventType,
-                },
-              }
-            : {}),
-          runtimeId: runtime.runtime.id,
-          actorId: createdBy,
-          subscriptionId: candidate.subscriptionId,
-          revisionId: revision.id,
-          subjectRevision: inbox.subjectRevision ?? null,
-          baseBranch: launchBase,
-        }
-      : undefined;
+  const forgeStart = remote
+    ? {
+        deliveryId: delivery.id,
+        ...(edit
+          ? {
+              edit: {
+                accessTarget: edit.accessTarget,
+                actor: edit.actor,
+                eventType: edit.eventType,
+              },
+            }
+          : {}),
+        runtimeId: runtime.runtime.id,
+        actorId: createdBy,
+        subscriptionId: candidate.subscriptionId,
+        revisionId: revision.id,
+        subjectRevision: inbox.subjectRevision ?? null,
+        baseBranch: launchBase,
+      }
+    : undefined;
   await createTaskWithLifecycle(tx, {
     task: {
       id,
@@ -435,7 +434,7 @@ export async function materializeIntegrationTask(
       source: getIntegrationProvider(inbox.provider).source,
       workflowId: workflow.id,
       runtimeId: runtime.runtime.id,
-      autoStartRequestedAt: remote && !forgeStart ? null : new Date(),
+      autoStartRequestedAt: new Date(),
       labelId: revision.labelId,
       title: intent.title?.text ?? "",
       brief: intent.brief?.text ?? "",

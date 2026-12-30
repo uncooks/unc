@@ -15,6 +15,7 @@ import {
   withEffectiveActor,
   isEligibleUncUser,
   prepareRoutingWitness,
+  readActorEligibility,
   authorizeRoutingActor,
 } from "../routing/eligibility";
 import { loadEffectiveInbox } from "../routing/occurrence-preparation";
@@ -25,7 +26,7 @@ import {
   lockRemoteRouting,
   remoteRoutingEvidence,
 } from "./remote-routing";
-import { resolveForgeSender, forgePermissionWitnessSchema, FORGE_WITNESS_TTL_MS } from "./sender";
+import { forgePermissionWitnessSchema, FORGE_WITNESS_TTL_MS } from "./sender";
 
 type Task = typeof tasks.$inferSelect;
 type Start = NonNullable<NonNullable<Task["integrationProvenance"]>["forgeStart"]>;
@@ -170,12 +171,9 @@ export async function lockForgeStart(
     .select()
     .from(projectLoopRevisions)
     .where(eq(projectLoopRevisions.id, key.revisionId));
-  if (
-    !revision?.runAsUserId ||
-    revision.projectId !== projectId ||
-    (await resolveForgeSender(tx, inbox)) !== key.actorId
-  )
-    return null;
+  if (!revision?.runAsUserId || revision.projectId !== projectId) return null;
+  const actor = await readActorEligibility(tx, inbox, projectId, revision.runAsUserId);
+  if ("refused" in actor || actor.userId !== key.actorId) return null;
   for (const userId of new Set([revision.runAsUserId, key.actorId])) {
     if (!(await isEligibleUncUser(tx, { accountId: inbox.accountId, projectId, userId })))
       return null;

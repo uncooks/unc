@@ -71,7 +71,10 @@ import { forgeCheckpointSchema } from "@/server/integrations/forge/outbox-reconc
 import { forgeIdentityPrompts } from "@/server/db/schema";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import { HOST_RUNTIME_CAPABILITIES } from "../helpers/runtime-capabilities";
+import * as routedStart from "@/server/engine/routed-task-start";
 import * as taskReview from "@/server/engine/review";
+import * as runtimeCommands from "@/server/runtime/commands";
+import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { attachTaskPullRequest } from "@/server/integrations/routing/pr-attachment";
 import { revalidateResolverOwner } from "@/server/integrations/routing/owner-delivery";
 import { validateIntegrationReopenEvidence } from "@/server/integrations/routing/reopen-evidence";
@@ -185,7 +188,7 @@ import {
   seedDefinitionHash,
   seedProjectLoopCatalog,
 } from "@/server/integrations/routing/loop-publication";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   taskInputMailbox,
   integrationInboxDeliveries,
@@ -7793,6 +7796,43 @@ describe("forge activated webhook to task", () => {
       },
     };
   }
+  it.each([
+    ["github", "starts under its sponsor"],
+    ["gitlab", "starts under its sponsor"],
+    ["github", "stops without its approval"],
+    ["gitlab", "stops without its approval"],
+  ] as const)("a queued start from an approved %s bot %s", async (provider, then) => {
+    onTestFinished(() => void vi.restoreAllMocks());
+    const approved = then === "starts under its sponsor";
+    checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);
+    const f = await wakeForge(provider);
+    const first = await f.sign(501, "@unc implement the bot request");
+    vi.spyOn(routedStart, "startRoutedTask").mockResolvedValueOnce("waiting");
+    await runForgeDeliveryBatch();
+    const taskId = (await delivery(first.deliveryId))?.taskId;
+    if (!taskId) throw new Error("Missing bot task");
+    const start = async () => {
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId));
+      const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, taskId));
+      const owned = await db.select().from(agents).where(eq(agents.taskId, taskId));
+      return {
+        createdBy: task?.createdBy,
+        phase: state?.phase,
+        requested: task?.autoStartRequestedAt !== null,
+        coordinators: owned.filter((agent) => agent.wireName === "coordinator").length,
+      };
+    };
+    const queued = { createdBy: s.userId, phase: "setup", requested: true, coordinators: 0 };
+    expect(await start()).toEqual(queued);
+    await connectTestRuntime(db, runtimeId);
+    if (!approved) await db.delete(projectWakeBots).where(eq(projectWakeBots.entityId, f.entityId));
+    expect(await routedStart.startRoutedTask(db, taskId)).toBe(approved ? "started" : "skipped");
+    expect(await start()).toEqual({
+      ...queued,
+      requested: false,
+      ...(approved ? { phase: "plan", coordinators: 1 } : {}),
+    });
+  });
   it.each(["github", "gitlab"] as const)(
     "sponsored %s installation bot creates through @unc and then only supplies context",
     async (provider) => {
