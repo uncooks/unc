@@ -1694,13 +1694,14 @@ test.describe("Project settings — project remotes on the fixture contract", ()
           notices,
         }),
       );
+    // Notices of one level keep their order, and the bar shows the first.
     await push([
+      notice,
       {
         ...notice,
         message: "Old project token advice",
         action: { ...notice.action, remoteId: undefined },
       },
-      notice,
     ]);
     const card = page.getByTestId("notice-bar");
     await expect(card).toContainText(notice.message);
@@ -1933,6 +1934,7 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       await expect(blocked).toBeVisible();
       await expect(review).toHaveCount(0);
       f.conflict(project.id, "origin", "a".repeat(64));
+      await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
       await review.click();
       const dialog = page.getByRole("dialog").filter({ has: confirm }).last();
       await expect(dialog).toContainText(url);
@@ -3465,10 +3467,11 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     await late.arrived;
     // Another tab removes the added remote, and this tab reads the remotes again on return.
     f.retire(project.id, "docs");
+    // The page reads the project's links and its remotes in one step, a moment after the signal.
     const refreshed = f.mark();
     await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
     await expect
-      .poll(() => callsFor(f, "project.get", project.id, refreshed).length, { timeout: UI_TIMEOUT })
+      .poll(() => f.callsTo("project.listLinks", refreshed).length, { timeout: UI_TIMEOUT })
       .toBeGreaterThan(0);
     // The refresh of the same view queues behind the held read: nothing more is sent yet.
     expect(callsFor(f, "projectRemotes.get", project.id, before)).toHaveLength(1);
@@ -3518,10 +3521,11 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     await form.getByTestId("project-remote-submit").click();
     await late.arrived;
     // This tab reads the remotes again on return; that read queues behind the held one.
+    // The page reads the project's links and its remotes in one step, a moment after the signal.
     const refreshed = f.mark();
     await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
     await expect
-      .poll(() => callsFor(f, "project.get", project.id, refreshed).length, { timeout: UI_TIMEOUT })
+      .poll(() => f.callsTo("project.listLinks", refreshed).length, { timeout: UI_TIMEOUT })
       .toBeGreaterThan(0);
     expect(callsFor(f, "projectRemotes.get", project.id, before)).toHaveLength(1);
     late.release();
@@ -3529,10 +3533,12 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     // Another tab removes the added remote; its signal cancels the read now out, and the
     // read replacing it queues behind that request.
     f.retire(project.id, "docs");
+    // The held request carries the links read as well, so this signal is one that also reads
+    // the organizations: that read goes out in the same step as the new read of the remotes.
     const signalled = f.mark();
-    await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
+    await publishUserSignal(page, { kind: "projectListChanged", accountId: seed.organizationId });
     await expect
-      .poll(() => callsFor(f, "project.get", project.id, signalled).length, {
+      .poll(() => f.callsTo("account.listMine", signalled).length, {
         timeout: UI_TIMEOUT,
       })
       .toBeGreaterThan(0);
