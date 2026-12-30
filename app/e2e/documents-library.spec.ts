@@ -500,7 +500,7 @@ test("attachment refusals belong to open Details, and fall back to one toast aft
         .locator("..")
         .filter({ hasNot: page.getByRole("combobox") });
       await expect(accessFact.getByText("Edit", { exact: true })).toBeVisible();
-      await panel.getByRole("combobox", { name: `Agent access for ${document.title}` }).click();
+      await panel.getByRole("combobox", { name: "Agent access for Project handbook" }).click();
       await page.getByRole("option", { name: "Read", exact: true }).click();
       await expect(accessFact.getByText("Edit", { exact: true })).toBeVisible();
       await button.click();
