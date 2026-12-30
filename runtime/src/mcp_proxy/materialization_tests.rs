@@ -36,7 +36,7 @@ async fn start(context: &MaterializationContext, app: Router) -> (McpProxy, Join
     (proxy, server)
 }
 fn call(proxy: &McpProxy, path: &str) -> reqwest::RequestBuilder {
-    tool_call(proxy, path, "read", json!({}))
+    tool_call(proxy, path, "read", json!({"ref":"unc://project/task/1"}))
 }
 fn tool_call(
     proxy: &McpProxy,

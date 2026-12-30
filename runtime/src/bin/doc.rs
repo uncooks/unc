@@ -21,6 +21,13 @@ enum DocError {
     Client(#[from] DocumentClientError),
     #[error(transparent)]
     Mutation(#[from] unc_runtime::document_mutation::PendingMutationError),
+    #[error("{0}\nOutcome unknown. The write may have been applied. Repeating the write from the same agent directory resumes the saved request.")]
+    UnknownMutation(DocumentClientError),
+    #[error("write succeeded: {reference}; could not read it back: {source}")]
+    ReadAfterWrite {
+        reference: String,
+        source: Box<DocError>,
+    },
     #[error("")]
     Reported,
 }
@@ -99,30 +106,49 @@ async fn run_mutation(
     client: &DocumentClient,
     lock: PendingMutationLock,
     pending: PendingDocumentMutation,
+    resumed: bool,
 ) -> Result<(), DocError> {
     match client
         .mutate(pending.invocation_id, &pending.request)
-        .await?
-    {
+        .await
+        .map_err(|error| {
+            if error.mutation_outcome_unknown() {
+                DocError::UnknownMutation(error)
+            } else {
+                error.into()
+            }
+        })? {
         MutationBusinessResponse::Rejected(message) => {
             let mut stderr = std::io::stderr().lock();
             writeln!(stderr, "doc: {message}").map_err(DocumentClientError::File)?;
+            if resumed {
+                writeln!(stderr, "The earlier attempt may have been applied. Check with `doc get` or `doc list`.")
+                    .map_err(DocumentClientError::File)?;
+            }
             stderr.flush().map_err(DocumentClientError::File)?;
             lock.complete(&pending)?;
             Err(DocError::Reported)
         }
         MutationBusinessResponse::Success(value) => {
-            let result = parse_mutation_result(value)?;
-            let guard = LocalEditGuard::protect(&agent_dir()?, &result.result_ref, false)?;
-            let read = client.read(&result.result_ref).await?;
-            if read.exact_ref != result.result_ref {
-                return Err(DocumentClientError::InvalidResponse(
-                    "document mutation read returned a different exact ref".to_string(),
-                )
-                .into());
+            let result = parse_mutation_result(value).map_err(DocError::UnknownMutation)?;
+            let path = async {
+                let guard = LocalEditGuard::protect(&agent_dir()?, &result.result_ref, false)?;
+                let read = client.read(&result.result_ref).await?;
+                if read.exact_ref != result.result_ref {
+                    return Err(DocumentClientError::InvalidResponse(
+                        "document mutation read returned a different exact ref".to_string(),
+                    )
+                    .into());
+                }
+                record_read_file(&read.path, &read.exact_ref, &guard)?;
+                guard.restore()?;
+                Ok::<_, DocError>(read.path)
             }
-            record_read_file(&read.path, &read.exact_ref, &guard)?;
-            guard.restore()?;
+            .await
+            .map_err(|source| DocError::ReadAfterWrite {
+                reference: result.result_ref.clone(),
+                source: Box::new(source),
+            })?;
             let label = match result.kind {
                 DocumentRefKind::Revision { .. } => "revision",
                 DocumentRefKind::Proposal { .. } => "proposal",
@@ -131,7 +157,7 @@ async fn run_mutation(
             let mut stdout = std::io::stdout().lock();
             writeln!(stdout, "{label}: {}", result.result_ref)
                 .map_err(DocumentClientError::File)?;
-            writeln!(stdout, "file: {}", read.path.display()).map_err(DocumentClientError::File)?;
+            writeln!(stdout, "file: {}", path.display()).map_err(DocumentClientError::File)?;
             if pending.request.tool == "update_document" {
                 let fields: Vec<_> = ["title", "kind", "body"]
                     .into_iter()
@@ -196,8 +222,8 @@ async fn run() -> Result<(), DocError> {
         } => {
             let scratch = document_dir_for_project(&project_slug()?)?;
             let lock = PendingMutationLock::acquire(&scratch)?;
-            let pending = if let Some(saved) = lock.load()? {
-                saved
+            let (pending, resumed) = if let Some(saved) = lock.load()? {
+                (saved, true)
             } else {
                 let body = read_mutation_file(&file)?;
                 let mut arguments = Map::new();
@@ -207,14 +233,14 @@ async fn run() -> Result<(), DocError> {
                 }
                 arguments.insert("body".into(), Value::String(body));
                 arguments.insert("rationale".into(), Value::String(rationale));
-                lock.prepare(NormalizedDocumentMutationRequest::new(
+                let prepared = lock.prepare(NormalizedDocumentMutationRequest::new(
                     "/mcp",
                     "create_document",
                     Value::Object(arguments),
-                ))?
-                .envelope
+                ))?;
+                (prepared.envelope, prepared.replaying)
             };
-            run_mutation(&client, lock, pending).await?;
+            run_mutation(&client, lock, pending, resumed).await?;
         }
         Command::Update {
             reference,
@@ -229,8 +255,8 @@ async fn run() -> Result<(), DocError> {
                 .to_path_buf();
             std::fs::create_dir_all(&scratch).map_err(DocumentClientError::File)?;
             let lock = PendingMutationLock::acquire(&scratch)?;
-            let pending = if let Some(saved) = lock.load()? {
-                saved
+            let (pending, resumed) = if let Some(saved) = lock.load()? {
+                (saved, true)
             } else {
                 let mut arguments = Map::new();
                 arguments.insert("ref".into(), Value::String(reference.clone()));
@@ -248,14 +274,14 @@ async fn run() -> Result<(), DocError> {
                     arguments.insert("body".into(), Value::String(read_mutation_file(&path)?));
                 }
                 arguments.insert("rationale".into(), Value::String(rationale));
-                lock.prepare(NormalizedDocumentMutationRequest::new(
+                let prepared = lock.prepare(NormalizedDocumentMutationRequest::new(
                     "/mcp",
                     "update_document",
                     Value::Object(arguments),
-                ))?
-                .envelope
+                ))?;
+                (prepared.envelope, prepared.replaying)
             };
-            run_mutation(&client, lock, pending).await?;
+            run_mutation(&client, lock, pending, resumed).await?;
         }
         Command::Diff {
             reference,

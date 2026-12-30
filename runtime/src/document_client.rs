@@ -22,6 +22,8 @@ pub enum DocumentClientError {
     Status { status: StatusCode },
     #[error("MCP error: {0}")]
     Mcp(String),
+    #[error("invalid document mutation request: {0}")]
+    InvalidMutationRequest(String),
     #[error("invalid MCP response: {0}")]
     InvalidResponse(String),
     #[error("invalid document read result: {0}")]
@@ -32,6 +34,18 @@ pub enum DocumentClientError {
     InvalidDiff(String),
     #[error("document file error: {0}")]
     File(#[from] std::io::Error),
+}
+
+impl DocumentClientError {
+    /// An incomplete mutation reply leaves the saved invocation unresolved.
+    pub fn mutation_outcome_unknown(&self) -> bool {
+        match self {
+            Self::Http(error) => !error.is_connect() && !error.is_builder(),
+            Self::Status { status } => !status.is_client_error(),
+            Self::InvalidResponse(_) => true,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -299,7 +313,7 @@ impl DocumentClient {
         request: &NormalizedDocumentMutationRequest,
     ) -> Result<MutationBusinessResponse, DocumentClientError> {
         if !request.is_supported_tool() || request.path != "/mcp" {
-            return Err(DocumentClientError::InvalidResponse(
+            return Err(DocumentClientError::InvalidMutationRequest(
                 "saved document mutation has an unsupported tool or path".to_string(),
             ));
         }

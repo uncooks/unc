@@ -458,11 +458,7 @@ pub(super) async fn local(
     if *method != axum::http::Method::POST {
         return None;
     }
-    if headers
-        .get("x-unc-client")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|client| matches!(client, "mem" | "doc" | "workers" | "todos"))
-    {
+    if super::shell_dialect(headers) {
         return None;
     }
     let request: Value = serde_json::from_slice(bytes).ok()?;

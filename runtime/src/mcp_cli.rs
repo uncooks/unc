@@ -42,9 +42,16 @@ impl McpCliError {
     pub fn outcome_unknown(&self) -> bool {
         match self {
             Self::MissingUrl | Self::Tool { refused: true, .. } => false,
-            Self::Http(error) => !error.is_connect(),
+            Self::Http(error) => !error.is_connect() && !error.is_builder(),
             Self::Status { status, .. } => !status.is_client_error(),
             _ => true,
+        }
+    }
+
+    fn without_status_body(&self) -> String {
+        match self {
+            Self::Status { status, .. } => format!("MCP request failed with status {status}"),
+            other => other.to_string(),
         }
     }
 }
@@ -57,8 +64,10 @@ pub enum CommandError {
     Input(String),
     #[error(transparent)]
     Transport(#[from] McpCliError),
-    #[error("{error}\nOutcome unknown. Do not repeat this command right away; it may still go through. {check}")]
+    #[error("{}\nOutcome unknown. Do not repeat this command right away; it may still go through. {check}", .error.without_status_body())]
     Unknown { error: McpCliError, check: String },
+    #[error("{}\nThe reply was lost. Pending input may already have been acknowledged. It is safe to run this command again.", .0.without_status_body())]
+    TodoReplyLost(McpCliError),
     #[error("cannot write result: {0}")]
     Output(#[from] io::Error),
 }
@@ -67,7 +76,12 @@ pub struct Call {
     name: &'static str,
     arguments: Value,
     timeout: Duration,
-    check: Option<String>,
+    recovery: Option<Recovery>,
+}
+
+enum Recovery {
+    Check(String),
+    RetryTodoGet,
 }
 
 impl Call {
@@ -76,14 +90,21 @@ impl Call {
             name,
             arguments,
             timeout: MCP_RPC_TIMEOUT,
-            check: None,
+            recovery: None,
         }
     }
 
     pub fn mutation(name: &'static str, arguments: Value, check: impl Into<String>) -> Self {
         Self {
-            check: Some(check.into()),
+            recovery: Some(Recovery::Check(check.into())),
             ..Self::read(name, arguments)
+        }
+    }
+
+    pub fn todo_get(arguments: Value) -> Self {
+        Self {
+            recovery: Some(Recovery::RetryTodoGet),
+            ..Self::read("get_todo", arguments)
         }
     }
 
@@ -111,8 +132,13 @@ pub async fn run(
         call.timeout,
     )
     .await
-    .map_err(|error| match call.check {
-        Some(check) if error.outcome_unknown() => CommandError::Unknown { error, check },
+    .map_err(|error| match call.recovery {
+        Some(Recovery::Check(check)) if error.outcome_unknown() => {
+            CommandError::Unknown { error, check }
+        }
+        Some(Recovery::RetryTodoGet) if error.outcome_unknown() => {
+            CommandError::TodoReplyLost(error)
+        }
         _ => CommandError::Transport(error),
     })?;
     let mut stdout = io::stdout().lock();
