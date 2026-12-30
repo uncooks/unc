@@ -36,6 +36,8 @@ type InlineEditProps<R> = {
   error?: string | null;
   className?: string;
   ariaLabel?: string;
+  /** ID of a note that describes the input independently of an error. */
+  describedBy?: string;
   "data-testid"?: string;
   "data-async"?: string;
 } & (
@@ -125,6 +127,7 @@ export function InlineEdit<R>({
   error: fieldError,
   className,
   ariaLabel,
+  describedBy,
   "data-testid": testId,
   "data-async": asyncState,
 }: InlineEditProps<R>) {
@@ -241,7 +244,9 @@ export function InlineEdit<R>({
         placeholder={placeholder}
         aria-label={ariaLabel}
         aria-invalid={shownError ? true : undefined}
-        aria-describedby={shownError ? errorId : undefined}
+        aria-describedby={
+          shownError ? [errorId, describedBy].filter(Boolean).join(" ") : describedBy
+        }
         onPointerDown={(e) => {
           const el = e.currentTarget;
           const interaction = ++focusInteraction.current;
