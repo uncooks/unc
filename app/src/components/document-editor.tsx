@@ -1366,7 +1366,7 @@ function LoadedDocumentEditor({
           save never stalls on the field, and the author replaces it when the
           change deserves a reason of its own. Promote and Delete are in the
           header's `DocumentActionsMenu`. */}
-      {syncNotice ? <div className="shrink-0 px-5 pt-2">{syncNotice}</div> : null}
+      {syncNotice ? <div className="shrink-0 px-5 py-2">{syncNotice}</div> : null}
       {saveError ? (
         <p
           role="alert"

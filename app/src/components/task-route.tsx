@@ -52,7 +52,7 @@ export function TaskRoute() {
       <div className="surface-page flex min-h-0 flex-1 items-center justify-center p-6">
         <div className="flex flex-col gap-3">
           <TaskNavigationComplete destination={navigation} />
-          <p className="text-sm text-danger">Task details could not be loaded.</p>
+          <p className="text-sm text-destructive">Task details could not be loaded.</p>
           <Button variant="outline" size="sm" onClick={retryTaskRoute}>
             Retry
           </Button>

@@ -33,7 +33,7 @@ export function TaskAttachedDocuments({
         <h3 className="mb-1 text-xs font-medium uppercase tracking-wider text-t3/70">
           Attached documents
         </h3>
-        <p role="alert" className="text-xs text-danger">
+        <p role="alert" className="text-xs text-destructive">
           Attached documents could not be loaded.
         </p>
       </section>

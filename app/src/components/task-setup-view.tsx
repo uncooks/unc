@@ -2594,7 +2594,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       <div className="surface-page flex min-h-0 flex-1 items-center justify-center p-6">
         <div className="flex flex-col items-center gap-3 text-center">
           <TaskNavigationComplete />
-          <p className="text-sm text-danger">Task setup could not be loaded.</p>
+          <p className="text-sm text-destructive">Task setup could not be loaded.</p>
           <Button size="sm" variant="outline" onClick={() => void heavySlices.refetch()}>
             <RotateCcw className="size-3.5" /> Retry
           </Button>
