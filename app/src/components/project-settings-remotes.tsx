@@ -81,6 +81,7 @@ import {
   type ProjectRemote,
   type ProjectRemotesView,
   type RemoteOwner,
+  type VerifiedRemote,
   type RemoteWriteResult,
   type Retirement,
 } from "@/lib/project-remote-writes";
@@ -208,6 +209,7 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
   const owner = { accountId: project.accountId, projectId: project.id };
   const remotes = useProjectRemotes(owner);
   const subview = useSettingsSubview();
+  const actions = useFormActions();
   const openIntegrations = useOpenIntegrations(project.accountSlug);
   const { view } = remotes;
   const multi = remotes.attached.length >= 2;
@@ -280,9 +282,25 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
     }));
   }
 
+  /** The attached repository replaces the row that verified it, so the section says so. */
+  function announceVerified(answer: VerifiedRemote | undefined): void {
+    if (!actions.alive()) return;
+    if (answer?.missingBranch)
+      toast.warning(
+        `Repository verified. Branch ${answer.missingBranch} no longer exists, so the default branch is now ${answer.defaultBranch}.`,
+      );
+    else toast.success("Repository verified.");
+  }
+
   const recovery = remotes.recovery.map((remote) =>
     view && remote.state === "quarantined" ? (
-      <QuarantinedRow key={remote.id} owner={owner} remote={remote} view={view} />
+      <QuarantinedRow
+        key={remote.id}
+        owner={owner}
+        remote={remote}
+        view={view}
+        onVerified={announceVerified}
+      />
     ) : (
       <SettingsRow
         key={remote.id}
@@ -450,10 +468,12 @@ function QuarantinedRow({
   owner,
   remote,
   view,
+  onVerified,
 }: {
   owner: RemoteOwner;
   remote: ProjectRemote;
   view: ProjectRemotesView;
+  onVerified: (answer: VerifiedRemote | undefined) => void;
 }) {
   const utils = trpc.useUtils();
   const [verifying, setVerifying] = useState(false);
@@ -472,12 +492,7 @@ function QuarantinedRow({
     setVerifying(false);
     if (result.kind === "refused") setProblem(result.message);
     else if (result.kind === "uncertain") setProblem(UNCONFIRMED_REMOTE_CHANGE);
-    else if (result.verified?.missingBranch)
-      // The attached repository has replaced this row, so the row cannot say it.
-      toast.warning(
-        `Repository verified. Branch ${result.verified.missingBranch} no longer exists, so the default branch is now ${result.verified.defaultBranch}.`,
-      );
-    else toast.success("Repository verified.");
+    else onVerified(result.verified);
   }
 
   return (

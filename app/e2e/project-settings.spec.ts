@@ -3494,6 +3494,59 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     });
   });
 
+  test("a verification that answers after its project was left says nothing in the next one", async ({
+    page,
+  }) => {
+    const f = await start(page);
+    const left = await realProject(page, "left");
+    const opened = await realProject(page, "opened");
+    for (const project of [left, opened]) {
+      const url = repoUrl(`${project.slug}-app`);
+      f.grant(url, APP);
+      f.seedRemote(project, {
+        name: "origin",
+        repoUrl: url,
+        state: "quarantined",
+        defaultBranch: project === left ? "develop" : "main",
+      });
+    }
+    f.deletedBranches.add("develop");
+    await openSettings(page, left.id, "desktop");
+    const section = await remotesSection(page);
+    const held = f.hold("verify");
+    await section.getByTestId("project-remote-verify-origin").click();
+    await held.arrived;
+    await page.keyboard.press("Escape");
+    await openProjectSettings(page, opened.id);
+    await expect(section).toContainText(`${opened.slug}-app`, { timeout: UI_TIMEOUT });
+
+    // A notice can time out before the test looks, so record each one as it appears.
+    const notices = await page.evaluateHandle(() => {
+      const seen: string[] = [];
+      const known = new WeakSet<Element>();
+      new MutationObserver(() => {
+        for (const notice of document.querySelectorAll("[data-sonner-toast]")) {
+          if (known.has(notice)) continue;
+          known.add(notice);
+          seen.push(notice.textContent);
+        }
+      }).observe(document.body, { childList: true, subtree: true });
+      return seen;
+    });
+    // The first project's own reads still settle; only its notice is dropped.
+    const released = held.release();
+    await expect
+      .poll(() => f.callsTo("project.list", released).length, { timeout: UI_TIMEOUT })
+      .toBeGreaterThan(0);
+    // This verification settles after the first one, so its notice would follow the other.
+    await section.getByTestId("project-remote-verify-origin").click();
+    await expect
+      .poll(() => notices.evaluate((seen) => seen.at(-1)), { timeout: UI_TIMEOUT })
+      .toBe("Repository verified.");
+    expect(await notices.jsonValue()).toEqual(["Repository verified."]);
+    expect(f.remotesOf(left.id).map(({ state }) => state)).toEqual(["retired", "attached"]);
+  });
+
   test("a delayed read after an unconfirmed add waits for the newer read queued behind it and publishes nothing older", async ({
     page,
   }) => {

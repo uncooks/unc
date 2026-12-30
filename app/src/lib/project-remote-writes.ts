@@ -17,10 +17,11 @@ export interface RemoteOwner {
 }
 export type RemoteTarget = Inputs["remove"];
 export type Retirement = Outputs["removalPreflight"]["retirement"];
+export type VerifiedRemote = Outputs["verify"];
 /** What the write answered, for the callers that show it. */
 interface RemoteWriteAnswer {
   retirement?: Retirement;
-  verified?: Outputs["verify"];
+  verified?: VerifiedRemote;
 }
 
 /**
