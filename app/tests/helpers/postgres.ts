@@ -1194,9 +1194,8 @@ async function createPostgresTestEnvImpl(
   const sessionUrl = isApp ? withDatabase(baseUrl, scratchName) : baseUrl;
   const schemaName = isApp ? "public" : scratchName;
   const state = { created: false };
-
-  try {
-    await creator.run(async (admin) => {
+  const create = () =>
+    creator.run(async (admin) => {
       if (isApp) {
         const template = await ensureTemplateDatabase(
           admin,
@@ -1206,6 +1205,7 @@ async function createPostgresTestEnvImpl(
         await createFromTemplate(admin, scratchName, template, () => {
           creator.retry();
         });
+        state.created = true;
       } else {
         await admin.query(`CREATE SCHEMA ${quoteIdent(scratchName)}`);
         state.created = true;
@@ -1220,19 +1220,35 @@ async function createPostgresTestEnvImpl(
         }
       }
     });
-  } catch (err) {
-    if (state.created)
-      await fileAdmin.run(async (admin) => {
-        await admin.query(
-          isApp
-            ? `DROP DATABASE IF EXISTS ${quoteIdent(scratchName)} WITH (FORCE)`
-            : `DROP SCHEMA IF EXISTS ${quoteIdent(scratchName)} CASCADE`,
-        );
-      });
-    throw err;
-  } finally {
-    if (custom) await creator.close();
-  }
+  const drop = () =>
+    fileAdmin.run(async (admin) => {
+      if (isApp) {
+        await capturePostgresServerStats(admin, scratchName);
+        await admin.query(`DROP DATABASE IF EXISTS ${quoteIdent(scratchName)} WITH (FORCE)`);
+      } else {
+        await admin.query(`DROP SCHEMA IF EXISTS ${quoteIdent(scratchName)} CASCADE`);
+      }
+    });
+
+  // No caller or file cleanup knows the scratch object yet, so any failure here,
+  // including one while closing the creating backend, drops it.
+  const failures: Error[] = [];
+  const attempt = async (step: () => Promise<void>) => {
+    try {
+      await step();
+    } catch (error) {
+      failures.push(error instanceof Error ? error : new Error(String(error)));
+    }
+  };
+  await attempt(create);
+  if (custom) await attempt(() => creator.close());
+  if (failures.length > 0 && state.created) await attempt(drop);
+  if (failures.length > 1)
+    throw new AggregateError(
+      failures,
+      `PostgreSQL environment creation failed: ${failures.map((error) => error.message).join("; ")}`,
+    );
+  if (failures[0]) throw failures[0];
 
   const searchPath = isApp ? null : scratchName;
   const sessions: PostgresSession[] = [];
@@ -1572,16 +1588,7 @@ async function createPostgresTestEnvImpl(
               "PostgreSQL resource closure failed",
             );
         },
-        async () => {
-          await fileAdmin.run(async (admin) => {
-            if (isApp) {
-              await capturePostgresServerStats(admin, scratchName);
-              await admin.query(`DROP DATABASE IF EXISTS ${quoteIdent(scratchName)} WITH (FORCE)`);
-            } else {
-              await admin.query(`DROP SCHEMA IF EXISTS ${quoteIdent(scratchName)} CASCADE`);
-            }
-          });
-        },
+        drop,
       ]);
     },
   );

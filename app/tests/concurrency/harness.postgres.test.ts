@@ -39,6 +39,7 @@ import {
 } from "../helpers/postgres-pool-ownership";
 import { ulid } from "ulid";
 import { randomBytes } from "node:crypto";
+import { inspect } from "node:util";
 import { dropRunDatabases } from "../../scripts/postgres-concurrency-cleanup.mjs";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -1503,6 +1504,45 @@ describePostgres("case-owned resources", () => {
       await leftover?.destroy();
     });
   });
+
+  it.each([{ kind: "ddl", sql: "" }, { kind: "app" }] as const)(
+    "drops a created $kind environment when closing its template administration fails",
+    async (schema) => {
+      const label = `admfail_${schema.kind}`;
+      const name = `${TEMPLATE_DB_PREFIX}af_${ulid().slice(-8).toLowerCase()}`;
+      const close: () => Promise<void> = Reflect.get(PostgresAdminQueue.prototype, "close");
+      const spy = vi
+        .spyOn(PostgresAdminQueue.prototype, "close")
+        .mockImplementation(async function (this: PostgresAdminQueue) {
+          if (this.pool instanceof Pool)
+            this.pool.emit("error", new Error("injected administration failure"), new Client());
+          await close.call(this);
+        });
+      try {
+        const failure = await createPostgresTestEnv({
+          label,
+          schema,
+          templateBuild: { name, bootstrap: () => Promise.resolve() },
+        }).then(
+          () => null,
+          (error: Error) => error,
+        );
+        expect(failure).toBeInstanceOf(AggregateError);
+        expect(inspect(failure, { depth: null })).toContain("injected administration failure");
+        expect(spy).toHaveBeenCalledTimes(1);
+      } finally {
+        spy.mockRestore();
+        await shared.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
+      }
+      expect(
+        await shared.query(
+          `SELECT nspname AS name FROM pg_namespace WHERE starts_with(nspname, $1)
+           UNION ALL SELECT datname FROM pg_database WHERE starts_with(datname, $1)`,
+          [`${scratchDatabasePrefix()}${label}`],
+        ),
+      ).toEqual([]);
+    },
+  );
 
   it("reports a close error with the case and not again in destroy", async () => {
     const endCase = postgresCaseGuard().begin("inner case");
