@@ -1545,6 +1545,70 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
     await peer.close();
   });
 
+  test("unlink during Canvas Save or a reading poll shows one alert without covering the document", async ({
+    page,
+  }) => {
+    await loginViaApi(page, { email: seed.email, password: seed.password });
+    const url = documentEditorUrl();
+    const interceptUnlink = async () => {
+      await page.route(
+        "**/api/trpc/document.providerPull**",
+        async (route) => {
+          const success = {
+            result: { data: superjson.serialize({ kind: "not_provider_backed" }) },
+          };
+          await route.fulfill({
+            json: new URL(route.request().url()).searchParams.has("batch") ? [success] : success,
+          });
+        },
+        { times: 1 },
+      );
+    };
+    const stop = page.getByTestId("document-canvas-sync-stop");
+    const syncMessage =
+      "This document is no longer linked to a Slack Canvas. Live editing has stopped.";
+    const expectOneStop = async () => {
+      await expect(stop).toHaveText(syncMessage);
+      await expect(page.getByText(syncMessage, { exact: true })).toHaveCount(1);
+      await expect(page.getByTestId("document-save-refusal")).toHaveCount(0);
+      await expect(page.getByTestId("document-mutation-refusal")).toHaveCount(0);
+    };
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.clock.install({ time: new Date() });
+    await page.goto(url);
+    await page.getByTestId("document-edit").click();
+    await page.getByLabel("Document title").fill("Canvas unlink save draft");
+    const paragraph = page.getByRole("textbox", { name: "Document body" }).locator("p").first();
+    await expect(paragraph).toBeVisible();
+    const before = await paragraph.boundingBox();
+    if (!before) throw new Error("Missing first paragraph");
+    const save = page.getByRole("button", { name: "Save to Canvas" });
+    await expect(save).toBeEnabled();
+    await interceptUnlink();
+    await save.click();
+    await expectOneStop();
+    await expect(paragraph).toBeInViewport();
+    const after = await paragraph.boundingBox();
+    const notice = await stop.boundingBox();
+    if (!after || !notice) throw new Error("Missing paragraph or sync notice");
+    expect(after.y).toBe(before.y);
+    expect(notice.y).toBeGreaterThanOrEqual(after.y + after.height);
+
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto(url);
+    const reading = page.getByTestId("document-revision-body");
+    await expect(reading).toBeVisible();
+    await expect(stop).toHaveCount(0);
+    await interceptUnlink();
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expectOneStop();
+    const alertBox = await stop.boundingBox();
+    const bodyBox = await reading.boundingBox();
+    if (!alertBox || !bodyBox) throw new Error("Missing reading notice or document body");
+    expect(alertBox.y + alertBox.height).toBeLessThanOrEqual(bodyBox.y);
+  });
+
   test("Canvas history, long content, and provider refusal remain usable", async ({ page }) => {
     await page.clock.install({ time: new Date() });
     await countProviderPulls(page);
@@ -1602,8 +1666,11 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
       availability: "unavailable",
     });
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-    const refusal = page.getByTestId("document-mutation-refusal");
+    const refusal = page.getByTestId("document-canvas-sync-stop");
     await expect(refusal).toContainText("Live editing has stopped.", { timeout: 30_000 });
+    await expect(page.getByText("Live editing has stopped.", { exact: false })).toHaveCount(1);
+    await expect(page.getByTestId("document-mutation-refusal")).toHaveCount(0);
+    await expect(page.getByTestId("document-save-refusal")).toHaveCount(0);
     await expect(page.getByTestId("document-provider-read-only")).toBeVisible();
     await expect(page.getByLabel("Document title")).toBeDisabled();
     await expect(page.getByRole("button", { name: "Save to Canvas" })).toHaveCount(0);

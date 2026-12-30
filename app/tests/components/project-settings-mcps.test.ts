@@ -51,6 +51,7 @@ vi.mock("react", async (original) => {
   const { hooks } = runtimeHarness;
   return {
     ...actual,
+    useId: () => "mcp-fixture-id",
     useRef: <T>(initial: T) =>
       state.renderingRuntime ? hooks.useRef(initial) : { current: initial },
     useEffect: (effect: EffectCallback, deps?: DependencyList) => {
@@ -136,6 +137,18 @@ const saved: McpServerFormValue = {
   ],
 };
 
+function expectDescription(html: string, input: RegExp, message: string, invalid: boolean) {
+  const element = html.match(input)?.[0];
+  expect(element).toBeDefined();
+  const ids = element?.match(/aria-describedby="([^"]+)"/)?.[1]?.split(" ") ?? [];
+  const descriptions = [...html.matchAll(/<([a-z]+)\b[^>]*\bid="([^"]+)"[^>]*>([^<]*)<\/\1>/g)]
+    .filter((match) => ids.includes(match[2] ?? ""))
+    .map((match) => match[3]);
+  expect(descriptions.some((text) => text?.includes(message))).toBe(true);
+  if (invalid) expect(element).toContain('aria-invalid="true"');
+  else expect(element).not.toContain('aria-invalid="true"');
+}
+
 function render(value: McpServerFormValue | undefined = saved) {
   state.index = 0;
   const html = renderToStaticMarkup(
@@ -182,8 +195,11 @@ describe("MCP credential changes", () => {
     state.overrides.set(1, "https://new.example.test/mcp");
     let result = render();
     expect(result.disabled).toBe(true);
-    expect(result.html).toContain(
+    expectDescription(
+      result.html,
+      /<input[^>]*\bid="mcp-url"[^>]*>/,
       "Changing the URL clears the stored bearer token and static headers.",
+      false,
     );
     expect(result.html).toContain("Leave blank to clear the stored token for the new URL.");
     expect(result.html.match(/aria-invalid="true"/g)).toHaveLength(2);
@@ -258,6 +274,7 @@ function runtimeView(
       );
       const nodes = jsxNodes<ActionProps>(tree);
       return {
+        html: renderToStaticMarkup(tree),
         name: must(
           nodes.find(({ props }) => props.id === "runtime-env-name"),
           "Runtime environment name",
@@ -281,6 +298,21 @@ function runtimeView(
     }
   };
 }
+it("names an invalid or duplicate runtime variable under the Name input", () => {
+  const view = runtimeView("TOKEN", { previous: null });
+  const input = /<input[^>]*\bid="runtime-env-name"[^>]*>/;
+  const duplicate = "A variable with this name already exists.";
+  const invalid = "Use letters, numbers, and underscores. Do not start with a number.";
+  view().name.onChange?.({ target: { value: "TOKEN" } });
+  expectDescription(view().html, input, duplicate, true);
+  view().name.onChange?.({ target: { value: "9TOKEN" } });
+  expectDescription(view().html, input, invalid, true);
+  expect(view().html).not.toContain(duplicate);
+  view().name.onChange?.({ target: { value: "NEW_TOKEN" } });
+  expect(view().html).not.toContain(invalid);
+  expect(input.exec(view().html)?.[0]).not.toContain('aria-invalid="true"');
+});
+
 function findAction(node: ReactNode, label: string): ActionProps {
   for (const child of Children.toArray(node)) {
     if (!isValidElement<ActionProps>(child)) continue;
@@ -515,6 +547,45 @@ function findSelect(node: ReactNode, value: string): { onValueChange: (value: st
 }
 
 describe("stdio MCP form", () => {
+  it("explains invalid package, argument and environment rows independently", () => {
+    state.overrides.set(12, "-bad-package");
+    state.overrides.set(13, ["ok", "bad\nargument"]);
+    state.overrides.set(14, [["BAD-NAME", "secret"]]);
+    let result = render(savedStdio);
+    expect(result.disabled).toBe(true);
+    expectDescription(
+      result.html,
+      /<input[^>]*\bid="mcp-package"[^>]*>/,
+      "Enter a valid package",
+      true,
+    );
+    expectDescription(
+      result.html,
+      /<input[^>]*aria-label="Argument 2"[^>]*>/,
+      "control characters",
+      true,
+    );
+    expectDescription(
+      result.html,
+      /<input[^>]*aria-label="Environment variable 1 name"[^>]*>/,
+      "name",
+      true,
+    );
+
+    state.overrides.set(12, savedStdio.package ?? "");
+    state.overrides.set(13, ["ok", "fixed"]);
+    result = render(savedStdio);
+    expect(result.html).not.toContain("Enter a valid package");
+    expect(result.html).not.toContain("control characters");
+    expect(result.disabled).toBe(true);
+    expectDescription(
+      result.html,
+      /<input[^>]*aria-label="Environment variable 1 name"[^>]*>/,
+      "name",
+      true,
+    );
+  });
+
   it("offers a transport switch on creation only and hides HTTP-only controls for stdio", () => {
     const tree = createForm();
     expect(renderToStaticMarkup(tree)).toContain('for="mcp-transport"');
