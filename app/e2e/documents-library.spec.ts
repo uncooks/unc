@@ -476,6 +476,7 @@ test("attachment refusals belong to open Details, and fall back to one toast aft
       await expect.poll(() => gate.calls.length).toBe(1);
       gate.release("refuse");
       await expect(inline).toHaveText(REFUSAL_MESSAGE);
+      if (procedure === "document.detach") await expect(inline).toBeInViewport({ ratio: 1 });
       await expect(page.getByText(REFUSAL_MESSAGE, { exact: true })).toHaveCount(1);
       await expect(notice).toHaveCount(0);
 
