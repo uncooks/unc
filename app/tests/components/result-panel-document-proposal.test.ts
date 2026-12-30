@@ -296,6 +296,7 @@ function result(itemValue: ResultTaskItemView): ResultTaskView {
 
 const RENDERABLE = new Set([
   "CommentBar",
+  "ControlHint",
   "CommentNavigator",
   "ActionButton",
   "ResultItems",
@@ -791,6 +792,55 @@ describe("Result document proposal rows", () => {
     expect(retry?.props.primaryLabel).toBe("Accept and merge");
   });
 
+  it.each([true, false])(
+    "keeps a document application refusal with the decision row (comment tray: %s)",
+    (canComment) => {
+      const base = { ...result(item()), canMemberAccept: true };
+      const copy = "Document application did not start — retry acceptance.";
+      const tree = ResultDecisions({
+        projectId: "project-1",
+        taskId: "task-1",
+        result: base,
+        attempt: { ...attemptOf(base), documentApplicationIssue: copy },
+        reviewTarget: canComment
+          ? {
+              resultId: base.id,
+              attemptId: "attempt-id",
+              action: { kind: "reject_deliverable", ownerKind: "result", ownerId: "attempt-id" },
+              acceptAction: {
+                kind: "accept_deliverable",
+                ownerKind: "result",
+                ownerId: "attempt-id",
+              },
+            }
+          : null,
+        context: null,
+      });
+      const tray = findComponent(tree, "CommentBar") as
+        | ReactElement<{ decisions?: ReactNode }>
+        | undefined;
+      if (canComment) {
+        expect(tray?.props.decisions).toBeDefined();
+        expect(
+          findTestId(tray?.props.decisions, "result-document-application-issue")?.props,
+        ).toMatchObject({
+          role: "status",
+          children: copy,
+        });
+        expect(findComponent(tray?.props.decisions, "SplitButton")?.props).toMatchObject({
+          primaryLabel: "Accept",
+          primaryDisabled: false,
+        });
+      } else {
+        expect(tray).toBeUndefined();
+      }
+      expect(findTestId(tree, "result-document-application-issue")?.props).toMatchObject({
+        role: "status",
+        children: copy,
+      });
+    },
+  );
+
   it.each([
     [
       "failed",
@@ -819,13 +869,31 @@ describe("Result document proposal rows", () => {
         context: null,
         readOnly,
       });
-    const status = findTestId(render(false), "result-merge-awaits-publication");
-    expect(status?.props).toMatchObject({ role: "status", children: copy });
-    expect(findTestId(render(true), "result-merge-awaits-publication")).toBeUndefined();
-    const split = findComponent(render(false), "SplitButton") as
-      | ReactElement<{ primaryLabel: string; testIdPrefix: string }>
+    const active = render(false);
+    const tray = findComponent(active, "CommentBar") as ReactElement<{ decisions?: ReactNode }>;
+    const hint = findComponent(tray.props.decisions, "ControlHint") as
+      | ReactElement<{
+          children: (describedBy: string) => ReactNode;
+          hint?: string;
+          testId?: string;
+          focusLabel?: string;
+        }>
       | undefined;
-    expect(split?.props.primaryLabel).toBe("Accept");
+    expect(hint?.props).toMatchObject({
+      focusLabel: "Accept and merge",
+      testId: "result-merge-awaits-publication",
+      hint: copy,
+    });
+    const withheld = findComponent(hint?.props.children("waiting-reason"), "Button");
+    const props = withheld?.props as
+      | { children?: ReactNode; disabled?: boolean; "data-testid"?: string }
+      | undefined;
+    expect(Children.toArray(props?.children)).toContain("Accept and merge");
+    expect(props?.disabled).toBe(true);
+    expect(props?.["data-testid"]).toBe("result-accept-and-merge-blocked");
+    expect(findTestId(render(true), "result-merge-awaits-publication")).toBeUndefined();
+    const split = findComponent(tray.props.decisions, "SplitButton");
+    expect(split?.props).toMatchObject({ primaryLabel: "Accept", primaryDisabled: false });
     expect(acceptMenu(view).map((entry) => entry.testId)).not.toContain("result-accept-and-merge");
   });
 

@@ -5,6 +5,7 @@ import { gotoResolved } from "./helpers/nav";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
 import { gateCommandProcedure, REFUSAL_MESSAGE } from "./helpers/command-outbox";
+import { actionReadFailure, rewriteQuery } from "./helpers/trpc-request-capture";
 
 import {
   expectNoCommandNotices,
@@ -427,6 +428,134 @@ test.describe("Result review", () => {
     const panel = page.getByTestId("result-panel");
     await expect(panel).toBeVisible({ timeout: UI_TIMEOUT });
     await expect(panel.getByTestId("result-decisions")).toBeVisible();
+  });
+
+  test("Result action reads recover beside the verdicts and below a Request changes draft", async ({
+    page,
+  }) => {
+    let refuse = true;
+    await page.route("**/api/trpc/**", (route) =>
+      refuse
+        ? rewriteQuery(route, "task.actions", actionReadFailure, { name: "taskId", value: taskId })
+        : route.fallback(),
+    );
+
+    await openTask(page, credentials, taskId);
+    await page.getByTestId("sidebar-result-open").click();
+    const panel = page.getByTestId("result-panel");
+    const copy = "Result actions could not be loaded.";
+    const notice = panel.getByTestId("result-actions-error");
+    const retry = notice.getByRole("button", { name: "Retry", exact: true });
+    const accept = panel.getByRole("button", { name: "Accept", exact: true });
+    const summary = panel.getByRole("region", { name: "Submission" });
+    await expect(notice).toBeVisible({ timeout: UI_TIMEOUT });
+    await expect(page.getByText(copy, { exact: true })).toHaveCount(1);
+    await expect(summary).toContainText("The first submitted answer is ready for member review.");
+    await expect(accept.and(panel.locator(":enabled"))).toHaveCount(0);
+    const [submissionBox, noticeBox] = await Promise.all([
+      summary.boundingBox(),
+      notice.boundingBox(),
+    ]);
+    if (!submissionBox || !noticeBox) throw new Error("Missing submission or decision notice");
+    expect(noticeBox.y).toBeGreaterThanOrEqual(submissionBox.y + submissionBox.height);
+
+    refuse = false;
+    await retry.click();
+    await expect(notice).toHaveCount(0);
+    await expect(accept).toBeEnabled({ timeout: UI_TIMEOUT });
+
+    const tray = panel.getByTestId("comment-bar");
+    const draft = tray.getByRole("textbox", { name: "Requested changes" });
+    await draft.click();
+    await page.keyboard.insertText("Keep the first line.");
+    await draft.press("Shift+Enter");
+    await page.keyboard.insertText("Keep the second line, too.");
+    await expect(draft.locator("br:not(.ProseMirror-trailingBreak)")).toHaveCount(1);
+    await expect(tray.getByTestId("result-request-changes-submit")).toBeEnabled();
+
+    refuse = true;
+    await client.e2e.touchTaskActionSources.mutate({
+      projectId,
+      taskId,
+      source: "result_attempt_publications",
+    });
+    const decisions = tray.locator(".comment-bar-decisions");
+    const refreshNotice = decisions.getByTestId("result-actions-error");
+    await expect(refreshNotice).toBeVisible({ timeout: UI_TIMEOUT });
+    await expect(page.getByText(copy, { exact: true })).toHaveCount(1);
+    const [draftBox, refreshBox] = await Promise.all([
+      draft.boundingBox(),
+      refreshNotice.boundingBox(),
+    ]);
+    if (!draftBox || !refreshBox) throw new Error("Missing Result draft or decision notice");
+    expect(refreshBox.y).toBeGreaterThanOrEqual(draftBox.y + draftBox.height);
+
+    refuse = false;
+    await decisions.getByRole("button", { name: "Retry", exact: true }).click();
+    await expect(notice).toHaveCount(0);
+    await expect(accept).toBeEnabled({ timeout: UI_TIMEOUT });
+    await expect(draft).toContainText("Keep the first line.");
+    await expect(draft).toContainText("Keep the second line, too.");
+  });
+
+  test("a waiting merge has its own disabled decision beside usable Accept", async ({ page }) => {
+    const current = (await taskSnapshotWithResults(taskId))?.currentResult;
+    if (!current) throw new Error("Missing current Result");
+    const issue = "Document application did not start — retry acceptance.";
+    // Keep the real Accept action. Only the read model's merge/publication and
+    // document-application notices vary in this presentation test.
+    await page.route("**/api/trpc/**", (route) =>
+      rewriteQuery(
+        route,
+        "project.getResultView",
+        (entry) => {
+          const result = entry.result as { data: { json: typeof current } };
+          const view = result.data.json;
+          return {
+            ...entry,
+            result: {
+              ...result,
+              data: {
+                ...result.data,
+                json: {
+                  ...view,
+                  memberMergeAwaitsPublication: "pending",
+                  attempts: view.attempts.map((attempt) =>
+                    attempt.id === view.currentAttemptId
+                      ? { ...attempt, documentApplicationIssue: issue }
+                      : attempt,
+                  ),
+                },
+              },
+            },
+          };
+        },
+        { name: "resultId", value: current.id },
+      ),
+    );
+    await openTask(page, credentials, taskId);
+    await page.getByTestId("sidebar-result-open").click();
+    const panel = page.getByTestId("result-panel");
+    const row = panel.locator(".comment-bar-decisions");
+    const accept = row.getByRole("button", { name: "Accept", exact: true });
+    const waiting = row.getByTestId("result-accept-and-merge-blocked");
+    const hint = row.getByRole("group", { name: "Accept and merge", exact: true });
+    const reason =
+      "Accept and merge becomes available once this Result's pull request is published.";
+    await expect(waiting).toBeDisabled({ timeout: UI_TIMEOUT });
+    await expect(accept).toBeEnabled();
+    await expect(hint).toHaveAccessibleDescription(reason);
+    const [waitingBox, acceptBox] = await Promise.all([
+      waiting.boundingBox(),
+      accept.boundingBox(),
+    ]);
+    if (!waitingBox || !acceptBox) throw new Error("Missing waiting or usable Result decision");
+    expect(waitingBox.x + waitingBox.width).toBeLessThanOrEqual(acceptBox.x);
+    await expect(page.getByText(reason, { exact: true })).toHaveCount(1);
+    await expect(row.getByTestId("result-document-application-issue")).toHaveText(issue);
+    await expect(page.getByText(issue, { exact: true })).toHaveCount(1);
+    await hint.hover();
+    await expect(page.locator('[data-slot="tooltip-content"][data-open]')).toHaveText(reason);
   });
 
   test("status line Review result shares the status label's axis below the last transcript row", async ({
@@ -927,13 +1056,20 @@ test.describe("Result review", () => {
       )
       .toBe("changes_requested");
 
-    // A Result that owes a pull request hides plain Accept until it is designated.
+    // Designating the pull request unlocks Accept.
     panel = await openResult(designationPendingTaskId);
     await expect(panel.getByText(publicationPending)).toBeVisible();
-    await expect(panel.getByTestId("result-accept-awaits-publication")).toHaveText(
-      "Accept becomes available once this Result's pull request is published.",
+    const pendingReason = "Accept becomes available once this Result's pull request is published.";
+    const pendingHint = panel.getByRole("group", { name: "Accept", exact: true });
+    await expect(pendingHint.getByRole("button", { name: "Accept", exact: true })).toBeDisabled();
+    await expect(pendingHint).toHaveAccessibleDescription(pendingReason);
+    await expect(panel.getByTestId("result-accept-awaits-publication")).toHaveText(pendingReason);
+    await expect(page.getByText(pendingReason, { exact: true })).toHaveCount(1);
+    await pendingHint.hover();
+    await expect(page.locator('[data-slot="tooltip-content"][data-open]')).toHaveText(
+      pendingReason,
     );
-    await expect(panel.getByRole("button", { name: "Accept", exact: true })).toHaveCount(0);
+    await page.mouse.move(0, 0);
     await expect(panel.getByTestId("result-accept-chevron")).toHaveCount(0);
     await expect(panel.getByRole("button", { name: "Retry publication" })).toHaveCount(0);
     await captureBoth("result-review-designation-pending");
@@ -941,10 +1077,16 @@ test.describe("Result review", () => {
     panel = await openResult(designationFailedTaskId);
     await expect(panel.getByText("Pull request failed")).toBeVisible();
     await expect(panel.getByText("The provider rejected this designation.")).toBeVisible();
-    await expect(panel.getByTestId("result-accept-awaits-publication")).toHaveText(
-      "Accept needs this Result's pull request; it becomes available once publication succeeds.",
-    );
-    await expect(panel.getByRole("button", { name: "Accept", exact: true })).toHaveCount(0);
+    const failedReason =
+      "Accept needs this Result's pull request; it becomes available once publication succeeds.";
+    const failedHint = panel.getByRole("group", { name: "Accept", exact: true });
+    await expect(failedHint.getByRole("button", { name: "Accept", exact: true })).toBeDisabled();
+    await expect(failedHint).toHaveAccessibleDescription(failedReason);
+    await expect(panel.getByTestId("result-accept-awaits-publication")).toHaveText(failedReason);
+    await expect(page.getByText(failedReason, { exact: true })).toHaveCount(1);
+    await failedHint.hover();
+    await expect(page.locator('[data-slot="tooltip-content"][data-open]')).toHaveText(failedReason);
+    await page.mouse.move(0, 0);
     await expect(panel.getByTestId("result-accept-chevron")).toHaveCount(0);
     await expect(panel.getByRole("button", { name: "Retry publication" })).toBeVisible();
     await captureBoth("result-review-designation-failed");
@@ -973,6 +1115,8 @@ test.describe("Result review", () => {
     }
 
     panel = await openResult(designationDesignatedTaskId);
+    await expect(panel.getByTestId("result-accept-awaits-publication")).toHaveCount(0);
+    await expect(panel.getByTestId("result-accept-blocked")).toHaveCount(0);
     // The designated pull request is the code item's own link and number; no
     // second block restates the branch and head beside it.
     const codeItem = panel.getByTestId("result-item-repository_snapshot");
@@ -1080,7 +1224,15 @@ test.describe("Result review", () => {
     await expect(rejected.locator("code")).toHaveText("main");
     await expectNoCommandNotices(page);
     // The refusal leaves the attempt open: Accept and merge can run again.
-    await expect(panel.getByTestId("result-accept-and-merge-primary")).toBeEnabled();
+    const merge = panel.getByTestId("result-accept-and-merge-primary");
+    await expect(merge).toBeEnabled();
+    await expect(
+      panel.locator(".comment-bar-decisions").getByTestId("result-merge-rejected"),
+    ).toBeVisible();
+    await expect(panel.getByTestId("result-merge-rejected")).toHaveCount(1);
+    const [alertBox, mergeBox] = await Promise.all([rejected.boundingBox(), merge.boundingBox()]);
+    if (!alertBox || !mergeBox) throw new Error("Missing merge decision row");
+    expect(alertBox.x).toBeLessThan(mergeBox.x);
 
     panel = await openResult(mergeUnresolvedTaskId);
     // The merge's outcome is still open: the decisions stay mounted and inert.
