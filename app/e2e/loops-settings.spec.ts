@@ -1178,11 +1178,14 @@ test.describe("Loops settings", () => {
           headSha: "a".repeat(40),
         });
         await page.getByTestId("loop-test-run").click();
+        // A sample payload carries no delivery proof.
         await expect(page.getByTestId("loop-test-result")).toHaveAttribute(
           "data-decision",
-          "followup",
+          "ignored",
         );
-        await expect(page.getByTestId("loop-test-result")).toContainText("Would follow up");
+        await expect(page.getByTestId("loop-test-result")).toContainText(
+          "No enabled loop was available to handle this event.",
+        );
         await expect(page.getByTestId("loop-test-match").getByRole("alert")).toHaveCount(0);
         await page.getByTestId("loop-test-result").scrollIntoViewIfNeeded();
         await screenshot(page, "forge-commandless-ci-preview");
