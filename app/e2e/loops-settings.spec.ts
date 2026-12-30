@@ -1036,6 +1036,7 @@ test.describe("Loops settings", () => {
       );
       await expect(page.getByTestId("loop-invalid").first()).toBeVisible();
       await expect(page.getByRole("button", { name: "Reconnect", exact: true })).toHaveCount(0);
+      await repositorySettings.click();
       await change.click();
       await expect(form.getByRole("combobox", { name: "Run as", exact: true })).toContainText(
         selectedRunAs.name,
