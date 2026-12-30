@@ -1,9 +1,4 @@
-use super::{
-    attester::{Attester, SoftwareAttestation},
-    envelope,
-    key_store::AccountKeyStore,
-    SecretString,
-};
+use super::{envelope, key_store::AccountKeyStore, SecretString};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -103,7 +98,6 @@ fn canonical_connection_id<'de, D: serde::Deserializer<'de>>(
 
 pub trait KbsClient {
     fn runtime_public_key(&self) -> String;
-    fn attest(&self) -> SoftwareAttestation;
     fn accept_ack(
         &self,
         connection_id: Uuid,
@@ -115,35 +109,16 @@ pub trait KbsClient {
 pub struct ControlPlaneKbs {
     private: Zeroizing<[u8; 32]>,
     public: [u8; 32],
-    attester: Box<dyn Attester>,
 }
 impl ControlPlaneKbs {
-    pub fn new(attester: Box<dyn Attester>) -> Self {
-        let (private, public) = envelope::generate_keypair();
-        Self {
-            private,
-            public,
-            attester,
-        }
-    }
-    pub fn from_private_key(
-        private: Zeroizing<[u8; 32]>,
-        attester: Box<dyn Attester>,
-    ) -> Result<Self, String> {
+    pub fn from_private_key(private: Zeroizing<[u8; 32]>) -> Result<Self, String> {
         let public = envelope::public_key(&*private)?;
-        Ok(Self {
-            private,
-            public,
-            attester,
-        })
+        Ok(Self { private, public })
     }
 }
 impl KbsClient for ControlPlaneKbs {
     fn runtime_public_key(&self) -> String {
         envelope::encode(&self.public)
-    }
-    fn attest(&self) -> SoftwareAttestation {
-        self.attester.attest(&self.runtime_public_key(), &[])
     }
     fn accept_ack(
         &self,
@@ -220,11 +195,7 @@ mod tests {
     #[test]
     fn acknowledgement_proof_is_connection_bound() {
         let (private, public) = envelope::generate_keypair();
-        let broker = ControlPlaneKbs::from_private_key(
-            private,
-            Box::new(super::super::attester::SoftwareAttester::new("api".into())),
-        )
-        .unwrap();
+        let broker = ControlPlaneKbs::from_private_key(private).unwrap();
         let id = Uuid::new_v4();
         let (enc, ct) = envelope::seal(
             &public,

@@ -40,12 +40,11 @@ export async function readReviewReadiness(
   taskId: string,
   phaseChangedAt: Date,
   now: Date,
-  expectedAttemptId?: string,
 ): Promise<boolean> {
-  return db.transaction(
-    (tx) => reviewReady(tx, taskId, phaseChangedAt, now, expectedAttemptId, false),
-    { isolationLevel: "repeatable read", accessMode: "read only" },
-  );
+  return db.transaction((tx) => reviewReady(tx, taskId, phaseChangedAt, now, false), {
+    isolationLevel: "repeatable read",
+    accessMode: "read only",
+  });
 }
 
 async function liveResultRound(db: AppDb | Tx, taskId: string) {
@@ -125,24 +124,11 @@ export async function readPinnedReviewReadiness(
 }
 
 /** Called before any notification task lock; the current attempt is checked again under ownership. */
-export async function machineReviewReady(
-  tx: Tx,
-  taskId: string,
-  phaseChangedAt: Date,
-  now: Date,
-  expectedAttemptId?: string,
-) {
-  return reviewReady(tx, taskId, phaseChangedAt, now, expectedAttemptId, true);
+export async function machineReviewReady(tx: Tx, taskId: string, phaseChangedAt: Date, now: Date) {
+  return reviewReady(tx, taskId, phaseChangedAt, now, true);
 }
 
-async function reviewReady(
-  tx: Tx,
-  taskId: string,
-  phaseChangedAt: Date,
-  now: Date,
-  expectedAttemptId: string | undefined,
-  lock: boolean,
-) {
+async function reviewReady(tx: Tx, taskId: string, phaseChangedAt: Date, now: Date, lock: boolean) {
   const [sample] = await tx
     .select({ accountId: projects.accountId, projectId: tasks.projectId, remoteId: tasks.remoteId })
     .from(tasks)
@@ -164,7 +150,6 @@ async function reviewReady(
     .from(taskResults)
     .where(and(eq(taskResults.taskId, taskId), eq(taskResults.state, "open")));
   const attemptId = result?.id;
-  if (expectedAttemptId !== undefined && attemptId !== expectedAttemptId) return false;
   if (attemptId) {
     const [publication] = await tx
       .select()

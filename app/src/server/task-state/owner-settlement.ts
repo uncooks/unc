@@ -2,8 +2,8 @@ import { refreshChannelStatusSnapshots } from "@/server/integrations/outbound/st
 
 /**
  * Per-task owner settlement: card demand is registered at logical mutation time,
- * with options merged across writers. One keyed preparation refreshes channel
- * snapshots after the root body; the root final statement assigns card numbers.
+ * and one keyed preparation refreshes channel snapshots after the root body.
+ * The root final statement assigns card numbers.
  */
 import {
   collectPrecommitPreparation,
@@ -15,7 +15,6 @@ import {
   registerTaskCardUpsert,
   recordPendingCardCursor,
   type CardCursorTarget,
-  type CardCursorRecordOptions,
 } from "./card-cursor";
 import { taskCardTransactionState } from "./card-cursor-intents";
 import type { Tx } from "./tx";
@@ -39,9 +38,7 @@ function registerSettlement(tx: AppDbOrTx, taskId: string): void {
     const root = ownerTx as Tx;
     mark(root, settledKey(taskId));
     if (hasPrecommitPreparation(root, channelKey(taskId))) {
-      await refreshChannelStatusSnapshots(root, taskId, {
-        refreshReceipts: hasPrecommitPreparation(root, `${channelKey(taskId)}:receipts`),
-      });
+      await refreshChannelStatusSnapshots(root, taskId);
     }
   });
 }
@@ -50,36 +47,27 @@ function registerSettlement(tx: AppDbOrTx, taskId: string): void {
  * Mark the task's channel status dirty. Returns false when the handle has no
  * collection; the caller then refreshes inline.
  */
-export function demandChannelStatusSettlement(
-  tx: AppDbOrTx,
-  taskId: string,
-  options: { refreshReceipts?: boolean } = {},
-): boolean {
+export function demandChannelStatusSettlement(tx: AppDbOrTx, taskId: string): boolean {
   if (!hasDispatchCollection(tx)) return false;
   assertNotSettled(tx, taskId);
   mark(tx, channelKey(taskId));
-  if (options.refreshReceipts) mark(tx, `${channelKey(taskId)}:receipts`);
   registerSettlement(tx, taskId);
   return true;
 }
 
 /**
- * Register one pending owner cursor and merge subsequent demand options.
+ * Register or reuse one pending owner cursor.
  * Returns false when the handle has no collection.
  */
-export function demandCardSettlement(
-  tx: AppDbOrTx,
-  target: CardCursorTarget,
-  options: CardCursorRecordOptions = {},
-): boolean {
+export function demandCardSettlement(tx: AppDbOrTx, target: CardCursorTarget): boolean {
   if (!hasDispatchCollection(tx)) return false;
   const taskId = target.taskId;
   assertNotSettled(tx, taskId);
   const state = taskCardTransactionState(tx);
   if (!state) throw new Error("Owner settlement requires a collecting transaction");
   const previous = state.ownerCards.get(taskId);
-  if (previous) recordPendingCardCursor(tx as Tx, { ...target, cursorRef: previous }, options);
-  else state.ownerCards.set(taskId, registerTaskCardUpsert(tx, target, options));
+  if (previous) recordPendingCardCursor(tx as Tx, { ...target, cursorRef: previous });
+  else state.ownerCards.set(taskId, registerTaskCardUpsert(tx, target));
   registerSettlement(tx, taskId);
   return true;
 }

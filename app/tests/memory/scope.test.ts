@@ -1,5 +1,5 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import { fixtureCodePin } from "../helpers/fixtures";
-import { insertClientMcpManagerAgent } from "@/server/engine/manager-provisioning";
 import { handleTerminalMemoryRepair } from "@/server/engine/memory/terminal-repair";
 import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -27,7 +27,7 @@ import {
   handleMemoryStageDiscard,
   handleMemoryStagePublishDirect,
 } from "@/server/engine/memory/stage-effects";
-import { hasWave1TaskRetentionPin } from "@/server/db/wave1-deletion";
+import { wave1TaskRetentionUnpinnedSql } from "@/server/db/wave1-deletion";
 import type { JsonValue } from "@/lib/json-value";
 import type { RunTool } from "@/server/mcp/register-tools";
 import { errText, okJson } from "@/server/mcp/register-tools";
@@ -35,7 +35,7 @@ import { registerMemoryTools, registerMemoryChangelogTool } from "@/server/mcp/t
 import { gateToolDiagrams } from "@/server/mcp/diagram-gate";
 import { makeMockServer, call } from "../helpers/memory-tool-harness";
 import { computeMemoryHealth } from "@/server/engine/memory/health";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ulid } from "ulid";
 import type { PGlite } from "@electric-sql/pglite";
@@ -357,7 +357,7 @@ describe("task memory stages", () => {
       .update(tasks)
       .set({ kind: "manager", workflowId: null })
       .where(eq(tasks.id, managerTask));
-    const managerAgent = await insertClientMcpManagerAgent(db, {
+    const managerAgent = await seedClientMcpAgent(db, {
       taskId: managerTask,
       roleId: s.coordinatorRoleId,
       agentConfig: { type: "claude", model: "opus" },
@@ -1661,7 +1661,13 @@ describe("task memory stages", () => {
 
   it("arms discard atomically with archive markers, retains unarchived failures and pins unsettled heads", async () => {
     await save();
-    expect(await hasWave1TaskRetentionPin(db, s.taskId)).toBe(true);
+    expect(
+      (
+        await db.execute<{ unpinned: boolean }>(
+          sql`select (${wave1TaskRetentionUnpinnedSql(sql`${s.taskId}`)}) as unpinned`,
+        )
+      ).rows[0]?.unpinned,
+    ).toBe(false);
     await installLegacyTaskStatusPreset(db, s.taskId, "failed");
     const stamp = { kind: "error_archived" as const, stamp: new Date().toISOString() };
     await discardTaskMemoryHeads(db, { taskId: s.taskId, closureStamp: stamp });
@@ -1702,7 +1708,13 @@ describe("task memory stages", () => {
       outcome: "succeeded",
     });
     expect(await hasUnsettledHeads(db, s.taskId)).toBe(false);
-    expect(await hasWave1TaskRetentionPin(db, s.taskId)).toBe(false);
+    expect(
+      (
+        await db.execute<{ unpinned: boolean }>(
+          sql`select (${wave1TaskRetentionUnpinnedSql(sql`${s.taskId}`)}) as unpinned`,
+        )
+      ).rows[0]?.unpinned,
+    ).toBe(true);
   });
 
   it("direct effect publication is stamp-fenced, preserves closed state and refuses expired lease renewal", async () => {
@@ -1931,13 +1943,6 @@ describe("task memory stages", () => {
     expect(
       await effectiveMemoryReadDb(db, s.projectId, [s.taskId]).select().from(memories),
     ).toEqual([]);
-    expect(
-      (
-        await effectiveMemoryReadDb(db, s.projectId, [s.taskId], { includeConflictedDeletes: true })
-          .select()
-          .from(memories)
-      )[0]?.content,
-    ).toBe(snapshot.markerContent);
     const mock = makeMockServer();
     registerMemoryTools(mock.server, db, session(), wireRunner, new Set(), undefined, true);
     const fetched = await call(mock.handlers, "get_memory", { id: 1 });

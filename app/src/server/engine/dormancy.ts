@@ -207,21 +207,6 @@ export interface DormancySweepDeps {
    */
   maxDreamsPerPass: number;
   isRuntimeConnected: (runtimeId: string) => boolean;
-  /** Deliver a memory-review prompt to a live agent's PTY. */
-  sendDreamPrompt: (
-    runtimeId: string,
-    agentId: number,
-    executionGeneration: number,
-    spawnIncarnationId: string,
-    prompt: string,
-  ) => Promise<void>;
-  /** @deprecated Parking now arms durable runtime_stop effects. */
-  stopAgent?: (
-    runtimeId: string,
-    agentId: number,
-    executionGeneration: number,
-    spawnIncarnationId: string,
-  ) => Promise<void>;
   /**
    * Is a question on this task awaiting a reply from OUTSIDE unc — a Slack Block
    * Kit round-trip already posted, say?
@@ -271,11 +256,6 @@ export const defaultDormancyDeps: DormancySweepDeps = {
   dreamTimeoutMs: DORMANCY_DREAM_TIMEOUT_MS,
   maxDreamsPerPass: 1,
   isRuntimeConnected: realIsRuntimeConnected,
-  sendDreamPrompt: (_runtimeId, _agentId, _executionGeneration, _spawnIncarnationId, _prompt) => {
-    return Promise.reject(
-      new Error("Dream prompts require reserveDreamInput inside their admission transaction"),
-    );
-  },
   hasOpenExternalQuestion: () => Promise.resolve(false),
   nudgeBeforeRest: fireNudgesBeforeRest,
   drain: async (db, agentId, _executionGeneration) =>

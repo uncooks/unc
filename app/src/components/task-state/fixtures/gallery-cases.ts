@@ -359,8 +359,3 @@ export const TASK_STATE_GALLERY_CASES: readonly TaskStateGalleryCase[] = [
     context: CODE_TASK,
   },
 ];
-
-/** The gallery's render order, for callers that only need the ids. */
-export const TASK_STATE_GALLERY_CASE_IDS: readonly string[] = TASK_STATE_GALLERY_CASES.map(
-  (c) => c.id,
-);

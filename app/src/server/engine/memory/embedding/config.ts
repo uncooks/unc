@@ -194,9 +194,8 @@ export const DEFAULT_RRF_WEIGHTS = {
 export const DEFAULT_RRF_K = 10;
 
 /**
- * Default search mode used when neither `mode` nor the legacy `embeddingSearch`
- * flag is set by the caller. "rrf" activates the weighted Reciprocal Rank Fusion
- * path (title-lexical + chunk-lexical + embedding).
+ * Search mode used when the caller sets no `mode`. "rrf" activates the weighted
+ * Reciprocal Rank Fusion path (title-lexical + chunk-lexical + embedding).
  */
 export const DEFAULT_SEARCH_MODE = "rrf" as const;
 

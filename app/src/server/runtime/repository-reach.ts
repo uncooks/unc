@@ -166,10 +166,9 @@ export function repositoryServingRuntimeSql(
 export async function isRepositoryRuntimeWaitable(
   db: AppDbOrTx,
   accountId: string,
-  requiredCapability?: RuntimeCapabilities,
 ): Promise<boolean> {
   const result = await db.execute<{ waitable: boolean }>(
-    sql`SELECT ${repositoryRuntimeWaitableSql(sql`${accountId}`, undefined, requiredCapability)} AS waitable`,
+    sql`SELECT ${repositoryRuntimeWaitableSql(sql`${accountId}`)} AS waitable`,
   );
   return result.rows[0]?.waitable === true;
 }

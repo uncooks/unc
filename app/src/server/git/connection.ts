@@ -1,7 +1,7 @@
 import { CoverageChangedError } from "./coverage-changed-error";
-export { CONNECTION_CHANGED_MESSAGE, CoverageChangedError } from "./coverage-changed-error";
+export { CoverageChangedError } from "./coverage-changed-error";
 import { githubAppCoverageSource } from "./github-app/coverage-source";
-import { sql, type SQL } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import {
   AMBIGUOUS_COVERAGE_MESSAGE,
   AMBIGUOUS_COVERAGE_PROBLEM,
@@ -15,10 +15,7 @@ import {
 import { GitProviderError } from "./errors";
 import type { GitCredentialIssueInput, ResolvedGitCredential } from "@/server/git/credentials";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
-import type { ConnectionTargetSql } from "@/server/git/connection-target";
 import { gitlabBotCoverageSource } from "./gitlab-bot/coverage";
-
-export type { ConnectionTargetSql } from "@/server/git/connection-target";
 
 export interface CoverageCandidate {
   kind: CoverageSourceKind;
@@ -33,13 +30,6 @@ export interface CoverageCandidate {
 
 export interface CoverageSource {
   kind: CoverageSourceKind;
-  /**
-   * Correlated subquery returning candidate rows with exactly the columns
-   * `integration_id, specificity, forge_repo_id, label_parts, lifecycle_revision,
-   * access_revision`. The source applies its own repository match and must
-   * apply `coverageIntegrationEligibleSql` to the integration it names.
-   */
-  candidatesSql(target: ConnectionTargetSql): SQL;
   issueCredential(
     db: AppDbOrTx,
     candidate: CoverageCandidate,

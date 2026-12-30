@@ -16,20 +16,18 @@ import {
   modeOrder,
 } from "@/lib/task-state/sets";
 import {
-  EXTERNAL_SURFACES,
-  EXTERNAL_SURFACE_MATRIX,
   formatTaskStateForMcp,
-  matchesTaskStateFilter,
   mcpTaskStateSchema,
   toMcpTaskState,
-  trpcTaskStateSchema,
 } from "@/lib/task-state/external";
 import {
   taskAvailableActionSchema,
   taskPresentationSchema,
-  toTaskPresentation,
+  taskPresentationStateFromEntity,
+  toTaskAvailableAction,
 } from "@/lib/task-state/presentation-dto";
-import { type TaskStateDto } from "@/lib/task-state/dto";
+import type { AvailableAction } from "@/lib/task-state/dto";
+import { taskEntityFixture } from "../../helpers/task-entity";
 import { baseState } from "./fixtures/state";
 import {
   EffectIntentValidationError,
@@ -222,26 +220,24 @@ describe("sets", () => {
 });
 
 describe("external", () => {
-  function dto(): TaskStateDto {
-    return {
-      ...baseState(),
-      availableActions: [
-        { kind: "start_task", expectedRevision: 1, ownerKind: "task", ownerId: null },
-        { kind: "abandon", expectedRevision: 1, ownerKind: "task", ownerId: null },
-      ],
-    };
-  }
-
   describe("minimal task presentation", () => {
     it("strips lifecycle admission and owner projection fields", () => {
-      const presentation = toTaskPresentation(dto());
-      expect(taskPresentationSchema.parse(presentation)).toEqual(presentation);
+      const presentation = taskPresentationStateFromEntity(taskEntityFixture("presentation"));
+      const actions: AvailableAction[] = [
+        { kind: "start_task", expectedRevision: 1, ownerKind: "task", ownerId: null },
+        { kind: "abandon", expectedRevision: 1, ownerKind: "task", ownerId: null },
+      ];
+      const availableActions = actions.map(toTaskAvailableAction);
+      expect(taskPresentationSchema.parse({ ...presentation, availableActions })).toEqual({
+        ...presentation,
+        availableActions,
+      });
+      expect(presentation.phaseChangedAt).toBeInstanceOf(Date);
       expect(Object.keys(presentation).sort()).toEqual(
         [
           "activity",
           "assessMode",
           "attention",
-          "availableActions",
           "closure",
           "cycle",
           "finishedAt",
@@ -255,13 +251,14 @@ describe("external", () => {
           "planGate",
         ].sort(),
       );
-      expect(presentation.availableActions[0]).toEqual({
+      expect(availableActions[0]).toEqual({
         kind: "start_task",
         ownerKind: "task",
         ownerId: null,
       });
       expect(presentation.pausedAt).toBeNull();
       expect(presentation.pausedBy).toBeNull();
+      expect(presentation).not.toHaveProperty("availableActions");
       expect(presentation).not.toHaveProperty("revision");
       expect(presentation).not.toHaveProperty("currentPlanId");
     });
@@ -293,12 +290,6 @@ describe("external", () => {
   });
 
   describe("external task state", () => {
-    it("uses Dates for tRPC", () => {
-      expect(trpcTaskStateSchema.parse(toTaskPresentation(dto())).phaseChangedAt).toBeInstanceOf(
-        Date,
-      );
-    });
-
     it("keeps MCP structured and text projections minimal", () => {
       const state = baseState();
       const structured = toMcpTaskState(state);
@@ -307,15 +298,6 @@ describe("external", () => {
       expect(formatTaskStateForMcp(state)).toBe(
         ["phase: setup", "cycle: 1", "attention: none", "activity: none", "mode: none"].join("\n"),
       );
-    });
-
-    it("matches the client-side multi-axis filter", () => {
-      expect(matchesTaskStateFilter(baseState(), { phase: ["setup"], outcome: [null] })).toBe(true);
-      expect(matchesTaskStateFilter(baseState(), { phase: ["execute"] })).toBe(false);
-    });
-
-    it("lists every supported transport", () => {
-      expect(Object.keys(EXTERNAL_SURFACE_MATRIX).sort()).toEqual([...EXTERNAL_SURFACES].sort());
     });
   });
 });

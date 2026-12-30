@@ -29,7 +29,8 @@ import { RuntimeGitProvider } from "@/server/git/provider";
 import { spawnCredentialWitnesses } from "@/server/db/schema";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
-import { HOST_RUNTIME_CAPABILITIES, RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
+import { HOST_RUNTIME_CAPABILITIES } from "../helpers/runtime-capabilities";
+import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -73,7 +74,7 @@ import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { releaseApprovedPlan } from "@/server/engine/plan";
 import { agentInputCapability } from "@/server/engine/agent-input-capability";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import {
   FIXTURE_GIT_ROUTE,
   removeUnverifiedCheckout,

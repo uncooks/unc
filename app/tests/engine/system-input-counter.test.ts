@@ -1,9 +1,9 @@
 import { AUTO_START_MAX } from "@/server/engine/auto-start-budget";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import {
-  appendAndProjectAgentLifecycle,
   rebuildAgentLifecycleProjection,
   verifyAgentLifecycleProjection,
-} from "@/server/lifecycle/projector";
+} from "../helpers/lifecycle-projection";
 import { maybeNotifyCoordinatorForWorkerSignal } from "@/server/runtime/signals/agent-state";
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import { eq, and } from "drizzle-orm";
@@ -24,7 +24,6 @@ import { deliverOrQueueToAgent } from "@/server/engine/delivery";
 import {
   NUDGE_LOOP_ERROR_TYPE,
   SYSTEM_INPUT_LOOP_THRESHOLD,
-  purgeCountedPendingForAgent,
   resetCounterForUserAction,
   resetCounterForUserActionInTransaction,
   tryIncrementAndMaybeError,
@@ -308,7 +307,13 @@ describe("system-input loop circuit breaker", () => {
       }
       const [agent] = await db.select().from(agents).where(eq(agents.id, coordinatorAgentId));
       expect(agent).toMatchObject({ systemInputCount: 0, state: "idle", errorType: null });
-      await purgeCountedPendingForAgent(db, coordinatorAgentId);
+      await db.transaction(async (tx) => {
+        const owners = OwnerContext.open(tx);
+        await lockTaskOwner(tx, owners, taskId, "no_key_update");
+        const locked = await lockAgentOwner(tx, owners, coordinatorAgentId, "update");
+        if (!locked) throw new Error("Expected the coordinator");
+        await resetCounterForUserActionInTransaction(tx, locked, { owners });
+      });
       const remaining = await db
         .select()
         .from(pendingAgentInputs)
@@ -786,7 +791,7 @@ describe("system-input loop circuit breaker", () => {
     }
   });
 
-  it("pending-input purge + delivery gating: threshold purge, purgeCountedPendingForAgent selectivity, and deliverOrQueueToAgent on an errored target", async () => {
+  it("pending-input purge + delivery gating: threshold purge, user-action reset selectivity, and deliverOrQueueToAgent on an errored target", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       // ── sub-case: error transition purges counted pending rows; non-counted preserved
@@ -842,7 +847,7 @@ describe("system-input loop circuit breaker", () => {
         expect(remaining.map((r) => r.kind).sort()).toEqual(["assignment"]);
       }
 
-      // ── sub-case: purgeCountedPendingForAgent only deletes counted kinds
+      // ── sub-case: user-action reset only purges counted kinds
       {
         const accountId = crypto.randomUUID();
         const { runtimeId } = await createTestRuntime(db, {
@@ -873,7 +878,13 @@ describe("system-input loop circuit breaker", () => {
           })),
         );
 
-        await purgeCountedPendingForAgent(db, coordinatorAgentId);
+        await db.transaction(async (tx) => {
+          const owners = OwnerContext.open(tx);
+          await lockTaskOwner(tx, owners, taskId, "no_key_update");
+          const locked = await lockAgentOwner(tx, owners, coordinatorAgentId, "update");
+          if (!locked) throw new Error("Expected the coordinator");
+          await resetCounterForUserActionInTransaction(tx, locked, { owners });
+        });
 
         const remaining = await db
           .select({ kind: pendingAgentInputs.kind })

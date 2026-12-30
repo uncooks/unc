@@ -1,3 +1,4 @@
+import { drainGitPushDeadlines } from "../helpers/git-push-deadlines";
 import { createHash } from "node:crypto";
 import { GithubAppTokenRefusedError } from "@/server/git/errors";
 import { gitTokenBinding } from "@/lib/sealed-secret";
@@ -94,7 +95,6 @@ import {
   prepareGitPushCredentialRenewal,
   sendGitPushCredentialRenewal,
   settleGitPush,
-  sweepGitPushDeadlines,
 } from "@/server/engine/git-push-requests";
 import * as gitPushRequestsEngine from "@/server/engine/git-push-requests";
 import { signedCommitsBaseMessage } from "@/lib/connection-label";
@@ -141,7 +141,6 @@ import { syncInstallation } from "@/server/git/github-app/installation-sync";
 import { createFakeGithubApp, stubFakeGithubAppEnv } from "../helpers/fake-github-app";
 import {
   CommandAckLostError,
-  CommandAckTimeoutError,
   CommandPayloadTooLargeError,
   authorityForRuntime,
   isRuntimeConnected,
@@ -150,6 +149,7 @@ import {
   resetRuntimeConnectionsForTests,
   sendCommandWithAck,
 } from "@/server/runtime/connection";
+import { CommandAckTimeoutError } from "@/server/runtime/command-errors";
 import {
   RUNTIME_PROTOCOL_VERSION,
   serializeControlPlaneMessage,
@@ -198,11 +198,8 @@ import {
   wireEnvelopeOf,
   runSendBoundary,
 } from "../helpers/runtime-command-mocks";
-import type {
-  CreatePullRequestInput,
-  CreatePullRequestResult,
-  ForgeOperationOptions,
-} from "@/server/git/provider-types";
+import type { CreatePullRequestInput, ForgeOperationOptions } from "@/server/git/provider-types";
+import type { CreatePullRequestResult } from "@/server/git/schemas";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import {
   sealTestSecret,
@@ -3537,7 +3534,7 @@ describe("exact Result publication outbox", () => {
               .update(gitPushRequests)
               .set({ deadlineAt: new Date(0) })
               .where(eq(gitPushRequests.id, row.id));
-            await sweepGitPushDeadlines(db);
+            await drainGitPushDeadlines(db);
             await runPublication(db, taskId);
             const recovery = await startCoordinatorPush(db, {
               taskId,
@@ -3704,7 +3701,7 @@ describe("exact Result publication outbox", () => {
               .update(gitPushRequests)
               .set({ deadlineAt: new Date(0) })
               .where(eq(gitPushRequests.id, row.id));
-            await sweepGitPushDeadlines(db);
+            await drainGitPushDeadlines(db);
             await runPublication(db, taskId);
             expect((await effect(db, taskId)).resultPublishPushSequence).toBe(0);
           }
@@ -4981,9 +4978,12 @@ describe("exact Result publication outbox", () => {
       expect(journal?.ownerKey).toBe(pinnedKey("possible", must(journal, "journal").id));
       const row = await effect(db, seeded.taskId);
       const admission = await exactCauseAdmission(db, seeded, row, "findPullRequests");
-      await recordExternalFailure(
-        db,
-        externalFailureReport(admission, new GitProviderError("private", 403, "forbidden")),
+      const cause = must(
+        await recordExternalFailure(
+          db,
+          externalFailureReport(admission, new GitProviderError("private", 403, "forbidden")),
+        ),
+        "recovery cause",
       );
       await db
         .update(taskEffects)
@@ -5019,11 +5019,7 @@ describe("exact Result publication outbox", () => {
       Object.assign(provider, recoveredRequest(status, body));
       await clearExternalFailureCauses(
         db,
-        {
-          accountId: seeded.accountId,
-          scopeKey: admission.key.scopeKey,
-          projectId: seeded.projectId,
-        },
+        { accountId: seeded.accountId, causeId: cause.id },
         "authorized test reset",
       );
       const beforeView = await effect(db, seeded.taskId);
@@ -7420,7 +7416,7 @@ describe("exact Result publication outbox", () => {
         .update(gitPushRequests)
         .set({ deadlineAt: new Date(Date.now() - 1_000) })
         .where(eq(gitPushRequests.id, first.id));
-      await sweepGitPushDeadlines(db);
+      await drainGitPushDeadlines(db);
       await runPublication(db, seeded.taskId);
       expect(await effect(db, seeded.taskId)).toMatchObject({
         state: "pending",

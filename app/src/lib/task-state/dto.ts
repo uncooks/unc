@@ -1,13 +1,11 @@
 /**
- * The revision-bound task-state DTO and its card/TaskViews projections.
+ * The revision-bound task-state DTO and legacy card schema.
  *
  * This is what a reader gets back. It carries every axis and set, the exact
  * owner refs, revision/cycle, timestamps, health, and `availableActions[]` —
  * so no surface ever has to reconstruct current operational state from "latest
  * plan / latest todo / latest event / artifact JSON" queries again.
- *
- * Nothing here is wired into `resolveTaskSnapshot`, `taskCardSelect` or any
- * router yet; Wave 4 does that. This module freezes the shapes.
+
  */
 
 import { z } from "zod";
@@ -18,8 +16,6 @@ import {
 import {
   outcomeMustAgreeWithClosure,
   taskStateBaseSchema,
-  taskStateSchema,
-  type TaskState,
   type TaskStateDeliverableReviewOwner,
   type TaskStateDeliverableReviewOwnerKind,
 } from "@/lib/task-state/state";
@@ -103,14 +99,9 @@ export const taskActionOwnerKindSchema = z.enum(taskActionOwnerKindEnum);
  *
  * Exactly ONE member names no state field, and it is not a gap:
  *
- * - `enclosing_task` — the state object carries no task id at all (it is on the
- *   envelope: `taskViewsStateEnvelopeSchema.taskId`, the `/ws/user` signal's
- *   `taskId`, the REST route). There is therefore nothing to compare a
- *   task-level `ownerId` against, and "compare it to nothing" is what let
- *   arbitrary ids through before. The honest frozen rule is that it MUST be
- *   exactly `null`: the owner is the task the payload already identifies, so a
- *   second identifier can only be redundant (at best) or a mismatch nobody can
- *   detect (at worst).
+ * - `enclosing_task` — the task id is in the enclosing task context, not the
+ *   state object. The task-level `ownerId` must be `null`: the owner is the
+ *   task the payload already identifies.
  *
  * The PR-artifact half of a deliverable review used to be a second such member
  * (`unreferenced_artifact`), on the grounds that the artifact id was an
@@ -343,23 +334,6 @@ export const ACTION_OWNER_REQUIREMENT = {
 /** The binding `kind` draws its owner from. */
 function bindingFor(kind: TaskActionKind): TaskActionOwnerSourceBinding {
   return ACTION_OWNER_SOURCE_BINDING[ACTION_OWNER_REQUIREMENT[kind].source];
-}
-
-/**
- * The owner categories `kind` may EVER declare, derived from its source.
- *
- * "May ever" is not "may here": for a deliverable action both `validation` and
- * `artifact` are conceivable, and which one is legal beside a given state is
- * decided by that state's `deliverableReviewOwner` in
- * {@link actionsMustTargetStateOwners}.
- */
-export function actionOwnerKinds(kind: TaskActionKind): readonly TaskActionOwnerKind[] {
-  return bindingFor(kind).ownerKinds;
-}
-
-/** Whether `kind` requires an exact `ownerId` or forbids one outright. */
-export function actionOwnerIdRule(kind: TaskActionKind): "required" | "forbidden" {
-  return bindingFor(kind).ownerId;
 }
 
 /** The refusal message every owner-mismatched action carries. */
@@ -664,70 +638,15 @@ export const taskStateCardProjectionSchema = taskStateBaseSchema
   .extend({ paused: z.boolean() })
   .strict()
   .superRefine(outcomeMustAgreeWithClosure);
-export type TaskStateCardProjection = z.infer<typeof taskStateCardProjectionSchema>;
-
-/** The card projection's field list, frozen for the completeness test. */
-export const TASK_STATE_CARD_FIELDS = [
-  "revision",
-  "cycle",
-  "phase",
-  "outcome",
-  "closure",
-  "planGate",
-  "assessMode",
-  "attention",
-  "activity",
-  "mode",
-  "health",
-  "pausedBy",
-] as const satisfies readonly (keyof TaskState)[];
-
-/**
- * Narrow a full state to its card projection. A pure field copy — it never
- * re-derives, recomputes or infers anything, so a card and the DTO it came from
- * can never disagree.
- */
-export function projectTaskStateToCard(state: TaskState): TaskStateCardProjection {
-  return {
-    revision: state.revision,
-    cycle: state.cycle,
-    phase: state.phase,
-    outcome: state.outcome,
-    closure: state.closure,
-    planGate: state.planGate,
-    assessMode: state.assessMode,
-    attention: state.attention,
-    activity: state.activity,
-    mode: state.mode,
-    health: state.health,
-    paused: state.pausedAt !== null,
-    pausedBy: state.pausedBy,
-  };
-}
 
 // ---------------------------------------------------------------------------
-// TaskViews envelope and revision ordering
+// Legacy state revision agreement
 // ---------------------------------------------------------------------------
 
 /** The refusal message every revision-skewed state envelope carries. */
 export const TASK_STATE_REVISION_SKEW_MESSAGE = "envelope revision must equal state.revision";
 
-/**
- * Every state envelope duplicates `revision` — once on the envelope so a
- * receiver can order frames without parsing the body, and once inside `state`.
- * This refinement is what makes the duplication safe.
- *
- * **It belongs in the SCHEMAS, not in a helper a parser can forget to call.** A
- * skewed frame is not a cosmetic inconsistency: `{ revision: 5, state: {
- * revision: 3, … } }` is ordered as revision 5 by
- * {@link applyTaskStateEnvelope} and then applies a revision-3 body over a
- * cached revision 4 — the precise state regression the envelope exists to
- * prevent. A frame that cannot be trusted to order itself is dropped, and the
- * reconnect full-snapshot heal recovers the truth.
- *
- * Shared by the `/ws/ui` envelope here and the `/ws/user` signal in
- * `./external.ts`, so the two sockets cannot drift on the rule.
- */
+/** Bind a replayed transition or card signal to its embedded state revision. */
 export function revisionsMustAgree(
   value: { revision: number; state: { revision: number } },
   ctx: z.RefinementCtx,
@@ -738,59 +657,4 @@ export function revisionsMustAgree(
     path: ["revision"],
     message: `${TASK_STATE_REVISION_SKEW_MESSAGE} (envelope ${String(value.revision)}, body ${String(value.state.revision)})`,
   });
-}
-
-/**
- * The per-task state slice pushed over `/ws/ui`.
- *
- * **This is the POST-`SuperJSON.parse` shape.** `/ws/ui` does not transport
- * this object as plain JSON: `taskViewsMessageSchema.patch`
- * (`lib/ui-event-wire.ts:800`) is an opaque superjson STRING, and the browser
- * deserializes it before merging into the `task.snapshot` cache. Superjson
- * preserves `Date`, so by the time this schema applies, `phaseChangedAt` and
- * `finishedAt` are real `Date`s — hence the Date-bearing `taskStateSchema`
- * here. Applying it to a raw `JSON.parse` result would fail, correctly.
- *
- * Contrast `/ws/user`, which is plain JSON and therefore carries the date-free
- * card projection instead.
- *
- * The envelope's `revision` and `state.revision` must be equal, and the SCHEMA
- * enforces it — see {@link revisionsMustAgree}.
- */
-export const taskViewsStateEnvelopeSchema = z
-  .object({
-    taskId: z.string().min(1),
-    /** Mirrors `state.revision`; present on the envelope so a receiver can order without parsing the body. */
-    revision: z.number().int().min(1),
-    state: taskStateSchema,
-  })
-  .strict()
-  .superRefine(revisionsMustAgree);
-
-/** What a receiver should do with an incoming envelope. */
-export type TaskStateEnvelopeDecision = "apply" | "ignore_stale" | "ignore_equal";
-
-/**
- * Decide whether to apply an incoming state payload over what the client
- * already holds.
- *
- * - strictly newer revision → `apply`
- * - equal revision → `ignore_equal` (idempotent; a duplicate publication is
- *   allowed by design, so this must not be treated as an error)
- * - older revision → `ignore_stale`
- * - nothing held yet → `apply`
- *
- * This is what makes out-of-order and duplicated delivery harmless. Instance-
- * local TaskViews batching is an optimization; a reversed pair of patches
- * arriving in the wrong order must not regress the rendered state, and a
- * reconnect full-snapshot heal must win over any older buffered patch.
- */
-export function applyTaskStateEnvelope(
-  current: { revision: number } | null,
-  incoming: { revision: number },
-): TaskStateEnvelopeDecision {
-  if (current === null) return "apply";
-  if (incoming.revision > current.revision) return "apply";
-  if (incoming.revision === current.revision) return "ignore_equal";
-  return "ignore_stale";
 }

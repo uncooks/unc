@@ -48,10 +48,6 @@ describe("durable presence and local reconciliation readiness", () => {
       await isRuntimeConnectedDb(db, "a", { now: at(RUNTIME_CONNECTION_LEASE_TTL_SECONDS * 1000) }),
     ).toBe(false);
     expect(await isRuntimeConnectedDb(db, "missing", { now: NOW })).toBe(false);
-    expect(await connectedRuntimeIdsDb(db, { runtimeIds: [], now: NOW })).toEqual([]);
-    expect(
-      await connectedRuntimeIdsDb(db, { runtimeIds: ["b", "b", "missing"], now: NOW }),
-    ).toEqual(["b"]);
   });
 
   it.each([

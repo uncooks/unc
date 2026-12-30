@@ -43,15 +43,10 @@ pub fn mcp_stdio_target(command: crate::types::McpStdioCommand, package: &str) -
     format!("mcp-stdio:{}:{package}", command.as_str())
 }
 
-/// Canonical destination URL with HTTP(S), or SSH when explicitly selected.
-pub fn canonical_secret_url(value: &str, ssh: bool) -> Result<String, String> {
-    let mut url = url::Url::parse(value).map_err(|_| "secret_binding_mismatch")?;
-    let allowed = if ssh {
-        url.scheme() == "ssh"
-    } else {
-        matches!(url.scheme(), "http" | "https")
-    };
-    if !allowed
+/// Canonical HTTP(S) server URL, preserving the parsed path and query.
+pub fn canonical_server_url(value: &str) -> Result<String, String> {
+    let url = url::Url::parse(value).map_err(|_| "secret_binding_mismatch")?;
+    if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
@@ -59,26 +54,11 @@ pub fn canonical_secret_url(value: &str, ssh: bool) -> Result<String, String> {
     {
         return Err("secret_binding_mismatch".into());
     }
-    if ssh {
-        if url.host_str().is_some_and(|host| host.starts_with('[')) {
-            return Err("secret_binding_mismatch".into());
-        }
-        // SSH is a non-special WHATWG scheme. HTTP host parsing supplies IDNA
-        // and case folding for its host, matching the browser helper.
-        let authority = &url[url::Position::BeforeHost..url::Position::AfterPort];
-        let host = url::Url::parse(&format!("http://{authority}"))
-            .map_err(|_| "secret_binding_mismatch")?;
-        url.set_host(host.host_str())
-            .map_err(|_| "secret_binding_mismatch")?;
-        if url.port() == Some(22) {
-            url.set_port(None).map_err(|_| "secret_binding_mismatch")?;
-        }
-    }
     Ok(url.to_string())
 }
-pub fn canonical_secret_origin(value: &str, ssh: bool) -> Result<String, String> {
-    let url = url::Url::parse(&canonical_secret_url(value, ssh)?)
-        .map_err(|_| "secret_binding_mismatch")?;
+pub fn canonical_origin(value: &str) -> Result<String, String> {
+    let url =
+        url::Url::parse(&canonical_server_url(value)?).map_err(|_| "secret_binding_mismatch")?;
     Ok(format!(
         "{}://{}",
         url.scheme(),
@@ -111,13 +91,6 @@ pub fn same_git_origin(a: &str, b: &str) -> bool {
     matches!((normalized(a), normalized(b)), (Some(a), Some(b)) if a == b)
 }
 
-/// Canonical HTTP(S) server URL, preserving the parsed path and query.
-pub fn canonical_server_url(value: &str) -> Result<String, String> {
-    canonical_secret_url(value, false)
-}
-pub fn canonical_origin(value: &str) -> Result<String, String> {
-    canonical_secret_origin(value, false)
-}
 pub fn ssh_origin(repo_url: &str) -> Result<String, String> {
     canonical_server_url(repo_url)?;
     let endpoint =

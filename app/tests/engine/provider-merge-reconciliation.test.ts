@@ -1,3 +1,4 @@
+import { runResultCardProjectionRefreshBatch } from "../helpers/result-card-projection-refresh";
 import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { agentDataRemovals } from "@/server/db/schema";
@@ -167,10 +168,8 @@ import { commitResultSubmission } from "@/server/engine/results/submission";
 import { loadTaskResultViews } from "@/server/engine/results/task-view";
 import { reopenCompletedTaskForAgent } from "@/server/engine/review";
 
-import {
-  ValidationCancellationConflictError,
-  cancelValidationRound,
-} from "@/server/engine/validation-rounds";
+import { ValidationCancellationConflictError } from "@/server/engine/validation-rounds";
+import { runValidationCancellation } from "../helpers/validation-cancellation";
 import {
   GitProviderError,
   GitProviderMergeRacedError,
@@ -185,7 +184,6 @@ import { admitEvidence } from "@/server/integrations/forge/ci-demand";
 import { createForgeMachine } from "@/server/integrations/forge/machine";
 import { createForgeMachineJobs } from "@/server/integrations/forge/machine-jobs";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
-import { runResultCardProjectionRefreshSweep } from "@/server/integrations/slack/result-card-projections";
 import { setSlackRoutingClientFactory } from "@/server/integrations/slack/routing-provider";
 import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
 
@@ -2382,7 +2380,7 @@ describe("provider receipt Result reconciliation", () => {
         ...providerMergeRepairColumns,
         id: receipt.id,
         token: claimed.repairClaimToken,
-        nextDueAt: new Date(now.getTime() + 300000),
+        outcome: { next: new Date(now.getTime() + 300000) },
       });
       expect(
         (
@@ -3537,9 +3535,9 @@ describe("provider receipt Result reconciliation", () => {
 
         return [];
       });
-      await runResultCardProjectionRefreshSweep(db);
+      await runResultCardProjectionRefreshBatch(db);
       await runCoreResultCardPass(db);
-      await runResultCardProjectionRefreshSweep(db);
+      await runResultCardProjectionRefreshBatch(db);
       await runCoreResultCardPass(db);
       const projections = await db
         .select()
@@ -4357,7 +4355,7 @@ describe("provider receipt Result reconciliation", () => {
           repairedRoundIds: [round.roundId],
         });
       } else if (writer === "validation round cancellation") {
-        await cancelValidationRound(db, {
+        await runValidationCancellation(db, {
           roundId: round.roundId,
           target: {
             kind: "result",
@@ -10606,8 +10604,6 @@ describe("goal document publication after matched merge", () => {
             proposalIds: [proposalId],
           }),
         );
-        const state = await resolveTaskState(db, seeded.taskId);
-        if (!state) throw new Error("goal state missing");
         await mcpSetTaskProgress(
           db,
           buildMcpSession(seeded, "coordinator", {
@@ -10618,8 +10614,6 @@ describe("goal document publication after matched merge", () => {
           {
             pct: 100,
             note: "Goal ready",
-            expected_cycle: state.cycle,
-            expected_revision: state.revision,
           },
           { commandId: "stale-goal-ready" },
         );
@@ -10742,8 +10736,6 @@ describe("goal document publication after matched merge", () => {
           {
             pct: 100,
             note: "Documents ready",
-            expected_cycle: state.cycle,
-            expected_revision: state.revision,
           },
           { commandId: `${commandKey}-ready` },
         );
@@ -10937,16 +10929,12 @@ describe("goal document publication after matched merge", () => {
           },
           documentProposalMutationCommand(session, "update_document", 81),
         );
-        const state = await resolveTaskState(db, seeded.taskId);
-        if (!state) throw new Error("goal state missing");
         await mcpSetTaskProgress(
           db,
           session,
           {
             pct: 100,
             note: "Goal ready",
-            expected_cycle: state.cycle,
-            expected_revision: state.revision,
           },
           { commandId: "goal-result-ready" },
         );
@@ -11085,8 +11073,6 @@ describe("goal document publication after matched merge", () => {
       });
       if (!repair) throw new Error("merge repair context missing");
       await db.update(agents).set({ state: "working" }).where(eq(agents.id, goalie.id));
-      const state = await resolveTaskState(db, f.seeded.taskId);
-      if (!state) throw new Error("goal state missing");
       await mcpSetTaskProgress(
         db,
         {
@@ -11098,8 +11084,6 @@ describe("goal document publication after matched merge", () => {
         {
           pct: 100,
           note: "Repair ready",
-          expected_cycle: state.cycle,
-          expected_revision: state.revision,
         },
         { commandId: "goal-postmerge-repair-ready" },
       );
@@ -11194,16 +11178,12 @@ describe("goal document publication after matched merge", () => {
           scopeTaskId: seeded.taskId,
           scopeProjectId: seeded.projectId,
         });
-        const state = await resolveTaskState(db, seeded.taskId);
-        if (!state) throw new Error("goal state missing");
         await mcpSetTaskProgress(
           db,
           session,
           {
             pct: 100,
             note: "Goal ready",
-            expected_cycle: state.cycle,
-            expected_revision: state.revision,
           },
           { commandId: "implicit-goal-result-ready" },
         );

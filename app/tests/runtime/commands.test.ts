@@ -12,7 +12,6 @@ import {
   exportAgentSessionCommand,
   interruptAgentCommand,
   presentFileCommand,
-  prepareRepoCommand,
   runDevServerCommand,
   spawnAgentCommand,
   stopAgentCommand,
@@ -30,30 +29,25 @@ import {
 } from "@/server/runtime/protocol";
 
 describe("commands", () => {
-  it("prepares a repository with sealed credentials and no agent identity", () => {
-    const command = prepareRepoCommand(
-      "https://github.com/o/r",
-      {
-        envelope: TEST_SEALED_ENVELOPE,
-        authScheme: "github_token",
-        principal: "pat",
-        expiresAt: null,
-        coverageFence: null,
-        authority: null,
-      },
-      {
+  it("validates the agent-free PrepareRepo command with sealed credentials", () => {
+    const command = {
+      type: "PrepareRepo",
+      repoUrl: "https://github.com/o/r",
+      gitToken: TEST_SEALED_ENVELOPE,
+      authScheme: "github_token",
+      verifiedOwner: {
         provider: "github",
         forgeOrigin: "https://github.com",
         repositoryId: "123",
       },
-    );
+    };
     expect(runtimeCommandBodySchema.parse(command)).toEqual(command);
-    expect(command).not.toHaveProperty("agentId");
     expect(runtimeCommandBodySchema.safeParse({ ...command, authScheme: null }).success).toBe(
       false,
     );
     expect(runtimeCommandBodySchema.safeParse({ ...command, agentId: "1" }).success).toBe(false);
   });
+
   function baseSpawnOpts() {
     return {
       agentId: "1",

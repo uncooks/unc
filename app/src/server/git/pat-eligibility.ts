@@ -1,6 +1,4 @@
 import { and, asc, eq, exists, isNull, or, sql } from "drizzle-orm";
-import { sealedEnvelopeSchema, type SealedEnvelope } from "@/lib/sealed-secret";
-import type { CoverageFence } from "@/lib/connection-label";
 import {
   accountIntegrationProjects as grants,
   accountIntegrations as integrations,
@@ -8,7 +6,6 @@ import {
   accounts,
   projects,
   secrets,
-  type GitProvider,
 } from "@/server/db/schema";
 import { SECRET_NAMES } from "@/server/kbs/secret-names";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
@@ -20,7 +17,6 @@ interface PatRowsInput {
   /** Undefined for account inventory, null for pre-project setup. */
   projectId?: string | null;
   includeEnvelope?: true;
-  repository?: CandidateTarget;
 }
 
 /** One SQL snapshot of owners, slots and project admission. Ciphertext is opt-in. */
@@ -65,17 +61,6 @@ export function readPatRows(db: AppDbOrTx, input: PatRowsInput) {
               ),
             ),
           );
-  const repository = input.repository;
-  const repositoryMatch =
-    repository === undefined
-      ? undefined
-      : sql`${integrations.config}->>'provider' = ${repository.provider}
-          AND ${integrations.config}->>'origin' = ${repository.origin}
-          AND ${integrations.coverage} @> ${JSON.stringify([
-            repository.forgeRepoId !== undefined
-              ? { forgeRepoId: repository.forgeRepoId }
-              : { repoUrlKey: repository.repoUrlKey },
-          ])}::jsonb`;
   return db
     .select({
       id: integrations.id,
@@ -123,7 +108,6 @@ export function readPatRows(db: AppDbOrTx, input: PatRowsInput) {
         isNull(accounts.deletionStartedAt),
         liveProject,
         projectGrant,
-        repositoryMatch,
       ),
     )
     .orderBy(asc(integrations.createdAt), asc(integrations.id));
@@ -135,15 +119,6 @@ type PatCoverageEntry = ReturnType<typeof parseVerifiedPatCoverage>[number];
 export function patMembershipExpired(entry: PatCoverageEntry, nowMs: number): boolean {
   const expiry = entry.membershipExpiresAt;
   return expiry != null && Date.parse(expiry) <= nowMs;
-}
-
-function effectiveExpiry(tokenExpiresAt: string | null, entry: PatCoverageEntry): string | null {
-  const membershipExpiresAt = entry.membershipExpiresAt ?? null;
-  if (tokenExpiresAt === null) return membershipExpiresAt;
-  if (membershipExpiresAt === null) return tokenExpiresAt;
-  return Date.parse(tokenExpiresAt) <= Date.parse(membershipExpiresAt)
-    ? tokenExpiresAt
-    : membershipExpiresAt;
 }
 
 export type PatSnapshotRow = Pick<
@@ -192,95 +167,4 @@ export function readPatSnapshot(row: PatSnapshotRow) {
     originalCoverage: undated ? eligibleCoverage : [],
     status: undated && status === "verified" ? "unverified" : status,
   } as const;
-}
-
-interface CandidateScope {
-  accountId: string;
-  projectId: string | null;
-  provider: GitProvider;
-  origin: string;
-}
-
-type CandidateTarget =
-  | (CandidateScope & { forgeRepoId: string; repoUrlKey?: never })
-  /** URL discovery is for pre-project setup; pinned remotes require the immutable id. */
-  | (Omit<CandidateScope, "projectId"> & {
-      projectId: null;
-      forgeRepoId?: never;
-      repoUrlKey: string;
-    });
-
-interface AccountPatCandidate {
-  integrationId: string;
-  coverage: PatCoverageEntry;
-  coverageFence: CoverageFence;
-  envelope: SealedEnvelope;
-  secretId: string;
-  secretUpdatedAt: string;
-  expiresAt: string | null;
-}
-
-/**
- * @public Internal reader for repository setup and account PAT credential policy.
- * Does not choose a winner or authorize dispatch.
- */
-export async function readEligibleAccountPats(db: AppDbOrTx, input: CandidateTarget) {
-  if (
-    input.projectId !== null &&
-    (typeof input.projectId !== "string" ||
-      !input.projectId ||
-      !/^[1-9][0-9]{0,19}$/.test(input.forgeRepoId))
-  )
-    return [];
-  const rows = await readPatRows(db, {
-    accountId: input.accountId,
-    projectId: input.projectId,
-    includeEnvelope: true,
-    repository: input,
-  });
-  const result: AccountPatCandidate[] = [];
-  for (const row of rows) {
-    const { config, eligibleCoverage } = readPatSnapshot(row);
-    if (
-      !config ||
-      config.provider !== input.provider ||
-      config.origin !== input.origin ||
-      !row.ciphertext ||
-      !row.target ||
-      !row.kid ||
-      !row.secretId ||
-      !row.updatedAt
-    )
-      continue;
-    const match = eligibleCoverage.find((entry) =>
-      input.forgeRepoId !== undefined
-        ? entry.forgeRepoId === input.forgeRepoId
-        : entry.repoUrlKey === input.repoUrlKey,
-    );
-    if (!match) continue;
-    const [enc, ct, extra] = row.ciphertext.split(".");
-    if (extra !== undefined) continue;
-    const envelope = sealedEnvelopeSchema.safeParse({
-      v: 2,
-      kid: row.kid,
-      enc,
-      ct,
-      bind: { purpose: "git-token", target: row.target, label: "" },
-    });
-    if (!envelope.success) continue;
-    result.push({
-      integrationId: row.id,
-      coverage: match,
-      coverageFence: {
-        integrationId: row.id,
-        lifecycleRevision: row.lifecycleRevision,
-        accessRevision: row.accessRevision,
-      },
-      envelope: envelope.data,
-      secretId: row.secretId,
-      secretUpdatedAt: row.updatedAt,
-      expiresAt: effectiveExpiry(config.expiresAt, match),
-    });
-  }
-  return result;
 }

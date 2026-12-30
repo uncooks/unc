@@ -43,12 +43,6 @@ import { RuntimeGitProvider } from "@/server/git/provider";
 describe("goal-notify", () => {
   /** Goal progress and human questions commit pending notifications with delayed push delivery. */
 
-  async function exactStateWitness(db: TestDb, taskId: string) {
-    const state = await resolveTaskState(db, taskId);
-    if (state === null) throw new Error("missing test goal state");
-    return { expected_revision: state.revision, expected_cycle: state.cycle };
-  }
-
   beforeEach(() => {
     process.env.VITEST = "true";
   });
@@ -91,7 +85,6 @@ describe("goal-notify", () => {
         const res = await mcpSetTaskProgress(db, session, {
           pct: 100,
           note: "done",
-          ...(await exactStateWitness(db, s.taskId)),
         });
         expect(res.reached).toBe(true);
         expect(await readTaskStatus(db, (await reloadTask(db, s.taskId)).id)).toBe("review");
@@ -119,7 +112,6 @@ describe("goal-notify", () => {
         await mcpSetTaskProgress(db, session, {
           pct: 30,
           note: "wave 1 merged",
-          ...(await exactStateWitness(db, s.taskId)),
         });
         expect((await reloadTask(db, s.taskId)).progressPct).toBe(30);
 
@@ -139,7 +131,6 @@ describe("goal-notify", () => {
         await mcpSetTaskProgress(db, session, {
           pct: 31,
           note: "too soon",
-          ...(await exactStateWitness(db, s.taskId)),
         });
         const again = await expectProducedNotification(
           db,

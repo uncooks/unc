@@ -17,6 +17,7 @@ import { getEnvelope, putSealedSecret } from "@/server/kbs/secrets-store";
 import { StaleAdmissionError } from "@/server/kbs/admission-errors";
 import { signAdmissionToken, verifyAdmissionToken } from "@/server/kbs/admission-token";
 import { LocalKbsBroker } from "@/server/kbs/key-broker";
+import { rotateTestAccountKey } from "../helpers/kbs-rotation";
 import {
   assertMasterKeyAvailable,
   KbsUnavailableError,
@@ -186,7 +187,7 @@ describe("local-kbs", () => {
       expect(await getEnvelope(db, { scope: "runtime", scopeId: "rt", name: "API_KEY" })).toEqual(
         sealed,
       );
-      const second = await db.transaction((tx) => broker.rotateAccountKey(tx, "account"));
+      const second = await db.transaction((tx) => rotateTestAccountKey(tx, "account"));
       expect(second.kid).not.toBe(first.kid);
       expect(await broker.publicKey("account")).toEqual(second);
       await expect(
@@ -814,9 +815,7 @@ describe("KBS HTTP endpoints", () => {
   it.each(["fp", "akh"])("returns stale_admission after %s changes", async (field) => {
     const { token } = await attest();
     if (field === "fp")
-      await fixture.db.transaction((tx) =>
-        new LocalKbsBroker(tx).rotateAccountKey(tx, "http-account"),
-      );
+      await fixture.db.transaction((tx) => rotateTestAccountKey(tx, "http-account"));
     else
       await fixture.db
         .update(runtimes)

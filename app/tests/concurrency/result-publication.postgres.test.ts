@@ -2461,8 +2461,6 @@ describePostgres("frozen goal document publication races", () => {
         {
           pct: 100,
           note: "Repair ready",
-          expected_cycle: state.cycle,
-          expected_revision: state.revision,
         },
         { commandId: ulid() },
       );

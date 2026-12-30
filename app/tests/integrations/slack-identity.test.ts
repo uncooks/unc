@@ -1,25 +1,20 @@
+import { runRosterScanForInstallation } from "@/server/integrations/slack/roster";
 import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { externalIdentities, externalIdentityClaims, members, users } from "@/server/db/schema";
 import {
   flattenSlackBindingContext,
-  asSlackAccountIntegration,
   type IntegrationRow,
   type SlackAuthTest,
   type SlackUser,
 } from "@/server/integrations/slack/client";
 import { isSlackUserEligibleForAutoBinding } from "@/server/integrations/slack/eligibility";
-import {
-  ensureBindingForExternalUser,
-  handleTeamJoinEvent,
-  handleUserChangeEvent,
-  isMappedExternalUser,
-  mapIdentityByAdmin,
-} from "@/server/integrations/slack/identity";
+import { tryEmailAutoMatch, mapIdentityByAdmin } from "@/server/integrations/slack/identity";
 import { slackUserKey } from "@/server/integrations/slack/directory-cache";
 import {
   claimEntityNameRefresh,
+  expireEntityName,
   readEntityName,
   writeEntityName,
 } from "@/server/integrations/entity-names";
@@ -29,9 +24,6 @@ import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import { seedSlackIntegration, type SeedSlackIntegrationOptions } from "../helpers/slack";
 import { loadSlackBindingContext } from "@/server/integrations/slack/access";
 
-// Route 2 mints a claim link, which needs the deployment's external origin.
-const originalOrigin = process.env.UNC_PUBLIC_URL;
-
 const workspaceIntegration = { externalWorkspaceId: "T1" };
 const singleWorkspaceAuth: SlackAuthTest = { user_id: "U_BOT", team_id: "T1" };
 const gridAuth: SlackAuthTest = {
@@ -40,15 +32,6 @@ const gridAuth: SlackAuthTest = {
   enterprise_id: "E1",
   is_enterprise_install: true,
 };
-
-beforeEach(() => {
-  process.env.UNC_PUBLIC_URL = "https://unc.test";
-});
-
-afterAll(() => {
-  if (originalOrigin === undefined) delete process.env.UNC_PUBLIC_URL;
-  else process.env.UNC_PUBLIC_URL = originalOrigin;
-});
 
 function member(overrides: Partial<SlackUser> = {}): SlackUser {
   return {
@@ -61,7 +44,7 @@ function member(overrides: Partial<SlackUser> = {}): SlackUser {
 }
 
 /**
- * The flat binding runtime `ensureBindingForExternalUser` takes, built through
+ * The Slack binding runtime, built through
  * the real access query rather than assembled from the seeded rows.
  */
 async function seedBindingRuntime(
@@ -160,26 +143,21 @@ describe("auto-binding eligibility", () => {
   });
 });
 
-describe("ensureBindingForExternalUser", () => {
+describe("email auto-match", () => {
   it("route 1: binds on an email match with provenance email_auto_match", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { withWorker: false });
       const integration = await seedBindingRuntime(db, s);
       const uncUser = await addMember(db, s, { name: "alice", email: "Alice@Corp.example" });
-      const client = createFakeSlackClient({ users: { U1: member() } });
-
-      const result = await ensureBindingForExternalUser(db, {
+      const identity = await tryEmailAutoMatch(db, {
         integration,
-        externalUserId: "U1",
-        client,
+        slackUser: member(),
+        authTest: singleWorkspaceAuth,
       });
 
-      expect(result.status).toBe("mapped");
-      expect(result.identity?.userId).toBe(uncUser);
-      expect(result.identity?.provenance).toBe("email_auto_match");
-      // Nothing was DM'd — the claim path is only for people we cannot match.
-      expect(client.callsTo("chat.postMessage")).toHaveLength(0);
+      expect(identity).toMatchObject({ userId: uncUser, provenance: "email_auto_match" });
+      expect(await db.select().from(externalIdentityClaims)).toHaveLength(0);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -197,156 +175,16 @@ describe("ensureBindingForExternalUser", () => {
       const s = await scaffoldTask(db, { withWorker: false });
       const integration = await seedBindingRuntime(db, s);
       await addMember(db, s, { name: "alice", email: "alice@corp.example" });
-      const client = createFakeSlackClient({
-        users: { U1: member({ is_stranger: true, team_id: "T_OTHER" }) },
-      });
+      await expect(
+        tryEmailAutoMatch(db, {
+          integration,
+          slackUser: member({ is_stranger: true, team_id: "T_OTHER" }),
+          authTest: singleWorkspaceAuth,
+        }),
+      ).resolves.toBeNull();
 
-      const result = await ensureBindingForExternalUser(db, {
-        integration,
-        externalUserId: "U1",
-        client,
-      });
-
-      expect(result.status).toBe("claim_unavailable");
-      expect(result.reason).toBe("guest");
-      const rows = await db.select().from(externalIdentities);
-      expect(rows).toHaveLength(0);
-      expect(client.callsTo("chat.postMessage")).toHaveLength(0);
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-
-  it("route 2: DMs a claim link when nothing matches", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await scaffoldTask(db, { withWorker: false });
-      const integration = await seedBindingRuntime(db, s);
-      const client = createFakeSlackClient({ users: { U1: member() } });
-
-      const result = await ensureBindingForExternalUser(db, {
-        integration,
-        externalUserId: "U1",
-        client,
-      });
-
-      expect(result.status).toBe("claim_sent");
-      const dm = client.callsTo("chat.postMessage")[0];
-      expect(dm).toBeDefined();
-      const claims = await db.select().from(externalIdentityClaims);
-      expect(claims).toHaveLength(1);
-      // Hashed at rest: the raw token appears in the DM, never in the row.
-      expect(claims[0]?.tokenHash).toHaveLength(64);
-      expect(JSON.stringify(dm?.args)).toContain("/claim/");
-      expect(JSON.stringify(dm?.args)).not.toContain(claims[0]?.tokenHash);
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-
-  /**
-   * W8 calls this on EVERY message from an unmapped user. Re-minting per
-   * message would churn tokens and spam a channel against a ~1/sec ceiling.
-   */
-  it("route 2: reuses an open claim instead of DMing again", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await scaffoldTask(db, { withWorker: false });
-      const integration = await seedBindingRuntime(db, s);
-      const client = createFakeSlackClient({ users: { U1: member() } });
-
-      await ensureBindingForExternalUser(db, { integration, externalUserId: "U1", client });
-      const second = await ensureBindingForExternalUser(db, {
-        integration,
-        externalUserId: "U1",
-        client,
-      });
-
-      expect(second.status).toBe("claim_pending");
-      expect(client.callsTo("chat.postMessage")).toHaveLength(1);
-      expect(await db.select().from(externalIdentityClaims)).toHaveLength(1);
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-
-  it("route 2: no Slack email means no claim, ever", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await scaffoldTask(db, { withWorker: false });
-      const integration = await seedBindingRuntime(db, s);
-      const client = createFakeSlackClient({
-        users: { U1: member({ profile: { display_name: "alice" } }) },
-      });
-
-      const result = await ensureBindingForExternalUser(db, {
-        integration,
-        externalUserId: "U1",
-        client,
-      });
-
-      expect(result).toEqual({ status: "claim_unavailable", reason: "no_email" });
+      expect(await db.select().from(externalIdentities)).toHaveLength(0);
       expect(await db.select().from(externalIdentityClaims)).toHaveLength(0);
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-
-  it("respects the self-serve toggle — but the toggle cannot resurrect eligibility", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await scaffoldTask(db, { withWorker: false });
-      const integration = await seedBindingRuntime(db, s, {
-        integration: { selfServeClaimEnabled: false },
-      });
-      const client = createFakeSlackClient({ users: { U1: member() } });
-
-      const disabled = await ensureBindingForExternalUser(db, {
-        integration,
-        externalUserId: "U1",
-        client,
-      });
-      expect(disabled).toEqual({ status: "claim_unavailable", reason: "self_serve_disabled" });
-
-      // Toggle ON, guest user: still refused, and refused for being a guest —
-      // the exclusion is not part of the toggle.
-      const guestClient = createFakeSlackClient({
-        users: { U2: member({ id: "U2", is_restricted: true }) },
-      });
-      const guest = await ensureBindingForExternalUser(db, {
-        integration: { ...integration, selfServeClaimEnabled: true },
-        externalUserId: "U2",
-        client: guestClient,
-      });
-      expect(guest).toEqual({ status: "claim_unavailable", reason: "guest" });
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-
-  it("returns the existing binding without touching Slack", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await scaffoldTask(db, { withWorker: false });
-      const integration = await seedBindingRuntime(db, s);
-      await db.insert(externalIdentities).values({
-        id: ulid(),
-        accountId: s.accountId,
-        provider: "slack",
-        externalWorkspaceId: "T1",
-        externalUserId: "U1",
-        userId: s.userId,
-        provenance: "admin_mapping",
-      });
-      const client = createFakeSlackClient({});
-
-      const result = await ensureBindingForExternalUser(db, {
-        integration,
-        externalUserId: "U1",
-        client,
-      });
-      expect(result.status).toBe("mapped");
-      expect(client.calls).toEqual([]);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -438,35 +276,27 @@ describe("mapIdentityByAdmin (route 3)", () => {
   });
 });
 
-describe("team_join", () => {
-  /**
-   * The event carries the FULL user object. Subscribing to it and then calling
-   * `users.info` anyway would defeat the argument that put it in the manifest,
-   * so every case below asserts the call count, not just the writes.
-   */
-  it("binds an eligible arrival by email with NO users.info call", async () => {
+describe("workspace roster identity reconciliation", () => {
+  it("binds an eligible roster member by email without users.info", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { withWorker: false });
       const { integration } = await seedSlackIntegration(db, s);
       const uncUser = await addMember(db, s, { name: "alice", email: "Alice@Corp.example" });
-      const client = createFakeSlackClient();
+      const client = createFakeSlackClient({ listPages: [[member()]] });
 
-      const result = await handleTeamJoinEvent(db, {
-        integration: asSlackAccountIntegration(integration),
-        slackUser: member(),
-        client: () => client,
+      await runRosterScanForInstallation(db, integration.id, {
+        clientFactory: () => client,
+        accountClientFactory: () => client,
       });
 
-      expect(result.outcome).toBe("mapped");
       const [row] = await db.select().from(externalIdentities);
       expect(row?.userId).toBe(uncUser);
       expect(row?.provenance).toBe("email_auto_match");
       expect(row?.externalWorkspaceId).toBe("T1");
-      // The profile came from the event. One `auth.test` for the eligibility
-      // context, and nothing else.
+      // The page supplies the profiles; no additional per-user request is needed.
       expect(client.callsTo("users.info")).toHaveLength(0);
-      expect(client.callsTo("auth.test")).toHaveLength(1);
+      expect(client.callsTo("users.list").length).toBeGreaterThan(0);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -478,20 +308,18 @@ describe("team_join", () => {
    * unc — is the phishing-shaped surface W8b's third round removed from the
    * message path.
    */
-  it("issues NO claim for an arrival that matches nothing", async () => {
+  it("issues no claim for a roster member that matches nothing", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { withWorker: false });
       const { integration } = await seedSlackIntegration(db, s);
-      const client = createFakeSlackClient();
+      const client = createFakeSlackClient({ listPages: [[member()]] });
 
-      const result = await handleTeamJoinEvent(db, {
-        integration: asSlackAccountIntegration(integration),
-        slackUser: member(),
-        client: () => client,
+      await runRosterScanForInstallation(db, integration.id, {
+        clientFactory: () => client,
+        accountClientFactory: () => client,
       });
 
-      expect(result.outcome).toBe("no_match");
       expect(await db.select().from(externalIdentities)).toHaveLength(0);
       expect(await db.select().from(externalIdentityClaims)).toHaveLength(0);
       expect(client.callsTo("conversations.open")).toHaveLength(0);
@@ -511,25 +339,23 @@ describe("team_join", () => {
       const s = await scaffoldTask(db, { withWorker: false });
       const { integration } = await seedSlackIntegration(db, s);
       await addMember(db, s, { name: "alice", email: "alice@corp.example" });
-      const client = createFakeSlackClient();
+      const client = createFakeSlackClient({ listPages: [[member(overrides)]] });
 
-      const result = await handleTeamJoinEvent(db, {
-        integration: asSlackAccountIntegration(integration),
-        slackUser: member(overrides),
-        client: () => client,
+      await runRosterScanForInstallation(db, integration.id, {
+        clientFactory: () => client,
+        accountClientFactory: () => client,
       });
 
       // Workspace membership is not the org boundary, and W5b's identity key is
       // workspace-scoped: a foreign `team_id` must not inherit a member's
       // identity just because the emails collide.
-      expect(result.outcome).toBe("ineligible");
       expect(await db.select().from(externalIdentities)).toHaveLength(0);
     } finally {
       await destroyTestDatabase(pglite);
     }
   });
 
-  it("leaves an already-mapped id alone, without spending a Slack call", async () => {
+  it("preserves an existing admin mapping during reconciliation", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { withWorker: false });
@@ -543,27 +369,23 @@ describe("team_join", () => {
         userId: s.userId,
         provenance: "admin_mapping",
       });
-      const client = createFakeSlackClient();
+      const client = createFakeSlackClient({ listPages: [[member()]] });
 
-      const result = await handleTeamJoinEvent(db, {
-        integration: asSlackAccountIntegration(integration),
-        slackUser: member(),
-        client: () => client,
+      await runRosterScanForInstallation(db, integration.id, {
+        clientFactory: () => client,
+        accountClientFactory: () => client,
       });
 
-      expect(result.outcome).toBe("already_mapped");
       const rows = await db.select().from(externalIdentities);
       expect(rows).toHaveLength(1);
       // The admin's deliberate mapping is not overwritten by an automatic route.
       expect(rows[0]?.provenance).toBe("admin_mapping");
-      expect(client.calls).toHaveLength(0);
+      expect(client.callsTo("users.info")).toHaveLength(0);
     } finally {
       await destroyTestDatabase(pglite);
     }
   });
 
-  // `team_join` is workspace-wide, so the row it refuses on is the INSTALLATION.
-  // The outcome keeps production's `disabled_binding` name.
   it("does nothing for a disabled installation, before any Slack call", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -572,15 +394,13 @@ describe("team_join", () => {
         integration: { disabledAt: new Date(), disabledReason: "uninstalled" },
       });
       await addMember(db, s, { name: "alice", email: "alice@corp.example" });
-      const client = createFakeSlackClient();
+      const client = createFakeSlackClient({ listPages: [[member()]] });
 
-      const result = await handleTeamJoinEvent(db, {
-        integration: asSlackAccountIntegration(integration),
-        slackUser: member(),
-        client: () => client,
+      await runRosterScanForInstallation(db, integration.id, {
+        clientFactory: () => client,
+        accountClientFactory: () => client,
       });
 
-      expect(result.outcome).toBe("disabled_binding");
       expect(await db.select().from(externalIdentities)).toHaveLength(0);
       expect(client.calls).toHaveLength(0);
     } finally {
@@ -589,43 +409,8 @@ describe("team_join", () => {
   });
 });
 
-describe("user_change gating", () => {
-  /**
-   * The requirement is an ORDERING one: the mapped-id predicate must run before
-   * the endpoint persists anything, or a 50k-user workspace's profile edits
-   * become an event-log firehose. `isMappedExternalUser` is the gate W8 must
-   * call first; this pins that it is DB-only and that an unmapped id costs
-   * nothing beyond it.
-   */
-  it("drops an unmapped id with no writes and no Slack traffic", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await scaffoldTask(db, { withWorker: false });
-      const { integration } = await seedSlackIntegration(db, s);
-
-      expect(
-        await isMappedExternalUser(db, {
-          accountId: s.accountId,
-          provider: "slack",
-          externalWorkspaceId: "T1",
-          externalUserId: "U_UNKNOWN",
-        }),
-      ).toBe(false);
-
-      const result = await handleUserChangeEvent(db, {
-        integration: asSlackAccountIntegration(integration),
-        event: { type: "user_change", user: { id: "U_UNKNOWN" } },
-      });
-
-      expect(result).toEqual({ dropped: true });
-      expect(await db.select().from(externalIdentities)).toHaveLength(0);
-      expect(await db.select().from(externalIdentityClaims)).toHaveLength(0);
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-
-  it("processes a mapped id", async () => {
+describe("Slack user name invalidation", () => {
+  it("expires a cached name without replacing it or changing the identity", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { withWorker: false });
@@ -646,15 +431,7 @@ describe("user_change gating", () => {
       await writeEntityName(db, key, "alice");
       expect(await claimEntityNameRefresh(db, key)).toBeNull();
 
-      const result = await handleUserChangeEvent(db, {
-        // The INSTALLATION row, which is what the processor passes. A
-        // binding-flattened row is structurally accepted here and would key the
-        // cache by binding id instead — the caches are workspace-scoped, and a
-        // channel or a person does not belong to one project's binding.
-        integration: asSlackAccountIntegration(integration),
-        event: { type: "user_change", user: { id: "U1" } },
-      });
-      expect(result).toEqual({ dropped: false });
+      await expireEntityName(db, key);
 
       // The cached handle is EXPIRED, not deleted. By the time the event lands
       // here it no longer carries the new name, so there is nothing to write in

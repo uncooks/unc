@@ -161,8 +161,7 @@ describePostgres("dormancy dream claim vs pre-rest reminder receipt", () => {
     async (kind, order) => {
       vi.mocked(sendRuntimeCommand).mockClear();
       const f = await seedRestingCoordinator(seeder.db, kind);
-      const sendDream = vi.fn(() => Promise.resolve(undefined));
-      const deps = dreamDormancyDeps(() => new Date(), sendDream);
+      const deps = dreamDormancyDeps(() => new Date());
       const claim = () => initiateDormancyDream(first.db, f.dreamer, f.task, f.anchor, deps);
       const nudge = () =>
         kind === "collab"

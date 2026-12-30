@@ -491,7 +491,7 @@ async function readChannelEligibility(
     })),
   );
   if ("refused" in checked) return checked;
-  const pending = new Set(checked.pending);
+  const pending = new Set<"permission_witness">();
   for (const { ownerUserId, target } of privateRoutingSources(inbox, checked.destinations)) {
     const principal = await readActorEligibility(
       tx,

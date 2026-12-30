@@ -9,7 +9,6 @@ import {
   documentPath,
   documentRevisionPath,
   isUnknownPagePath,
-  orgPath,
   parseEntityPath,
   projectPath,
   taskPath,
@@ -26,7 +25,6 @@ import { normalizeAccountSlug } from "@/lib/account-slug";
 import { slugFromRepositoryUrl, slugifyHandle } from "@/lib/slugify-handle";
 import {
   externalUrlFor,
-  GLOBAL_ROUTE_SEGMENTS,
   hrefFor,
   isDisabledTenantHost,
   isTenantOrigin,
@@ -35,6 +33,7 @@ import {
   subdomainsEnabled,
   toCanonicalPath,
 } from "@/lib/tenant-host";
+import { GLOBAL_ROUTE_SEGMENTS } from "@/lib/global-route-segments";
 import { getTenantHostBridge, setTenantHostBridge } from "@/lib/tenant-host-bridge";
 import { TenantHostProvider, useCanonicalPathname, useEntityUrls } from "@/contexts/tenant-host";
 
@@ -340,7 +339,6 @@ describe("app-url-ref", () => {
 describe("entity-urls", () => {
   describe("entity-urls path builders", () => {
     it("builds the human-readable scheme", () => {
-      expect(orgPath("acme")).toBe("/acme");
       expect(projectPath("acme", "web")).toBe("/acme/web");
       expect(taskPath("acme", "web", 42)).toBe("/acme/web/42");
       expect(taskPath("acme", "web", "42")).toBe("/acme/web/42");
@@ -479,7 +477,7 @@ describe("entity-urls", () => {
     });
 
     it("returns null for the routes that are not entities", () => {
-      expect(parseEntityPath(orgPath("acme"))).toBeNull();
+      expect(parseEntityPath("/acme")).toBeNull();
       expect(parseEntityPath(projectPath("acme", "web"))).toBeNull();
       expect(parseEntityPath("/")).toBeNull();
       expect(parseEntityPath("")).toBeNull();

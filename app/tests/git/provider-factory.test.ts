@@ -18,11 +18,8 @@ import {
 import { createRemoteProvider } from "@/server/git/remote-credentials";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { requireRemoteSelection, type RemoteRef } from "@/server/git/remote-connection";
-import {
-  RuntimeRequiredError,
-  createGitlabHostProvider,
-  createForgeUserLookupProvider,
-} from "@/server/git/provider";
+import { createGitlabHostProvider, createForgeUserLookupProvider } from "@/server/git/provider";
+import { RuntimeRequiredError } from "@/server/git/runtime-required";
 import {
   CommandAckLostError,
   CommandNotDispatchedError,
@@ -328,16 +325,17 @@ describe("GitLab host provider", () => {
     });
   }
 
-  it("dispatches a host-scoped lookup", async () => {
+  it("dispatches a host-scoped bot identity request", async () => {
     await reconnectWith(FALLBACK, []);
     result = {
       ok: true,
-      value: { id: "42", pathWithNamespace: "team/app", defaultBranch: "main" },
+      value: { userId: "42", username: "test-bot", bot: true, tokenExpiresAt: null },
     };
-    await expect((await hostProvider()).gitlabProjectLookup("team/app")).resolves.toEqual({
-      id: "42",
-      pathWithNamespace: "team/app",
-      defaultBranch: "main",
+    await expect((await hostProvider()).gitlabBotIdentity()).resolves.toEqual({
+      userId: "42",
+      username: "test-bot",
+      bot: true,
+      tokenExpiresAt: null,
     });
     const [call] = vi.mocked(sendRuntimeCommand).mock.calls;
     expect(call?.[0]).toBe(FALLBACK);
@@ -346,7 +344,7 @@ describe("GitLab host provider", () => {
       provider: "gitlab",
       repoUrl: "https://gitlab.example.test",
       authScheme: "gitlab_private_token",
-      op: { type: "gitlabProjectLookup", path: "team/app" },
+      op: { type: "gitlabBotIdentity" },
     });
   });
 });

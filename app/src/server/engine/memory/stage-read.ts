@@ -5,12 +5,11 @@ import { memories } from "@/server/db/schema";
 import type { AppDb } from "@/server/db/client";
 import { hasVisibleMemoryStages } from "./stage-context";
 
-/** A CTE shadows only the read statement. Conflict deletes are opt-in for get/resolution, never ranking. */
+/** A CTE shadows only the read statement. Deletes are hidden from search. */
 export function effectiveMemoryReadDb(
   db: AppDb,
   projectId: string,
   ownerTaskIds: readonly string[],
-  options: { includeConflictedDeletes?: boolean } = {},
 ) {
   const owners = sql`ARRAY[${sql.join(
     ownerTaskIds.map((id) => sql`${id}::text`),
@@ -68,7 +67,6 @@ export function effectiveMemoryReadDb(
     SELECT ${sharedColumns} FROM public.memories m WHERE m.project_id = ${projectId}
       AND NOT EXISTS (SELECT 1 FROM visible_memory_heads s WHERE s.seq = m.seq)
     UNION ALL SELECT ${stagedColumns} FROM visible_memory_heads s WHERE s.op <> 'delete'
-      OR (${options.includeConflictedDeletes ?? false} AND s.status = 'conflict')
   `,
     false,
   );

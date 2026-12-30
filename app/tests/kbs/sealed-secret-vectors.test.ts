@@ -75,12 +75,9 @@ const vectorSchema = z.object({
       input: z.string(),
       canonical: z.string(),
       origin: z.string(),
-      ssh: z.boolean().optional(),
     }),
   ),
-  invalidCanonicalizationCases: z.array(
-    z.object({ input: z.string(), ssh: z.boolean().optional() }),
-  ),
+  invalidCanonicalizationCases: z.array(z.object({ input: z.string() })),
   negativeCases: z.array(
     z.object({ name: z.string(), envelope: rawEnvelopeSchema, aad: z.string().optional() }),
   ),
@@ -199,11 +196,11 @@ async function checkVectors(vectors: Vectors) {
       nonce.fill(0);
     }
     for (const entry of vectors.canonicalizationCases) {
-      expect(canonicalSecretUrl(entry.input, entry.ssh)).toBe(entry.canonical);
-      expect(secretOrigin(entry.input, entry.ssh)).toBe(entry.origin);
+      expect(canonicalSecretUrl(entry.input)).toBe(entry.canonical);
+      expect(secretOrigin(entry.input)).toBe(entry.origin);
     }
     for (const entry of vectors.invalidCanonicalizationCases)
-      expect(() => canonicalSecretUrl(entry.input, entry.ssh)).toThrow();
+      expect(() => canonicalSecretUrl(entry.input)).toThrow();
     expect(vectors.negativeCases.map((entry) => entry.name).sort()).toEqual([
       "binding-label",
       "binding-mismatch",

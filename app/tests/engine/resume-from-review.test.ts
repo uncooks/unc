@@ -5,19 +5,23 @@ import {
   artifacts,
   events,
   pendingAgentInputs,
+  projectGitRemotes,
   taskEffects,
   taskDormantEpisodeOwners,
   taskResults,
   tasks,
   todos,
 } from "@/server/db/schema";
+import { encryptAppSecret } from "@/server/app-secrets/aead";
 import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
 import { readDeliverableReviewOwnerId } from "@/server/engine/task-owner-state";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { deliverOrQueueToAgent } from "@/server/engine/delivery";
-import { resumeTaskFromFailed, resumeTaskFromReview } from "@/server/engine/review";
+import { resumeTaskFromFailed } from "@/server/engine/review";
+import { resumeReviewForTest } from "../helpers/review-resume";
 import * as gitProviders from "@/server/git/provider";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import {
   localReadySessions,
@@ -36,6 +40,7 @@ import { scaffoldTask, seedCoveringUserChat } from "../helpers/fixtures";
 import { ingestAndDrainForgeFacts } from "../helpers/forge-routing";
 import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import { seedAccount, seedTestGitPat } from "../helpers/secrets";
 
 beforeEach(() => {
   process.env.VITEST = "true";
@@ -106,7 +111,7 @@ async function scaffoldReleasedReview(
   return { s, rt, episode, result };
 }
 
-describe("resumeTaskFromReview", () => {
+describe("resumeTaskFromReviewInTransaction", () => {
   it("wakes a released review in place: the durable wake owns the spawn and the chat stays queued", async () => {
     const probe = vi
       .spyOn(gitProviders.RuntimeGitProvider.prototype, "probe")
@@ -374,7 +379,7 @@ describe("resumeTaskFromReview", () => {
     try {
       const s = await scaffoldReviewTask(db);
 
-      const flipped = await resumeTaskFromReview(db, s.taskId, {
+      const flipped = await resumeReviewForTest(db, s.taskId, {
         userId: s.userId,
         source: "user",
       });
@@ -403,7 +408,7 @@ describe("resumeTaskFromReview", () => {
       const notifiedAt = new Date();
       await db.update(tasks).set({ ciGreenNotifiedAt: notifiedAt }).where(eq(tasks.id, s.taskId));
 
-      const flipped = await resumeTaskFromReview(db, s.taskId, {
+      const flipped = await resumeReviewForTest(db, s.taskId, {
         userId: s.userId,
         source: "user",
       });
@@ -424,7 +429,7 @@ describe("resumeTaskFromReview", () => {
     try {
       const s = await scaffoldReviewTask(db);
 
-      const flipped = await resumeTaskFromReview(db, s.taskId, {
+      const flipped = await resumeReviewForTest(db, s.taskId, {
         userId: "",
         source: "system",
       });
@@ -446,7 +451,7 @@ describe("resumeTaskFromReview", () => {
     try {
       const s = await scaffoldTask(db, { taskStatus: "running" });
 
-      const flipped = await resumeTaskFromReview(db, s.taskId, {
+      const flipped = await resumeReviewForTest(db, s.taskId, {
         userId: s.userId,
         source: "user",
       });
@@ -463,7 +468,7 @@ describe("resumeTaskFromReview", () => {
     try {
       const s = await scaffoldTask(db, { taskStatus: "planning" });
 
-      const flipped = await resumeTaskFromReview(db, s.taskId, {
+      const flipped = await resumeReviewForTest(db, s.taskId, {
         userId: s.userId,
         source: "user",
       });
@@ -480,7 +485,7 @@ describe("resumeTaskFromReview", () => {
     try {
       const s = await scaffoldTask(db, { taskStatus: "completed" });
 
-      const flipped = await resumeTaskFromReview(db, s.taskId, {
+      const flipped = await resumeReviewForTest(db, s.taskId, {
         userId: s.userId,
         source: "user",
       });
@@ -608,9 +613,9 @@ describe("resumeTaskFromReview", () => {
       const s = await scaffoldReviewTask(db);
 
       const results = await Promise.all([
-        resumeTaskFromReview(db, s.taskId, { userId: s.userId, source: "user" }),
-        resumeTaskFromReview(db, s.taskId, { userId: s.userId, source: "user" }),
-        resumeTaskFromReview(db, s.taskId, { userId: s.userId, source: "user" }),
+        resumeReviewForTest(db, s.taskId, { userId: s.userId, source: "user" }),
+        resumeReviewForTest(db, s.taskId, { userId: s.userId, source: "user" }),
+        resumeReviewForTest(db, s.taskId, { userId: s.userId, source: "user" }),
       ]);
       const winners = results.filter((r) => r).length;
       expect(winners).toBe(1);
@@ -666,7 +671,7 @@ describe("resumeTaskFromFailed", () => {
     }
   });
 
-  it("review → no-op (review is handled by resumeTaskFromReview, not this helper)", async () => {
+  it("review → no-op (review uses its own exit command)", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { taskStatus: "review" });
@@ -1009,62 +1014,106 @@ it("keeps the newest terminal CI job when an older pipeline and pending copy arr
   }
 });
 
-it("suppresses GitLab bot notes on signed receipt and duplicate delivery", async () => {
-  const { db, pglite } = await createTestDatabase();
-  const { accountIntegrations, integrationInbox } = await import("@/server/db/schema");
-  try {
-    const repoUrl = "https://gitlab.example:8443/o/r";
-    const s = await scaffoldTask(db, { repository: { repoUrl, forgeRepoId: "7" } });
-    await db.insert(accountIntegrations).values({
-      id: ulid(),
-      accountId: s.accountId,
-      provider: "gitlab_bot",
-      externalId: "gitlab.example:8443#901",
-      coverage: [],
-      displayName: "Bot",
-      config: {
-        host: "gitlab.example:8443",
-        botUserId: "901",
-        botLogin: "bot",
-        tokenKind: "project_access_token",
-        tokenExpiresAt: null,
-        coverageRefreshedAt: new Date().toISOString(),
-        refreshSeq: 0,
-        namespaces: [],
-      },
-    });
-    const input = {
-      project: {
-        id: s.projectId,
+it.each([
+  { botScope: "this account and host", ignoredReason: "self_actor" },
+  { botScope: "another host", ignoredReason: undefined },
+  { botScope: "another account", ignoredReason: undefined },
+])(
+  "classifies signed GitLab notes from a bot on $botScope and deduplicates delivery",
+  async ({ botScope, ignoredReason }) => {
+    const { db, pglite } = await createTestDatabase();
+    const { accountIntegrations, integrationInbox, webhookDeliveries } =
+      await import("@/server/db/schema");
+    try {
+      const repoUrl = "https://gitlab.example:8443/o/r";
+      const s = await scaffoldTask(db, { repository: { repoUrl, forgeRepoId: "7" } });
+      const remote = await defaultProjectRemote(db, s);
+      if (!remote) throw new Error("Missing fixture attachment");
+      await seedTestGitPat(db, {
         accountId: s.accountId,
-        repoUrl,
-        gitProvider: "gitlab" as const,
-        forgeRepoId: "7",
-      },
-      route: "project" as const,
-      event: "Note Hook",
-      deliveryId: "bot-note",
-      payloadHash: "a".repeat(64),
-      payload: {
-        project: { id: 7 },
-        merge_request: { iid: 42 },
-        user: { id: 77, username: "bot" },
-        object_attributes: {
-          id: 99,
-          noteable_type: "MergeRequest",
-          note: "@unc fix",
-          author_id: 901,
+        gitProvider: "gitlab",
+        origin: remote.origin,
+        projectIds: [s.projectId],
+        repositories: [remote],
+      });
+      await db
+        .update(projectGitRemotes)
+        .set({
+          webhookSecret: encryptAppSecret(
+            { table: "project_git_remotes", column: "webhook_secret_ciphertext", rowId: remote.id },
+            `whsec_${Buffer.from("synthetic-gitlab-webhook-signing-key").toString("base64")}`,
+          ),
+        })
+        .where(eq(projectGitRemotes.id, remote.id));
+      const botAccount =
+        botScope === "another account"
+          ? (await seedAccount(db, { slug: "foreign-bot-owner" })).id
+          : s.accountId;
+      const botHost = botScope === "another host" ? "gitlab.example:9443" : new URL(repoUrl).host;
+      await db.insert(accountIntegrations).values({
+        id: ulid(),
+        accountId: botAccount,
+        provider: "gitlab_bot",
+        externalId: `${botHost}#901`,
+        coverage: [],
+        displayName: "Bot",
+        config: {
+          host: botHost,
+          botUserId: "901",
+          botLogin: "bot",
+          tokenKind: "project_access_token",
+          tokenExpiresAt: null,
+          coverageRefreshedAt: new Date().toISOString(),
+          refreshSeq: 0,
+          namespaces: [],
         },
-      },
-    };
-    await ingestAndDrainForgeFacts(db, input);
-    expect((await ingestAndDrainForgeFacts(db, input)).outcome).toBe("duplicate");
-    expect(await readStateFactSubjects(db)).toHaveLength(0);
-    expect(
-      (await db.select().from(integrationInbox)).filter((row) => row.eventClass === "fresh"),
-    ).toHaveLength(0);
-    expect(await db.select().from(todos).where(eq(todos.taskId, s.taskId))).toHaveLength(0);
-  } finally {
-    await destroyTestDatabase(pglite);
-  }
-});
+      });
+      const input = {
+        project: {
+          id: s.projectId,
+          accountId: s.accountId,
+          repoUrl,
+          gitProvider: "gitlab" as const,
+          forgeRepoId: "7",
+        },
+        route: "project" as const,
+        event: "Note Hook",
+        deliveryId: "bot-note",
+        payloadHash: "a".repeat(64),
+        payload: {
+          project: { id: 7 },
+          merge_request: { iid: 42 },
+          user: { id: 901, username: "bot" },
+          object_attributes: {
+            id: 99,
+            noteable_type: "MergeRequest",
+            note: "@unc fix",
+            author_id: 901,
+            created_at: new Date().toISOString(),
+          },
+        },
+      };
+      expect((await ingestAndDrainForgeFacts(db, input)).outcome).toBe("done");
+      expect((await ingestAndDrainForgeFacts(db, input)).outcome).toBe("duplicate");
+      const receipts = await db.select().from(webhookDeliveries);
+      expect(receipts).toMatchObject([
+        { status: "done", remoteId: remote.id, retryRepoSnapshot: { signedGitlabMessage: true } },
+      ]);
+      expect(await readStateFactSubjects(db)).toHaveLength(0);
+      const inbox = await db.select().from(integrationInbox);
+      expect(inbox).toMatchObject([
+        {
+          eventClass: "fresh",
+          envelope: {
+            type: "gitlab.comment.created",
+            actor: { providerUserId: "901", isBot: ignoredReason === "self_actor" },
+          },
+        },
+      ]);
+      expect(inbox[0]?.envelope.ignoredReason).toBe(ignoredReason);
+      expect(await db.select().from(todos).where(eq(todos.taskId, s.taskId))).toHaveLength(0);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  },
+);

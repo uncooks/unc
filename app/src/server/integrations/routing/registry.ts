@@ -49,7 +49,7 @@ import type { Tx } from "@/server/task-state/tx";
 import { channelLogicalKey } from "./channel-identity";
 
 export { fullGitShaSchema } from "@/server/db/json-types";
-export type { FullGitSha, PayloadSchema } from "@/server/db/json-types";
+export type { FullGitSha } from "@/server/db/json-types";
 export type AttachmentDescriptor = IntegrationAttachmentDescriptor;
 export type InboxOccurrence = Omit<typeof integrationInbox.$inferSelect, "taskId"> & {
   /** Worker-prepared parent provenance; never transport authority. */
@@ -480,9 +480,7 @@ export type ResolvedChannelDestination = (
   | { privacy: "private"; ownerUserId: string }
 ) & { accessRevision: number | null; bindingRevision: number | null; coordinates?: JsonObject };
 
-export type ChannelDestinationCheck =
-  | (ResolvedChannelDestination & { pending?: "permission_witness"[] })
-  | AuthorityRefusal;
+export type ChannelDestinationCheck = ResolvedChannelDestination | AuthorityRefusal;
 
 /** The origin variant also authorizes deliveries which do not have a task yet. */
 export type PrivateChannelAccessTarget =
@@ -564,36 +562,13 @@ export interface ChannelKindSpec {
   replyEventTypes: string[];
   /** Pure identity descriptor so core can sort all authority fences before taking locks. */
   destinationFence(input: InboxChannelDestinationInput): AuthorityFenceIdentity;
-  /** Read current local destination rules without locks, writes or provider I/O.
-   * Qualify unresolved provider permission evidence with pending; retain known privacy/owner metadata.
-   */
+  /** Read current local destination rules without locks, writes or provider I/O. */
   checkDestination(tx: Tx, input: InboxChannelDestinationInput): Promise<ChannelDestinationCheck>;
-  /** Recheck the same local rules under the destination fence and resolve pending permission evidence. */
+  /** Recheck the same local rules under the destination fence. */
   resolveDestination(
     tx: Tx,
     input: InboxChannelDestinationInput,
   ): Promise<ResolvedChannelDestination | AuthorityRefusal>;
-  followUpPayloadSchema?: PayloadSchema;
-}
-
-export interface IntegrationIngressContext {
-  db: AppDb;
-  rawBody: Uint8Array;
-  receivedAt: Date;
-  params: Record<string, string>;
-}
-export interface VerifiedIntegrationIngress extends ConnectionIdentity {
-  evidence: JsonValue;
-}
-export interface IntegrationIngress {
-  verify(
-    request: Request,
-    context: IntegrationIngressContext,
-  ): Promise<VerifiedIntegrationIngress | AuthorityRefusal>;
-  normalize(
-    verified: VerifiedIntegrationIngress,
-    context: IntegrationIngressContext,
-  ): Promise<NormalizedOccurrence[]>;
 }
 
 export type SenderResolution = string | null | { pending_identity: true };
@@ -672,7 +647,6 @@ export interface IntegrationProvider {
   id: string;
   label?: string;
   source: TaskSource;
-  ingress?: IntegrationIngress;
   eventTypes: Record<string, EventTypeSpec>;
   channelKinds?: Record<string, ChannelKindSpec>;
   pruneOutboundProjections?(
@@ -750,7 +724,7 @@ export interface IntegrationProvider {
   applyStateFact?(
     tx: Tx,
     input: { inbox: InboxOccurrence; delivery: InboxDelivery },
-  ): Promise<{ decision: "action" | "ignored"; reason: string | null; postCommit?: JsonValue[] }>;
+  ): Promise<{ decision: "action" | "ignored"; reason: string | null }>;
   /**
    * Provider I/O a state fact needs before its settlement transaction, run outside any
    * transaction under `signal`. Every durable write must call `fence(tx)` (live delivery
@@ -765,11 +739,9 @@ export interface IntegrationProvider {
       fence: (tx: Tx) => Promise<void>;
     },
   ): Promise<void>;
-  /** Provider-owned JSON descriptors are published only after the fact settlement commits. */
-  runStateFactPostCommit?(db: AppDb, descriptors: JsonValue[]): Promise<void>;
   listSeedTargets?(
     db: AppDb,
-    input: { cursor?: string; limit: number; projectId?: string; includeSettled?: boolean },
+    input: { cursor?: string; limit: number; projectId?: string },
   ): Promise<{ targets: SeedTarget[]; nextCursor: string | null }>;
   permissionWitness?(
     db: AppDb,
@@ -804,7 +776,7 @@ export interface PreparedAttachment {
 }
 export interface AttachmentPreparer {
   prepare(descriptor: AttachmentDescriptor): Promise<PreparedAttachment>;
-  policy: { maxBytes: number; allowedMimeTypes?: string[] };
+  policy: { maxBytes: number };
 }
 
 /** Preparation is read-only; prelock may acquire locks but performs no writes or I/O. */
@@ -1194,7 +1166,6 @@ export interface ChannelOutboundSpec {
   rootRequired(coordinates: JsonObject): boolean;
   threadCoordinates?(coordinates: JsonObject, receipt: OutboxReceipt): JsonObject;
   sendAuthorityKind: string;
-  sendFence(input: OutboundDestinationInput): AuthorityFenceIdentity;
   recheckDestination(
     tx: Tx,
     input: OutboundDestinationInput,
@@ -1232,7 +1203,6 @@ export interface DestinationAccessContext {
   projectId: string;
   stage: string;
 }
-export type { IntegrationAccessTarget };
 
 const providers = new Map<string, IntegrationProvider>();
 const authorities = new Map<string, AuthorityKindSpec>();

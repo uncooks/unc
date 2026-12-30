@@ -5,7 +5,6 @@ import {
   PENDING_AGENT_INPUT_MAX_PAYLOAD_BYTES,
   assertPendingAgentInputPayload,
   pendingAgentInputPayloadBytes,
-  pendingAgentInputPayloadSchema,
 } from "@/lib/pending-agent-input";
 
 /**
@@ -52,7 +51,6 @@ describe("pending-agent-input writer contract", () => {
     expect(() => {
       assertPendingAgentInputPayload(oversized);
     }).toThrow(RangeError);
-    expect(pendingAgentInputPayloadSchema.safeParse(oversized).success).toBe(false);
     expect(oversized.endsWith("b")).toBe(true);
   });
 });

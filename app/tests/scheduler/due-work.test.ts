@@ -67,7 +67,6 @@ import {
 import { ulid } from "ulid";
 import { RETRY_GIVE_UP_MS, retryAfterFailure } from "@/server/retry-policy";
 import { writeDocumentSyncDemand } from "@/server/integrations/slack/due-work/document-sync-collection";
-import { canvasSyncDrainDueValues } from "@/server/integrations/slack/due-work/arm";
 import { canvasSyncDrainColumns } from "@/server/integrations/slack/due-work/canvas";
 import {
   quiescenceColumns,
@@ -211,7 +210,6 @@ describe("due-work", () => {
           ...safetyColumns,
           id: "a",
           token: String(projected?.claimToken),
-          nextDueAt: null,
           now: NOW,
         }),
       ).toBe(true);
@@ -274,7 +272,6 @@ describe("due-work", () => {
             ...safetyColumns,
             id: "a",
             token: "foreign",
-            nextDueAt: null,
             now: NOW,
           }),
         ).toBe(false);
@@ -284,7 +281,7 @@ describe("due-work", () => {
             ...safetyColumns,
             id: "a",
             token: row.claimToken,
-            nextDueAt: offset === null ? null : at(offset),
+            outcome: { next: offset === null ? null : at(offset) },
             now: NOW,
           }),
         ).toBe(true);
@@ -298,7 +295,7 @@ describe("due-work", () => {
             ...safetyColumns,
             id: "a",
             token: row.claimToken,
-            nextDueAt: at(9000),
+            outcome: { next: at(9000) },
             now: NOW,
           }),
         ).toBe(false);
@@ -312,7 +309,6 @@ describe("due-work", () => {
         ...safetyColumns,
         id: "a",
         token: row.claimToken,
-        nextDueAt: null,
         now: NOW,
       });
       expect((await load())[0]).toMatchObject({ id: "a", safetyCheckAt: null, claimToken: null });
@@ -344,7 +340,6 @@ describe("due-work", () => {
           ...safetyColumns,
           id: "a",
           token: first.claimToken,
-          nextDueAt: null,
           now: at(61_001),
         }),
       ).toBe(false);
@@ -375,7 +370,6 @@ describe("due-work", () => {
             ...safetyColumns,
             id: "a",
             token: row.claimToken,
-            nextDueAt: null,
             now: NOW,
           });
           throw new Error("rollback");
@@ -2865,7 +2859,6 @@ describe("due-work-retry", () => {
       retryNotBefore: at(1000),
       dueAt: at(1000),
     });
-    await db.update(documentSyncDrains).set(canvasSyncDrainDueValues(at(1)));
     expect((await read())?.dueAt).toEqual(at(1000));
     await db.transaction((tx) => writeDocumentSyncDemand(tx, ["doc"], sql`${at(1)}::timestamptz`));
     expect(await claim(at(999))).toEqual([]);
@@ -2909,7 +2902,6 @@ describe("due-work-retry", () => {
         claimToken: null,
         claimUntil: null,
       });
-      await db.update(documentSyncDrains).set(canvasSyncDrainDueValues(at(RETRY_GIVE_UP_MS + 1)));
       await db.transaction((tx) => writeDocumentSyncDemand(tx, ["doc"]));
       expect((await read())?.dueAt).toBeNull();
       expect(await claim(at(RETRY_GIVE_UP_MS + 1000))).toEqual([]);
@@ -3293,7 +3285,6 @@ describe("transactional task quiescence demand", () => {
         ...quiescenceColumns,
         id: task.taskId,
         token,
-        nextDueAt: null,
         now: at(2000),
       });
       expect(await load()).toMatchObject({ quiescenceDueAt: at(1000), quiescenceClaimToken: null });

@@ -1,3 +1,4 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import { fixtureCodePin } from "../helpers/fixtures";
 import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
 import { attachFixtureRepository } from "../helpers/fixtures";
@@ -18,10 +19,7 @@ import { applyUiPrefsPatch } from "@/server/ui/ui-prefs";
 import { and, eq, sql } from "drizzle-orm";
 import { handleMcpRequest } from "@/server/mcp/handler";
 import { generatePat } from "@/server/mcp/pat";
-import {
-  ensureManagerTask,
-  insertClientMcpManagerAgent,
-} from "@/server/engine/manager-provisioning";
+import { ensureManagerTask } from "@/server/engine/manager-provisioning";
 import {
   accounts,
   agents,
@@ -205,7 +203,7 @@ async function scaffoldManagerWithPat(
   await db.insert(workflowRoles).values({ workflowId, roleId: coordRoleId });
 
   const managerTask = await ensureManagerTask(db, { userId, projectId });
-  const agent = await insertClientMcpManagerAgent(db, {
+  const agent = await seedClientMcpAgent(db, {
     taskId: managerTask.id,
     roleId: coordRoleId,
     agentConfig: { type: "claude", model: "none" },

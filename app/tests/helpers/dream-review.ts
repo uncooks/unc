@@ -56,17 +56,13 @@ export async function seedDreamReview(
   return { ...fixture, ...runtime, ...result, coordinator };
 }
 
-export function dreamDormancyDeps(
-  now: () => Date,
-  sendDreamPrompt: DormancySweepDeps["sendDreamPrompt"],
-): DormancySweepDeps {
+export function dreamDormancyDeps(now: () => Date): DormancySweepDeps {
   return {
     now,
     ttlMs: 10 * 60 * 1000,
     dreamTimeoutMs: 5 * 60 * 1000,
     maxDreamsPerPass: 1,
     isRuntimeConnected: () => true,
-    sendDreamPrompt,
     hasOpenExternalQuestion: () => Promise.resolve(false),
     nudgeBeforeRest: fireNudgesBeforeRest,
     drain: () => Promise.resolve(false),

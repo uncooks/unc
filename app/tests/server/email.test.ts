@@ -333,7 +333,7 @@ describe("email outbox", () => {
   const input = { to: "ada@example.com", tag: "test", subject: "S", html: "<p>H</p>", text: "T" };
   it("blocks a rejected SMTP credential across new email keys", async () => {
     send.mockRejectedValue(Object.assign(new Error("SMTP credential refused"), { code: "EAUTH" }));
-    await enqueueEmail(db, { ...input, idempotencyKey: "first" });
+    await enqueueEmail(db, input);
     await deliver(new Date());
     expect(await onlyRow()).toMatchObject({
       status: "failed",
@@ -341,7 +341,7 @@ describe("email outbox", () => {
       textBody: input.text,
       retryLastError: "external_cause_blocked",
     });
-    await enqueueEmail(db, { ...input, idempotencyKey: "second" });
+    await enqueueEmail(db, input);
     expect(await deliver(later(1000))).toBe(0);
     expect(send).toHaveBeenCalledOnce();
     expect(
@@ -366,8 +366,8 @@ describe("email outbox", () => {
   it.each(["run", "claim"] as const)(
     "preserves a blocked live sibling at %s and sends it after Retry",
     async (boundary) => {
-      await enqueueEmail(db, { ...input, idempotencyKey: "first" });
-      await enqueueEmail(db, { ...input, idempotencyKey: "sibling" });
+      await enqueueEmail(db, input);
+      await enqueueEmail(db, input);
       const job = createEmailOutboxJob(db);
       const now = later(1000);
       const [first, sibling] = await job.claim(db, { limit: 2, now });
@@ -413,7 +413,7 @@ describe("email outbox", () => {
     "keeps healthy $state email enqueue/claim/send at one fresh read (clock $injected)",
     async ({ state, injected }) => {
       if (state === "reset") {
-        await enqueueEmail(db, { ...input, idempotencyKey: "setup" });
+        await enqueueEmail(db, input);
         send.mockRejectedValueOnce(Object.assign(new Error("SMTP rejected"), { code: "EAUTH" }));
         await deliver(later(1000));
         await retryBlockedEmail();
@@ -424,7 +424,7 @@ describe("email outbox", () => {
       const restore = instrumentPgliteStatements(pglite, counter);
       const tag = { key: JSON.stringify(emailFailureKey()), lease: "email-budget" };
       try {
-        await counter.run(tag, () => enqueueEmail(db, { ...input, idempotencyKey: "budget" }));
+        await counter.run(tag, () => enqueueEmail(db, input));
         expect(counter.counts(tag)).toMatchObject({
           statements: 1,
           writes: 1,
@@ -528,12 +528,6 @@ describe("email outbox", () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
-  it("treats a repeated explicit idempotency key as a no-op", async () => {
-    await enqueueEmail(db, { ...input, idempotencyKey: "test.fixed" });
-    await enqueueEmail(db, { ...input, subject: "other", idempotencyKey: "test.fixed" });
-    expect(await onlyRow()).toMatchObject({ subject: "S" });
-  });
-
   it("retries a transient failure with the same idempotency key", async () => {
     send.mockRejectedValueOnce(new EmailSendError("451 later", { permanent: false }));
     await enqueueEmail(db, input);
@@ -550,7 +544,7 @@ describe("email outbox", () => {
     expect(await deliver(later(5000))).toBe(1);
     expect(send).toHaveBeenCalledTimes(2);
     const keys = send.mock.calls.map(([sent]) => sent.idempotencyKey);
-    expect(keys[0]).toBe(keys[1]);
+    expect(keys).toEqual([failed.idempotencyKey, failed.idempotencyKey]);
     expect(await onlyRow()).toMatchObject({ status: "sent", retryAttempts: 0, html: null });
   });
 
@@ -586,7 +580,7 @@ describe("email outbox", () => {
       retryGaveUpAt: expect.any(Date) as Date,
       settledAt: expect.any(Date) as Date,
     });
-    await enqueueEmail(db, { ...input, idempotencyKey: "after-expired-budget" });
+    await enqueueEmail(db, input);
     expect(await deliver(later(2000))).toBe(0);
     expect(send).not.toHaveBeenCalled();
     expect((await db.select().from(emailOutbox)).every((row) => row.status === "failed")).toBe(
@@ -671,8 +665,10 @@ describe("email outbox", () => {
   it("expires old pending and sent email rows but keeps live claims and recent rows", async () => {
     const now = new Date();
     const old = new Date(now.getTime() - 24 * 3600_000);
-    for (const kind of ["sent", "recent", "pending", "claimed"])
-      await enqueueEmail(db, { ...input, idempotencyKey: `test.${kind}` });
+    const sent = await enqueueEmail(db, input);
+    const recent = await enqueueEmail(db, input);
+    const pending = await enqueueEmail(db, input);
+    const claimed = await enqueueEmail(db, input);
     await db
       .update(emailOutbox)
       .set({
@@ -683,11 +679,8 @@ describe("email outbox", () => {
         settledAt: now,
         createdAt: old,
       })
-      .where(eq(emailOutbox.idempotencyKey, "test.sent"));
-    await db
-      .update(emailOutbox)
-      .set({ createdAt: old })
-      .where(eq(emailOutbox.idempotencyKey, "test.pending"));
+      .where(eq(emailOutbox.id, sent.id));
+    await db.update(emailOutbox).set({ createdAt: old }).where(eq(emailOutbox.id, pending.id));
     await db
       .update(emailOutbox)
       .set({
@@ -695,10 +688,12 @@ describe("email outbox", () => {
         claimToken: "in-flight",
         claimUntil: new Date(now.getTime() + 60_000),
       })
-      .where(eq(emailOutbox.idempotencyKey, "test.claimed"));
+      .where(eq(emailOutbox.id, claimed.id));
     await runTasklessExpiry(db, { tables: ["email_outbox"], now });
     const left = await db.select({ key: emailOutbox.idempotencyKey }).from(emailOutbox);
-    expect(left.map((row) => row.key).sort()).toEqual(["test.claimed", "test.recent"]);
+    expect(left.map((row) => row.key).sort()).toEqual(
+      [claimed.idempotencyKey, recent.idempotencyKey].sort(),
+    );
   });
 });
 

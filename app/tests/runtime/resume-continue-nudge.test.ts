@@ -48,6 +48,7 @@ import {
   events,
   pendingAgentInputs,
   runtimes,
+  runtimeStateStreamCursors,
   tasks,
   taskEffects,
   taskStates,
@@ -56,6 +57,8 @@ import {
 } from "@/server/db/schema";
 import { ulid } from "ulid";
 import {
+  isRuntimeSessionMarkedReady,
+  markRuntimeUnready,
   registerStubRuntimeSocket,
   resetRuntimeConnectionsForTests,
 } from "@/server/runtime/connection";
@@ -93,7 +96,8 @@ vi.mock("@/server/runtime/connection", async () => {
 });
 
 import { sendRuntimeCommand } from "@/server/runtime/commands";
-import { resumeInterruptedAgents } from "@/server/engine/lifecycle";
+import * as lifecycle from "@/server/engine/lifecycle";
+import { awaitGateBeforeSettle, makeGate } from "../helpers/db-gate";
 import {
   dispatchPendingInputsForAgent,
   ensurePendingInputsDrainable,
@@ -111,6 +115,8 @@ import { runRuntimeSlotReleasePass } from "@/server/scheduler/tick";
 import { probeRuntimeSlotRelease } from "@/server/scheduler/runtime-probes";
 import { IDLE_TODOS_NUDGE_GRACE_MS } from "@/lib/nudge-timings";
 import { seedSubmittedResult } from "../helpers/result-fixtures";
+
+const { resumeInterruptedAgents } = lifecycle;
 
 function fakeCtx(runtimeId: string): RuntimeSignalContext {
   const authority = authorities.get(runtimeId);
@@ -399,7 +405,7 @@ describe("resumeInterruptedAgents — resume-continue nudge enqueue", () => {
           .update(agents)
           .set({ state: "working", pid: 100, resumeNudgePending: false })
           .where(eq(agents.id, coordinatorAgentId));
-        await resumeInterruptedAgents(db, runtimeId, { authority: authorities.get(runtimeId) });
+        await resumeInterruptedAgents(db, { runtimeId, authority: authorities.get(runtimeId) });
         await flushBackgroundWork();
         await sweep();
         const nudge = must(
@@ -548,7 +554,7 @@ describe("resumeInterruptedAgents — resume-continue nudge enqueue", () => {
         })
         .where(eq(agents.id, workerAgentId));
 
-      await resumeInterruptedAgents(db, runtimeId);
+      await resumeInterruptedAgents(db, { runtimeId });
 
       const row = (await db.select().from(agents).where(eq(agents.id, workerAgentId)).limit(1))[0];
       expect(row?.state).toBe("unknown");
@@ -585,7 +591,8 @@ describe("resumeInterruptedAgents — resume-continue nudge enqueue", () => {
         .where(eq(agents.id, coordinatorAgentId))
         .returning();
       let tookOver = false;
-      await resumeInterruptedAgents(db, runtimeId, {
+      await resumeInterruptedAgents(db, {
+        runtimeId,
         authority: {
           ...reconnectAuthority,
           async runFenced(root, write) {
@@ -596,6 +603,9 @@ describe("resumeInterruptedAgents — resume-continue nudge enqueue", () => {
         },
       });
       expect(tookOver).toBe(true);
+      await expect(
+        resumeInterruptedAgents(db, { runtimeId, authority: reconnectAuthority }),
+      ).rejects.toMatchObject({ name: "SessionSupersededError" });
       expect((await db.select().from(agents).where(eq(agents.id, coordinatorAgentId)))[0]).toEqual(
         interrupted,
       );
@@ -630,7 +640,7 @@ describe("resumeInterruptedAgents — resume-continue nudge enqueue", () => {
       } as WebSocket;
       unsubscribe = registerUiTaskSubscriber(taskId, ws, "verbose", fixture);
       const eventId = await withDeferredSpawnDispatch(db, async () => {
-        await resumeInterruptedAgents(db, runtimeId, { authority });
+        await resumeInterruptedAgents(db, { runtimeId, authority });
         expect(await pendingNudgeRowsFor(db, coordinatorAgentId)).toHaveLength(1);
         const transcript = await db.select().from(events).where(eq(events.taskId, taskId));
         const event = must(
@@ -677,7 +687,7 @@ describe("resumeInterruptedAgents — resume-continue nudge enqueue", () => {
         })
         .where(eq(agents.id, workerAgentId));
 
-      await resumeInterruptedAgents(db, runtimeId);
+      await resumeInterruptedAgents(db, { runtimeId });
 
       const row = (await db.select().from(agents).where(eq(agents.id, workerAgentId)).limit(1))[0];
       // Process state remains unknown until exact runtime evidence arrives.
@@ -790,7 +800,7 @@ describe("resume-continue nudge after a later stopped error", () => {
       const afterStoppedExit = await owner();
       await handleRuntimeSocketClosed(runtimeId, authorities.get(runtimeId));
       await reconnectRuntime(db, runtimeId);
-      await resumeInterruptedAgents(db, runtimeId, { authority: authorities.get(runtimeId) });
+      await resumeInterruptedAgents(db, { runtimeId, authority: authorities.get(runtimeId) });
       await emit({ type: "AgentSpawned", pid: 303 });
       await emit({ type: "AgentStateChanged", state: { newState: "idle" } });
       expect(afterCrashRecovery.resumeNudgePending).toBe(false);
@@ -926,6 +936,68 @@ describe("resume-continue nudge — drain on idle", () => {
 });
 
 describe("ActiveAgents present-loop — transient reconnect clears stale flag", () => {
+  it("ignores a session replaced after the snapshot commits but before resume admission", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const gate = makeGate();
+    const resume = lifecycle.resumeInterruptedAgents;
+    const beforeResume = vi
+      .spyOn(lifecycle, "resumeInterruptedAgents")
+      .mockImplementation(async (root, input) => {
+        gate.arrive();
+        await gate.released;
+        await resume(root, input);
+      });
+    let handling: ReturnType<typeof handleRuntimeSignal> | undefined;
+    try {
+      const { runtimeId, workerAgentId } = await setupConnectedRuntime(db);
+      const old = must(authorities.get(runtimeId), "old runtime authority");
+      markRuntimeUnready(runtimeId, old.connectionId, old.activeConnectionSeq);
+      await db
+        .update(agents)
+        .set({ state: "working", sessionId: "interrupted" })
+        .where(eq(agents.id, workerAgentId));
+
+      const highWater = 1;
+      const snapshot = activeAgentsFor(runtimeId, [], highWater);
+      handling = handleRuntimeSignal(snapshot, {
+        ...fakeCtx(runtimeId),
+        isSocketValid: () => true,
+      });
+      await awaitGateBeforeSettle(gate, handling, "snapshot did not reach reconnect resume");
+
+      const [cursor] = await db
+        .select()
+        .from(runtimeStateStreamCursors)
+        .where(eq(runtimeStateStreamCursors.runtimeId, runtimeId));
+      expect(cursor).toMatchObject({ epoch: TEST_STREAM_EPOCH, sequence: highWater });
+      const [parked] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
+      expect(parked).toMatchObject({ state: "unknown", resumeNudgePending: true });
+      expect(isRuntimeSessionMarkedReady(old)).toBe(false);
+
+      await reconnectRuntime(db, runtimeId);
+      const replacement = must(authorities.get(runtimeId), "replacement runtime authority");
+      expect(replacement.connectionId).not.toBe(old.connectionId);
+      const [before] = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+      expect(before?.activeConnectionId).toBe(replacement.connectionId);
+      gate.release();
+      await expect(handling).resolves.toMatchObject({
+        snapshotAdmission: { accepted: false },
+      });
+
+      expect(
+        vi.mocked(sendRuntimeCommand).mock.calls.filter(([, cmd]) => cmd.type === "SpawnAgent"),
+      ).toHaveLength(0);
+      expect(isRuntimeSessionMarkedReady(old)).toBe(false);
+      const [after] = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+      expect(after?.worktreeSweepDueAt).toEqual(before?.worktreeSweepDueAt);
+    } finally {
+      gate.release();
+      await handling?.catch(() => undefined);
+      beforeResume.mockRestore();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("a working agent that gets flagged on socket-close is restored + unflagged when it reappears in the reconnect snapshot, without a nudge", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -1449,7 +1521,7 @@ describe("unobserved Idle — stranded incomplete-todos reminder and snapshot qu
       await handleRuntimeSignal(activeAgentsFor(runtimeId, []), fakeCtx(runtimeId));
       expect((await agentRow(db, workerAgentId)).state).toBe("unknown");
 
-      await resumeInterruptedAgents(db, runtimeId, { authority: authorities.get(runtimeId) });
+      await resumeInterruptedAgents(db, { runtimeId, authority: authorities.get(runtimeId) });
       const respawned = await agentRow(db, workerAgentId);
       expect(respawned.turnIncarnationId).not.toBe(TEST_SPAWN_INCARNATION_ID);
       await emit({ type: "AgentSpawned", pid: 202 });

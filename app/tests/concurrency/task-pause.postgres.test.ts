@@ -43,11 +43,11 @@ import { commitResultSubmission } from "@/server/engine/results/submission";
 import { recordPlanApproval, releaseApprovedPlan } from "@/server/engine/plan";
 import {
   appendAndProjectTaskLifecycle,
-  verifyTaskLifecycleProjection,
   appendAndProjectAgentLifecycle,
 } from "@/server/lifecycle/projector";
+import { verifyTaskLifecycleProjection } from "../helpers/lifecycle-projection";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import {
   lockRuntimeCapacity,
   reserveRuntimeSlotsAllOrNothing,

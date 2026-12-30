@@ -789,7 +789,12 @@ async fn toolchain_hook_runs_in_the_tool_domain() {
     let Some(fx) = fixture() else { return };
     // The test environment names no hook, so startup runs none.
     assert!(std::env::var_os(unc_runtime::toolchain::HOOK_ENV).is_none());
-    assert!(unc_runtime::toolchain::run_from_env().await.is_none());
+    let (_drain_tx, drain_rx) = tokio::sync::watch::channel(false);
+    assert!(
+        unc_runtime::toolchain::run_from_env_with_mise_control(None, None, drain_rx)
+            .await
+            .is_none()
+    );
 
     let sibling = fx.agent_mcp("sbx-toolchain-sibling", "{}");
     let dir = fx.worktree("toolchain");

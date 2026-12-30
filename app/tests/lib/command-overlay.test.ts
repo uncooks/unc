@@ -3,7 +3,7 @@ import { type AgentCommandEvidence, type CommandSurface } from "@/lib/command-co
 import { CommandOverlayStore, chatCommandHasEvidence } from "@/lib/command-overlay";
 import { entry, outcome } from "../helpers/client-commands";
 import { CommandDraftStore } from "@/lib/command-drafts";
-import { composerSendErrorMessage, mergeRestoredDraft } from "@/lib/composer-draft";
+import { mergeRestoredDraft } from "@/lib/composer-draft";
 
 describe("command-overlay", () => {
   const slices = ["question", "plan", "result", "task"] as const;
@@ -18,7 +18,8 @@ describe("command-overlay", () => {
   describe("command overlay confirmation", () => {
     it.each(slices)("retains %s evidence received before the outcome", (surface) => {
       const settled = vi.fn();
-      const store = new CommandOverlayStore(settled);
+      const store = new CommandOverlayStore();
+      store.onSettled(settled);
       store.put(entry({ surface }));
       store.observeSlice({ taskId: "task-1", surface, viewVersion: 5 });
       expect(store.get("command-1")?.state).toBe("queued");
@@ -110,7 +111,8 @@ describe("command-overlay", () => {
       "clears chat by correlated commandId %s the outcome",
       (ordering) => {
         const settled = vi.fn();
-        const store = new CommandOverlayStore(settled);
+        const store = new CommandOverlayStore();
+        store.onSettled(settled);
         store.put(entry({ surface: "chat", kind: "sendCoordinatorInput" }));
         if (ordering === "after") store.accept("command-1", outcome(), 100);
         store.observeChat({ taskId: "task-1", eventIds: [], commandIds: ["command-1"] });
@@ -279,7 +281,8 @@ describe("command-overlay", () => {
       "settles the new respawn's %s attempt with an error",
       (state) => {
         const settled = vi.fn();
-        const store = new CommandOverlayStore(settled);
+        const store = new CommandOverlayStore();
+        store.onSettled(settled);
         const pending = entry({ surface: "agent", kind: "respawnAgent" });
         store.put(pending);
         store.accept("command-1", outcome({ attemptId: "attempt-new" }), 100);
@@ -305,7 +308,8 @@ describe("command-overlay", () => {
       "settles $kind without error when its started process ended (agentLive=$agentLive)",
       ({ kind, agentLive, currentIncarnationId }) => {
         const settled = vi.fn();
-        const store = new CommandOverlayStore(settled);
+        const store = new CommandOverlayStore();
+        store.onSettled(settled);
         store.put(entry({ surface: "agent", kind }));
         store.accept("command-1", outcome({ attemptId: "attempt-new" }), 100);
         store.observeAttempt({ ...agentEvidence, state: "ended", agentLive, currentIncarnationId });
@@ -319,7 +323,8 @@ describe("command-overlay", () => {
 
     it.each(["stopAgent"] as const)("settles %s only when its exact process is absent", (kind) => {
       const settled = vi.fn();
-      const store = new CommandOverlayStore(settled);
+      const store = new CommandOverlayStore();
+      store.onSettled(settled);
       store.put(entry({ surface: "agent", kind }));
       store.accept("command-1", outcome({ attemptId: "attempt-new" }), 100);
       store.observeAttempt({ ...agentEvidence, state: "dead" });
@@ -335,7 +340,8 @@ describe("command-overlay", () => {
 
     it("settles a stop on dead evidence with no live process and errors on failed stop", () => {
       const settled = vi.fn();
-      const store = new CommandOverlayStore(settled);
+      const store = new CommandOverlayStore();
+      store.onSettled(settled);
       store.put(entry({ surface: "agent", kind: "stopAgent" }));
       store.accept("command-1", outcome({ attemptId: "attempt-new" }), 100);
       store.observeAttempt({ ...agentEvidence, state: "dead", agentLive: false });
@@ -353,7 +359,8 @@ describe("command-overlay", () => {
 
     it("reset removes entries and evidence without reporting a server settlement", () => {
       const settled = vi.fn();
-      const store = new CommandOverlayStore(settled);
+      const store = new CommandOverlayStore();
+      store.onSettled(settled);
       const notified = vi.fn();
       const unsubscribe = store.subscribe(notified);
       store.observeSlice({ taskId: "task-1", surface: "plan", viewVersion: 10 });
@@ -369,7 +376,7 @@ describe("command-overlay", () => {
       expect(notified).toHaveBeenCalledTimes(calls);
     });
 
-    it("filters and orders the exact surface owner with stable snapshots between changes", () => {
+    it("orders commands and keeps snapshots stable between changes", () => {
       const store = new CommandOverlayStore();
       const empty = store.getSnapshot();
       expect(store.getSnapshot()).toBe(empty);
@@ -381,8 +388,6 @@ describe("command-overlay", () => {
         store.put(entry({ commandId: surface, surface, createdAt }));
       }
       expect(store.getSnapshot().map((row) => row.commandId)).toEqual(["chat", "result", "plan"]);
-      expect(store.forSurface("plan", "plan-1").map((row) => row.commandId)).toEqual(["plan"]);
-      expect(store.forSurface("plan", "other-owner")).toEqual([]);
     });
   });
 });
@@ -476,38 +481,6 @@ describe("composer-draft", () => {
     it("never inserts anything but the two drafts", () => {
       // Guards the one thing this must never do: put error copy in the composer.
       expect(mergeRestoredDraft("a", "b")).toBe("a\n\nb");
-    });
-  });
-
-  describe("composerSendErrorMessage", () => {
-    it("names a fetch-level failure and says where the message went", () => {
-      for (const message of [
-        "Failed to fetch",
-        "NetworkError when attempting to fetch resource.",
-        "Load failed",
-        "network request failed",
-      ]) {
-        expect(composerSendErrorMessage(new TypeError(message))).toBe(
-          "Network error — message not sent. It's back in the composer, try again.",
-        );
-      }
-    });
-
-    it("falls back to the network copy when the error carries no message", () => {
-      expect(composerSendErrorMessage(new Error(""))).toContain("Network error");
-      expect(composerSendErrorMessage(null)).toContain("Network error");
-    });
-
-    it("keeps a server error's own message and adds the reassurance", () => {
-      expect(composerSendErrorMessage(new Error("Agent is not running"))).toBe(
-        "Agent is not running — your message is back in the composer.",
-      );
-    });
-
-    it("accepts a plain string error", () => {
-      expect(composerSendErrorMessage("Task is archived")).toBe(
-        "Task is archived — your message is back in the composer.",
-      );
     });
   });
 });

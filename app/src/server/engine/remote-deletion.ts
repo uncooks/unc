@@ -14,7 +14,6 @@ import { HookTeardownPending } from "@/server/git/errors";
 import type { Tx } from "@/server/task-state/tx";
 import { HardDeleteCleanupPending } from "./hard-delete";
 import {
-  completeHardDeletionRequest,
   createHardDeletionCompletionJob,
   deleteOrAcceptHardDeletion,
   type HardDeletionInput,
@@ -189,7 +188,6 @@ export function createRemoteDeletion<Work, Proof>(
   return {
     remove: (input: HardDeletionInput) =>
       deleteOrAcceptHardDeletion(db, input, bind(input.target, randomUUID())),
-    complete: (row: Row) => completeHardDeletionRequest(db, row, resume(row)),
     job: createHardDeletionCompletionJob(db, resume),
   };
 }

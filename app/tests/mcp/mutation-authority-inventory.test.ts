@@ -337,7 +337,6 @@ describe("runtime-backed MCP mutation inventory", () => {
     );
     expect(captureAt).toBeGreaterThanOrEqual(0);
     expect(compute).toContain("before.sourceChunks");
-    expect(compute).not.toContain("changedRegionVectors");
     expect(rankAt).toBeGreaterThan(captureAt);
     expect(recaptureAt).toBeGreaterThan(rankAt);
     expect(compute.match(/captureMemoryAdviceSnapshot\(db, opts\)/g)).toHaveLength(3);
@@ -353,13 +352,6 @@ describe("runtime-backed MCP mutation inventory", () => {
       path.join(process.cwd(), "src", "server", "engine", "memory", "embedding", "related.ts"),
       "utf8",
     );
-    const loaderAt = relatedSource.indexOf("async function loadRelatedCorpus");
-    const rankerAt = relatedSource.indexOf("function rankLoadedRelatedCorpus");
-    const loader = relatedSource.slice(loaderAt, rankerAt);
-    expect(loader).toContain("vector: memoryChunks.vector");
-    expect(loader).toContain("candidates: [...candidateById.values()]");
-    expect(loader).toContain("edges,");
-    expect(loader).toContain("ann,");
     expect(relatedSource).toContain("export async function recaptureRelatedReadSet");
   });
 
@@ -411,7 +403,7 @@ describe("runtime-backed MCP mutation inventory", () => {
       path.join(process.cwd(), "src", "server", "engine", "memory", "embedding", "related.ts"),
       "utf8",
     );
-    expect(relatedSource.match(/visibilityFilterSql\(input\.visibilityBit\)/g)).toHaveLength(4);
+    expect(relatedSource.match(/visibilityFilterSql\(input\.visibilityBit\)/g)).toHaveLength(1);
     expect(relatedSource).toContain("(m.visibility & ${input.visibilityBit}) <> 0");
     const trpcSource = fs.readFileSync(
       path.join(process.cwd(), "src", "server", "trpc", "routers", "memory.ts"),
@@ -422,7 +414,6 @@ describe("runtime-backed MCP mutation inventory", () => {
     const trpcAdviceEnd = trpcSource.indexOf("interface HumanMemoryAdviceOptions", trpcAdviceAt);
     const trpcAdvice = trpcSource.slice(trpcAdviceAt, trpcAdviceEnd);
     expect(trpcAdvice).toContain("before.sourceChunks");
-    expect(trpcAdvice).not.toContain("changedRegionVectors");
     expect(trpcAdvice).toContain("recaptureRelatedReadSet(db, input, ranking.readSet)");
   });
 

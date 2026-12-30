@@ -166,7 +166,7 @@ const reviewParkedAssessSql = sql<boolean>`(task_states.phase = 'assess' AND (
 
 /**
  * The reviewed Result's publication and PR facts, the SQL twin of
- * `readReviewReadiness` (`engine/review-notify.ts`). Only a parked deliverable
+ * `readReviewReadiness` (`engine/review-readiness.ts`). Only a parked deliverable
  * with no live Result round has one; the select reads from the lateral row set
  * `open_result` (current attempt), `designation` (its newest publication),
  * `publish` (its newest `result_publish` effect) and `pr` (the designated PR, or

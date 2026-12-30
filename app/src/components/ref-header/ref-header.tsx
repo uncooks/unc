@@ -1,16 +1,11 @@
 "use client";
 
-import type { ComponentProps, MouseEvent, ReactElement, ReactNode } from "react";
+import type { MouseEvent, ReactElement, ReactNode } from "react";
 import Link from "next/link";
-import { ArrowUpRight, Maximize2, Minimize2, MoreHorizontal, Shrink, X } from "lucide-react";
+import { ArrowUpRight, Maximize2, Minimize2, Shrink, X } from "lucide-react";
 import { CopyableRef } from "@/components/copyable-ref";
 import { DialogClose, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { DrawerClose, DrawerDescription, DrawerTitle } from "@/components/ui/drawer";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger, useCoarsePointer } from "@/components/ui/tooltip";
 import { REF_HEADER_KIND_ICON, type RefHeaderKind } from "@/lib/ref-header-kind";
 import { cn } from "@/lib/utils";
@@ -48,10 +43,6 @@ export interface RefHeaderProps {
    * the loaded view names no single entity, so there is no ref line.
    */
   refValue?: string | null;
-  /** Shown in place of `refValue`, which is still what gets copied (a short sha). */
-  refDisplay?: string;
-  /** The ref's page elsewhere (the git provider), as a link beside the copy. */
-  refHref?: string;
   /**
    * Dialogs only. A dialog never reads a drawer's requested href, so one opened
    * from an href is handed it.
@@ -63,14 +54,10 @@ export interface RefHeaderProps {
   description?: ReactNode;
   /** Controls that change what the surface shows. In the strip when wide, under the ref line when narrow. */
   viewControls?: ReactNode;
-  /** `RefHeaderAction`s and a `RefHeaderMenu`. */
+  /** Header actions. */
   actions?: ReactNode;
   /** Wins over the drawer's own expand. `false` shows none. */
   expand?: RefHeaderExpand | false;
-  /** Whether to render the close X. Defaults on for a dialog, and for a drawer header inside `RefDrawerContent`. */
-  close?: boolean;
-  className?: string;
-  "data-testid"?: string;
   /** Overlays the header's bottom edge (a section strip). */
   children?: ReactNode;
 }
@@ -138,17 +125,12 @@ export function RefHeader({
   badges,
   chain,
   refValue,
-  refDisplay,
-  refHref,
   requestedRef,
   facts,
   description,
   viewControls,
   actions,
   expand: expandProp,
-  close,
-  className,
-  "data-testid": testId,
   children,
 }: RefHeaderProps) {
   const drawerContext = useRefDrawer();
@@ -172,28 +154,21 @@ export function RefHeader({
               mode: "drawer",
             }
           : null));
-  const showClose = close ?? (surface === "dialog" || drawer !== null);
+  const showClose = surface === "dialog" || drawer !== null;
   const KindIcon = REF_HEADER_KIND_ICON[kind];
   const kindOnly = title === undefined;
 
   const hasMeta = shownRef !== null || facts != null;
   const meta = hasMeta ? (
     <>
-      {shownRef !== null ? (
-        <CopyableRef value={shownRef} display={refDisplay} href={refHref} className="max-w-full" />
-      ) : null}
+      {shownRef !== null ? <CopyableRef value={shownRef} className="max-w-full" /> : null}
       {facts}
     </>
   ) : null;
   const hasIdentity = chain != null || !kindOnly || hasMeta || description != null;
 
   return (
-    <header
-      className={cn("ref-header", className)}
-      data-slot="ref-header"
-      data-surface={surface}
-      data-testid={testId}
-    >
+    <header className="ref-header" data-slot="ref-header" data-surface={surface}>
       <div className="ref-header-grid" data-identity={hasIdentity ? "true" : "false"}>
         <div className="ref-header-kind" data-slot="ref-header-kind">
           <KindIcon className="size-3.5 shrink-0" aria-hidden="true" />
@@ -419,35 +394,5 @@ export function RefHeaderAction({
       </TooltipTrigger>
       <TooltipContent side="bottom">{label}</TooltipContent>
     </Tooltip>
-  );
-}
-
-/** The ⋯ menu for a header's secondary actions; children are `DropdownMenuItem`s. */
-export function RefHeaderMenu({
-  label = "More actions",
-  icon,
-  open,
-  onOpenChange,
-  children,
-  "data-testid": testId,
-}: {
-  label?: string;
-  icon?: ReactNode;
-  open?: boolean;
-  onOpenChange?: ComponentProps<typeof DropdownMenu>["onOpenChange"];
-  children?: ReactNode;
-  "data-testid"?: string;
-}) {
-  return (
-    <DropdownMenu open={open} onOpenChange={onOpenChange}>
-      <DropdownMenuTrigger
-        className="iconbtn size-7 shrink-0"
-        aria-label={label}
-        data-testid={testId}
-      >
-        {icon ?? <MoreHorizontal className="size-3.5" aria-hidden="true" />}
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end">{children}</DropdownMenuContent>
-    </DropdownMenu>
   );
 }

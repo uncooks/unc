@@ -243,14 +243,7 @@ export function validationChipLabel(
     | "openFindingCount"
     | "highestOpenSeverity"
   >,
-  /** Other and Collab tasks (`not_required`) use Result review. */
-  deliveryCode: "required" | "not_required" = "required",
 ): string {
-  const noun =
-    v.kind === "result"
-      ? deliveryCode === "not_required"
-        ? "Result review"
-        : "Code review"
-      : "Validation";
+  const noun = v.kind === "result" ? "Code review" : "Validation";
   return `${noun} ${String(v.attempt)} · ${validationDotState(v).label}`;
 }

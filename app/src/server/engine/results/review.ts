@@ -1031,8 +1031,6 @@ interface RequestResultChangesInput {
   attemptId: string;
   feedback: string;
   commandId: string;
-  expectedRevision?: number;
-  expectedCycle?: number;
   authorControlledFeedback?: string;
   /**
    * A browser change request grants the task the documents
@@ -1095,22 +1093,6 @@ async function assertActiveResultDocumentApplicationOwnedBy(
   ) {
     throw new McpToolError(RESULT_DOCUMENT_APPLICATION_IN_PROGRESS_MESSAGE);
   }
-}
-
-/** A member's change request from the browser; the diff-comment audit rides along. */
-export async function requestResultChanges(
-  db: AppDb,
-  input: RequestResultChangesInput & {
-    actorUserId: string;
-    browserDelivery?: BrowserDiffCommentDelivery;
-  },
-): Promise<ResultReviewCommandResult> {
-  const { actorUserId, browserDelivery, ...rest } = input;
-  return requestResultChangesAs(db, {
-    ...rest,
-    actor: { kind: "user", id: actorUserId },
-    browserDelivery,
-  });
 }
 
 /**

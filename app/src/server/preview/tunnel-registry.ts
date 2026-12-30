@@ -97,20 +97,6 @@ interface TunnelRegistryGlobals {
   socketByTunnelId: Map<string, TunnelEntry>;
   /** Keyed by `serviceKey(agentId, service)` → tunnelId. */
   tunnelIdByAgent: Map<string, string>;
-  /**
-   * Per-agent-service viewer sessions.
-   * Keyed by `serviceKey(agentId, service)` → Set<sessionId>.
-   * Each `createSession` call adds a ULID sessionId; `closeSession` removes it.
-   * The set is cleared (along with maps) when the tunnel WS closes or is removed,
-   * so a replacement tunnel starts with a clean slate.
-   */
-  viewerSessions: Map<string, Set<string>>;
-  /**
-   * Per-agent-service in-flight tunnel-start promise (single-flight guard).
-   * Keyed by `serviceKey(agentId, service)`.
-   * Set before the first `await` of the start sequence; cleared in `.finally`.
-   */
-  inFlightStart: Map<string, Promise<void>>;
   /** noServer WS server used to accept the runtime's tunnel WS upgrades. */
   wss: WebSocketServer;
 }
@@ -119,8 +105,6 @@ function makeTunnelRegistryGlobals(): TunnelRegistryGlobals {
   return {
     socketByTunnelId: new Map(),
     tunnelIdByAgent: new Map(),
-    viewerSessions: new Map(),
-    inFlightStart: new Map(),
     wss: new WebSocketServer({ noServer: true }),
   };
 }
@@ -128,75 +112,6 @@ function makeTunnelRegistryGlobals(): TunnelRegistryGlobals {
 export function createTunnelRegistry() {
   const registryState = makeTunnelRegistryGlobals();
   const { socketByTunnelId, tunnelIdByAgent, wss: tunnelWss } = registryState;
-
-  // ---------------------------------------------------------------------------
-  // Viewer session helpers
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Register a viewer session for an agent+service.
-   * Each `createSession` call should pass a unique sessionId (ULID).
-   */
-  function addViewerSession(agentId: string, service: PreviewService, sessionId: string): void {
-    const key = serviceKey(agentId, service);
-    let set = registryState.viewerSessions.get(key);
-    if (!set) {
-      set = new Set();
-      registryState.viewerSessions.set(key, set);
-    }
-    set.add(sessionId);
-  }
-
-  /**
-   * Remove a viewer session for an agent+service and return the remaining session count.
-   * No-op (returns 0) if the sessionId was not registered — double-close safe.
-   */
-  function removeViewerSession(
-    agentId: string,
-    service: PreviewService,
-    sessionId: string,
-  ): number {
-    const key = serviceKey(agentId, service);
-    const set = registryState.viewerSessions.get(key);
-    if (!set) return 0;
-    set.delete(sessionId);
-    const remaining = set.size;
-    if (remaining === 0) {
-      registryState.viewerSessions.delete(key);
-    }
-    return remaining;
-  }
-
-  /** Return the number of active viewer sessions for an agent+service (0 when none). */
-  function getViewerSessionCount(agentId: string, service: PreviewService): number {
-    return registryState.viewerSessions.get(serviceKey(agentId, service))?.size ?? 0;
-  }
-
-  // ---------------------------------------------------------------------------
-  // Single-flight in-flight start helpers
-  // ---------------------------------------------------------------------------
-
-  /** Return the in-flight tunnel-start promise for an agent+service, if any. */
-  function getInFlightTunnelStart(
-    agentId: string,
-    service: PreviewService,
-  ): Promise<void> | undefined {
-    return registryState.inFlightStart.get(serviceKey(agentId, service));
-  }
-
-  /** Register the in-flight tunnel-start promise. Must be called before the first await. */
-  function setInFlightTunnelStart(
-    agentId: string,
-    service: PreviewService,
-    p: Promise<void>,
-  ): void {
-    registryState.inFlightStart.set(serviceKey(agentId, service), p);
-  }
-
-  /** Clear the in-flight tunnel-start promise (called from `.finally` when it settles). */
-  function deleteInFlightTunnelStart(agentId: string, service: PreviewService): void {
-    registryState.inFlightStart.delete(serviceKey(agentId, service));
-  }
 
   // ---------------------------------------------------------------------------
   // Public API
@@ -320,11 +235,9 @@ export function createTunnelRegistry() {
     });
 
     // On tunnel close: clear keepalive interval, notify all active streams, remove from maps.
-    // Clear viewer sessions so a fresh tunnel starts with a clean slate.
     ws.on("close", () => {
       clearInterval(entry.intervalHandle);
       privateOwner?.closed();
-      if (tunnelIdByAgent.get(svcKey) === tunnelId) registryState.viewerSessions.delete(svcKey);
       for (const handler of entry.streams.values()) {
         try {
           handler.onClose();
@@ -372,9 +285,8 @@ export function createTunnelRegistry() {
       service: entry.service,
       open_streams: entry.streams.size,
     });
-    // Stop keepalive and clear viewer sessions — the tunnel is gone.
+    // Stop keepalive for the removed tunnel.
     clearInterval(entry.intervalHandle);
-    if (tunnelIdByAgent.get(svcKey) === tunnelId) registryState.viewerSessions.delete(svcKey);
     socketByTunnelId.delete(tunnelId);
     if (tunnelIdByAgent.get(svcKey) === tunnelId) {
       tunnelIdByAgent.delete(svcKey);
@@ -401,25 +313,15 @@ export function createTunnelRegistry() {
     }
     socketByTunnelId.clear();
     tunnelIdByAgent.clear();
-    registryState.viewerSessions.clear();
-    registryState.inFlightStart.clear();
   }
 
   return {
-    socketByTunnelId,
-    tunnelIdByAgent,
     tunnelWss,
     registerTunnel,
     getTunnelForAgent,
     getTunnelById,
     removeTunnel,
     resetTunnelRegistryForTests,
-    addViewerSession,
-    removeViewerSession,
-    getViewerSessionCount,
-    getInFlightTunnelStart,
-    setInFlightTunnelStart,
-    deleteInFlightTunnelStart,
   };
 }
 export type TunnelRegistry = ReturnType<typeof createTunnelRegistry>;
@@ -428,19 +330,4 @@ export const tunnelRegistry =
   process.env.VITEST === "true"
     ? createTunnelRegistry()
     : (g.__previewTunnelRegistry ??= createTunnelRegistry());
-export const {
-  socketByTunnelId,
-  tunnelIdByAgent,
-  tunnelWss,
-  registerTunnel,
-  getTunnelForAgent,
-  getTunnelById,
-  removeTunnel,
-  resetTunnelRegistryForTests,
-  addViewerSession,
-  removeViewerSession,
-  getViewerSessionCount,
-  getInFlightTunnelStart,
-  setInFlightTunnelStart,
-  deleteInFlightTunnelStart,
-} = tunnelRegistry;
+export const { tunnelWss, resetTunnelRegistryForTests } = tunnelRegistry;

@@ -32,11 +32,9 @@ import { handleRuntimeSignal } from "@/server/runtime/signals";
 import { createFileStorage, setFileStorageForTests } from "@/server/storage";
 import { PRIVATE_CACHE_CONTROL } from "@/server/storage/file-storage";
 import {
-  claimBlobDeletes,
-  deleteClaimedBlob,
+  runStorageMaintenance,
   seedStorageMaintenance,
   STORAGE_REFERENCE_RECHECK_MS,
-  transitionStorageBlobs,
 } from "@/server/storage/maintenance";
 import { S3FileStorage } from "@/server/storage/s3";
 import { createTRPCContext } from "@/server/trpc/context";
@@ -252,24 +250,20 @@ describeS3("shared S3 objects across app replicas", () => {
       await db.delete(artifacts).where(eq(artifacts.id, artifact.id));
       expect((await uploadRoute()).status).toBe(404);
       expect((await artifactRoute()).status).toBe(404);
-      await transitionStorageBlobs(db, claim);
-      const deletes = await claimBlobDeletes(db, claim);
-      expect(new Set(deletes.map((blob) => blob.id))).toEqual(
-        new Set(sourceBlobs.map((blob) => blob.id)),
-      );
-      for (const blob of deletes) expect(await deleteClaimedBlob(db, blob)).toBe(true);
+      await runStorageMaintenance(db, claim);
+      expect((await db.select({ id: fileBlobs.id }).from(fileBlobs)).map((row) => row.id)).toEqual([
+        copyBlob.id,
+      ]);
       for (const blob of sourceBlobs) expect(await b.storage.stat(blob.objectKey)).toBeNull();
       expect(await b.storage.stat(copyBlob.objectKey)).toEqual({ size: uploadBytes.length });
       await caller.upload.delete({ id: copy.id });
-      expect((await transitionStorageBlobs(db, claim)).references).toBe(0);
-      expect(await claimBlobDeletes(db, claim)).toEqual([]);
+      await runStorageMaintenance(db, claim);
+      expect(await b.storage.stat(copyBlob.objectKey)).toEqual({ size: uploadBytes.length });
       await db
         .update(fileBlobs)
         .set({ referenceCheckedAt: new Date(Date.now() - STORAGE_REFERENCE_RECHECK_MS) })
         .where(eq(fileBlobs.id, copyBlob.id));
-      await transitionStorageBlobs(db, claim);
-      for (const blob of await claimBlobDeletes(db, claim))
-        expect(await deleteClaimedBlob(db, blob)).toBe(true);
+      await runStorageMaintenance(db, claim);
       expect(await b.storage.stat(copyBlob.objectKey)).toBeNull();
       expect(await db.select().from(fileBlobs)).toEqual([]);
       activate(a);
@@ -337,8 +331,7 @@ describeS3("shared S3 objects across app replicas", () => {
       await vi.waitFor(async () => {
         expect((await getExport(db, meta.exportId))?.blobId).toBeNull();
       });
-      for (const blob of await claimBlobDeletes(db, claim))
-        expect(await deleteClaimedBlob(db, blob)).toBe(true);
+      await runStorageMaintenance(db, claim);
       expect(await b.storage.stat(exportBlob.objectKey)).toBeNull();
       expect(await db.select().from(fileBlobs)).toEqual([]);
       for (const root of roots) expect(await fs.readdir(root)).toEqual([]);

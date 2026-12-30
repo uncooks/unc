@@ -66,7 +66,7 @@ import { processSlackPressInline } from "@/server/integrations/slack/press-respo
 import { setSlackRoutingClientFactory } from "@/server/integrations/slack/routing-provider";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { createFakeSlackClient } from "../helpers/fake-slack";
-import { deadlockCount } from "../helpers/postgres-lock-probes";
+import { deadlockCount, expectRowLockWait, nowaitProbe } from "../helpers/postgres-lock-probes";
 import {
   assertSessionConnectionFree,
   barrier,
@@ -97,9 +97,12 @@ import { persistSlackUnfurlProjection } from "@/server/integrations/slack/provid
 import { unfurlSourceFingerprint } from "@/server/integrations/slack/unfurl-disclosure";
 import type { SlackUnfurlMap } from "@/server/integrations/slack/client";
 
-import { uiQuestionFixtureOnDb } from "../helpers/ui-question-fixture";
+import {
+  restampLegacyPendingAnswer,
+  seedLegacyPendingAnswer,
+  uiQuestionFixtureOnDb,
+} from "../helpers/ui-question-fixture";
 import { answerQuestionAsUser, runBrowserQuestionAction } from "@/server/engine/todos";
-import { claimPendingAnswer, takeOverPendingAnswer } from "@/server/engine/pending-answer";
 
 interface CommitGate {
   db: AppDb;
@@ -1428,7 +1431,6 @@ describePostgres("Web question answer and pending takeover race", () => {
       (guard) =>
         answerQuestionAsUser(second.db, {
           taskId: f.s.taskId,
-          todoId: f.todoId,
           userId: f.s.userId,
           userWire: "user_testuser",
           answers: ["Stale web replacement"],
@@ -1436,20 +1438,19 @@ describePostgres("Web question answer and pending takeover race", () => {
         }),
     );
     const answerObserved = Promise.allSettled([answering]);
-    let taking: Promise<Awaited<ReturnType<typeof takeOverPendingAnswer>>> | undefined;
+    const holdTodo = await env.session("todo stamp contention");
+    let taking: Promise<void> | undefined;
     let gate: CommitGate | undefined;
     try {
       await validated.wait;
       const humanAt = new Date("2026-01-02T03:04:05Z");
-      const initial = await claimPendingAnswer(seed.db, {
+      const initial = await seedLegacyPendingAnswer(seed.db, {
         todoId: f.todoId,
         answers: ["Accepted stored answer"],
         byUserId: f.s.userId,
         byUserName: "user_testuser",
-        via: "slack",
-        now: () => humanAt,
+        submittedAt: humanAt,
       });
-      if (initial.status !== "claimed") throw new Error("pending claim missing");
       const stamp = humanAt.getTime() + 60000;
       gate = gateOfferCommit(
         first,
@@ -1458,12 +1459,28 @@ describePostgres("Web question answer and pending takeover race", () => {
             ?.submittedAtMs === stamp,
       );
       const before = await deadlockCount(env, [first, second]);
-      taking = takeOverPendingAnswer(gate.db, {
+      await holdTodo.query("BEGIN");
+      await holdTodo.query("SELECT id FROM todos WHERE id = $1 FOR UPDATE", [f.todoId]);
+      taking = restampLegacyPendingAnswer(gate.db, {
+        taskId: f.s.taskId,
         todoId: f.todoId,
-        observed: initial.claim,
-        now: () => new Date(stamp),
+        observedAtMs: initial.submittedAtMs,
+        stamp,
       });
       const takingObserved = Promise.allSettled([taking]);
+      await expectRowLockWait(
+        env,
+        first,
+        holdTodo,
+        { table: "todos", ids: [f.todoId] },
+        { operation: taking },
+      );
+      expect(
+        await nowaitProbe(seed, "SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE NOWAIT", [
+          f.s.taskId,
+        ]),
+      ).toBe("locked");
+      await holdTodo.query("ROLLBACK");
       await Promise.race([
         gate.bodyDone,
         taking.then(() => {
@@ -1471,8 +1488,14 @@ describePostgres("Web question answer and pending takeover race", () => {
         }),
       ]);
       resumeAnswer.release();
-      expect(await env.waitUntilBlocked(second, { operation: answering })).toContain(first.pid);
-      expect((await f.todo()).pendingAnswer?.submittedAtMs).toBe(initial.claim.submittedAtMs);
+      await expectRowLockWait(
+        env,
+        second,
+        first,
+        { table: "tasks", ids: [f.s.taskId] },
+        { operation: answering },
+      );
+      expect((await f.todo()).pendingAnswer?.submittedAtMs).toBe(initial.submittedAtMs);
       gate.commit();
       await takingObserved;
       const [answer] = await answerObserved;
@@ -1501,6 +1524,7 @@ describePostgres("Web question answer and pending takeover race", () => {
       expect(await deadlockCount(env, [first, second])).toBe(before);
     } finally {
       resumeAnswer.release();
+      await holdTodo.end();
       gate?.commit();
       await Promise.allSettled([answering, ...(taking ? [taking] : [])]);
       f.cleanup();

@@ -124,7 +124,7 @@ import {
 import type { TaskOwnerMutation } from "@/server/task-state/owner-mutations";
 import { TaskOwnerMutationConflictError } from "@/server/task-state/owner-mutations";
 import { associateWireframeReferencesInTransaction } from "@/server/engine/wireframe-ref-ingress";
-import { and, asc, eq, inArray, isNull, max, or, sql, getColumns } from "drizzle-orm";
+import { and, eq, inArray, isNull, max, or, sql, getColumns } from "drizzle-orm";
 import { ulid } from "ulid";
 import { markOutboxBearingTx } from "@/server/integrations/outbound/errors";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -139,7 +139,6 @@ import { prepareAndDeliverPayloadWithUploads } from "@/server/engine/uploads";
 import { todoSeqToId } from "@/server/engine/todo-create";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
 import { publishCommittedTaskMutationWithoutPreImage } from "@/server/engine/user-signals";
-import type { SessionAuthority } from "@/server/runtime/session-authority";
 
 type QuestionWithGoal = typeof todos.$inferSelect & {
   parentTaskId: string | null;
@@ -637,12 +636,11 @@ function assertUserMayAnswer(t: { kind: string; targetType: string }): void {
 
 /**
  * Server-side entrypoint for a user answering a question todo (triggered by UI submit).
- * Accepts either internal ULID (`todoId`) or per-task seq (`todoSeq`).
+ * Resolves the per-task sequence or the validated browser action.
  */
 export async function answerQuestionAsUser(
   db: AppDb,
   opts: {
-    todoId?: string;
     projectId?: string;
     onCommittedCounterReset?: (agentId: number | null, outcome: CommandOutcome) => void;
     todoSeq?: number;
@@ -656,8 +654,6 @@ export async function answerQuestionAsUser(
     /** Test seam — Slack answers post through the injected client. */
     clientFactory?: SlackClientFactory;
     browserAction?: ValidatedBrowserQuestionAction;
-    /** Deterministic crash seam after the durable effect commits. */
-    afterSlackClaimBeforeDispatch?: () => void | Promise<void>;
     /** Browser answers route agent mentions like task chat. */
     mentionRoute?: TextMentionRoute;
     /** The access request version the browser rendered. See `answerQuestionCore`. */
@@ -668,9 +664,8 @@ export async function answerQuestionAsUser(
 ): Promise<{ ok: true; sourceUnavailable?: boolean }> {
   const todoId =
     opts.browserAction?.todoId ??
-    opts.todoId ??
     (opts.todoSeq != null ? await todoSeqToId(db, opts.taskId, opts.todoSeq) : null);
-  if (todoId == null) throw new McpToolError("todoId or todoSeq required");
+  if (todoId == null) throw new McpToolError("todoSeq required");
 
   const t = opts.browserAction?.advisoryQuestion ?? (await readQuestionWithGoal(db, todoId));
   if (!t) throw new McpToolError("todo not found");
@@ -701,9 +696,6 @@ export async function answerQuestionAsUser(
     ...(opts.browserAction ? { browserAction: opts.browserAction } : {}),
     ...(opts.userId != null ? { senderUserId: opts.userId } : {}),
     ...(opts.clientFactory ? { clientFactory: opts.clientFactory } : {}),
-    ...(opts.afterSlackClaimBeforeDispatch
-      ? { afterSlackClaimBeforeDispatch: opts.afterSlackClaimBeforeDispatch }
-      : {}),
     ...(opts.mentionRoute ? { mentionRoute: opts.mentionRoute } : {}),
     ...(opts.expectedDocumentAccessVersion !== undefined
       ? { expectedDocumentAccessVersion: opts.expectedDocumentAccessVersion }
@@ -723,7 +715,6 @@ export async function answerQuestionAsUser(
 export async function dismissQuestionAsUser(
   db: AppDb,
   opts: {
-    todoId?: string;
     todoSeq?: number;
     message: string;
     userWire: string;
@@ -736,9 +727,8 @@ export async function dismissQuestionAsUser(
 ): Promise<{ ok: true }> {
   const todoId =
     opts.browserAction?.todoId ??
-    opts.todoId ??
     (opts.todoSeq != null ? await todoSeqToId(db, opts.taskId, opts.todoSeq) : null);
-  if (todoId == null) throw new McpToolError("todoId or todoSeq required");
+  if (todoId == null) throw new McpToolError("todoSeq required");
 
   const t = await readQuestionWithGoal(db, todoId);
   if (t?.taskId !== opts.taskId) throw new McpToolError("todo not found");
@@ -1128,73 +1118,6 @@ export async function dismissQuestionAsUser(
 }
 
 /**
- * Close all open user-target question todos on a task with a sentinel resolution.
- * Called when a plan action supersedes any pending ask_user question.
- * Does NOT deliver any PTY message to the coordinator.
- */
-export async function closeSupersededUserQuestions(
-  db: AppDb,
-  taskId: string,
-  resolution: string,
-  authority?: SessionAuthority,
-): Promise<void> {
-  const result = await withNotificationPublicationTransaction(db, async (tx) => {
-    if (authority) await authority.assertHeld(tx);
-    const open = await tx
-      .select({ id: todos.id, completedAt: todos.completedAt, resolution: todos.resolution })
-      .from(todos)
-      .where(
-        and(
-          eq(todos.taskId, taskId),
-          eq(todos.kind, "question"),
-          eq(todos.targetType, "user"),
-          eq(todos.completed, false),
-        ),
-      )
-      .orderBy(asc(todos.id));
-    if (open.length === 0) return null;
-    const openIds = open.map((r) => r.id);
-    const completedAt = new Date();
-    const payloadHash = hashTaskStatePayload({ openIds, resolution });
-    const transition = await mutateTaskPresentationInTransaction(
-      tx,
-      {
-        taskId,
-        commandId: `supersede-user-questions:${payloadHash}`,
-        outboxBearing: true,
-        kind: "recompute_projections",
-        ingress: "browser",
-        payloadHash,
-      },
-      serializeProjectionMutationInput({
-        ownerMutations: open.map((question) => ({
-          ownerKind: "todo" as const,
-          ownerId: question.id,
-          expected: {
-            completed: false,
-            completedAt: question.completedAt,
-            resolution: question.resolution,
-          },
-          changes: { completed: true, completedAt, resolution },
-        })),
-      }),
-    );
-
-    return { openIds, transition };
-  });
-  if (result === null) return;
-
-  await publishCommittedTaskMutationWithoutPreImage(
-    db,
-    {
-      taskId,
-      signals: [{ tag: "userQuestionChanged" }, { tag: "todoChanged" }],
-    },
-    authority,
-  );
-}
-
-/**
  * Who is answering. Explicit, and required, because the human allowlist below
  * cannot be recovered from the todo: the very todos a human may not answer are
  * ones an AGENT legitimately answers through `answer_question`, so the todo's
@@ -1278,7 +1201,6 @@ export async function answerQuestionCore(
     /** Test seam — Slack answers post through the injected client. */
     clientFactory?: SlackClientFactory;
     browserAction?: ValidatedBrowserQuestionAction;
-    afterSlackClaimBeforeDispatch?: () => void | Promise<void>;
     /** The answer commit also publishes the user-question list. */
     publishUserQuestionChanged?: boolean;
     /** Browser answers route agent mentions like task chat. */

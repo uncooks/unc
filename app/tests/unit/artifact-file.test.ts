@@ -1,6 +1,6 @@
 import { fileBlobs } from "@/server/db/schema";
 import { eq } from "drizzle-orm";
-import { MemoryFileStorage } from "@/server/storage/testing";
+import { MemoryFileStorage } from "../helpers/memory-file-storage";
 import { prepareArtifactBlob } from "@/server/engine/artifact-file";
 import { publishBlob } from "@/server/storage/blobs";
 import { setFileStorageForTests } from "@/server/storage";

@@ -69,27 +69,8 @@ impl PtySession {
         self.child_tz.as_deref()
     }
 
-    /// Spawn `program` with `args`, optional `cwd` and env overrides.
-    /// Starts a background task that forwards PTY output to the returned receiver.
-    pub async fn spawn(
-        program: impl AsRef<Path>,
-        args: &[String],
-        cwd: Option<&Path>,
-        env: &[(String, crate::kbs::SecretString)],
-    ) -> Result<(Self, mpsc::Receiver<Vec<u8>>)> {
-        Self::spawn_recorded(
-            program,
-            args,
-            cwd,
-            env,
-            None,
-            &crate::sandbox::Restriction::None,
-        )
-        .await
-    }
-
-    /// Like [`PtySession::spawn`], but additionally records every byte the
-    /// child writes to `recording_path` as an asciinema cast v2 file.
+    /// Spawn a PTY session, optionally recording every byte the child writes
+    /// to `recording_path` as an asciinema cast v2 file.
     ///
     /// The recording is unconditional for the life of the process — it is NOT
     /// gated on a browser being attached to the PTY stream, because the reader
@@ -284,11 +265,6 @@ impl PtySession {
         self.size = (rows, cols);
         Ok(())
     }
-
-    /// The geometry the PTY currently has.
-    pub fn size(&self) -> (u16, u16) {
-        self.size
-    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -301,9 +277,16 @@ mod tests {
         const NAME: &str = "UNC_TEST_PTY_HOST_SECRET_1202";
         std::env::set_var(NAME, "host-secret");
         let script = format!("test -z \"${{{NAME}+set}}\" && test -n \"$PATH\" && test -n \"$HOME\" && rustc --version");
-        let (mut session, mut rx) = PtySession::spawn("/bin/sh", &["-c".into(), script], None, &[])
-            .await
-            .unwrap();
+        let (mut session, mut rx) = PtySession::spawn_recorded(
+            "/bin/sh",
+            &["-c".into(), script],
+            None,
+            &[],
+            None,
+            &crate::sandbox::Restriction::None,
+        )
+        .await
+        .unwrap();
         std::env::remove_var(NAME);
         let mut bytes = vec![];
         while let Some(chunk) = rx.recv().await {
@@ -335,9 +318,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_pty_child_runs_at_the_harness_nice() {
-        let (mut session, _rx) = PtySession::spawn("sleep", &["5".to_string()], None, &[])
-            .await
-            .expect("spawn sleep");
+        let (mut session, _rx) = PtySession::spawn_recorded(
+            "sleep",
+            &["5".to_string()],
+            None,
+            &[],
+            None,
+            &crate::sandbox::Restriction::None,
+        )
+        .await
+        .expect("spawn sleep");
         let pid = session.child.id().expect("pid");
         let nice = nice_of(pid);
         let _ = session.child.kill().await;

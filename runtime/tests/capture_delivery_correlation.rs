@@ -82,7 +82,7 @@ async fn capture_writer_jsonl_shapes() {
         .output()
         .unwrap();
 
-    let (mut session, mut rx) = PtySession::spawn(
+    let (mut session, mut rx) = PtySession::spawn_recorded(
         "claude",
         &[
             "--permission-mode".to_string(),
@@ -93,6 +93,8 @@ async fn capture_writer_jsonl_shapes() {
             "CLAUDE_CODE_FORCE_SESSION_PERSISTENCE".to_string(),
             "1".into(),
         )],
+        None,
+        &unc_runtime::sandbox::Restriction::None,
     )
     .await
     .expect("failed to spawn claude CLI — is it on PATH and authenticated?");

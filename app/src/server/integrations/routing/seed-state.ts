@@ -27,14 +27,13 @@ export function seedTargetPendingSql(
   provider: string,
   connectionKey: string | SQLWrapper,
   catalogVersion: number,
-  includeBackoff = false,
 ): SQL {
   return sql`(SELECT true
     FROM ${integrationLoopSeedStates} seed_state
     WHERE seed_state.project_id = ${projectId} AND seed_state.provider = ${provider}
       AND seed_state.connection_key = ${connectionKey}
       AND (
-        (${!includeBackoff} AND seed_state.retry_after > now())
+        seed_state.retry_after > now()
         OR seed_state.schema_version > ${LOOP_SEED_SCHEMA_VERSION}
         OR seed_state.catalog_version > ${catalogVersion}
         OR (seed_state.schema_version = ${LOOP_SEED_SCHEMA_VERSION}

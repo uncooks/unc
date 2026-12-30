@@ -147,7 +147,10 @@ async fn stop_keeping_workspace(eng: &RuntimeEngine, agent_id: &str) {
 /// the whole point being that the agent cannot rewrite the record that
 /// authorises deleting its directories.
 fn manifest_path(repos_dir: &Path, agent_id: &str) -> std::path::PathBuf {
-    unc_runtime::repo::linked_repos_manifest_for(repos_dir, agent_id)
+    repos_dir
+        .join("runtime")
+        .join(agent_id)
+        .join("linked-repos.json")
 }
 
 fn manifest_dirs(repos_dir: &Path, agent_id: &str) -> Vec<String> {
@@ -363,8 +366,7 @@ async fn a_directory_the_agent_made_is_never_clobbered() {
     init_repo(&be, "server.rs");
 
     // The agent's own `be/` directory, in place before the link exists.
-    let (scratch_pre, _) =
-        unc_runtime::repo::ensure_scratch_workspace(repos_dir.path(), "5103").unwrap();
+    let scratch_pre = unc_runtime::repo::scratch_workspace_dir_for(repos_dir.path(), "5103");
     fs::create_dir_all(scratch_pre.join("be")).unwrap();
     fs::write(scratch_pre.join("be/draft.md"), "agent's own work").unwrap();
 
@@ -586,7 +588,8 @@ async fn a_linked_checkout_does_not_use_a_bare_store_with_no_origin() {
     fs::create_dir_all(&be).unwrap();
     init_repo(&be, "server.rs");
     let url = be.to_string_lossy().to_string();
-    let bare = unc_runtime::repo::bare_clone_dir_for(repos_dir.path(), &url);
+    let bucket = unc_runtime::repo::normalize_repo_name(&url);
+    let bare = repos_dir.path().join(format!("{bucket}.git"));
     let status = StdCommand::new("git")
         .args(["clone", "--bare", "--quiet"])
         .arg(&be)

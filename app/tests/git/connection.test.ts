@@ -1,7 +1,11 @@
 import {
-  assertRemoteBranchRules,
+  assertSelectedSigningRule,
+  observeDefaultSigningRule,
+  observeSelectedSigningRule,
+} from "../helpers/remote-branch-rules";
+import { remoteBranchRuleSelection } from "@/server/git/remote-connection";
+import {
   recheckRecordedSigningRules,
-  refreshRemoteBranchRules,
   refreshRemoteSettingsBranchRules,
 } from "@/server/git/remote-branch-rules";
 import {
@@ -41,14 +45,9 @@ import {
   projectGitRemotes,
   secrets,
 } from "@/server/db/schema";
-import {
-  GITLAB_BOT_PROJECT_SPECIFICITY,
-  GITLAB_BOT_TOKEN_INVALID,
-  gitlabBotCoverageSource,
-  gitlabBotMatchPathsSql,
-  isAccountGitlabBotUser,
-  repoUrlHost,
-} from "@/server/git/gitlab-bot/coverage";
+import { GITLAB_BOT_TOKEN_INVALID, repoUrlHost } from "@/server/git/gitlab-bot/coverage";
+import { gitlabBotCandidatesSql, gitlabBotMatchPathsSql } from "@/server/git/connection-candidates";
+import { GITLAB_BOT_PROJECT_SPECIFICITY } from "@/server/git/connection-candidates";
 import {
   gitlabHostOps,
   probeGitlabBot,
@@ -440,7 +439,7 @@ describe("GitLab bot coverage source", () => {
     return id;
   }
 
-  it("knows the account's bot users on a host whatever their grants or health", async () => {
+  it("excludes an unhealthy bot from coverage and normalizes its host", async () => {
     await seedBot({
       accountId: ACCOUNT,
       botUserId: "917",
@@ -448,16 +447,7 @@ describe("GitLab bot coverage source", () => {
       healthError: GITLAB_BOT_TOKEN_INVALID,
       grants: [],
     });
-    const isBot = (input: { accountId?: string; host?: string; userId?: string }) =>
-      isAccountGitlabBotUser(db, {
-        accountId: input.accountId ?? ACCOUNT,
-        host: input.host ?? HOST,
-        userId: input.userId ?? "917",
-      });
-    expect(await isBot({})).toBe(true);
-    expect(await isBot({ host: "other.example" })).toBe(false);
-    expect(await isBot({ userId: "918" })).toBe(false);
-    expect(await isBot({ accountId: "another-account" })).toBe(false);
+    expect(await outcome()).toMatchObject({ ready: false, kind: null });
     expect(repoUrlHost("https://GitLab.Example/team/app")).toBe(HOST);
     expect(repoUrlHost("git@gitlab.example:team/app")).toBeNull();
   });
@@ -482,7 +472,7 @@ describe("GitLab bot coverage source", () => {
     );
   });
 
-  it("an explicit default TLS port names the same host for coverage and the self-filter", async () => {
+  it("an explicit default TLS port names the same host for coverage", async () => {
     const bot = await seedBot({
       accountId: ACCOUNT,
       botUserId: "917",
@@ -492,9 +482,6 @@ describe("GitLab bot coverage source", () => {
     expect(await outcome()).toMatchObject({ kind: "gitlab_bot", integrationId: bot, ready: true });
     const host = repoUrlHost(`https://${HOST}:443/team/app`);
     expect(host).toBe(HOST);
-    expect(
-      await isAccountGitlabBotUser(db, { accountId: ACCOUNT, host: host ?? "", userId: "917" }),
-    ).toBe(true);
     expect(canonicalRepoUrl(`https://${HOST}:443/team/app`)).toBe(`https://${HOST}/team/app`);
   });
 
@@ -690,7 +677,7 @@ describe("GitLab bot coverage source", () => {
       { kind: "group", path: "a", rank: 1 },
     ]);
     const query = new PgDialect().sqlToQuery(
-      gitlabBotCoverageSource.candidatesSql({
+      gitlabBotCandidatesSql({
         projectId: sql`NULL::text`,
         accountId: sql`${ACCOUNT}::text`,
         provider: sql`'gitlab'::text`,
@@ -831,8 +818,8 @@ describe("remote signed-commit readiness", () => {
       .mockImplementation(function (this: RuntimeGitProvider) {
         return Promise.resolve({ requiresSignedCommits: this.repository.forgeRepoId === "7" });
       });
-    expect(await refreshRemoteBranchRules(db, first)).toBe(true);
-    expect(await refreshRemoteBranchRules(db, second)).toBe(false);
+    expect(await observeDefaultSigningRule(db, first)).toBe(true);
+    expect(await observeDefaultSigningRule(db, second)).toBe(false);
     await db.transaction((tx) => setDefaultProjectRemote(tx, { ...second, id: second.remoteId }));
 
     expect(await remoteConnections(db, [first, second])).toMatchObject([
@@ -841,10 +828,10 @@ describe("remote signed-commit readiness", () => {
     ]);
     expect((await requireRemoteSelection(db, first)).anchor.forgeRepoId).toBe("7");
 
-    await expect(assertRemoteBranchRules(db, first, " release/v2 ")).rejects.toThrow(
+    await expect(assertSelectedSigningRule(db, first, "release/v2")).rejects.toThrow(
       'Branch "release/v2" requires signed commits',
     );
-    await expect(assertRemoteBranchRules(db, second, "release/other")).resolves.toBeUndefined();
+    await expect(assertSelectedSigningRule(db, second, "release/other")).resolves.toBeUndefined();
     rules.mockClear();
     await refreshRemoteSettingsBranchRules(db, first);
     expect(rules.mock.calls).toEqual([["main"], ["release/v2"]]);
@@ -905,8 +892,8 @@ describe("remote signed-commit readiness", () => {
         expect(this.repository.provider).toBe("gitlab");
         return Promise.resolve({ requiresSignedCommits: this.repository.forgeRepoId === "8" });
       });
-    await refreshRemoteBranchRules(db, first);
-    await refreshRemoteBranchRules(db, second);
+    await observeDefaultSigningRule(db, first);
+    await observeDefaultSigningRule(db, second);
     expect(rules.mock.calls).toEqual([["main"], ["main"]]);
     expect(await remoteConnections(db, [first, second])).toMatchObject([
       { ready: true, branchRules: false },
@@ -919,8 +906,9 @@ describe("remote signed-commit readiness", () => {
       .spyOn(RuntimeGitProvider.prototype, "branchRules")
       .mockRejectedValueOnce(new GithubAppAdministrationReadRequiredError())
       .mockResolvedValueOnce({ requiresSignedCommits: null })
+      .mockResolvedValueOnce({ requiresSignedCommits: null })
       .mockResolvedValueOnce({ requiresSignedCommits: false });
-    await expect(refreshRemoteBranchRules(db, first)).resolves.toBeNull();
+    await expect(observeDefaultSigningRule(db, first)).resolves.toBeNull();
     expect(await remoteConnections(db, [first, second])).toMatchObject([
       {
         ready: true,
@@ -931,15 +919,16 @@ describe("remote signed-commit readiness", () => {
       },
       { ready: true, branchRules: "unchecked", warnings: [] },
     ]);
-    await expect(assertRemoteBranchRules(db, first, "main")).resolves.toBeUndefined();
+    await expect(observeDefaultSigningRule(db, first)).resolves.toBeNull();
     expect((await remoteConnections(db, [first]))[0]?.warnings[0]?.message).toContain(
       "Couldn't read branch rules for main",
     );
-    await refreshRemoteBranchRules(db, first);
+    await expect(assertSelectedSigningRule(db, first, "main")).resolves.toBeUndefined();
+    await observeDefaultSigningRule(db, first);
     expect(await remoteConnections(db, [first])).toMatchObject([
       { ready: true, branchRules: false, warnings: [] },
     ]);
-    expect(rules).toHaveBeenCalledTimes(3);
+    expect(rules).toHaveBeenCalledTimes(4);
   });
 
   it("does not apply an older read or use it for admission after a later reservation", async () => {
@@ -950,16 +939,16 @@ describe("remote signed-commit readiness", () => {
         started.resolve(true);
         return resumed.promise;
       })
-      .mockResolvedValueOnce({ requiresSignedCommits: true });
+      .mockResolvedValue({ requiresSignedCommits: true });
 
-    const stale = assertRemoteBranchRules(db, first, "main");
+    const stale = assertSelectedSigningRule(db, first, "main");
     try {
       await started.promise;
-      expect(await refreshRemoteBranchRules(db, first)).toBe(true);
+      expect(await observeDefaultSigningRule(db, first)).toBe(true);
     } finally {
       resumed.resolve({ requiresSignedCommits: false });
     }
-    await expect(stale).rejects.toThrow(CoverageChangedError);
+    await expect(stale).rejects.toThrow('Branch "main" requires signed commits');
     expect(await remoteConnections(db, [first])).toMatchObject([
       { branchRules: true, ready: false },
     ]);
@@ -971,8 +960,8 @@ describe("remote signed-commit readiness", () => {
       .mockRejectedValueOnce(new GithubAppAdministrationReadRequiredError())
       .mockResolvedValueOnce({ requiresSignedCommits: false });
 
-    expect(await refreshRemoteBranchRules(db, first)).toBe(false);
-    expect(await refreshRemoteBranchRules(db, first)).toBe(false);
+    expect(await observeDefaultSigningRule(db, first)).toBe(false);
+    expect(await observeDefaultSigningRule(db, first)).toBe(false);
     expect(await db.select().from(projectBranchRules)).toMatchObject([
       {
         branch: "main",
@@ -989,7 +978,7 @@ describe("remote signed-commit readiness", () => {
         ],
       },
     ]);
-    expect(await refreshRemoteBranchRules(db, first)).toBe(false);
+    expect(await observeDefaultSigningRule(db, first)).toBe(false);
     expect(await db.select().from(projectBranchRules)).toMatchObject([
       { branch: "main", requiresSignedCommits: false, readError: null },
     ]);
@@ -1005,8 +994,8 @@ describe("remote signed-commit readiness", () => {
       .mockResolvedValueOnce({ requiresSignedCommits: null })
       .mockResolvedValueOnce({ requiresSignedCommits: false });
 
-    expect(await refreshRemoteBranchRules(db, first)).toBe(true);
-    expect(await refreshRemoteBranchRules(db, first)).toBe(true);
+    expect(await observeDefaultSigningRule(db, first)).toBe(true);
+    expect(await observeDefaultSigningRule(db, first)).toBe(true);
     expect(await db.select().from(projectBranchRules)).toMatchObject([
       {
         branch: "main",
@@ -1014,13 +1003,13 @@ describe("remote signed-commit readiness", () => {
         readError: GITHUB_APP_ADMINISTRATION_READ_REQUIRED,
       },
     ]);
-    await expect(assertRemoteBranchRules(db, first, "main")).rejects.toThrow(
+    await expect(assertSelectedSigningRule(db, first, "main")).rejects.toThrow(
       'Branch "main" requires signed commits',
     );
     expect(await remoteConnections(db, [first])).toMatchObject([
       { ready: false, branchRules: true },
     ]);
-    expect(await refreshRemoteBranchRules(db, first)).toBe(false);
+    expect(await observeDefaultSigningRule(db, first)).toBe(false);
     expect(await remoteConnections(db, [first])).toMatchObject([
       { ready: true, branchRules: false },
     ]);
@@ -1040,7 +1029,7 @@ describe("remote signed-commit readiness", () => {
       const read = vi.spyOn(RuntimeGitProvider.prototype, "branchRules");
       for (const [branch, requiresSignedCommits] of Object.entries(rules)) {
         read.mockResolvedValueOnce({ requiresSignedCommits });
-        await refreshRemoteBranchRules(db, first, branch);
+        await observeSelectedSigningRule(db, first, branch);
       }
       read.mockReset();
       return read;
@@ -1164,7 +1153,7 @@ describe("remote signed-commit readiness", () => {
         }
         return { requiresSignedCommits: true };
       });
-      await expect(refreshRemoteBranchRules(db, first)).rejects.toThrow(CoverageChangedError);
+      await expect(observeDefaultSigningRule(db, first)).rejects.toThrow(CoverageChangedError);
       expect(await db.select().from(projectBranchRules)).toMatchObject([
         {
           remoteId: first.remoteId,
@@ -1177,39 +1166,39 @@ describe("remote signed-commit readiness", () => {
     },
   );
 
-  it("allows only initially credential-less SSH against the exact attached remote, and still enforces a cached rule", async () => {
+  it("enforces an exact recorded rule when its remote no longer has a credential", async () => {
     const rules = vi
       .spyOn(RuntimeGitProvider.prototype, "branchRules")
       .mockResolvedValueOnce({ requiresSignedCommits: true });
-    await refreshRemoteBranchRules(db, first, "release/cached");
+    await observeSelectedSigningRule(db, first, "release/cached");
     await db
       .update(accountIntegrations)
       .set({ disabledAt: new Date(), disabledReason: "uninstalled" })
       .where(eq(accountIntegrations.id, installation));
-    const ssh = { transport: "ssh" } as const;
 
-    await expect(assertRemoteBranchRules(db, first, "release/cached", ssh)).rejects.toThrow(
-      'Branch "release/cached" requires signed commits',
+    expect(await recheckRecordedSigningRules(db, first, ["release/cached"])).toEqual({
+      outcome: "required",
+      branch: "release/cached",
+    });
+    expect(await recheckRecordedSigningRules(db, second, ["release/cached"])).toEqual({
+      outcome: "clear",
+    });
+    await expect(assertSelectedSigningRule(db, second, "main")).rejects.toThrow(
+      CoverageChangedError,
     );
-    await expect(
-      assertRemoteBranchRules(db, second, "release/cached", ssh),
-    ).resolves.toBeUndefined();
-    await expect(assertRemoteBranchRules(db, second, "main")).rejects.toThrow(CoverageChangedError);
     await seedAccount(db, { id: "foreign", slug: "foreign" });
     await expect(
-      assertRemoteBranchRules(db, { ...second, accountId: "foreign" }, "main", ssh),
+      remoteBranchRuleSelection(db, { ...second, accountId: "foreign" }),
     ).rejects.toThrow(CoverageChangedError);
     await db
       .update(projectGitRemotes)
       .set({ state: "retiring" })
       .where(eq(projectGitRemotes.id, second.remoteId));
-    await expect(assertRemoteBranchRules(db, second, "main", ssh)).rejects.toThrow(
-      CoverageChangedError,
-    );
+    await expect(remoteBranchRuleSelection(db, second)).rejects.toThrow(CoverageChangedError);
     expect(rules).toHaveBeenCalledTimes(1);
   });
 
-  it("rejects ambiguous credentials even for SSH", async () => {
+  it("does not select an ambiguous credential for signing checks", async () => {
     const [existing] = await db
       .select()
       .from(accountIntegrations)
@@ -1218,7 +1207,7 @@ describe("remote signed-commit readiness", () => {
     await db
       .insert(accountIntegrations)
       .values({ ...existing, id: "remote-tie", externalId: "43" });
-    await expect(assertRemoteBranchRules(db, first, "main", { transport: "ssh" })).rejects.toThrow(
+    await expect(assertSelectedSigningRule(db, first, "main")).rejects.toThrow(
       CoverageChangedError,
     );
     expect(
@@ -1226,7 +1215,7 @@ describe("remote signed-commit readiness", () => {
     ).toEqual([]);
   });
 
-  it("does not fall back to SSH's missing-credential path after selecting a winner", async () => {
+  it("rejects a selected signing check if coverage disappears during its read", async () => {
     vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockImplementationOnce(async () => {
       await db
         .update(accountIntegrations)
@@ -1234,7 +1223,7 @@ describe("remote signed-commit readiness", () => {
         .where(eq(accountIntegrations.id, installation));
       return { requiresSignedCommits: null };
     });
-    await expect(assertRemoteBranchRules(db, first, "main", { transport: "ssh" })).rejects.toThrow(
+    await expect(assertSelectedSigningRule(db, first, "main")).rejects.toThrow(
       CoverageChangedError,
     );
   });
@@ -1246,6 +1235,6 @@ describe("remote signed-commit readiness", () => {
       "repository_identity_mismatch",
     );
     vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockRejectedValueOnce(error);
-    await expect(assertRemoteBranchRules(db, first, "main")).rejects.toBe(error);
+    await expect(assertSelectedSigningRule(db, first, "main")).rejects.toBe(error);
   });
 });

@@ -843,25 +843,13 @@ async function processClaimedIntegrationDeliveryInternal(
             await lockRoutingDelivery(tx, delivery);
           },
         });
-        const postCommit = await db.transaction(async (tx) => {
+        await db.transaction(async (tx) => {
           const result = await provider.applyStateFact?.(tx, { inbox, delivery });
           if (!result) throw new RoutingRefusal("unsupported_class");
           const live = await lockRoutingDelivery(tx, delivery);
           await settleRoutingDelivery(tx, live, result.decision, result.reason);
           await tx.delete(integrationInbox).where(eq(integrationInbox.id, inbox.id));
-          return result.postCommit ?? [];
         });
-        if (postCommit.length) {
-          try {
-            await provider.runStateFactPostCommit?.(db, postCommit);
-          } catch {
-            logRoutingDiagnostic({
-              stage: "postcommit",
-              code: "unexpected_failure",
-              reason: "delivery_committed",
-            });
-          }
-        }
         return;
       }
       if (inbox.eventClass === "input_mutation") {
@@ -1423,7 +1411,6 @@ function createRoutingDeliveryJob(
                 root,
                 lane,
                 signal ? AbortSignal.any([signal, deadline]) : deadline,
-                EXHAUSTED_SWEEP_PAGE_SIZE,
                 emptyPage,
               ),
           ),
@@ -1624,26 +1611,17 @@ const exhaustedSweepCursors = {
  * Each pass inspects one bounded page and resumes after it on the next pass, so contended
  * rows cannot hide later settleable ones and a backlog never prolongs the claim callback.
  */
-export async function settleExhaustedRoutingDeliveries(
-  db: AppDb,
-  signal?: AbortSignal,
-  pageSize = EXHAUSTED_SWEEP_PAGE_SIZE,
-): Promise<void> {
-  await settleRoutingLaneExhaustion(db, "scalar", signal, pageSize);
-}
-
 async function settleRoutingLaneExhaustion(
   db: AppDb,
   lane: RoutingDeliveryLane,
   signal?: AbortSignal,
-  pageSize = EXHAUSTED_SWEEP_PAGE_SIZE,
   emptyPage?: { scan: ExhaustionScan | undefined },
 ): Promise<void> {
   signal?.throwIfAborted();
   const cursors = exhaustedSweepCursors[lane];
   const scan = cursors.get(db);
   const after = scan?.after;
-  const page = { after, limit: pageSize };
+  const page = { after, limit: EXHAUSTED_SWEEP_PAGE_SIZE };
   if (
     (emptyPage && scan === emptyPage.scan) ||
     (idleClaimProbe(db) &&
@@ -1674,7 +1652,7 @@ async function settleRoutingLaneExhaustion(
       if (!row?.id || owner !== lane) continue;
       await settleExhaustedRoutingDelivery(db, { row, retryGaveUpAtExact }, lane, { signal });
     }
-    if (!signal?.aborted && candidates.length < pageSize) {
+    if (!signal?.aborted && candidates.length < EXHAUSTED_SWEEP_PAGE_SIZE) {
       if (after) cursors.set(db, {});
       last = undefined;
     }

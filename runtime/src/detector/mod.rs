@@ -239,18 +239,6 @@ impl StateDetector {
         self
     }
 
-    /// Create a detector with a custom terminal size.
-    pub fn with_size(
-        rows: u16,
-        cols: u16,
-        parser: Box<dyn ScreenParser>,
-        idle_threshold: Duration,
-    ) -> Self {
-        let mut d = Self::new(parser, idle_threshold);
-        d.vt = vt100::Parser::new(rows, cols, 0);
-        d
-    }
-
     pub fn state(&self) -> AgentState {
         self.state.clone()
     }
@@ -944,11 +932,6 @@ impl StateDetector {
         self.commit_error_candidate(candidate)
     }
 
-    /// Whether an `Unknown` error line is still waiting to settle.
-    pub fn has_error_candidate(&self) -> bool {
-        self.error_candidate.is_some()
-    }
-
     fn commit_error_candidate(&mut self, candidate: ErrorCandidate) -> Option<AgentState> {
         let on_screen = self
             .prev_content
@@ -1388,11 +1371,6 @@ impl StateDetector {
         self.state = AgentState::Errored(error);
         self.provider_error_at = None;
         self.state.clone()
-    }
-
-    /// Returns current response_id (managed by acknowledge_jsonl_message).
-    pub fn current_response_id(&self) -> u64 {
-        self.current_response_id
     }
 
     /// Maximum number of finalized first-lines retained for re-emission
@@ -2159,7 +2137,7 @@ mod tests {
             errored_states(&torn).is_empty(),
             "torn line published: {torn:?}"
         );
-        assert!(d.has_error_candidate());
+        assert!(d.error_candidate.is_some());
 
         let completed = d.on_bytes_at(
             "ection error. Retrying shortly.\r\n".as_bytes(),
@@ -2168,7 +2146,7 @@ mod tests {
         let errors = errored_states(&completed);
         assert_eq!(errors.len(), 1, "{completed:?}");
         assert_eq!(errors[0].kind, crate::types::AgentErrorKind::Network);
-        assert!(!d.has_error_candidate());
+        assert!(d.error_candidate.is_none());
 
         let later = d.on_tick(t0 + Duration::from_secs(1));
         assert!(errored_states(&later).is_empty(), "{later:?}");
@@ -2221,7 +2199,7 @@ mod tests {
                 ..
             })
         ));
-        assert!(!d.has_error_candidate());
+        assert!(d.error_candidate.is_none());
     }
 
     #[test]
@@ -2935,17 +2913,16 @@ mod tests {
     #[test]
     fn response_id_stable_across_previews() {
         let mut d = claude_detector();
-        assert_eq!(d.current_response_id(), 1);
+        assert_eq!(d.current_response_id, 1);
 
         d.on_bytes("⏺ Hello\r\n".as_bytes());
         settled_previews(&mut d);
-        assert_eq!(d.current_response_id(), 1);
+        assert_eq!(d.current_response_id, 1);
 
         d.on_bytes("world.\r\n".as_bytes());
         settled_previews(&mut d);
         assert_eq!(
-            d.current_response_id(),
-            1,
+            d.current_response_id, 1,
             "ID should not change from terminal"
         );
     }
@@ -2953,15 +2930,15 @@ mod tests {
     #[test]
     fn acknowledge_advances_response_id() {
         let mut d = claude_detector();
-        assert_eq!(d.current_response_id(), 1);
+        assert_eq!(d.current_response_id, 1);
 
         let rid = d.acknowledge_jsonl_message("first message");
         assert_eq!(rid, 1);
-        assert_eq!(d.current_response_id(), 2);
+        assert_eq!(d.current_response_id, 2);
 
         let rid2 = d.acknowledge_jsonl_message("second message");
         assert_eq!(rid2, 2);
-        assert_eq!(d.current_response_id(), 3);
+        assert_eq!(d.current_response_id, 3);
     }
 
     #[test]

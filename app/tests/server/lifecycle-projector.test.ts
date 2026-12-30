@@ -1,10 +1,13 @@
 import { must } from "../helpers/assert";
-import { armLifecycleEffectSets, preallocateEffectIntents } from "@/server/task-state/effects/arm";
+import {
+  armOriginKeyEffectSets,
+  lifecycleEffectOriginKey,
+  preallocateEffectIntents,
+} from "@/server/task-state/effects/arm";
 import {
   agentExecutionPausedSql,
   readTaskExecutionPaused,
   readTaskPauseApplicabilityTaskIds,
-  assertTaskExecutionUnpaused,
 } from "@/server/task-state/pause-policy";
 import {
   runtimeCommittedAgentIdsSql,
@@ -57,17 +60,16 @@ import {
   LifecycleDedupeConflictError,
   LifecycleDuplicateError,
   LifecyclePredecessorConflictError,
-  LifecycleProjectionMismatchError,
-  loadAgentLifecycleDedupeWinner,
   loadTaskLifecycleDedupeWinner,
-  rebuildAgentLifecycleProjection,
-  rebuildTaskLifecycleProjection,
-  verifyAgentLifecycleProjection,
-  verifyTaskLifecycleProjection,
   type TaskLifecycleOwnerSnapshot,
   appendAndProjectAgentStopBatch,
   type AgentStopBatchInput,
 } from "@/server/lifecycle/projector";
+import {
+  rebuildAgentLifecycleProjection,
+  verifyAgentLifecycleProjection,
+  verifyTaskLifecycleProjection,
+} from "../helpers/lifecycle-projection";
 import {
   createTestDatabase,
   destroyTestDatabase,
@@ -322,10 +324,14 @@ describe("transaction-only lifecycle append and projection", () => {
       expect(facts.every((f) => f.publicationIntent?.taskViewsChanged)).toBe(true);
       expect(queries.filter((q) => /insert into "events"/i.test(q.sql)).length).toBe(1);
       expect(queries.filter((q) => q.sql.startsWith('update "agents"')).length).toBe(1);
-      const sets = await armLifecycleEffectSets(
+      const sets = await armOriginKeyEffectSets(
         tx,
         facts.map((fact, index) => ({
-          origin: { taskId: subject.taskId, lifecycleEventId: fact.event.id, originCycle: 0 },
+          origin: {
+            taskId: subject.taskId,
+            originKey: lifecycleEffectOriginKey(fact.event.id),
+            originCycle: 0,
+          },
           intents: preallocateEffectIntents([
             {
               kind: "runtime_stop",
@@ -353,15 +359,16 @@ describe("transaction-only lifecycle append and projection", () => {
         const { owners, inputs } = await prepare(tx);
         for (const input of inputs) input.dedupeKey += ":effect-failure";
         const facts = await appendAndProjectAgentStopBatch(tx, owners, inputs);
-        await armLifecycleEffectSets(
+        await armOriginKeyEffectSets(
           tx,
           facts.map((fact, index) => ({
             origin: {
               taskId: subject.taskId,
-              lifecycleEventId:
+              originKey: lifecycleEffectOriginKey(
                 index === 0
                   ? fact.event.id
                   : (must(beforeFailure[index], "agent").lastLifecycleEventId ?? fact.event.id),
+              ),
               originCycle: 0,
             },
             intents: preallocateEffectIntents([
@@ -581,9 +588,6 @@ describe("transaction-only lifecycle append and projection", () => {
       )
     ).rows;
     expect(row?.paused).toBe(true);
-    expect(() => {
-      assertTaskExecutionUnpaused([{ pausedAt: paused.pausedAt }]);
-    }).toThrow("Task paused by user.");
     await db.transaction((tx) => verifyTaskLifecycleProjection(tx, target.taskId));
     await db.delete(taskAgentResumeOwners).where(eq(taskAgentResumeOwners.id, ownerId));
   });
@@ -1153,28 +1157,6 @@ describe("transaction-only lifecycle append and projection", () => {
     ).toEqual([{ dormantEventId: nextDormant.event.id, returnPhase: scenario.nextPhase }]);
     await expect(
       db.transaction((tx) => verifyTaskLifecycleProjection(tx, subject.taskId)),
-    ).resolves.toBeUndefined();
-  });
-
-  it("detects projection drift and rebuilds from the linked chain", async () => {
-    await db
-      .update(taskStates)
-      .set({ planGate: "awaiting_user" })
-      .where(eq(taskStates.taskId, fixture.taskId));
-    await expect(
-      db.transaction((tx) => verifyTaskLifecycleProjection(tx, fixture.taskId)),
-    ).rejects.toBeInstanceOf(LifecycleProjectionMismatchError);
-    const [drifted] = await db
-      .select({ head: taskStates.lastLifecycleEventId })
-      .from(taskStates)
-      .where(eq(taskStates.taskId, fixture.taskId));
-    if (!drifted?.head) throw new Error("expected lifecycle head");
-    const rebuilt = await db.transaction((tx) =>
-      rebuildTaskLifecycleProjection(tx, fixture.taskId),
-    );
-    expect(rebuilt).toMatchObject({ phase: "plan", planGate: "authoring" });
-    await expect(
-      db.transaction((tx) => verifyTaskLifecycleProjection(tx, fixture.taskId)),
     ).resolves.toBeUndefined();
   });
 
@@ -1800,13 +1782,17 @@ describe("transaction-only lifecycle append and projection", () => {
       }),
     );
 
-    const winner = await loadAgentLifecycleDedupeWinner(db, baselineInput);
-    expect(winner.id).toBe(baseline.event.id);
-    await expect(
-      loadAgentLifecycleDedupeWinner(db, { ...baselineInput, source: "runtime" }),
-    ).rejects.toBeInstanceOf(LifecycleDedupeConflictError);
+    for (const source of ["system", "runtime"] as const) {
+      await expect(
+        db.transaction((tx) => appendAndProjectAgentLifecycle(tx, { ...baselineInput, source })),
+      ).rejects.toMatchObject({
+        name: "LifecycleDuplicateError",
+        taskId: subject.taskId,
+        dedupeKey: baselineInput.dedupeKey,
+      });
+    }
     const lifecycleRows = await db
-      .select({ id: events.id })
+      .select({ id: events.id, dedupeKey: events.dedupeKey, source: events.source })
       .from(events)
       .where(eq(events.lifecycleAgentId, agentId));
     const [agent] = await db
@@ -1814,6 +1800,11 @@ describe("transaction-only lifecycle append and projection", () => {
       .from(agents)
       .where(and(eq(agents.taskId, subject.taskId), eq(agents.id, agentId)));
     expect(lifecycleRows).toHaveLength(2);
+    expect(lifecycleRows.find((row) => row.dedupeKey === baselineInput.dedupeKey)).toEqual({
+      id: baseline.event.id,
+      dedupeKey: baselineInput.dedupeKey,
+      source: baselineInput.source,
+    });
     expect(agent?.head).toBe(exactSuccessor.event.id);
     expect(effects).toBe(0);
     await expect(
@@ -1985,15 +1976,6 @@ describe("transaction-only lifecycle append and projection", () => {
     await expect(
       db.transaction((tx) => verifyAgentLifecycleProjection(tx, fixture.taskId, agentId)),
     ).resolves.toBeUndefined();
-
-    await db.update(agents).set({ state: "idle" }).where(eq(agents.id, agentId));
-    await expect(
-      db.transaction((tx) => verifyAgentLifecycleProjection(tx, fixture.taskId, agentId)),
-    ).rejects.toBeInstanceOf(LifecycleProjectionMismatchError);
-    const rebuilt = await db.transaction((tx) =>
-      rebuildAgentLifecycleProjection(tx, fixture.taskId, agentId),
-    );
-    expect(rebuilt.state).toBe("dreaming");
   });
 
   it("replays control-plane breaker state through exit and user reset", async () => {

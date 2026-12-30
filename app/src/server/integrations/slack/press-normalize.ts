@@ -79,10 +79,6 @@ export function parseSlackCapabilityValue(raw: string): IntegrationCapabilityTar
 export function slackCapabilityActionId(kind: string): string {
   return `unc_capability:${kind}`;
 }
-export function slackCapabilityMetadata(token: string): string {
-  return JSON.stringify({ capability: token });
-}
-
 export interface SlackPressContext {
   triggerId: string | null;
   responseUrl: string | null;

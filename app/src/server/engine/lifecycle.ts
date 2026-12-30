@@ -1742,8 +1742,6 @@ export async function buildCoordinatorInitialPrompt(
   );
 }
 
-export { buildTaskAssignment } from "@/server/engine/messages";
-
 export async function buildInitialPrompt(
   db: AppDb,
   opts: {
@@ -1860,13 +1858,6 @@ export interface ExecuteSpawnWorkerOptions {
   spawnAttempt?: RuntimeSpawnAttempt;
   /** Stable command identity for a caller-owned acknowledged spawn. */
   runtimeCommandId?: WireCommandId;
-  /**
-   * The browser command whose delivery started this spawn. A resend of that
-   * command after the spawn failed is refused rather than spawning again.
-   */
-  userCommandId?: string;
-  /** Exact launch already prepared and fenced by a bespoke caller. */
-  preparedLaunch?: PreparedAgentLaunch;
   /** Captures the exact incarnation for proven no-send parking. */
   onPreparedLaunch?: (launch: PreparedAgentLaunch) => void;
   /** Runtime-effect lease marker, committed at the transport send boundary. */
@@ -2135,7 +2126,7 @@ export async function executeSpawnWorker(
     if (attempt && attempt.taskId !== host.taskId)
       throw new SessionSupersededError("Spawn task changed");
   };
-  if (!attempt || opts.preparedLaunch) {
+  if (!attempt) {
     const [host] = await opts.db
       .select({ taskId: tasks.id, kind: tasks.kind, workflowId: tasks.workflowId })
       .from(tasks)
@@ -2153,34 +2144,24 @@ export async function executeSpawnWorker(
   ) {
     throw new Error("runtime_spawn effect owner does not match the requested launch");
   }
-  if (
-    opts.preparedLaunch &&
-    (opts.preparedLaunch.initialPrompt !== opts.initialPrompt ||
-      opts.preparedLaunch.sessionId !== opts.sessionId ||
-      opts.preparedLaunch.spawnIncarnationId !== opts.spawnIncarnationId)
-  ) {
-    throw new Error("prepared spawn launch does not match the requested command");
-  }
   // Capture the exact relay/local session before preparing or sending the command.
   const authority = opts.authority ?? authorityForRuntime(opts.coordinatorRuntimeId) ?? undefined;
-  const launch =
-    opts.preparedLaunch ??
-    (await prepareAgentLaunch(opts.db, {
-      checkHost,
-      agentId: opts.workerAgentId,
-      executionGeneration: opts.executionGeneration,
-      agentConfig: {
-        type: opts.adapterType,
-        model: opts.model,
-        ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
-      },
-      renderPrompt: () => Promise.resolve(opts.initialPrompt),
-      preparedPrompt: opts.initialPrompt,
-      authority,
-      spawnIncarnationId: opts.spawnAttempt?.spawnIncarnationId ?? opts.spawnIncarnationId,
-      expectedRuntimeId: opts.spawnAttempt?.runtimeId,
-      expectedSpawnIncarnationId: opts.spawnAttempt?.spawnIncarnationId,
-    }));
+  const launch = await prepareAgentLaunch(opts.db, {
+    checkHost,
+    agentId: opts.workerAgentId,
+    executionGeneration: opts.executionGeneration,
+    agentConfig: {
+      type: opts.adapterType,
+      model: opts.model,
+      ...(opts.effort !== undefined ? { effort: opts.effort } : {}),
+    },
+    renderPrompt: () => Promise.resolve(opts.initialPrompt),
+    preparedPrompt: opts.initialPrompt,
+    authority,
+    spawnIncarnationId: opts.spawnAttempt?.spawnIncarnationId ?? opts.spawnIncarnationId,
+    expectedRuntimeId: opts.spawnAttempt?.runtimeId,
+    expectedSpawnIncarnationId: opts.spawnAttempt?.spawnIncarnationId,
+  });
   opts.onPreparedLaunch?.(launch);
   const coverageFences = spawnCoverageFences(opts.gitConfig, opts.linkedRepos);
   const gitRepoOwner = opts.gitConfig ? spawnRepoOwner(opts.gitConfig) : undefined;
@@ -4335,7 +4316,7 @@ export async function initiateCoordinatorDreaming(
   // this function. In that window two things can invalidate the dream:
   //   - a benign PTY repaint flips the coordinator idle→working (it is mid-turn,
   //     not settled), or
-  //   - the user answers an open question, which `resumeTaskFromReview` flips
+  //   - the user answers an open question, which the review-exit command flips
   //     review→running and delivers the answer to the (still-`idle`-in-DB)
   //     coordinator.
   // Either way the coordinator is no longer settled-at-review and the dream
@@ -4876,36 +4857,21 @@ export function autoResumeCandidatesQuery(
 
 export async function resumeInterruptedAgents(
   db: AppDb,
-  runtime: string | ResumeInterruptedAgentsInput,
-  options?: {
-    excludeAgentIds?: ReadonlySet<number>;
-    authority?: SessionAuthority;
-  },
+  runtime: ResumeInterruptedAgentsInput,
 ): Promise<void> {
-  const runtimeId = typeof runtime === "string" ? runtime : runtime.runtimeId;
-  const excludeAgentIds =
-    typeof runtime === "string" ? options?.excludeAgentIds : runtime.excludeAgentIds;
-  const authority = typeof runtime === "string" ? options?.authority : runtime.authority;
-  const snapshotAgents = typeof runtime === "string" ? undefined : runtime.snapshotAgents;
-
-  let read;
-  try {
-    read = await db.transaction(async (tx) => {
-      if (authority) await authority.assertHeld(tx);
-      const now = await taskStateDbNow(tx);
-      const rows = await autoResumeCandidatesQuery(tx, {
-        runtimeId,
-        now,
-        limit: AUTO_RESUME_CANDIDATE_PAGE_SIZE,
-        excludeAgentIds,
-        excludedTaskIds: typeof runtime === "string" ? undefined : runtime.excludedTaskIds,
-      });
-      return { now, rows };
+  const { runtimeId, excludeAgentIds, authority, snapshotAgents, excludedTaskIds } = runtime;
+  const read = await db.transaction(async (tx) => {
+    if (authority) await authority.assertHeld(tx);
+    const now = await taskStateDbNow(tx);
+    const rows = await autoResumeCandidatesQuery(tx, {
+      runtimeId,
+      now,
+      limit: AUTO_RESUME_CANDIDATE_PAGE_SIZE,
+      excludeAgentIds,
+      excludedTaskIds,
     });
-  } catch (error) {
-    if (error instanceof SessionSupersededError && typeof runtime === "string") return;
-    throw error;
-  }
+    return { now, rows };
+  });
 
   for (const candidate of read.rows) {
     const c = candidate.agent;
@@ -5194,8 +5160,6 @@ export async function respawnAgent(
     firstStartExpectedParentSha?: string;
     /** Canonical first-start list, shared with its immutable prompt snapshot. */
     firstStartLinkedRepos?: readonly LinkedRepoWorkspace[];
-    /** Snapshot owned by an outer user-action admission check. */
-    expectedExecutionGeneration?: number;
     /**
      * States the row must still be in when the live transition takes the agent
      * lock. A durable recovery owner passes the dead states so a manual Start
@@ -5262,12 +5226,6 @@ export async function respawnAgent(
   if (!snapshot) throw new McpToolError("agent not found");
   let agent = snapshot.agent;
   if (!snapshot.unpaused) throw new TaskExecutionPausedBeforeDispatchError();
-  if (
-    opts?.expectedExecutionGeneration !== undefined &&
-    agent.executionGeneration !== opts.expectedExecutionGeneration
-  ) {
-    return "stale";
-  }
   // Cheap pre-check. The binding one runs under the agent row lock inside
   // `transitionAgentToLive`.
   if (opts?.expectedStates !== undefined && !opts.expectedStates.includes(agent.state)) {

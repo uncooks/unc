@@ -51,26 +51,6 @@ export function useCommandMutation<Kind extends BrowserCommandKind>(
           setPersisting(false);
         }
       },
-      mutate(input: Inputs[Kind], options?: { draftFields?: readonly string[] }) {
-        setPersisting(true);
-        void submit({
-          kind,
-          projectId,
-          taskId,
-          ownerRef,
-          surface,
-          label,
-          input,
-          draft,
-          draftFields: options?.draftFields,
-        })
-          .then((result) => {
-            if (result.ok) onPersisted?.();
-          })
-          .finally(() => {
-            setPersisting(false);
-          });
-      },
     }),
     [
       submit,

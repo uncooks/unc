@@ -18,8 +18,8 @@ import {
   validationRounds,
   validations,
 } from "@/server/db/schema";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
-import { settleRoundIfTerminal } from "@/server/engine/validation-rounds";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
+import { openRound, settleRoundIfTerminal } from "@/server/engine/validation-rounds";
 import { planPassesForTarget, requestValidation } from "@/server/engine/validation";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
@@ -277,17 +277,18 @@ describe("validation effort watermark", () => {
         .set({ validationEffort: "light" })
         .where(eq(tasks.id, scaffold.taskId));
       const result = await seedSubmittedResultV2(database.db, scaffold.taskId);
-      const requested = await requestValidation(database.db, {
-        taskId: scaffold.taskId,
-        kind: "result",
-        automatic: true,
-        resultAttempt: {
-          projectId: scaffold.projectId,
+      const round = await openRound(database.db, {
+        target: {
+          kind: "result",
+          taskId: scaffold.taskId,
           resultId: result.resultId,
           attemptId: result.attemptId,
-          commitSha: null,
         },
+        requester: { kind: "system", validatorOwnerTaskId: scaffold.taskId },
+        passes: [{ assignment: "Automatically validate the Result." }],
       });
+      const requested = round.validations[0];
+      if (!requested) throw new Error("Automatic Result pass missing");
       expect(
         (await resolveTaskState(database.db, scaffold.taskId))?.activeResultValidationRoundId,
       ).not.toBeNull();

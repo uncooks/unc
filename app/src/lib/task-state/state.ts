@@ -1,25 +1,4 @@
-/**
- * The composite task-state snapshot.
- *
- * Read this revisioned object to render or gate on current task state.
- * Do not infer the state from the latest plan, todo, event, or artifact.
- *
- * Two variants exist and they are NOT interchangeable:
- *
- * - `taskStateSchema` — the in-process / superjson shape. `phaseChangedAt` and
- *   `finishedAt` are real `Date`s. Use this inside the control plane, in
- *   superjson-serialized tRPC/TaskViews payloads, and anywhere a `Date`
- *   survives the transport.
- * - `taskStateJsonSchema` — the plain-JSON transport shape. The same fields with
- *   ISO-8601 strings for those two timestamps. Use this for REST bodies, MCP
- *   tool results, WebSocket frames and jsonb columns.
- *
- * Pick the variant explicitly per external surface. No surface may nest
- * the `Date`-bearing schema inside a plain-JSON frame: `JSON.stringify` would
- * silently produce the JSON shape while the declared contract claimed the
- * `Date` shape, and the receiving `taskStateSchema.parse` would fail at
- * runtime instead of at review time.
- */
+/** The composite task-state snapshot, with in-process Date values. */
 
 import { z } from "zod";
 import {
@@ -63,10 +42,7 @@ export const taskStateDeliverableReviewOwnerSchema = z.discriminatedUnion("kind"
 ]);
 export type TaskStateDeliverableReviewOwner = z.infer<typeof taskStateDeliverableReviewOwnerSchema>;
 
-/**
- * Fields shared by both variants. Split out so the `Date`-bearing and
- * ISO-string variants provably differ in exactly the two timestamp fields.
- */
+/** Fields shared by task-state projections. */
 const taskStateCommonShape = {
   /**
    * Task-local monotonic counter. Every committed transition increments it by
@@ -211,7 +187,7 @@ export function outcomeMustAgreeWithClosure(
 }
 
 // ---------------------------------------------------------------------------
-// The two transport variants
+// In-process state
 // ---------------------------------------------------------------------------
 
 /**
@@ -256,44 +232,6 @@ export const taskStateSchema = taskStateBaseSchema
   .superRefine(storedTaskStateMustBeValid)
   .superRefine(taskStateEntityMustBeValid);
 export type TaskState = z.infer<typeof taskStateSchema>;
-
-/** The UNREFINED plain-JSON object. Derivation base — see {@link taskStateBaseSchema}. */
-export const taskStateJsonBaseSchema = z
-  .object({
-    ...taskStateCommonShape,
-    phaseChangedAt: z.iso.datetime(),
-    finishedAt: z.iso.datetime().nullable(),
-    pausedAt: z.iso.datetime().nullable(),
-    pausedBy: z.string().min(1).nullable(),
-  })
-  .strict();
-
-/** Plain-JSON transport shape: ISO-8601 strings for the two timestamps. */
-export const taskStateJsonSchema = taskStateJsonBaseSchema
-  .superRefine(outcomeMustAgreeWithClosure)
-  .superRefine(storedTaskStateMustBeValid)
-  .superRefine(taskStateEntityMustBeValid);
-export type TaskStateJson = z.infer<typeof taskStateJsonSchema>;
-
-/** `TaskState` → plain-JSON shape. Total and lossless. */
-export function toTaskStateJson(state: TaskState): TaskStateJson {
-  return {
-    ...state,
-    phaseChangedAt: state.phaseChangedAt.toISOString(),
-    pausedAt: state.pausedAt?.toISOString() ?? null,
-    finishedAt: state.finishedAt === null ? null : state.finishedAt.toISOString(),
-  };
-}
-
-/** Plain-JSON shape → `TaskState`. Inverse of `toTaskStateJson`. */
-export function fromTaskStateJson(json: TaskStateJson): TaskState {
-  return {
-    ...json,
-    phaseChangedAt: new Date(json.phaseChangedAt),
-    pausedAt: json.pausedAt === null ? null : new Date(json.pausedAt),
-    finishedAt: json.finishedAt === null ? null : new Date(json.finishedAt),
-  };
-}
 
 // ---------------------------------------------------------------------------
 // Task configuration context

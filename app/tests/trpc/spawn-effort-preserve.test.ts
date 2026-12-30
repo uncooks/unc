@@ -1,3 +1,4 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import { mockFixtureGitProbe } from "../helpers/verified-git-execution";
 import { setProjectManagerRole, seedManagerWorkflow } from "@/server/engine/manager-workflow";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
@@ -36,10 +37,7 @@ import {
   userProjectRuntimePrefs,
 } from "@/server/db/schema";
 import { tokensRouter } from "@/server/trpc/routers/tokens";
-import {
-  ensureManagerTask,
-  insertClientMcpManagerAgent,
-} from "@/server/engine/manager-provisioning";
+import { ensureManagerTask, issueClientMcpPat } from "@/server/engine/manager-provisioning";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
@@ -548,7 +546,7 @@ describe("PAT hosts", () => {
     try {
       const f = await scaffoldTask(db, { freezeGitExecution: true, withWorker: false });
       const host = await ensureManagerTask(db, { userId: f.userId, projectId: f.projectId });
-      const legacy = await insertClientMcpManagerAgent(db, {
+      const legacy = await seedClientMcpAgent(db, {
         taskId: host.id,
         roleId: f.coordinatorRoleId,
         agentConfig: { type: "claude", model: "none" },
@@ -557,12 +555,29 @@ describe("PAT hosts", () => {
         .update(agents)
         .set({ wireName: "manager_2", instanceIndex: 2 })
         .where(eq(agents.id, legacy.id));
-      const next = await insertClientMcpManagerAgent(db, {
+      const tokenId = crypto.randomUUID();
+      const issued = await issueClientMcpPat(db, {
         taskId: host.id,
         roleId: f.coordinatorRoleId,
-        agentConfig: { type: "claude", model: "none" },
+        membershipId: f.membershipId,
+        token: {
+          id: tokenId,
+          userId: f.userId,
+          accountId: f.accountId,
+          projectId: f.projectId,
+          label: "next",
+          tokenPrefix: "test",
+          tokenLastFour: "next",
+          tokenHash: crypto.randomUUID(),
+        },
       });
-      expect(next.wireName).toBe("pat_3");
+      expect(issued).not.toBeNull();
+      const [next] = await db
+        .select({ wireName: agents.wireName })
+        .from(userApiTokens)
+        .innerJoin(agents, eq(agents.id, userApiTokens.agentId))
+        .where(eq(userApiTokens.id, tokenId));
+      expect(next?.wireName).toBe("pat_3");
       expect((await db.select().from(agents).where(eq(agents.id, legacy.id)))[0]?.wireName).toBe(
         "manager_2",
       );

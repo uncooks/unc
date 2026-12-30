@@ -332,14 +332,24 @@ async fn container_owned_agent_trees_are_reclaimed_through_the_owned_daemon() {
         std::io::ErrorKind::PermissionDenied,
         "{denied}"
     );
-    let scan = reclaim::repair_and_scan(&pinned, Path::new("agent")).unwrap();
+    let relative = Path::new("agent");
+    let identity = pinned.directory_identity(relative).unwrap().unwrap();
+    let scan = reclaim::repair_and_scan_if_identity(&pinned, relative, Some(identity)).unwrap();
     assert_eq!(scan.foreign.as_ref().map(|f| f.uid), Some(999), "{scan:?}");
 
-    reclaim::reclaim(&ctx, &reclaimer, &pinned, Path::new("agent"), "live")
-        .await
-        .unwrap();
+    reclaim::reclaim_if_identity(
+        &ctx,
+        &reclaimer,
+        &pinned,
+        relative,
+        "live",
+        identity,
+        reclaim::ReclaimScope::All,
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        reclaim::repair_and_scan(&pinned, Path::new("agent")).unwrap(),
+        reclaim::repair_and_scan_if_identity(&pinned, relative, Some(identity)).unwrap(),
         reclaim::Scan::default()
     );
     pinned.remove_dir_all(Path::new("agent")).unwrap();

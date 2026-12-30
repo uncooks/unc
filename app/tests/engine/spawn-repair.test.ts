@@ -108,7 +108,6 @@ import { deliverOrQueueToAgent } from "@/server/engine/delivery";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { reconcileRuntimeEffectOwner } from "@/server/task-state/effects/routing";
 import {
-  agentSpawnRepairTarget,
   armAgentSpawnRepairInTransaction,
   dispatchQueuedInputOwnerRoute,
   ensureQueuedInputOwner,
@@ -116,6 +115,7 @@ import {
   recoverAgentSpawn,
   settleRequestSpawnChildFailure,
 } from "@/server/engine/spawn-repair";
+import { agentSpawnRepairTarget } from "@/server/task-state/effects/agent-spawn-identity";
 import * as lifecycle from "@/server/engine/lifecycle";
 import { respawnAgent, tryAutoRespawn } from "@/server/engine/lifecycle";
 import { DEAD_SPAWN_STATES } from "@/server/db/lifecycle";
@@ -1871,7 +1871,6 @@ describe("delivery-owned agent spawn claim", () => {
 
       const spawn = await respawnAgent(db, workerId, {
         manual: true,
-        expectedExecutionGeneration: observed?.executionGeneration ?? 0,
         expectedStates: DEAD_SPAWN_STATES,
       });
       expect(spawn).toBe("stale");

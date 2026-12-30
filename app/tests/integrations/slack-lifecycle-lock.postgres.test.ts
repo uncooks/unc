@@ -37,13 +37,11 @@ import { scaffoldTask } from "../helpers/fixtures";
 import { seedSlackIntegration, seedSlackBinding, seedSlackProjectAccess } from "../helpers/slack";
 import { deadlockCount, installTriggerGate } from "../helpers/postgres-lock-probes";
 import { insertTaskWithBaselineState } from "../helpers/postgres-task-state";
-import { lockSlackLifecycleFence } from "@/server/integrations/slack/lifecycle-lock";
 import {
   assertSessionConnectionFree,
   barrier,
   createPostgresTestEnv,
   describePostgres,
-  settleState,
   type PostgresTestEnv,
   type PostgresSession,
 } from "../helpers/postgres";
@@ -55,96 +53,6 @@ import {
  *
  * Runs only in the dedicated lane: `pnpm test:postgres-concurrency`.
  */
-const DDL = `
-  CREATE TABLE project_integrations (
-    id text PRIMARY KEY,
-    binding_revision integer NOT NULL,
-    disabled_reason text,
-    disabled_at timestamptz
-  );
-  CREATE TABLE mutation_order (
-    position bigint GENERATED ALWAYS AS IDENTITY,
-    actor text NOT NULL
-  );
-  INSERT INTO project_integrations (id, binding_revision, disabled_reason, disabled_at)
-  VALUES ('integration-1', 7, 'revoked', now());
-`;
-
-describePostgres("Slack lifecycle row lock (PostgreSQL)", () => {
-  it("holds rotation behind the fenced mutation transaction", async () => {
-    const env: PostgresTestEnv = await createPostgresTestEnv({
-      label: "slack_lifecycle",
-      schema: { kind: "ddl", sql: DDL },
-    });
-    try {
-      const teardown = await env.session("teardown");
-      const rotator = await env.session("rotator");
-
-      const mayCommit = barrier();
-      const lockHeld = barrier();
-
-      const fencedMutation = teardown.db.transaction(async (tx) => {
-        expect(
-          await lockSlackLifecycleFence(tx, {
-            integrationId: "integration-1",
-            bindingRevision: 7,
-            disabledReason: "revoked",
-          }),
-        ).toBe(true);
-        await tx.execute(sql`INSERT INTO mutation_order (actor) VALUES ('teardown')`);
-        lockHeld.release();
-        await mayCommit.wait;
-      });
-      await lockHeld.wait;
-
-      const rotation = rotator.db
-        .update(projectIntegrations)
-        .set({ bindingRevision: 8, disabledAt: null, disabledReason: null })
-        .where(eq(projectIntegrations.id, "integration-1"))
-        .then(async () => {
-          await rotator.query("INSERT INTO mutation_order (actor) VALUES ('rotation')");
-        });
-
-      // The positive proof, straight from the server: PostgreSQL reports the
-      // rotator's backend as waiting on a lock held by the teardown backend.
-      // Asserting this with a sleep (as this spec used to) only shows the
-      // statement was slow, not that it was blocked.
-      const blockers = await env.waitUntilBlocked(rotator);
-      expect(blockers).toContain(teardown.pid);
-      expect(await settleState(rotation)).toBe("pending");
-
-      // Nothing the rotator wants to write is visible from an independent
-      // connection yet, and the teardown's own uncommitted row is not either.
-      expect(await env.readCommitted("SELECT actor FROM mutation_order")).toEqual([]);
-
-      mayCommit.release();
-      await Promise.all([fencedMutation, rotation]);
-      await env.assertNotBlocked(rotator);
-
-      // Read the outcome through a connection that participated in neither
-      // transaction, so a single session cannot fake the ordering.
-      const order = await env.readCommitted<{ actor: string }>(
-        "SELECT actor FROM mutation_order ORDER BY position",
-      );
-      expect(order.map((row) => row.actor)).toEqual(["teardown", "rotation"]);
-
-      // The fence is revision-scoped: after the rotation committed revision 8,
-      // the revision-7 fence must no longer match.
-      await teardown.db.transaction(async (tx) => {
-        expect(
-          await lockSlackLifecycleFence(tx, {
-            integrationId: "integration-1",
-            bindingRevision: 7,
-            disabledReason: "revoked",
-          }),
-        ).toBe(false);
-      });
-    } finally {
-      await env.destroy();
-    }
-  });
-});
-
 describePostgres("Slack task-channel rebind and send admission (PostgreSQL)", () => {
   let env: PostgresTestEnv;
   let seed: PostgresSession;

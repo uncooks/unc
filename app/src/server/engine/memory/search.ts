@@ -13,6 +13,7 @@ import {
 import { embedOne } from "@/server/engine/memory/embedding/embed";
 import {
   DEFAULT_TIE_BREAK_EPSILON,
+  DEFAULT_SEARCH_MODE,
   DEFAULT_RRF_WEIGHTS,
   DEFAULT_RRF_K,
   RRF_POOL_DEPTH,
@@ -79,21 +80,7 @@ export interface MemorySearchInput {
   kindId?: string;
   /** Raw user query — passed through `toOrQuery` to relax space-as-AND. */
   query?: string;
-  /**
-   * When true AND a query is present, rank by dense embedding similarity
-   * (`max(description cosine, best content-chunk cosine)`) instead of the
-   * lexical tsquery ranking. Same filters apply in both modes. Read from the
-   * project-level `memoryEmbeddingSearch` switch by the callers.
-   */
-  embeddingSearch?: boolean;
-  /**
-   * Whether the search also considers content chunks (vs the description alone).
-   * Orthogonal to {@link embeddingSearch} — every method×scope combination is
-   * valid. When omitted it defaults to the legacy coupling (`embeddingSearch`):
-   * embedding mode searched chunks, lexical mode did not, so all pre-existing
-   * callers stay byte-identical. Only the chat-transcript search drawer passes
-   * an explicit override to preview the other two combinations.
-   */
+  /** Include content chunks as well as descriptions. Defaults to false. */
   searchChunks?: boolean;
   /**
    * Description tie-break ε for embedding mode: a head-start added to the
@@ -112,12 +99,7 @@ export interface MemorySearchInput {
    * lexical mode.
    */
   floor?: number | null;
-  /**
-   * Explicit search mode. When set, takes precedence over `embeddingSearch`.
-   * When neither `mode` nor `embeddingSearch` is set, defaults to "rrf" (weighted
-   * Reciprocal Rank Fusion over title-lexical + chunk-lexical + embedding legs).
-   * "embedding" / "lexical" give the pre-RRF single-leg behaviour for backward compat.
-   */
+  /** Search ranking method. Defaults to weighted Reciprocal Rank Fusion. */
   mode?: "rrf" | "embedding" | "lexical";
   /**
    * Per-leg RRF weights `{ title, chunkLexical, embedding }`. Only used
@@ -381,21 +363,8 @@ export async function searchMemoriesForRole(
 
   const query = input.query?.trim() ? input.query : undefined;
 
-  // Effective mode: explicit `mode` wins; otherwise back-compat mapping from the
-  // legacy `embeddingSearch` boolean; when neither is set default to "rrf".
-  const mode =
-    input.mode ??
-    (input.embeddingSearch !== undefined
-      ? input.embeddingSearch
-        ? "embedding"
-        : "lexical"
-      : "rrf");
-
-  // Scope axis (description-only vs description+chunks) is orthogonal to the
-  // method axis (embedding vs lexical). When the caller leaves it unset, fall
-  // back to the legacy coupling so existing callers are byte-identical:
-  // embedding searched chunks, lexical did not.
-  const searchChunks = input.searchChunks ?? input.embeddingSearch ?? false;
+  const mode = input.mode ?? DEFAULT_SEARCH_MODE;
+  const searchChunks = input.searchChunks ?? false;
 
   // ── RRF: weighted Reciprocal Rank Fusion ─────────────────────────
   // Ranking lives in `rankMemoriesByRrf` (shared with the human-facing

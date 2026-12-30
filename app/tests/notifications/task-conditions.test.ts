@@ -5,7 +5,7 @@ import { agents, projects, tasks, taskStates, userNotifications } from "@/server
 import { ackNotificationById, subjectHolds } from "@/server/notifications/notifications";
 import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
 import { resolveTaskState } from "@/server/task-state/resolve";
-import { requestResultChanges } from "@/server/engine/results/review";
+import { requestResultChangesAs } from "@/server/engine/results/review";
 import { seedSubmittedResult } from "../helpers/result-fixtures";
 import { childFailedSubjectRef } from "@/lib/notifications";
 import { repairTaskNotificationCandidate } from "@/server/notifications/task-condition-reconciliation";
@@ -14,7 +14,7 @@ import {
   type TaskEntityMutationFrame,
 } from "@/server/task-state/entity-mutation";
 import { claimDueRows } from "@/server/scheduler/due-work";
-import { notificationConditionColumns } from "@/server/scheduler/due-work-jobs";
+import { notificationConditionColumns } from "@/server/scheduler/due-work-columns";
 
 async function claimCandidates(db: TestDb) {
   return (
@@ -518,15 +518,13 @@ describe("Result review notification across a park", () => {
     await parkTask(f);
     const parked = await resolveTaskState(db, f.taskId);
     if (!parked) throw new Error("parked review state missing");
-    await requestResultChanges(db, {
+    await requestResultChangesAs(db, {
       taskId: f.taskId,
       resultId: f.resultId,
       attemptId: f.attemptId,
-      actorUserId: f.userId,
+      actor: { kind: "user", id: f.userId },
       feedback: "Please revise",
       commandId: `changes-while-parked:${f.taskId}`,
-      expectedRevision: parked.revision,
-      expectedCycle: parked.cycle,
     });
     expect(await resolveTaskState(db, f.taskId)).toMatchObject({ phase: "execute" });
     expect((await notificationRow(db, card.id)).state).toBe("resolved");

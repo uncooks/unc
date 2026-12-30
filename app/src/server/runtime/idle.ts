@@ -245,5 +245,3 @@ export const hasRuntimeDueWork = (db: AppDbOrTx, id: string, now?: Date) =>
 
 export const isRuntimeQuiet = async (db: AppDbOrTx, id: string, now = new Date()) =>
   !(await runtimeNeeded(db, id, now, true));
-
-export const repositoryIdle = { hasRuntimeDueWork, isRuntimeQuiet, markRuntimeIdleIfQuiet };

@@ -721,11 +721,10 @@ describePostgres("member merge publish races", () => {
       if (!mergeCommitSha) throw new Error("Missing repair merge SHA");
       await seed.db.transaction(async (tx) => {
         await lockDocumentApplicationTask(tx, task.id);
-        await recordResultDocumentRepairOpened(tx, {
+        const repair = await recordResultDocumentRepairOpened(tx, {
           taskId: task.id,
           resultId: f.attempt.resultId,
           attemptId: f.attempt.attemptId,
-          applicationEffectId: effect.id,
           proposalRef: "document proposal",
           reason: "Document base changed",
           repairKind: "post_merge",
@@ -733,6 +732,7 @@ describePostgres("member merge publish races", () => {
           confirmedProposalIds: [],
           unresolvedProposalIds: [proposal.id],
         });
+        expect(repair.payload.applicationEffectId).toBe(effect.id);
         expect(
           await releaseUnstartedResultDocumentApplication(
             tx,

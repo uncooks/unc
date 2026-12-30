@@ -281,23 +281,6 @@ export function refreshChildLists(queryClient: QueryClient): Promise<void> {
   ).then(() => undefined);
 }
 
-export function invalidateTaskEntitySliceQueries(
-  utils: TaskEntitySliceQueryInvalidators,
-  { projectId, taskId }: TaskEntityFrameScope,
-  slice: TaskEntityLazySlice,
-  targets = new Set<string>(),
-  options?: InvalidateOptions,
-): Promise<void> {
-  const input = { projectId, taskId };
-  return Promise.all(
-    TASK_ENTITY_SLICE_QUERY_PATHS[slice].map((path) => {
-      if (targets.has(path)) return Promise.resolve();
-      targets.add(path);
-      return invalidateSliceQuery(utils, path, input, options);
-    }),
-  ).then(() => undefined);
-}
-
 interface AgentSliceCache<Slice> {
   getData(input: TaskEntityFrameScope): Slice | undefined;
   setData(input: TaskEntityFrameScope, data: Slice): void;

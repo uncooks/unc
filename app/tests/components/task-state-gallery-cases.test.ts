@@ -2,10 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   GALLERY_LONG_PR_ARTIFACT_ID,
   TASK_STATE_GALLERY_CASES,
-  TASK_STATE_GALLERY_CASE_IDS,
   type TaskStateGalleryCase,
 } from "@/components/task-state/fixtures/gallery-cases";
-import { checkTaskStateInvariants } from "@/lib/task-state/invariants";
 import { taskStateSchema } from "@/lib/task-state/state";
 import { activityOrder, attentionOrder, modeOrder } from "@/lib/task-state/sets";
 import { taskStateMark } from "@/lib/task-state/presentation";
@@ -39,7 +37,6 @@ function caseById(id: string): TaskStateGalleryCase {
 
 describe("task-state gallery catalog", () => {
   it("keeps the required render order and unique identities", () => {
-    expect(TASK_STATE_GALLERY_CASE_IDS).toEqual(REQUIRED_CASE_IDS);
     expect(TASK_STATE_GALLERY_CASES.map((galleryCase) => galleryCase.id)).toEqual(
       REQUIRED_CASE_IDS,
     );
@@ -49,7 +46,6 @@ describe("task-state gallery catalog", () => {
   });
 
   it.each(TASK_STATE_GALLERY_CASES)("$id is a valid entity", (galleryCase) => {
-    expect(checkTaskStateInvariants(galleryCase.state)).toEqual([]);
     expect(taskStateSchema.safeParse(galleryCase.state).success).toBe(true);
   });
 
@@ -78,10 +74,11 @@ describe("task-state gallery catalog", () => {
 
   it("rejects entity-local contradictions", () => {
     const closed = caseById("closed_success").state;
+    const result = taskStateSchema.safeParse({ ...closed, activity: ["working"] });
     expect(
-      checkTaskStateInvariants({ ...closed, activity: ["working"] }).map(
-        (violation) => violation.code,
+      result.error?.issues.some((issue) =>
+        issue.message.startsWith("closed_forbids_live_activity:"),
       ),
-    ).toContain("closed_forbids_live_activity");
+    ).toBe(true);
   });
 });

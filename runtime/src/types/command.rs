@@ -1253,8 +1253,9 @@ pub struct LinkedRepo {
     pub dir_name: String,
     pub repo_url: String,
     pub verified_owner: super::VerifiedRepoOwner,
-    /// Used for clone/fetch only. `ensure_bare_clone` keeps the persisted
-    /// remote URL credential-free, so the agent's shell cannot push with it.
+    /// Used for clone/fetch only. The persisted remote URL is
+    /// `RepoBinding::endpoint`, which carries no credentials, so the agent's
+    /// shell cannot push with it.
     pub git_token: SecretString,
     pub auth_scheme: Option<super::GitAuthScheme>,
     pub default_branch: String,

@@ -11,10 +11,9 @@ import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
 import { claimDueRows, completeDueRow, type DueRowColumns } from "@/server/scheduler/due-work";
 import {
   conversationRetentionColumns,
-  reviewNotifyColumns,
-  taskConditionColumns,
   taskDataRetentionColumns,
 } from "@/server/scheduler/due-work-jobs";
+import { reviewNotifyColumns, taskConditionColumns } from "@/server/scheduler/due-work-columns";
 import {
   armTaskDataRetention,
   armTaskDueWork,
@@ -173,7 +172,6 @@ describePostgres("due-work producers overlapping a claim", () => {
       ...quiescenceColumns,
       id: scaffold.taskId,
       token,
-      nextDueAt: null,
     });
     const replacement = required(
       await claimDueRows(second.db, {
@@ -187,7 +185,6 @@ describePostgres("due-work producers overlapping a claim", () => {
       ...quiescenceColumns,
       id: scaffold.taskId,
       token,
-      nextDueAt: null,
     });
     const [current] = await seed.db.select().from(tasks).where(eq(tasks.id, scaffold.taskId));
     expect(current?.quiescenceClaimToken).toBe(replacement.quiescenceClaimToken);
@@ -239,7 +236,6 @@ describePostgres("due-work producers overlapping a claim", () => {
       ...reviewNotifyColumns,
       id: scaffold.taskId,
       token,
-      nextDueAt: null,
     });
     expect(await readTask()).toMatchObject({
       review_notify_due_at: later(500),
@@ -282,7 +278,6 @@ describePostgres("due-work producers overlapping a claim", () => {
       ...taskDataRetentionColumns,
       id: scaffold.taskId,
       token,
-      nextDueAt: null,
     });
     expect(
       await claimDueRows(first.db, { ...taskDataRetentionColumns, limit: 1, now: later(499) }),

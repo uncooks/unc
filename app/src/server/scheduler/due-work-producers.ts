@@ -33,7 +33,6 @@ export interface DueProducerOptions {
   taskAlreadyLocked?: boolean;
   replace?: boolean;
   now?: Date;
-  dueAt?: Date;
 }
 const clock = (now?: Date): SQL => (now ? sql`${now}::timestamptz` : dbNow());
 
@@ -174,7 +173,7 @@ export async function armFollowupRepair(
   options: DueProducerOptions = {},
 ): Promise<void> {
   await armLocked(tx, events, eq(events.id, eventId), [
-    merge(events.followupRepairAt, clock(options.dueAt ?? options.now)),
+    merge(events.followupRepairAt, clock(options.now)),
   ]);
 }
 
@@ -566,7 +565,7 @@ async function armRetentionRow(
   id: string,
   options: DueProducerOptions,
 ): Promise<void> {
-  const at = clock(options.dueAt ?? options.now);
+  const at = clock(options.now);
   await armLocked(
     tx,
     columns.table,
@@ -632,7 +631,7 @@ export async function armProjectRetentionPolicyChange(
   changes: { taskData: boolean; conversation: boolean },
   options: DueProducerOptions = {},
 ): Promise<void> {
-  const at = clock(options.dueAt ?? options.now);
+  const at = clock(options.now);
   if (changes.taskData) {
     await armLocked(
       tx,

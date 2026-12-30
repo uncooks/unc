@@ -1,4 +1,5 @@
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { createRemoteDeletion } from "@/server/engine/remote-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { scaffoldCollabChildAdmission } from "../helpers/fixtures";
 import { loadResultTaskViewById } from "@/server/engine/results/task-view";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
@@ -73,7 +74,6 @@ import {
   updateDocumentProposal,
 } from "@/server/engine/document-proposals";
 import {
-  attachDocumentAsHuman,
   createDocumentAsHuman,
   promoteDocumentAsHuman,
   saveDocumentAsHuman,
@@ -304,7 +304,7 @@ describe("native Result document application", () => {
       body: "Original content.",
       rationale: "Create the attached Library document.",
     });
-    await attachDocumentAsHuman(db, human, {
+    await grantDocumentAttachmentAsHuman(db, human, {
       documentId: document.id,
       taskId: scaffold.taskId,
       revisionId: document.revision.id,
@@ -841,7 +841,7 @@ describe("native Result document application", () => {
       version: created.version,
       rationale: "Move the guide to the library.",
     });
-    await attachDocumentAsHuman(db, human, {
+    await grantDocumentAttachmentAsHuman(db, human, {
       documentId: created.id,
       taskId: scaffold.taskId,
       revisionId: promoted.revision.id,
@@ -1736,20 +1736,37 @@ describe("goal child Result document staging", () => {
       number: f.source.proposal.number + 1,
       rootProposalId: otherId,
     });
+    const input = {
+      taskId: f.child.taskId,
+      resultId: f.acceptance.resultId,
+      attemptId: f.acceptance.attemptId,
+    };
+    // A Result item and its older frozen application can name different tips.
+    await f.db.insert(taskEffects).values({
+      id: ulid(),
+      taskId: input.taskId,
+      target: input.attemptId,
+      effectKind: "result_document_apply",
+      originCycle: 1,
+      state: "dead",
+      payload: { proposalIds: [otherId] },
+    });
     await expect(
       f.db.transaction((tx) =>
-        preflightResultDocumentProposalApplicationInTransaction(
-          tx,
-          {
-            taskId: f.child.taskId,
-            resultId: f.acceptance.resultId,
-            attemptId: f.acceptance.attemptId,
-          },
-          { additionalProposalIds: [otherId] },
-        ),
+        applyResultDocumentProposalsInTransaction(tx, {
+          ...input,
+          decidedByUserId: f.child.userId,
+          eventSource: "user",
+          eventAgentId: null,
+        }),
       ),
     ).rejects.toThrow("one final proposal per document");
     expect(await f.db.select().from(goalDocumentHeads)).toEqual([]);
+    const [attempt] = await f.db
+      .select()
+      .from(resultAttempts)
+      .where(eq(resultAttempts.id, f.acceptance.attemptId));
+    expect(attempt?.state).toBe("submitted");
   });
   it.each([false, true])(
     "publishes a staged head absent Result items without child live links (retained=%s)",
@@ -2072,16 +2089,12 @@ describe("goal child Result document staging", () => {
     );
     const selected = await proposalSource(f.db, descendant.result_ref);
     expect(selected.proposal.baseProposalId).toBe(head.proposalId);
-    const state = await resolveTaskState(f.db, f.goalId);
-    if (!state) throw new Error("goal state missing");
     await mcpSetTaskProgress(
       f.db,
       { ...session, isGoalie: true, scopeTaskId: f.goalId, scopeProjectId: f.child.projectId },
       {
         pct: 100,
         note: "Repair ready",
-        expected_cycle: state.cycle,
-        expected_revision: state.revision,
       },
       { commandId: "goal-repair-ready" },
     );
@@ -2237,7 +2250,7 @@ describe("collab parent Result document authority", () => {
         state: "committed",
       });
 
-      await createRepositoryDeletion(db).remove({
+      await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
         target: { kind: "project", accountId: parent.accountId, projectId: parent.projectId },
         actorUserId: parent.userId,
         forceAbandonSlackCanvases: false,
@@ -2419,7 +2432,7 @@ describe("collab parent Result document authority", () => {
               .where(eq(taskStates.taskId, f.parent.taskId)),
           ).toEqual([{ phase: "closed" }]);
         } else {
-          await createRepositoryDeletion(db).remove({
+          await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove({
             target: {
               kind: "project",
               accountId: f.parent.accountId,

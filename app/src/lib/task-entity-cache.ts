@@ -1211,26 +1211,6 @@ export class TaskEntityCache {
           "outcome",
           "errorArchived",
           "relatedTaskId",
-          ...(filter.state
-            ? [
-                "planGate",
-                "assessMode",
-                "agentWorking",
-                "agentDreaming",
-                "agentSlotWaiting",
-                "degraded",
-                "openUserQuestion",
-                "findingDecisionNeeded",
-                "ciRunning",
-                "hasAmbiguousRuntimeInputEffect",
-                "codeTargetPushRefused",
-                "planValidationRunning",
-                "codeValidationRunning",
-                "quotaPausedUntil",
-                "followup",
-                "reviewTargetId",
-              ]
-            : []),
         ].some((field) => changed.has(field as keyof TaskEntity));
         if (!membershipChanged && !changed.has("number")) continue;
         const kinds = filter.kinds ?? DEFAULT_TASK_LIST_KINDS;
@@ -1339,10 +1319,7 @@ export class TaskEntityCache {
     ) {
       return true;
     }
-    // A narrowed list may omit the live referencer that keeps a cold archived
-    // row visible, so the client cannot decide its membership.
-    const hidesReferencers = filter.state !== undefined;
-    return previous === undefined && hidesReferencers && isArchived(entity);
+    return false;
   }
 
   private collectGarbage(): void {

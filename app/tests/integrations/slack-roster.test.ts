@@ -1,3 +1,17 @@
+import { seedSlackRateLimitFact } from "../helpers/slack-rate-limit-fact";
+import { ulid } from "ulid";
+import { asSlackAccountIntegration } from "@/server/integrations/slack/client";
+import { integrationReceipts } from "@/server/db/schema";
+import { normalizeSlackEvent } from "@/server/integrations/slack/normalize";
+import {
+  admitInboxOccurrence,
+  prepareInboxAdmissionAccount,
+} from "@/server/integrations/routing/admission";
+import { processIntegrationDelivery } from "@/server/integrations/routing/processor";
+import {
+  registerSlackRoutingProvider,
+  setSlackRoutingClientFactory,
+} from "@/server/integrations/slack/routing-provider";
 import { createSqlStatementCounter } from "../helpers/sql-budget";
 import { instrumentPgliteStatements } from "../helpers/db";
 import { contentionRetryClock } from "@/server/db/retry";
@@ -31,14 +45,13 @@ import {
 import { SlackApiError, type SlackUser } from "@/server/integrations/slack/client";
 import {
   computeRoleNameCollisions,
-  handleUsergroupChangeEvent,
   type RosterScanDeps,
-  scanWorkspaceRoster,
+  runRosterScanForInstallation,
 } from "@/server/integrations/slack/roster";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { createFakeSlackClient } from "../helpers/fake-slack";
 import { scaffoldTask } from "../helpers/fixtures";
-import { seedSlackIntegration } from "../helpers/slack";
+import { seedSlackBinding, seedSlackIntegration } from "../helpers/slack";
 
 async function runDueRoster(db: AppDb, deps: RosterScanDeps = {}): Promise<{ scanned: number }> {
   const candidates = await db
@@ -129,17 +142,56 @@ describe("role-name collision check", () => {
   });
 });
 
-describe("scanWorkspaceRoster", () => {
+async function scanFixture(
+  client: ReturnType<typeof createFakeSlackClient>,
+  deps: RosterScanDeps = {},
+  options: {
+    workspaceId?: string;
+    beforeRead?: (settings: typeof slackProjectBindingSettings.$inferSelect) => void;
+  } = {},
+) {
+  const { db, pglite } = await createTestDatabase();
+  try {
+    const project = await scaffoldTask(db, { withWorker: false });
+    const { integration, binding } = await seedSlackIntegration(db, project, {
+      integration: { externalWorkspaceId: options.workspaceId ?? "T1" },
+    });
+    async function readSettings() {
+      const [row] = await db
+        .select()
+        .from(slackProjectBindingSettings)
+        .where(eq(slackProjectBindingSettings.projectIntegrationId, binding.id));
+      if (!row) throw new Error("roster fixture missing settings");
+      return row;
+    }
+    await runRosterScanForInstallation(db, integration.id, {
+      ...deps,
+      sleep: noSleep,
+      clientFactory: () => ({
+        ...client,
+        async usersList(...args) {
+          if (options.beforeRead) options.beforeRead(await readSettings());
+          return client.usersList(...args);
+        },
+        async usergroupsList(...args) {
+          if (options.beforeRead) options.beforeRead(await readSettings());
+          return client.usergroupsList(...args);
+        },
+      }),
+    });
+    return await readSettings();
+  } finally {
+    await destroyTestDatabase(pglite);
+  }
+}
+
+describe("the registered workspace roster scan", () => {
   it("excludes our own bot id, so the reserved `unc` alias does not flag against itself", async () => {
     const client = createFakeSlackClient({
       listPages: [[{ ...human("U_BOT", "unc"), is_bot: true }, human("U1", "alice")]],
     });
-    const result = await scanWorkspaceRoster(client, {
-      reserved: ["unc", "tech"],
-      botUserId: "U_BOT",
-      sleep: noSleep,
-    });
-    expect(result.warnings).toEqual([]);
+    const result = await scanFixture(client);
+    expect(result.rosterWarnings).toEqual([]);
   });
 
   it("excludes bots and Slackbot (which reports is_bot:false) and deleted users", async () => {
@@ -148,64 +200,49 @@ describe("scanWorkspaceRoster", () => {
         [
           // Slackbot is the trap: `is_bot` is false on it, so an `is_bot`-only
           // filter leaks it into the name set.
-          { id: "USLACKBOT", name: "tech", team_id: "T1", is_bot: false },
+          { id: "USLACKBOT", name: "dev", team_id: "T1", is_bot: false },
           { ...human("U2", "unc"), is_bot: true },
-          { ...human("U3", "qa"), deleted: true },
+          { ...human("U3", "dev"), deleted: true },
           human("U4", "alice"),
         ],
       ],
     });
-    const result = await scanWorkspaceRoster(client, {
-      reserved: ["unc", "tech", "qa"],
-      botUserId: "U_BOT",
-      sleep: noSleep,
-    });
-    expect(result.warnings).toEqual([]);
+    const result = await scanFixture(client);
+    expect(result.rosterWarnings).toEqual([]);
   });
 
   it("walks every page and keeps only a name set", async () => {
     const client = createFakeSlackClient({
-      listPages: [[human("U1", "alice")], [human("U2", "bob")], [human("U3", "tech")]],
+      listPages: [
+        [human("U1", "alice")],
+        [human("U2", "bob")],
+        [human("U3", "dev"), human("U4", "dev")],
+      ],
     });
-    const result = await scanWorkspaceRoster(client, {
-      reserved: ["tech"],
-      botUserId: "U_BOT",
-      sleep: noSleep,
-    });
-    expect(result.pages).toBe(3);
-    expect(result.warnings).toHaveLength(1);
-    // Three names + one display name each, deduped — never a stored roster.
-    expect(result.nameCount).toBeLessThanOrEqual(3);
+    const result = await scanFixture(client);
+    expect(client.callsTo("users.list")).toHaveLength(3);
+    expect(result.rosterWarnings).toHaveLength(1);
   });
 
   it("announces truncation rather than reporting a partial walk as clean", async () => {
     const client = createFakeSlackClient({
-      listPages: [[human("U1", "alice")], [human("U2", "tech")]],
+      listPages: [[human("U1", "alice")], [human("U2", "dev")]],
     });
-    const result = await scanWorkspaceRoster(client, {
-      reserved: ["tech"],
-      botUserId: "U_BOT",
-      sleep: noSleep,
-      maxPages: 1,
-    });
-    expect(result.truncated).toBe(true);
-    expect(result.warnings).toEqual([]);
+    const result = await scanFixture(client, { maxPages: 1 });
+    expect(result.rosterScanTruncated).toBe(true);
+    expect(result.rosterWarnings).toEqual([]);
   });
 
   it("caps stored warnings and counts the remainder", async () => {
     const many = Array.from({ length: 80 }, (_unused, i) =>
-      human(`U${String(i)}`, `tech-${String(i)}`),
+      human(`U${String(i)}`, `dev-${String(i)}`),
     );
     const client = createFakeSlackClient({ listPages: [many] });
-    const result = await scanWorkspaceRoster(client, {
-      reserved: ["tech"],
-      botUserId: "U_BOT",
-      sleep: noSleep,
-    });
+    const result = await scanFixture(client);
     // An uncapped jsonb column rendered wholesale makes the binding panel
     // unreadable; the overflow is counted, never silently dropped.
-    expect(result.warnings).toHaveLength(50);
-    expect(result.warningsOverflow).toBe(30);
+    expect(result.rosterWarnings).toHaveLength(50);
+    expect(result.rosterWarningsOverflow).toBe(30);
   });
 
   it("heartbeats the claim once per page", async () => {
@@ -213,28 +250,35 @@ describe("scanWorkspaceRoster", () => {
       listPages: [[human("U1", "a")], [human("U2", "b")], [human("U3", "c")]],
     });
     const beats: number[] = [];
-    await scanWorkspaceRoster(client, {
-      reserved: ["tech"],
-      botUserId: "U_BOT",
-      sleep: noSleep,
-      onPage: (pages) => {
-        beats.push(pages);
-        return Promise.resolve();
+    let clock = Date.now();
+    const settings = await scanFixture(
+      client,
+      { now: () => new Date(++clock) },
+      {
+        beforeRead(row) {
+          expect(row.rosterScanState).toBe("running");
+          if (!row.rosterScanStartedAt) throw new Error("roster heartbeat missing");
+          beats.push(row.rosterScanStartedAt.getTime());
+        },
       },
-    });
-    expect(beats).toEqual([1, 2, 3]);
+    );
+    expect(settings.rosterScanState).toBe("done");
+    expect(beats).toHaveLength(4); // claim, followed by one heartbeat per page
+    expect(beats.slice(1).every((beat, i) => beat > (beats[i] ?? Infinity))).toBe(true);
   });
 
-  it("sends team_id only for an org-wide install", async () => {
-    const client = createFakeSlackClient({ listPages: [[human("U1", "alice")]] });
-    await scanWorkspaceRoster(client, {
-      reserved: ["tech"],
-      botUserId: "U_BOT",
-      teamId: "T_GRID",
-      sleep: noSleep,
+  it.each([false, true])("sends team_id only for an org-wide install (grid=%s)", async (grid) => {
+    const client = createFakeSlackClient({
+      authTest: { is_enterprise_install: grid, user_id: "U_BOT", team_id: "T_GRID" },
+      listPages: [[human("U1", "alice")]],
     });
-    expect(client.callsTo("users.list")[0]?.args).toMatchObject({ teamId: "T_GRID" });
-    expect(client.callsTo("usergroups.list")[0]?.args).toMatchObject({ teamId: "T_GRID" });
+    await scanFixture(client, {}, { workspaceId: "T_GRID" });
+    expect(client.callsTo("users.list")[0]?.args).toMatchObject({
+      teamId: grid ? "T_GRID" : undefined,
+    });
+    expect(client.callsTo("usergroups.list")[0]?.args).toMatchObject({
+      teamId: grid ? "T_GRID" : undefined,
+    });
   });
 });
 
@@ -301,7 +345,6 @@ describe("runDueRoster", () => {
       const {
         persistSlackInstallationHealth,
         recordSlackInboundTelemetry,
-        recordSlackRateLimit,
         recordSlackAppId,
         updateSlackBindingPolicy,
       } = await import("@/server/integrations/slack/provider-storage");
@@ -343,7 +386,8 @@ describe("runDueRoster", () => {
           channelId: "C_OBSERVATION",
         }),
       ).toBe(true);
-      expect(await recordSlackRateLimit(db, fence, { at: new Date(), minute: 12 })).toBe(true);
+      const applyRateLimit = await seedSlackRateLimitFact(db, fence, 12);
+      expect(await applyRateLimit(db)).toEqual({ decision: "action", reason: null });
       expect(await recordSlackAppId(db, fence, "A_OBSERVATION")).toBe(true);
       await clean();
       for (const enabled of [false, true]) {
@@ -551,16 +595,42 @@ describe("runDueRoster", () => {
   });
 });
 
-/**
- * W8d — `subteam_created` / `subteam_updated`.
- *
- * The collision scan is point-in-time, so a group created or renamed after the
- * walk silently turns `@qa` into a ping at humans. These pin that the re-arm is
- * ONE conditional statement: it cannot race the scanner's `pending → running`
- * claim, and an event storm (`subteam_updated` also fires on membership edits)
- * queues one walk rather than restarting one per event.
- */
-describe("handleUsergroupChangeEvent", () => {
+async function receiveUsergroupChange(
+  db: AppDb,
+  installation: Parameters<typeof asSlackAccountIntegration>[0],
+) {
+  registerSlackRoutingProvider(() => {
+    throw new Error("group state facts must not call Slack");
+  });
+  try {
+    const occurrence = normalizeSlackEvent({
+      integration: asSlackAccountIntegration(installation),
+      payload: {
+        type: "event_callback",
+        event_id: ulid(),
+        team_id: installation.externalWorkspaceId,
+        event: { type: "subteam_updated" },
+      },
+    });
+    if (!occurrence) throw new Error("missing usergroup occurrence");
+    const admitted = await db.transaction(async (tx) => {
+      await prepareInboxAdmissionAccount(tx, occurrence.accountId);
+      return admitInboxOccurrence(tx, occurrence);
+    });
+    if (!admitted.deliveryId) throw new Error("missing usergroup delivery");
+    await processIntegrationDelivery(db, admitted.deliveryId);
+    expect(
+      await db
+        .select()
+        .from(integrationReceipts)
+        .where(eq(integrationReceipts.id, admitted.receiptId)),
+    ).toMatchObject([{ decision: "action", reason: null }]);
+  } finally {
+    setSlackRoutingClientFactory();
+  }
+}
+
+describe("usergroup state facts", () => {
   it("re-arms a completed scan and clears its stored output", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -578,9 +648,7 @@ describe("handleUsergroupChangeEvent", () => {
         },
       });
 
-      expect(
-        await handleUsergroupChangeEvent(db, { integration: integration.integration }),
-      ).toEqual({ rearmed: true });
+      await receiveUsergroupChange(db, integration.integration);
 
       const [row] = await db
         .select()
@@ -600,32 +668,73 @@ describe("handleUsergroupChangeEvent", () => {
     }
   });
 
-  it("is a no-op while a scan is already pending", async () => {
+  it("rearms only the live project binding on a workspace group change", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false });
+      const other = await scaffoldTask(db, {
+        accountId: s.accountId,
+        userId: s.userId,
+        withWorker: false,
+      });
+      const completed = {
+        rosterScanState: "done",
+        rosterScanCompletedAt: new Date(),
+        rosterWarnings: [
+          { roleName: "qa", workspaceName: "qa", kind: "usergroup", match: "exact" },
+        ],
+      } satisfies Parameters<typeof seedSlackBinding>[3];
+      const { integration, binding: live } = await seedSlackIntegration(db, s, {
+        binding: completed,
+      });
+      const disabled = await seedSlackBinding(db, other, integration, {
+        ...completed,
+        disabledAt: new Date(),
+        disabledReason: "disconnected",
+      });
+      const settings = (id: string) =>
+        db
+          .select()
+          .from(slackProjectBindingSettings)
+          .where(eq(slackProjectBindingSettings.projectIntegrationId, id));
+      const before = await settings(disabled.id);
+      expect(before).toMatchObject([completed]);
+
+      await receiveUsergroupChange(db, integration);
+
+      expect(await settings(live.id)).toMatchObject([
+        { rosterScanState: "pending", rosterWarnings: [] },
+      ]);
+      expect(await settings(disabled.id)).toEqual(before);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("keeps a single pending scan through repeated group changes", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { withWorker: false });
       const integration = await seedSlackIntegration(db, s, {
         binding: { rosterScanState: "pending" },
       });
-      const [before] = await db
-        .select()
-        .from(slackProjectBindingSettings)
-        .where(eq(slackProjectBindingSettings.projectIntegrationId, integration.binding.id))
-        .limit(1);
-
-      // An admin editing a group's membership emits one of these per edit.
+      await receiveUsergroupChange(db, integration.integration);
+      const demand = () =>
+        db
+          .select({ rosterScanDueAt: accountIntegrations.rosterScanDueAt })
+          .from(accountIntegrations)
+          .where(eq(accountIntegrations.id, integration.integration.id));
+      const [before] = await demand();
+      // An admin editing membership can emit many distinct events.
       for (let i = 0; i < 5; i += 1) {
-        expect(
-          await handleUsergroupChangeEvent(db, { integration: integration.integration }),
-        ).toEqual({ rearmed: false });
+        await receiveUsergroupChange(db, integration.integration);
       }
-
-      const [after] = await db
-        .select()
-        .from(slackProjectBindingSettings)
-        .where(eq(slackProjectBindingSettings.projectIntegrationId, integration.binding.id))
-        .limit(1);
-      expect(after?.updatedAt).toEqual(before?.updatedAt);
+      const [after] = await demand();
+      expect(before?.rosterScanDueAt).toBeInstanceOf(Date);
+      expect(after?.rosterScanDueAt).toEqual(before?.rosterScanDueAt);
+      expect(await db.select().from(slackProjectBindingSettings)).toMatchObject([
+        { projectIntegrationId: integration.binding.id, rosterScanState: "pending" },
+      ]);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -648,7 +757,7 @@ describe("handleUsergroupChangeEvent", () => {
           const page = await client.usersList(opts);
           if (!fired) {
             fired = true;
-            await handleUsergroupChangeEvent(db, { integration: integration.integration });
+            await receiveUsergroupChange(db, integration.integration);
           }
           return page;
         },

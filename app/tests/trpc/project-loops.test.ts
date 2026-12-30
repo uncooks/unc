@@ -1,3 +1,4 @@
+import { DEFAULT_DECISION_GROUP_POLICY } from "../helpers/routing-fixtures";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { GITHUB_APP_ENV_KEYS } from "@/server/git/github-app/config";
 import { stubFakeGithubAppEnv } from "../helpers/fake-github-app";
@@ -34,7 +35,6 @@ import { seedTestGitPat } from "../helpers/secrets";
 import { registerForgeRoutingProvider } from "@/server/integrations/forge/routing-provider";
 import {
   FORGE_SEED_CATALOG_VERSION,
-  createForgeSeedTargetLister,
   listRemoteForgeSeedTargets,
 } from "@/server/integrations/forge/loop-seeds";
 import { lockProjectCoverage, lockRemoteCoverage } from "@/server/git/remote-connection";
@@ -74,6 +74,7 @@ import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { inspect } from "node:util";
 import * as routingAdmission from "@/server/integrations/routing/admission";
+import { setForgeRepositoryDefaultProject } from "@/server/integrations/routing/forge-defaults";
 import { and, count, eq, inArray, isNull, sql } from "drizzle-orm";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { registerDueWorkPoll } from "@/server/scheduler/due-work-poke";
@@ -1351,35 +1352,6 @@ describe("loop router", () => {
       else expect(channels).toHaveLength(0);
     },
   );
-
-  it("qualifies a destination's unresolved provider permission evidence", async () => {
-    setFixtureChannelDestination(apiKeyId, "permission-only", {
-      privacy: "public",
-      ownerUserId: null,
-      accessRevision: null,
-      bindingRevision: null,
-      pending: ["permission_witness"],
-    });
-    const created = await caller.create({
-      ...definition(),
-      config: {
-        title: "Create",
-        channels: [
-          {
-            provider: "fixture-channel",
-            kind: "dm",
-            destination: { connectionKey: apiKeyId, conversation: "permission-only" },
-            result: true,
-            triggerOrigin: false,
-          },
-        ],
-      },
-    });
-    expect((await previewAndLive(created.id, {})).match).toMatchObject({
-      decision: "created",
-      pending: ["permission_witness"],
-    });
-  });
 
   it("previews passive channel context and the next member's frozen aggregate without writes", async () => {
     const { integrationChannelContext } = await import("@/server/db/schema");
@@ -3492,7 +3464,7 @@ describe("loop router", () => {
     expect(JSON.parse(required(preserved.rows[0]).candidates)).toEqual(
       JSON.parse(historicalCandidates),
     );
-    const { initialDecisionGroup, DEFAULT_DECISION_GROUP_POLICY } =
+    const { initialDecisionGroup } =
       await import("@/server/integrations/routing/decision-group-state");
     const originalOutcome = {
       kind: "new",
@@ -5645,7 +5617,7 @@ describe("staged repository-scoped Forge seed recovery", () => {
     const beta = { origin: b.origin, id: required(b.forgeRepoId) };
     await db.transaction(async (tx) => {
       await lockRemoteCoverage(tx, s.accountId);
-      await routingAdmission.setForgeRepositoryDefaultProject(tx, connection, alpha, s.projectId);
+      await setForgeRepositoryDefaultProject(tx, connection, alpha, s.projectId);
       expect(await routingAdmission.readForgeRepositoryDefaultProject(tx, connection, alpha)).toBe(
         s.projectId,
       );
@@ -6779,9 +6751,6 @@ describe("loop schedule trigger", () => {
     await caller.setEnabled({ loopId: created.id, enabled: false });
     expect((await subscription(old.id)).nextFireAt).toBeNull();
     await caller.setEnabled({ loopId: created.id, enabled: true });
-    expect(
-      await tickSchedule(db, old.id, { now, generation: required(old.scheduleGeneration) }),
-    ).toMatchObject({ refused: "schedule_generation_stale" });
     await processIntegrationDelivery(db, pending.deliveryId);
     expect(
       (
@@ -9341,11 +9310,11 @@ describe("forge seed loops and PAT catalog exposure", () => {
   );
   it("reconciliation retains the explicitly chosen principal after membership removal", async () => {
     const { target } = await setupForge("github");
-    const result = await createForgeSeedTargetLister("github")(db, { limit: 10 });
+    const result = await listRemoteForgeSeedTargets(db, "github", { limit: 10 });
     expect(result.targets).toContainEqual(target);
     expect(result.nextCursor).toBeNull();
     await db.delete(members).where(eq(members.userId, s.userId));
-    expect((await createForgeSeedTargetLister("github")(db, { limit: 10 })).targets).toContainEqual(
+    expect((await listRemoteForgeSeedTargets(db, "github", { limit: 10 })).targets).toContainEqual(
       target,
     );
   });
@@ -9962,12 +9931,18 @@ describe("explicit forge automation Connect", () => {
       }),
     ).rejects.toMatchObject({ code: "CONFLICT" });
     await staged.setForgeRoutingDefault(defaultForm);
-    const { createSeedCatchUp } = await import("@/server/integrations/routing/loop-seeds");
-    const catchUp = createSeedCatchUp(db, "remote-forge");
-    expect((await catchUp({ maxPages: 1, pageSize: 1 })).status).toBe("scanning");
-    const resumed = createSeedCatchUp(db, "remote-forge");
-    expect((await resumed()).status).toBe("retry");
-    expect((await resumed()).status).toBe("settled");
+    const progress: import("@/server/integrations/routing/loop-seeds").SeedRecoveryProgress = {
+      providerIndex: 0,
+    };
+    await reconcileIntegrationLoopSeeds(db, {
+      mode: "remote-forge",
+      progress,
+      maxPages: 1,
+      pageSize: 1,
+    });
+    expect(progress.done).toBe(false);
+    await reconcileIntegrationLoopSeeds(db, { mode: "remote-forge", progress });
+    expect(progress.done).toBe(true);
     expect((await staged.forgeAutomation(first)).status.routingDefault).toEqual({
       savedProjectId: s.projectId,
       eligible: true,
@@ -10134,8 +10109,17 @@ describe("explicit forge automation Connect", () => {
         }
       }
       await expect(connect(input)).resolves.toMatchObject({ configured: true });
+      await db
+        .update(integrationLoopSeedStates)
+        .set({ catalogVersion: 0 })
+        .where(
+          and(
+            eq(integrationLoopSeedStates.projectId, s.projectId),
+            eq(integrationLoopSeedStates.provider, "github"),
+          ),
+        );
       const target = required(
-        (await createForgeSeedTargetLister("github")(db, { limit: 100, includeSettled: true }))
+        (await listRemoteForgeSeedTargets(db, "github", { limit: 100, projectId: s.projectId }))
           .targets[0],
       );
       expect(target.connection.connectionKey).toBe(input.connectionKey);
@@ -10195,7 +10179,7 @@ describe("explicit forge automation Connect", () => {
     "never reconciles credential-only %s projects and publishes exact explicit choices",
     async (provider) => {
       const input = await fixture(provider);
-      expect((await createForgeSeedTargetLister(provider)(db, { limit: 100 })).targets).toEqual([]);
+      expect((await listRemoteForgeSeedTargets(db, provider, { limit: 100 })).targets).toEqual([]);
       expect(await caller.list({ projectId: s.projectId })).toHaveLength(0);
       await connect(input);
       const seeds = await caller.list({ projectId: s.projectId });

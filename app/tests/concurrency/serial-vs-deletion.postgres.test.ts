@@ -1,4 +1,4 @@
-import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import * as canvasCleanup from "@/server/integrations/slack/canvas-mirror";
 import { lockCanvasTaskInTransaction } from "@/server/integrations/slack/canvas-lock";
 import { lockRemoteCoverage } from "@/server/git/remote-connection";
@@ -247,7 +247,9 @@ describePostgres("entity serial writers against project deletion", () => {
       if (production) {
         await db.update(members).set({ role: "owner" }).where(eq(members.userId, userId));
         using recovery = vi.spyOn(canvasCleanup, "cleanupProjectCanvasMirrors");
-        expect(await createRepositoryDeletion(db).remove(input)).toMatchObject({
+        expect(
+          await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove(input),
+        ).toMatchObject({
           status: "deleting",
         });
         expect(recovery).toHaveBeenCalled();
@@ -262,7 +264,9 @@ describePostgres("entity serial writers against project deletion", () => {
           .update(hardDeletionRequests)
           .set({ retryNotBefore: null, dueAt: new Date(1) })
           .where(eq(hardDeletionRequests.id, requestId));
-        expect(await createRepositoryDeletion(db).remove(input)).toEqual({ status: "deleted" });
+        expect(await createRemoteDeletion(db, repositoryDeletionOwner(db)).remove(input)).toEqual({
+          status: "deleted",
+        });
         return;
       }
       let blocked = true;
@@ -423,7 +427,7 @@ describePostgres("entity serial writers against project deletion", () => {
 
       trace.start();
       await expect(
-        createRepositoryDeletion(deleter.db).remove({
+        createRemoteDeletion(deleter.db, repositoryDeletionOwner(deleter.db)).remove({
           target: { kind: "account", accountId: fixture.accountId },
           actorUserId: fixture.userId,
           forceAbandonSlackCanvases: false,

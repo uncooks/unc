@@ -1,7 +1,6 @@
 import { enqueueLifecycleOutboxOp } from "./enqueue";
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, ne } from "drizzle-orm";
-import type { AppDb } from "@/server/db/client";
 import type { ChannelStatusSnapshot, OutboxOpPayload } from "@/server/db/json-types";
 import {
   agents,
@@ -99,13 +98,9 @@ export async function completeChannelStatusSnapshot(
  * settlement per task refreshes it from the final state. A handle without a
  * dispatch collection refreshes inline.
  */
-export async function markChannelStatusDirty(
-  tx: Tx,
-  taskId: string,
-  options: { refreshReceipts?: boolean } = {},
-): Promise<void> {
-  if (demandChannelStatusSettlement(tx, taskId, options)) return;
-  await refreshChannelStatusSnapshots(tx, taskId, options);
+export async function markChannelStatusDirty(tx: Tx, taskId: string): Promise<void> {
+  if (demandChannelStatusSettlement(tx, taskId)) return;
+  await refreshChannelStatusSnapshots(tx, taskId);
 }
 
 /** Task owner tx only. Side and DM routes participate without public fanout. */
@@ -330,11 +325,4 @@ export async function demandChannelComposer(
     expiresAt: new Date((await dueWorkTime(tx)).getTime() + 120_000).toISOString(),
   };
   await writeSnapshot(tx, channel, snapshot);
-}
-
-export async function refreshChannelStatuses(db: AppDb, taskId: string): Promise<void> {
-  await db.transaction(async (tx) => {
-    await tx.select().from(tasks).where(eq(tasks.id, taskId)).for(TASK_ROW_LOCK);
-    await refreshChannelStatusSnapshots(tx, taskId);
-  });
 }

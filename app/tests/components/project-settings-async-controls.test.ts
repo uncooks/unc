@@ -2443,7 +2443,6 @@ describe("inline Slack binding rows", () => {
 it("does not block MCP removal while an OAuth request is held", async () => {
   const held = deferred<undefined>();
   const actions: McpDetailActions = {
-    checkHealth: vi.fn(() => Promise.resolve()),
     accessSource: {
       read: () => ({
         accessMode: "all_projects",

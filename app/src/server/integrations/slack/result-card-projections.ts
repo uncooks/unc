@@ -582,11 +582,6 @@ export async function materializeResultCardProjectionRefresh(
   });
 }
 
-export async function runResultCardProjectionRefreshSweep(db: AppDb, limit = 20): Promise<void> {
-  for (const row of await pendingResultCardProjectionRefreshes(db, limit))
-    await materializeResultCardProjectionRefresh(db, row.id);
-}
-
 /** Leaf demand only: Canvas callers retain their existing binding/work lock prefix. */
 export async function requestPublishedResultCardProjectionRefresh(
   tx: AppDb | Tx,

@@ -72,12 +72,7 @@ import { handleRuntimeSpawnEffect } from "@/server/task-state/effects/runtime-sp
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { failRunningValidationsForAgent } from "@/server/engine/validation";
-import {
-  mcpSubmitPlan,
-  recordPlanApproval,
-  releaseApprovedPlan,
-  releaseApprovedPlanWithDurableWake,
-} from "@/server/engine/plan";
+import { mcpSubmitPlan, recordPlanApproval, releaseApprovedPlan } from "@/server/engine/plan";
 import { registerUiTaskSubscriber } from "@/server/ui/hub";
 import {
   buildMcpSession,
@@ -1314,18 +1309,24 @@ describe("session-authority-post-boundary-tails", () => {
   interface RuntimePeer {
     ws: WebSocket;
     connectionId: string;
-    commands: { type: string; agentId?: string; deliveryAttemptId?: string }[];
+    activate?: () => Promise<void>;
+    commands: { type: string; agentId?: string; deliveryAttemptId?: string; text?: string }[];
   }
 
   async function connectRuntime(
     port: number,
     runtimeId: string,
     apiKey: string,
-    live?: { scaffold: TwoAgentScaffold; role: "worker" | "coordinator"; streamEpoch?: string },
+    live?: {
+      scaffold: TwoAgentScaffold;
+      role: "worker" | "coordinator";
+      streamEpoch?: string;
+      deferSnapshot?: boolean;
+    },
   ): Promise<RuntimePeer> {
     const connectionId = crypto.randomUUID();
     const ws = new WebSocket(`ws://127.0.0.1:${String(port)}/ws/runtime`);
-    const commands: { type: string; agentId?: string; deliveryAttemptId?: string }[] = [];
+    const commands: RuntimePeer["commands"] = [];
     await new Promise<void>((resolve, reject) => {
       ws.once("open", resolve);
       ws.once("error", reject);
@@ -1342,11 +1343,13 @@ describe("session-authority-post-boundary-tails", () => {
         type: string;
         agentId?: string;
         deliveryAttemptId?: string;
+        text?: string;
       };
       commands.push({
         type: command.type,
         ...(command.agentId ? { agentId: command.agentId } : {}),
         ...(command.deliveryAttemptId ? { deliveryAttemptId: command.deliveryAttemptId } : {}),
+        ...(command.text === undefined ? {} : { text: command.text }),
       });
       ws.send(
         JSON.stringify({
@@ -1372,6 +1375,7 @@ describe("session-authority-post-boundary-tails", () => {
         }),
       ),
     );
+    let activate: RuntimePeer["activate"];
     if (live) {
       await ws.waitForAdmission();
       const worker = live.role === "worker";
@@ -1390,20 +1394,23 @@ describe("session-authority-post-boundary-tails", () => {
         streamEpoch: live.streamEpoch ?? crypto.randomUUID(),
         stateSequenceHighWater: 0,
       };
-      ws.send(
-        JSON.stringify(
-          signalEnvelope({
-            type: "ActiveAgents",
-            connectionId,
-            ...order,
-            snapshotDigest: activeAgentsSnapshotDigest(snapshot, order),
-            agents: snapshot,
-          }),
-        ),
-      );
-      await ws.waitForReady();
+      activate = async () => {
+        ws.send(
+          JSON.stringify(
+            signalEnvelope({
+              type: "ActiveAgents",
+              connectionId,
+              ...order,
+              snapshotDigest: activeAgentsSnapshotDigest(snapshot, order),
+              agents: snapshot,
+            }),
+          ),
+        );
+        await ws.waitForReady();
+      };
+      if (!live.deferSnapshot) await activate();
     }
-    return { ws, connectionId, commands };
+    return { ws, connectionId, commands, ...(activate ? { activate } : {}) };
   }
 
   async function waitForAuthority(db: TestDb, runtimeId: string, connectionId: string) {
@@ -1650,11 +1657,10 @@ describe("session-authority-post-boundary-tails", () => {
       });
 
       const gate = makeGate();
-      const authority = sessionAuthority(runtime.runtimeId, session.connectionId, 1);
       // The release commit publishes before it returns; the next transaction
       // on this handle is the approval's background delivery.
       const gated = pauseBeforeFirstTransaction(db, gate, { armWhen: () => frames.length > 0 });
-      const release = releaseApprovedPlan(gated, { taskId: seeded.taskId }, authority);
+      const release = releaseApprovedPlan(gated, { taskId: seeded.taskId });
       await awaitGateBeforeSettle(
         gate,
         release.then(() => flushBackgroundWork()),
@@ -1866,10 +1872,13 @@ describe("session-authority-post-boundary-tails", () => {
       ]);
     });
 
-    it("preserves and retries the approved-plan wake when coordinator runtime B is superseded after authority resolution", async () => {
+    it("delivers the committed Plan approval wake exactly once to the replacement coordinator session", async () => {
       const { db, pglite } = await createTestDatabase();
       const { port, close } = await startRuntimeWsTestServer();
       const peers: WebSocket[] = [];
+      const gate = makeGate();
+      let releaseAndDrain: Promise<void> | undefined;
+      let unsubscribe: (() => void) | undefined;
       try {
         const ownerId = crypto.randomUUID();
         const runtimeA = await createTestRuntime(db, {
@@ -1924,84 +1933,83 @@ describe("session-authority-post-boundary-tails", () => {
         sessionA.commands.length = 0;
         oldB.commands.length = 0;
 
-        const gate = makeGate();
-        let pauseFirstTargetAttempt = true;
-        const recovery = releaseApprovedPlanWithDurableWake(
-          db,
-          {
-            taskId: seeded.taskId,
-            targetRuntimeId: runtimeB.runtimeId,
+        const frames: string[] = [];
+        const ui = {
+          readyState: WebSocket.OPEN,
+          send(data: string) {
+            frames.push(data);
           },
-          (runtimeId) => {
-            const current = authorityForRuntime(runtimeId);
-            if (!current || !pauseFirstTargetAttempt) return current;
-            pauseFirstTargetAttempt = false;
-            return {
-              runtimeId: current.runtimeId,
-              connectionId: current.connectionId,
-              activeConnectionSeq: current.activeConnectionSeq,
-              assertHeld: (tx) => current.assertHeld(tx),
-              async runFenced(innerDb, fn) {
-                gate.arrive();
-                await gate.released;
-                return current.runFenced(innerDb, fn);
-              },
-            };
-          },
+        } as WebSocket;
+        unsubscribe = registerUiTaskSubscriber(seeded.taskId, ui, "verbose", {
+          membershipId: seeded.membershipId,
+          accountId: seeded.accountId,
+          userId: seeded.userId,
+          projectId: seeded.projectId,
+        });
+        // Pause the release's background dispatch after the release commit publishes.
+        const gated = pauseBeforeFirstTransaction(db, gate, { armWhen: () => frames.length > 0 });
+        releaseAndDrain = releaseApprovedPlan(gated, { taskId: seeded.taskId }).then(() =>
+          flushBackgroundWork(),
         );
-        await awaitGateBeforeSettle(
-          gate,
-          recovery,
-          "validator-loss recovery never reached B's resolved authority boundary",
-        );
-        const reserved = await db
-          .select()
-          .from(pendingAgentInputs)
-          .where(
-            and(
-              eq(pendingAgentInputs.targetAgentId, seeded.coordinatorAgentId),
-              eq(pendingAgentInputs.notificationId, `plan-approval:${planId}`),
-            ),
-          );
-        expect(reserved).toEqual([]);
+        await awaitGateBeforeSettle(gate, releaseAndDrain, "release did not reach its wake drain");
+        const approvalInputs = () =>
+          db
+            .select()
+            .from(pendingAgentInputs)
+            .where(
+              and(
+                eq(pendingAgentInputs.targetAgentId, seeded.coordinatorAgentId),
+                eq(pendingAgentInputs.notificationId, `plan-approval:${planId}`),
+              ),
+            );
+        expect(await readTaskStatus(db, seeded.taskId)).toBe("running");
+        const reserved = await approvalInputs();
+        expect(reserved).toHaveLength(1);
+        const wake = must(reserved[0], "committed approval input");
+        expect(wake).toMatchObject({ dispatchClaimedAt: null, deliveryAttemptId: null });
+        expect(oldB.commands.filter((command) => command.type === "SendInput")).toHaveLength(0);
 
-        const newB = await connectRuntime(
-          port,
-          runtimeB.runtimeId,
-          runtimeB.apiKey,
-          coordinatorProcess,
-        );
+        const newB = await connectRuntime(port, runtimeB.runtimeId, runtimeB.apiKey, {
+          ...coordinatorProcess,
+          deferSnapshot: true,
+        });
         peers.push(newB.ws);
         await waitForAuthority(db, runtimeB.runtimeId, newB.connectionId);
+        expect(newB.connectionId).not.toBe(oldB.connectionId);
+        expect(await approvalInputs()).toEqual([wake]);
         gate.release();
-        await recovery;
-        await waitFor(
-          () => newB.commands.filter((command) => command.type === "SendInput").length === 1,
-          {
-            timeout: 2_000,
-            message: "replacement B session never received the reserved approved-plan wake",
-          },
-        );
+        await releaseAndDrain;
+        await waitFor(() => newB.commands.some((command) => command.type === "SendInput"), {
+          timeout: 2_000,
+          message: "replacement B session never received the reserved approved-plan wake",
+        });
 
+        // The replacement's snapshot and another drain must not resend the claimed row.
+        await must(newB.activate, "replacement snapshot")();
+        await drainPendingInputsForRuntime(db, runtimeB.runtimeId);
+        await flushBackgroundWork();
+        const sends = newB.commands.filter((command) => command.type === "SendInput");
         expect(oldB.commands.filter((command) => command.type === "SendInput")).toHaveLength(0);
-        expect(newB.commands.filter((command) => command.type === "SendInput")).toHaveLength(1);
-        const [delivered] = await db
-          .select()
-          .from(pendingAgentInputs)
-          .where(eq(pendingAgentInputs.targetAgentId, seeded.coordinatorAgentId));
-        const replacementSend = newB.commands.find((command) => command.type === "SendInput");
-        expect(delivered?.dispatchClaimedAt).toBeInstanceOf(Date);
-        expect(delivered?.deliveryAttemptId).toBe(replacementSend?.deliveryAttemptId);
-        expect((await db.select().from(plans).where(eq(plans.id, planId)))[0]?.approvalStatus).toBe(
-          "approved",
-        );
-        expect(
-          await readTaskStatus(
-            db,
-            (await db.select().from(tasks).where(eq(tasks.id, seeded.taskId)))[0]?.id,
-          ),
-        ).toBe("running");
+        expect(sessionA.commands.filter((command) => command.type === "SendInput")).toHaveLength(0);
+        expect(sends).toHaveLength(1);
+        const delivered = await approvalInputs();
+        expect(delivered).toHaveLength(1);
+        expect(delivered[0]).toMatchObject({
+          id: wake.id,
+          notificationId: wake.notificationId,
+          payload: wake.payload,
+          deliveryAttemptId: sends[0]?.deliveryAttemptId,
+        });
+        expect(delivered[0]?.dispatchClaimedAt).toBeInstanceOf(Date);
+        expect(sends[0]).toMatchObject({
+          agentId: String(seeded.coordinatorAgentId),
+          text: wake.payload,
+        });
+        expect(typeof sends[0]?.deliveryAttemptId).toBe("string");
       } finally {
+        gate.release();
+        await releaseAndDrain?.catch(() => undefined);
+        unsubscribe?.();
         await terminatePeers(peers);
         await close();
         await destroyTestDatabase(pglite);

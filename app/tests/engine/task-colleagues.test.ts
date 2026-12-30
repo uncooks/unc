@@ -942,7 +942,7 @@ describe("validator mention admission", () => {
     withDb(async (db) => {
       const w = await world(db);
       const task = await loadTask(db, w.s.taskId);
-      const { validatorMentionRefusal } = await import("@/server/engine/task-colleagues");
+      const { validatorMentionRefusal } = await import("@/server/engine/validator-mention");
       expect(await validatorMentionRefusal(db, { task: { ...task, kind: "goal" } })).toMatch(
         /goal/,
       );

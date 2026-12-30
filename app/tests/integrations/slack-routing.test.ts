@@ -1,3 +1,4 @@
+import { runMailboxJobPass } from "../helpers/routing-fixtures";
 import type { AppDb } from "@/server/db/client";
 import {
   externalCauseGate,
@@ -9,7 +10,7 @@ import { rotateSlackInstallationStorage } from "@/server/integrations/slack/prov
 import { disableInstallationForStateFact } from "@/server/integrations/slack/state-facts";
 import { taskBotWakes } from "@/server/db/schema";
 import { processIntegrationDelivery } from "@/server/integrations/routing/processor";
-import { drainTaskInputMailbox } from "@/server/integrations/routing/mailbox";
+
 import { isSlackOriginChannelKey } from "@/lib/task-client-projection";
 import { mapUiEventWiresToTranscriptEvents } from "@/lib/chat-transcript-projection";
 import { uiEventWireFromRow } from "@/server/ui/event-wire";
@@ -17,7 +18,7 @@ import { prepareInboxAdmissionAccount } from "@/server/integrations/routing/admi
 import { prepareDirectoryRoutingMetadata } from "@/server/integrations/routing/metadata-authority";
 import { lockAccountNotDeleting } from "@/server/db/account-deletion-authority";
 import { composeTaskFieldForAgent } from "@/server/integrations/routing/agent-text";
-import { MemoryFileStorage } from "@/server/storage/testing";
+import { MemoryFileStorage } from "../helpers/memory-file-storage";
 import { setFileStorageForTests } from "@/server/storage";
 import * as runtimeCommands from "@/server/runtime/commands";
 import { checkedSpyOn } from "../helpers/runtime-command-mocks";
@@ -278,7 +279,7 @@ describe("slack core harness acceptance", () => {
       runtimeConnected.value = true;
       await connectAndStartDeferred(f);
       runtimeConnected.value = false;
-      await drainTaskInputMailbox(taskId, db);
+      await runMailboxJobPass(taskId, db);
       const transcript = await db.select().from(events).where(eq(events.taskId, taskId));
       const correction = transcript.find(
         (event) =>
@@ -1462,7 +1463,16 @@ describe("core path", () => {
     const authority = await import("@/server/integrations/slack/routing-authority");
     const sender = await import("@/server/integrations/slack/sender");
     const destinations = await import("@/server/integrations/slack/destinations");
-    return { ...routing, ...types, ...authority, ...sender, ...destinations };
+    const { slackPermissionWitnessSchema } =
+      await import("@/server/integrations/slack/witness-schema");
+    return {
+      ...routing,
+      ...types,
+      ...authority,
+      ...sender,
+      ...destinations,
+      slackPermissionWitnessSchema,
+    };
   }
   async function occurrence(
     f: Fixture,
@@ -1730,7 +1740,7 @@ describe("core path", () => {
         name: "core-room",
       });
       expect(
-        await m.listSlackDestinations(f.db, {
+        await m.createSlackDestinationLister()(f.db, {
           accountId: f.scaffold.accountId,
           projectId: f.scaffold.projectId,
         }),
@@ -1775,7 +1785,7 @@ describe("core path", () => {
         .set({ disabledAt: new Date(), disabledReason: "access_revoked" })
         .where(eq(projectIntegrations.id, f.context.binding.id));
       expect(
-        await m.listSlackDestinations(f.db, {
+        await m.createSlackDestinationLister()(f.db, {
           accountId: f.scaffold.accountId,
           projectId: f.scaffold.projectId,
         }),
@@ -1910,12 +1920,16 @@ describe("core path", () => {
         connection,
         principalUserId: f.scaffold.userId,
         recipientProviderUserId: HUMAN,
-        sourceTaskId: f.scaffold.taskId,
         accessTarget: row.accessTarget,
         body: "Your attention is needed",
         idempotencyKey: "notice",
       };
       const notice = await f.db.transaction((tx) => createIntegrationUserNotice(tx, input));
+      expect(notice).toMatchObject({
+        sourceProjectId: null,
+        sourceTaskId: null,
+        sourceChannelId: null,
+      });
       expect((await f.db.transaction((tx) => createIntegrationUserNotice(tx, input))).id).toBe(
         notice.id,
       );
@@ -1980,7 +1994,9 @@ describe("core path", () => {
         }).toThrow("outbound_send_authority_proof_missing");
       });
       const job = createIntegrationOutboxDispatchJob(f.db);
-      for (const claim of await job.claim(f.db, { limit: 10 })) await job.run(claim);
+      const claimed = await job.claim(f.db, { limit: 10 });
+      expect(claimed.map((row) => row.id)).toContain(op.id);
+      for (const claim of claimed) await job.run(claim);
       expect(
         f.client.calls
           .filter((call) => call.method === "conversations.open")
@@ -2003,12 +2019,20 @@ describe("core path", () => {
         status: "sent",
         payload: op.payload,
       });
+      const beforeRevocationAttempts = f.client.calls.length;
       await f.db.transaction((tx) => revokeIntegrationUserNotice(tx, notice.id));
       await expect(
         f.db.transaction((tx) =>
           enqueueOutboxOp(tx, { ...send, idempotencyKey: "revoked-notice" }),
         ),
       ).rejects.toMatchObject({ code: "destination_unauthorized" });
+      expect(
+        await f.db
+          .select()
+          .from(integrationOutbox)
+          .where(eq(integrationOutbox.userNoticeId, notice.id)),
+      ).toMatchObject([{ id: op.id, status: "sent" }]);
+      expect(f.client.calls).toHaveLength(beforeRevocationAttempts);
     } finally {
       setSlackRoutingClientFactory();
       await destroyTestDatabase(f.pglite);
@@ -4438,7 +4462,7 @@ describe("sponsored Slack wake bots", () => {
         runtimeConnected.value = true;
         await connectAndStartDeferred(f);
         runtimeConnected.value = false;
-        await drainTaskInputMailbox(f.task.id, db);
+        await runMailboxJobPass(f.task.id, db);
         const inputs = (await db.select().from(pendingAgentInputs)).filter(
           (item) => item.integrationDeliveryId === row.id,
         );
@@ -4447,7 +4471,7 @@ describe("sponsored Slack wake bots", () => {
           (await db.select().from(integrationInboxDeliveries)).find((item) => item.id === row.id)
             ?.decision,
         ).toBe(revoke ? "refused" : "followup");
-        await drainTaskInputMailbox(f.task.id, db);
+        await runMailboxJobPass(f.task.id, db);
         expect(
           (await db.select().from(pendingAgentInputs)).filter(
             (item) => item.integrationDeliveryId === row.id,
@@ -4698,7 +4722,7 @@ describe("sponsored Slack wake bots", () => {
       runtimeConnected.value = true;
       await connectAndStartDeferred(f);
       runtimeConnected.value = false;
-      await drainTaskInputMailbox(f.task.id, db);
+      await runMailboxJobPass(f.task.id, db);
       expect(
         (await db.select().from(pendingAgentInputs)).filter(
           (item) => item.integrationDeliveryId === row.id,

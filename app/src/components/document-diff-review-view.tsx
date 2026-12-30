@@ -60,8 +60,6 @@ export interface DocumentDiffReviewSubmitter {
   ) => Promise<boolean>;
 }
 
-export { DOCUMENT_DIFF_NO_CHANGES_COPY } from "@/lib/document-diff-copy";
-
 /**
  * The web drawer has something to compare: an earlier snapshot and at least
  * one changed field. Only then does it offer the changes | old | new switcher

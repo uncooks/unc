@@ -11,12 +11,7 @@ import { toSlackMessage, isSlackResponseUrl } from "@/server/integrations/slack/
 const MESSAGE_TEXT_MAX = 40_000;
 import { renderSlackOutboxText } from "@/server/integrations/slack/outbox-render";
 import { markdownToMrkdwn, restoreSpans } from "@/server/integrations/slack/mrkdwn";
-import {
-  ASK_USER_CALLBACK_ID,
-  ASK_USER_METADATA_VERSION,
-  buildAskUserModal,
-  extractAskUserAnswers,
-} from "@/server/integrations/slack/ask-user";
+import { ASK_USER_CALLBACK_ID, buildAskUserModal } from "@/server/integrations/slack/ask-user";
 
 describe("blocks", () => {
   /**
@@ -772,10 +767,6 @@ describe("ask user modal", () => {
     return Array.isArray(view.blocks) ? view.blocks.filter(isJsonObject) : [];
   }
 
-  function state(values: Record<string, JsonValue>): JsonValue {
-    return { values };
-  }
-
   describe("the modal", () => {
     it("converts Markdown and escapes prose before placing it in mrkdwn", () => {
       const view = buildAskUserModal({
@@ -783,7 +774,7 @@ describe("ask user modal", () => {
           { content: "**Ship it?** Read [the plan](https://example.com/plan) & confirm." },
         ],
         todoSeq: 1,
-        metadata: { v: ASK_USER_METADATA_VERSION, tok: "tok" },
+        metadata: { v: 1, tok: "tok" },
       });
       const [section] = blocksOf(view);
       expect((section?.text as JsonObject).text).toBe(
@@ -799,7 +790,7 @@ describe("ask user modal", () => {
           },
         ],
         todoSeq: 1,
-        metadata: { v: ASK_USER_METADATA_VERSION, tok: "tok" },
+        metadata: { v: 1, tok: "tok" },
       });
       const [section] = blocksOf(view);
       const text = (section?.text as JsonObject).text as string;
@@ -818,7 +809,7 @@ describe("ask user modal", () => {
       const view = buildAskUserModal({
         questions,
         todoSeq: 7,
-        metadata: { v: ASK_USER_METADATA_VERSION, tok: "tok" },
+        metadata: { v: 1, tok: "tok" },
       });
 
       expect(view.callback_id).toBe(ASK_USER_CALLBACK_ID);
@@ -853,7 +844,7 @@ describe("ask user modal", () => {
       const view = buildAskUserModal({
         questions: [{ content: "Pick", choices: ["a"] }, { content: "Type" }],
         todoSeq: 1,
-        metadata: { v: ASK_USER_METADATA_VERSION, tok: "tok" },
+        metadata: { v: 1, tok: "tok" },
       });
       const inputs = blocksOf(view).filter((b) => b.type === "input");
       // q0: select (required) + free text (optional override)
@@ -867,90 +858,12 @@ describe("ask user modal", () => {
       const view = buildAskUserModal({
         questions: [{ content: "Ship it?" }],
         todoSeq: 1,
-        metadata: { v: ASK_USER_METADATA_VERSION, tok: "tok", r: "https://hooks.slack.com/x" },
+        metadata: { v: 1, tok: "tok" },
       });
       expect(JSON.parse(view.private_metadata as string)).toEqual({
-        v: ASK_USER_METADATA_VERSION,
+        v: 1,
         tok: "tok",
-        r: "https://hooks.slack.com/x",
       });
-    });
-  });
-
-  describe("reading a submission", () => {
-    const choiceQuestions = [{ content: "Pick", choices: ["rewrite", "patch"] }];
-
-    it("maps a selected index back to the original choice text", () => {
-      const answers = extractAskUserAnswers(
-        choiceQuestions,
-        state({ q0: { choice: { selected_option: { value: "1" } } } }),
-      );
-      expect(answers).toEqual(["patch"]);
-    });
-
-    it("lets free text override the choice", () => {
-      const answers = extractAskUserAnswers(
-        choiceQuestions,
-        state({
-          q0: { choice: { selected_option: { value: "0" } } },
-          f0: { text: { value: "  neither — do nothing  " } },
-        }),
-      );
-      expect(answers).toEqual(["neither — do nothing"]);
-    });
-
-    it("falls through to the choice when the optional free text is untouched", () => {
-      // Slack sends `null`, not "", for an optional input nobody typed in.
-      const answers = extractAskUserAnswers(
-        choiceQuestions,
-        state({
-          q0: { choice: { selected_option: { value: "0" } } },
-          f0: { text: { value: null } },
-        }),
-      );
-      expect(answers).toEqual(["rewrite"]);
-    });
-
-    it("refuses a select index we did not mint", () => {
-      for (const value of ["2", "-1", "1.5", "0x1", "", "999999999999"]) {
-        expect(
-          extractAskUserAnswers(
-            choiceQuestions,
-            state({ q0: { choice: { selected_option: { value } } } }),
-          ),
-        ).toBeNull();
-      }
-    });
-
-    it("refuses a malformed or missing state rather than inventing an answer", () => {
-      expect(extractAskUserAnswers(choiceQuestions, undefined)).toBeNull();
-      expect(extractAskUserAnswers(choiceQuestions, {})).toBeNull();
-      expect(extractAskUserAnswers(choiceQuestions, state({}))).toBeNull();
-      expect(extractAskUserAnswers(choiceQuestions, state({ q0: {} }))).toBeNull();
-      expect(
-        extractAskUserAnswers(
-          choiceQuestions,
-          state({ q0: { choice: { selected_option: "nope" } } }),
-        ),
-      ).toBeNull();
-      // Whitespace-only free text is not an answer; with no choice behind it the
-      // whole submission is unreadable.
-      expect(
-        extractAskUserAnswers([{ content: "Type" }], state({ f0: { text: { value: "   " } } })),
-      ).toBeNull();
-    });
-
-    it("returns one answer per question, positionally", () => {
-      const answers = extractAskUserAnswers(
-        [{ content: "A", choices: ["a1", "a2"] }, { content: "B" }],
-        state({
-          q0: { choice: { selected_option: { value: "1" } } },
-          f1: { text: { value: "b answer" } },
-        }),
-      );
-      // Arity is load-bearing: answerQuestionCore throws mid-delivery on a
-      // mismatch, which would abort after the claim.
-      expect(answers).toEqual(["a2", "b answer"]);
     });
   });
 

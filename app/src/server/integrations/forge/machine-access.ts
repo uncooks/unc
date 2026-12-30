@@ -26,7 +26,7 @@ export async function placeableAccount(tx: AppDbOrTx, account: string) {
  where id=any(array(select id from ready))`);
 }
 
-export interface Attachment {
+interface Attachment {
   projectId: string;
   remoteId: string;
   accountId: string;
@@ -35,14 +35,13 @@ export interface Attachment {
   forgeRepoId: string;
 }
 
-export async function accessChanged(tx: Tx, r: Attachment, hint?: (id: string) => void) {
+export async function accessChanged(tx: Tx, r: Attachment) {
   await refresh(
     tx,
     r.accountId,
     sql`select id remote_id,project_id,null::text sha from project_git_remotes
    where id=${r.remoteId} and project_id=${r.projectId} and account_id=${r.accountId}
    and git_provider=${r.provider} and forge_repo_id=${r.forgeRepoId} and split_part(origin,'://',2)=${r.host}`,
-    hint,
     r,
   );
 }
@@ -57,13 +56,7 @@ export async function grantAccessChanged(tx: Tx, account: string, ids: string[])
   );
 }
 
-async function refresh(
-  tx: Tx,
-  account: string,
-  affected: SQL,
-  hint?: (id: string) => void,
-  repo?: Attachment,
-) {
+async function refresh(tx: Tx, account: string, affected: SQL, repo?: Attachment) {
   let after: string | undefined;
   for (;;) {
     const page: { id: string }[] = (
@@ -86,7 +79,6 @@ async function refresh(
     ).rows;
     for (const { id } of page) {
       await recheckCiAccess(tx, id);
-      hint?.(id);
       after = id;
     }
     if (page.length < 32) break;

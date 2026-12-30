@@ -1,18 +1,4 @@
-/**
- * External task-state contracts — MCP, tRPC, and the two WebSockets.
- *
- * Every outward-facing surface switches to the composite state together. There
- * are no mixed-version fields, no per-client capability negotiation and no
- * missing-snapshot fallback: after activation an absent or invalid snapshot is
- * a hard invariant failure, not something a serializer papers over.
- *
- * The one thing that genuinely differs per surface is **date encoding**, and
- * getting it wrong is silent: `JSON.stringify` will happily emit ISO strings
- * for a schema that claims `Date`, and the mismatch only shows up as a parse
- * failure in production. So each surface's encoding is frozen in
- * {@link EXTERNAL_SURFACE_MATRIX} and the two WebSocket schemas are kept
- * deliberately separate rather than folded into one "WS payload".
- */
+/** MCP task-state projections. */
 
 import { z } from "zod";
 import {
@@ -25,114 +11,12 @@ import {
   taskOutcomeEnum,
   taskPhaseEnum,
   taskStateHealthEnum,
-  type AssessMode,
-  type PlanGate,
   type TaskClosureCause,
   type TaskOutcome,
-  type TaskPhase,
-  type TaskStateHealth,
 } from "@/lib/task-state/axes";
-import { taskPresentationSchema } from "@/lib/task-state/presentation-dto";
 import { closureCauseLabel } from "@/lib/task-state/presentation";
-import {
-  activityArraySchema,
-  attentionArraySchema,
-  modeArraySchema,
-  type TaskActivity,
-  type TaskAttention,
-  type TaskMode,
-} from "@/lib/task-state/sets";
+import { activityArraySchema, attentionArraySchema, modeArraySchema } from "@/lib/task-state/sets";
 import type { TaskState } from "@/lib/task-state/state";
-
-// ---------------------------------------------------------------------------
-// Filters
-// ---------------------------------------------------------------------------
-
-/**
- * The task-state filter the client cache applies to cached task cards.
- *
- * **Semantics: OR within an axis, AND across axes.** `{ phase: ["plan"],
- * planGate: ["awaiting_user"] }` means "planning and awaiting approval". An
- * omitted axis constrains nothing; an explicitly empty array also constrains
- * nothing (it is an OR over no alternatives, and treating it as "match
- * nothing" would make a UI that clears
- * its filter chips silently return zero rows).
- *
- * For the three set axes, a state matches when its set CONTAINS at least one of
- * the requested members — not when the sets are equal. A task that is both
- * working and running CI matches `activity: ["ci"]`.
- *
- * **`outcome` is the one nullable axis, and `null` is a selectable member.**
- * `outcome` is `null` exactly while a task is live, so `{ outcome: [null] }`
- * means "still open" and `{ outcome: [null, "error"] }` means "open or failed" —
- * the most obvious dashboard filters there are. Excluding `null` would make
- * them unrepresentable and quietly turn every outcome filter into "closed
- * tasks only".
- */
-export interface TaskStateFilterInput {
-  readonly phase?: readonly TaskPhase[];
-  /** `null` selects LIVE tasks. */
-  readonly outcome?: readonly (TaskOutcome | null)[];
-  readonly planGate?: readonly PlanGate[];
-  readonly assessMode?: readonly AssessMode[];
-  readonly attention?: readonly TaskAttention[];
-  readonly activity?: readonly TaskActivity[];
-  readonly mode?: readonly TaskMode[];
-  readonly health?: readonly TaskStateHealth[];
-}
-
-/**
- * OR within an axis: an absent or empty filter list constrains nothing.
- *
- * `T` admits `null` so the nullable `outcome` axis uses this same predicate
- * rather than a hand-written special case — a `null` member matches a live task
- * exactly the way a named member matches its own outcome.
- */
-function scalarAxisMatches<T extends string | null>(
-  requested: readonly T[] | undefined,
-  value: T,
-): boolean {
-  if (requested === undefined || requested.length === 0) return true;
-  return requested.includes(value);
-}
-
-/** OR within an axis, over set membership: the state's set must contain one of the requested members. */
-function setAxisMatches<T extends string>(
-  requested: readonly T[] | undefined,
-  values: readonly T[],
-): boolean {
-  if (requested === undefined || requested.length === 0) return true;
-  return requested.some((member) => values.includes(member));
-}
-
-/**
- * Does `state` satisfy `filter`? Pure — the same predicate the SQL layer must
- * reproduce in Wave 4, kept here so a unit test can pin the semantics before
- * any query is written.
- *
- * `outcome` is nullable on the state and `null` is a legal filter member, so a
- * live task matches an absent filter, an empty one, or any filter naming
- * `null`. Wave 4's SQL must reproduce that: `outcome IN (…)` alone silently
- * drops the `null` member, so a filter containing it needs an explicit
- * `outcome IS NULL OR …` arm.
- */
-export function matchesTaskStateFilter(
-  state: Pick<
-    TaskState,
-    "phase" | "outcome" | "planGate" | "assessMode" | "attention" | "activity" | "mode" | "health"
-  >,
-  filter: TaskStateFilterInput,
-): boolean {
-  if (!scalarAxisMatches(filter.phase, state.phase)) return false;
-  if (!scalarAxisMatches<TaskOutcome | null>(filter.outcome, state.outcome)) return false;
-  if (!scalarAxisMatches(filter.planGate, state.planGate)) return false;
-  if (!scalarAxisMatches(filter.assessMode, state.assessMode)) return false;
-  if (!setAxisMatches(filter.attention, state.attention)) return false;
-  if (!setAxisMatches(filter.activity, state.activity)) return false;
-  if (!setAxisMatches(filter.mode, state.mode)) return false;
-  if (!scalarAxisMatches(filter.health, state.health)) return false;
-  return true;
-}
 
 // ---------------------------------------------------------------------------
 // MCP — plain JSON structure plus the text block tools actually render
@@ -298,70 +182,3 @@ export function formatTaskStateForMcp(state: TaskState): string {
   if (state.health !== "healthy") lines.push(`health: ${state.health}`);
   return lines.join("\n");
 }
-
-// ---------------------------------------------------------------------------
-// tRPC — superjson end to end, Dates preserved
-// ---------------------------------------------------------------------------
-
-/**
- * The tRPC projection: the full DTO with real `Date`s.
- *
- * tRPC in this codebase is superjson end to end, which is why `task.snapshot`
- * already hands the browser a full task row with live `Date` columns. Encoding
- * timestamps as strings here would be a gratuitous difference from every other
- * field on that query.
- */
-export const trpcTaskStateSchema = taskPresentationSchema;
-
-// ---------------------------------------------------------------------------
-// The surface matrix
-
-// ---------------------------------------------------------------------------
-
-export type ExternalSurface = "mcp" | "trpc" | "ws_user" | "ws_ui";
-
-export interface ExternalSurfaceContract {
-  /** How much of the state the surface carries. */
-  carries: "dto" | "state" | "card_projection";
-  /** How timestamps are encoded — or `none` when the payload carries no timestamp at all. */
-  dateEncoding: "iso_string" | "superjson_date" | "none";
-  note: string;
-}
-
-/**
- * Every external surface that carries task state, and exactly what it carries.
- *
- * `satisfies Record<ExternalSurface, …>` so Wave 4 cannot convert four surfaces
- * and forget the fifth, and so each surface's date encoding is a reviewed
- * decision rather than whatever the first serializer happened to do.
- */
-export const EXTERNAL_SURFACE_MATRIX = {
-  mcp: {
-    carries: "state",
-    dateEncoding: "iso_string",
-    note: "MCP tool results. Structured mcpTaskStateSchema plus the formatTaskStateForMcp text block; no availableActions — agents act through their own tools. list_tasks filters and returns the compact taskStatusEnum status.",
-  },
-  trpc: {
-    carries: "dto",
-    dateEncoding: "superjson_date",
-    note: "tRPC is superjson end to end, matching task.snapshot's existing full-row Date behaviour.",
-  },
-  ws_user: {
-    carries: "card_projection",
-    dateEncoding: "none",
-    note: "Plain JSON.stringify/JSON.parse socket. A `type`-discriminated userSignalSchema member scoped by projectId+taskId like its siblings, carrying the date-free card projection so no coercion step exists; clients filter locally against the cached list.",
-  },
-  ws_ui: {
-    carries: "state",
-    dateEncoding: "superjson_date",
-    note: "TaskViews patch is an opaque superjson string; the slice schema applies after SuperJSON.parse, so Dates are real Dates.",
-  },
-} satisfies Record<ExternalSurface, ExternalSurfaceContract>;
-
-/** Every surface name, for exhaustive iteration in tests. */
-export const EXTERNAL_SURFACES = [
-  "mcp",
-  "trpc",
-  "ws_user",
-  "ws_ui",
-] as const satisfies readonly ExternalSurface[];

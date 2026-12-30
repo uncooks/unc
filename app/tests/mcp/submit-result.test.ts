@@ -1,13 +1,11 @@
+import { seedClientMcpAgent } from "../helpers/client-mcp-agent-fixture";
 import { getAuth } from "@/server/auth/auth";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { signUpAndCreateOrganization } from "../helpers/fixtures";
 import { members } from "@/server/db/schema";
 import { formatTaskRef } from "@/lib/unc-ref";
-import {
-  ensureManagerTask,
-  insertClientMcpManagerAgent,
-} from "@/server/engine/manager-provisioning";
+import { ensureManagerTask } from "@/server/engine/manager-provisioning";
 import { generatePat } from "@/server/mcp/pat";
 import { userApiTokens, taskAttachments } from "@/server/db/schema";
 import { readCoordinationText } from "../helpers/mcp-text";
@@ -51,7 +49,7 @@ import { buildMcpSession, scaffoldTask, scaffoldTaskDocumentSource } from "../he
 import { insertDocumentFixtures, docClientHeaders } from "../helpers/document-fixtures";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
-import { requestResultChanges } from "@/server/engine/results/review";
+import { requestResultChangesAs } from "@/server/engine/results/review";
 import {
   createDocumentProposal,
   documentProposalMutationCommand,
@@ -162,11 +160,11 @@ async function reopenForResubmission(
     .from(taskResults)
     .where(and(eq(taskResults.taskId, seeded.taskId), eq(taskResults.state, "open")));
   reopenSequence += 1;
-  await requestResultChanges(db, {
+  await requestResultChangesAs(db, {
     taskId: seeded.taskId,
     resultId: open?.resultId ?? "",
     attemptId: open?.attemptId ?? "",
-    actorUserId: seeded.userId,
+    actor: { kind: "user", id: seeded.userId },
     feedback: "Revise the Result.",
     commandId: `reopen-${String(reopenSequence)}`,
   });
@@ -283,7 +281,7 @@ describe("submit_result MCP", () => {
         userId: member.userId,
         projectId: seeded.projectId,
       });
-      const patAgent = await insertClientMcpManagerAgent(db, {
+      const patAgent = await seedClientMcpAgent(db, {
         taskId: patHost.id,
         roleId: seeded.coordinatorRoleId,
         agentConfig: { type: "claude", model: "none" },

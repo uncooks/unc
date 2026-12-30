@@ -122,14 +122,12 @@ export function slackSeedTargetsQuery(
       and(
         eq(projectIntegrations.accountIntegrationId, accountIntegrations.id),
         input.projectId ? eq(projectIntegrations.projectId, input.projectId) : undefined,
-        input.includeSettled
-          ? undefined
-          : seedTargetPendingSql(
-              projectIntegrations.projectId,
-              "slack",
-              accountIntegrations.id,
-              SLACK_SEED_CATALOG_VERSION,
-            ),
+        seedTargetPendingSql(
+          projectIntegrations.projectId,
+          "slack",
+          accountIntegrations.id,
+          SLACK_SEED_CATALOG_VERSION,
+        ),
         isNull(projectIntegrations.disabledAt),
         input.cursor ? gt(projectIntegrations.id, input.cursor) : undefined,
         or(

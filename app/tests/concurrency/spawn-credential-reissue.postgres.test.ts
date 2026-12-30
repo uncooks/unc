@@ -322,7 +322,7 @@ describePostgres("spawn credential reissue CAS", () => {
       const { CodeTargetRepositoryMismatchError } =
         await import("@/server/engine/code-target-launch");
       const { registerStubRuntimeSocket } = await import("@/server/runtime/connection");
-      const { HOST_RUNTIME_CAPABILITIES } = await import("@/server/runtime/protocol");
+      const { HOST_RUNTIME_CAPABILITIES } = await import("../helpers/runtime-capabilities");
       const repoUrl = "https://github.com/test/origin";
       const f = await scaffoldTask(seed.db, {
         taskStatus: "running",

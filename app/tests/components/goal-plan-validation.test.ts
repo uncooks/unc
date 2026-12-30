@@ -198,7 +198,6 @@ vi.mock("@/components/command-draft-provider", () => ({
 vi.mock("@/components/command-outbox-provider", async (original) => ({
   ...(await original<typeof import("@/components/command-outbox-provider")>()),
   useCommandOutbox: () => state.outbox,
-  useCommandQueueScope: () => undefined,
 }));
 vi.mock("@/lib/browser-command", async (original) => ({
   ...(await original<typeof import("@/lib/browser-command")>()),

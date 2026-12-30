@@ -35,10 +35,8 @@ import {
   dispatchPendingInputsForAgent,
 } from "@/server/engine/delivery";
 import { initiateCoordinatorDreaming } from "@/server/engine/lifecycle";
-import {
-  CLOSURE_REVIEW_DREAM_HOLD_MS,
-  holdTeardownForClosureReviewDream,
-} from "@/server/engine/closure-review-dream";
+import { CLOSURE_REVIEW_DREAM_HOLD_MS } from "@/server/engine/closure-review-dream-config";
+import { holdTeardownForClosureReviewDream } from "@/server/engine/closure-review-dream";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { resultAssessmentSafetyMessage } from "@/server/engine/messages/results";
 import { sendRuntimeCommand } from "@/server/runtime/commands";

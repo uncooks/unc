@@ -28,7 +28,7 @@ import {
 import { failEffect } from "@/server/task-state/effects/lease";
 import { settleEffectOwnerMutation } from "@/server/task-state/effects/settlement";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { commitTaskCardMutation } from "@/server/task-state/card-publication";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
@@ -223,7 +223,7 @@ describePostgres("cross-path canonical lock order", () => {
     return mcpCreateGoalChild(
       writer.db,
       fixture.session,
-      { user_managed: false, title, content: "Implement the exact child", workflow: "W" },
+      { user_managed: false, title, assignment: "Implement the exact child", workflow: "W" },
       hooks,
     );
   }

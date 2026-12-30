@@ -23,6 +23,7 @@ import {
   runGuardedTerminalCommand,
 } from "@/server/task-state/terminal-writers";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
+import { validationCredentials } from "../helpers/action-envelope";
 import { buildMcpSession, scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 
@@ -140,12 +141,16 @@ describe("task-state owner markers", () => {
           kind,
           ...(result
             ? {
-                resultAttempt: {
-                  projectId: fixture.projectId,
-                  resultId: result.resultId,
-                  attemptId: result.attemptId,
-                  commitSha: null,
-                },
+                ingress: "browser" as const,
+                renderedRequest: (
+                  await validationCredentials(db, fixture.taskId, {
+                    kind: "result_attempt",
+                    resultId: result.resultId,
+                    attemptId: result.attemptId,
+                  })
+                ).request,
+                participantUserId: fixture.userId,
+                requesterUserId: fixture.userId,
               }
             : {}),
         });
@@ -317,7 +322,6 @@ describe("task-state owner markers", () => {
         taskId: fixture.taskId,
         terminalEventId: closed.eventId,
         commandId: "stale-validation-reopen",
-        expectedRevision: closed.revision,
         ingress: "browser",
         actionOwner: { ownerKind: "task", ownerId: null },
         proposal: { type: "retry_error", toPhase: "execute" },
@@ -407,7 +411,6 @@ describe("task-state owner markers", () => {
         taskId: success.taskId,
         terminalEventId: closed.eventId,
         commandId: "marker-success-reopen",
-        expectedRevision: closed.revision,
         ingress: "browser" as const,
         actionOwner: { ownerKind: "task" as const, ownerId: null },
         proposal: { type: "success_followup" as const, toPhase: "execute" as const },
@@ -423,7 +426,6 @@ describe("task-state owner markers", () => {
         taskId: failed.taskId,
         terminalEventId: errored.eventId,
         commandId: "marker-error-reopen",
-        expectedRevision: errored.revision,
         ingress: "browser",
         actionOwner: { ownerKind: "task", ownerId: null },
         proposal: { type: "retry_error", toPhase: "execute" },

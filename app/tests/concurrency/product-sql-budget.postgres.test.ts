@@ -1,3 +1,4 @@
+import { HOST_RUNTIME_CAPABILITIES } from "../helpers/runtime-capabilities";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { runtimeReservationCountSql } from "@/server/task-state/runtime-capacity";
 import { MAX_RUNTIME_AGENTS } from "@/lib/runtime-limits";
@@ -128,13 +129,12 @@ import {
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import type { CommandAckMessage } from "@/server/runtime/protocol";
 import {
-  HOST_RUNTIME_CAPABILITIES,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
   runtimeCommandBodySchema,
   TOOLCHAINS_CAPABILITY,
 } from "@/server/runtime/protocol";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { actionCredentials } from "../helpers/action-envelope";

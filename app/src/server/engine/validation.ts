@@ -90,7 +90,6 @@ import { maybeRecycleValidator } from "@/server/engine/validator-session-lifecyc
 import { deferDispatchUntilCommit } from "@/server/scheduler/dispatch-collection";
 import { deferAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import {
-  openRound,
   passReportPayload,
   reporterRoleSlug,
   lockValidationRoundForPass,
@@ -100,7 +99,6 @@ import {
   joinRunningRound,
   settleRoundIfTerminal,
   userRequestValidationId,
-  type OpenValidationRoundResult,
   type ValidationRoundPass,
   type ValidationRoundRequester,
   type ValidationRoundTarget,
@@ -462,30 +460,6 @@ export async function planPassesForTarget(
     if (memory) passes.push(memory.pass);
   }
   return passes;
-}
-
-/** Atomically materialize the resubmission's re-verification and fresh pass list. */
-export async function scheduleReverificationForTarget(
-  db: AppDb,
-  input: { target: ValidationRoundTarget; commandId: string },
-): Promise<OpenValidationRoundResult | null> {
-  const publication = captureValidationEntityPublication(db);
-  const result = await withNotificationPublicationTransaction(db, async (tx) => {
-    const passes = await planPassesForTarget(tx, input.target);
-    if (passes.length === 0) return null;
-    return openRound(
-      tx,
-      {
-        target: input.target,
-        requester: { kind: "system", validatorOwnerTaskId: input.target.taskId },
-        passes,
-        commandId: input.commandId,
-      },
-      publication,
-    );
-  });
-  await publication.publish();
-  return result;
 }
 
 /**
@@ -883,13 +857,6 @@ export async function requestValidation(
     requesterUserId?: string;
     /** Explicit human admission authority, independent of requester attribution. */
     participantUserId?: string;
-    /** Exact submitted Result attempt for a Result validation pass. */
-    resultAttempt?: {
-      projectId: string;
-      resultId: string;
-      attemptId: string;
-      commitSha: string | null;
-    };
   },
 ): Promise<{ validationId: string; deduped: boolean }> {
   const { taskId, kind } = input;
@@ -911,15 +878,14 @@ export async function requestValidation(
   const stableCommandId = input.commandId ?? ulid();
   const renderedTarget = renderedRequest?.target;
   const requestedResultAttempt =
-    input.resultAttempt ??
-    (renderedTarget?.kind === "result_attempt"
+    renderedTarget?.kind === "result_attempt"
       ? {
           projectId: task.projectId,
           resultId: renderedTarget.resultId,
           attemptId: renderedTarget.attemptId,
           commitSha: null,
         }
-      : undefined);
+      : undefined;
   let mentioned: { agentId: number; roleSlug: string } | undefined;
   if (input.validatorAgentId !== undefined) {
     const [row] = await db

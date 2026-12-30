@@ -478,7 +478,6 @@ type SlackRemoval = { binding: SlackProjectBindingView } & (
 );
 
 export interface McpDetailActions {
-  checkHealth?: () => Promise<void>;
   /** Supplies the latest authoritative access policy when an edit dispatches. */
   accessSource: IntegrationAccessSource;
   previewAccess: (input: {
@@ -3211,14 +3210,6 @@ export function McpConnectionDetailView({
           <SettingsRow label="Connection status">
             <div className="flex items-center gap-2">
               <IntegrationStatus status={integration.status} failureStatus={failureStatus} />
-              {actions.checkHealth ? (
-                <IntegrationActionButton
-                  icon={Activity}
-                  run={() => runAction(actions.checkHealth ?? (() => Promise.resolve()))}
-                >
-                  Check now
-                </IntegrationActionButton>
-              ) : null}
             </div>
           </SettingsRow>
         </div>

@@ -1026,7 +1026,7 @@ export const TASK_ENTITY_POSTHOC_PUBLICATION_ALLOWLIST = [
   },
   {
     file: "src/server/engine/review.ts",
-    maxCalls: 4,
+    maxCalls: 3,
     reason: "Post-hoc publication awaits task entity boundary migration.",
   },
   {
@@ -1046,7 +1046,7 @@ export const TASK_ENTITY_POSTHOC_PUBLICATION_ALLOWLIST = [
   },
   {
     file: "src/server/engine/todos.ts",
-    maxCalls: 4,
+    maxCalls: 3,
     reason: "Post-hoc publication awaits task entity boundary migration.",
   },
   {

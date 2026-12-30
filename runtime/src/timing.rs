@@ -192,38 +192,12 @@ impl TimedChild {
         }
         Ok(status)
     }
-
-    /// [`Child::wait_with_output`], timed from the end of `spawn()`.
-    pub fn wait_with_output(self) -> io::Result<Output> {
-        let Self {
-            child,
-            label,
-            spawn,
-            spawned_at,
-            finished,
-        } = self;
-        let output = child.wait_with_output();
-        if !finished {
-            finish_child(&label, spawn, spawned_at);
-        }
-        output
-    }
 }
 
-/// Timed replacements for [`Command::spawn`], [`Command::status`] and
-/// [`Command::output`].
+/// Spawn a child and measure its spawn and run times.
 pub trait TimedCommand {
-    /// [`Command::spawn`] with the call timed. Stdio is whatever the command
-    /// has configured, defaulting to inherit.
+    /// Stdio is whatever the command has configured, defaulting to inherit.
     fn timed_spawn(&mut self) -> io::Result<TimedChild>;
-    /// [`Command::status`]: spawn, then wait. Stdio as configured, default
-    /// inherit, which is what `status()` does too.
-    fn timed_status(&mut self) -> io::Result<ExitStatus>;
-    /// [`Command::output`] for a command with NO stdio configured: stdin
-    /// null, stdout and stderr captured. It sets all three, so a site that
-    /// configures any stream itself sets the rest explicitly and calls
-    /// [`Self::timed_spawn`] then [`TimedChild::wait_with_output`].
-    fn timed_output(&mut self) -> io::Result<Output>;
 }
 
 impl TimedCommand for Command {
@@ -258,18 +232,6 @@ impl TimedCommand for Command {
             spawned_at,
             finished: false,
         })
-    }
-
-    fn timed_status(&mut self) -> io::Result<ExitStatus> {
-        self.timed_spawn()?.wait()
-    }
-
-    fn timed_output(&mut self) -> io::Result<Output> {
-        self.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .timed_spawn()?
-            .wait_with_output()
     }
 }
 
@@ -1312,11 +1274,11 @@ mod tests {
     }
 
     #[test]
-    fn timed_output_keeps_output_defaults() {
+    fn deadline_output_keeps_output_defaults() {
         // `cat` returns at once only when stdin is null, as with `output()`.
         let out = Command::new("sh")
             .args(["-c", "cat; echo out; echo err >&2"])
-            .timed_output()
+            .deadline_output(TEST_SUCCESS_BUDGET)
             .unwrap();
         assert!(out.status.success());
         assert_eq!(out.stdout, b"out\n");
@@ -1326,10 +1288,10 @@ mod tests {
     #[test]
     fn jobs_accumulate_spawns_and_child_time() {
         begin_job();
-        Command::new("true").timed_status().unwrap();
+        Command::new("true").timed_spawn().unwrap().wait().unwrap();
         Command::new("sh")
             .args(["-c", "sleep 0.05"])
-            .timed_output()
+            .deadline_output(TEST_SUCCESS_BUDGET)
             .unwrap();
         let totals = end_job();
         assert_eq!(totals.spawns, 2);
@@ -1338,7 +1300,7 @@ mod tests {
         // is bounded below by it.
         assert!(totals.spawn + totals.child >= Duration::from_millis(50));
         // Outside a job nothing accumulates.
-        Command::new("true").timed_status().unwrap();
+        Command::new("true").timed_spawn().unwrap().wait().unwrap();
         assert_eq!(end_job(), SpawnTotals::default());
     }
 

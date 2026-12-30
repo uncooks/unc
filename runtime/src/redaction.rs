@@ -428,11 +428,6 @@ impl Redactor {
     }
 }
 
-/// Redact every decoded string value in an export JSON/JSONL member.
-pub fn redact_json_strings(value: &mut Value) {
-    global().redact_json_strings(value);
-}
-
 impl Registry {
     fn mark_full(&mut self) {
         self.full = true;

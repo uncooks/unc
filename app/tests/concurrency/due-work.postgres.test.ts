@@ -617,7 +617,6 @@ describePostgres("generic due work under PostgreSQL overlap", () => {
         ...safetyColumns,
         id,
         token: initial.claimToken,
-        nextDueAt: null,
         now: at(60_001),
       }),
     ).toBe(false);
@@ -648,7 +647,6 @@ describePostgres("generic due work under PostgreSQL overlap", () => {
           ...safetyColumns,
           id,
           token,
-          nextDueAt: null,
           now: NOW,
         });
       let first: Promise<boolean> | undefined;

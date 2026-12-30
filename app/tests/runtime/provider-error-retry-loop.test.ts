@@ -98,7 +98,6 @@ import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import { seedSubmittedGoalChildResult, seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { uiEventWireFromRowOrNull } from "@/server/ui/event-wire";
 import {
-  latestAgentStateFromUiEvents,
   latestErrorDetailFromUiEvents,
   latestWorkingActivityFromUiEvents,
 } from "@/lib/working-activity-from-ui-events";
@@ -136,7 +135,7 @@ import {
   dispatchManualAgentSpawn,
 } from "@/server/engine/spawn-repair";
 import * as spawnRepairModule from "@/server/engine/spawn-repair";
-import { drainTaskQuiescenceJobs } from "@/server/engine/task-quiescence-job";
+import { runQuiescenceForTask } from "../helpers/quiescence-job";
 import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 import {
   handleRuntimeSignal,
@@ -149,13 +148,13 @@ import { readSchedulerRetryResumeCandidates } from "@/server/scheduler/tick";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import {
-  cancelValidationRound,
   openRound,
   promoteDeferredValidationPasses,
   settleRoundIfTerminal,
 } from "@/server/engine/validation-rounds";
+import { runValidationCancellation } from "../helpers/validation-cancellation";
 import { failRunningValidationsForAgent, requestValidation } from "@/server/engine/validation";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { rearmEffect } from "@/server/task-state/effects/rearm";
 import {
@@ -1309,7 +1308,7 @@ describe("a review dream interrupted by a provider overload on a goal-owned chil
 
     const quiesce = async () => {
       await flushBackgroundWork();
-      await drainTaskQuiescenceJobs(db, { taskId: child.taskId });
+      await runQuiescenceForTask(db, { taskId: child.taskId });
       await flushBackgroundWork();
     };
 
@@ -1929,7 +1928,7 @@ describe("scheduled retry validator authority", () => {
       agentId: value.validator.id,
       testHooks: {
         afterSelection: async () => {
-          await cancelValidationRound(value.f.db, {
+          await runValidationCancellation(value.f.db, {
             roundId: value.roundId,
             target: {
               kind: "result",
@@ -2940,7 +2939,7 @@ describe("what a state signal puts on the UI wire", () => {
     const activity = latestWorkingActivityFromUiEvents(wire, f.agentId);
     expect(activity).not.toBeNull();
     expect(activity?.since).toBeTruthy();
-    expect(latestAgentStateFromUiEvents(wire, f.agentId)).toBe("working");
+    expect((await row(f)).state).toBe("working");
   });
 
   it("carries a policy refusal's provider message to the status line and the transcript", async () => {
@@ -3169,7 +3168,7 @@ describe("what an exit does with an armed marker", () => {
 
     // And the fence still holds: reconnect auto-resume stands down.
     vi.mocked(sendRuntimeCommand).mockClear();
-    await resumeInterruptedAgents(f.db, f.runtimeId);
+    await resumeInterruptedAgents(f.db, { runtimeId: f.runtimeId });
     expect((await row(f, f.workerId)).state).toBe("unknown");
     expect(spawnCommandsFor(f.workerId)).toHaveLength(0);
   });
@@ -3316,7 +3315,7 @@ describe("what a socket close does with an armed marker", () => {
       await reconnect(f);
       expect(localReadySessions().some((session) => session.runtimeId === f.runtimeId)).toBe(true);
       vi.mocked(sendRuntimeCommand).mockClear();
-      await resumeInterruptedAgents(f.db, f.runtimeId);
+      await resumeInterruptedAgents(f.db, { runtimeId: f.runtimeId });
 
       // Runtime process evidence, not command acceptance, owns the live state.
       expect((await row(f, f.workerId)).state).toBe("unknown");
@@ -3348,7 +3347,7 @@ describe("what a socket close does with an armed marker", () => {
 
     await reconnect(f);
     vi.mocked(sendRuntimeCommand).mockClear();
-    await resumeInterruptedAgents(f.db, f.runtimeId);
+    await resumeInterruptedAgents(f.db, { runtimeId: f.runtimeId });
     expect(spawnCommandsFor(f.workerId)).toHaveLength(0);
     expect((await row(f, f.workerId)).state).toBe("errored");
   });
@@ -3379,7 +3378,7 @@ describe("what a socket close does with an armed marker", () => {
 
     await reconnect(f);
     vi.mocked(sendRuntimeCommand).mockClear();
-    await resumeInterruptedAgents(f.db, f.runtimeId);
+    await resumeInterruptedAgents(f.db, { runtimeId: f.runtimeId });
     expect((await row(f, f.workerId)).state).toBe("unknown");
     expect(spawnCommandsFor(f.workerId)).toHaveLength(0);
   });
@@ -3400,7 +3399,7 @@ describe("what a socket close does with an armed marker", () => {
 
     await reconnect(f);
     vi.mocked(sendRuntimeCommand).mockClear();
-    await resumeInterruptedAgents(f.db, f.runtimeId);
+    await resumeInterruptedAgents(f.db, { runtimeId: f.runtimeId });
     await resumeRetryParkedAgent(f.db, { agentId: f.workerId });
 
     expect((await row(f, f.workerId)).state).toBe("unknown");

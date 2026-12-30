@@ -41,7 +41,6 @@ import {
   signalEnvelopeSchema,
   runtimeSignalSchema,
   type RuntimeSignal,
-  type SignalEnvelope,
 } from "@/server/runtime/protocol";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { createTestDatabase, destroyTestDatabase, observeTestDatabase } from "../helpers/db";
@@ -51,6 +50,8 @@ import { testSignalContext } from "../helpers/runtime-signal";
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import { useFakeContentionClock } from "../helpers/contention-clock";
 import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
+
+type SignalEnvelope = ReturnType<typeof signalEnvelopeSchema.parse>;
 
 vi.mock("@/server/runtime/connection", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/runtime/connection")>();

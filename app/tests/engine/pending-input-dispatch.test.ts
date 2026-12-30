@@ -83,7 +83,7 @@ import { scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 import { createValidatorTopology, preparedValidatorFor } from "../helpers/fixtures";
 import { createTestRuntime, seedRuntimeAuthorityGates } from "../helpers/runtime-fixtures";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { requestPlanValidationLifecycle } from "@/server/engine/plan-validation";
 import { requestResultValidationLifecycle } from "@/server/engine/result-validation-lifecycle";
 import {

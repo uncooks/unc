@@ -3,7 +3,7 @@ import * as runtimeCommands from "@/server/runtime/commands";
 import { checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { acceptRuntimeCommandWithProcessEvidence } from "../helpers/runtime-command-lifecycle";
 import { agents, runtimes, schedulerWakeups } from "@/server/db/schema";
-import { IDLE_AGENT_PROCESS_TTL_MS, isReversibleIdleRest } from "@/server/engine/idle-agent-park";
+import { IDLE_AGENT_PROCESS_TTL_MS, isReversibleIdleRest } from "@/server/engine/idle-agent-rest";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { runtimeFutureDeadline } from "@/server/scheduler/runtime-pass";
 import type { RuntimeStageContext } from "@/server/scheduler/types";

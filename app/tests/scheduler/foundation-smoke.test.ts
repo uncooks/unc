@@ -7,7 +7,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { runtimes, schedulerWakeups } from "@/server/db/schema";
 import {
-  addWaitingRuntime,
   assertWakeupLease,
   claimDueWakeups,
   completeWakeup,
@@ -105,9 +104,10 @@ describe("durable scheduler foundation", () => {
     expect(await claim(new Date(now.getTime() + 4999))).toEqual([]);
     const [second] = await claim(new Date(now.getTime() + 5000));
     if (!second) throw new Error("missing future claim");
-    await db.transaction((tx) =>
-      addWaitingRuntime(tx, runtimeId, [runtimeId, "waiting", "waiting"], { now }),
-    );
+    await db
+      .update(schedulerWakeups)
+      .set({ waitingRuntimeIds: ["waiting"] })
+      .where(eq(schedulerWakeups.runtimeId, runtimeId));
     await completeWakeup(db, runtimeId, second.leaseToken, { failed: false, nextDueAt: null, now });
     const [dormant] = await db.select().from(schedulerWakeups);
     expect(dormant?.dueAt).toBeNull();
@@ -189,7 +189,6 @@ describe("durable scheduler foundation", () => {
         ...columns(),
         id: runtimeId,
         token: "wrong",
-        nextDueAt: null,
         now,
       }),
     ).toBe(false);
@@ -198,7 +197,7 @@ describe("durable scheduler foundation", () => {
         ...columns(),
         id: runtimeId,
         token: first.claimToken,
-        nextDueAt: new Date(now.getTime() + 5000),
+        outcome: { next: new Date(now.getTime() + 5000) },
         now,
       }),
     ).toBe(true);
@@ -230,7 +229,6 @@ describe("durable scheduler foundation", () => {
         ...columns(),
         id: runtimeId,
         token: retry.claimToken,
-        nextDueAt: null,
         now,
       }),
     ).toBe(false);

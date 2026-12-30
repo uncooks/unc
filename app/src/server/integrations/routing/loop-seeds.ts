@@ -163,8 +163,6 @@ export interface SeedRecoveryProgress {
   pending?: SeedTarget[];
   nextCursor?: string | null;
   done?: boolean;
-  unfinished?: boolean;
-  held?: number;
 }
 
 /** Bounded recovery; settled rows and outstanding demands survive process restarts. */
@@ -177,7 +175,6 @@ export async function reconcileIntegrationLoopSeeds(
     maxPages?: number;
     maxMs?: number;
     progress?: SeedRecoveryProgress;
-    startup?: boolean;
     /** Forge and Slack use independent recovery lanes. */
     mode?: "remote-forge" | "slack";
   } = {},
@@ -215,20 +212,10 @@ export async function reconcileIntegrationLoopSeeds(
         const pageInput = {
           cursor: progress.cursor,
           limit,
-          ...(options.startup ? { includeSettled: true } : {}),
         };
         const page =
           provider.id === "github" || provider.id === "gitlab"
-            ? await listRemoteForgeSeedTargets(
-                db,
-                provider.id,
-                pageInput,
-                options.startup
-                  ? () => {
-                      progress.held = (progress.held ?? 0) + 1;
-                    }
-                  : undefined,
-              )
+            ? await listRemoteForgeSeedTargets(db, provider.id, pageInput)
             : await provider.listSeedTargets?.(db, pageInput);
         if (!page) throw new Error("seed_provider_unavailable");
         options.signal?.throwIfAborted();
@@ -262,10 +249,7 @@ export async function reconcileIntegrationLoopSeeds(
             // Nonwaiting and scheduler-only: never wait here while retaining provider owners.
             const lock = await tx.execute<{ locked: boolean }>(sql`SELECT pg_try_advisory_xact_lock(
             hashtextextended(${seedTargetLockKey(target.projectId, provider.id, storageKey)}, 0)) AS locked`);
-            if (!lock.rows[0]?.locked) {
-              if (options.startup) progress.unfinished = true;
-              return false;
-            }
+            if (!lock.rows[0]?.locked) return false;
             if (provider.seedCatalogVersion !== undefined) {
               const check = await tx.execute<{ pending: boolean }>(
                 sql`SELECT ${seedTargetPendingSql(
@@ -275,18 +259,6 @@ export async function reconcileIntegrationLoopSeeds(
                   provider.seedCatalogVersion,
                 )} AS pending`,
               );
-              if (options.startup) {
-                const verification = await tx.execute<{ outstanding: boolean }>(
-                  sql`SELECT ${seedTargetPendingSql(
-                    target.projectId,
-                    provider.id,
-                    storageKey,
-                    provider.seedCatalogVersion,
-                    true,
-                  )} AS outstanding`,
-                );
-                if (verification.rows[0]?.outstanding) progress.unfinished = true;
-              }
               if (!check.rows[0]?.pending) return false;
             }
             options.signal?.throwIfAborted();
@@ -342,7 +314,6 @@ export async function reconcileIntegrationLoopSeeds(
       progress.cursor = undefined;
     } else progress.cursor = progress.nextCursor;
   }
-  if (options.startup && (failed || attempted || !providers.length)) progress.unfinished = true;
   progress.done = progress.providerIndex >= providers.length;
   if (failed)
     logRoutingDiagnostic({ stage: "worker", code: "retryable_failure", reason: "delivery_failed" });
@@ -369,7 +340,7 @@ export function createIntegrationLoopSeedJob(
     planCases: () =>
       mode === "remote-forge"
         ? (["github", "gitlab"] as const).flatMap((provider) =>
-            (["first", "resume", "project", "settled"] as const).map((variant) => ({
+            (["first", "resume", "project"] as const).map((variant) => ({
               key: `integration-remote-forge-loop-seeds:${provider}:${variant}`,
               selectiveOn: ["project_git_remotes.git_provider", "project_git_remotes.id"],
               build: (db: AppDb) =>
@@ -380,13 +351,12 @@ export function createIntegrationLoopSeedJob(
                     limit: 4,
                     cursor: variant === "resume" ? "plan-cursor" : undefined,
                     projectId: variant === "project" ? "plan-project" : undefined,
-                    includeSettled: variant === "settled",
                   },
                   4,
                 ).getSQL(),
             })),
           )
-        : (["first", "resume", "project", "settled"] as const).map((variant) => ({
+        : (["first", "resume", "project"] as const).map((variant) => ({
             key: `integration-loop-seeds:slack:${variant}`,
             selectiveOn: [
               "account_integrations.provider",
@@ -400,7 +370,6 @@ export function createIntegrationLoopSeedJob(
                   limit: 4,
                   cursor: variant === "resume" ? "plan-cursor" : undefined,
                   projectId: variant === "project" ? "plan-project" : undefined,
-                  includeSettled: variant === "settled",
                 },
                 4,
               ).getSQL(),
@@ -445,29 +414,5 @@ export function createIntegrationLoopSeedJob(
       // An unfinished cycle continues at base cadence.
       return { worked: attempted > 0 || !progress.done };
     },
-  };
-}
-
-/** Volatile cursors only accelerate a single scan. Durable applied versions and
- * demands, including those in backoff, are authoritative on every restart. */
-export function createSeedCatchUp(db: AppDb, mode: "slack" | "remote-forge") {
-  let progress: SeedRecoveryProgress = { providerIndex: 0 };
-  return async (
-    budget: { maxPages?: number; maxTargets?: number; maxMs?: number; pageSize?: number } = {},
-  ) => {
-    const result = await reconcileIntegrationLoopSeeds(db, {
-      ...budget,
-      mode,
-      startup: true,
-      progress,
-    });
-    const { done, unfinished, held = 0 } = progress;
-    if (done) progress = { providerIndex: 0 };
-    return {
-      ...result,
-      held,
-      status: !done ? "scanning" : unfinished ? "retry" : held ? "held" : "settled",
-      retryInMs: done && unfinished ? 1000 : 0,
-    } as const;
   };
 }

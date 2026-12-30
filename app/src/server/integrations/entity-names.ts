@@ -85,12 +85,8 @@ export async function readEntityNamesForIds(
  * Ids without a row, with an unknown verdict, or whose row has gone stale are
  * absent: the caller asks the provider.
  *
- * Freshness is the name TTL (24h). `user_change` ages only LINKED users' rows
- * (`handleUserChangeEvent` drops unlinked ids before writing anything), and
- * unlinked people are exactly who this verdict gates. So an unlinked verdict
- * can trail Slack by up to a day: a reactivated person may go unpinged until it
- * expires, a deactivated one still reads as a person (Slack notifies nobody).
- * Bot status never changes for an id, so no bot is ever let through by age.
+ * Freshness is the name TTL (24h). A Slack `user_change` state fact ages
+ * the installation-scoped row; the next lookup may revalidate the cached verdict.
  */
 export async function readEntityPersonVerdicts(
   db: AppDb,

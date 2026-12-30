@@ -1,10 +1,4 @@
-import { gitlabBotCandidatesSql as candidatesSql } from "../connection-candidates";
-export {
-  GITLAB_BOT_PROJECT_SPECIFICITY,
-  GITLAB_BOT_TOKEN_INVALID,
-  gitlabBotMatchPathsSql,
-  gitlabBotCoverageEligibleSql,
-} from "../connection-candidates";
+export { GITLAB_BOT_TOKEN_INVALID, gitlabBotCoverageEligibleSql } from "../connection-candidates";
 import { sql } from "drizzle-orm";
 import type { SealedEnvelope } from "@/lib/sealed-secret";
 import { gitlabBotConfigSchema } from "@/server/db/json-types";
@@ -29,7 +23,6 @@ export async function loadGitlabBotEnvelope(
 
 export const gitlabBotCoverageSource: CoverageSource = {
   kind: "gitlab_bot",
-  candidatesSql,
   async issueCredential(db, candidate) {
     const [row] = await db
       .select({ config: accountIntegrations.config })
@@ -76,24 +69,4 @@ export function repoUrlHost(repoUrl: string): string | null {
   } catch {
     return null;
   }
-}
-
-/**
- * Whether a GitLab user id is a bot of the project's account on the repo host,
- * whatever the bot's grants or health. Notes by those users are unc's own.
- */
-export async function isAccountGitlabBotUser(
-  db: AppDbOrTx,
-  input: { accountId: string; host: string; userId: string },
-): Promise<boolean> {
-  const result = await db.execute<{ found: boolean }>(sql`
-    SELECT EXISTS (
-      SELECT 1 FROM account_integrations
-      WHERE provider = 'gitlab_bot'
-        AND account_id = ${input.accountId}
-        AND config->>'host' = ${input.host}
-        AND config->>'botUserId' = ${input.userId}
-    ) AS found
-  `);
-  return result.rows[0]?.found === true;
 }

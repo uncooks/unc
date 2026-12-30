@@ -13,6 +13,8 @@ import {
   seedGitlabHistory,
   armLinkedPublication,
 } from "../helpers/machine-plans";
+import { accessChanged, placeableAccount } from "@/server/integrations/forge/machine-access";
+import { runtimeRepositoryDemandSql } from "@/server/runtime/repository-reach";
 import { createForgeMachineJobs } from "@/server/integrations/forge/machine-jobs";
 import { executeDueWorkItem as executeMachine } from "@/server/scheduler/due-work";
 import { proofOwners, signedHints } from "@/server/integrations/forge/ci-gitlab";
@@ -27,7 +29,7 @@ import {
   type ControlPlaneToRuntimeMessage,
 } from "@/server/runtime/protocol";
 import type { RuntimeRelayRequest } from "@/server/replica/runtime-port";
-import { recoverTerminalRequest, pinnedBody } from "@/server/engine/results/pinned-request";
+import { recover, pinnedBody } from "@/server/engine/results/pinned-request";
 import {
   preparePinnedFence,
   lockPinnedPublication,
@@ -57,7 +59,7 @@ import { restoreRuntimeRelayError } from "@/server/replica/runtime";
 import { GITHUB_APP_ENV_KEYS, loadGithubAppCredentials } from "@/server/git/github-app/config";
 import { storeGithubAppConversion } from "@/server/git/github-app/manifest";
 import { FAKE_GITHUB_APP_CREDENTIALS } from "../helpers/fake-github-app";
-import { recordRepositoryObservations } from "@/server/git/repository-conflict";
+import { recordRepositoryObservationsInTransaction } from "@/server/git/repository-conflict";
 import * as userSignals from "@/server/engine/user-signals";
 import { ulid } from "ulid";
 import { branchUrlFor } from "@/lib/git-urls";
@@ -151,9 +153,9 @@ import {
   sendGitPushSshPermission,
   startCoordinatorPush,
 } from "@/server/engine/git-push-requests";
-import { refreshRemoteBranchRules } from "@/server/git/remote-branch-rules";
+import { observeDefaultSigningRule } from "../helpers/remote-branch-rules";
 import { effectiveGitRepoUrl, repositoryCoordinates } from "@/server/git/repo-url";
-import { readEligibleAccountPats } from "@/server/git/pat-eligibility";
+import { readPatCoverage } from "../helpers/pat-coverage";
 import {
   createGitPat,
   refreshGitPat,
@@ -170,7 +172,7 @@ import {
   readProjectRemote,
   setDefaultProjectRemote,
 } from "@/server/git/project-remotes";
-import { LocalKbsBroker } from "@/server/kbs/key-broker";
+import { rotateTestAccountKey } from "../helpers/kbs-rotation";
 import { getEnvelopeWithIdentity, putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
@@ -1083,15 +1085,11 @@ describePostgres("SSH final permission against repository replacement and signed
   }
 
   function publishRule(f: SshFixture) {
-    return refreshRemoteBranchRules(
-      writer.db,
-      {
-        accountId: f.accountId,
-        projectId: f.projectId,
-        remoteId: f.remote.id,
-      },
-      "main",
-    );
+    return observeDefaultSigningRule(writer.db, {
+      accountId: f.accountId,
+      projectId: f.projectId,
+      remoteId: f.remote.id,
+    });
   }
 
   async function readRule(f: SshFixture) {
@@ -4175,19 +4173,18 @@ describePostgres("account Git PAT authority races", () => {
         "create index probe_blocked_repo on forge_ci_head_states(account_id,provider,host,forge_repo_id,id) where retry_last_error='external_cause_blocked' and due_at is null and claim_token is null; analyze forge_ci_head_states",
       );
       expect(await machineTick("ci")).toEqual([]);
-      const api = createForgeMachineJobs(b.db, machine());
       const cost = await machinePlans(writer, () =>
         b.db.transaction(async (tx) => {
           await tx
             .update(accountIntegrations)
             .set({ config: row.config })
             .where(eq(accountIntegrations.id, row.id));
-          await api.accessChanged(tx, { ...blocked, projectId: b.projectId, remoteId: b.remoteId });
+          await accessChanged(tx, { ...blocked, projectId: b.projectId, remoteId: b.remoteId });
         }),
       );
       expect(cost.blocked).toBeLessThan(200);
       expect((await b.read()).dueAt).not.toBeNull();
-      expect(await machineTick("ci")).toHaveLength(1);
+      expect(await machineTick("ci")).toMatchObject([{ id: blocked.id }]);
       expect(await a.read()).toMatchObject({ inventoryStatus: "passed" });
       expect(
         (await b.db.select().from(externalFailureCauses)).some((c) => c.blockedAt !== null),
@@ -5668,10 +5665,9 @@ describePostgres("account Git PAT authority races", () => {
       expect((await a.read()).dueAt).toBeNull();
       expect(await due(aPoll)).toBe(0);
       await change(a, [a.projectId]);
-      const api = createForgeMachineJobs(a.db, machine());
       const head = await a.read();
       await a.db.transaction((tx) =>
-        api.accessChanged(tx, { ...head, projectId: a.projectId, remoteId: a.remoteId }),
+        accessChanged(tx, { ...head, projectId: a.projectId, remoteId: a.remoteId }),
       );
       expect((await a.read()).dueAt).not.toBeNull();
       expect(await due(aPoll)).toBe(1);
@@ -5737,8 +5733,7 @@ describePostgres("account Git PAT authority races", () => {
       from forge_ci_head_states cross join generate_series(1,33)n where id=$1`,
         [f.id],
       );
-      const api = createForgeMachineJobs(f.db, machine());
-      await f.db.transaction((tx) => api.placeable(tx, accountId));
+      await f.db.transaction((tx) => placeableAccount(tx, accountId));
       const due = () =>
         writer.query("select id from forge_ci_head_states where due_at is not null");
       expect(await due()).toHaveLength(34);
@@ -5979,12 +5974,11 @@ describePostgres("account Git PAT authority races", () => {
           accountId,
         ]);
         await writer.query("analyze forge_ci_head_states;analyze runtimes");
-        const api = createForgeMachineJobs(reader.db, machine());
         const mixed = await machinePlans(reader, async () => {
           expect(await machineTick("parked")).toEqual([]);
           await reader.db.transaction(async (tx) => {
             await tx.execute(sql`update runtimes set status='connected' where id=${f.compatible}`);
-            await api.placeable(tx, accountId);
+            await placeableAccount(tx, accountId);
           });
         });
         console.info("Forge mixed placement", JSON.stringify(mixed));
@@ -7559,8 +7553,7 @@ describePostgres("account Git PAT authority races", () => {
     const baseline = await create();
     const before = await snapshot(baseline.integrationId);
     await withPendingRefresh(baseline, async (finishProof, refresh) => {
-      const broker = new LocalKbsBroker(writer.db);
-      const key = await writer.db.transaction((tx) => broker.rotateAccountKey(tx, accountId));
+      const key = await writer.db.transaction((tx) => rotateTestAccountKey(tx, accountId));
       expect(key.kid).not.toBe(before.secret?.kid);
       {
         const { envelope } = await sign(TOKEN);
@@ -7617,7 +7610,7 @@ describePostgres("account Git PAT authority races", () => {
       const before = await snapshot(baseline.integrationId);
       expect(gitPatConfigSchema.parse(before.row?.config).expiresAt).toBe(expiresAt);
       const eligibility = () =>
-        readEligibleAccountPats(writer.db, {
+        readPatCoverage(writer.db, {
           accountId,
           projectId: PROJECT,
           provider: "github",
@@ -7703,7 +7696,7 @@ describePostgres("account Git PAT authority races", () => {
   });
 
   function gitlabCandidates(forgeRepoId: string) {
-    return readEligibleAccountPats(reader.db, {
+    return readPatCoverage(reader.db, {
       accountId,
       projectId: PROJECT,
       provider: "gitlab",
@@ -7722,7 +7715,10 @@ describePostgres("account Git PAT authority races", () => {
     const baseline = await create("gitlab");
     const before = await snapshot(baseline.integrationId);
     expect(await gitlabCandidates("41")).toEqual([
-      expect.objectContaining({ integrationId: baseline.integrationId, expiresAt: tokenExpiry }),
+      expect.objectContaining({
+        integrationId: baseline.integrationId,
+        tokenExpiresAt: tokenExpiry,
+      }),
     ]);
 
     membershipExpiresAt = deadline;
@@ -7766,7 +7762,7 @@ describePostgres("account Git PAT authority races", () => {
           expect(await gitlabCandidates("42")).toEqual([
             expect.objectContaining({
               integrationId: baseline.integrationId,
-              expiresAt: tokenExpiry,
+              tokenExpiresAt: tokenExpiry,
             }),
           ]);
         } finally {
@@ -11228,9 +11224,11 @@ describePostgres("account Git PAT authority races", () => {
               await consumeRemoteHookChanges(writer.db, 100);
               if (!gh) {
                 expect(
-                  await recordRepositoryObservations(writer.db, accountId, [
-                    { gitProvider: provider, repoUrl: transport, repoId: "404" },
-                  ]),
+                  await writer.db.transaction((tx) =>
+                    recordRepositoryObservationsInTransaction(tx, accountId, [
+                      { gitProvider: provider, repoUrl: transport, repoId: "404" },
+                    ]),
+                  ),
                 ).toBe(1);
               } else await grant(false);
               await consumeRemoteHookChanges(writer.db, 100);
@@ -12161,7 +12159,7 @@ describePostgres("account Git PAT authority races", () => {
               const wake = async (mode: "candidate" | "exact" = "exact") =>
                 (
                   await db.execute(
-                    sql`select ${machine().demand(runtimeId, new Date("2002-01-01"), mode)} as demand`,
+                    sql`select ${runtimeRepositoryDemandSql(runtimeId, new Date("2002-01-01"), mode)} as demand`,
                   )
                 ).rows[0]?.demand;
               await writer.query(
@@ -12685,7 +12683,7 @@ describePostgres("account Git PAT authority races", () => {
                   expect(shown?.refData).not.toHaveProperty(key);
                 expect((await review.fresh())?.reviewChecksPending).toBe(true);
               };
-              const { ciHandoffTaskIds, ciHandoffTaskIdsForHeads } =
+              const { ciHandoffTaskIds, ciHandoffTaskIdsForDelivery } =
                 await import("@/server/integrations/forge/ci-handoff");
               if (failedAdoption) {
                 const { anchor } = await preparePinnedFence(db, input);
@@ -12711,7 +12709,10 @@ describePostgres("account Git PAT authority races", () => {
                 const inputs = await queued();
                 expect(inputs).toHaveLength(1);
                 const inputRow = inputs[0];
-                if (!inputRow) throw Error("missing handoff");
+                if (!inputRow?.integrationDeliveryId) throw Error("missing handoff delivery");
+                expect(
+                  await ciHandoffTaskIdsForDelivery(db, inputRow.integrationDeliveryId),
+                ).toEqual([taskId]);
                 const sends: string[] = [];
                 const sent = await dispatchMachineInput(
                   {
@@ -12756,7 +12757,7 @@ describePostgres("account Git PAT authority races", () => {
               await change({ repoId: "42" });
               await hidden();
               expect(await direct()).toBe(false);
-              expect(await ciHandoffTaskIdsForHeads(db, [head.id])).toEqual([]);
+              expect(await ciHandoffTaskIds(db, head)).toEqual([]);
               const [passed] = await db
                 .select()
                 .from(artifacts)
@@ -12782,7 +12783,6 @@ describePostgres("account Git PAT authority races", () => {
               await db.insert(forgeCiHeadStates).values(otherHead);
               const inert = async () => {
                 expect(await ciHandoffTaskIds(db, otherHead)).toEqual([]);
-                expect(await ciHandoffTaskIdsForHeads(db, [otherHead.id])).toEqual([]);
                 expect((await review.fresh())?.ciOutcomeHandoff).toBeNull();
                 expect(await notices()).toHaveLength(0);
               };
@@ -12822,7 +12822,7 @@ describePostgres("account Git PAT authority races", () => {
                   refData: { repository: { host: legacy.host }, ci_build: "success" },
                 },
               ]);
-              expect(await ciHandoffTaskIdsForHeads(db, [head.id])).toEqual([taskId]);
+              expect(await ciHandoffTaskIds(db, head)).toEqual([taskId]);
               expect(await ciHandoffTaskIds(db, { ...head, host: legacy.host })).toEqual([]);
               if (designated) {
                 status.targetBranch = "elsewhere";
@@ -13325,7 +13325,7 @@ describePostgres("account Git PAT authority races", () => {
         expect(await journal()).toEqual(rows);
         const operationId = row.id;
         async function rejectAmbiguousBodies(
-          read: typeof publish | (() => ReturnType<typeof recoverTerminalRequest>),
+          read: typeof publish | (() => ReturnType<typeof recover>),
           expected: { kind: "unresolved" } | null,
         ) {
           const marked = body;
@@ -13385,8 +13385,8 @@ describePostgres("account Git PAT authority races", () => {
           ).toEqual({ outcome: "succeeded" });
           expect(sendRuntimeCommand).toHaveBeenCalledTimes(calls);
           const cleanup = () =>
-            withProviderEffectDispatch(db, close, () =>
-              recoverTerminalRequest(db, {
+            withProviderEffectDispatch(db, close, async () => {
+              const cleanupFence = await preparePinnedFence(db, {
                 taskId,
                 projectId,
                 cycle: 1,
@@ -13394,8 +13394,9 @@ describePostgres("account Git PAT authority races", () => {
                 headBranch: "work",
                 baseBranch: "main",
                 producer: { kind: "cleanup", effect: close },
-              }),
-            );
+              });
+              return recover(db, cleanupFence, row.id);
+            });
           if (port) {
             const url = status.webUrl;
             status.webUrl = item.url = url.replace(":80/", "/");

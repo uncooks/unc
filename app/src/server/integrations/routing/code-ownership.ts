@@ -41,7 +41,6 @@ export interface CodeOwnershipInput {
   pullRequestNumber?: number;
   runId?: string;
   jobId?: string;
-  codeTargetEpoch?: number;
   /** Provider lookup evidence frozen by occurrence enrichment, never webhook head data. */
   livePullRequestHead?: ForgeLivePullRequestHead;
   requireConfirmedPush?: boolean;
@@ -278,8 +277,7 @@ export async function resolveCodeOwnership(
       (!adopted &&
         (latest.codeTargetEpoch === null
           ? target !== null
-          : latest.codeTargetEpoch !== task.codeTargetEpoch)) ||
-      (input.codeTargetEpoch !== undefined && input.codeTargetEpoch !== task.codeTargetEpoch);
+          : latest.codeTargetEpoch !== task.codeTargetEpoch));
     const staleHead = liveHeadMismatch || Boolean(sha && latest.headSha?.toLowerCase() !== sha);
     candidates.set(task.id, {
       ...(staleEpoch ? { stale: "stale_epoch" } : staleHead ? { stale: "stale_head" } : {}),
@@ -305,8 +303,6 @@ export async function resolveCodeOwnership(
           : typeof head !== "string" || head.toLowerCase() !== sha
     )
       continue;
-    const staleEpoch =
-      input.codeTargetEpoch !== undefined && input.codeTargetEpoch !== task.codeTargetEpoch;
     const previous = candidates.get(task.id);
     const latest = latestByOwnerBranch.get(JSON.stringify([task.id, branch]));
     const live = input.livePullRequestHead;
@@ -357,11 +353,9 @@ export async function resolveCodeOwnership(
         ? previous
         : !immutableRepository
           ? { stale: "owner_repository_unverified" }
-          : staleEpoch
-            ? { stale: "stale_epoch" }
-            : missingRequiredPush || staleHead
-              ? { stale: "stale_head" }
-              : {}),
+          : missingRequiredPush || staleHead
+            ? { stale: "stale_head" }
+            : {}),
       observationChanged: previous?.observationChanged === true || observationChanged,
     });
   }
@@ -369,7 +363,6 @@ export async function resolveCodeOwnership(
     ? await tx
         .selectDistinct({
           taskId: codeOwnershipRecords.taskId,
-          epoch: tasks.codeTargetEpoch,
           pin: pinnedRepository,
         })
         .from(codeOwnershipRecords)
@@ -397,11 +390,7 @@ export async function resolveCodeOwnership(
   for (const owner of verifiedRecords)
     candidates.set(
       owner.taskId,
-      input.codeTargetEpoch !== undefined && input.codeTargetEpoch !== owner.epoch
-        ? { stale: "stale_epoch" }
-        : requireRemotePush
-          ? (candidates.get(owner.taskId) ?? { stale: "stale_head" })
-          : {},
+      requireRemotePush ? (candidates.get(owner.taskId) ?? { stale: "stale_head" }) : {},
     );
   if (candidates.size > 1) return { kind: "ambiguous", reason: "ambiguous_owner" };
   const selected = [...candidates.entries()][0];

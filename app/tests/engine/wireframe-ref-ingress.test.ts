@@ -18,7 +18,6 @@ import { reportFinding } from "@/server/engine/findings";
 import {
   associateWireframeReferencesInTransaction,
   resolveMcpWireframeReadAuthority,
-  resolveWireframeReadAuthority,
   type PreparedWireframeCitation,
 } from "@/server/engine/wireframe-ref-ingress";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
@@ -429,22 +428,17 @@ describe("wireframe ref ingress authority", () => {
         .from(taskAttachments)
         .where(eq(taskAttachments.wireframeId, linked.wireframeId)),
     ).toMatchObject([{ taskProjectId: target.projectId, taskId: target.taskId }]);
-    await expect(
-      resolveWireframeReadAuthority(db, {
-        hostProjectId: host.projectId,
-        accountId: host.accountId,
-        ref: linked.ref,
-      }),
-    ).resolves.toMatchObject({ linked: true, revisionId: linked.id });
+    const session = buildMcpSession(host, "worker");
+    await expect(resolveMcpWireframeReadAuthority(db, session, linked.ref)).resolves.toMatchObject({
+      linked: true,
+      revisionId: linked.id,
+      readAuthority: { branch: "link" },
+    });
 
     await db.delete(projectLinks).where(eq(projectLinks.id, linkId));
-    await expect(
-      resolveWireframeReadAuthority(db, {
-        hostProjectId: host.projectId,
-        accountId: host.accountId,
-        ref: linked.ref,
-      }),
-    ).rejects.toThrow("wireframe is unavailable");
+    await expect(resolveMcpWireframeReadAuthority(db, session, linked.ref)).rejects.toThrow(
+      `Ref not found: ${linked.ref}`,
+    );
   });
 
   it("rejects reverse, transitive, foreign-account, and unattached linked refs", async () => {

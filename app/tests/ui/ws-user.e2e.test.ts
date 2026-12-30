@@ -16,7 +16,7 @@ import { publishUserSignal } from "@/server/ui/user-hub";
 import { appendTaskEvent } from "@/server/engine/events";
 import { accountIntegrations, accounts, members, projects, users } from "@/server/db/schema";
 import type { UserSignal } from "@/lib/user-event-wire";
-import { parseUserSignalJson } from "@/lib/user-event-wire";
+import { parseUserSignalJson } from "../helpers/user-signals";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { getDb } from "@/server/db/client";
 import { journalHeadsResultSchema, type JournalHeadsResult } from "@/lib/journal-heads-wire";

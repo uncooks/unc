@@ -21,7 +21,6 @@ const IMPLEMENTED = [
   "db/wave1-deletion.ts",
   "engine/documents.ts",
   "integrations/provider-e2e-fixtures.ts",
-  "integrations/provider-entities.ts",
   "integrations/slack/canvas-mirror.ts",
   "integrations/slack/canvas-round-trip-service.ts",
 ] as const;

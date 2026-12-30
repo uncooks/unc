@@ -38,7 +38,7 @@ import { scaffoldTask, buildMcpSession, updateTaskPolicy } from "../helpers/fixt
 import { observeCreation } from "../helpers/creation-publication";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { pinTaskRuntime } from "@/server/engine/runtime-pinning";
 import { readTaskStatus } from "../helpers/task-lifecycle";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
@@ -963,7 +963,6 @@ describe("user-question auto-close on plan actions", () => {
         taskId: s.taskId,
         terminalEventId: closed.transitionId,
         commandId: `test:plan-number-reopen:${s.taskId}`,
-        expectedRevision: closed.revision,
         ingress: "browser",
         actionOwner: { ownerKind: "task", ownerId: null },
         proposal: { type: "retry_error", toPhase: "plan" },

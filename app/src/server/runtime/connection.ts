@@ -41,8 +41,6 @@ export {
   CommandAckLostError,
   CommandNotDispatchedError,
   CommandPayloadTooLargeError,
-  CommandAckTimeoutError,
-  RuntimeSocketOnAnotherReplicaError,
 } from "./command-errors";
 import { assertRuntimeIoOutsideTransaction } from "@/server/db/transaction-scope";
 import type { IncomingMessage, Server } from "node:http";

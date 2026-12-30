@@ -4,7 +4,6 @@ import {
   SLACK_CLIENT_DEFAULT_MAX_RETRIES,
   SLACK_CLIENT_MAX_RETRY_AFTER_MS,
 } from "./client-policy";
-export { SLACK_CLIENT_DEFAULT_MAX_RETRIES, SLACK_CLIENT_MAX_RETRY_AFTER_MS } from "./client-policy";
 import type { ProviderAttemptOptions } from "../provider-registry";
 import type { OutboxRow } from "../routing/registry";
 import { sanitizeEffectDiagnostic } from "@/server/task-state/effects/sanitize";
@@ -915,21 +914,6 @@ export interface SlackClient {
     },
     attempt?: SlackAttemptOptions,
   ): Promise<void>;
-  /**
-   * Take the pressed message down entirely.
-   *
-   * The only way to remove an ephemeral: `chat.postEphemeral` returns a
-   * `message_ts` that, in Slack's words, "cannot be used with `chat.update`, as
-   * it does not represent an actual message written to the database". Bounded
-   * by the same window as every other `response_url` use — 30 minutes from the
-   * press — so a caller must expect a late attempt to fail.
-   */
-  deleteInteractionResponse(
-    opts: {
-      responseUrl: string;
-    },
-    attempt?: SlackAttemptOptions,
-  ): Promise<void>;
   filesGetUploadURLExternal(
     opts: {
       filename: string;
@@ -1431,17 +1415,6 @@ const UNFURL_NOTHING_TO_DO_CODES = new Set([
   "cannot_prompt",
   "cannot_find_service",
 ]);
-
-/**
- * Does this `chat.unfurl` error mean "there is nothing left to decorate"?
- *
- * Exported so the test fake normalizes identically. A fake that threw where
- * production returns `{ unfurled: false }` would prove a caller handles a
- * failure mode Slack never produces here.
- */
-export function isSlackUnfurlNothingToDoCode(code: string): boolean {
-  return UNFURL_NOTHING_TO_DO_CODES.has(code);
-}
 
 export function createSlackClient(options: SlackClientOptions): SlackClient {
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -2129,40 +2102,6 @@ export function createSlackClient(options: SlackClientOptions): SlackClient {
       if (!response.ok) throw new SlackApiError("response_url", `http_${String(response.status)}`);
     },
 
-    async deleteInteractionResponse(opts, attempt) {
-      // Same guard, same reason as `postInteractionResponse`: this turns a
-      // stored string into an outbound connection.
-      if (!isSlackResponseUrl(opts.responseUrl)) {
-        throw new SlackApiError("response_url", "invalid_response_url");
-      }
-      await attempt?.beforeAttempt?.();
-      let response: Response;
-      const physicalAttempt = { started: false };
-      try {
-        response = await dispatchFetch(
-          attempt,
-          () =>
-            fetchImpl(opts.responseUrl, {
-              method: "POST",
-              headers: { "content-type": "application/json; charset=utf-8" },
-              // `delete_original` alone. No `text`, no `response_type`: there is no
-              // message left to describe.
-              body: JSON.stringify({ delete_original: true }),
-              signal: requestSignal(attempt?.signal),
-            }),
-          physicalAttempt,
-        );
-      } catch (error) {
-        if (!physicalAttempt.started) throw error;
-
-        throw new SlackApiError(
-          "response_url",
-          error instanceof Error && error.name === "TimeoutError" ? "timeout" : "network_error",
-        );
-      }
-      if (!response.ok) throw new SlackApiError("response_url", `http_${String(response.status)}`);
-    },
-
     async filesGetUploadURLExternal(opts, attempt) {
       const body = await call(
         "files.getUploadURLExternal",
@@ -2794,7 +2733,6 @@ const slackFakeOperationEnum = [
   "viewsOpen",
   "viewsPublish",
   "postInteractionResponse",
-  "deleteInteractionResponse",
   "filesGetUploadURLExternal",
   "uploadExternalFile",
   "filesCompleteUploadExternal",
@@ -4166,13 +4104,6 @@ export function createEnvGatedSlackClient(
       await attempt?.beforeAttempt?.();
       return dispatchFetch(attempt, async () => {
         countSlackFakeCall(state, "postInteractionResponse");
-        return Promise.resolve();
-      });
-    },
-    deleteInteractionResponse: async (_opts, attempt) => {
-      await attempt?.beforeAttempt?.();
-      return dispatchFetch(attempt, async () => {
-        countSlackFakeCall(state, "deleteInteractionResponse");
         return Promise.resolve();
       });
     },

@@ -76,7 +76,7 @@ describe("answerQuestionAsUser — asker idle but runtime disconnected", () => {
 
       await expect(
         answerQuestionAsUser(db, {
-          todoId: q.todoId,
+          todoSeq: q.id,
           answers: [`${draft.ref}\nunc://${s.projectSlug}/wireframe/2147483647`],
           userWire: "user_testuser",
           userId: s.userId,
@@ -123,7 +123,7 @@ describe("answerQuestionAsUser — asker idle but runtime disconnected", () => {
       // User submits an answer while the runtime is down. Must not throw.
       await expect(
         answerQuestionAsUser(db, {
-          todoId: q.todoId,
+          todoSeq: q.id,
           answers: ["option B"],
           userWire: "user_testuser",
           taskId: s.taskId,

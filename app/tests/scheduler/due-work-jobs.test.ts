@@ -1,3 +1,4 @@
+import { claimTestWebhookDelivery } from "../helpers/webhook-delivery-claim";
 import { createHardDeletionCompletionJob } from "@/server/engine/hard-deletion";
 import { runtimeDeferredValidationReadySql } from "@/server/engine/deferred-validation-sql";
 import { createHash } from "node:crypto";
@@ -60,14 +61,12 @@ import {
 } from "@/server/db/schema";
 import { armPollGuardrailRetention } from "@/server/engine/poll-guardrails";
 import * as quiescenceNudges from "@/server/engine/quiescence-nudges";
-import {
-  createTaskQuiescenceJob,
-  drainTaskQuiescenceJobs,
-} from "@/server/engine/task-quiescence-job";
+import { createTaskQuiescenceJob } from "@/server/engine/task-quiescence-job";
+import { runQuiescenceForTask } from "../helpers/quiescence-job";
 import { REMOTE_HOOK_LEASE_MS } from "@/server/git/remote-hook-jobs";
 import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
 import { remoteHookFailureKey } from "@/server/git/remote-hook-failure";
-import { claimWebhookDelivery, finishWebhookDelivery } from "@/server/git/webhook-deliveries";
+import { finishWebhookDelivery } from "@/server/git/webhook-deliveries";
 import { forgeDueAdmission, forgeDueCall, runForgeDueUnit } from "@/server/git/forge-retry";
 import {
   claimDueRows,
@@ -85,18 +84,20 @@ import {
   createUncCloudCapabilitiesJob,
   createProviderMergeBindingRepairJob,
   createTaskNotificationConditionsJob,
+  registerSchedulerDueWorkJobs,
+} from "@/server/scheduler/due-work-jobs";
+import { PENDING_PLAN_CASES } from "../helpers/pending-plan-cases";
+import {
   followupRepairColumns,
   notificationConditionColumns,
   nullRuntimeRepairColumns,
   ownerMaterializeColumns,
   pollRetentionColumns,
-  PENDING_PLAN_CASES,
-  registerSchedulerDueWorkJobs,
   reviewNotifyColumns,
   runtimeSafetyColumns,
   taskConditionColumns,
   validationRepairColumns,
-} from "@/server/scheduler/due-work-jobs";
+} from "@/server/scheduler/due-work-columns";
 import { armProviderMergeRepair, armTaskQuiescence } from "@/server/scheduler/due-work-producers";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { eq, sql } from "drizzle-orm";
@@ -152,7 +153,7 @@ import {
 } from "@/server/notifications/push-sender";
 import { hasRuntimeDueWork, isRuntimeQuiet, markRuntimeIdleIfQuiet } from "@/server/runtime/idle";
 import {
-  isRepositoryRuntimeWaitable,
+  repositoryRuntimeWaitableSql,
   repositoryEffectNotHeldSql,
   repositoryServingRuntimeSql,
   runtimeRepositoryDemandSql,
@@ -380,16 +381,14 @@ describe("B row-family leases", () => {
       ).toHaveLength(1);
       const current = must((await metadata(columns, id))?.token, "replacement token");
       expect(current).not.toBe(first);
-      expect(
-        await completeDueRow(db, { ...columns, id, token: first, nextDueAt: null, now: later }),
-      ).toBe(false);
+      expect(await completeDueRow(db, { ...columns, id, token: first, now: later })).toBe(false);
       await writeDeadline(columns, id, later);
       expect(
         await completeDueRow(db, {
           ...columns,
           id,
           token: current,
-          nextDueAt: new Date(later.getTime() + 5000),
+          outcome: { next: new Date(later.getTime() + 5000) },
           now: later,
         }),
       ).toBe(true);
@@ -623,7 +622,7 @@ describe("taskless expiry framework", () => {
       const now = new Date("2026-10-01T00:00:00Z");
       const createdAt = new Date(now.getTime() - 24 * 3600_000);
       const claim = (deliveryId: string) =>
-        claimWebhookDelivery(db, {
+        claimTestWebhookDelivery(db, {
           scope: "installation",
           installationId: "42",
           projectId: null,
@@ -1990,7 +1989,7 @@ describe("durable task quiescence job", () => {
         .mockRejectedValueOnce(new Error("quiescence nudge unavailable"));
       try {
         await armTaskQuiescence(db, fixture.taskId, { now });
-        const failed = await drainTaskQuiescenceJobs(db, { now, taskId: fixture.taskId });
+        const failed = await runQuiescenceForTask(db, { now, taskId: fixture.taskId });
         expect(failed).toMatchObject({ claimed: 1, failed: 1 });
         expect(failed.errors[0]?.message).toBe("quiescence nudge unavailable");
         const [retry] = await db.select().from(tasks).where(eq(tasks.id, fixture.taskId));
@@ -2002,7 +2001,7 @@ describe("durable task quiescence job", () => {
           .set({ state: "working" })
           .where(eq(agents.id, fixture.coordinator.id));
         nudge.mockResolvedValue(false);
-        await drainTaskQuiescenceJobs(db, {
+        await runQuiescenceForTask(db, {
           now: new Date(now.getTime() + 3000),
           taskId: fixture.taskId,
         });
@@ -2123,9 +2122,7 @@ describe("durable task quiescence job", () => {
     });
     const later = new Date(clock.getTime() + 600_000);
     expect(await job.claim(db, { limit: 5, now: later })).toEqual([]);
-    expect((await drainTaskQuiescenceJobs(db, { now: later, taskId: child.taskId })).claimed).toBe(
-      0,
-    );
+    expect((await runQuiescenceForTask(db, { now: later, taskId: child.taskId })).claimed).toBe(0);
     await pause(false);
     const resumed = must((await job.claim(db, { limit: 1, now: later }))[0], "resumed claim");
     await executeDueWorkItem(job, resumed);
@@ -2573,7 +2570,7 @@ describe("repository reach claim gates", () => {
       if (family === "installation") {
         await db.insert(githubAppInstallationReconciles).values({ installationId, dueAt: now });
       } else {
-        const claim = await claimWebhookDelivery(db, {
+        const claim = await claimTestWebhookDelivery(db, {
           scope: "installation",
           installationId,
           projectId: null,
@@ -2916,7 +2913,10 @@ describe("repository reach claim gates", () => {
         now,
         limit: 1,
       });
-    expect(await isRepositoryRuntimeWaitable(db, f.accountId, capabilities)).toBe(true);
+    const waitable = await db.execute<{ waitable: boolean }>(
+      sql`SELECT ${repositoryRuntimeWaitableSql(sql`${f.accountId}`, undefined, capabilities)} AS waitable`,
+    );
+    expect(waitable.rows[0]?.waitable).toBe(true);
     expect(await demand(incumbent)).toBe(false);
     expect(await demand(sleeper)).toBe(true);
     expect(await hasRuntimeDueWork(db, sleeper, now)).toBe(true);
@@ -2941,7 +2941,10 @@ describe("repository reach claim gates", () => {
     // Reconnecting without signing-rule reads is not progress.
     await connect(sleeper);
     await db.update(runtimes).set({ capabilities: partial }).where(eq(runtimes.id, sleeper));
-    expect(await isRepositoryRuntimeWaitable(db, f.accountId, capabilities)).toBe(false);
+    const reconnectWaitable = await db.execute<{ waitable: boolean }>(
+      sql`SELECT ${repositoryRuntimeWaitableSql(sql`${f.accountId}`, undefined, capabilities)} AS waitable`,
+    );
+    expect(reconnectWaitable.rows[0]?.waitable).toBe(false);
     expect(await hasRuntimeDueWork(db, sleeper, now)).toBe(false);
     expect(await claim()).toEqual([]);
     expect((await db.select().from(taskEffects).where(eq(taskEffects.id, id)))[0]).toMatchObject({

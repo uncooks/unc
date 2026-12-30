@@ -33,11 +33,11 @@ import { createTRPCClient } from "@trpc/client";
 import superjson from "superjson";
 import { createAppTrpcLinks } from "@/lib/trpc-links";
 import type { AppRouter } from "@/server/trpc/router";
+import { taskEntitySliceInvalidationTargets } from "@/hooks/use-apply-task-entity-frame";
 import {
-  invalidateTaskEntitySliceQueries,
-  taskEntitySliceInvalidationTargets,
-} from "@/hooks/use-apply-task-entity-frame";
-import { TaskSliceInvalidationCoalescer } from "@/lib/task-slice-invalidation-coalescer";
+  getTaskSliceInvalidationCoalescer,
+  TaskSliceInvalidationCoalescer,
+} from "@/lib/task-slice-invalidation-coalescer";
 import type { TaskEntityLazySlice } from "@/lib/task-entity-frame";
 import {
   bindResultReviewTarget,
@@ -75,56 +75,97 @@ describe("task-entity-slice-invalidation", () => {
   }
   const scope = { projectId: "project", taskId: "task" };
   describe("per-frame query invalidation dedupe", () => {
+    async function flushFrame(
+      coalescer: TaskSliceInvalidationCoalescer,
+      utils: ReturnType<typeof utilsFixture>,
+      ...slices: TaskEntityLazySlice[]
+    ) {
+      await Promise.all(
+        slices
+          .flatMap((slice) => taskEntitySliceInvalidationTargets(utils, scope, slice))
+          .map((target) => coalescer.enqueue(target)),
+      );
+    }
+    const invalidateOptions = { cancelRefetch: false };
+    let coalescer: TaskSliceInvalidationCoalescer;
+    beforeEach(() => {
+      coalescer = getTaskSliceInvalidationCoalescer(new QueryClient());
+    });
+    afterEach(() => {
+      coalescer.stop();
+    });
     it("maps agents plus usage to one shared agentSlice invalidation", async () => {
       const utils = utilsFixture();
-      const targets = new Set<string>();
-      await invalidateTaskEntitySliceQueries(utils, scope, "agents", targets);
-      await invalidateTaskEntitySliceQueries(utils, scope, "usage", targets);
+      await flushFrame(coalescer, utils, "agents", "usage");
       expect(utils.task.agentSlice.invalidate).toHaveBeenCalledTimes(1);
-      expect(utils.task.agentSlice.invalidate).toHaveBeenCalledWith(scope);
+      expect(utils.task.agentSlice.invalidate).toHaveBeenCalledWith(
+        scope,
+        undefined,
+        invalidateOptions,
+      );
       expect(utils.task.agentCommandAttempts.invalidate).toHaveBeenCalledTimes(1);
-      expect(utils.task.agentCommandAttempts.invalidate).toHaveBeenCalledWith(scope);
+      expect(utils.task.agentCommandAttempts.invalidate).toHaveBeenCalledWith(
+        scope,
+        undefined,
+        invalidateOptions,
+      );
       expect(utils.task.joinableRolesSlice.invalidate).not.toHaveBeenCalled();
     });
     it("leaves pending agent command attempts alone on a usage-only frame", async () => {
       const utils = utilsFixture();
-      await invalidateTaskEntitySliceQueries(utils, scope, "usage", new Set());
+      await flushFrame(coalescer, utils, "usage");
       expect(utils.task.agentSlice.invalidate).toHaveBeenCalledTimes(1);
       expect(utils.task.agentCommandAttempts.invalidate).not.toHaveBeenCalled();
     });
     it("invalidates the exact task's Uncover slice without touching adjacent resources", async () => {
       const utils = utilsFixture();
-      await invalidateTaskEntitySliceQueries(utils, scope, "uncover", new Set());
-      expect(utils.task.uncoverSlice.invalidate).toHaveBeenCalledExactlyOnceWith(scope);
+      await flushFrame(coalescer, utils, "uncover");
+      expect(utils.task.uncoverSlice.invalidate).toHaveBeenCalledExactlyOnceWith(
+        scope,
+        undefined,
+        invalidateOptions,
+      );
       expect(utils.task.documentsSlice.invalidate).not.toHaveBeenCalled();
       expect(utils.task.taskMetaSlice.invalidate).not.toHaveBeenCalled();
     });
     it("routes the joinableRoles slice to its own query", async () => {
       const utils = utilsFixture();
-      await invalidateTaskEntitySliceQueries(utils, scope, "joinableRoles", new Set());
-      expect(utils.task.joinableRolesSlice.invalidate).toHaveBeenCalledWith(scope);
+      await flushFrame(coalescer, utils, "joinableRoles");
+      expect(utils.task.joinableRolesSlice.invalidate).toHaveBeenCalledWith(
+        scope,
+        undefined,
+        invalidateOptions,
+      );
       expect(utils.task.agentSlice.invalidate).not.toHaveBeenCalled();
     });
     it("refreshes rollover metadata alone and preserves a combined channel update", async () => {
       const utils = utilsFixture();
-      const targets = new Set<string>();
-      await invalidateTaskEntitySliceQueries(utils, scope, "rollover", targets);
-      expect(utils.task.taskMetaSlice.invalidate).toHaveBeenCalledExactlyOnceWith(scope);
+      await flushFrame(coalescer, utils, "rollover");
+      expect(utils.task.taskMetaSlice.invalidate).toHaveBeenCalledExactlyOnceWith(
+        scope,
+        undefined,
+        invalidateOptions,
+      );
       expect(utils.task.channels.list.invalidate).not.toHaveBeenCalled();
-      await invalidateTaskEntitySliceQueries(utils, scope, "taskMeta", targets);
+      vi.clearAllMocks();
+      await flushFrame(coalescer, utils, "rollover", "taskMeta");
       expect(utils.task.taskMetaSlice.invalidate).toHaveBeenCalledOnce();
-      expect(utils.task.channels.list.invalidate).toHaveBeenCalledExactlyOnceWith({
-        taskId: scope.taskId,
-      });
+      expect(utils.task.channels.list.invalidate).toHaveBeenCalledExactlyOnceWith(
+        {
+          taskId: scope.taskId,
+        },
+        undefined,
+        invalidateOptions,
+      );
     });
-    it("dedupes overlapping taskMeta and goal dispatchability targets within each frame", async () => {
+    it("routes taskMeta and goal together without coupling their query families", async () => {
       const utils = utilsFixture();
-      const targets = new Set<string>();
-      await invalidateTaskEntitySliceQueries(utils, scope, "taskMeta", targets);
-      await invalidateTaskEntitySliceQueries(utils, scope, "goal", targets);
+      await flushFrame(coalescer, utils, "taskMeta", "goal");
       expect(utils.task.taskMetaSlice.invalidate).toHaveBeenCalledTimes(1);
       expect(utils.task.goalSlice.invalidate).toHaveBeenCalledTimes(1);
-      await invalidateTaskEntitySliceQueries(utils, scope, "goal", new Set());
+      await flushFrame(coalescer, utils, "goal");
+      expect(utils.task.taskMetaSlice.invalidate).toHaveBeenCalledTimes(1);
+      expect(utils.task.goalSlice.invalidate).toHaveBeenCalledTimes(2);
     });
   });
 });

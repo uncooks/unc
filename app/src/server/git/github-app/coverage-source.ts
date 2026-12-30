@@ -1,6 +1,5 @@
 import { isLockContention } from "@/server/task-state/effects/lock-contention";
 import { appEpoch, lockCurrentBinding, type InstallationBinding } from "./installation-binding";
-import { githubAppCandidatesSql } from "../connection-candidates";
 import { and, eq } from "drizzle-orm";
 import { gitTokenBinding, sealSecret } from "@/lib/sealed-secret";
 import { accountIntegrations } from "@/server/db/schema";
@@ -14,7 +13,6 @@ import {
 } from "@/server/git/errors";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
-import type { ForgeFrozenAuthority } from "@/server/integrations/forge/contracts";
 import { brokerFor } from "@/server/kbs/key-broker";
 import { GithubAppApiError, type InstallationToken, type InstallationTokenOptions } from "./client";
 import { githubAppCoverageContainsSql, githubAppCoverageEligibleSql } from "./coverage";
@@ -116,55 +114,8 @@ export async function mintCoverageInstallationToken(
   return token;
 }
 
-/**
- * App-side mint for a frozen installation authority, without any runtime: proves
- * the installation grants `operation` before a job waits for a runtime to run it.
- */
-export async function probeGithubInstallationOperation(
-  db: AppDbOrTx,
-  frozen: ForgeFrozenAuthority,
-  operation: GitCredentialOperation,
-): Promise<void> {
-  const permissions = GITHUB_APP_OPERATION_PERMISSIONS[operation];
-  if (frozen.provider !== "github" || frozen.config.via !== "installation")
-    throw new GitProviderError("GitHub App credential operation unavailable", null, "invalid");
-  if (!permissions || "issue" in permissions)
-    throw new GitProviderError("GitHub App credential operation unavailable", null, "invalid");
-  const repoId = Number(frozen.repository.id);
-  const { lifecycleRevision, accessRevision } = frozen;
-  if (lifecycleRevision === null || accessRevision === null) throw new CoverageChangedError();
-  const [integration] = await db
-    .select({ epoch: appEpoch, installationId: accountIntegrations.externalId })
-    .from(accountIntegrations)
-    .where(
-      and(
-        eq(accountIntegrations.id, frozen.config.integrationId),
-        eq(accountIntegrations.accountId, frozen.accountId),
-        eq(accountIntegrations.lifecycleRevision, lifecycleRevision),
-        eq(accountIntegrations.accessRevision, accessRevision),
-        githubAppCoverageEligibleSql(),
-        githubAppCoverageContainsSql(frozen.repository.id),
-      ),
-    )
-    .limit(1);
-  if (!integration?.installationId || !Number.isSafeInteger(repoId))
-    throw new CoverageChangedError();
-  await mintCoverageInstallationToken(db, {
-    binding: {
-      epoch: integration.epoch,
-      accountId: frozen.accountId,
-      integrationId: frozen.config.integrationId,
-    },
-    installationId: integration.installationId,
-    repoId,
-    permissions,
-    operation,
-  });
-}
-
 export const githubAppCoverageSource: CoverageSource = {
   kind: "github_app",
-  candidatesSql: githubAppCandidatesSql,
   async issueCredential(db, candidate, input) {
     if (input.op === "webhook_admin") throw new WebhookAdminUnavailableError();
     const operation =

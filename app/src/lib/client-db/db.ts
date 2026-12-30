@@ -18,7 +18,7 @@ export interface KvRow {
 }
 
 /** One journal row per event; `value` is the superjson-serialized event
- * string (never the deserialized object — see `readTaskEvents`). */
+ * string (never the deserialized object — see `openJournalSnapshot`). */
 interface TaskEventRow {
   taskId: string;
   eventId: string;
@@ -179,7 +179,7 @@ export function journalPersistenceAvailable(): boolean {
 const DEFAULT_MAX_TASKS = 50;
 const DEFAULT_MAX_AGE_DAYS = 14;
 // Tighter cap used when pruning is triggered by a live quota error (see
-// `idbKvStorage.setItem`) — the default 50-task ceiling may not evict
+// `retryCacheWrite`) — the default 50-task ceiling may not evict
 // anything if fewer than 50 tasks are journaled, which would make the retry
 // fail again. Dropping to the 10 most-recently-opened tasks guarantees real
 // space is freed regardless of `maxAgeDays`.
@@ -234,33 +234,8 @@ export async function pruneOldTaskJournals(
   });
 }
 
-/**
- * AsyncStorage-shaped adapter over the `kv` table — a drop-in `storage` for
- * `createAsyncStoragePersister` (Step 2). Writes are quota-safe: on
- * `QuotaExceededError`, evicts old task journals and retries the write once;
- * a second failure propagates.
- */
+/** Read all entries or remove an entry from the client cache KV table. */
 export const idbKvStorage = {
-  async getItem(key: string): Promise<string | null> {
-    const db = getDb();
-    if (!db) return null;
-    const row = await db.kv.get(key);
-    return row?.value ?? null;
-  },
-  async setItem(key: string, value: string): Promise<void> {
-    const db = getDb();
-    if (!db) return;
-    try {
-      await db.kv.put({ key, value });
-    } catch (err) {
-      if (err instanceof DOMException && err.name === "QuotaExceededError") {
-        await pruneOldTaskJournals({ maxTasks: QUOTA_RECOVERY_MAX_TASKS });
-        await db.kv.put({ key, value });
-        return;
-      }
-      throw err;
-    }
-  },
   async removeItem(key: string): Promise<void> {
     const db = getDb();
     if (!db) return;
@@ -523,7 +498,7 @@ export async function removeClientCacheRows(
 
 export interface TaskEventInput {
   eventId: string;
-  /** Superjson-serialized event string — see `readTaskEvents`. */
+  /** Superjson-serialized event string — see `openJournalSnapshot`. */
   value: string;
 }
 
@@ -597,15 +572,6 @@ export interface StoredTaskEventRow {
    * module has no dependency on the event wire shape (`ui-event-wire.ts`);
    * Step 3's consumer calls `superjson.parse` into whatever type it needs. */
   value: string;
-}
-
-/** Returns `taskId`'s stored event rows, ascending by `eventId` (ULID order
- * = chronological). See `StoredTaskEventRow` for why `value` is raw. */
-export async function readTaskEvents(taskId: string): Promise<StoredTaskEventRow[]> {
-  const db = getDb();
-  if (!db) return [];
-  const rows = await db.taskEvents.where("taskId").equals(taskId).sortBy("eventId");
-  return rows.map((row) => ({ eventId: row.eventId, value: row.value }));
 }
 
 /** Deletes stored events for `taskId` with `eventId <= floorId`

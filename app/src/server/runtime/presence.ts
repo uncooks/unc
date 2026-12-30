@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, eq, sql, type SQL } from "drizzle-orm";
 import { runtimes, type RuntimeStatus } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { runtimeSessionLiveSql } from "@/server/runtime/connection-lease";
@@ -106,18 +106,12 @@ export async function isRuntimeConnectedDb(
 
 export async function connectedRuntimeIdsDb(
   db: AppDbOrTx,
-  options: { runtimeIds?: readonly string[]; now?: Date } = {},
+  options: { now?: Date } = {},
 ): Promise<string[]> {
-  if (options.runtimeIds?.length === 0) return [];
   const rows = await db
     .select({ id: runtimes.id })
     .from(runtimes)
-    .where(
-      and(
-        runtimeConnectedSql(options.now),
-        options.runtimeIds ? inArray(runtimes.id, [...options.runtimeIds]) : undefined,
-      ),
-    )
+    .where(runtimeConnectedSql(options.now))
     .orderBy(runtimes.id);
   return rows.map((row) => row.id);
 }

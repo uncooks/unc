@@ -151,7 +151,7 @@ import {
   formatParentQuestionLine,
 } from "@/server/engine/messages";
 import { formatParentReplanningRequest } from "@/server/engine/messages/replanning";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { readLifecycleOwnerIds } from "@/server/engine/task-owner-state";
 import { seedPendingDecisionFinding, seedValidationRound } from "../helpers/validation-v2-schema";
 import { dispatchParentAnswerPropagation } from "@/server/engine/parent-answer-propagation";
@@ -1220,8 +1220,6 @@ describe("goal-bridge", () => {
             mcpSetTaskProgress(db, goalieSession(goal), {
               pct: 100,
               note: "fixture goal ready for released review",
-              expected_revision: executing.revision,
-              expected_cycle: executing.cycle,
             }),
           ).resolves.toMatchObject({ reached: true });
           const assessing = await resolveTaskState(db, goal.taskId);
@@ -1847,7 +1845,6 @@ describe("goal-bridge", () => {
         taskId: childId,
         terminalEventId: state.transitionId,
         commandId: ulid(),
-        expectedRevision: state.revision,
         ingress: "browser",
         actionOwner: { ownerKind: "task", ownerId: null },
         proposal: { type: "retry_error", toPhase: "execute" },
@@ -3980,7 +3977,7 @@ describe("collab linked child content transport", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { parent, child } = await linkedFixture(db);
-      const { todoId } = await mcpAskUser(
+      const { todoId, id: todoSeq } = await mcpAskUser(
         db,
         buildMcpSession(child, "coordinator", { contentParentTaskId: parent.taskId }),
         { user: "testuser", questions: [{ content: "Which linked API?" }] },
@@ -3995,7 +3992,7 @@ describe("collab linked child content transport", () => {
       };
       const before = await parentCardSeq();
       await dismissQuestionAsUser(db, {
-        todoId,
+        todoSeq,
         message: "not needed",
         userWire: "user_testuser",
         taskId: child.taskId,

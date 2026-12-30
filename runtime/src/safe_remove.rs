@@ -1542,8 +1542,6 @@ mod tests {
                 "init",
             ],
         );
-        let repo_url = origin.to_str().unwrap().to_owned();
-
         let repos_dir = base.join("repos");
         fs::create_dir_all(repos_dir.join("worktrees")).unwrap();
         fs::write(repos_dir.join("sentinel"), b"secret").unwrap();
@@ -1555,40 +1553,45 @@ mod tests {
         // Root-dependent git work, every path given through a descriptor.
         let git_repos = repos.clone();
         let git_worktrees = worktrees.clone();
-        let git_url = repo_url.clone();
         let git = std::thread::spawn(move || {
-            let bare = crate::repo::ensure_bare_clone_pinned(
-                &git_repos,
-                &git_url,
-                "",
-                None,
-                crate::git_transport::SPAWN_NETWORK_RETRY,
-            )
-            .unwrap();
-            let bare_physical = bare.canonicalize().unwrap();
-            for round in 0..4 {
-                crate::repo::fetch_bare_repo(
-                    &bare,
-                    &git_url,
-                    "",
-                    None,
-                    crate::git_transport::NETWORK_RETRY,
-                )
+            let binding = crate::repo::RepoBinding::local(&origin).unwrap();
+            let store = crate::repo::RepoStore::open(git_repos).unwrap();
+            let layout = store.provisional(&binding).unwrap();
+            let transport =
+                crate::repo::RepoTransport::from_binding(&binding, "", None, None, None).unwrap();
+            let resolved = store
+                .initialize(&layout, &binding, |stage| {
+                    transport.clone_into(stage, crate::git_transport::SPAWN_NETWORK_RETRY, None)
+                })
                 .unwrap();
+            let bare = resolved.bare().descriptor_path();
+            let bare_physical = resolved.bare().path();
+            for round in 0..4 {
+                transport.fetch(&bare, None, None).unwrap();
                 let agent = format!("agent-{round}");
-                let wt =
-                    crate::repo::worktree_dir_for(&git_repos.descriptor_path(), &git_url, &agent);
+                let relative = layout.worktree_relative(&agent).unwrap();
+                let wt = git_worktrees.descriptor_path().join(&relative);
                 crate::worktree::worktree_add_detached(&bare, &wt, "origin/main").unwrap();
                 assert!(wt.join(".git").exists(), "worktree {agent} was not created");
-                let relative = Path::new(&crate::repo::normalize_repo_name(&git_url)).join(&agent);
-                crate::worktree::reclaim_worktree_beneath(&bare, &git_worktrees, &relative)
+                let (device, inode) = git_worktrees
+                    .directory_identity(&relative)
+                    .unwrap()
                     .unwrap();
-                let listed = git_in(&bare_physical, &["worktree", "list", "--porcelain"]);
+                crate::worktree::reclaim_worktree_beneath_if_identity(
+                    &bare,
+                    &git_worktrees,
+                    &relative,
+                    device,
+                    inode,
+                )
+                .unwrap();
+                let listed = git_in(bare_physical, &["worktree", "list", "--porcelain"]);
                 assert!(
                     !listed.contains(&agent),
                     "reclaim left {agent} registered: {listed}"
                 );
             }
+            layout
         });
 
         let fake_bin = base.join("bin");
@@ -1611,7 +1614,7 @@ mod tests {
 
                 // PTY agent.
                 let out = base.join(format!("pty-{tag}"));
-                let (_pty, _rx) = crate::pty::PtySession::spawn(
+                let (_pty, _rx) = crate::pty::PtySession::spawn_recorded(
                     "sh",
                     &["-c".to_owned(), PROBE_SCRIPT.to_owned()],
                     None,
@@ -1619,6 +1622,8 @@ mod tests {
                         ("FD".to_owned(), fd.to_string().into()),
                         ("OUT".to_owned(), out.display().to_string().into()),
                     ],
+                    None,
+                    &crate::sandbox::Restriction::None,
                 )
                 .await
                 .unwrap();
@@ -1700,10 +1705,8 @@ mod tests {
             }
         }
 
-        git.join().expect("descriptor-path git operations failed");
-        let checkouts = repos_dir
-            .join("worktrees")
-            .join(crate::repo::normalize_repo_name(&repo_url));
+        let layout = git.join().expect("descriptor-path git operations failed");
+        let checkouts = worktrees.path().join(layout.bucket());
         assert_eq!(fs::read_dir(checkouts).unwrap().count(), 0);
     }
 

@@ -114,7 +114,6 @@ import {
   CANVAS_MIRROR_CREATION_PROVENANCE,
   canvasMirrorBindingSql,
   ensureCanvasBindingState,
-  markCanvasBindingDirty,
   provisionCanvasBinding,
   writeCanvasBindingState,
   type CanvasBindingSource,
@@ -1683,41 +1682,6 @@ export function readCanvasBlocks(
     block.id = resolved;
   }
   return { blocks, unresolvedContainers };
-}
-
-/**
- * Debounce check over a work row's timestamps, as ISO strings. The sweeper
- * applies the same rule in SQL through `claimDueBindingWork`.
- */
-export function canvasMirrorRefreshDue(
-  state: Readonly<{
-    dirtySince: string;
-    writtenAt: string;
-    targetVersion: number;
-    nextAttemptAt?: string;
-  }>,
-  now: number,
-  debounceMs = CANVAS_MIRROR_DEBOUNCE_MS,
-  maxWaitMs = CANVAS_MIRROR_MAX_WAIT_MS,
-): boolean {
-  const written = Date.parse(state.writtenAt);
-  const dirty = Date.parse(state.dirtySince);
-  const next = state.nextAttemptAt ? Date.parse(state.nextAttemptAt) : Number.NaN;
-  if (!Number.isNaN(next) && now < next) return false;
-  if (Number.isNaN(written) || Number.isNaN(dirty)) return true;
-  return now - written >= debounceMs || now - dirty >= maxWaitMs;
-}
-
-/**
- * Arm the document's Canvas mirror: a sync request when the document has a
- * non-removed owned binding (see `requestCanvasSync`). Creates no binding. The
- * drain reads the version under the document lock.
- */
-export async function markCanvasMirrorDirty(
-  db: CanvasDb,
-  input: { projectId: string; documentId: string },
-): Promise<void> {
-  await markCanvasBindingDirty(db, input);
 }
 
 /**
@@ -3660,50 +3624,6 @@ export async function remirrorCanvasDocument(
   }
 }
 
-/** Remove the transient mirror fence if a destructive local delete aborts. */
-export async function clearProjectCanvasDeletionFence(db: AppDb, projectId: string): Promise<void> {
-  await db.transaction(async (tx) => {
-    const [project] = await tx
-      .select({ startedAt: projects.canvasDeletionStartedAt })
-      .from(projects)
-      .where(eq(projects.id, projectId))
-      .limit(1)
-      .for("no key update");
-    if (!project || project.startedAt === null) return;
-    const surviving = await tx
-      .select({ bindingId: documentBindings.id, version: documents.version })
-      .from(documentBindings)
-      .innerJoin(
-        documents,
-        and(
-          eq(documents.id, documentBindings.documentId),
-          eq(documents.projectId, documentBindings.projectId),
-        ),
-      )
-      .where(
-        and(
-          eq(documentBindings.projectId, projectId),
-          inArray(documentBindings.state, ["provisioning", "live"]),
-          eq(documents.state, "live"),
-          canvasMirrorBindingSql(),
-        ),
-      );
-    for (const row of surviving) {
-      if (row.version === null) continue;
-      await markBindingWork(tx, {
-        projectId,
-        bindingId: row.bindingId,
-        workKind: "reconcile",
-        targetVersion: row.version,
-      });
-    }
-    await tx
-      .update(projects)
-      .set({ canvasDeletionStartedAt: null })
-      .where(eq(projects.id, projectId));
-  });
-}
-
 export interface CanvasAbandonment {
   canvasId: string;
   integrationId: string;
@@ -4453,16 +4373,6 @@ type CanvasPostReason =
   | "overflow"
   | "ambiguous"
   | "quarantined";
-
-export function canvasMirrorPostIdempotencyKey(args: {
-  documentId: string;
-  generation: number;
-  refId: string;
-  reason: CanvasPostReason;
-}): string {
-  const prefix = `canvas-mirror:${args.documentId}:${String(args.generation)}:${args.refId}`;
-  return args.reason === "canvas" ? `${prefix}:link` : `${prefix}:${args.reason}:notice`;
-}
 
 /** Current notice-obligation completion, not historical remote delivery or absence. */
 function safePostLink(

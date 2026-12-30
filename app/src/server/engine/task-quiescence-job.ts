@@ -6,7 +6,7 @@ import {
   taskExecutionUnpausedSql,
 } from "@/server/task-state/pause-policy";
 import { handleTaskQuiescence } from "./review";
-import { and, eq, sql, type SQL } from "drizzle-orm";
+import { eq, sql, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { tasks, taskStates } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
@@ -15,10 +15,8 @@ import {
   defineDueClaim,
   completeDueRow,
   releaseDueRow,
-  executeDueWorkItem,
   renewDueRowLease,
   type DueRow,
-  type DueWorkBatchResult,
   type DueWorkJob,
 } from "@/server/scheduler/due-work";
 import { quiescenceColumns } from "@/server/scheduler/due-work-columns";
@@ -154,27 +152,4 @@ export function createTaskQuiescenceJob(
       );
     },
   };
-}
-
-/** Deterministic scheduler protocol for tests and measured, explicit background work. */
-export async function drainTaskQuiescenceJobs(
-  db: AppDb,
-  options: { limit?: number; now?: Date; taskId?: string } = {},
-): Promise<DueWorkBatchResult> {
-  const job = createTaskQuiescenceJob(db);
-  const rows = await claimDueRows(db, {
-    ...quiescenceColumns,
-    limit: options.limit ?? job.concurrency,
-    now: options.now,
-    leaseMs: QUIESCENCE_LEASE_MS,
-    extraPredicate: options.taskId
-      ? and(quiescenceClaimableSql(), eq(tasks.id, options.taskId))
-      : quiescenceClaimableSql(),
-  });
-  const errors: Error[] = [];
-  for (const row of rows) {
-    const outcome = await executeDueWorkItem(job, { row, now: options.now });
-    if ("retryable" in outcome) errors.push(outcome.error ?? new Error(outcome.retryable));
-  }
-  return { claimed: rows.length, failed: errors.length, errors };
 }

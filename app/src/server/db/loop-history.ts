@@ -68,11 +68,9 @@ export function decodeLoopHistory(value: JsonValue, kind: LoopHistoryKind): Json
 }
 
 /**
- * Supply original evidence explicitly across a serialization/clone boundary.
  * State transitions within a read transaction carry the unchanged witness proof.
  */
-export function encodeLoopHistory(value: JsonValue, original?: JsonValue): JsonValue {
-  if (original !== undefined) return restoreExplicitEvidence(value, original);
+export function encodeLoopHistory(value: JsonValue): JsonValue {
   if (Array.isArray(value)) return value.map((item) => encodeLoopHistory(item));
   if (!isJsonObject(value)) return value;
   const proof = proofs.get(value);
@@ -83,46 +81,6 @@ export function encodeLoopHistory(value: JsonValue, original?: JsonValue): JsonV
   return Object.fromEntries(
     Object.entries(value).map(([key, item]) => [key, encodeLoopHistory(item)]),
   );
-}
-
-// Explicit proof crosses clone/serialization boundaries. Only owned envelope
-// paths are traversed; opaque nested provider/user payloads are never projected.
-function restoreExplicitEvidence(value: JsonValue, original: JsonValue): JsonValue {
-  if (Array.isArray(original)) {
-    if (!Array.isArray(value)) throw new Error("loop_history_witness_mutated");
-    const projections = original.map((item) => identity(item, "templateId", "loopId"));
-    return value.map((item) => {
-      const index = projections.findIndex(
-        (projected) => fingerprint(projected) === fingerprint(item),
-      );
-      const stored = original[index];
-      if (index < 0 || stored === undefined) throw new Error("loop_history_witness_mutated");
-      return stored;
-    });
-  }
-  if (!isJsonObject(original)) return encodeLoopHistory(value);
-  if (!isJsonObject(value)) throw new Error("loop_history_witness_mutated");
-  for (const [oldKey, key] of [
-    ["templateId", "loopId"],
-    ["templateRevisionId", "loopRevisionId"],
-    ["newFromTemplateId", "newFromLoopId"],
-  ]) {
-    if (oldKey && key && (Object.hasOwn(original, oldKey) || Object.hasOwn(original, key))) {
-      if (fingerprint(value) !== fingerprint(identity(original, oldKey, key)))
-        throw new Error("loop_history_witness_mutated");
-      return original;
-    }
-  }
-  for (const key of ["outcome", "selection"]) {
-    if (Object.hasOwn(original, key) && original[key] !== null) {
-      if (!Object.hasOwn(value, key)) throw new Error("loop_history_witness_mutated");
-      return {
-        ...value,
-        [key]: restoreExplicitEvidence(value[key] ?? null, original[key] ?? null),
-      };
-    }
-  }
-  return encodeLoopHistory(value);
 }
 
 /** Same SQL jsonb type, with private historical storage decoding. */

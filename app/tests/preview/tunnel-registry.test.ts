@@ -1,16 +1,15 @@
 import { describe, expect, it, beforeEach, afterEach, vi, assert } from "vitest";
 import { WebSocket } from "ws";
-import {
+import { tunnelRegistry } from "@/server/preview/tunnel-registry";
+import { encodeFrame, type FrameHeader } from "@/server/preview/frame";
+
+const {
   registerTunnel,
   getTunnelForAgent,
   getTunnelById,
   removeTunnel,
   resetTunnelRegistryForTests,
-  addViewerSession,
-  removeViewerSession,
-  getViewerSessionCount,
-} from "@/server/preview/tunnel-registry";
-import { encodeFrame, type FrameHeader } from "@/server/preview/frame";
+} = tunnelRegistry;
 
 describe("tunnel-registry", () => {
   /**
@@ -561,17 +560,7 @@ describe("tunnel-registry", () => {
   });
 });
 
-describe("tunnel-registry-refcount", () => {
-  /**
-   * Targeted unit tests for the viewer session tracking in tunnel-registry.ts.
-   * Verifies that closeSession semantics (remove session → only remove tunnel at 0) work
-   * independently of the WS/tRPC stack.
-   *
-   * NOTE: This file was updated to use the new per-session API
-   * (addViewerSession / removeViewerSession / getViewerSessionCount)
-   * replacing the old numeric refcount API.
-   */
-
+describe("tunnel lookup and teardown", () => {
   /** Create a minimal fake WS that satisfies the ws.WebSocket interface enough for registry use. */
   function makeFakeWs(): WebSocket {
     const listeners: Record<string, (() => void)[]> = {};
@@ -600,98 +589,40 @@ describe("tunnel-registry-refcount", () => {
     return ws;
   }
 
-  beforeEach(() => {
+  afterEach(() => {
     resetTunnelRegistryForTests();
   });
 
-  describe("viewer session tracking basics", () => {
-    it("starts at 0", () => {
-      expect(getViewerSessionCount("agent-1", "dev-server")).toBe(0);
-    });
-
-    it("adds sessions", () => {
-      addViewerSession("agent-1", "dev-server", "s1");
-      expect(getViewerSessionCount("agent-1", "dev-server")).toBe(1);
-      addViewerSession("agent-1", "dev-server", "s2");
-      expect(getViewerSessionCount("agent-1", "dev-server")).toBe(2);
-    });
-
-    it("removes sessions", () => {
-      addViewerSession("agent-1", "dev-server", "s1");
-      addViewerSession("agent-1", "dev-server", "s2");
-      expect(removeViewerSession("agent-1", "dev-server", "s1")).toBe(1);
-      expect(removeViewerSession("agent-1", "dev-server", "s2")).toBe(0);
-      expect(getViewerSessionCount("agent-1", "dev-server")).toBe(0);
-    });
-
-    it("double-close is a no-op (returns 0)", () => {
-      expect(removeViewerSession("agent-1", "dev-server", "unknown-session")).toBe(0);
-      addViewerSession("agent-1", "dev-server", "s1");
-      removeViewerSession("agent-1", "dev-server", "s1");
-      expect(removeViewerSession("agent-1", "dev-server", "s1")).toBe(0);
-    });
+  it("finds a registered tunnel while its socket is open", () => {
+    const ws = makeFakeWs();
+    registerTunnel("tun-1", "agent-2", "dev-server", ws);
+    expect(getTunnelForAgent("agent-2", "dev-server")).toBeDefined();
   });
 
-  describe("viewer sessions + tunnel teardown semantics", () => {
-    it("closing with 2 viewers keeps the tunnel alive", () => {
-      const ws = makeFakeWs();
-      registerTunnel("tun-1", "agent-2", "dev-server", ws);
+  it("removes a tunnel found by agent and service", () => {
+    const ws = makeFakeWs();
+    registerTunnel("tun-2", "agent-3", "dev-server", ws);
 
-      addViewerSession("agent-2", "dev-server", "s1");
-      addViewerSession("agent-2", "dev-server", "s2");
-      expect(getViewerSessionCount("agent-2", "dev-server")).toBe(2);
+    const tunnel = getTunnelForAgent("agent-3", "dev-server");
+    assert(tunnel);
+    removeTunnel(tunnel.tunnelId);
 
-      // First viewer closes — 1 session remains, tunnel must still be live
-      const remaining = removeViewerSession("agent-2", "dev-server", "s1");
-      expect(remaining).toBe(1);
-      // Caller should NOT call removeTunnel when remaining > 0
-      expect(getTunnelForAgent("agent-2", "dev-server")).toBeDefined();
-    });
+    expect(getTunnelForAgent("agent-3", "dev-server")).toBeUndefined();
+  });
 
-    it("closing the last viewer removes the tunnel", () => {
-      const ws = makeFakeWs();
-      registerTunnel("tun-2", "agent-3", "dev-server", ws);
+  it("clears the agent lookup on tunnel removal", () => {
+    const ws = makeFakeWs();
+    registerTunnel("tun-3", "agent-4", "dev-server", ws);
+    removeTunnel("tun-3");
+    expect(getTunnelForAgent("agent-4", "dev-server")).toBeUndefined();
+  });
 
-      addViewerSession("agent-3", "dev-server", "s1");
-      addViewerSession("agent-3", "dev-server", "s2");
+  it("clears the agent lookup when the tunnel socket closes", () => {
+    const ws = makeFakeWs();
+    registerTunnel("tun-4", "agent-5", "dev-server", ws);
 
-      removeViewerSession("agent-3", "dev-server", "s1"); // 1 remaining
-      const remaining = removeViewerSession("agent-3", "dev-server", "s2"); // 0 remaining
-      expect(remaining).toBe(0);
+    ws.terminate();
 
-      // Simulate what closeSession does at remaining === 0
-      const tunnel = getTunnelForAgent("agent-3", "dev-server");
-      expect(tunnel).toBeDefined();
-      if (tunnel) removeTunnel(tunnel.tunnelId);
-
-      expect(getTunnelForAgent("agent-3", "dev-server")).toBeUndefined();
-      expect(getViewerSessionCount("agent-3", "dev-server")).toBe(0);
-    });
-
-    it("removeTunnel clears all viewer sessions", () => {
-      const ws = makeFakeWs();
-      registerTunnel("tun-3", "agent-4", "dev-server", ws);
-      addViewerSession("agent-4", "dev-server", "s1");
-      addViewerSession("agent-4", "dev-server", "s2");
-      expect(getViewerSessionCount("agent-4", "dev-server")).toBe(2);
-
-      removeTunnel("tun-3");
-      expect(getViewerSessionCount("agent-4", "dev-server")).toBe(0);
-      expect(getTunnelForAgent("agent-4", "dev-server")).toBeUndefined();
-    });
-
-    it("tunnel socket close clears all viewer sessions", () => {
-      const ws = makeFakeWs();
-      registerTunnel("tun-4", "agent-5", "dev-server", ws);
-      addViewerSession("agent-5", "dev-server", "s1");
-      addViewerSession("agent-5", "dev-server", "s2");
-      expect(getViewerSessionCount("agent-5", "dev-server")).toBe(2);
-
-      // Simulate socket close
-      ws.terminate();
-
-      expect(getViewerSessionCount("agent-5", "dev-server")).toBe(0);
-      expect(getTunnelForAgent("agent-5", "dev-server")).toBeUndefined();
-    });
+    expect(getTunnelForAgent("agent-5", "dev-server")).toBeUndefined();
   });
 });

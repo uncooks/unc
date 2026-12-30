@@ -2,7 +2,7 @@ import { accountIntegrations, githubAppInstallationReconciles } from "@/server/d
 import { runForgeDueUnit, forgeDueCall } from "@/server/git/forge-retry";
 import { createSqlStatementCounter } from "../helpers/sql-budget";
 import { instrumentPgliteStatements } from "../helpers/db";
-import { FORGE_OPERATION_TYPES } from "../helpers/forge-routing";
+import { forgeOperationSchemas } from "@/server/git/forge-schemas";
 import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
 import {
   GITHUB_APP_DEFAULT_EVENTS,
@@ -16,7 +16,7 @@ import {
 import { githubAppPublicFields } from "@/server/git/github-app/projection";
 import type { GithubAppCapabilities } from "@/server/db/json-types";
 import { parseGithubAppInstallation } from "@/server/git/github-app/client";
-import { GITLAB_HOST_OPERATION_TYPES } from "@/server/runtime/protocol";
+import type { ProviderOperationType } from "@/server/runtime/protocol";
 import { githubAppCapabilitiesSchema, githubAppCoverageEntrySchema } from "@/server/db/json-types";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -46,6 +46,14 @@ import {
   signGithubWebhook,
   signGitlabWebhook,
 } from "../helpers/fake-forge-webhooks";
+
+/** Provider operations that run against a bare GitLab origin. */
+const GITLAB_HOST_OPERATION_TYPES = [
+  "gitlabBotIdentity",
+  "gitlabBotCoverage",
+  "gitlabBotProjects",
+  "gitlabProjectLookup",
+] as const satisfies readonly ProviderOperationType[];
 
 async function verifyGitHubSignature(body: string, secret: string, signature: string) {
   const key = await crypto.subtle.importKey(
@@ -518,7 +526,9 @@ describe("fake GitHub ProviderOp backend", () => {
       providerOperationSchema.options
         .filter(
           (schema) =>
-            !FORGE_OPERATION_TYPES.some((type) => type === schema.shape.type.value) &&
+            !forgeOperationSchemas.some(
+              (forge) => forge.shape.type.value === schema.shape.type.value,
+            ) &&
             schema.shape.type.value !== "getMemberAccessLevel" &&
             schema.shape.type.value !== "findWebhookRegistration" &&
             !GITLAB_HOST_OPERATION_TYPES.some((type) => type === schema.shape.type.value),

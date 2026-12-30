@@ -335,7 +335,6 @@ export function useResultReview({
   return {
     reviewLive,
     pendingCommand: command.entries.at(-1),
-    discardCommand: command.discard,
     review,
     changes,
     retryValidation,

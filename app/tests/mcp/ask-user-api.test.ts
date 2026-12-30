@@ -40,7 +40,7 @@ import {
   userNotifications,
 } from "@/server/db/schema";
 import { mcpAskUser, mcpRequestDocumentAccess } from "@/server/engine/todo-create";
-import { claimPendingAnswer } from "@/server/engine/pending-answer";
+import { seedLegacyPendingAnswer } from "../helpers/ui-question-fixture";
 import { answerQuestionAsUser } from "@/server/engine/todos";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
 import {
@@ -591,7 +591,7 @@ describe("consecutive ask_user calls merge into the open question", () => {
     await ask({ questions: [{ content: "B?" }] });
 
     await answerQuestionAsUser(db, {
-      todoId: first.todoId,
+      todoSeq: first.id,
       answers: ["a", "b"],
       userWire: "user_testuser",
       taskId: s.taskId,
@@ -606,7 +606,7 @@ describe("consecutive ask_user calls merge into the open question", () => {
   it("creates a new todo once the previous question is answered or dismissed", async () => {
     const answered = await ask({ questions: [{ content: "A?" }] });
     await answerQuestionAsUser(db, {
-      todoId: answered.todoId,
+      todoSeq: answered.id,
       answers: ["a"],
       userWire: "user_testuser",
       taskId: s.taskId,
@@ -623,14 +623,12 @@ describe("consecutive ask_user calls merge into the open question", () => {
 
   it("creates a new todo while a Slack answer holds a claim on the previous one", async () => {
     const first = await ask({ questions: [{ content: "A?" }] });
-    const claimed = await claimPendingAnswer(db, {
+    await seedLegacyPendingAnswer(db, {
       todoId: first.todoId,
       answers: ["a"],
       byUserId: s.userId,
       byUserName: "testuser",
-      via: "slack",
     });
-    expect(claimed.status).toBe("claimed");
 
     const second = await ask({ questions: [{ content: "B?" }] });
     expect(second.outcome).toEqual({ kind: "created" });

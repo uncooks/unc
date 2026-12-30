@@ -5,9 +5,16 @@ use unc_runtime::pty::PtySession;
 
 #[tokio::test]
 async fn spawn_echo_reads_output() {
-    let (mut session, mut rx) = PtySession::spawn("echo", &["hello-pty".to_string()], None, &[])
-        .await
-        .expect("spawn echo");
+    let (mut session, mut rx) = PtySession::spawn_recorded(
+        "echo",
+        &["hello-pty".to_string()],
+        None,
+        &[],
+        None,
+        &unc_runtime::sandbox::Restriction::None,
+    )
+    .await
+    .expect("spawn echo");
 
     let mut acc = Vec::new();
     let _ = timeout(Duration::from_secs(2), async {
@@ -27,9 +34,16 @@ async fn spawn_echo_reads_output() {
 
 #[tokio::test]
 async fn spawn_cat_roundtrip() {
-    let (mut session, mut rx) = PtySession::spawn("cat", &[], None, &[])
-        .await
-        .expect("spawn cat");
+    let (mut session, mut rx) = PtySession::spawn_recorded(
+        "cat",
+        &[],
+        None,
+        &[],
+        None,
+        &unc_runtime::sandbox::Restriction::None,
+    )
+    .await
+    .expect("spawn cat");
 
     tokio::time::sleep(Duration::from_millis(80)).await;
     session.write_all(b"roundtrip\n").await.unwrap();
@@ -56,7 +70,7 @@ async fn spawn_cat_roundtrip() {
 
 #[tokio::test]
 async fn spawn_bash_echo() {
-    let (mut session, mut rx) = PtySession::spawn(
+    let (mut session, mut rx) = PtySession::spawn_recorded(
         "bash",
         &[
             "--norc".to_string(),
@@ -65,6 +79,8 @@ async fn spawn_bash_echo() {
         ],
         None,
         &[],
+        None,
+        &unc_runtime::sandbox::Restriction::None,
     )
     .await
     .expect("spawn bash");
@@ -90,7 +106,7 @@ async fn spawn_bash_echo() {
 #[tokio::test]
 async fn spawn_drops_inherited_claude_child_session_marker() {
     std::env::set_var("CLAUDE_CODE_CHILD_SESSION", "1");
-    let (mut session, mut rx) = PtySession::spawn(
+    let (mut session, mut rx) = PtySession::spawn_recorded(
         "/bin/sh",
         &[
             "-c".to_string(),
@@ -98,6 +114,8 @@ async fn spawn_drops_inherited_claude_child_session_marker() {
         ],
         None,
         &[],
+        None,
+        &unc_runtime::sandbox::Restriction::None,
     )
     .await
     .expect("spawn sh");

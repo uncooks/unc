@@ -17,10 +17,10 @@
 //!
 //! Two passes, both built on [`Walk`]:
 //!
-//! * [`repair_and_scan`] runs in the runtime. It grants the runtime `u+rwx` on
+//! * [`repair_and_scan_if_identity`] runs in the runtime. It grants the runtime `u+rwx` on
 //!   directories it already owns (any runtime can, no docker needed) and
 //!   reports the first directory owned by another uid.
-//! * [`reclaim`] fixes those through the runtime's OWN docker daemon, the only
+//! * [`reclaim_if_identity`] fixes those through the runtime's OWN docker daemon, the only
 //!   root the runtime can borrow: a throwaway container runs this binary in
 //!   [`HELPER_ARG`] mode as root, with the target bind-mounted, and hands every
 //!   directory back to the runtime uid.
@@ -137,7 +137,7 @@ impl ReclaimScope {
     }
 }
 
-/// What [`repair_and_scan`] did and found.
+/// What [`repair_and_scan_if_identity`] did and found.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Scan {
     /// Runtime-owned directories that were granted `u+rwx`.
@@ -147,18 +147,10 @@ pub struct Scan {
     pub foreign: Option<ForeignDir>,
 }
 
-/// Grant the runtime `u+rwx` on every directory it owns below
-/// `parent/relative`, and report the first one owned by another uid.
-///
-/// A missing target is an empty scan. Intermediate components of `relative`
-/// are runtime-owned layout (`<repo>` in `worktrees/<repo>/<agent>`) and are
-/// opened `O_NOFOLLOW` like every other descriptor-relative cleanup.
-pub fn repair_and_scan(parent: &PinnedRoot, relative: &Path) -> io::Result<Scan> {
-    repair_and_scan_if_identity(parent, relative, None)
-}
-
-/// [`repair_and_scan`] fenced on the target's `(st_dev, st_ino)`: a different
-/// directory at the name fails before any directory is changed.
+/// Repair runtime-owned directories below `parent/relative`, and report the
+/// first directory owned by another uid. A missing target gives an empty scan.
+/// When `expected` is set, a different directory at the name fails before
+/// any directory is changed.
 pub fn repair_and_scan_if_identity(
     parent: &PinnedRoot,
     relative: &Path,
@@ -642,30 +634,7 @@ pub enum ReclaimError {
     Helper { code: i64, logs: String },
 }
 
-/// Hand every directory below `parent/relative` back to the runtime uid through
-/// a root helper container on the runtime's own daemon. A missing target is a
-/// success.
-pub async fn reclaim(
-    ctx: &DockerContext,
-    reclaimer: &Reclaimer,
-    parent: &PinnedRoot,
-    relative: &Path,
-    agent_id: &str,
-) -> Result<(), ReclaimError> {
-    reclaim_after_pin(
-        ctx,
-        reclaimer,
-        parent,
-        relative,
-        agent_id,
-        None,
-        ReclaimScope::All,
-        || {},
-    )
-    .await
-}
-
-/// [`reclaim`] only while the target is still the directory `expected` names.
+/// Reclaim through the owned daemon only while the target is the directory `expected` names.
 /// A different directory at the name is refused before any container exists;
 /// the helper then re-checks the same identity before it changes anything.
 pub async fn reclaim_if_identity(
@@ -690,7 +659,7 @@ pub async fn reclaim_if_identity(
     .await
 }
 
-/// [`reclaim`] with a hook between pinning the target and mounting it, for
+/// Reclaim with a hook between pinning the target and mounting it, for
 /// the live test that swaps the target for a symlink in that window.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
@@ -1043,11 +1012,16 @@ mod tests {
         std::fs::write(root.path().join("a/b/file"), b"x").unwrap();
         let pinned = PinnedRoot::admit(root.path(), false).unwrap();
         assert_eq!(
-            repair_and_scan(&pinned, Path::new("a")).unwrap(),
+            repair_and_scan_if_identity(
+                &pinned,
+                Path::new("a"),
+                pinned.directory_identity(Path::new("a")).unwrap()
+            )
+            .unwrap(),
             Scan::default()
         );
         assert_eq!(
-            repair_and_scan(&pinned, Path::new("absent/leaf")).unwrap(),
+            repair_and_scan_if_identity(&pinned, Path::new("absent/leaf"), None).unwrap(),
             Scan::default()
         );
     }
@@ -1069,7 +1043,9 @@ mod tests {
             .remove_dir_all_unassisted(Path::new("agent"))
             .is_err());
 
-        let scan = repair_and_scan(&pinned, Path::new("agent")).unwrap();
+        let relative = Path::new("agent");
+        let identity = pinned.directory_identity(relative).unwrap().unwrap();
+        let scan = repair_and_scan_if_identity(&pinned, relative, Some(identity)).unwrap();
         assert_eq!(scan.foreign, None);
         assert_eq!(scan.repaired, 3);
         assert_eq!(mode_of(&target) & 0o700, 0o700);
@@ -1120,7 +1096,9 @@ mod tests {
         set_mode(&target, 0o500);
         let pinned = PinnedRoot::admit(root.path(), false).unwrap();
 
-        let scan = repair_and_scan(&pinned, Path::new("agent")).unwrap();
+        let relative = Path::new("agent");
+        let identity = pinned.directory_identity(relative).unwrap().unwrap();
+        let scan = repair_and_scan_if_identity(&pinned, relative, Some(identity)).unwrap();
         assert_eq!(
             scan,
             Scan {
@@ -1144,7 +1122,7 @@ mod tests {
         std::os::unix::fs::symlink(&elsewhere, root.path().join("agent")).unwrap();
         let pinned = PinnedRoot::admit(root.path(), false).unwrap();
         assert_eq!(
-            repair_and_scan(&pinned, Path::new("agent")).unwrap(),
+            repair_and_scan_if_identity(&pinned, Path::new("agent"), None).unwrap(),
             Scan::default()
         );
         assert_eq!(mode_of(&elsewhere), 0o500);
@@ -1284,12 +1262,16 @@ mod tests {
         let pinned = PinnedRoot::admit(root.path(), false).unwrap();
         let meta = std::fs::metadata(root.path().join("agent")).unwrap();
 
-        reclaim(
+        let relative = Path::new("agent");
+        let expected = pinned.directory_identity(relative).unwrap().unwrap();
+        reclaim_if_identity(
             &ctx(&daemon, true),
             &reclaimer(),
             &pinned,
-            Path::new("agent"),
+            relative,
             "a1",
+            expected,
+            ReclaimScope::All,
         )
         .await
         .unwrap();
@@ -1361,12 +1343,16 @@ mod tests {
         std::fs::create_dir_all(root.path().join("agent")).unwrap();
         let pinned = PinnedRoot::admit(root.path(), false).unwrap();
 
-        let error = reclaim(
+        let relative = Path::new("agent");
+        let expected = pinned.directory_identity(relative).unwrap().unwrap();
+        let error = reclaim_if_identity(
             &ctx(&daemon, true),
             &reclaimer(),
             &pinned,
-            Path::new("agent"),
+            relative,
             "a1",
+            expected,
+            ReclaimScope::All,
         )
         .await
         .unwrap_err();
@@ -1391,22 +1377,26 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let pinned = PinnedRoot::admit(root.path(), false).unwrap();
         assert!(matches!(
-            reclaim(
+            reclaim_if_identity(
                 &ctx(&daemon, false),
                 &reclaimer(),
                 &pinned,
                 Path::new("agent"),
-                "a1"
+                "a1",
+                (0, 0),
+                ReclaimScope::All,
             )
             .await,
             Err(ReclaimError::NotOwned)
         ));
-        reclaim(
+        reclaim_if_identity(
             &ctx(&daemon, true),
             &reclaimer(),
             &pinned,
             Path::new("agent"),
             "a1",
+            (0, 0),
+            ReclaimScope::All,
         )
         .await
         .unwrap();

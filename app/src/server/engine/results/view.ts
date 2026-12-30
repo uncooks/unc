@@ -282,25 +282,6 @@ export function renderResultRefForMcp(view: ResultRefView): string[] {
   return [encodeResultMcpEnvelope("current", view)];
 }
 
-export function renderResultAttemptForMcp(view: ResultAttemptView): string[] {
-  return [
-    encodeResultMcpEnvelope("current", {
-      resultRef: view.resultRef,
-      resultState: view.resultState,
-      attemptRef: view.attemptRef,
-      attemptNumber: view.attemptNumber,
-      attemptState: view.attemptState,
-      summary: view.summary,
-      items: view.items,
-      publication: view.publication,
-      validation: view.validation,
-      goalReviewAudit: view.goalReviewAudit,
-      goalRepairPacket: view.goalRepairPacket,
-      review: view.review,
-    }),
-  ];
-}
-
 export function renderAcceptedResultForMcp(result: ExternalResult): string {
   const publication = {
     state: result.publication.state,

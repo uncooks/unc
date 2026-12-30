@@ -44,7 +44,7 @@ import { registerDocumentHybridTools } from "@/server/mcp/tools/documents";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
 import { sessionAuthority, type SessionAuthority } from "@/server/runtime/session-authority";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
-import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { runCanvasSyncDrainLane } from "../helpers/canvas-due-work";
 import {

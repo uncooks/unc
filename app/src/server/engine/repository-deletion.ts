@@ -11,7 +11,7 @@ import {
   settleReplies,
   pendingReplies,
 } from "../integrations/forge/deletion-replies";
-import { createRemoteDeletion, type RemoteDeletionOwner } from "./remote-deletion";
+import type { RemoteDeletionOwner } from "./remote-deletion";
 
 interface Work {
   replies: Awaited<ReturnType<typeof claimReplies>>;
@@ -36,7 +36,4 @@ export function repositoryDeletionOwner(db: AppDb): RemoteDeletionOwner<Work, Pr
       return !(await pendingReplies(tx, claim.target)) && (await repositoryWorkSettled(tx, claim));
     },
   };
-}
-export function createRepositoryDeletion(db: AppDb) {
-  return createRemoteDeletion(db, repositoryDeletionOwner(db));
 }

@@ -5,7 +5,7 @@
 //
 // Functions operate on pre-loaded in-process vectors; no DB access.
 import type { ConceptsResult } from "./concepts";
-import { DEFAULT_SEARCH_FLOOR_PERCENTILE } from "./config";
+import { DEFAULT_SEARCH_FLOOR_PERCENTILE, DEFAULT_TIE_BREAK_EPSILON } from "./config";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -279,19 +279,17 @@ export interface SearchCalibration {
  * proxy query's ranking. Proxy queries are sampled to bound compute on large
  * corpora.
  *
- * Early return when `indexable.length < 2`: `{ epsilon: epsilon0, floor: null }`.
+ * Early return when `indexable.length < 2`: `{ epsilon: DEFAULT_TIE_BREAK_EPSILON, floor: null }`.
  */
 export function resolveSearchCalibration(
   input: TieBreakEpsilonInput,
   {
     topK = 8,
-    epsilon0 = 0.05,
     sampleSize = 300,
     seed = 1,
     percentile = DEFAULT_SEARCH_FLOOR_PERCENTILE,
   }: {
     topK?: number;
-    epsilon0?: number;
     sampleSize?: number;
     seed?: number;
     percentile?: number;
@@ -303,7 +301,7 @@ export function resolveSearchCalibration(
   // Gather indexable memory indices (have a desc vector).
   const indexable: number[] = [];
   for (let i = 0; i < N; i++) if (descVectors[i]) indexable.push(i);
-  if (indexable.length < 2) return { epsilon: epsilon0, floor: null };
+  if (indexable.length < 2) return { epsilon: DEFAULT_TIE_BREAK_EPSILON, floor: null };
 
   // Sample proxy queries from the indexable set.
   const sampled = sample(indexable.length, sampleSize, seed).map((j) => indexable[j] ?? -1);
@@ -347,10 +345,10 @@ export function resolveSearchCalibration(
 
   let epsilon: number;
   if (deltas.length === 0) {
-    epsilon = epsilon0;
+    epsilon = DEFAULT_TIE_BREAK_EPSILON;
   } else {
     deltas.sort((a, b) => a - b);
-    const median = deltas[Math.floor(deltas.length / 2)] ?? epsilon0;
+    const median = deltas[Math.floor(deltas.length / 2)] ?? DEFAULT_TIE_BREAK_EPSILON;
     epsilon = Math.max(0, round(median));
   }
 
@@ -363,22 +361,6 @@ export function resolveSearchCalibration(
   }
 
   return { epsilon, floor };
-}
-
-/**
- * Resolve the description tie-break ε for embedding `memory_search`.
- *
- * Delegates to {@link resolveSearchCalibration} and returns only the ε —
- * kept for backward-compatibility with call sites that only need ε.
- *
- * Returns `max(0, median(Δ pool))`, or `epsilon0` when the corpus yields no Δ
- * samples (cold start / too few indexable memories).
- */
-export function resolveTieBreakEpsilon(
-  input: TieBreakEpsilonInput,
-  opts: { topK?: number; epsilon0?: number; sampleSize?: number; seed?: number } = {},
-): number {
-  return resolveSearchCalibration(input, opts).epsilon;
 }
 
 /**

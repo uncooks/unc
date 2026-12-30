@@ -158,8 +158,6 @@ async fn codex_worktree_lifecycle() {
     .await
     .expect("spawn with worktree");
 
-    let wt_path = unc_runtime::repo::worktree_dir_for(eng.repos_dir(), &repo_url, "codex_wt");
-
     if wait_for_signal(
         &mut sig,
         Duration::from_secs(60),
@@ -180,6 +178,14 @@ async fn codex_worktree_lifecycle() {
         dump_signals(&collected);
         panic!("timed out reaching initial Idle");
     }
+
+    let wt_path = eng
+        .active_agents()
+        .await
+        .into_iter()
+        .find(|agent| agent.id == id)
+        .and_then(|agent| agent.worktree_path)
+        .expect("running agent has a worktree");
 
     eng.handle_command(Command::SendInput {
         agent_id: id.clone(),

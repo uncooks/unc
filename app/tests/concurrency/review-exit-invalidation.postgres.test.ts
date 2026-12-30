@@ -50,10 +50,8 @@ import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { resolveForkContext, completeForkContext } from "@/server/runtime/fork-context-waiter";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { resolveTaskState } from "@/server/task-state/resolve";
-import {
-  appendAndProjectAgentLifecycle,
-  verifyAgentLifecycleProjection,
-} from "@/server/lifecycle/projector";
+import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
+import { verifyAgentLifecycleProjection } from "../helpers/lifecycle-projection";
 import {
   buildMcpSession,
   createValidatorTopology,

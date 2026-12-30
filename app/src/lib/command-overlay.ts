@@ -2,7 +2,6 @@ import type {
   AgentCommandEvidence,
   ClientCommandOutcome,
   CommandOverlayEntry,
-  CommandSurface,
 } from "@/lib/command-contract";
 import { onClientCacheReset } from "@/lib/client-cache/generation";
 
@@ -47,12 +46,6 @@ export class CommandOverlayStore {
   private attempts = new Map<string, AgentCommandEvidence>();
   private settlementListeners = new Set<(entry: CommandOverlayEntry, failure?: string) => void>();
 
-  constructor(
-    private readonly settled: (entry: CommandOverlayEntry, failure?: string) => void = () => {
-      /* Optional settlement callback. */
-    },
-  ) {}
-
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -67,12 +60,6 @@ export class CommandOverlayStore {
 
   get(commandId: string): CommandOverlayEntry | undefined {
     return this.entries.get(commandId);
-  }
-
-  forSurface(surface: CommandSurface, ownerRef: string): readonly CommandOverlayEntry[] {
-    return this.snapshot.filter(
-      (entry) => entry.surface === surface && entry.ownerRef === ownerRef,
-    );
   }
 
   put(entry: CommandOverlayEntry): void {
@@ -213,7 +200,6 @@ export class CommandOverlayStore {
 
   private finish(entry: CommandOverlayEntry, failure?: string): void {
     this.remove(entry.commandId);
-    this.settled(entry, failure);
     for (const listener of this.settlementListeners) listener(entry, failure);
   }
 

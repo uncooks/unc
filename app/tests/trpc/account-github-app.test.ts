@@ -1,3 +1,4 @@
+import { githubAppCandidatesSql } from "@/server/git/connection-candidates";
 import { githubAppInstallationConfigSchema } from "@/server/db/json-types";
 import { changedRemotes } from "@/server/integrations/change-events";
 import * as hub from "@/server/ui/user-hub";
@@ -40,10 +41,7 @@ import {
   members,
   onboardingProgress,
 } from "@/server/db/schema";
-import {
-  githubAppCoverageContainsSql,
-  listInstallationsCoveringRepo,
-} from "@/server/git/github-app/coverage";
+import { githubAppCoverageContainsSql } from "@/server/git/github-app/coverage";
 import {
   handleGithubAppSetupCallback,
   startGithubAppInstall,
@@ -178,6 +176,18 @@ afterEach(async () => {
   await destroyTestDatabase(pglite);
 });
 
+function appCoverage(repoId: string) {
+  return db.execute(
+    githubAppCandidatesSql({
+      accountId: sql`${accountId}::text`,
+      projectId: sql`NULL::text`,
+      repoUrl: sql`'https://github.com/acme/api'::text`,
+      provider: sql`'github'::text`,
+      forgeRepoId: sql`${repoId}::text`,
+    }),
+  );
+}
+
 describe("GitHub App install", () => {
   it("reports install status and builds a signed single-use install URL", async () => {
     expect(await caller.accountGithubApp.installStatus({ accountId })).toEqual({
@@ -234,8 +244,8 @@ describe("GitHub App install", () => {
   it("finds coverage through the GIN containment lookup", async () => {
     await linkGithub(userId, "gho_owner");
     await setup(await stateFor());
-    expect(await listInstallationsCoveringRepo(db, { accountId, repoId: "8" })).toHaveLength(1);
-    expect(await listInstallationsCoveringRepo(db, { accountId, repoId: "9" })).toHaveLength(0);
+    expect((await appCoverage("8")).rows).toHaveLength(1);
+    expect((await appCoverage("9")).rows).toHaveLength(0);
     const query = db
       .select({ id: accountIntegrations.id })
       .from(accountIntegrations)
@@ -559,7 +569,7 @@ describe("GitHub App management", () => {
       caller.accountGithubApp.refreshCoverage({ integrationId: row.id }),
     ).rejects.toMatchObject({ code: "PRECONDITION_FAILED", message: "github_unreachable" });
     expect((await rows())[0]?.healthError).toBe("sync_failed");
-    expect(await listInstallationsCoveringRepo(db, { accountId, repoId: "7" })).toHaveLength(0);
+    expect((await appCoverage("7")).rows).toHaveLength(0);
     const listed = await caller.directory.listAccountIntegrations({ accountId });
     expect(listed.find((entry) => entry.id === row.id)).toMatchObject({ status: "sync_failed" });
 
@@ -586,7 +596,7 @@ describe("GitHub App management", () => {
     expect(after?.healthError).toBe("sync_failed");
     // Three fence bumps from the intercept, one from the failure write.
     expect(after?.lifecycleRevision).toBe(row.lifecycleRevision + 4);
-    expect(await listInstallationsCoveringRepo(db, { accountId, repoId: "7" })).toHaveLength(0);
+    expect((await appCoverage("7")).rows).toHaveLength(0);
     expect((await kinds()).at(-1)).toBe("sync_failed");
   });
 

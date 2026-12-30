@@ -6211,8 +6211,8 @@ impl RuntimeEngine {
             )));
         }
         // The agent id becomes a path component of every per-agent
-        // directory this runtime creates (`worktree_dir_for`,
-        // `scratch_workspace_dir_for`, the playwright/artifacts dirs).
+        // directory this runtime creates (worktrees, scratch workspaces and
+        // playwright/artifacts directories).
         // The control plane only ever sends decimal ids, so this is
         // defence in depth — but it is the difference between an
         // unusable spawn and `create_dir_all` writing outside
@@ -7255,9 +7255,8 @@ impl RuntimeEngine {
                     Ok(canonical)
                 }).await?;
                 // Run the shell only in the requested agent's workspace.
-                // Worktree dirs are named by agent id
-                // (`repo::worktree_dir_for`), so the leaf IS the identity, and a
-                // command whose leaf disagrees with `expectedAgentId` is
+                // Worktree directory leaves are agent ids, so a command
+                // whose leaf disagrees with `expectedAgentId` is
                 // addressing a workspace it was not authorised for.
                 let leaf = canonical
                     .file_name()
@@ -15168,10 +15167,10 @@ esac
             )
         );
         assert!(!destination.exists());
-        assert!(!worktree::branch_ref_exists(
-            repo.path(),
-            "goal/replacement"
-        ));
+        assert!(git2::Repository::open(repo.path())
+            .unwrap()
+            .find_reference("refs/heads/goal/replacement")
+            .is_err());
 
         let absent = verify_expected_parent_sha(repo.path(), "goal/missing", expected).unwrap_err();
         assert_eq!(
@@ -15565,7 +15564,7 @@ esac
         std::fs::write(arts_dir.join("shot.png"), b"png").unwrap();
         let recording = crate::pty::recorder::pty_recording_path_for(&arts_dir);
         std::fs::write(&recording, b"{\"version\":2}\n").unwrap();
-        let snapshot = crate::engine::spawn_snapshot::spawn_snapshot_dir_for(&arts_dir);
+        let snapshot = arts_dir.join(crate::engine::spawn_snapshot::SNAPSHOT_DIR_NAME);
         std::fs::create_dir_all(&snapshot).unwrap();
         std::fs::write(snapshot.join("config.json"), b"{}").unwrap();
 
@@ -17421,11 +17420,12 @@ esac
             .unwrap();
         let worktree = layout.worktree_path(&agent.0).unwrap();
         std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
-        worktree::worktree_add_branch(
+        worktree::worktree_add_branch_with_eviction_policy(
             &layout.bare_path(),
             &worktree,
             "checkout",
             "HEAD",
+            false,
             false,
             false,
         )
@@ -18097,7 +18097,7 @@ esac
         let record_cast = |text| {
             let mut recorder =
                 crate::pty::recorder::PtyRecorder::create(&cast, 80, 24, "xterm", 4096).unwrap();
-            recorder.record(text);
+            recorder.record_at(text, std::time::Instant::now());
             recorder.flush();
         };
         record_cast(b"S");
@@ -19243,11 +19243,12 @@ esac
                     })
                     .unwrap();
                 let source_worktree = layout.worktree_path("capture-source").unwrap();
-                worktree::worktree_add_branch(
+                worktree::worktree_add_branch_with_eviction_policy(
                     &layout.bare_path(),
                     &source_worktree,
                     "source",
                     "HEAD",
+                    false,
                     false,
                     false,
                 )
@@ -19491,11 +19492,12 @@ esac
         let (resolved, _) = fork_capture::tests::fixture_store(stores, &binding);
         let source_worktree = resolved.layout().worktree_path(&source_id.0).unwrap();
         let bare = resolved.layout().bare_path();
-        worktree::worktree_add_branch(
+        worktree::worktree_add_branch_with_eviction_policy(
             &bare,
             &source_worktree,
             "source-branch",
             "HEAD",
+            false,
             false,
             false,
         )
@@ -21129,11 +21131,12 @@ esac
                     })
                     .unwrap();
                 let source_worktree = layout.worktree_path("deferred-fork-source").unwrap();
-                worktree::worktree_add_branch(
+                worktree::worktree_add_branch_with_eviction_policy(
                     &layout.bare_path(),
                     &source_worktree,
                     "source",
                     "HEAD",
+                    false,
                     false,
                     false,
                 )
@@ -24695,8 +24698,16 @@ esac
         let worktree_path = resolved.layout().worktree_path(&agent.0).unwrap();
         std::fs::create_dir_all(worktree_path.parent().unwrap()).unwrap();
         let bare = resolved.layout().bare_path();
-        worktree::worktree_add_branch(&bare, &worktree_path, "stop-fixture", "HEAD", false, false)
-            .unwrap();
+        worktree::worktree_add_branch_with_eviction_policy(
+            &bare,
+            &worktree_path,
+            "stop-fixture",
+            "HEAD",
+            false,
+            false,
+            false,
+        )
+        .unwrap();
         let mut handle = fake_supervisor_handle_for_identity(
             agent,
             Some(bare),
@@ -25091,7 +25102,7 @@ mod cleanup_root_tests {
         assert!(
             engine
                 .repo_locks
-                .try_acquire_for_test(layout.bucket())
+                .try_acquire_bucket(layout.bucket())
                 .await
                 .is_none(),
             "aborted spawn released the repo mutex while its git job was held"
@@ -25939,8 +25950,16 @@ mod cleanup_root_tests {
             let wt = selected.worktree_path(&AgentId::new("push-owner")).unwrap();
             let (b, w) = (bare.clone(), wt.clone());
             crate::blocking::run_blocking(move || {
-                worktree::worktree_add_branch(&b, &w, "feature", "refs/heads/main", true, false)
-                    .unwrap();
+                worktree::worktree_add_branch_with_eviction_policy(
+                    &b,
+                    &w,
+                    "feature",
+                    "refs/heads/main",
+                    true,
+                    false,
+                    false,
+                )
+                .unwrap();
             })
             .await
             .unwrap();
@@ -26092,8 +26111,16 @@ mod cleanup_root_tests {
             let wt = selected.worktree_path(&AgentId::new("push-owner")).unwrap();
             let (b, w) = (bare.clone(), wt.clone());
             let head = crate::blocking::run_blocking(move || {
-                worktree::worktree_add_branch(&b, &w, "feature", "refs/heads/main", true, false)
-                    .unwrap();
+                worktree::worktree_add_branch_with_eviction_policy(
+                    &b,
+                    &w,
+                    "feature",
+                    "refs/heads/main",
+                    true,
+                    false,
+                    false,
+                )
+                .unwrap();
                 commit_file(&b, "feature", "README", "feature update\n")
             })
             .await
@@ -27377,8 +27404,16 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
             let wt = selected.worktree_path(&AgentId::new("push-owner")).unwrap();
             let (b, w) = (bare.clone(), wt.clone());
             crate::blocking::run_blocking(move || {
-                worktree::worktree_add_branch(&b, &w, "feature", "refs/heads/main", true, false)
-                    .unwrap();
+                worktree::worktree_add_branch_with_eviction_policy(
+                    &b,
+                    &w,
+                    "feature",
+                    "refs/heads/main",
+                    true,
+                    false,
+                    false,
+                )
+                .unwrap();
             })
             .await
             .unwrap();

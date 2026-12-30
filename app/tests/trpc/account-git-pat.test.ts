@@ -1,3 +1,8 @@
+import {
+  readRemoteCredentialConnection,
+  requireRemoteSelection,
+} from "@/server/git/remote-connection";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { recoverHookJournals, createRemoteHookCleanup } from "@/server/git/remote-hook-cleanup";
 import { remoteHookDelivery } from "@/server/git/remote-hook-delivery";
 import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
@@ -29,7 +34,7 @@ import {
   secrets,
 } from "@/server/db/schema";
 import { remoteConnections } from "@/server/git/remote-connection";
-import { readEligibleAccountPats } from "@/server/git/pat-eligibility";
+import { readPatCoverage } from "../helpers/pat-coverage";
 import { insertVerifiedPat, prepareVerifiedPat } from "@/server/git/pat-lifecycle";
 import { verifiedPatCoverage } from "@/server/git/pat-storage";
 import { insertProjectRemote } from "@/server/git/project-remotes";
@@ -223,12 +228,12 @@ describe("account Git PAT administration", () => {
     ]);
   }
 
-  function eligible(projectId: string | null, forgeRepoId = "42", expectedOrigin = origin) {
-    return readEligibleAccountPats(db, {
+  function eligible(projectId: string | null, forgeRepoId = "42") {
+    return readPatCoverage(db, {
       accountId,
       projectId,
       provider: "github",
-      origin: expectedOrigin,
+      origin,
       forgeRepoId,
     });
   }
@@ -1291,7 +1296,7 @@ describe("account Git PAT administration", () => {
       await seedProject(p1);
       const repo = proof(alpha, "42");
       const candidates = () =>
-        readEligibleAccountPats(db, {
+        readPatCoverage(db, {
           accountId,
           projectId: p1,
           provider: "github",
@@ -1438,10 +1443,16 @@ describe("account Git PAT administration", () => {
     });
     const originalSecret = await getEnvelopeWithIdentity(db, slot(integrationId));
     const scope = { accountId, provider: "gitlab" as const, origin: gitlabOrigin };
-    const pinned = (forgeRepoId: string) =>
-      readEligibleAccountPats(db, { ...scope, projectId: p1, forgeRepoId });
+    const pinned = async (forgeRepoId: string) => {
+      const remote = forgeRepoId === "45" ? firstRemote : siblingRemote;
+      const ref = { accountId, projectId: p1, remoteId: remote.id };
+      const view = await readRemoteCredentialConnection(db, ref);
+      if (view?.kind !== "pat") return [];
+      const { anchor } = await requireRemoteSelection(db, ref);
+      return [{ integrationId: anchor.integrationId, expiresAt: anchor.expiresAt }];
+    };
     const setup = (repoUrl: string) =>
-      readEligibleAccountPats(db, {
+      readPatCoverage(db, {
         ...scope,
         projectId: null,
         repoUrlKey: repositoryCoordinates(repoUrl).repoUrlKey,
@@ -1483,7 +1494,9 @@ describe("account Git PAT administration", () => {
       lifecycleRevision: original.lifecycleRevision + 1,
       accessRevision: original.accessRevision,
     });
-    expect(await setup(nested)).toMatchObject([{ integrationId, expiresAt: earlierDeadline }]);
+    expect(await setup(nested)).toMatchObject([
+      { integrationId, coverage: { membershipExpiresAt: earlierDeadline }, tokenExpiresAt },
+    ]);
 
     // Cross the membership deadline relative to the database clock without waiting.
     const elapsed = "2000-01-01T00:00:00Z";
@@ -1515,7 +1528,9 @@ describe("account Git PAT administration", () => {
     expect(await pinned("45")).toEqual([]);
     expect(await setup(nested)).toEqual([]);
     expect(await pinned("46")).toMatchObject([{ integrationId, expiresAt: tokenExpiresAt }]);
-    expect(await setup(siblingUrl)).toMatchObject([{ integrationId, expiresAt: tokenExpiresAt }]);
+    expect(await setup(siblingUrl)).toMatchObject([
+      { integrationId, coverage: { membershipExpiresAt: siblingDeadline }, tokenExpiresAt },
+    ]);
     expect(await projectMatches()).toEqual([
       {
         id: integrationId,
@@ -1535,7 +1550,9 @@ describe("account Git PAT administration", () => {
       ],
     });
     expect(await pinned("45")).toMatchObject([{ integrationId, expiresAt: tokenExpiresAt }]);
-    expect(await setup(nested)).toMatchObject([{ integrationId, expiresAt: tokenExpiresAt }]);
+    expect(await setup(nested)).toMatchObject([
+      { integrationId, coverage: { membershipExpiresAt: null }, tokenExpiresAt },
+    ]);
     expect(await projectMatches()).toEqual([
       {
         id: integrationId,
@@ -1621,7 +1638,7 @@ describe("account Git PAT administration", () => {
       repos.map((repo) => repo.membershipExpiresAt),
     );
     const read = (forgeRepoId: string) =>
-      readEligibleAccountPats(db, {
+      readPatCoverage(db, {
         accountId,
         projectId: p1,
         provider: "gitlab",
@@ -1695,7 +1712,7 @@ describe("account Git PAT administration", () => {
       })),
     ).toEqual(repos.map((repo) => ({ forgeRepoId: repo.repoId, membershipExpiresAt: null })));
     for (const repo of repos) {
-      expect(await read(repo.repoId)).toMatchObject([{ integrationId, expiresAt: tokenExpiresAt }]);
+      expect(await read(repo.repoId)).toMatchObject([{ integrationId, tokenExpiresAt }]);
     }
   });
 
@@ -1743,7 +1760,7 @@ describe("account Git PAT administration", () => {
     const last = repos.at(-1);
     if (!last) throw new Error("Missing Git PAT last repository fixture");
     const lastCandidate = () =>
-      readEligibleAccountPats(db, {
+      readPatCoverage(db, {
         accountId,
         provider: gitProvider,
         origin: repoOrigin,
@@ -1975,23 +1992,23 @@ describe("account Git PAT administration", () => {
       coverage: [{ ...legacy, membershipExpired: false }],
     });
     expect(
-      await readEligibleAccountPats(db, {
+      await readPatCoverage(db, {
         accountId,
         projectId: p1,
         provider: "gitlab",
         origin: gitlabOrigin,
         forgeRepoId,
       }),
-    ).toMatchObject([{ integrationId, expiresAt: null, coverage: legacy }]);
+    ).toMatchObject([{ integrationId, tokenExpiresAt: null, coverage: legacy }]);
     expect(
-      await readEligibleAccountPats(db, {
+      await readPatCoverage(db, {
         accountId,
         projectId: null,
         provider: "gitlab",
         origin: gitlabOrigin,
         repoUrlKey,
       }),
-    ).toMatchObject([{ integrationId, expiresAt: null, coverage: legacy }]);
+    ).toMatchObject([{ integrationId, tokenExpiresAt: null, coverage: legacy }]);
     expect(await verifiedPatCoverage(db, accountId, integrationId)).toEqual([legacy]);
   });
 
@@ -2301,55 +2318,91 @@ describe("account Git PAT administration", () => {
 
   it("binds discovery to project liveness, grant, ID and current generation for attached remotes", async () => {
     await connect();
+    const expiresAt = "2099-06-01T00:00:00.000Z";
+    const repoId = "45";
+    evidence.set(nested, { ...proof(nested, repoId, "gitlab"), expiresAt });
+    const wrongIdentityProject = "other-repository";
     await seedAccount(db, { id: foreignAccountId, slug: "foreign" });
-    await seedProject(p1);
-    await seedProject(p2);
-    await seedProject(p3);
+    for (const project of [p1, p2, p3, wrongIdentityProject]) await seedProject(project);
     await seedProject(p4, foreignAccountId);
-    const matched = await attach(p1, "42");
-    await attach(p2, "222");
-    await attach(p3, "42");
-    await attach(p4, "42", alpha, foreignAccountId);
+    const attachRemote = (
+      projectId: string,
+      repoUrl: string,
+      forgeRepoId = repoId,
+      ownerAccountId = accountId,
+      name?: string,
+    ) =>
+      db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          ...repositoryCoordinates(repoUrl),
+          accountId: ownerAccountId,
+          projectId,
+          name,
+          forgeRepoId,
+          defaultBranch: "main",
+          state: "attached",
+        }),
+      );
+    const matched = await attachRemote(p1, nested);
+    const ungranted = await attachRemote(p2, nested);
+    const closing = await attachRemote(p3, nested);
+    const foreign = await attachRemote(p4, nested, repoId, foreignAccountId);
+    const wrongIdentity = await attachRemote(wrongIdentityProject, nested, "222");
+    const wrongOrigin = await attachRemote(
+      p1,
+      nested.replace(gitlabOrigin, "https://other-gitlab.example.test:8443"),
+      repoId,
+      accountId,
+      "other-origin",
+    );
+    const wrongProvider = await attachRemote(p1, alpha, repoId, accountId, "other-provider");
+    const request = await input([nested], "gitlab");
+    const { integrationId } = await caller.accountGitPat.create({
+      ...request,
+      access: { mode: "selected_projects", projectIds: [p1, p3, wrongIdentityProject] },
+    });
+    const select = ({ id, projectId }: { id: string; projectId: string }) =>
+      requireRemoteSelection(db, { accountId, projectId, remoteId: id });
+    const setup = () => requireRemoteSelection(db, { accountId, projectId: null, repoUrl: nested });
+    const verified = await getEnvelopeWithIdentity(db, slot(integrationId));
+    if (!verified) throw new Error("Missing verified PAT slot");
+    expect(await detail(integrationId)).toMatchObject({ status: "verified", expiresAt });
+    expect(gitPatConfigSchema.parse((await rows())[0]?.config).verifiedSecret).toEqual({
+      id: verified.secretId,
+      updatedAt: verified.secretUpdatedAt,
+    });
+    const selected = await select(matched);
+    expect(selected.anchor).toMatchObject({
+      integrationId,
+      remoteId: matched.id,
+      forgeRepoId: repoId,
+      expiresAt,
+    });
+    expect(selected.envelope).toEqual(request.token.envelope);
+    await expect(select(closing)).resolves.toMatchObject({ anchor: { integrationId } });
     await db
       .update(projects)
       .set({ canvasDeletionStartedAt: new Date() })
       .where(eq(projects.id, p3));
-    const request = await input();
-    const { integrationId } = await caller.accountGitPat.create({
-      ...request,
-      access: { mode: "selected_projects", projectIds: [p1] },
-    });
-    const setup = () =>
-      readEligibleAccountPats(db, {
-        accountId,
-        projectId: null,
-        provider: "github",
-        origin,
-        repoUrlKey: "github.com/team/alpha",
-      });
-    expect(await setup()).toEqual([]);
-    expect(await eligible(p1)).toMatchObject([{ integrationId, envelope: request.token.envelope }]);
-    expect(await eligible(p2)).toEqual([]);
-    expect(await eligible(p1, "222")).toEqual([]);
-    expect(
-      await readEligibleAccountPats(db, {
-        accountId,
-        projectId: p1,
-        provider: "github",
-        origin,
-        repoUrlKey: "github.com/team/alpha",
-      } as never),
-    ).toEqual([]);
-    expect(await eligible(p1, "42", gitlabOrigin)).toEqual([]);
-    for (const id of [p3, p4, "missing-project"]) expect(await eligible(id)).toEqual([]);
+    await expect(setup()).rejects.toThrow(CoverageChangedError);
+    for (const remote of [ungranted, wrongIdentity, wrongOrigin, wrongProvider, closing, foreign]) {
+      await expect(select(remote)).rejects.toThrow(CoverageChangedError);
+    }
+    await expect(
+      requireRemoteSelection(db, { accountId, projectId: "missing-project", repoUrl: nested }),
+    ).rejects.toThrow(CoverageChangedError);
     await caller.accountGitPat.setAccess({
       ...(await baseline(integrationId)),
       access: { mode: "all_projects" },
     });
-    expect(await setup()).toMatchObject([{ integrationId }]);
-    expect(await eligible(p2, "222")).toEqual([]);
-    expect(await caller.accountGitPat.listForProject({ projectId: p2 })).toEqual([]);
-    for (const id of [p3, p4, "missing-project"]) expect(await eligible(id)).toEqual([]);
+    await expect(setup()).resolves.toMatchObject({ anchor: { integrationId } });
+    await expect(select(ungranted)).resolves.toMatchObject({ anchor: { integrationId } });
+    for (const remote of [wrongIdentity, wrongOrigin, wrongProvider, closing, foreign]) {
+      await expect(select(remote)).rejects.toThrow(CoverageChangedError);
+    }
+    expect(await caller.accountGitPat.listForProject({ projectId: wrongIdentityProject })).toEqual(
+      [],
+    );
 
     await db.insert(accountIntegrations).values({
       id: "native-slack",
@@ -2390,10 +2443,14 @@ describe("account Git PAT administration", () => {
     ]);
     expect(changes[1]?.kind).toMatch(/^access_changed:v1:/);
 
-    await putSealedSecret(db, { accountId, ...slot(integrationId), ...(await token(secondToken)) });
+    await putSealedSecret(db, {
+      accountId,
+      ...slot(integrationId),
+      ...(await token(secondToken, gitlabOrigin)),
+    });
+    await expect(select(matched)).rejects.toThrow(CoverageChangedError);
+    await expect(setup()).rejects.toThrow(CoverageChangedError);
     expect(await verifiedPatCoverage(db, accountId, integrationId)).toEqual([]);
-    expect(await setup()).toEqual([]);
-    expect(await eligible(p1)).toEqual([]);
     expect(await caller.accountGitPat.listForProject({ projectId: p1 })).toEqual([]);
   });
 

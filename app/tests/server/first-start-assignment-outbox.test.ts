@@ -1,3 +1,4 @@
+import { HOST_RUNTIME_CAPABILITIES } from "../helpers/runtime-capabilities";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { insertFixtureCredential } from "../helpers/fixture-authority";
@@ -55,10 +56,7 @@ import { ensureRoutingProviders } from "@/server/integrations/routing/providers"
 import { getIntegrationProvider } from "@/server/integrations/routing/registry";
 import { setSlackRoutingClientFactory } from "@/server/integrations/slack/routing-provider";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
-import {
-  HOST_RUNTIME_CAPABILITIES,
-  REPOSITORY_BOUND_PROVISION_CAPABILITIES,
-} from "@/server/runtime/protocol";
+import { REPOSITORY_BOUND_PROVISION_CAPABILITIES } from "@/server/runtime/protocol";
 import { runtimeSpawnAttemptFromEffect } from "@/server/task-state/effects/runtime-spawn";
 import * as launch from "@/server/task-state/effective-launch";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";

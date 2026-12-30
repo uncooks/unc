@@ -203,39 +203,6 @@ export async function commitOrderedStateSignal(
   );
 }
 
-/** A lower high-water in the same process epoch is an old snapshot and loses. */
-export async function inspectActiveAgentsSnapshot(
-  db: AppDb,
-  authority: SessionAuthority,
-  signal: OrderedActiveAgentsSnapshot,
-): Promise<StateStreamAdmission> {
-  if (signal.connectionId !== authority.connectionId) {
-    return { accepted: false, reason: "epoch_not_installed" };
-  }
-  const result = await authority.runFenced(db, async (tx) => {
-    const order = await readStreamOrder(tx, authority);
-    if (order?.epoch === signal.streamEpoch && signal.stateSequenceHighWater < order.sequence) {
-      return { accepted: false, reason: "stale_or_duplicate" } as const;
-    }
-    return { accepted: true } as const;
-  });
-  return result ?? { accepted: false, reason: "epoch_not_installed" };
-}
-
-/**
- * Install current truth. A different epoch is accepted only through this
- * ActiveAgents-only API and only for the current durable session authority.
- */
-export async function installActiveAgentsSnapshot(
-  tx: AppDbOrTx,
-  authority: SessionAuthority,
-  signal: OrderedActiveAgentsSnapshot,
-): Promise<boolean> {
-  if (signal.connectionId !== authority.connectionId) return false;
-  await authority.assertHeld(tx);
-  return (await installActiveAgentsSnapshotAfterRuntimeLock(tx, authority, signal)).installed;
-}
-
 /** Install a snapshot after the caller locked and validated the runtime row. */
 export async function installActiveAgentsSnapshotAfterRuntimeLock(
   tx: AppDbOrTx,

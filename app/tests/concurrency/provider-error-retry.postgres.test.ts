@@ -448,7 +448,7 @@ describePostgres("the provider-error retry loop under real contention", () => {
     });
     expect(candidates.map((candidate) => candidate.agent.id)).not.toContain(f.agentId);
 
-    await resumeInterruptedAgents(contender.db, f.runtimeId);
+    await resumeInterruptedAgents(contender.db, { runtimeId: f.runtimeId });
     await env.assertNotBlocked(contender);
     expect(spawnCommands(f.agentId)).toHaveLength(0);
 
@@ -594,7 +594,7 @@ describePostgres("the provider-error retry loop under real contention", () => {
       runtimeId: f.runtimeId,
     });
     await resumeRetryParkedAgent(contender.db, { agentId: f.agentId });
-    await resumeInterruptedAgents(contender.db, f.runtimeId);
+    await resumeInterruptedAgents(contender.db, { runtimeId: f.runtimeId });
     expect(await committedAgent(f.agentId)).toEqual(before);
     expect(inputCommands(f.agentId)).toHaveLength(0);
     expect(spawnCommands(f.agentId)).toHaveLength(0);

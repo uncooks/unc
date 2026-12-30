@@ -28,8 +28,7 @@ import {
 import { browserCommandContext, type BrowserCommandMetadata } from "./browser-command-context";
 import type { SessionPayload } from "@/server/trpc/init";
 
-export { browserCommandKinds, browserCommandKindSchema } from "@/lib/browser-command";
-export type { BrowserCommandKind, CommandOutcome } from "@/lib/browser-command";
+export { browserCommandKindSchema } from "@/lib/browser-command";
 import {
   canonicalCommandRequest,
   type BrowserCommandKind,

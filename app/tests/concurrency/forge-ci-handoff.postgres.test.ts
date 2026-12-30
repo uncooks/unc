@@ -39,7 +39,7 @@ import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import { recomputeTaskEntityFields } from "@/server/task-state/entity-recompute";
 import { setFileStorageForTests } from "@/server/storage";
-import { MemoryFileStorage } from "@/server/storage/testing";
+import { MemoryFileStorage } from "../helpers/memory-file-storage";
 import { ciInventory, ciLanes, ciLoopFixture, LOOP_CI_HEAD } from "../helpers/ci-loop";
 import { scaffoldTask } from "../helpers/fixtures";
 import {
@@ -156,10 +156,8 @@ describePostgres("CI outcome handoff commits", () => {
     return createForgeMachine(db, { upgrade: () => Promise.reject(new Error("No CI hooks")) });
   }
 
-  const placeable = (accountId: string) => {
-    const api = createForgeMachineJobs(reader.db, machineFor(reader.db));
-    return reader.db.transaction((tx) => api.placeable(tx, accountId));
-  };
+  const placeable = (accountId: string) =>
+    reader.db.transaction((tx) => placeableAccount(tx, accountId));
   async function headId(accountId: string) {
     const [row] = await reader.db
       .select({ id: forgeCiHeadStates.id })

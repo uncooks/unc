@@ -17,7 +17,6 @@ import {
   placeholderInputTransaction,
   placeholderQueryRange,
   validPlaceholderPath,
-  listTemplateLeafPaths,
   listTemplatePathOptions,
   placeholderAutocomplete,
   PlaceholderBridge,
@@ -96,8 +95,12 @@ describe("template placeholder Markdown", () => {
       { path: "event.command.addressed", valid: true },
       { path: "event.command.unknown", valid: false },
     ]);
-    expect(listTemplateLeafPaths(payload, eventSchema)).toContain("event.command.addressed");
-    expect(listTemplateLeafPaths(payload, eventSchema)).toContain("event.command.verb");
+    expect(listTemplatePathOptions(payload, eventSchema).map(({ path }) => path)).toContain(
+      "event.command.addressed",
+    );
+    expect(listTemplatePathOptions(payload, eventSchema).map(({ path }) => path)).toContain(
+      "event.command.verb",
+    );
     expect(
       (placeholderPathDecorations(doc, payload).find()[0]?.spec as { valid: boolean } | undefined)
         ?.valid,
@@ -180,7 +183,7 @@ describe("template placeholder Markdown", () => {
 });
 
 it("lists payload and envelope leaf paths, including nested arrays and grammar filtering", () => {
-  const paths = listTemplateLeafPaths({
+  const paths = listTemplatePathOptions({
     type: "object",
     properties: {
       a_b: { type: "array", items: { type: "object", properties: { c_d: { type: "string" } } } },
@@ -188,7 +191,7 @@ it("lists payload and envelope leaf paths, including nested arrays and grammar f
       "not-valid": { type: "number" },
       constructor: { type: "string" as const },
     },
-  });
+  }).map(({ path }) => path);
   expect(paths).toContain("payload.a_b[0].c_d");
   expect(paths).toContain("payload._name_");
   expect(paths).toContain("event.actor.providerUserId");
@@ -218,10 +221,7 @@ it("lists condition paths with type and hint, stopping at a list", () => {
     type: "boolean",
     description: "Sender is a bot",
   });
-  expect(listTemplatePathOptions(schema).map((option) => option.path)).toEqual(
-    listTemplateLeafPaths(schema),
-  );
-  expect(listTemplateLeafPaths(schema)).toContain("payload.jobs[0].id");
+  expect(listTemplatePathOptions(schema).map(({ path }) => path)).toContain("payload.jobs[0].id");
 });
 
 it("validates object, array and indexed paths independently of leaf suggestions", () => {
@@ -250,7 +250,7 @@ it("validates object, array and indexed paths independently of leaf suggestions"
       .find()
       .map((d) => (d.spec as { valid: boolean }).valid),
   ).toEqual([true, true, true, true, true, true, false]);
-  expect(listTemplateLeafPaths(schema)).not.toContain("payload.inputs");
+  expect(listTemplatePathOptions(schema).map(({ path }) => path)).not.toContain("payload.inputs");
 });
 
 describe("fixed template tokens", () => {

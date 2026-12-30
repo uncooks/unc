@@ -1,3 +1,4 @@
+import { uploadRefRanges } from "@/lib/upload-refs";
 import { describe, expect, it, beforeAll, afterEach } from "vitest";
 import {
   signUploadToken,
@@ -6,7 +7,6 @@ import {
   rewriteUploadMentions,
   rewriteUploadsToFileUrls,
   runtimeUploadUrl,
-  uploadRefRanges,
 } from "@/server/engine/uploads";
 import { resetServerEnvCache } from "@/env/server";
 

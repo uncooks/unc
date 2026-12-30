@@ -30,7 +30,6 @@ import {
 } from "@/server/integrations/routing/registry";
 import { prepareChannelViewerAccess } from "@/server/integrations/routing/viewer-access";
 
-import { createIntegrationUserNotice } from "@/server/integrations/outbound/user-notices";
 let cleanup: (() => Promise<void>) | undefined;
 afterEach(async () => {
   await cleanup?.();
@@ -416,30 +415,5 @@ describe("access-scoped human channel reads", () => {
       "channel_read_unsupported",
     );
     expect(read).toHaveBeenCalledTimes(1);
-  });
-  it("does not treat multi-viewer Forge channels as a private notice audience", async () => {
-    const f = await scopedFixture();
-    await f.db
-      .update(taskChannels)
-      .set({ provider: "github" })
-      .where(eq(taskChannels.id, f.channel.id));
-    await expect(
-      f.db.transaction((tx) =>
-        createIntegrationUserNotice(tx, {
-          connection: {
-            accountId: f.scope.accountId,
-            provider: "slack",
-            connectionKey: f.installation.id,
-          },
-          principalUserId: f.scaffold.userId,
-          recipientProviderUserId: SLACK_CORE.humanUserId,
-          sourceTaskId: f.task.id,
-          sourceChannelId: f.channel.id,
-          accessTarget: { kind: "connection", frozen: { connectionKey: f.installation.id } },
-          body: "Private notice",
-          idempotencyKey: randomUUID(),
-        }),
-      ),
-    ).rejects.toMatchObject({ code: "destination_unauthorized" });
   });
 });

@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   AGENT_ERROR_KINDS as PROVIDER_ERROR_KINDS,
-  RUNTIME_RAISED_ERROR_KINDS,
+  type AgentErrorKind,
 } from "@/lib/agent-error-kind";
 import type { JsonObject } from "@/lib/json-value";
 import { renderRead } from "@/server/mcp/render/reads";
@@ -68,6 +68,10 @@ import {
   formatGoalieValidationSettlementNotice,
 } from "@/server/engine/messages/validation";
 import { formatGoalPlanReviewNotice } from "@/server/engine/messages/notices";
+
+const RUNTIME_RAISED_ERROR_KINDS = [
+  "permission_prompt",
+] as const satisfies readonly AgentErrorKind[];
 
 const executable = resolve(import.meta.dirname, "../../e2e/fake-agent/opencode.mjs");
 // Every poll waits on the fake process, which takes seconds per turn on a loaded runner.

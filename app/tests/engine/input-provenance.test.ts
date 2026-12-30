@@ -181,7 +181,7 @@ describe("an ask_user answered in the unc UI", () => {
         questions: [{ content: "Ship it?" }],
       });
       await answerQuestionAsUser(db, {
-        todoId: q.todoId,
+        todoSeq: q.id,
         answers: ["go with A"],
         userWire: "user_testuser",
         taskId: s.taskId,
