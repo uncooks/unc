@@ -82,7 +82,7 @@ export function ciLanes(db: AppDb) {
 export async function ciLoopFixture(
   db: AppDb,
   provider: Provider,
-  options: { outcome?: string } = {},
+  options: { outcome?: string; product?: "code" | "other" } = {},
 ) {
   const repository = {
     repoUrl: provider === "github" ? "https://github.com/o/r" : "https://gitlab.com/o/r",
@@ -145,7 +145,7 @@ export async function ciLoopFixture(
     config: {
       title: "Investigate CI",
       content: "{payload.failureSummary}",
-      product: "other" as const,
+      product: options.product ?? ("other" as const),
     },
   });
   const loop = await db.transaction(async (tx) => {

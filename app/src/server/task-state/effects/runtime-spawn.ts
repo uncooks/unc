@@ -568,6 +568,18 @@ async function compensateProvenFailure(
   );
 }
 
+/** Whether a task's Forge route, if it has one, still authorizes its first launch. */
+async function forgeRouteHolds(db: AppDb, taskId: string): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    const read = async () => (await tx.select().from(tasks).where(eq(tasks.id, taskId)))[0];
+    const key = (await read())?.integrationProvenance?.forgeStart;
+    if (!key) return true;
+    const check = await lockForgeStart(tx, taskId, key);
+    const task = await read();
+    return task !== undefined && check?.(task) === true;
+  });
+}
+
 async function readFirstStartAssignment(db: AppDb, attempt: RuntimeSpawnAttempt) {
   const [assignment] = await db
     .select({
@@ -585,6 +597,33 @@ async function readFirstStartAssignment(db: AppDb, attempt: RuntimeSpawnAttempt)
     )
     .limit(1);
   return assignment;
+}
+
+/**
+ * An unsent first launch whose Forge route is gone can never run. Its refused
+ * assignment leaves the queue, which fails the task, before the agent is marked
+ * errored: recovery launches the coordinator for any input it still owns.
+ */
+async function retireRevokedForgeStart(
+  db: AppDb,
+  attempt: RuntimeSpawnAttempt,
+  denied = false,
+): Promise<"authorized" | "retired" | "busy"> {
+  if (attempt.firstStart !== true) return "authorized";
+  if (!denied && (await forgeRouteHolds(db, attempt.taskId))) return "authorized";
+  const assignment = await readFirstStartAssignment(db, attempt);
+  try {
+    if (assignment)
+      await terminallyRemovePendingInput(db, {
+        identity: pendingInputTerminalRemovalIdentity(assignment),
+        reason: "dropped",
+        cause: "refused",
+      });
+  } catch (error) {
+    if (error instanceof TaskTerminalLeaseBusyError) return "busy";
+    throw error;
+  }
+  return "retired";
 }
 
 async function readLockedFirstStartSpawnOwners(
@@ -2255,22 +2294,6 @@ async function handleRuntimeStartAttempt(
           : String(error);
       const errorText = String(error);
       if (attempt.firstStart === true) {
-        if (error instanceof ForgeStartDenied) {
-          // Recovery launches the coordinator for any input it still owns, so the
-          // refused assignment leaves the queue before the agent is marked errored.
-          const assignment = await readFirstStartAssignment(db, attempt);
-          try {
-            if (assignment)
-              await terminallyRemovePendingInput(db, {
-                identity: pendingInputTerminalRemovalIdentity(assignment),
-                reason: "dropped",
-                cause: "refused",
-              });
-          } catch (busy) {
-            if (!(busy instanceof TaskTerminalLeaseBusyError)) throw busy;
-            return { outcome: "retryable", error: busy.message };
-          }
-        }
         const replacementFailure = replacementStartFailureReason(errorText);
         if (replacementFailure !== null) {
           const assignment = await readFirstStartAssignment(db, attempt);
@@ -2410,19 +2433,28 @@ async function handleRuntimeStartAttempt(
       }
 
       // A negative ACK or deterministic preparation failure proves this logical
-      // request did not become an accepted runtime reservation.
+      // request did not become an accepted runtime reservation. Lost access can fail
+      // the checkout before the send fence reads the route, so read it here as well.
+      let failure = error;
+      const denied = error instanceof ForgeStartDenied;
+      if (denied || !witness.sendStarted) {
+        const retired = await retireRevokedForgeStart(db, attempt, denied);
+        if (retired === "busy")
+          return { outcome: "retryable", error: "Task owner is busy with a terminal write" };
+        if (retired === "retired") failure = new ForgeStartDenied();
+      }
       if (attempt.recoveryRequestId === undefined) {
         await compensateProvenFailure(
           db,
           attempt,
           authority,
           leaseToken,
-          error instanceof Error ? error : new Error("Spawn preparation failed"),
+          failure instanceof Error ? failure : new Error("Spawn preparation failed"),
         );
       }
       const normalized =
-        error instanceof Error && isTypedRuntimeCommandError(error)
-          ? normalizeMcpToolError(error)
+        failure instanceof Error && isTypedRuntimeCommandError(failure)
+          ? normalizeMcpToolError(failure)
           : null;
       if (normalized !== null) {
         const persisted = await db.transaction(async (tx) => {
@@ -2446,14 +2478,16 @@ async function handleRuntimeStartAttempt(
       return {
         outcome: "compensated",
         settlementEffect,
-        ...(normalized !== null && error instanceof Error
-          ? { typedRuntimeFailure: { message: normalized.message, error } }
+        ...(normalized !== null && failure instanceof Error
+          ? { typedRuntimeFailure: { message: normalized.message, error: failure } }
           : {}),
-        marker: spawnFailureMarker(error as Error),
-        ...(typeof error === "object" && error !== null && isRuntimePlacementRefusedError(error)
+        marker: spawnFailureMarker(failure as Error),
+        ...(typeof failure === "object" &&
+        failure !== null &&
+        isRuntimePlacementRefusedError(failure)
           ? {}
           : { startFailed: true }),
-        error: reportPublicFailure(normalized ?? error, "runtime-spawn"),
+        error: reportPublicFailure(normalized ?? failure, "runtime-spawn"),
       };
     }
   } catch (error) {

@@ -588,43 +588,53 @@ describe.each(["github", "gitlab"] as const)("CI of a %s commit no live task own
     expect(await blockers()).not.toContain(pending);
   });
 
-  it("never launches a task whose loop is switched off while its runtime sleeps", async () => {
-    const sent = acceptCommands();
-    const f = await ciLoopFixture(db, provider);
-    const task = await queuedStart(f);
-    await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, f.runtimeId));
-    expect(await routedStart.startRoutedTask(db, task.id)).toBe("started");
-    expect(sent).toEqual([]);
-    const started = await startOf(f);
-    expect(started.coordinators).toHaveLength(1);
-    expect(started.phase).toBe("plan");
+  it.each([
+    ["other", "loop switched off"],
+    ["code", "loop switched off"],
+    ["code", "only repository grant removed"],
+  ] as const)(
+    "never launches a %s task with its %s while its runtime sleeps",
+    async (product, change) => {
+      const sent = acceptCommands();
+      const f = await ciLoopFixture(db, provider, { product });
+      const task = await queuedStart(f);
+      expect(task.remoteId).toBe(product === "code" ? f.remoteId : null);
+      await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, f.runtimeId));
+      expect(await routedStart.startRoutedTask(db, task.id)).toBe("started");
+      expect(sent).toEqual([]);
+      const started = await startOf(f);
+      expect(started.coordinators).toHaveLength(1);
+      expect(started.phase).toBe("plan");
 
-    await db.update(projectLoops).set({ enabled: false }).where(eq(projectLoops.id, f.loop.id));
-    await connectTestRuntime(db, f.runtimeId);
-    // The refused launch, then every pass that could revive a coordinator with input.
-    for (let pass = 0; pass < 3; pass++) {
-      await db
-        .update(taskEffects)
-        .set({ availableAt: sql`clock_timestamp() - interval '1 second'` })
-        .where(and(eq(taskEffects.taskId, task.id), eq(taskEffects.state, "pending")));
-      await runEffectSweep(db, { kinds: NORMAL_RUNTIME_EFFECT_KINDS });
-      await sweepOwnerlessPendingInputs(db, { runtimeId: f.runtimeId });
-      await flushBackgroundWork();
-    }
-    expect(sent).not.toContain("SpawnAgent");
-    const refused = await startOf(f);
-    expect(refused.task.integrationProvenance?.forgeAssignment?.refused).toBe(true);
-    expect(
-      await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, task.id)),
-    ).toEqual([]);
-    const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, task.id));
-    expect(state).toMatchObject({ phase: "closed", outcome: "error" });
-    const launches = await db
-      .select({ state: taskEffects.state })
-      .from(taskEffects)
-      .where(and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "runtime_spawn")));
-    expect(launches).toEqual([{ state: "dead" }]);
-  });
+      if (change === "loop switched off")
+        await db.update(projectLoops).set({ enabled: false }).where(eq(projectLoops.id, f.loop.id));
+      else await f.revoke();
+      await connectTestRuntime(db, f.runtimeId);
+      // The refused launch, then every pass that could revive a coordinator with input.
+      for (let pass = 0; pass < 3; pass++) {
+        await db
+          .update(taskEffects)
+          .set({ availableAt: sql`clock_timestamp() - interval '1 second'` })
+          .where(and(eq(taskEffects.taskId, task.id), eq(taskEffects.state, "pending")));
+        await runEffectSweep(db, { kinds: NORMAL_RUNTIME_EFFECT_KINDS });
+        await sweepOwnerlessPendingInputs(db, { runtimeId: f.runtimeId });
+        await flushBackgroundWork();
+      }
+      expect(sent).not.toContain("SpawnAgent");
+      const refused = await startOf(f);
+      expect(refused.task.integrationProvenance?.forgeAssignment?.refused).toBe(true);
+      expect(
+        await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, task.id)),
+      ).toEqual([]);
+      const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, task.id));
+      expect(state).toMatchObject({ phase: "closed", outcome: "error" });
+      const launches = await db
+        .select({ state: taskEffects.state })
+        .from(taskEffects)
+        .where(and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "runtime_spawn")));
+      expect(launches).toEqual([{ state: "dead" }]);
+    },
+  );
 
   it.each(["switched off", "subscribed through another connection"])(
     "reads nothing for a loop %s",
