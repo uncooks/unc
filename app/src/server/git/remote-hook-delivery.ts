@@ -46,7 +46,7 @@ interface Claim {
   receipt: Receipt;
   token: string;
 }
-/** Coverage locks do not wait, so both the claim and the admission restart whole when one is busy. */
+/** Claim and admission take the integration locks NOWAIT, so each restarts whole when one is busy. */
 const RETRY_BUSY_LOCKS = { extraRetryableCodes: new Set(["55P03"]) };
 
 type Admission = { claimed: Claim } | { outcome: RemoteHookAdmissionOutcome };
