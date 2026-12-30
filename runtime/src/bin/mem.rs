@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use unc_runtime::agent_files::valid_memory_version_token;
-use unc_runtime::mcp_cli::{self, mcp_endpoint, McpCliError};
+use unc_runtime::mcp_cli::{self, mcp_endpoint, CommandError, McpCliError};
 
 #[derive(Debug, thiserror::Error)]
 enum MemError {
@@ -12,6 +12,8 @@ enum MemError {
     Usage(String),
     #[error(transparent)]
     Transport(#[from] McpCliError),
+    #[error(transparent)]
+    Write(#[from] CommandError),
     #[error("invalid MCP response: {0}")]
     InvalidResponse(String),
     #[error("stdin read failed: {0}")]
@@ -194,7 +196,7 @@ async fn run_config(config: Config) -> Result<(), MemError> {
         } => {
             reject_conflict_markers(&content)?;
             warn_escaped_newlines(content_source, &content);
-            let data = call_tool(
+            let data = call_write_tool(
                 &config.url,
                 "save_memory",
                 json!({
@@ -202,6 +204,7 @@ async fn run_config(config: Config) -> Result<(), MemError> {
                     "description": description,
                     "content": content,
                 }),
+                "Check `mem search` for the memory.",
             )
             .await?;
             render_write_result("saved", None, &data.data)
@@ -232,7 +235,13 @@ async fn run_config(config: Config) -> Result<(), MemError> {
                 args.insert("content".to_string(), Value::String(c));
             }
             args.insert("rationale".to_string(), Value::String(rationale));
-            let data = call_tool(&config.url, "update_memory", Value::Object(args)).await?;
+            let data = call_write_tool(
+                &config.url,
+                "update_memory",
+                Value::Object(args),
+                check_memory(id),
+            )
+            .await?;
             reconcile_scratch_after_write(id, from_scratch_file, data.version.as_deref());
             render_write_result("updated", Some(id), &data.data)
         }
@@ -255,7 +264,13 @@ async fn run_config(config: Config) -> Result<(), MemError> {
             if let Some(v) = scratch_version_for(id, true) {
                 args.insert("version".to_string(), Value::String(v));
             }
-            let data = call_tool(&config.url, "patch_memory", Value::Object(args)).await?;
+            let data = call_write_tool(
+                &config.url,
+                "patch_memory",
+                Value::Object(args),
+                check_memory(id),
+            )
+            .await?;
             // A patch edits the stored text without going through the file.
             reconcile_scratch_after_write(id, false, None);
             render_write_result("patched", Some(id), &data.data)
@@ -1059,11 +1074,11 @@ fn parse_version_token(value: &str) -> Option<String> {
     valid_memory_version_token(value).then(|| value.to_owned())
 }
 
-fn parse_tool_response(text: &str) -> Result<ToolResponse, MemError> {
+fn parse_tool_response(text: &str) -> Result<ToolResponse, McpCliError> {
     let (json, version) = match text.strip_prefix("version: ") {
         Some(rest) => {
             let (token, json) = rest.split_once('\n').ok_or_else(|| {
-                MemError::InvalidResponse("missing tool result after version header".into())
+                McpCliError::InvalidResponse("missing tool result after version header".into())
             })?;
             (
                 json.trim_start(),
@@ -1073,13 +1088,40 @@ fn parse_tool_response(text: &str) -> Result<ToolResponse, MemError> {
         None => (text, None),
     };
     let data = serde_json::from_str(json)
-        .map_err(|_| MemError::InvalidResponse("invalid JSON tool result".into()))?;
+        .map_err(|_| McpCliError::InvalidResponse("invalid JSON tool result".into()))?;
     Ok(ToolResponse { data, version })
 }
 
 async fn call_tool(url: &str, name: &str, arguments: Value) -> Result<ToolResponse, MemError> {
     let text = call_tool_text(url, name, arguments).await?;
-    parse_tool_response(&text)
+    Ok(parse_tool_response(&text)?)
+}
+
+fn check_memory(id: u64) -> String {
+    format!("Check `mem get {id}`.")
+}
+
+async fn call_write_tool(
+    url: &str,
+    name: &str,
+    arguments: Value,
+    check: impl Into<String>,
+) -> Result<ToolResponse, MemError> {
+    let response = mcp_cli::call_tool_text(url, "mem", name, arguments)
+        .await
+        .and_then(|text| parse_tool_response(&text));
+    response.map_err(|error| match &error {
+        McpCliError::Http(_) | McpCliError::Status { .. } | McpCliError::InvalidResponse(_)
+            if error.outcome_unknown() =>
+        {
+            CommandError::Unknown {
+                error,
+                check: check.into(),
+            }
+            .into()
+        }
+        _ => error.into(),
+    })
 }
 
 async fn remove_memory(
@@ -1093,7 +1135,7 @@ async fn remove_memory(
     {
         args["version"] = Value::String(version);
     }
-    let response = call_tool(url, "delete_memory", args).await?;
+    let response = call_write_tool(url, "delete_memory", args, check_memory(id)).await?;
     if let Some(dir) = scratch_dir {
         reconcile_scratch_in(dir, id, false, None);
     }

@@ -653,7 +653,15 @@ async fn proxy_handler(
     // Extract the JSON-RPC envelope's method / tool / id from the ORIGINAL body
     // (unaffected by the file-input rewrite) so an upstream failure below can be
     // attributed to a specific tool call in the logs.
-    let rpc_meta = extract_rpc_meta(&body_bytes);
+    let (rpc_meta, rpc_id, retry_gateway) = {
+        let rpc: Option<Value> = serde_json::from_slice(&body_bytes).ok();
+        (
+            extract_rpc_meta(rpc.as_ref()),
+            rpc.as_ref().and_then(|value| value.get("id")).cloned(),
+            forwarding::retry_gateway(&method, rpc.as_ref()),
+        )
+    };
+    let request_id = rpc_id.as_ref().unwrap_or(&Value::Null);
 
     // A batched tool call would reach the control plane with no invocation
     // identity, so it is refused here rather than silently degraded.
@@ -680,10 +688,6 @@ async fn proxy_handler(
 
     let private_invocation = match headers.get(DOCUMENT_INVOCATION_HEADER) {
         Some(raw_invocation_id) => {
-            let request_id = serde_json::from_slice::<Value>(&body_bytes)
-                .ok()
-                .and_then(|value| value.get("id").cloned())
-                .unwrap_or(Value::Null);
             match claim_document_invocation(
                 &state.document_invocations,
                 &method,
@@ -701,7 +705,7 @@ async fn proxy_handler(
                         reason = %error,
                         "refused private document invocation",
                     );
-                    return private_invocation_error(&request_id, &error);
+                    return private_invocation_error(request_id, &error);
                 }
             }
         }
@@ -742,29 +746,7 @@ async fn proxy_handler(
     let materialize_response = method == Method::POST
         && uri.path() == "/mcp"
         && rpc_meta.method.as_deref() == Some("tools/call");
-    let request_id = serde_json::from_slice::<Value>(&body_bytes)
-        .ok()
-        .and_then(|value| value.get("id").cloned())
-        .unwrap_or(Value::Null);
-    let retry_gateway = !matches!(
-        (rpc_meta.method.as_deref(), rpc_meta.tool.as_deref()),
-        (
-            Some("tools/call"),
-            Some(
-                "add_worker"
-                    | "answer_question"
-                    | "ask_agent"
-                    | "assign"
-                    | "complete_todo"
-                    | "create_todo"
-                    | "finish_assignment"
-                    | "fork_agent"
-                    | "raise_blocker"
-                    | "resolve_blocker"
-                    | "stop_agent"
-            )
-        )
-    );
+    let report_unknown = !retry_gateway && rpc_meta.method.as_deref() == Some("tools/call");
     let started = std::time::Instant::now();
     let mut retired = state.catalog.retirement();
     let response = tokio::select! {
@@ -775,6 +757,7 @@ async fn proxy_handler(
         response = state.forwarding.request(&state, forwarding::Request {
             method, url: &upstream_url, headers: &headers, body: forwarded_body,
             call_id: call_id.as_deref(), flush, retry_gateway,
+            rpc_id: rpc_id.as_ref().filter(|id| forwarding::valid_rpc_id(id)),
         }) => response,
     };
     match response {
@@ -839,6 +822,15 @@ async fn proxy_handler(
                             bytes,
                         )
                         .await
+                    }
+                    Err(error) if report_unknown => {
+                        tracing::warn!(agent = %state.config.agent_id, %error, "unc MCP response body lost");
+                        let status = if forwarding::is_gateway(status) {
+                            status
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        };
+                        return unknown_outcome_response(&headers, request_id, status);
                     }
                     Err(error) => Err(error),
                 };
@@ -918,7 +910,10 @@ async fn proxy_handler(
             // Surface the full reqwest source chain + classification + the status
             // we return to the agent (502) + which tool/request failed, so the
             // cause is diagnosable from ClickHouse alone (no opaque 502s).
-            let status = StatusCode::BAD_GATEWAY;
+            let status = match &e {
+                forwarding::ForwardError::Gateway(status) => *status,
+                _ => StatusCode::BAD_GATEWAY,
+            };
             let transport = match &e {
                 forwarding::ForwardError::Transport(error) => Some(error),
                 _ => None,
@@ -936,8 +931,34 @@ async fn proxy_handler(
                 source_chain = %error_source_chain(&e),
                 "MCP proxy upstream error",
             );
-            (status, "upstream error").into_response()
+            if report_unknown
+                && (matches!(e, forwarding::ForwardError::Gateway(_))
+                    || transport.is_some_and(|error| !error.is_connect() && !error.is_builder()))
+            {
+                unknown_outcome_response(&headers, request_id, status)
+            } else {
+                (status, "upstream error").into_response()
+            }
         }
+    }
+}
+
+fn shell_dialect(headers: &HeaderMap) -> bool {
+    headers
+        .get(crate::mcp_cli::CLIENT_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|client| matches!(client, "mem" | "doc" | "workers" | "todos"))
+}
+
+fn unknown_outcome_response(
+    headers: &HeaderMap,
+    id: &Value,
+    status: StatusCode,
+) -> axum::response::Response {
+    if shell_dialect(headers) {
+        (status, "upstream error").into_response()
+    } else {
+        tool_error_response(id, "Outcome unknown. This call may have been applied. Check the current state before repeating it.")
     }
 }
 
@@ -1103,12 +1124,10 @@ impl Default for RpcMeta {
     }
 }
 
-/// Best-effort parse of the JSON-RPC envelope. Never fails — a non-JSON or
-/// unexpected body yields defaults (so logging still works for malformed input).
-fn extract_rpc_meta(body: &[u8]) -> RpcMeta {
-    let parsed: Value = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(_) => return RpcMeta::default(),
+/// Best-effort metadata for logging, independent of gateway retry eligibility.
+fn extract_rpc_meta(parsed: Option<&Value>) -> RpcMeta {
+    let Some(parsed) = parsed else {
+        return RpcMeta::default();
     };
     if parsed.is_array() {
         return RpcMeta {
@@ -2717,7 +2736,7 @@ mod tests {
             "method": "tools/call",
             "params": { "name": "patch_memory", "arguments": {} }
         });
-        let meta = extract_rpc_meta(&serde_json::to_vec(&body).unwrap());
+        let meta = extract_rpc_meta(Some(&body));
         assert_eq!(meta.method.as_deref(), Some("tools/call"));
         assert_eq!(meta.tool.as_deref(), Some("patch_memory"));
         assert_eq!(meta.id, "42");
@@ -2726,7 +2745,7 @@ mod tests {
     #[test]
     fn extract_rpc_meta_handles_string_id_and_no_tool() {
         let body = json!({ "jsonrpc": "2.0", "id": "abc", "method": "initialize", "params": {} });
-        let meta = extract_rpc_meta(&serde_json::to_vec(&body).unwrap());
+        let meta = extract_rpc_meta(Some(&body));
         assert_eq!(meta.method.as_deref(), Some("initialize"));
         assert_eq!(meta.tool, None);
         assert_eq!(meta.id, "abc");
@@ -2734,7 +2753,8 @@ mod tests {
 
     #[test]
     fn extract_rpc_meta_defaults_on_garbage() {
-        let meta = extract_rpc_meta(b"not json");
+        let body = serde_json::from_slice(b"not json").ok();
+        let meta = extract_rpc_meta(body.as_ref());
         assert_eq!(meta, RpcMeta::default());
         assert_eq!(meta.id, "null");
     }

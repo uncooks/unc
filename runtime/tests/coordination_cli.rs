@@ -18,6 +18,7 @@ use unc_runtime::types::AgentId;
 
 const WORKERS: &str = env!("CARGO_BIN_EXE_workers");
 const TODOS: &str = env!("CARGO_BIN_EXE_todos");
+const MEM: &str = env!("CARGO_BIN_EXE_mem");
 type Case<'a> = (&'a [&'a str], &'a str, Value, Option<&'a [u8]>);
 
 #[derive(Clone, Copy)]
@@ -25,6 +26,7 @@ enum Reply {
     Success(&'static str),
     ToolError(&'static str, bool),
     Http(StatusCode),
+    HttpBody(StatusCode, &'static str),
     Truncated,
     MaterializedTodo {
         incarnation: uuid::Uuid,
@@ -115,6 +117,7 @@ fn response(reply: Reply, id: Value) -> Response {
             result
         }
         Reply::Http(status) => return (status, "not a JSON-RPC response").into_response(),
+        Reply::HttpBody(status, body) => return (status, body).into_response(),
         Reply::Truncated => {
             let stream = futures_util::stream::once(async {
                 Ok(Bytes::from_static(b"{\"jsonrpc\": \"2.0\","))
@@ -698,6 +701,7 @@ async fn gateway_errors_leave_mutation_outcomes_unknown_without_replay() {
         let message = stderr(client, &output);
         assert!(message.contains(status.as_str()), "{args:?}: {message}");
         assert!(message.contains("Outcome unknown"), "{args:?}: {message}");
+        assert!(!message.contains("request rejected"), "{args:?}: {message}");
         assert!(message.contains(check), "{args:?}: {message}");
         {
             let calls = stub.calls.lock().unwrap();
@@ -706,6 +710,161 @@ async fn gateway_errors_leave_mutation_outcomes_unknown_without_replay() {
             assert_eq!(calls[0].headers["x-unc-client"], client);
         }
         proxy.shutdown().await;
+    }
+
+    for (bin, client, tool, args, expected) in [
+        (
+            MEM,
+            "mem",
+            "save_memory",
+            &[
+                "save",
+                "--kind",
+                "arch",
+                "--desc",
+                "test",
+                "--content",
+                "body",
+            ][..],
+            "Outcome unknown",
+        ),
+        (
+            TODOS,
+            "todos",
+            "get_todo",
+            &["get", "3"],
+            "Pending input may already have been acknowledged",
+        ),
+        (
+            TODOS,
+            "todos",
+            "get_todo",
+            &["get", "3", "--summary"],
+            "Pending input may already have been acknowledged",
+        ),
+    ] {
+        for body in ["", r#"{"error":"request rejected"}"#] {
+            let stub = Stub::start_with_replies(
+                Reply::HttpBody(StatusCode::BAD_GATEWAY, body),
+                Reply::ToolError("error: task is paused", true),
+            )
+            .await;
+            let proxy = stub.proxy().await;
+            let url = format!("http://127.0.0.1:{}", proxy.port);
+            let output = run(bin, &url, proxy.agent_token(), args, None).await;
+            let message = stderr(client, &output);
+            assert!(message.contains("502"), "{message}");
+            assert!(message.contains(expected), "{message}");
+            assert!(
+                !message.contains("request rejected") && !message.contains("task is paused"),
+                "{message}"
+            );
+            if bin == MEM {
+                assert!(message.contains("mem search"), "{message}");
+            } else {
+                assert!(
+                    message.contains("reply was lost")
+                        && message.contains("safe to run this command again"),
+                    "{message}"
+                );
+                assert!(!message.contains("Do not repeat"), "{message}");
+            }
+            {
+                let calls = stub.calls.lock().unwrap();
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].body["params"]["name"], tool);
+                assert_eq!(calls[0].headers["x-unc-client"], client);
+            }
+            proxy.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn cli_reads_and_confirmed_refusals_keep_the_error_diagnostic() {
+    for (bin, client, args, reply, expected) in [
+        (
+            MEM,
+            "mem",
+            &["search", "test"][..],
+            Reply::HttpBody(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"error":"search unavailable"}"#,
+            ),
+            "search unavailable",
+        ),
+        (
+            TODOS,
+            "todos",
+            &["list"],
+            Reply::HttpBody(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"error":"list unavailable"}"#,
+            ),
+            "list unavailable",
+        ),
+        (
+            MEM,
+            "mem",
+            &[
+                "save",
+                "--kind",
+                "arch",
+                "--desc",
+                "test",
+                "--content",
+                "body",
+            ],
+            Reply::ToolError(r#"{"error":"task is paused"}"#, false),
+            "task is paused",
+        ),
+        (
+            TODOS,
+            "todos",
+            &["get", "3"],
+            Reply::ToolError("error: todo not found", true),
+            "todo not found",
+        ),
+    ] {
+        let stub = Stub::start(reply).await;
+        let proxy = stub.proxy().await;
+        let url = format!("http://127.0.0.1:{}", proxy.port);
+        let output = run(bin, &url, proxy.agent_token(), args, None).await;
+        let message = stderr(client, &output);
+        assert!(message.contains(expected), "{message}");
+        assert!(
+            !message.contains("Outcome unknown") && !message.contains("reply was lost"),
+            "{message}"
+        );
+        assert_eq!(stub.calls.lock().unwrap().len(), 1);
+        proxy.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn invalid_url_is_not_an_unknown_outcome_for_writes() {
+    for (bin, client, args) in [
+        (
+            MEM,
+            "mem",
+            &[
+                "save",
+                "--kind",
+                "arch",
+                "--desc",
+                "test",
+                "--content",
+                "body",
+            ][..],
+        ),
+        (TODOS, "todos", &["create", "--content", "test"]),
+    ] {
+        let mut args = args.to_vec();
+        args.extend(["--url", "not-a-url"]);
+        let output = run(bin, "http://127.0.0.1:1", "token", &args, None).await;
+        let message = stderr(client, &output);
+        assert!(message.contains("HTTP error"), "{message}");
+        assert!(!message.contains("Outcome unknown"), "{message}");
     }
 }
 

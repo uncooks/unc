@@ -233,7 +233,7 @@ impl Command {
             Self::Get { id, summary } => {
                 let mut arguments = json!({"id": id});
                 insert(&mut arguments, "summary_only", summary.then_some(true));
-                Call::read("get_todo", arguments)
+                Call::todo_get(arguments)
             }
             Self::Create(body) => Call::mutation(
                 "create_todo",

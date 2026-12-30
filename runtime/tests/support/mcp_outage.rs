@@ -32,7 +32,7 @@ use unc_runtime::types::{
 #[path = "codex_live.rs"]
 pub(crate) mod live;
 
-const TOOL: &str = "outage_probe";
+const TOOL: &str = "list_tasks";
 const OUTAGE: Duration = Duration::from_secs(125);
 
 #[derive(Clone, Copy, Debug)]
@@ -366,7 +366,7 @@ async fn spawn(
             mcp,
             git: None,
             linked_repos: vec![],
-            initial_prompt: Some("Always call outage_probe when requested. Do not invent its private token. Do not use shell commands or any other tools.".into()),
+            initial_prompt: Some(format!("Always call {TOOL} when requested. Do not invent its private token. Do not use shell commands or any other tools.")),
             session_id: session,
             session_resume_policy: SessionResumePolicy::Required,
             fork_from: None,
@@ -465,7 +465,7 @@ async fn stop(
     }
 }
 
-/// Both gateway responses and refused TCP connections are pre-dispatch failures.
+/// The stub rejects gateway requests before running its read tool and also tests refused TCP connections.
 /// The complete 125s is measured from the observed CLI tool request, not launch.
 pub async fn outage(adapter: &str) {
     let _home = live::CodexHome::isolated().await;
