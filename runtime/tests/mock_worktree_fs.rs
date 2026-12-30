@@ -857,6 +857,228 @@ async fn preserve_existing_branch_resumes_origin_only_custom_base_with_and_witho
     }
 }
 
+/// An agent whose branch `task/crashed` holds one unpublished commit and whose
+/// checkout has an uncommitted edit, stopped.
+struct CrashedAgent {
+    origin: tempfile::TempDir,
+    _repos: tempfile::TempDir,
+    engine: RuntimeEngine,
+    signals: tokio::sync::broadcast::Receiver<Signal>,
+    id: AgentId,
+    path: std::path::PathBuf,
+    bare: std::path::PathBuf,
+    head: String,
+}
+
+impl CrashedAgent {
+    const BRANCH: &'static str = "task/crashed";
+
+    async fn new() -> Self {
+        let origin = tempfile::tempdir().unwrap();
+        init_repo(origin.path());
+        git_output(origin.path(), &["branch", "release"]);
+        let repos = tempfile::tempdir().unwrap();
+        let engine = durable_engine(repos.path()).await;
+        let mut signals = engine.subscribe_signals();
+        let id = AgentId::new("crashed");
+        let command = branch_spawn_command(
+            &id,
+            origin.path().to_str().unwrap(),
+            Self::BRANCH,
+            false,
+            false,
+            None,
+        );
+        let path = checkout_path(&spawn_outcome(&engine, &mut signals, command).await);
+        let bare = std::path::PathBuf::from(git_output(
+            &path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ));
+        fs::write(path.join("work.txt"), "committed work").unwrap();
+        git_output(&path, &["add", "work.txt"]);
+        git_output(&path, &["commit", "-m", "work"]);
+        let head = git_head(&path);
+        assert_ne!(head, git_head(origin.path()));
+        fs::write(path.join("seed.txt"), "uncommitted work").unwrap();
+        stop_agent(&engine, &mut signals, &id).await;
+        Self {
+            origin,
+            _repos: repos,
+            engine,
+            signals,
+            id,
+            path,
+            bare,
+            head,
+        }
+    }
+
+    /// Leave a branch as a crash does: its loose ref renamed into place, empty.
+    fn empty_branch(&self, branch: &str) -> std::path::PathBuf {
+        let loose = self.bare.join("refs/heads").join(branch);
+        fs::create_dir_all(loose.parent().unwrap()).unwrap();
+        fs::write(&loose, "").unwrap();
+        loose
+    }
+
+    /// Remove every local source a repair could take the branch from.
+    fn forget_branch(&self, branch: &str) {
+        for name in [
+            format!("refs/heads/{branch}"),
+            format!("refs/remotes/origin/{branch}"),
+        ] {
+            git_output(&self.bare, &["update-ref", "-d", &name]);
+            assert!(!self.bare.join("logs").join(&name).exists());
+        }
+    }
+
+    async fn start(&mut self, id: &AgentId, branch: &str, local: bool, session: bool) -> Signal {
+        let command = branch_spawn_command(
+            id,
+            self.origin.path().to_str().unwrap(),
+            branch,
+            local,
+            false,
+            session.then(|| "session".to_string()),
+        );
+        spawn_outcome(&self.engine, &mut self.signals, command).await
+    }
+
+    async fn resume(&mut self) -> Signal {
+        let id = self.id.clone();
+        self.start(&id, Self::BRANCH, false, true).await
+    }
+
+    async fn stop(&mut self, id: &AgentId) {
+        stop_agent(&self.engine, &mut self.signals, id).await;
+    }
+
+    fn assert_kept(&self, outcome: &Signal) {
+        assert_eq!(checkout_path(outcome), self.path);
+        assert_eq!(git_head(&self.path), self.head);
+        assert_eq!(
+            fs::read_to_string(self.path.join("seed.txt")).unwrap(),
+            "uncommitted work"
+        );
+    }
+}
+
+/// A fetch does not reliably notice a corrupt local branch, so a start restores
+/// the ones it uses itself, before it judges the checkout.
+#[tokio::test]
+async fn a_start_on_an_existing_clone_restores_its_empty_branch() {
+    let mut agent = CrashedAgent::new().await;
+    let id = agent.id.clone();
+    let branch = CrashedAgent::BRANCH;
+
+    // Origin is unreachable, so no fetch can take part. The other branch could
+    // be restored too, but this start does not use it.
+    git_output(&agent.bare, &["branch", "unrelated", &agent.head]);
+    assert!(agent.bare.join("logs/refs/heads/unrelated").exists());
+    let unrelated = agent.empty_branch("unrelated");
+    let loose = agent.empty_branch(branch);
+    let offline = agent.origin.path().with_extension("offline");
+    fs::rename(agent.origin.path(), &offline).unwrap();
+    let outcome = agent.resume().await;
+    fs::rename(&offline, agent.origin.path()).unwrap();
+    agent.assert_kept(&outcome);
+    assert_eq!(fs::read_to_string(&loose).unwrap().trim(), agent.head);
+    assert_eq!(fs::read(&unrelated).unwrap(), b"");
+    agent.stop(&id).await;
+
+    // Another writer's lock keeps the ref as it is, until it is released.
+    agent.empty_branch(branch);
+    let lock = loose.with_extension("lock");
+    fs::write(&lock, "held").unwrap();
+    let outcome = agent.resume().await;
+    assert!(matches!(outcome, Signal::SpawnFailed { .. }), "{outcome:?}");
+    assert_eq!(fs::read(&loose).unwrap(), b"");
+    assert_eq!(fs::read(&lock).unwrap(), b"held");
+    fs::remove_file(&lock).unwrap();
+    let outcome = agent.resume().await;
+    agent.assert_kept(&outcome);
+    assert_eq!(fs::read_to_string(&loose).unwrap().trim(), agent.head);
+    agent.stop(&id).await;
+
+    // Without its checkout, a resume attaches the restored branch.
+    git_output(
+        &agent.bare,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            agent.path.to_str().unwrap(),
+        ],
+    );
+    agent.empty_branch(branch);
+    let outcome = agent.resume().await;
+    assert_eq!(checkout_path(&outcome), agent.path);
+    assert_eq!(git_head(&agent.path), agent.head);
+    agent.stop(&id).await;
+}
+
+/// When only the fetch of the start brings a source, the branch comes back
+/// after it, and the checkout is kept rather than replaced. With a corrupt tag
+/// too, the repair inside the retried fetch is what restores the branch.
+#[tokio::test]
+async fn a_resume_keeps_its_checkout_when_the_fetch_restores_its_branch() {
+    use std::os::unix::fs::MetadataExt;
+    let mut agent = CrashedAgent::new().await;
+    let id = agent.id.clone();
+    let branch = CrashedAgent::BRANCH;
+    let origin = agent.origin.path().to_str().unwrap().to_owned();
+    git_output(
+        &agent.path,
+        &["push", &origin, &format!("HEAD:refs/heads/{branch}")],
+    );
+    git_output(agent.origin.path(), &["tag", "v1"]);
+    let tagged = git_head(agent.origin.path());
+    let before = fs::metadata(&agent.path).unwrap();
+
+    for corrupt_tag in [false, true] {
+        agent.forget_branch(branch);
+        agent.empty_branch(branch);
+        if corrupt_tag {
+            fs::write(agent.bare.join("refs/tags/v1"), "").unwrap();
+        }
+
+        let outcome = agent.resume().await;
+        agent.assert_kept(&outcome);
+        let after = fs::metadata(&agent.path).unwrap();
+        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        assert_eq!(
+            git_output(&agent.bare, &["rev-parse", "refs/tags/v1"]),
+            tagged
+        );
+        agent.stop(&id).await;
+    }
+}
+
+#[tokio::test]
+async fn a_child_starts_from_its_restored_local_parent() {
+    let mut agent = CrashedAgent::new().await;
+
+    let head = agent.head.clone();
+    git_output(&agent.bare, &["update-ref", "refs/heads/release", &head]);
+    agent.empty_branch("release");
+    let child = AgentId::new("child");
+    let outcome = agent.start(&child, "task/child", true, false).await;
+    assert_eq!(git_head(&checkout_path(&outcome)), head);
+    agent.stop(&child).await;
+
+    // Only the fetch of the start brings this parent.
+    let origin = agent.origin.path().to_owned();
+    git_output(&origin, &["checkout", "release"]);
+    git_output(&origin, &["commit", "--allow-empty", "-m", "published"]);
+    let published = git_head(&origin);
+    agent.forget_branch("release");
+    agent.empty_branch("release");
+    let child = AgentId::new("fetched-child");
+    let outcome = agent.start(&child, "task/fetched-child", true, false).await;
+    assert_eq!(git_head(&checkout_path(&outcome)), published);
+    agent.stop(&child).await;
+}
+
 #[tokio::test]
 async fn branch_spawns_record_their_parent_as_upstream() {
     let origin = tempfile::tempdir().unwrap();
@@ -1558,6 +1780,79 @@ async fn review_checkout_detaches_validator_worktree_across_spawn_live_and_resum
     }
 }
 
+/// A parked review checkout on its branch is never replaced. When only the
+/// fetch can restore that branch, the wake waits for it before it refuses.
+#[tokio::test]
+async fn a_parked_review_checkout_wakes_once_the_fetch_restores_its_branch() {
+    use std::os::unix::fs::MetadataExt;
+    let origin = tempfile::tempdir().unwrap();
+    init_repo(origin.path());
+    let url = origin.path().to_str().unwrap();
+    git_output(origin.path(), &["branch", "release"]);
+    let sha = git_head(origin.path());
+    let repos = tempfile::tempdir().unwrap();
+    let engine = durable_engine(repos.path()).await;
+    let mut signals = engine.subscribe_signals();
+    let id = AgentId::new("parked-review");
+    let command = review_spawn_command(&id, url, &sha, 1, uuid::Uuid::new_v4(), None);
+    let path = checkout_path(&spawn_outcome(&engine, &mut signals, command).await);
+    stop_agent(&engine, &mut signals, &id).await;
+
+    let name = "refs/heads/task/validator";
+    let bare = std::path::PathBuf::from(git_output(
+        &path,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ));
+    git_output(&path, &["symbolic-ref", "HEAD", name]);
+    git_output(&bare, &["update-ref", "-d", name]);
+    assert!(!bare.join("logs").join(name).exists());
+    fs::create_dir_all(bare.join("refs/heads/task")).unwrap();
+    fs::write(bare.join(name), "").unwrap();
+    fs::write(path.join("seed.txt"), "uncommitted work").unwrap();
+    let before = fs::metadata(&path).unwrap();
+
+    for (generation, published) in [(2, false), (3, true)] {
+        if published {
+            git_output(origin.path(), &["branch", "task/validator", &sha]);
+        }
+        let mut command =
+            review_spawn_command(&id, url, &sha, generation, uuid::Uuid::new_v4(), None);
+        let Command::SpawnAgent {
+            git:
+                Some(GitConfig {
+                    worktree:
+                        WorktreeKind::Branch {
+                            review_head_sha, ..
+                        },
+                    ..
+                }),
+            ..
+        } = &mut command
+        else {
+            unreachable!();
+        };
+        *review_head_sha = None;
+        let outcome = spawn_outcome(&engine, &mut signals, command).await;
+        if published {
+            assert_eq!(checkout_path(&outcome), path);
+            assert_eq!(git_output(&path, &["symbolic-ref", "HEAD"]), name);
+            assert_eq!(git_head(&path), sha);
+        } else {
+            assert!(
+                matches!(outcome, Signal::SpawnFailed { ref error, .. } if error.contains("ReviewCheckoutFailed")),
+                "{outcome:?}"
+            );
+        }
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        assert_eq!(
+            fs::read_to_string(path.join("seed.txt")).unwrap(),
+            "uncommitted work"
+        );
+    }
+    stop_agent(&engine, &mut signals, &id).await;
+}
+
 // Git records physical checkout paths and the session verifier rejects symlink components.
 fn v35_tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
@@ -1640,6 +1935,8 @@ async fn v35_first_use_resumes_the_exact_park_before_allocation() {
         "plan",
         "review",
         "unknown",
+        "unknown-fetched",
+        "unknown-detour",
         "changed-origin",
         "wrong-path",
         "replacement",
@@ -1676,8 +1973,16 @@ async fn v35_first_use_resumes_the_exact_park_before_allocation() {
                 &base,
             ],
         );
-        if matches!(case, "review" | "plan") {
+        if matches!(case, "review" | "plan" | "unknown-detour") {
             git_output(&cwd, &["checkout", "--detach"]);
+        }
+        if matches!(case, "unknown-fetched" | "unknown-detour") {
+            // Only origin can restore the assigned branch.
+            let name = "refs/heads/task/validator";
+            git_output(&origin, &["branch", "task/validator", &base]);
+            git_output(&bare, &["update-ref", "-d", name]);
+            fs::create_dir_all(bare.join("refs/heads/task")).unwrap();
+            fs::write(bare.join(name), "").unwrap();
         }
         let original = PinnedRoot::admit(&cwd, false).unwrap();
         write_v35_parked_exit(root.path(), runtime_id, &repos, &cwd, &bare, &id, token);
@@ -1717,7 +2022,7 @@ async fn v35_first_use_resumes_the_exact_park_before_allocation() {
         };
         spawn.execution_generation = Some(1);
         spawn.spawn_incarnation_id = Some(uuid::Uuid::new_v4());
-        if case != "unknown" {
+        if !case.starts_with("unknown") {
             spawn.assigned_branch_only =
                 matches!(case, "ordinary" | "missing-volume" | "replacement");
             spawn.legacy_park = Some(unc_runtime::types::LegacyPark {
@@ -1753,7 +2058,10 @@ async fn v35_first_use_resumes_the_exact_park_before_allocation() {
             assert!(!layout.bare_path().exists());
             assert!(!layout.worktree_path(&id.0).unwrap().exists());
         }
-        if matches!(case, "clean" | "ordinary" | "plan" | "review" | "unknown") {
+        if matches!(
+            case,
+            "clean" | "ordinary" | "plan" | "review" | "unknown" | "unknown-fetched"
+        ) {
             assert_eq!(checkout_path(&outcome), cwd, "{case}");
             assert_eq!(
                 original.identity().unwrap(),
@@ -1776,6 +2084,12 @@ async fn v35_first_use_resumes_the_exact_park_before_allocation() {
                 matches!(outcome, Signal::SpawnFailed { .. }),
                 "{case}: {outcome:?}"
             );
+            if case != "replacement" {
+                assert_eq!(
+                    original.identity().unwrap(),
+                    PinnedRoot::admit(&cwd, false).unwrap().identity().unwrap()
+                );
+            }
             assert_eq!(fs::read_dir(repos.join("worktrees")).unwrap().count(), 1);
             assert_eq!(
                 fs::read_dir(&repos)
@@ -2432,6 +2746,8 @@ async fn v35_joint_first_use_resumes_each_assigned_branch() {
         "wrong-tip",
         "wrong-branch",
         "restarted",
+        "fetched-tip",
+        "fetched-other-tip",
     ] {
         let root = v35_tempdir();
         let repos = root.path().join("repos");
@@ -2469,7 +2785,8 @@ async fn v35_joint_first_use_resumes_each_assigned_branch() {
         let pins = paths
             .each_ref()
             .map(|p| PinnedRoot::admit(p, false).unwrap());
-        let heads = paths.each_ref().map(|p| git_head(p));
+        let mut heads = paths.each_ref().map(|p| git_head(p));
+        let recorded = heads.clone();
         let command = |i: usize| {
             let mut cmd = branch_spawn_command(&ids[i], url, branches[i], false, false, None);
             let Command::SpawnAgent { spawn, .. } = &mut cmd else {
@@ -2495,7 +2812,7 @@ async fn v35_joint_first_use_resumes_each_assigned_branch() {
                     head_sha: Some(if case == "wrong-tip" {
                         base.clone()
                     } else {
-                        heads[i].clone()
+                        recorded[i].clone()
                     }),
                 }),
                 siblings: vec![],
@@ -2524,7 +2841,29 @@ async fn v35_joint_first_use_resumes_each_assigned_branch() {
         } else {
             let first = usize::from(case == "reverse");
             let result = spawn_outcome(&engine, &mut a, command(first)).await;
-            if matches!(case, "first" | "reverse" | "restarted") {
+            if case.starts_with("fetched") {
+                // The clone is recorded; only origin still has the other branch.
+                assert_eq!(checkout_path(&result), paths[0], "{case}");
+                let name = "refs/heads/task/b";
+                if case == "fetched-tip" {
+                    git_output(&paths[1], &["push", url, &format!("HEAD:{name}")]);
+                } else {
+                    git_output(&origin, &["branch", "task/b", &base]);
+                    heads[1] = base.clone();
+                }
+                git_output(&bare, &["update-ref", "-d", name]);
+                fs::create_dir_all(bare.join("refs/heads/task")).unwrap();
+                fs::write(bare.join(name), "").unwrap();
+                let second = spawn_outcome(&engine, &mut b, command(1)).await;
+                if case == "fetched-tip" {
+                    assert_eq!(checkout_path(&second), paths[1]);
+                } else {
+                    // Refused after the fetch, and again now that a branch is there.
+                    assert!(matches!(second, Signal::SpawnFailed { .. }), "{second:?}");
+                    let again = spawn_outcome(&engine, &mut b, command(1)).await;
+                    assert!(matches!(again, Signal::SpawnFailed { .. }), "{again:?}");
+                }
+            } else if matches!(case, "first" | "reverse" | "restarted") {
                 assert_eq!(checkout_path(&result), paths[first], "{case}");
                 if case == "restarted" {
                     engine.stop_all_agents().await;

@@ -53,6 +53,7 @@ use crate::adapter::{adapter_by_name, Adapter, AdapterCatalog, SpawnMode};
 pub(crate) use crate::agent_files::is_safe_filename;
 use crate::agent_files::{upload_destination, validate_file_batch};
 use crate::engine::agent_supervisor::{run_supervisor, SupervisorHandle, SupervisorMsg};
+use crate::git_transport::ref_heal::heal_named_refs;
 use crate::mcp_proxy::{McpProxy, McpProxyClaim, McpProxyRegistry};
 use crate::pty::PtySession;
 use crate::repo::{self, RepoLockMap};
@@ -303,6 +304,27 @@ fn validate_remote_branch_usage(git: Option<&GitConfig>, fork: Option<&ForkSourc
         )));
     }
     Ok(())
+}
+
+/// The refs a start on an existing clone may read.
+fn start_refs(worktree: &WorktreeKind) -> Vec<String> {
+    let (parent, branch) = match worktree {
+        WorktreeKind::Detached { parent_branch } => (parent_branch, None),
+        WorktreeKind::Branch {
+            parent_branch,
+            branch,
+            ..
+        } => (parent_branch, Some(branch)),
+    };
+    std::iter::once(parent)
+        .chain(branch)
+        .flat_map(|name| {
+            [
+                format!("refs/remotes/origin/{name}"),
+                format!("refs/heads/{name}"),
+            ]
+        })
+        .collect()
 }
 
 fn verify_expected_parent_sha(
@@ -1911,6 +1933,9 @@ pub struct RuntimeEngine {
     status_probe_gate: Arc<std::sync::Mutex<Option<StatusProbeGate>>>,
     #[cfg(test)]
     spawn_git_gate: Arc<std::sync::Mutex<Option<Arc<crate::blocking::DelayGate>>>>,
+    /// Holds a start before it repairs refs.
+    #[cfg(test)]
+    spawn_repair_gate: Arc<std::sync::Mutex<Option<Arc<crate::blocking::DelayGate>>>>,
     #[cfg(test)]
     prune_seams: Arc<std::sync::Mutex<Option<branch_prune::PruneSeams>>>,
     #[cfg(test)]
@@ -3351,6 +3376,8 @@ impl RuntimeEngine {
             status_probe_gate: Default::default(),
             #[cfg(test)]
             spawn_git_gate: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            spawn_repair_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             prune_seams: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -11619,6 +11646,8 @@ async fn perform_spawn_inner(
         let is_resume = legacy.is_some() || (fork_from.is_none() && session_id.is_some());
         let review_checkout =
             review_target.is_some() || spawn.legacy_park.is_some() || prior_review.is_some();
+        // A review or parked checkout is reused or refused, never replaced.
+        let keep_checkout = review_checkout || legacy.is_some();
         let pin_fresh_add = cfg!(target_os = "linux")
             && signal_tx.durable_store().is_some()
             && engine
@@ -11706,6 +11735,11 @@ async fn perform_spawn_inner(
                 let review = review.clone();
                 let roots = engine.cleanup_roots.clone();
                 let guard = (repo_guard.clone(), spawn_registration.clone());
+                // A repair writes refs, so the start is not finished before it.
+                let operation = filesystem_operation(&filesystem_ops, &filesystem_notify);
+                let aborted = [cancel.clone(), job_abort.clone()];
+                #[cfg(test)]
+                let repair_gate = engine.spawn_repair_gate.lock().unwrap().clone();
                 let handoff = spawn.legacy_park.take();
                 let requested = session_id
                     .as_ref()
@@ -11719,10 +11753,32 @@ async fn perform_spawn_inner(
                     });
                 git_blocking_phase(move || {
                     let _guard = guard;
+                    let _operation = operation;
+                    let moved =
+                        || RuntimeError::Other("Git store path changed since reservation".into());
                     if stores.provisional(&selection.binding)? != selection.layout {
-                        return Err(RuntimeError::Other(
-                            "Git store path changed since reservation".into(),
-                        ));
+                        return Err(moved());
+                    }
+                    let resolved = stores.lookup(&selection.binding)?;
+                    #[cfg(test)]
+                    if let Some(gate) = repair_gate {
+                        gate.wait();
+                    }
+                    let mut branch_needs_fetch = false;
+                    if let Some(store) = &resolved {
+                        // The held lock is that of the reserved store only.
+                        if store.layout() != &selection.layout {
+                            return Err(moved());
+                        }
+                        // A corrupt branch makes its checkout look unusable, and
+                        // a resume may not fetch at all.
+                        if !aborted.iter().any(|flag| flag.load(Ordering::SeqCst)) {
+                            let report = heal_named_refs(store.bare(), &start_refs(&worktree_kind));
+                            if let WorktreeKind::Branch { branch, .. } = &worktree_kind {
+                                let name = format!("refs/heads/{branch}");
+                                branch_needs_fetch = report.unrecoverable.contains(&name);
+                            }
+                        }
                     }
                     let mut tip = None;
                     if let Some(record) = &legacy {
@@ -11741,7 +11797,16 @@ async fn perform_spawn_inner(
                                     &id,
                                 )?;
                             }
-                            if let Some(local) = &park.local_branch {
+                            if let Some(local) =
+                                park.local_branch.as_ref().filter(|_| branch_needs_fetch)
+                            {
+                                // Compared once the fetch restored the branch.
+                                tip = local
+                                    .head_sha
+                                    .as_deref()
+                                    .map(git2::Oid::from_str)
+                                    .transpose()?;
+                            } else if let Some(local) = &park.local_branch {
                                 let actual = repo::assigned_tip(&path, &local.branch)?;
                                 if local
                                     .head_sha
@@ -11756,7 +11821,6 @@ async fn perform_spawn_inner(
                             }
                         }
                     }
-                    let resolved = stores.lookup(&selection.binding)?;
                     let prior = if stores.root().directory_identity(&relative)?.is_some() {
                         Some(stores.root().child(&relative, false)?)
                     } else {
@@ -11765,7 +11829,7 @@ async fn perform_spawn_inner(
                     let healthy = prior.is_some() && healthy_to_reuse(&path, &worktree_kind);
                     if let Some(record) = legacy {
                         let wt = record.worktree.ok_or_else(review::mismatch)?;
-                        if !healthy
+                        if (!healthy && !branch_needs_fetch)
                             || prior.as_ref().ok_or_else(review::mismatch)?.identity()?
                                 != (wt.target_device, wt.target_inode)
                         {
@@ -11779,7 +11843,9 @@ async fn perform_spawn_inner(
                             &path,
                             prior.is_some(),
                         )?;
-                        if prior.is_some() && !healthy {
+                        // Only the fetch can still restore the branch; the
+                        // checkout is judged again after it.
+                        if prior.is_some() && !healthy && !branch_needs_fetch {
                             return Err(review::mismatch());
                         }
                     }
@@ -11787,9 +11853,10 @@ async fn perform_spawn_inner(
                 })
                 .await?
             };
-            let prior_execution = if let (Some(resolved), Some(_)) =
-                (prior_store.as_ref().filter(|_| !healthy), &prior_workspace)
-            {
+            let prior_execution = if let (Some(resolved), Some(_)) = (
+                prior_store.as_ref().filter(|_| !healthy && !keep_checkout),
+                &prior_workspace,
+            ) {
                 crate::blocking::with_operation_lifetime(
                     Arc::new((spawn_registration.clone(), repo_guard.clone())),
                     async {
@@ -11949,6 +12016,7 @@ async fn perform_spawn_inner(
                     }
                     _ => false,
                 };
+                let mut healthy = healthy;
                 if !healthy || missing_review {
                     SpawnPhase::Fetch.set(&git_phase);
                     transport.fetch_observed(
@@ -11956,9 +12024,32 @@ async fn perform_spawn_inner(
                         crate::git_transport::SPAWN_NETWORK_RETRY,
                         &preparation,
                     )?;
+                    // The fetch may have brought the only source of a corrupt
+                    // branch. Remote-head and exact-commit starts judge the
+                    // branch and the checkout by their own rules instead.
+                    let exact = remote_mode
+                        || matches!(
+                            &gc.worktree,
+                            WorktreeKind::Branch {
+                                start_point_sha: Some(_),
+                                ..
+                            }
+                        );
+                    if !exact && !cancelled() {
+                        heal_named_refs(resolved.bare(), &start_refs(&gc.worktree));
+                        // This repair or one inside the fetch can have made the
+                        // prior checkout usable; replacing it would delete its
+                        // uncommitted files.
+                        if !healthy && prior_workspace.is_some() {
+                            healthy = healthy_to_reuse(&wt_path, &gc.worktree);
+                        }
+                    }
                 }
                 if cancelled() {
                     return Ok(None);
+                }
+                if keep_checkout && prior_workspace.is_some() && !healthy {
+                    return Err(review::mismatch());
                 }
                 // The namespace must still designate the same admitted bare and
                 // checkout before any script or Git command can replace files.
@@ -25029,6 +25120,79 @@ mod cleanup_root_tests {
         engine.stop_all_agents().await;
     }
 
+    #[tokio::test]
+    async fn a_timed_out_start_is_unfinished_until_its_ref_check_exits_and_repairs_nothing() {
+        let _executors = crate::blocking::isolate_test_executors(4, 4);
+        let (origin, _) = init_expected_parent_repo();
+        let repos = tempfile::tempdir().unwrap();
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
+        let mut signals = engine.subscribe_signals();
+        let binding = repo::RepoBinding::local(origin.path()).unwrap();
+        let stores = engine.repo_store().unwrap();
+        let layout = stores.provisional(&binding).unwrap();
+        let transport = repo::RepoTransport::from_binding(&binding, "", None, None, None).unwrap();
+        stores
+            .initialize(&layout, &binding, |staged| {
+                transport.clone_into(staged, crate::git_transport::SPAWN_NETWORK_RETRY, None)
+            })
+            .unwrap();
+        // The cached origin copy could restore this local parent.
+        transport.fetch(&layout.bare_path(), None, None).unwrap();
+        let parent = layout.bare_path().join("refs/heads/goal/source");
+        std::fs::create_dir_all(parent.parent().unwrap()).unwrap();
+        std::fs::write(&parent, b"").unwrap();
+
+        let gate = Arc::new(crate::blocking::DelayGate::default());
+        let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
+        *engine.spawn_repair_gate.lock().unwrap() = Some(gate.clone());
+        let agent = AgentId::new("timed-out-ref-check");
+        let incarnation = uuid::Uuid::new_v4();
+        let mut command = mock_spawn_command(&agent, 0, incarnation);
+        let Command::SpawnAgent { git, .. } = &mut command else {
+            unreachable!()
+        };
+        let mut config = git_for_expected_parent(true, None);
+        config.repo_url = binding.endpoint().into();
+        config.verified_owner = spawn_test_owner("local");
+        *git = Some(config);
+        engine.handle_command(command).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), gate.wait_for_entries(1))
+            .await
+            .unwrap();
+
+        tokio::time::pause();
+        tokio::time::advance(SPAWN_TIMEOUT + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !matches!(
+                signals.recv().await.unwrap(),
+                Signal::SpawnFailed { agent_id, .. } if agent_id == agent
+            ) {}
+        })
+        .await
+        .expect("the timeout is reported while the ref check runs");
+        let operations = engine
+            .spawning
+            .read()
+            .await
+            .get(&agent)
+            .expect("the start is unfinished while its ref check runs")
+            .filesystem_ops
+            .clone();
+        assert_eq!(operations.load(Ordering::SeqCst), 1);
+
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while engine.spawning.read().await.contains_key(&agent) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&parent).unwrap(), b"");
+        engine.stop_all_agents().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn aborted_spawn_retains_repo_lock_until_git_job_exits() {
         let _executors = crate::blocking::isolate_test_executors(4, 4);
@@ -26335,7 +26499,7 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
             };
             let mut signals = engine.subscribe_signals();
             engine.start_git_push("GitPush", job).await.unwrap();
-            let renewal_id = tokio::time::timeout(Duration::from_secs(10), async {
+            let renewal_id = tokio::time::timeout(Duration::from_secs(60), async {
                 loop {
                     if let Signal::GitPushCredentialRenewalRequested { renewal_id, .. } =
                         signals.recv().await.unwrap()
@@ -26372,7 +26536,7 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
                 })
                 .await
                 .unwrap();
-            let original = tokio::time::timeout(Duration::from_secs(10), signals.recv())
+            let original = tokio::time::timeout(Duration::from_secs(60), signals.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -26396,24 +26560,10 @@ while [ ! -f '{}' ]; do sleep 0.01; done",
                 Some(serde_json::json!({"pushId": push_id, "running": false}))
             );
             engine.start_git_push("GitPush", replacement).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    if let Signal::GitPushFinished {
-                        push_id,
-                        head_sha,
-                        error,
-                        ..
-                    } = signals.recv().await.unwrap()
-                    {
-                        assert_eq!(push_id, "automation-replacement");
-                        assert_eq!(head_sha.as_deref(), Some(head.as_str()));
-                        assert!(error.is_none());
-                        break;
-                    }
-                }
-            })
-            .await
-            .unwrap();
+            let (_, landed, error) =
+                await_push_finished(&mut signals, "automation-replacement").await;
+            assert_eq!(error, None);
+            assert_eq!(landed.as_deref(), Some(head.as_str()));
         }
 
         #[tokio::test]

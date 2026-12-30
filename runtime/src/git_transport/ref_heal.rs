@@ -6,6 +6,12 @@
 //! a source that names its value, under git's own `<ref>.lock` protocol, so a
 //! concurrent git or libgit2 writer either wins the lock or is refused.
 //!
+//! A fetch that fails on a corrupt ref repairs every loose ref with
+//! [`heal_corrupt_refs`]. A corrupt local branch does not reliably fail one: a
+//! fetch skips it or only warns. So an agent start repairs the refs it is about
+//! to use with [`heal_named_refs`]. While those are sound, its cost does not
+//! grow with the clone; a repair may search `packed-refs`.
+//!
 //! Remote-tracking refs are dropped: git falls back to `packed-refs` and the
 //! next fetch recreates them. Other refs come back from their newest reflog
 //! entry whose object exists, then from `packed-refs`; a local branch also
@@ -19,6 +25,8 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use git2::{Oid, Repository};
+
+use crate::safe_remove::PinnedRoot;
 
 /// What happened to one corrupt ref.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,12 +53,48 @@ pub struct HealReport {
 }
 
 /// Repair every unreadable loose ref under `<git_dir>/refs/`.
-/// Remote-tracking refs go first, so a local branch's origin fallback sees
-/// them repaired. `fetch_named` is the ref a failed fetch reported.
-pub fn heal_corrupt_refs(git_dir: &Path, fetch_named: Option<&str>) -> HealReport {
-    let mut report = HealReport::default();
+/// `fetch_named` is the ref a failed fetch reported.
+pub fn heal_corrupt_refs(git_dir: &Path, fetch_named: &str) -> HealReport {
     let mut refs = Vec::new();
     collect_loose_refs(&git_dir.join("refs"), "refs", &mut refs);
+    heal_refs(git_dir, refs, Some(fetch_named))
+}
+
+/// Repair those of the named refs that are unreadable loose files. No other ref
+/// is checked or changed; a repair may read the reflog, `packed-refs` and the
+/// origin copy of a named ref as its source. A ref behind a symlinked folder is
+/// skipped: its file may lie outside the clone whose lock the caller holds.
+pub fn heal_named_refs(bare: &PinnedRoot, names: &[impl AsRef<str>]) -> HealReport {
+    let mut folders = Vec::new();
+    let mut refs = Vec::new();
+    for name in names.iter().map(AsRef::as_ref) {
+        let Some((folder, leaf)) = name.rsplit_once('/') else {
+            continue;
+        };
+        if !git2::Reference::is_valid_name(name) {
+            continue;
+        }
+        let Ok(folder) = bare.child(Path::new(folder), false) else {
+            continue;
+        };
+        let path = folder.descriptor_path().join(leaf);
+        if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+            refs.push((name.to_owned(), path));
+            // The path is valid only while its folder is held.
+            folders.push(folder);
+        }
+    }
+    heal_refs(&bare.descriptor_path(), refs, None)
+}
+
+/// Remote-tracking refs go first, so a local branch's origin fallback sees
+/// them repaired.
+fn heal_refs(
+    git_dir: &Path,
+    refs: Vec<(String, PathBuf)>,
+    fetch_named: Option<&str>,
+) -> HealReport {
+    let mut report = HealReport::default();
     let corrupt: Vec<(String, PathBuf)> = refs
         .into_iter()
         .filter(|(_, path)| matches!(fs::read(path), Ok(content) if !loose_ref_is_valid(&content)))

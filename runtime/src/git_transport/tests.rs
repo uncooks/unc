@@ -2540,6 +2540,11 @@ fn empty_loose_ref(bare: &Path, name: &str) {
     std::fs::write(path, b"").unwrap();
 }
 
+fn heal_named(bare: &Path, names: &[&str]) -> ref_heal::HealReport {
+    let bare = crate::safe_remove::PinnedRoot::admit(bare, false).unwrap();
+    ref_heal::heal_named_refs(&bare, names)
+}
+
 fn ref_id(bare: &Path, name: &str) -> String {
     git2::Repository::open_bare(bare)
         .unwrap()
@@ -2614,19 +2619,30 @@ fn the_healer_restores_local_refs_only_from_a_named_source() {
             "main",
         ],
     );
-    for name in [
+    let named = [
         "refs/heads/from-reflog",
         "refs/heads/from-packed",
         "refs/heads/from-origin",
         "refs/heads/lost",
         "refs/heads/held",
         "refs/unc/fork-captures/lost",
-    ] {
+    ];
+    git(
+        &bare,
+        &[
+            "-c",
+            "core.logAllRefUpdates=true",
+            "branch",
+            "unnamed",
+            "main",
+        ],
+    );
+    for name in named.into_iter().chain(["refs/heads/unnamed"]) {
         empty_loose_ref(&bare, name);
     }
     std::fs::write(bare.join("refs/heads/held.lock"), b"").unwrap();
 
-    let report = ref_heal::heal_corrupt_refs(&bare, None);
+    let report = heal_named(&bare, &named);
 
     let mut healed: Vec<_> = report
         .healed
@@ -2678,6 +2694,7 @@ fn the_healer_restores_local_refs_only_from_a_named_source() {
         "refs/unc/fork-captures/lost",
         "refs/heads/held",
         "refs/heads/held.lock",
+        "refs/heads/unnamed",
     ] {
         assert_eq!(
             std::fs::read(bare.join(name)).unwrap(),
@@ -2705,11 +2722,33 @@ fn a_local_branch_heals_from_a_remote_tracking_ref_healed_in_the_same_pass() {
     empty_loose_ref(&bare, "refs/heads/topic");
     empty_loose_ref(&bare, "refs/remotes/origin/topic");
 
-    let report = ref_heal::heal_corrupt_refs(&bare, None);
+    let report = heal_named(&bare, &["refs/heads/topic", "refs/remotes/origin/topic"]);
 
     assert_eq!(report.healed.len(), 2, "{report:?}");
     assert_eq!(ref_id(&bare, "refs/remotes/origin/topic"), topic);
     assert_eq!(ref_id(&bare, "refs/heads/topic"), topic);
+}
+
+#[test]
+fn a_named_ref_behind_a_symlinked_folder_is_left_alone() {
+    let forge = TestForge::start(ForgeOptions::default());
+    seed_repo(&forge, "repo");
+    let (dir, bare) = runtime_clone(&forge, "repo");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("topic"), b"").unwrap();
+    std::fs::create_dir_all(bare.join("refs/remotes/origin")).unwrap();
+    std::os::unix::fs::symlink(&outside, bare.join("refs/remotes/origin/task")).unwrap();
+
+    // Reached, a corrupt remote-tracking ref is always removed.
+    let report = heal_named(&bare, &["refs/remotes/origin/task/topic"]);
+
+    assert!(report.healed.is_empty(), "{report:?}");
+    let left: Vec<_> = std::fs::read_dir(&outside)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["topic"]);
 }
 
 #[test]
@@ -2733,7 +2772,10 @@ fn corrupt_tags_are_kept_until_a_fetch_proves_the_remote_restores_them() {
     }
 
     // The spawn-path heal has no proof any remote restores them.
-    let report = ref_heal::heal_corrupt_refs(&bare, None);
+    let report = heal_named(
+        &bare,
+        &expected.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+    );
     assert!(report.healed.is_empty(), "{report:?}");
     for (name, _) in &expected {
         assert_eq!(std::fs::read(bare.join(name)).unwrap(), b"", "{name}");

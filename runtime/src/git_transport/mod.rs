@@ -1215,7 +1215,7 @@ fn fetch_attempt(
         }
         check_bounds(deadline, control)?;
         named.push(reference.to_owned());
-        let report = ref_heal::heal_corrupt_refs(repo.path(), Some(reference));
+        let report = ref_heal::heal_corrupt_refs(repo.path(), reference);
         if report.healed.is_empty() {
             return Err(error);
         }
