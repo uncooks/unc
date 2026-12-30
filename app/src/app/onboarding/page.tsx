@@ -11,6 +11,7 @@ import {
 } from "@/lib/server-reachability";
 import { replaceEqualDeep, useQueryClient } from "@tanstack/react-query";
 import { getQueryKey } from "@trpc/react-query";
+import { actionSurfaceIsVisible } from "@/lib/action-surface";
 import { settleObservedReads } from "@/lib/authoritative-read";
 import { errorText } from "@/lib/error-text";
 import { Check, FolderGit2, GitBranch, Plug, Server, UserPlus } from "lucide-react";
@@ -525,18 +526,22 @@ function OnboardingContent() {
             latest.runtimeId !== progress.runtimeId ||
             (latest.step === "project" &&
               latest.revision > (progressRef.current?.revision ?? progress.revision)));
+      const host =
+        action === "replace"
+          ? replaceDialogRef.current
+          : action === "project-connect-runtime"
+            ? connectRuntimeButtonRef.current
+            : stepBodyRef.current;
       if (
         origin !== owner ||
         ownerGone ||
-        !stepBodyRef.current?.isConnected ||
+        !actionSurfaceIsVisible(host) ||
         loading ||
         (action === "replace" &&
           (!replaceAvailable ||
             !replaceOpen ||
-            !replaceDialogRef.current?.isConnected ||
             !!utils.runtime.list.getData()?.find((row) => row.id === progress.runtimeId)
-              ?.connectedAt)) ||
-        (action === "project-connect-runtime" && !connectRuntimeButtonRef.current?.isConnected)
+              ?.connectedAt))
       ) {
         toast.error(message);
         return;

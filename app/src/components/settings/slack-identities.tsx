@@ -2,6 +2,7 @@
 import { PendingIcon } from "@/components/ui/pending-icon";
 import { Search, LogIn, Trash2, Unlink2 } from "lucide-react";
 
+import { actionSurfaceIsVisible } from "@/lib/action-surface";
 import { errorDetail } from "@/lib/error-text";
 import { inputErrors } from "@/lib/trpc-input-errors";
 import { useRef, useState } from "react";
@@ -221,7 +222,7 @@ function SlackIdentityMappingForm({
       if (stale && fieldRefusal) return;
       const message = `Could not look up that Slack member: ${detail}`;
       const form = formRef.current;
-      if (stale || !form?.isConnected || form.closest("[hidden], [inert]")) toast.error(message);
+      if (stale || !actionSurfaceIsVisible(form)) toast.error(message);
       else setLookupError(message);
     } finally {
       if (lookupGeneration.current === generation) setLookupPending(false);

@@ -10,6 +10,7 @@ import { getQueryKey } from "@trpc/react-query";
 import { TRPCClientError } from "@trpc/client";
 import { useSettingSource } from "@/hooks/use-setting-source";
 import { useAsyncWrite } from "@/hooks/use-async-control";
+import { actionSurfaceIsVisible } from "@/lib/action-surface";
 import { AsyncWriteQueue } from "@/lib/async-write-queue";
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -707,7 +708,7 @@ function WorkflowForm({
   const formRef = useRef<HTMLFormElement>(null);
   const failSave = (message: string) => {
     const form = formRef.current;
-    if (form?.isConnected && !form.closest("[hidden], [inert]")) setWfError(message);
+    if (actionSurfaceIsVisible(form)) setWfError(message);
     else toast.error(message);
   };
 
