@@ -53,6 +53,7 @@ use crate::adapter::{adapter_by_name, Adapter, AdapterCatalog, SpawnMode};
 pub(crate) use crate::agent_files::is_safe_filename;
 use crate::agent_files::{upload_destination, validate_file_batch};
 use crate::engine::agent_supervisor::{run_supervisor, SupervisorHandle, SupervisorMsg};
+use crate::git_transport::ref_heal::heal_named_refs;
 use crate::mcp_proxy::{McpProxy, McpProxyClaim, McpProxyRegistry};
 use crate::pty::PtySession;
 use crate::repo::{self, RepoLockMap};
@@ -303,6 +304,27 @@ fn validate_remote_branch_usage(git: Option<&GitConfig>, fork: Option<&ForkSourc
         )));
     }
     Ok(())
+}
+
+/// The refs a start on an existing clone may read.
+fn start_refs(worktree: &WorktreeKind) -> Vec<String> {
+    let (parent, branch) = match worktree {
+        WorktreeKind::Detached { parent_branch } => (parent_branch, None),
+        WorktreeKind::Branch {
+            parent_branch,
+            branch,
+            ..
+        } => (parent_branch, Some(branch)),
+    };
+    std::iter::once(parent)
+        .chain(branch)
+        .flat_map(|name| {
+            [
+                format!("refs/remotes/origin/{name}"),
+                format!("refs/heads/{name}"),
+            ]
+        })
+        .collect()
 }
 
 fn verify_expected_parent_sha(
@@ -1911,6 +1933,9 @@ pub struct RuntimeEngine {
     status_probe_gate: Arc<std::sync::Mutex<Option<StatusProbeGate>>>,
     #[cfg(test)]
     spawn_git_gate: Arc<std::sync::Mutex<Option<Arc<crate::blocking::DelayGate>>>>,
+    /// Holds a start before it repairs refs.
+    #[cfg(test)]
+    spawn_repair_gate: Arc<std::sync::Mutex<Option<Arc<crate::blocking::DelayGate>>>>,
     #[cfg(test)]
     prune_seams: Arc<std::sync::Mutex<Option<branch_prune::PruneSeams>>>,
     #[cfg(test)]
@@ -3351,6 +3376,8 @@ impl RuntimeEngine {
             status_probe_gate: Default::default(),
             #[cfg(test)]
             spawn_git_gate: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            spawn_repair_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             prune_seams: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -11706,6 +11733,11 @@ async fn perform_spawn_inner(
                 let review = review.clone();
                 let roots = engine.cleanup_roots.clone();
                 let guard = (repo_guard.clone(), spawn_registration.clone());
+                // A repair writes refs, so the start is not finished before it.
+                let operation = filesystem_operation(&filesystem_ops, &filesystem_notify);
+                let aborted = [cancel.clone(), job_abort.clone()];
+                #[cfg(test)]
+                let repair_gate = engine.spawn_repair_gate.lock().unwrap().clone();
                 let handoff = spawn.legacy_park.take();
                 let requested = session_id
                     .as_ref()
@@ -11719,10 +11751,27 @@ async fn perform_spawn_inner(
                     });
                 git_blocking_phase(move || {
                     let _guard = guard;
+                    let _operation = operation;
+                    let moved =
+                        || RuntimeError::Other("Git store path changed since reservation".into());
                     if stores.provisional(&selection.binding)? != selection.layout {
-                        return Err(RuntimeError::Other(
-                            "Git store path changed since reservation".into(),
-                        ));
+                        return Err(moved());
+                    }
+                    let resolved = stores.lookup(&selection.binding)?;
+                    #[cfg(test)]
+                    if let Some(gate) = repair_gate {
+                        gate.wait();
+                    }
+                    if let Some(store) = &resolved {
+                        // The held lock is that of the reserved store only.
+                        if store.layout() != &selection.layout {
+                            return Err(moved());
+                        }
+                        // A corrupt branch makes its checkout look unusable, and
+                        // a resume may not fetch at all.
+                        if !aborted.iter().any(|flag| flag.load(Ordering::SeqCst)) {
+                            heal_named_refs(store.bare(), &start_refs(&worktree_kind));
+                        }
                     }
                     let mut tip = None;
                     if let Some(record) = &legacy {
@@ -11756,7 +11805,6 @@ async fn perform_spawn_inner(
                             }
                         }
                     }
-                    let resolved = stores.lookup(&selection.binding)?;
                     let prior = if stores.root().directory_identity(&relative)?.is_some() {
                         Some(stores.root().child(&relative, false)?)
                     } else {
@@ -11949,6 +11997,7 @@ async fn perform_spawn_inner(
                     }
                     _ => false,
                 };
+                let mut healthy = healthy;
                 if !healthy || missing_review {
                     SpawnPhase::Fetch.set(&git_phase);
                     transport.fetch_observed(
@@ -11956,6 +12005,25 @@ async fn perform_spawn_inner(
                         crate::git_transport::SPAWN_NETWORK_RETRY,
                         &preparation,
                     )?;
+                    // The fetch may have brought the only source of a corrupt
+                    // branch. Exact starts compare local refs with what they
+                    // were before it.
+                    let exact = remote_mode
+                        || matches!(
+                            &gc.worktree,
+                            WorktreeKind::Branch {
+                                start_point_sha: Some(_),
+                                ..
+                            }
+                        );
+                    if !exact && !cancelled() {
+                        let report = heal_named_refs(resolved.bare(), &start_refs(&gc.worktree));
+                        // A restored branch can make the prior checkout usable;
+                        // replacing it would delete its uncommitted files.
+                        if !report.healed.is_empty() && prior_workspace.is_some() {
+                            healthy = healthy || healthy_to_reuse(&wt_path, &gc.worktree);
+                        }
+                    }
                 }
                 if cancelled() {
                     return Ok(None);
@@ -25026,6 +25094,75 @@ mod cleanup_root_tests {
             .open_workspace(&resolved, &launched_path)
             .unwrap();
         assert_eq!(gate.entered(), 1);
+        engine.stop_all_agents().await;
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_start_is_unfinished_until_its_ref_check_exits_and_repairs_nothing() {
+        let _executors = crate::blocking::isolate_test_executors(4, 4);
+        let (origin, _) = init_expected_parent_repo();
+        let repos = tempfile::tempdir().unwrap();
+        let engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
+        let mut signals = engine.subscribe_signals();
+        let binding = repo::RepoBinding::local(origin.path()).unwrap();
+        let stores = engine.repo_store().unwrap();
+        let layout = stores.provisional(&binding).unwrap();
+        let transport = repo::RepoTransport::from_binding(&binding, "", None, None, None).unwrap();
+        stores
+            .initialize(&layout, &binding, |staged| {
+                transport.clone_into(staged, crate::git_transport::SPAWN_NETWORK_RETRY, None)
+            })
+            .unwrap();
+        // The cached origin copy could restore this local parent.
+        transport.fetch(&layout.bare_path(), None, None).unwrap();
+        let parent = layout.bare_path().join("refs/heads/goal/source");
+        std::fs::create_dir_all(parent.parent().unwrap()).unwrap();
+        std::fs::write(&parent, b"").unwrap();
+
+        let gate = Arc::new(crate::blocking::DelayGate::default());
+        let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
+        *engine.spawn_repair_gate.lock().unwrap() = Some(gate.clone());
+        let agent = AgentId::new("timed-out-ref-check");
+        let incarnation = uuid::Uuid::new_v4();
+        let mut command = mock_spawn_command(&agent, 0, incarnation);
+        let Command::SpawnAgent { git, .. } = &mut command else {
+            unreachable!()
+        };
+        let mut config = git_for_expected_parent(true, None);
+        config.repo_url = binding.endpoint().into();
+        config.verified_owner = spawn_test_owner("local");
+        *git = Some(config);
+        engine.handle_command(command).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), gate.wait_for_entries(1))
+            .await
+            .unwrap();
+
+        tokio::time::pause();
+        tokio::time::advance(SPAWN_TIMEOUT + Duration::from_secs(1)).await;
+        while !matches!(
+            signals.recv().await.unwrap(),
+            Signal::SpawnFailed { agent_id, .. } if agent_id == agent
+        ) {}
+        tokio::time::resume();
+        let operations = engine
+            .spawning
+            .read()
+            .await
+            .get(&agent)
+            .expect("the start is unfinished while its ref check runs")
+            .filesystem_ops
+            .clone();
+        assert_eq!(operations.load(Ordering::SeqCst), 1);
+
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while engine.spawning.read().await.contains_key(&agent) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&parent).unwrap(), b"");
         engine.stop_all_agents().await;
     }
 
