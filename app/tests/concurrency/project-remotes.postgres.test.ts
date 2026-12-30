@@ -131,7 +131,7 @@ import {
 } from "@/server/runtime/protocol";
 import { proveBotWriteAccess, seedGitlabBot } from "../helpers/fake-gitlab-bot";
 import { setTestDb } from "@/server/db/client";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, sql, type SQL } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import {
@@ -212,6 +212,7 @@ import type { RawData } from "ws";
 import { socketCheckpoint, startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 
 import * as remoteCredentials from "@/server/git/remote-credentials";
+import { refreshAsMember } from "../helpers/remote-branch-rules";
 import {
   settleSelectedMissingBranchPolicy,
   SIGNING_SETTLEMENT_ATTEMPTS,
@@ -6350,6 +6351,166 @@ describePostgres("project remote storage", () => {
       },
     };
   }
+
+  /**
+   * A Settings refresh of B's default `main` and its other base `topic`, both
+   * saved as signed, with every rule read held by the test.
+   */
+  async function refreshFixture() {
+    const pair = await pinnedPairFixture();
+    const { b } = pair;
+    const row = (branch: string) => ({
+      projectId: owner.projectId,
+      remoteId: b.id,
+      repoUrl: b.repoUrl,
+      gitProvider: b.gitProvider,
+      branch,
+      requiresSignedCommits: true,
+      checkedAt: new Date("2025-01-01T00:00:00.000Z"),
+    });
+    await first.db.insert(projectBranchRules).values([row("main"), row(pair.branch)]);
+    const rules = heldRuleProvider();
+    const provider = vi
+      .spyOn(remoteCredentials, "createSettingsRuleProvider")
+      .mockReturnValue(rules.provider);
+    const refresher = await env.session("refresh");
+    return {
+      ...pair,
+      rules,
+      provider,
+      refresher,
+      refresh() {
+        const result = refreshAsMember(refresher.db, { ...owner, remoteId: b.id });
+        void result.catch(() => undefined);
+        return result;
+      },
+      async saved() {
+        const rows = await first.db
+          .select()
+          .from(projectBranchRules)
+          .where(eq(projectBranchRules.remoteId, b.id));
+        return Object.fromEntries(rows.map((r) => [r.branch, r.requiresSignedCommits]));
+      },
+    };
+  }
+
+  const refreshLosses = {
+    member: () => first.db.delete(members).where(eq(members.userId, "member")),
+    conflict: (remoteId: string) =>
+      first.db
+        .update(projectGitRemotes)
+        .set({ repositoryConflictRevision: crypto.randomUUID() })
+        .where(eq(projectGitRemotes.id, remoteId)),
+    setup: (remoteId: string) =>
+      first.db
+        .update(projectGitRemotes)
+        .set({ updatedAt: sql`clock_timestamp()` })
+        .where(eq(projectGitRemotes.id, remoteId)),
+    project: () =>
+      first.db
+        .update(projects)
+        .set({ canvasDeletionStartedAt: new Date() })
+        .where(eq(projects.id, owner.projectId)),
+    account: () =>
+      first.db
+        .update(accounts)
+        .set({ deletionStartedAt: new Date() })
+        .where(eq(accounts.id, owner.accountId)),
+  };
+
+  it.each(["member", "conflict", "project", "account"] as const)(
+    "a rule refresh keeps the cleared default and drops a read held across %s loss",
+    async (loss) => {
+      const f = await refreshFixture();
+      try {
+        const result = f.refresh();
+        (await f.rules.next(result)).answer(false);
+        const held = await f.rules.next(result);
+        await refreshLosses[loss](f.b.id);
+        held.answer(false);
+        await expect(result).resolves.toEqual({
+          unread: [],
+          stopped: loss === "member" ? "member" : "changed",
+        });
+        expect(f.rules.sent()).toBe(2);
+        expect(await f.saved()).toEqual({ main: false, topic: true });
+      } finally {
+        vi.restoreAllMocks();
+      }
+    },
+  );
+
+  it("a rule refresh reads no further branch once the setup changed between two", async () => {
+    const f = await refreshFixture();
+    try {
+      // Each branch starts by reading the clock, outside any transaction.
+      const execute = f.refresher.db.execute.bind(f.refresher.db);
+      vi.spyOn(f.refresher.db, "execute").mockImplementation(((query: SQL) =>
+        f.provider.mock.calls.length === 1
+          ? refreshLosses.setup(f.b.id).then(() => execute(query))
+          : execute(query)) as never);
+      const result = f.refresh();
+      (await f.rules.next(result)).answer(false);
+      await expect(result).resolves.toEqual({ unread: [], stopped: "changed" });
+      expect(f.rules.sent()).toBe(1);
+      expect(await f.saved()).toEqual({ main: false, topic: true });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("a rule refresh leaves a branch with a held rule row unread and settles the next", async () => {
+    const f = await refreshFixture();
+    const holder = await env.session("rule holder");
+    try {
+      await holder.query("begin");
+      await holder.query(
+        "select 1 from project_branch_rules where remote_id=$1 and branch='main' for update",
+        [f.b.id],
+      );
+      const result = f.refresh();
+      const read = await f.rules.next(result);
+      expect(read.branch).toBe("topic");
+      read.answer(false);
+      await expect(result).resolves.toEqual({ unread: ["main"], stopped: null });
+      expect(await f.saved()).toEqual({ main: true, topic: false });
+    } finally {
+      await holder.query("rollback");
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("a rule refresh lists a branch superseded by newer reads and continues", async () => {
+    const f = await refreshFixture();
+    try {
+      await first.db
+        .update(projectBranchRules)
+        .set({ requiresSignedCommits: false })
+        .where(eq(projectBranchRules.remoteId, f.b.id));
+      const result = f.refresh();
+      // Its own required rule is superseded before it could be stored.
+      const main = await f.rules.next(result);
+      await first.db
+        .update(projectBranchRules)
+        .set({ checkedAt: sql`clock_timestamp()` })
+        .where(and(eq(projectBranchRules.remoteId, f.b.id), eq(projectBranchRules.branch, "main")));
+      main.answer(true);
+      // Newer creation checks supersede every attempt on the next one.
+      for (let attempt = 0; attempt < SIGNING_SETTLEMENT_ATTEMPTS; attempt++) {
+        const own = await f.rules.next(result);
+        expect(own.branch).toBe("topic");
+        const other = heldRuleProvider();
+        const newer = f.create(other);
+        (await other.next(newer)).answer(false);
+        await expect(newer).resolves.toBeUndefined();
+        own.answer(false);
+      }
+      await expect(result).resolves.toEqual({ unread: ["main", "topic"], stopped: null });
+      expect(await f.saved()).toEqual({ main: false, topic: false });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
 
   /** The creation guard read nothing definitive. */
   const undecided = { errorClass: "transient" };

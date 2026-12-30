@@ -5,6 +5,7 @@ import {
 } from "@/server/integrations/forge/automation-input";
 import { hasStagedMutation } from "@/server/engine/deletion-work";
 import { canRecover, lockRemoteActor, type SetupActor } from "@/server/git/setup-actor";
+import { admitSettingsRefresh, refreshSettingsBranchRules } from "@/server/git/remote-branch-rules";
 import { saveRemoteDefaultBranch } from "@/server/git/remote-default-branch";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
@@ -607,6 +608,22 @@ export function createProjectRemotesRouter(pending: PendingOwner) {
         if (await saveRemoteDefaultBranch(ctx.db, ctx.session.user.id, input))
           await publishProjectChanged(ctx.db, input.projectId);
         return { blockers: [] };
+      }),
+    /**
+     * Only admission refuses. Branches are saved one by one, so a refresh that
+     * ends early answers with what stopped it instead of an error.
+     */
+    refreshBranchRules: protectedProcedure
+      .input(owner.extend({ remoteId: id }))
+      .mutation(async ({ ctx, input }) => {
+        const admitted = await admitSettingsRefresh(ctx.db, input, ctx.session.user.id).catch(
+          setupError,
+        );
+        try {
+          return await refreshSettingsBranchRules(ctx.db, admitted);
+        } finally {
+          await publishProjectChanged(ctx.db, input.projectId);
+        }
       }),
     removalPreflight: protectedProcedure
       .input(target)

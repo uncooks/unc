@@ -4198,6 +4198,7 @@ async fn signed_commit_branch_rules_combine_sources_and_keep_denials_unknown() {
             Value::Null,
         ),
         (200, Value::Null, json!(false)),
+        (401, json!({}), Value::Null),
         (403, json!({}), Value::Null),
         (404, json!({}), Value::Null),
     ] {

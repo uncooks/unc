@@ -11,6 +11,7 @@ import superjson from "superjson";
 import { z } from "zod";
 import { isJsonObject, type JsonObject, type JsonValue } from "@/lib/json-value";
 import type { SealedSecretInput } from "@/lib/sealed-secret";
+import { SIGNED_COMMITS_REQUIRED } from "@/lib/connection-label";
 import { type UserSignal } from "@/lib/user-event-wire";
 import { parseUserSignalJson } from "../../tests/helpers/user-signals";
 import { INTERNAL_SERVER_ERROR_MESSAGE } from "@/server/engine/messages/sentinels";
@@ -204,6 +205,7 @@ function remoteProcedure(name: string): RemoteProcedure | null {
     "get",
     "setDefault",
     "updateBranch",
+    "refreshBranchRules",
     "removalPreflight",
     "remove",
     "coverage",
@@ -1137,6 +1139,19 @@ export class RemoteFixtures {
       target.defaultBranch = branch;
       project.serial += 1;
       return Promise.resolve({ blockers: [], retirement: null });
+    },
+    // Every signing rule was lifted at the forge: the reread clears what it blocked.
+    refreshBranchRules: ({ accountId, projectId, remoteId }) => {
+      this.assertAccount(accountId);
+      const { connection } = this.attachedTarget(this.requireProject(projectId), remoteId);
+      if (connection?.kind) {
+        connection.problems = connection.problems.filter(
+          ({ code }) => code !== SIGNED_COMMITS_REQUIRED,
+        );
+        connection.ready = connection.problems.length === 0;
+        connection.branchRules = false;
+      }
+      return Promise.resolve({ unread: [], stopped: null });
     },
     removalPreflight: ({ accountId, projectId, version, remoteId }) => {
       this.assertAccount(accountId);

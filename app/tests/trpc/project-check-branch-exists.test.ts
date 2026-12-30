@@ -1,3 +1,6 @@
+import * as userSignals from "@/server/engine/user-signals";
+import { GITHUB_APP_ADMINISTRATION_READ_MESSAGE } from "@/lib/connection-label";
+import { stubFakeGithubAppEnv } from "../helpers/fake-github-app";
 import * as providerModule from "@/server/git/provider";
 import * as credentials from "@/server/git/remote-credentials";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
@@ -25,7 +28,8 @@ import {
   type MockInstance,
 } from "vitest";
 import { readFileSync } from "node:fs";
-import { and, eq } from "drizzle-orm";
+import { TRPCError } from "@trpc/server";
+import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { getAuth } from "@/server/auth/auth";
 import { createTRPCContext } from "@/server/trpc/context";
@@ -39,8 +43,11 @@ import { readTaskRepositoryIdentity } from "@/server/git/task-repository";
 import {
   accountIntegrationProjects,
   accountIntegrations,
+  accounts,
+  members,
   projects,
   projectBranchRules,
+  projectGitRemotes,
   tasks,
 } from "@/server/db/schema";
 import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
@@ -590,7 +597,19 @@ async function policyFixture(db: TestDb, authority: Authority, opts: { gitlab?: 
       .where(and(eq(projectBranchRules.remoteId, b.id), eq(projectBranchRules.branch, "feat/x-y")));
     return row?.required ?? null;
   };
-  return { accountId, projectId, b, forgeRepoId, caller, runtime, serve, settle, stored, connect };
+  return {
+    accountId,
+    projectId,
+    userId,
+    b,
+    forgeRepoId,
+    caller,
+    runtime,
+    serve,
+    settle,
+    stored,
+    connect,
+  };
 }
 
 /** A token granting exactly what the mint asked for. */
@@ -889,5 +908,274 @@ describe("branch policy through the real provider", () => {
     await expect(
       f.caller.project.checkBranchExists({ projectId: f.projectId, branch: "feat/x-y" }),
     ).rejects.toThrow(/requires signed commits/);
+  });
+
+  describe("refreshing saved branch rules from Settings", () => {
+    const SETTINGS = [...CAPABLE, "settings-branch-proof-v1"];
+    const UNKNOWN = { ok: true, value: { requiresSignedCommits: null } } as const;
+    const REFUSED = {
+      ok: false,
+      error: { class: "unauthorized", message: "Bad credentials" },
+    } as const;
+    let published: MockInstance<typeof userSignals.publishProjectChanged>;
+    beforeEach(() => {
+      stubFakeGithubAppEnv(vi.stubEnv);
+      published = vi.spyOn(userSignals, "publishProjectChanged");
+    });
+    afterEach(() => {
+      published.mockRestore();
+      vi.unstubAllEnvs();
+    });
+
+    /** Two saved signing rules on B, whose default is `develop`, and one on A. */
+    async function settingsFixture(authority: Authority, opts: { gitlab?: true } = {}) {
+      const f = await policyFixture(db, authority, opts);
+      await f.connect(SETTINGS);
+      f.serve("no_rules");
+      const remotes = await db
+        .select()
+        .from(projectGitRemotes)
+        .where(eq(projectGitRemotes.projectId, f.projectId));
+      const a = must(
+        remotes.find((remote) => remote.id !== f.b.id),
+        "remote A",
+      );
+      const rule = (remote: typeof a, branch: string) => ({
+        projectId: f.projectId,
+        remoteId: remote.id,
+        repoUrl: remote.repoUrl,
+        gitProvider: remote.gitProvider,
+        branch,
+        requiresSignedCommits: true,
+        checkedAt: new Date("2026-01-01T00:00:00Z"),
+      });
+      await db
+        .insert(projectBranchRules)
+        .values([rule(f.b, "develop"), rule(f.b, "feat/x-y"), rule(a, "main")]);
+      const owner = { accountId: f.accountId, projectId: f.projectId };
+      return {
+        ...f,
+        owner,
+        a,
+        refresh: () => f.caller.projectRemotes.refreshBranchRules({ ...owner, remoteId: f.b.id }),
+        connection: async () => {
+          const view = await f.caller.projectRemotes.get(owner);
+          return must(view.remotes.find((remote) => remote.id === f.b.id)?.connection, "B");
+        },
+        /** B's saved rules by branch. */
+        rules: async () =>
+          Object.fromEntries(
+            (
+              await db
+                .select()
+                .from(projectBranchRules)
+                .where(eq(projectBranchRules.remoteId, f.b.id))
+            ).map((row) => [row.branch, row.requiresSignedCommits]),
+          ),
+        reads: () => sentShape(f.runtime).map((op) => [op.branch, op.flagged]),
+        removeMember: () => db.delete(members).where(eq(members.organizationId, f.accountId)),
+      };
+    }
+    type SettingsFixture = Awaited<ReturnType<typeof settingsFixture>>;
+    /** Answer `develop` as unprotected, and `feat/x-y` with `answer`. */
+    function serveSecond(f: SettingsFixture, answer: () => Answer) {
+      f.runtime.ordinary = (op) =>
+        op.type === "branch_rules" && op.branch === "feat/x-y"
+          ? answer()
+          : { ok: true, value: { requiresSignedCommits: false } };
+    }
+    const KEPT = { develop: true, "feat/x-y": true };
+    const DEFAULT_CLEARED = { develop: false, "feat/x-y": true };
+
+    it.each(["installation", "account"] as const)(
+      "clears lifted rules of the default and other saved branches of one remote, with %s access",
+      async (authority) => {
+        const f = await settingsFixture(authority);
+        expect(await f.connection()).toMatchObject({
+          ready: false,
+          problems: [{ code: "signed_commits_required" }],
+        });
+        await expect(f.refresh()).resolves.toEqual({ unread: [], stopped: null });
+        expect(f.reads()).toEqual([
+          ["develop", null],
+          ["develop", authority],
+          ["feat/x-y", null],
+          ["feat/x-y", authority],
+        ]);
+        expect(f.runtime.sent.every((op) => "expectedRepositoryId" in op)).toBe(true);
+        expect(await f.rules()).toEqual({ develop: false, "feat/x-y": false });
+        expect(await f.connection()).toMatchObject({ ready: true, problems: [] });
+        const [other] = await db
+          .select()
+          .from(projectBranchRules)
+          .where(eq(projectBranchRules.remoteId, f.a.id));
+        expect(other?.requiresSignedCommits).toBe(true);
+        expect(published).toHaveBeenCalledWith(db, f.projectId);
+      },
+    );
+
+    it("keeps undecided rules, names their branches and updates the App permission warning", async () => {
+      const f = await settingsFixture("installation");
+      const installation = vi.spyOn(getForgeTokenMinter(), "getInstallation").mockResolvedValue({
+        id: installationIds,
+        targetLogin: "org",
+        targetType: "Organization",
+        repositorySelection: "selected",
+        suspendedAt: null,
+        permissions: { contents: "write", metadata: "read" },
+      });
+      try {
+        mint.mockRejectedValue(new GithubAppApiError("installation token", 422));
+        await expect(f.refresh()).resolves.toEqual({
+          unread: ["develop", "feat/x-y"],
+          stopped: null,
+        });
+      } finally {
+        installation.mockRestore();
+      }
+      expect(f.runtime.sent).toEqual([]);
+      expect(await f.rules()).toEqual(KEPT);
+      expect(await f.connection()).toMatchObject({
+        ready: false,
+        warnings: [{ message: GITHUB_APP_ADMINISTRATION_READ_MESSAGE }],
+      });
+    });
+
+    it.each(["member", "conflict"] as const)(
+      "saves nothing from a held read and sends no other once the %s changes",
+      async (change) => {
+        const f = await settingsFixture("installation");
+        f.runtime.ordinary = async () => {
+          if (change === "member") await f.removeMember();
+          else
+            await db
+              .update(projectGitRemotes)
+              .set({ repositoryConflictRevision: crypto.randomUUID() })
+              .where(eq(projectGitRemotes.id, f.b.id));
+          return UNKNOWN;
+        };
+        await expect(f.refresh()).resolves.toEqual({
+          unread: [],
+          stopped: change === "member" ? "member" : "changed",
+        });
+        expect(f.reads()).toEqual([["develop", null]]);
+        expect(await f.rules()).toEqual(KEPT);
+      },
+    );
+
+    it("saves a confirmed rule before stopping on the credential rejected beside it", async () => {
+      const f = await settingsFixture("account");
+      await db
+        .update(projectBranchRules)
+        .set({ requiresSignedCommits: false })
+        .where(eq(projectBranchRules.remoteId, f.b.id));
+      f.runtime.ordinary = () => ({
+        ok: true,
+        value: { requiresSignedCommits: true, credentialRejected: true },
+      });
+      await expect(f.refresh()).resolves.toEqual({ unread: [], stopped: "access" });
+      expect(f.reads()).toEqual([["develop", null]]);
+      expect(await f.rules()).toEqual({ develop: true, "feat/x-y": false });
+    });
+
+    it("keeps the default cleared when a later read is refused", async () => {
+      const f = await settingsFixture("account");
+      serveSecond(f, () => REFUSED);
+      await expect(f.refresh()).resolves.toEqual({ unread: [], stopped: "access" });
+      expect(await f.rules()).toEqual(DEFAULT_CLEARED);
+      expect(published).toHaveBeenCalledWith(db, f.projectId);
+    });
+
+    it.each(["project", "account"] as const)(
+      "keeps the default cleared when %s deletion starts during a later read",
+      async (deleted) => {
+        const f = await settingsFixture("account");
+        serveSecond(f, async () => {
+          if (deleted === "project")
+            await db
+              .update(projects)
+              .set({ canvasDeletionStartedAt: new Date() })
+              .where(eq(projects.id, f.projectId));
+          else
+            await db
+              .update(accounts)
+              .set({ deletionStartedAt: new Date() })
+              .where(eq(accounts.id, f.accountId));
+          return { ok: true, value: { requiresSignedCommits: false } };
+        });
+        await expect(f.refresh()).resolves.toEqual({ unread: [], stopped: "changed" });
+        expect(await f.rules()).toEqual(DEFAULT_CLEARED);
+      },
+    );
+
+    it("lists a required rule superseded before it was stored, and reads the next branch", async () => {
+      const f = await settingsFixture("account");
+      await db
+        .update(projectBranchRules)
+        .set({ requiresSignedCommits: false })
+        .where(eq(projectBranchRules.remoteId, f.b.id));
+      f.runtime.ordinary = async (op) => {
+        if (op.type === "branch_rules" && op.branch === "develop")
+          await db
+            .update(projectBranchRules)
+            .set({ checkedAt: sql`clock_timestamp()` })
+            .where(
+              and(
+                eq(projectBranchRules.remoteId, f.b.id),
+                eq(projectBranchRules.branch, "develop"),
+              ),
+            );
+        return { ok: true, value: { requiresSignedCommits: true } };
+      };
+      await expect(f.refresh()).resolves.toEqual({ unread: ["develop"], stopped: null });
+      expect(await f.rules()).toEqual({ develop: false, "feat/x-y": true });
+    });
+
+    it("refuses outsiders, another project's remote and a conflicted remote before any read", async () => {
+      const f = await settingsFixture("account");
+      const other = await settingsFixture("account");
+      const input = { ...f.owner, remoteId: f.b.id };
+      await expect(other.caller.projectRemotes.refreshBranchRules(input)).rejects.toMatchObject({
+        code: "FORBIDDEN",
+      });
+      await expect(
+        f.caller.projectRemotes.refreshBranchRules({ ...input, remoteId: other.b.id }),
+      ).rejects.toBeInstanceOf(TRPCError);
+      await expect(
+        f.caller.projectRemotes.refreshBranchRules({ ...input, projectId: other.projectId }),
+      ).rejects.toMatchObject({ code: "NOT_FOUND" });
+      await db
+        .update(projectGitRemotes)
+        .set({ repositoryConflictRevision: crypto.randomUUID() })
+        .where(eq(projectGitRemotes.id, f.b.id));
+      await expect(f.refresh()).rejects.toMatchObject({ code: "CONFLICT" });
+      expect([...f.runtime.sent, ...other.runtime.sent]).toEqual([]);
+      expect(published).not.toHaveBeenCalled();
+      expect(await f.rules()).toEqual(KEPT);
+    });
+
+    it("sends no read to a GitHub runtime that cannot report a rejected credential", async () => {
+      const f = await settingsFixture("account");
+      await f.connect(SETTINGS.filter((name) => name !== "branch-rule-credentials-v1"));
+      await expect(f.refresh()).resolves.toEqual({
+        unread: ["develop", "feat/x-y"],
+        stopped: null,
+      });
+      expect(f.runtime.sent).toEqual([]);
+      expect(await f.rules()).toEqual(KEPT);
+    });
+
+    it("keeps an unknown GitLab rule, then stops when the next identity check is refused", async () => {
+      const f = await settingsFixture("account", { gitlab: true });
+      await f.connect([...OLD, "settings-branch-proof-v1"]);
+      f.runtime.ordinary = (op) =>
+        op.type === "branch_rules" && op.branch === "develop" ? UNKNOWN : REFUSED;
+      await expect(f.refresh()).resolves.toEqual({ unread: ["develop"], stopped: "access" });
+      expect(f.reads()).toEqual([
+        ["develop", null],
+        ["feat/x-y", null],
+      ]);
+      expect(await f.rules()).toEqual(KEPT);
+    });
   });
 });

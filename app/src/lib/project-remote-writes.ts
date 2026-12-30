@@ -302,6 +302,21 @@ export function addRemote(
   return settle(utils, input, () => utils.client.projectRemotes.add.mutate(input), true, ownsRead);
 }
 
+/** `answer` is set once the refresh ran, even when it stopped before its last branch. */
+export async function refreshRemoteBranchRules(
+  utils: TrpcUtils,
+  input: Inputs["refreshBranchRules"],
+): Promise<{ result: RemoteWriteResult; answer: Outputs["refreshBranchRules"] | null }> {
+  let answer: Outputs["refreshBranchRules"] | null = null;
+  const result = await settle(
+    utils,
+    input,
+    async () => (answer = await utils.client.projectRemotes.refreshBranchRules.mutate(input)),
+    false,
+  );
+  return { result, answer };
+}
+
 export function removeRemote(
   utils: TrpcUtils,
   target: RemoteTarget,

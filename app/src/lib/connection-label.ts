@@ -87,6 +87,17 @@ export function remoteProblemMessage(problem: ConnectionProblem): string {
   return problem.code === NO_CREDENTIAL_PROBLEM ? REMOTE_NO_CREDENTIAL_MESSAGE : problem.message;
 }
 
+/** The same callout while the remote's Refresh is hidden: it names what brings Refresh back. */
+export function unrefreshableProblemMessage(
+  problem: ConnectionProblem,
+  conflicted: boolean,
+): string {
+  const message = remoteProblemMessage(problem);
+  if (problem.code !== SIGNED_COMMITS_REQUIRED) return message;
+  const first = conflicted ? "resolve the identity conflict" : "restore repository access";
+  return message.replace(/, then Refresh\.$/, `. Then ${first} and Refresh.`);
+}
+
 /** Form-level error when nothing covers a repository and no token was given. */
 export const UNCOVERED_REPOSITORY_MESSAGE =
   "No GitHub App or GitLab bot covers this repository. Install the App or add the bot for it, or enter a personal access token.";

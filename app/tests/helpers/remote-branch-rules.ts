@@ -1,11 +1,12 @@
 import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { projectBranchRules } from "@/server/db/schema";
+import { members, projectBranchRules, users } from "@/server/db/schema";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { SignedCommitsRequiredError } from "@/server/git/errors";
 import {
+  admitSettingsRefresh,
   assertSelectedRemoteBranchRules,
-  refreshRemoteSettingsBranchRules,
+  refreshSettingsBranchRules,
 } from "@/server/git/remote-branch-rules";
 import { remoteBranchRuleSelection, type RemoteRef } from "@/server/git/remote-connection";
 import { createSelectedBranchProvider } from "@/server/git/remote-credentials";
@@ -19,9 +20,37 @@ export async function assertSelectedSigningRule(db: AppDb, ref: RemoteRef, branc
   await assertSelectedRemoteBranchRules(db, provider, branch);
 }
 
+/** A Settings refresh by a member of the remote's account, seeded when it has none. */
+export async function refreshAsMember(db: AppDb, ref: RemoteRef) {
+  const [member] = await db
+    .select({ userId: members.userId })
+    .from(members)
+    .where(eq(members.organizationId, ref.accountId))
+    .limit(1);
+  const userId = member?.userId ?? `refresher-${ref.accountId}`;
+  if (!member) {
+    await db.insert(users).values({
+      id: userId,
+      name: "Refresher",
+      email: `${userId}@example.com`,
+      emailVerified: true,
+    });
+    await db.insert(members).values({
+      id: userId,
+      organizationId: ref.accountId,
+      userId,
+      role: "member",
+      createdAt: new Date(),
+    });
+  }
+  return refreshSettingsBranchRules(db, await admitSettingsRefresh(db, ref, userId));
+}
+
 export async function observeDefaultSigningRule(db: AppDb, ref: RemoteRef) {
   const { defaultBranch } = await remoteBranchRuleSelection(db, ref);
-  await refreshRemoteSettingsBranchRules(db, ref);
+  const { stopped } = await refreshAsMember(db, ref);
+  if (stopped === "changed") throw new CoverageChangedError();
+  if (stopped) throw new Error(`Refresh stopped: ${stopped}`);
   return storedSigningRule(db, ref, defaultBranch);
 }
 
