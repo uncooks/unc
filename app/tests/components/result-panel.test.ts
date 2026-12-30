@@ -67,7 +67,7 @@ describe("result-panel", () => {
     });
     it("shows the publication failure in the danger color", () => {
       expect(render(failed)).toMatch(
-        /<p class="[^"]*text-danger[^"]*"[^>]*>Publication retry exhausted<\/p>/,
+        /<p class="[^"]*text-destructive[^"]*"[^>]*>Publication retry exhausted<\/p>/,
       );
     });
     it("explains a blocked cause and keeps its retry disabled", () => {
