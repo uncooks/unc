@@ -2727,6 +2727,8 @@ async fn v35_joint_first_use_resumes_each_assigned_branch() {
         "wrong-tip",
         "wrong-branch",
         "restarted",
+        "fetched-tip",
+        "fetched-other-tip",
     ] {
         let root = v35_tempdir();
         let repos = root.path().join("repos");
@@ -2764,7 +2766,8 @@ async fn v35_joint_first_use_resumes_each_assigned_branch() {
         let pins = paths
             .each_ref()
             .map(|p| PinnedRoot::admit(p, false).unwrap());
-        let heads = paths.each_ref().map(|p| git_head(p));
+        let mut heads = paths.each_ref().map(|p| git_head(p));
+        let recorded = heads.clone();
         let command = |i: usize| {
             let mut cmd = branch_spawn_command(&ids[i], url, branches[i], false, false, None);
             let Command::SpawnAgent { spawn, .. } = &mut cmd else {
@@ -2790,7 +2793,7 @@ async fn v35_joint_first_use_resumes_each_assigned_branch() {
                     head_sha: Some(if case == "wrong-tip" {
                         base.clone()
                     } else {
-                        heads[i].clone()
+                        recorded[i].clone()
                     }),
                 }),
                 siblings: vec![],
@@ -2819,7 +2822,29 @@ async fn v35_joint_first_use_resumes_each_assigned_branch() {
         } else {
             let first = usize::from(case == "reverse");
             let result = spawn_outcome(&engine, &mut a, command(first)).await;
-            if matches!(case, "first" | "reverse" | "restarted") {
+            if case.starts_with("fetched") {
+                // The clone is recorded; only origin still has the other branch.
+                assert_eq!(checkout_path(&result), paths[0], "{case}");
+                let name = "refs/heads/task/b";
+                if case == "fetched-tip" {
+                    git_output(&paths[1], &["push", url, &format!("HEAD:{name}")]);
+                } else {
+                    git_output(&origin, &["branch", "task/b", &base]);
+                    heads[1] = base.clone();
+                }
+                git_output(&bare, &["update-ref", "-d", name]);
+                fs::create_dir_all(bare.join("refs/heads/task")).unwrap();
+                fs::write(bare.join(name), "").unwrap();
+                let second = spawn_outcome(&engine, &mut b, command(1)).await;
+                if case == "fetched-tip" {
+                    assert_eq!(checkout_path(&second), paths[1]);
+                } else {
+                    // Refused after the fetch, and again now that a branch is there.
+                    assert!(matches!(second, Signal::SpawnFailed { .. }), "{second:?}");
+                    let again = spawn_outcome(&engine, &mut b, command(1)).await;
+                    assert!(matches!(again, Signal::SpawnFailed { .. }), "{again:?}");
+                }
+            } else if matches!(case, "first" | "reverse" | "restarted") {
                 assert_eq!(checkout_path(&result), paths[first], "{case}");
                 if case == "restarted" {
                     engine.stop_all_agents().await;

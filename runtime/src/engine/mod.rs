@@ -11795,7 +11795,16 @@ async fn perform_spawn_inner(
                                     &id,
                                 )?;
                             }
-                            if let Some(local) = &park.local_branch {
+                            if let Some(local) =
+                                park.local_branch.as_ref().filter(|_| branch_needs_fetch)
+                            {
+                                // Compared once the fetch restored the branch.
+                                tip = local
+                                    .head_sha
+                                    .as_deref()
+                                    .map(git2::Oid::from_str)
+                                    .transpose()?;
+                            } else if let Some(local) = &park.local_branch {
                                 let actual = repo::assigned_tip(&path, &local.branch)?;
                                 if local
                                     .head_sha
@@ -11818,7 +11827,7 @@ async fn perform_spawn_inner(
                     let healthy = prior.is_some() && healthy_to_reuse(&path, &worktree_kind);
                     if let Some(record) = legacy {
                         let wt = record.worktree.ok_or_else(review::mismatch)?;
-                        if !healthy
+                        if (!healthy && !branch_needs_fetch)
                             || prior.as_ref().ok_or_else(review::mismatch)?.identity()?
                                 != (wt.target_device, wt.target_inode)
                         {
@@ -25154,11 +25163,15 @@ mod cleanup_root_tests {
 
         tokio::time::pause();
         tokio::time::advance(SPAWN_TIMEOUT + Duration::from_secs(1)).await;
-        while !matches!(
-            signals.recv().await.unwrap(),
-            Signal::SpawnFailed { agent_id, .. } if agent_id == agent
-        ) {}
         tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !matches!(
+                signals.recv().await.unwrap(),
+                Signal::SpawnFailed { agent_id, .. } if agent_id == agent
+            ) {}
+        })
+        .await
+        .expect("the timeout is reported while the ref check runs");
         let operations = engine
             .spawning
             .read()
