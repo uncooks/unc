@@ -8169,10 +8169,6 @@ export const schedulerWakeups = pgTable(
     leaseToken: text("lease_token"),
     leaseUntil: timestamp("lease_until", { mode: "date", withTimezone: true }),
     attempts: integer("attempts").notNull().default(0),
-    waitingRuntimeIds: text("waiting_runtime_ids")
-      .array()
-      .notNull()
-      .default(sql`'{}'::text[]`),
     createdAt: timestamp("created_at", { mode: "date", withTimezone: true })
       .notNull()
       .default(MILLISECOND_NOW),

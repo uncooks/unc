@@ -1,0 +1,1 @@
+ALTER TABLE "scheduler_wakeups" DROP COLUMN "waiting_runtime_ids";

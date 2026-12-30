@@ -167,7 +167,6 @@ it.each(["available_at", "idle-TTL"] as const)(
       expect(
         (await db.select().from(taskEffects).where(eq(taskEffects.id, laterEffect)))[0],
       ).toMatchObject({ state: "pending", attempts: 0 });
-      expect((await load("b"))[0]?.waitingRuntimeIds).toEqual([]);
       await poll();
       await poll();
       expect((await load("b"))[0]?.dueAt).toEqual(at(boundary + 2000));
