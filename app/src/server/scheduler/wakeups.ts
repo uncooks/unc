@@ -161,7 +161,6 @@ export async function claimDueWakeups(
           claimed.push({
             ...updated,
             lane,
-            waitingRuntimeIds: "waitingRuntimeIds" in updated ? updated.waitingRuntimeIds : [],
             claimedAt: updated.updatedAt,
           } as ClaimedWakeup);
       }
@@ -277,8 +276,7 @@ export async function completeWakeup(
       !options.interrupted &&
       !options.selfRearm &&
       row.seq === row.claimedSeq &&
-      options.nextDueAt === null &&
-      (!("waitingRuntimeIds" in row) || row.waitingRuntimeIds.length === 0)
+      options.nextDueAt === null
     ) {
       await tx
         .delete(schedulerWakeups)
