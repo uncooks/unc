@@ -3,6 +3,7 @@ import { PendingIcon } from "@/components/ui/pending-icon";
 import { Search, LogIn, Trash2, Unlink2 } from "lucide-react";
 
 import { errorDetail } from "@/lib/error-text";
+import { inputErrors } from "@/lib/trpc-input-errors";
 import { useRef, useState } from "react";
 import { useEditorSubmission } from "@/hooks/use-editor-submission";
 import type { inferRouterOutputs } from "@trpc/server";
@@ -180,6 +181,7 @@ function SlackIdentityMappingForm({
   const [lookupPending, setLookupPending] = useState(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
   const lookupGeneration = useRef(0);
+  const formRef = useRef<HTMLFormElement>(null);
   const submission = useEditorSubmission(`slack-map-identity:${accountIntegrationId}`);
   const saving = submission.asyncProps["data-async"] === "saving";
 
@@ -213,9 +215,14 @@ function SlackIdentityMappingForm({
       });
       if (lookupGeneration.current === generation) setLookup(result);
     } catch (error) {
-      if (lookupGeneration.current !== generation) return;
-      const message = errorDetail(error);
-      setLookupError(`Could not look up that Slack member: ${message}`);
+      const detail = errorDetail(error);
+      const stale = lookupGeneration.current !== generation;
+      const fieldRefusal = detail === "user_not_found" || !!inputErrors(error).externalUserId;
+      if (stale && fieldRefusal) return;
+      const message = `Could not look up that Slack member: ${detail}`;
+      const form = formRef.current;
+      if (stale || !form?.isConnected || form.closest("[hidden], [inert]")) toast.error(message);
+      else setLookupError(message);
     } finally {
       if (lookupGeneration.current === generation) setLookupPending(false);
     }
@@ -256,6 +263,7 @@ function SlackIdentityMappingForm({
     <form
       className="settings-col flex flex-col"
       onSubmit={submit}
+      ref={formRef}
       data-testid="settings-slack-identity-form"
     >
       <SettingsSection
@@ -272,7 +280,7 @@ function SlackIdentityMappingForm({
             </>
           }
         >
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 items-start gap-2">
             <InlineEdit
               id="slack-member-id"
               value={externalUserId}
@@ -288,6 +296,7 @@ function SlackIdentityMappingForm({
               autoFocus
               placeholder="U01234567"
               ariaLabel="Slack member ID"
+              error={lookupError}
               data-testid="settings-slack-member-id"
             />
             <button
@@ -304,16 +313,6 @@ function SlackIdentityMappingForm({
             </button>
           </div>
         </SettingsRow>
-
-        {lookupError ? (
-          <p
-            className="text-13 text-[var(--tone-error)]"
-            role="alert"
-            data-testid="settings-slack-lookup-error"
-          >
-            {lookupError}
-          </p>
-        ) : null}
 
         {lookup ? (
           <div

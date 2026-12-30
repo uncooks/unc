@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Copy } from "lucide-react";
 import { toast } from "sonner";
 import { trpc } from "@/components/providers";
@@ -22,6 +22,13 @@ import { Spinner } from "@/components/ui/spinner";
 import { useEditorSubmission } from "@/hooks/use-editor-submission";
 import { errorText } from "@/lib/error-text";
 import type { GitlabInstanceIntegrationView } from "./integration-settings-views";
+
+const URL_ERROR_CODES = new Set([
+  "private_host_not_allowed",
+  "invalid_gitlab_host",
+  "gitlab_host_unreachable",
+  "host_exists",
+]);
 
 export function gitlabInstanceErrorMessage(code: string): string {
   switch (code) {
@@ -72,6 +79,9 @@ export function GitlabInstanceSubview({
   const [applicationId, setApplicationId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [urlError, setUrlError] = useState<string | null>(null);
+  const urlGeneration = useRef(0);
+  const formRef = useRef<HTMLFormElement>(null);
   useEffect(() => {
     reserve({ accountId });
   }, [accountId, reserve]);
@@ -79,11 +89,15 @@ export function GitlabInstanceSubview({
   return (
     <form
       className="settings-col flex flex-col"
+      ref={formRef}
       data-testid="settings-gitlab-instance-form"
       onSubmit={(event) => {
         event.preventDefault();
         if (!ready || pending || !hostUrl.trim() || !applicationId.trim() || !clientSecret) return;
         setError(null);
+        setUrlError(null);
+        const submittedUrl = urlGeneration.current;
+        const submittedForm = formRef.current;
         submission.submit(async () => {
           try {
             await create.mutateAsync({
@@ -103,7 +117,18 @@ export function GitlabInstanceSubview({
               reserve({ accountId });
             }
           } catch (failure) {
-            setError(errorText(failure, "gitlab_instance_create_failed"));
+            const code = errorText(failure, "gitlab_instance_create_failed");
+            const fieldRefusal = URL_ERROR_CODES.has(code);
+            if (!fieldRefusal || urlGeneration.current === submittedUrl) {
+              const message = gitlabInstanceErrorMessage(code);
+              if (!submittedForm?.isConnected || submittedForm.closest("[hidden], [inert]")) {
+                toast.error(message);
+              } else if (fieldRefusal) {
+                setUrlError(message);
+              } else {
+                setError(message);
+              }
+            }
             throw failure;
           }
         });
@@ -172,32 +197,19 @@ export function GitlabInstanceSubview({
             .
           </p>
         ) : null}
-        <SettingsRow
-          label="GitLab URL"
-          htmlFor="gitlab-instance-url"
-          description={
-            error &&
-            [
-              "private_host_not_allowed",
-              "invalid_gitlab_host",
-              "gitlab_host_unreachable",
-              "host_exists",
-            ].includes(error) ? (
-              <span role="alert" className="text-destructive">
-                {gitlabInstanceErrorMessage(error)}
-              </span>
-            ) : undefined
-          }
-        >
+        <SettingsRow label="GitLab URL" htmlFor="gitlab-instance-url">
           <InlineEdit
             id="gitlab-instance-url"
             value={hostUrl}
             onChange={(value) => {
               submission.changed();
+              urlGeneration.current += 1;
               setHostUrl(value);
+              setUrlError(null);
             }}
             placeholder="https://git.acme.internal"
             ariaLabel="GitLab URL"
+            error={urlError}
             {...submission.asyncProps}
           />
         </SettingsRow>
@@ -231,15 +243,9 @@ export function GitlabInstanceSubview({
           />
         </SettingsRow>
       </SettingsSection>
-      {error &&
-      ![
-        "private_host_not_allowed",
-        "invalid_gitlab_host",
-        "gitlab_host_unreachable",
-        "host_exists",
-      ].includes(error) ? (
+      {error ? (
         <p role="alert" className="mt-3 text-12 text-destructive">
-          {gitlabInstanceErrorMessage(error)}
+          {error}
         </p>
       ) : null}
       <SettingsFormActions

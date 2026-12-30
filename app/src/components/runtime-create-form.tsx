@@ -64,9 +64,11 @@ export function RuntimeCreateForm({
   cancelLabel = "Cancel",
   onCreated,
   onboarding,
+  onboardingSkipError,
   initialDraft,
   onReturnToDraft,
 }: {
+  onboardingSkipError?: string | null;
   onboarding?: () => { revision: number };
   adminAccounts?: readonly { id: string; slug: string }[];
   initialAssigneeUserId?: string | null;
@@ -283,6 +285,15 @@ export function RuntimeCreateForm({
         </div>
       ) : null}
       {kbsKeyPending ? <KbsKeyPendingNotice /> : null}
+      {onboardingSkipError ? (
+        <p
+          role="alert"
+          className="mt-4 text-13 text-destructive wrap-anywhere"
+          data-testid="onboarding-runtime-skip-error"
+        >
+          {onboardingSkipError}
+        </p>
+      ) : null}
       <SettingsFormActions
         submitLabel="Create"
         onCancel={onCancel ?? (() => undefined)}
