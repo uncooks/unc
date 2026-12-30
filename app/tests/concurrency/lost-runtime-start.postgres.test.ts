@@ -583,6 +583,8 @@ describePostgres("lost runtime commands", () => {
       await flushBackgroundWork();
       setTestDb(null);
       vi.restoreAllMocks();
+      // Each idle backend keeps tens of MiB, so a case must not leave its own to the next one.
+      await session.end();
     }
   }
 
@@ -1162,6 +1164,7 @@ describePostgres("lost runtime commands", () => {
       } finally {
         hold.release();
         await held.catch(() => undefined);
+        await Promise.all([holder.end(), settler.end()]);
       }
 
       // A live session settles it.
