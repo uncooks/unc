@@ -947,7 +947,9 @@ test.describe("Loops settings", () => {
         { result: { data: { json: { configured: true } } } },
       ]);
       await expect(page.getByRole("button", { name: "Reconnect", exact: true })).toBeEnabled();
-      await expect(page.getByRole("status").filter({ hasText: "Loops up to date" })).toBeVisible();
+      await expect(row).toContainText(
+        `Connection defaults: Runtime: Incoming runtime · Code: ${f.workflow.name}`,
+      );
       await screenshot(page, `forge-configured-buttons-${String(width)}`);
       await settingsTab(page, "Loops", "loops");
       await expect(page.getByTestId("forge-automation-notice")).toHaveCount(0);
