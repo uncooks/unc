@@ -938,7 +938,7 @@ test.describe("Loops settings", () => {
       const reconnectResponse = page.waitForResponse(
         (response) =>
           response.request().method() === "POST" &&
-          response.url().includes("project.connectForgeAutomation"),
+          response.url().includes("projectRemotes.connectForgeAutomation"),
       );
       await page.getByRole("button", { name: "Reconnect", exact: true }).click();
       const reconnected = await reconnectResponse;
