@@ -2586,6 +2586,7 @@ describe("task socket replay catch-up", () => {
     expect([...new URL(f.socket.url()).searchParams.keys()].sort()).toEqual([
       "boundFeedback",
       "crossTaskKinds",
+      "rowTargets",
       "taskId",
       "verbose",
     ]);

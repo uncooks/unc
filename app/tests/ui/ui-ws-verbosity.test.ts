@@ -319,10 +319,33 @@ describe("/ws/ui verbosity filtering", () => {
       });
       expect(history.map(({ id }) => id)).toContain(visibleHead.id);
       expect(history.map(({ id }) => id)).not.toContain(marker.id);
+      const presented = must(
+        await appendTaskEvent(db, {
+          taskId: task.id,
+          agentId: null,
+          eventType: "McpToolCall",
+          source: "agent",
+          payload: {
+            type: "McpToolCall",
+            tool: "present_file",
+            args: "{}",
+            rowTarget: { ref: "unc://p/artifact/1" },
+          },
+        }),
+        "tool row with a target",
+      );
+      const loaded = await caller.task.loadPreviousSession({
+        ...scope,
+        beforeEventId: "ZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+        verbose: true,
+      });
+      expect(loaded.find(({ id }) => id === presented.id)?.payload).toMatchObject({
+        rowTarget: { ref: "unc://p/artifact/1" },
+      });
       expect(
         await readStaleJournals(db, userId, {
           verbosity: "verbose",
-          cursors: [{ taskId: task.id, cursor: visibleHead.id }],
+          cursors: [{ taskId: task.id, cursor: presented.id }],
         }),
       ).toEqual([]);
     } finally {

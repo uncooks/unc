@@ -913,6 +913,7 @@ export function registerMemoryTools(
           );
           if (!head?.conflict || head.stageId === null)
             throw new McpToolError("Memory conflict not found");
+          const stage = { seq: input.memory, stageId: head.stageId };
           const current = await findEffectiveMemory(
             db,
             session.projectId,
@@ -921,24 +922,28 @@ export function registerMemoryTools(
             visibilityBit,
           );
           if (input.action === "get")
-            return {
-              memory: input.memory,
-              stage_version: head.versionToken,
-              destination_version: current?.versionToken ?? "none",
-              content: head.content,
-              description: head.description,
-              current: current
-                ? {
-                    content: current.content,
-                    description: current.description,
-                    visibility: current.visibility,
-                  }
-                : null,
-            };
+            return withMcpMeta(
+              {
+                memory: input.memory,
+                stage_version: head.versionToken,
+                destination_version: current?.versionToken ?? "none",
+                content: head.content,
+                description: head.description,
+                current: current
+                  ? {
+                      content: current.content,
+                      description: current.description,
+                      visibility: current.visibility,
+                    }
+                  : null,
+              },
+              { rowTarget: { name: head.description, memory: stage } },
+            );
           if (!input.stage_version || !input.destination_version || input.content === undefined)
             throw new McpToolError(
               "resolve requires stage_version, destination_version and content",
             );
+          const description = input.description ?? current?.description ?? head.description;
           const repaired = await writeStagedMemory(
             db,
             session,
@@ -954,14 +959,17 @@ export function registerMemoryTools(
               id: input.memory,
               version: input.stage_version,
               content: input.content,
-              description: input.description ?? current?.description ?? head.description,
+              description,
               rationale: "Manager resolved restricted task memory",
             },
             visibilityBit,
             loadedMemoryIds,
             { stageVersion: input.stage_version, destinationVersion: input.destination_version },
           );
-          return { ok: repaired.ok, version: repaired.version, id: repaired.id };
+          return withMcpMeta(
+            { ok: repaired.ok, version: repaired.version, id: repaired.id },
+            { rowTarget: { name: description, memory: stage } },
+          );
         }),
     );
   }

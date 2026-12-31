@@ -234,7 +234,7 @@ describe("TaskWarmupController", () => {
     expect(await slicePaths("done")).toEqual([]);
     expect(fetchEvents).toHaveBeenCalledTimes(1);
     expect(fetchEvents.mock.calls[0]?.[0]).toBe(
-      "/api/task-events/b?verbose=0&boundFeedback=1&crossTaskKinds=1",
+      "/api/task-events/b?verbose=0&boundFeedback=1&crossTaskKinds=1&rowTargets=1",
     );
     // Background work is not a visit.
     expect(await taskMeta("b")).toMatchObject({ lastOpenedAt: 0, verbosity: "concise" });
@@ -497,7 +497,7 @@ describe("TaskWarmupController", () => {
       expect((await journalSnapshot("b"))?.rows).toHaveLength(1);
     });
     expect(fetchEvents.mock.calls[0]?.[0]).toBe(
-      "/api/task-events/b?verbose=0&boundFeedback=1&crossTaskKinds=1",
+      "/api/task-events/b?verbose=0&boundFeedback=1&crossTaskKinds=1&rowTargets=1",
     );
   });
 
@@ -604,7 +604,7 @@ describe("TaskWarmupController", () => {
       });
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(fetchEvents.mock.calls.map(([url]) => url)).toEqual([
-        `/api/task-events/b?verbose=0&boundFeedback=1&crossTaskKinds=1&after=${cursorOf("b-e1")}`,
+        `/api/task-events/b?verbose=0&boundFeedback=1&crossTaskKinds=1&rowTargets=1&after=${cursorOf("b-e1")}`,
       ]);
       expect((await journalSnapshot("c"))?.rows).toHaveLength(1);
     });
@@ -620,7 +620,7 @@ describe("TaskWarmupController", () => {
       });
       expect(checkJournalHeads).toHaveBeenCalledTimes(1);
       expect(fetchEvents.mock.calls[0]?.[0]).toBe(
-        `/api/task-events/b?verbose=0&boundFeedback=1&crossTaskKinds=1&after=${cursorOf("b-e1")}`,
+        `/api/task-events/b?verbose=0&boundFeedback=1&crossTaskKinds=1&rowTargets=1&after=${cursorOf("b-e1")}`,
       );
     });
 
@@ -650,7 +650,7 @@ describe("TaskWarmupController", () => {
         expect((await taskMeta("rb"))?.resumeAfter).toBe(cursorOf("rb-e3"));
       });
       expect(upgraded.fetchEvents.mock.calls[0]?.[0]).toBe(
-        `/api/task-events/rb?verbose=0&boundFeedback=1&crossTaskKinds=1&after=${cursorOf("rb-e1")}`,
+        `/api/task-events/rb?verbose=0&boundFeedback=1&crossTaskKinds=1&rowTargets=1&after=${cursorOf("rb-e1")}`,
       );
       expect((await journalSnapshot("rb"))?.rows).toHaveLength(3);
     });

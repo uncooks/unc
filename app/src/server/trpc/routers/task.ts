@@ -2411,10 +2411,14 @@ async function markCreatorSeen(
 
 /**
  * Previous-session history is not schema-parsed or merged into the event
- * journal, and client code that predates a kind skips it when mapping, so
- * cross-task rows are safe for every tab.
+ * journal, and client code that predates a kind or a member skips it when
+ * mapping, so cross-task rows and row targets are safe for every tab.
  */
-const PREVIOUS_SESSION_WIRE_CAPABILITIES = { boundFeedback: false, crossTaskKinds: true };
+const PREVIOUS_SESSION_WIRE_CAPABILITIES = {
+  boundFeedback: false,
+  crossTaskKinds: true,
+  rowTargets: true,
+};
 
 export const taskRouter = router({
   repositorySetup: protectedProcedure

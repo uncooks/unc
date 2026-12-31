@@ -125,12 +125,14 @@ export async function updatePromptRule(
   return updated;
 }
 
-export async function deletePromptRule(db: AppDb, projectId: string, id: string): Promise<void> {
-  const deleted = await db
+/** Returns the deleted rule's name. */
+export async function deletePromptRule(db: AppDb, projectId: string, id: string): Promise<string> {
+  const [deleted] = await db
     .delete(agentRules)
     .where(and(eq(agentRules.projectId, projectId), eq(agentRules.id, id)))
     .returning();
-  if (deleted.length === 0) throw notFound();
+  if (!deleted) throw notFound();
+  return deleted.name;
 }
 
 /** `orderedIds` must name every rule of the project exactly once. */

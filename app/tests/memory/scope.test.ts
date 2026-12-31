@@ -150,9 +150,19 @@ function wireResult(data: unknown): ReturnType<typeof okJson> {
   return okJson(data as JsonValue);
 }
 
-const wireRunner: RunTool = async (_name, _input, fn) => {
+/** The event metadata of each successful tool call, in call order. */
+const recordedMeta: { tool: string; meta: object | null }[] = [];
+const wireRunner: RunTool = async (name, _input, fn) => {
   try {
-    return wireResult(await fn());
+    const data = await fn();
+    if (
+      typeof data === "object" &&
+      data !== null &&
+      "meta" in data &&
+      typeof data.meta === "object"
+    )
+      recordedMeta.push({ tool: name, meta: data.meta });
+    return wireResult(data);
   } catch (error) {
     return errText(error instanceof Error ? error.message : "write failed");
   }
@@ -245,6 +255,7 @@ describe("task memory stages", () => {
       name: "entity",
       description: "Timeless entities",
     });
+    recordedMeta.length = 0;
     vi.clearAllMocks();
   });
   afterEach(async () => {
@@ -445,6 +456,14 @@ describe("task memory stages", () => {
         }),
       ),
     ).not.toContain("error");
+    // The label is the staged description, not the restricted shared one.
+    const repairTarget = {
+      tool: "repair_memory_conflict",
+      meta: {
+        rowTarget: { name: "Public convention", memory: { seq: 1, stageId: staged.stageId } },
+      },
+    };
+    expect(recordedMeta).toMatchObject([repairTarget, repairTarget]);
     expect(await handleTerminalMemoryRepair(db, await claim("terminal_memory_repair"))).toEqual({
       outcome: "settled",
     });

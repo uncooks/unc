@@ -35,6 +35,9 @@ import {
   transcriptEntityHref,
 } from "@/lib/transcript-entity-navigation";
 import { trpcVanillaClient } from "@/lib/trpc";
+import { trpc } from "@/components/providers";
+import { useSettingsModalOptional } from "@/contexts/settings-modal";
+import { forgeChannelWebUrl } from "@/lib/forge-channel-ref";
 import { isGoalReturnToWorkEvent, type ChatTranscriptEvent } from "@/lib/chat-transcript-events";
 import { TranscriptMetaRow } from "@/components/chat/transcript-meta-row";
 import { useTaskChannel } from "@/components/channel-identity";
@@ -333,18 +336,25 @@ export function EntityHint({
   }, [memoryId, projectId, register]);
 
   if (entityRef?.kind === "memory") {
-    const description =
-      projectId === undefined ? undefined : describe(entityRef.memoryId, projectId);
-    const truncated =
-      description && description.length > 80 ? description.slice(0, 77) + "…" : description;
     return (
-      <span className="flex min-w-0 items-center gap-1.5">
-        <span className="shrink-0">#{entityRef.memoryId}</span>
-        {truncated ? <span className="truncate">{truncated}</span> : null}
-      </span>
+      <MemoryHint
+        seq={entityRef.memoryId}
+        description={projectId === undefined ? undefined : describe(entityRef.memoryId, projectId)}
+      />
     );
   }
   return null;
+}
+
+function MemoryHint({ seq, description }: { seq: number; description?: string }) {
+  const truncated =
+    description && description.length > 80 ? description.slice(0, 77) + "…" : description;
+  return (
+    <span className="flex min-w-0 items-center gap-1.5">
+      <span className="shrink-0">#{seq}</span>
+      {truncated ? <span className="truncate">{truncated}</span> : null}
+    </span>
+  );
 }
 
 /**
@@ -404,6 +414,19 @@ export function goalReturnToWorkArgs(argsJson: string): { findings?: string; tas
   }
 }
 
+const MODEL_COMPACTION_TOOLS: ReadonlySet<string> = new Set([
+  "create_model_compaction",
+  "update_model_compaction",
+  "delete_model_compaction",
+]);
+
+/** The project settings tab that lists what a tool configures; those entities have no drawer. */
+function toolSettingsTab(toolName: string): string | undefined {
+  return MODEL_COMPACTION_TOOLS.has(toolName) || toolName === "delete_prompt_rule"
+    ? "models"
+    : undefined;
+}
+
 /** Extract a short human-readable hint from tool call args JSON. */
 export function toolArgHint(toolName: string, argsJson: string): string | null {
   try {
@@ -421,6 +444,16 @@ export function toolArgHint(toolName: string, argsJson: string): string | null {
       const parts = [kind ? `kind:${kind}` : null, query].filter((x): x is string => x != null);
       return parts.length > 0 ? truncate(parts.join(" ")) : null;
     }
+
+    if (toolName === "set_task_progress") {
+      const pct = typeof parsed.pct === "number" ? `${String(parsed.pct)}%` : null;
+      const parts = [pct, str("note")].filter((x): x is string => x != null);
+      return parts.length > 0 ? truncate(parts.join(" · ")) : null;
+    }
+
+    // An empty match is a real value: the override applies to every model.
+    if (MODEL_COMPACTION_TOOLS.has(toolName) && typeof parsed.model_match === "string")
+      return truncate(parsed.model_match.trim() || "all models");
 
     for (const key of [
       "query",
@@ -444,8 +477,8 @@ export function toolArgHint(toolName: string, argsJson: string): string | null {
 }
 
 const UNC_PROJECT_PREFIX_RE = /^unc:\/\/[^/]+\//;
-const REF_ARG_KEYS = ["ref", "current_plan", "base_ref", "task_id", "id"] as const;
-const AGENT_ARG_KEYS = ["agent_id", "to"] as const;
+const REF_ARG_KEYS = ["ref", "current_plan", "base_ref", "task_id", "task", "id"] as const;
+const AGENT_ARG_KEYS = ["agent_id", "source_agent_id", "to"] as const;
 
 export interface ToolTarget {
   /** Short identifier: a unc ref without its project, an agent wire, `todo #N`. */
@@ -526,9 +559,10 @@ export function toolTarget(
   }
   for (const key of AGENT_ARG_KEYS) {
     const value = args[key];
-    if (typeof value === "string" && value.trim() !== "") {
-      return { label: value.trim(), href: `agent://${value.trim()}` };
-    }
+    if (typeof value !== "string") continue;
+    // Agents address each other as `ts` or `@ts`; the link takes the bare name.
+    const handle = value.trim().replace(/^@/, "");
+    if (handle !== "") return { label: handle, href: `agent://${handle}` };
   }
   // A person's handle has no agent drawer to open.
   if (typeof args.user === "string" && args.user.trim() !== "") return { label: args.user.trim() };
@@ -639,6 +673,9 @@ export function ToolCallRow(props: ToolCallRowProps) {
   const { tool } = props;
   if (tool.uncover) return <UncoverToolCallRow {...props} call={tool.uncover} />;
   if (tool.tool === "post_to_channel") return <ChannelPostAuditRow {...props} />;
+  if (tool.tool === "read_channel") return <ChannelReadRow {...props} />;
+  if (tool.tool === "get_loop" || tool.tool === "update_loop")
+    return <LoopToolCallRow {...props} />;
   return <GenericToolCallRow {...props} />;
 }
 
@@ -659,6 +696,80 @@ function ChannelPostAuditRow({ tool, taskId }: ToolCallRowProps) {
       tier="outcome"
     />
   );
+}
+
+const CHANNEL_ID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/**
+ * A `read_channel` call. An attached channel takes its label and link from the
+ * viewer's own roster only. A forge item read directly shows the ref the agent
+ * passed and opens the page the server resolved it to.
+ */
+function ChannelReadRow({ tool, taskId }: ToolCallRowProps) {
+  const args = parsedArgs(tool.args);
+  const source = typeof args.channel === "string" ? args.channel.trim() : "";
+  const attached = CHANNEL_ID_RE.test(source);
+  const channel = useTaskChannel(taskId, attached ? { id: source } : null);
+  const label = attached ? channel?.label : source;
+  const href = attached ? channel?.url : forgeChannelWebUrl(tool.rowTarget?.url ?? source);
+  return (
+    <TranscriptMetaRow
+      icon="✻"
+      label={tool.tool}
+      detail={label ? <span className="truncate">{label}</span> : undefined}
+      href={href}
+      newTab={href !== undefined}
+    />
+  );
+}
+
+/**
+ * A loop call, named from the project's loop list. All loop rows share that one
+ * query. It never goes stale on its own: a loop change or a socket reconnect
+ * invalidates it.
+ */
+function LoopToolCallRow({ tool, projectId }: ToolCallRowProps) {
+  const settings = useSettingsModalOptional();
+  const args = parsedArgs(tool.args);
+  const loopId = typeof args.loop_id === "string" ? args.loop_id : undefined;
+  const loops = trpc.loop.list.useQuery({ projectId }, { staleTime: Infinity });
+  const name = loops.data?.find((loop) => loop.id === loopId)?.name;
+  // The id stands in for a deleted or unreadable loop, not for one still loading.
+  const label = name ?? (loops.isPending ? undefined : loopId);
+  return (
+    <TranscriptMetaRow
+      icon="✻"
+      label={tool.tool}
+      detail={label ? <span className="truncate">{label}</span> : undefined}
+      onClick={
+        settings
+          ? () => {
+              settings.openProjectSettings(projectId, "loops");
+            }
+          : undefined
+      }
+    />
+  );
+}
+
+/** What a recorded row target opens: the staged memory the call acted on, or the entity it produced. */
+function useRowTargetAction(
+  rowTarget: ToolEvent["rowTarget"],
+  projectId: string,
+): (() => void) | undefined {
+  const memCtx = useMemoryLinkContext();
+  const uncLink = useUncLink();
+  const memory = rowTarget?.memory;
+  if (memory && memCtx)
+    return () => {
+      memCtx.openMemoryLink(memory.seq, { projectId, stageId: memory.stageId });
+    };
+  const ref = rowTarget?.ref;
+  if (ref && uncLink)
+    return () => {
+      uncLink.openUncRef(ref, { projectId });
+    };
+  return undefined;
 }
 
 /** A public uncover event opens its topic or search in the drawer; a private one stays put. */
@@ -743,7 +854,17 @@ function GenericToolCallRow({
           );
         }
       : undefined;
-  const onClick = entityOnClick ?? targetOnClick ?? genericOnClick;
+  const rowTargetOnClick = useRowTargetAction(tool.rowTarget, projectId);
+  const settings = useSettingsModalOptional();
+  const settingsTab = toolSettingsTab(tool.tool);
+  const settingsOnClick =
+    settings && settingsTab
+      ? () => {
+          settings.openProjectSettings(projectId, settingsTab);
+        }
+      : undefined;
+  const onClick =
+    rowTargetOnClick ?? entityOnClick ?? targetOnClick ?? genericOnClick ?? settingsOnClick;
 
   // A memory write is not a tool call the reader should have to decode — it is
   // something an agent remembered, with words of its own. After every hook, so
@@ -789,7 +910,7 @@ function GenericToolCallRow({
       "✻"
     ));
   const detail =
-    target || hint || tool.entityRef?.kind === "memory" ? (
+    target || hint || tool.rowTarget?.name || tool.entityRef?.kind === "memory" ? (
       <span className="flex min-w-0 items-center gap-1.5">
         {target ? <TargetDetail target={target} /> : null}
         {hint ? <span className="truncate">{hint}</span> : null}
@@ -797,6 +918,11 @@ function GenericToolCallRow({
           entityRef={tool.entityRef}
           projectId={"projectId" in entityScope ? entityScope.projectId : undefined}
         />
+        {tool.rowTarget?.memory ? (
+          <MemoryHint seq={tool.rowTarget.memory.seq} description={tool.rowTarget.name} />
+        ) : tool.rowTarget?.name ? (
+          <span className="truncate">{tool.rowTarget.name}</span>
+        ) : null}
       </span>
     ) : undefined;
 

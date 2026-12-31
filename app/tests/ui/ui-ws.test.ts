@@ -2609,6 +2609,67 @@ describe("UI WebSocket /ws/ui", () => {
     }
   });
 
+  it("sends rowTarget only to clients that negotiated it, on every journal transport", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const { port, close, settle } = await startUiWsTestServer();
+    const sockets: WebSocket[] = [];
+    try {
+      const { taskId, agentA, cookie } = await seedCatchUpFixture(port, "rowtargets");
+      const rowTarget = { ref: "unc://p/artifact/1" };
+      const append = async () => {
+        await appendTaskEvent(db, {
+          taskId,
+          agentId: agentA,
+          eventType: "McpToolCall",
+          source: "agent",
+          payload: { type: "McpToolCall", tool: "present_file", args: "{}", rowTarget },
+        });
+        await appendTaskEvent(db, { taskId, ...userChat("sibling row") });
+      };
+      await append();
+      const { GET } = await import("@/app/api/task-events/[taskId]/route");
+      const viewers = [];
+      for (const params of ["", "&boundFeedback=1&crossTaskKinds=1", "&rowTargets=1"]) {
+        const call = { type: "McpToolCall", tool: "present_file", args: "{}" };
+        const expected = params.includes("rowTargets") ? { ...call, rowTarget } : call;
+        const check = (frames: string[]) => {
+          const received = wireEventsFromFrames(frames);
+          expect(
+            received.flatMap(({ payload }) => (payload.type === "McpToolCall" ? [payload] : [])),
+          ).toStrictEqual([expected]);
+          expect(received.some(({ payload }) => payload.type === "UserChat")).toBe(true);
+        };
+        const res = await GET(
+          new Request(`http://localhost/api/task-events/${taskId}?verbose=1${params}`, {
+            headers: { cookie },
+          }),
+          { params: Promise.resolve({ taskId }) },
+        );
+        check([await res.text()]);
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${String(port)}/ws/ui?taskId=${encodeURIComponent(taskId)}&verbose=1${params}`,
+          { headers: { Origin: resolvePublicOrigin(), Cookie: cookie } },
+        );
+        sockets.push(ws);
+        const replay = recordFrames(ws);
+        await new Promise<void>((resolve, reject) => {
+          ws.once("open", resolve);
+          ws.once("error", reject);
+        });
+        await settle();
+        check(replay());
+        viewers.push({ check, live: recordFrames(ws) });
+      }
+      await append();
+      await settle();
+      for (const { check, live } of viewers) check(live());
+    } finally {
+      for (const ws of sockets) ws.close();
+      await close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("negotiates cross-task kinds on HTTP warm-up, replay and live sockets and echoes the applied capabilities", async () => {
     const { db, pglite } = await createTestDatabase();
     const { port, close, settle } = await startUiWsTestServer();

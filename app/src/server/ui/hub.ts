@@ -10,7 +10,7 @@ import { events } from "@/server/db/schema";
 import {
   isUiHiddenJournalEvent,
   uiEventWireFromRow,
-  legacyFeedbackWire,
+  wireForCapabilities,
   NO_UI_WIRE_CAPABILITIES,
   uiWireAdmitsRow,
   type UiWireCapabilities,
@@ -29,6 +29,7 @@ import {
   type UiTaskSocketIdentity,
 } from "@/server/ui/membership-authority";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import type { UiEventWire } from "@/lib/ui-event-wire";
 
 export type EventRow = typeof events.$inferSelect;
 /** A replicated event by id: the receiver loads the row inside the task's publication slot. */
@@ -75,6 +76,17 @@ export interface HeldUiTaskSubscription {
    * non-transcript frames.
    */
   releaseIfEmpty: (onRelease: (resync: boolean) => void) => boolean;
+}
+
+/** The row's text for each client's capabilities, serialized once per wire shape. */
+function wireTexts(wire: UiEventWire): (capabilities: UiWireCapabilities) => string {
+  const full = JSON.stringify(wire);
+  let withheld: string | undefined;
+  return (capabilities) => {
+    const shape = wireForCapabilities(wire, capabilities);
+    // One row has one kind of optional shape, so everything withheld is one text.
+    return shape === wire ? full : (withheld ??= JSON.stringify(shape));
+  };
 }
 
 export function createUiHub(replication: () => BrowserPublicationPort = browserPublications) {
@@ -227,8 +239,7 @@ export function createUiHub(replication: () => BrowserPublicationPort = browserP
     subscribers: Map<WebSocket, UiTaskSubscriber>,
     row: EventRow,
     visibility: VerbosityInput,
-    text: string,
-    legacyText = text,
+    textFor: (capabilities: UiWireCapabilities) => string,
   ): UiTaskFanoutCandidate[] {
     const candidates: UiTaskFanoutCandidate[] = [];
     const resetId = row.payload.type === "ConversationReset" ? row.id : null;
@@ -246,7 +257,7 @@ export function createUiHub(replication: () => BrowserPublicationPort = browserP
             subscriber.sentResets.add(resetId);
           }
           try {
-            ws.send(subscriber.capabilities.boundFeedback ? text : legacyText);
+            ws.send(textFor(subscriber.capabilities));
           } catch (err) {
             console.error(`[ws-ui] Error sending event to subscriber:`, err);
           }
@@ -277,13 +288,9 @@ export function createUiHub(replication: () => BrowserPublicationPort = browserP
     // `submit_plan`, so the coordinator got a Zod dump instead of the instruction
     // while the anchor row it was counted against stayed committed. A row the UI
     // cannot render is a UI bug; it must not become a write-path failure.
-    let text: string;
-    let legacyText: string | undefined;
+    let textFor: (capabilities: UiWireCapabilities) => string;
     try {
-      const wire = uiEventWireFromRow(row);
-      text = JSON.stringify(wire);
-      if (wire.payload.type === "FeedbackRequested")
-        legacyText = JSON.stringify(legacyFeedbackWire(wire));
+      textFor = wireTexts(uiEventWireFromRow(row));
     } catch (err) {
       console.error(
         `[ws-ui] Unserializable event ${row.id} (${row.eventType}) on task ${row.taskId}:`,
@@ -303,7 +310,7 @@ export function createUiHub(replication: () => BrowserPublicationPort = browserP
       tool: payload.tool ?? null,
       uncover: row.payload.type === "McpToolCall" ? row.payload.uncover : undefined,
     };
-    await admission(eventCandidates(set, row, visibility, text, legacyText));
+    await admission(eventCandidates(set, row, visibility, textFor));
   }
 
   /** Handoff content is projected for each human while the live authority locks remain held. */
@@ -318,7 +325,7 @@ export function createUiHub(replication: () => BrowserPublicationPort = browserP
         if (!visible) return;
         if (visible.payload.type === "SystemInput" && !isSystemInputKind(visible.payload.kind))
           return;
-        const text = JSON.stringify(uiEventWireFromRow(visible));
+        const textFor = wireTexts(uiEventWireFromRow(visible));
         const payload = visible.payload as Partial<Record<"kind" | "tool", string>>;
         const candidates = eventCandidates(
           new Map([[subscriber.ws, subscriber]]),
@@ -329,7 +336,7 @@ export function createUiHub(replication: () => BrowserPublicationPort = browserP
             tool: payload.tool ?? null,
             uncover: visible.payload.type === "McpToolCall" ? visible.payload.uncover : undefined,
           },
-          text,
+          textFor,
         );
         await runAuthorizedUiTaskFanoutInTransaction(tx, row.taskId, candidates);
       });

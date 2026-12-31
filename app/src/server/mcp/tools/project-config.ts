@@ -47,7 +47,12 @@ import {
   requireInlineInput,
 } from "@/server/mcp/path-inputs";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
-import type { RunMutationTool, RunTool, ToolRegistrar } from "../register-tools";
+import {
+  withMcpMeta,
+  type RunMutationTool,
+  type RunTool,
+  type ToolRegistrar,
+} from "../register-tools";
 
 /**
  * Manager-only project settings that agents act through: prompt rules (Models
@@ -285,8 +290,8 @@ export function registerManagerProjectConfigTools(
         "delete_prompt_rule",
         input,
         async (toolDb) => {
-          await configCall(() => deletePromptRule(toolDb, projectId, input.id));
-          return { ok: true as const };
+          const name = await configCall(() => deletePromptRule(toolDb, projectId, input.id));
+          return withMcpMeta({ ok: true }, { rowTarget: { name } });
         },
         afterCommit(publishPromptRuleChanged),
       ),
