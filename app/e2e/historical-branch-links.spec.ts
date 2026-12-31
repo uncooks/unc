@@ -167,7 +167,7 @@ async function projectScenario(page: Page, seed: Seed, forge?: FakeProviderOpRes
     name: "history-" + unique,
     accountId: seed.organizationId,
   });
-  const runtime = await connectFakeRuntime(client, origin, {
+  const runtimeOptions = {
     created,
     ackCommands: true,
     ...(forge
@@ -180,7 +180,8 @@ async function projectScenario(page: Page, seed: Seed, forge?: FakeProviderOpRes
           results: { ProviderOp: forge },
         }
       : {}),
-  });
+  };
+  const runtime = await connectFakeRuntime(client, origin, runtimeOptions);
   const incarnation = crypto.randomUUID();
   const agent = await client.e2e.injectAgent.mutate({
     projectId: project.id,
@@ -208,7 +209,7 @@ async function projectScenario(page: Page, seed: Seed, forge?: FakeProviderOpRes
     agent,
     runtime,
     fixture,
-    created,
+    runtimeOptions,
     origin,
     incarnation,
     projectId: project.id,
@@ -223,8 +224,18 @@ async function scenario(
   forge?: FakeProviderOpResults,
   converted = false,
 ): Promise<Scenario> {
-  const { client, project, task, workflow, agent, runtime, fixture, created, origin, incarnation } =
-    await projectScenario(page, seed, forge);
+  const {
+    client,
+    project,
+    task,
+    workflow,
+    agent,
+    runtime,
+    fixture,
+    runtimeOptions,
+    origin,
+    incarnation,
+  } = await projectScenario(page, seed, forge);
   const pinned = await fixture({
     kind: "pin",
     saveBase: converted,
@@ -249,9 +260,16 @@ async function scenario(
       const identity = { executionGeneration: 0, spawnIncarnationId: incarnation, turnEpoch: 0 };
       const agentId = String(agent.agentId);
       await runtime.close();
+      await expect
+        .poll(
+          async () =>
+            (await client.runtime.listForProject.query({ projectId: project.id })).find(
+              (row) => row.id === runtime.runtimeId,
+            )?.socketConnected,
+        )
+        .toBe(false);
       const replacement = await connectFakeRuntime(client, origin, {
-        created,
-        ackCommands: true,
+        ...runtimeOptions,
         activeAgents: [{ agentId, ...identity, state: "working", pid: 4242 }],
       });
       replacement.rememberAgentIdentity(agentId, identity);
@@ -1827,7 +1845,15 @@ test("draft adoption by an Other task cannot reuse a quick-create preview", asyn
       (r) => r.url().includes("upload.viewer") && r.url().includes(id),
     );
     await openQuickCreate(page, s.projectId);
+    const create = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" && response.url().includes("task.createQuick"),
+    );
     await page.getByRole("button", { name: "Create & open" }).click();
+    expect((await create).ok()).toBe(true);
+    await expect
+      .poll(async () => (await s.client.upload.viewer.query({ id })).taskId)
+      .not.toBeNull();
     const adopted = page
       .getByRole("textbox", { name: "Brief" })
       .locator('a[href="upload://' + id + '"]');

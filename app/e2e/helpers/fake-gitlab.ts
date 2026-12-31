@@ -1246,6 +1246,7 @@ export async function startFakeGitLabProvider(
                   id: 1,
                   path_with_namespace: "fixture/repository",
                   web_url: repoUrl,
+                  http_url_to_repo: `${repoUrl}.git`,
                   default_branch: "main",
                   archived: false,
                   repository_access_level: "private",
