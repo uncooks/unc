@@ -207,7 +207,9 @@ async function settingsTab(page: Page, label: string, tab: string) {
 }
 async function chooseForgeField(page: Page, form: Locator, label: string, name: string) {
   await form.getByRole("combobox", { name: label, exact: true }).click();
-  await page.getByRole("option", { name, exact: true }).click();
+  const option = page.getByRole("option", { name, exact: true });
+  await expect(option).toBeVisible();
+  await option.click();
 }
 async function seedAvailabilityLoop(f: Fixture, eventTypes: string[]) {
   return f.client.loop.create.mutate({
@@ -771,8 +773,6 @@ test.describe("Loops settings", () => {
       runtime = f.runtime;
       await page.setViewportSize({ width, height: 900 });
       const notice = page.getByTestId("forge-automation-notice");
-      const configure = notice.getByTestId("forge-automation-configure");
-      const change = notice.getByTestId("forge-automation-change");
       await expect(notice).toHaveCount(0);
       const forge = await f.client.e2e.seedForgeConnection.mutate({
         projectId: f.project.id,
@@ -787,8 +787,15 @@ test.describe("Loops settings", () => {
       });
       await reopenLoops(page, f);
       await expect(notice).toContainText("Forge automation not configured");
-      await expect(configure).toBeEnabled();
-      await expect(configure).toHaveClass(/btn-attention/);
+      const repositoryLink = notice.getByRole("button", { name: "Repository & Git", exact: true });
+      const row = page
+        .locator(`[id="forge-${forge.remoteId}"]`)
+        .getByTestId("forge-automation-row");
+      const configure = row.getByRole("button", { name: "Configure", exact: true });
+      const change = row.getByTestId("forge-automation-change");
+      const openRepository = () => repositoryLink.click();
+      await expect(repositoryLink).toBeEnabled();
+      await expect(repositoryLink).toHaveClass(/btn-attention/);
       await expect(page.getByRole("button", { name: "Forge events", exact: true })).toHaveClass(
         /btn-ghost/,
       );
@@ -802,9 +809,16 @@ test.describe("Loops settings", () => {
         await member.page.setViewportSize({ width, height: 900 });
         const memberNotice = member.page.getByTestId("forge-automation-notice");
         await expect(memberNotice).toContainText("Forge automation not configured");
-        await expect(memberNotice.getByTestId("forge-automation-configure")).toHaveCount(0);
         await expect(memberNotice).toContainText(
           "Choose a runtime, workflows and member to activate forge automation.",
+        );
+        await memberNotice.getByRole("button", { name: "Repository & Git", exact: true }).click();
+        const memberRow = member.page
+          .locator(`[id="forge-${forge.remoteId}"]`)
+          .getByTestId("forge-automation-row");
+        await expect(memberRow).toContainText("Ask an organization admin to manage automation.");
+        await expect(memberRow.getByRole("button", { name: "Configure", exact: true })).toHaveCount(
+          0,
         );
       } finally {
         await member.context.close();
@@ -828,8 +842,15 @@ test.describe("Loops settings", () => {
         results: { ProviderOp: { probe } },
       });
       await reopenLoops(page, f);
+      await openRepository();
       await configure.click();
       const form = page.getByTestId("forge-automation-form");
+      async function expectFieldError(label: string, message: string) {
+        const field = form.getByRole("combobox", { name: label, exact: true });
+        await expect(field).toHaveAttribute("aria-invalid", "true");
+        await field.hover();
+        await expect(page.locator('[data-slot="tooltip-content"][data-open]')).toHaveText(message);
+      }
       await expect(page.getByText("Connect forge automation", { exact: true })).toBeVisible();
       await expect(form.getByRole("button", { name: "Connect", exact: true })).toBeDisabled();
       for (const label of ["Runtime", "Code workflow", "Conversation workflow", "Run as"])
@@ -839,13 +860,9 @@ test.describe("Loops settings", () => {
       await chooseForgeField(page, form, "Conversation workflow", conversation.name);
       await chooseForgeField(page, form, "Run as", selectedRunAs.name);
       await form.getByRole("button", { name: "Connect", exact: true }).click();
-      await expect(form.getByRole("alert")).toHaveCount(1);
-      await expect(form.getByRole("alert")).toHaveText(
+      await expectFieldError(
+        "Runtime",
         "A dedicated runtime can only run tasks created by its assignee — choose a shared runtime or use Initiator routing.",
-      );
-      await expect(form.getByRole("combobox", { name: "Runtime", exact: true })).toHaveAttribute(
-        "aria-invalid",
-        "true",
       );
       for (const label of ["Code workflow", "Conversation workflow", "Run as"])
         await expect(form.getByRole("combobox", { name: label, exact: true })).toHaveAttribute(
@@ -858,21 +875,16 @@ test.describe("Loops settings", () => {
       await form.getByRole("button", { name: "Connect", exact: true }).click();
       await expect(form).toHaveCount(0);
       await expect(page.getByTestId("forge-automation-notice")).toHaveCount(0);
-      await settingsTab(page, "General", "general");
       await expect(
-        page.getByText(
-          `Connection defaults: Runtime: Incoming runtime · Code: ${f.workflow.name}`,
-          {
-            exact: true,
-          },
-        ),
-      ).toBeVisible();
-      await expect(
-        page.getByText(`Conversation: ${conversation.name} · Run as: ${selectedRunAs.name}`, {
+        row.getByText(`Connection defaults: Runtime: Incoming runtime · Code: ${f.workflow.name}`, {
           exact: true,
         }),
       ).toBeVisible();
-      const row = page.getByTestId("forge-automation-row");
+      await expect(
+        row.getByText(`Conversation: ${conversation.name} · Run as: ${selectedRunAs.name}`, {
+          exact: true,
+        }),
+      ).toBeVisible();
       for (const name of ["Reconnect", "Change", "Edit loops"])
         await expect(row.getByRole("button", { name, exact: true })).toHaveClass(/btn-ghost/);
       if (width < 640) {
@@ -929,16 +941,19 @@ test.describe("Loops settings", () => {
       const reconnectResponse = page.waitForResponse(
         (response) =>
           response.request().method() === "POST" &&
-          response.url().includes("project.connectForgeAutomation"),
+          response.url().includes("projectRemotes.connectForgeAutomation"),
       );
       await page.getByRole("button", { name: "Reconnect", exact: true }).click();
       const reconnected = await reconnectResponse;
       expect(reconnected.ok()).toBe(true);
+      expect(reconnected.request().postDataJSON()).toMatchObject({
+        "0": { json: { remoteId: forge.remoteId } },
+      });
       expect(z.array(jsonValueSchema).parse(await reconnected.json())).toMatchObject([
         { result: { data: { json: { configured: true } } } },
       ]);
       await expect(page.getByRole("button", { name: "Reconnect", exact: true })).toBeEnabled();
-      await expect(page.getByRole("status").filter({ hasText: "Loops up to date" })).toBeVisible();
+      await expect(row).toContainText(`Code: ${f.workflow.name}`);
       await screenshot(page, `forge-configured-buttons-${String(width)}`);
       await settingsTab(page, "Loops", "loops");
       await expect(page.getByTestId("forge-automation-notice")).toHaveCount(0);
@@ -946,6 +961,13 @@ test.describe("Loops settings", () => {
       await expect(
         f.client.workflow.delete.mutate({ projectId: f.project.id, id: f.workflow.id }),
       ).rejects.toThrow("current loop heads");
+      const replacement = await f.client.workflow.create.mutate({
+        projectId: f.project.id,
+        name: "Replacement-code",
+        coordinatorRoleId: f.workflow.coordinatorRoleId,
+        roleIds: [],
+      });
+      if (!replacement) throw new Error("Missing replacement workflow");
       await f.client.e2e.seedArchivedForgeWorkflow.mutate({
         projectId: f.project.id,
         workflowId: f.workflow.id,
@@ -963,23 +985,12 @@ test.describe("Loops settings", () => {
       await screenshot(page, `forge-invalid-${String(width)}`);
       await page.getByRole("button", { name: "Back", exact: true }).click();
       await expect(page.getByRole("button", { name: "Reconnect", exact: true })).toHaveCount(0);
-      const replacement = await f.client.workflow.create.mutate({
-        projectId: f.project.id,
-        name: "Replacement-code",
-        coordinatorRoleId: f.workflow.coordinatorRoleId,
-        roleIds: [],
-      });
-      if (!replacement) throw new Error("Missing replacement workflow");
+      await openRepository();
       await change.click();
       await expect(
         form.getByRole("combobox", { name: "Code workflow", exact: true }),
-      ).toContainText(f.workflow.name);
-      await expect(
-        form.getByRole("combobox", { name: "Code workflow", exact: true }),
-      ).toHaveAttribute("aria-invalid", "true");
-      await expect(form.getByRole("alert")).toHaveText(
-        `Code workflow “${f.workflow.name}” is archived.`,
-      );
+      ).toContainText("Unavailable choice");
+      await expectFieldError("Code workflow", `Code workflow “${f.workflow.name}” is archived.`);
       await expect(form.getByRole("button", { name: "Connect", exact: true })).toBeDisabled();
       await screenshot(page, `forge-change-archived-${String(width)}`);
       await chooseForgeField(page, form, "Code workflow", replacement.name);
@@ -1006,7 +1017,7 @@ test.describe("Loops settings", () => {
             loop.systemKey?.endsWith(":converse") ? conversation.id : replacement.id,
           );
       }
-      await settingsTab(page, "General", "general");
+      await expect(row).toBeVisible();
       await expect(row.getByTestId("forge-automation-change")).toBeVisible();
       await expect(page.getByTestId("forge-automation-row")).toContainText(
         `Code: ${replacement.name}`,
@@ -1026,17 +1037,12 @@ test.describe("Loops settings", () => {
       );
       await expect(page.getByTestId("loop-invalid").first()).toBeVisible();
       await expect(page.getByRole("button", { name: "Reconnect", exact: true })).toHaveCount(0);
+      await openRepository();
       await change.click();
       await expect(form.getByRole("combobox", { name: "Run as", exact: true })).toContainText(
-        selectedRunAs.name,
+        "Unavailable choice",
       );
-      await expect(form.getByRole("combobox", { name: "Run as", exact: true })).toHaveAttribute(
-        "aria-invalid",
-        "true",
-      );
-      await expect(form.getByRole("alert")).toHaveText(
-        "Run as member is no longer in this organization.",
-      );
+      await expectFieldError("Run as", "Run as member is no longer in this organization.");
       await screenshot(page, `forge-change-departed-${String(width)}`);
       await chooseForgeField(page, form, "Run as", f.self.name);
       await form.getByRole("button", { name: "Connect", exact: true }).click();
@@ -1077,7 +1083,18 @@ test.describe("Loops settings", () => {
           })
         ).status,
       ).toMatchObject({ state: "unconfigured", ready: false });
-      await expect(page.getByRole("button", { name: "Reconnect", exact: true })).toHaveCount(0);
+      await reopenLoops(page, f);
+      await notice
+        .filter({ hasText: "sibling" })
+        .getByRole("button", { name: "Repository & Git", exact: true })
+        .click();
+      const siblingRow = page
+        .locator(`[id="forge-${sibling.id}"]`)
+        .getByTestId("forge-automation-row");
+      await expect(siblingRow).toContainText("Check repository identity and access");
+      await expect(siblingRow.getByRole("button", { name: "Reconnect", exact: true })).toHaveCount(
+        0,
+      );
 
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
         true,
@@ -1125,6 +1142,7 @@ test.describe("Loops settings", () => {
         await page.getByTestId("loop-events-" + label.id).click();
         await page.getByTestId("loop-open-test-match").click();
         const payload = page.getByTestId("loop-test-payload");
+        await expect(payload).toHaveValue(/"kind": "issue"/);
         const sample = jsonValueSchema.parse(JSON.parse(await payload.inputValue()));
         expect(sample).toMatchObject({
           kind: "issue",
@@ -1160,18 +1178,35 @@ test.describe("Loops settings", () => {
         await page.getByTestId("loop-row-" + ci.id).click();
         await page.getByTestId("loop-events-" + ci.id).click();
         await page.getByTestId("loop-open-test-match").click();
+        await expect(payload).toHaveValue(/"kind": "ci"/);
         await expect(page.getByTestId("loop-test-command")).toHaveCount(0);
         expect(JSON.parse(await payload.inputValue())).toMatchObject({
           kind: "ci",
           state: "failed",
           headSha: "a".repeat(40),
         });
+        // A sample has no pinned machine delivery proof, even with a matching push.
+        const preview = page.waitForResponse(
+          (response) =>
+            response.request().method() === "POST" && response.url().includes("loop.testMatch"),
+        );
         await page.getByTestId("loop-test-run").click();
+        const reply = await preview;
+        expect(reply.ok()).toBe(true);
+        expect(z.array(jsonValueSchema).parse(await reply.json())).toMatchObject([
+          {
+            result: {
+              data: { json: { decision: "ignored", reason: "no_loop", targetTaskId: null } },
+            },
+          },
+        ]);
         await expect(page.getByTestId("loop-test-result")).toHaveAttribute(
           "data-decision",
-          "followup",
+          "ignored",
         );
-        await expect(page.getByTestId("loop-test-result")).toContainText("Would follow up");
+        await expect(page.getByTestId("loop-test-result")).toContainText(
+          "No enabled loop was available to handle this event.",
+        );
         await expect(page.getByTestId("loop-test-match").getByRole("alert")).toHaveCount(0);
         await page.getByTestId("loop-test-result").scrollIntoViewIfNeeded();
         await screenshot(page, "forge-commandless-ci-preview");

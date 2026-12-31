@@ -1,4 +1,5 @@
 import { expect, type Locator, type Page, type Route, type WebSocketRoute } from "@playwright/test";
+import { clientCheckpoint } from "./client-checkpoint";
 import { readClientCacheStore } from "./client-db";
 import type { CommandRow } from "@/lib/command-contract";
 import type { JsonObject, JsonValue } from "@/lib/json-value";
@@ -153,20 +154,43 @@ export async function failCommandLookups(page: Page) {
 }
 
 /** Install before navigation, then hold only after the initial task is ready. */
-export async function gateCommandFrames(page: Page) {
+export async function gateCommandFrames(page: Page, initialProjectRefresh?: string) {
   let held = false;
+  const subscribed = Promise.withResolvers<WebSocketRoute>();
   const frames: { socket: WebSocketRoute; message: string | Buffer }[] = [];
+  const projectRefreshes: { socket: WebSocketRoute; message: string }[] = [];
   await page.routeWebSocket(/\/ws\/(?:ui|user)(?:\?|$)/, (socket) => {
     const server = socket.connectToServer();
+    const userStream = new URL(socket.url()).pathname === "/ws/user";
     socket.onMessage((message) => {
       server.send(message);
     });
     server.onMessage((message) => {
-      if (held) frames.push({ socket, message });
-      else socket.send(message);
+      if (held) {
+        frames.push({ socket, message });
+        return;
+      }
+      if (userStream && typeof message === "string") {
+        const signal = JSON.parse(message) as { type: string; projectId?: string };
+        if (
+          signal.type === "projectChanged" &&
+          initialProjectRefresh &&
+          signal.projectId === initialProjectRefresh
+        ) {
+          projectRefreshes.push({ socket, message });
+          return;
+        }
+        if (signal.type === "noticesChanged") subscribed.resolve(socket);
+      }
+      socket.send(message);
     });
   });
   return {
+    flushInitialProjectRefreshes: async () => {
+      initialProjectRefresh = undefined;
+      for (const frame of projectRefreshes.splice(0)) frame.socket.send(frame.message);
+      await clientCheckpoint(page, [await subscribed.promise]);
+    },
     hold: () => {
       held = true;
     },

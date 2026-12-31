@@ -192,13 +192,15 @@ async function createProjectWithCoordinator(prefix: string, withRepo = true) {
 /** Drag sidebar row `taskId` onto project `targetProjectId`'s header and drop it there. */
 async function dragRowToProject(page: Page, taskId: string, targetProjectId: string) {
   const row = page.getByTestId(`sidebar-task-link-${taskId}`);
-  await expect(row).toBeVisible({ timeout: UI_TIMEOUT });
+  await row.scrollIntoViewIfNeeded();
+  await expect(row).toBeInViewport({ ratio: 1 });
   const from = await stableCentre(row, taskId);
   await page.mouse.move(from.x, from.y);
   await page.mouse.down();
   await page.mouse.move(from.x, from.y - 12, { steps: 4 });
   await expect(row).toHaveAttribute("data-dragging", /.*/);
   const header = page.getByTestId(`sidebar-project-link-${targetProjectId}`);
+  await expect(header).toBeInViewport();
   const to = await stableCentre(header, targetProjectId);
   await page.mouse.move(to.x, to.y, { steps: 12 });
   await expect(page.getByTestId(`sidebar-project-drop-${targetProjectId}`)).toHaveAttribute(

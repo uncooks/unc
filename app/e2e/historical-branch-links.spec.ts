@@ -18,6 +18,11 @@ import {
   type FakeRuntime,
 } from "./helpers/fake-runtime";
 import { readTaskEventRows, writeClientCacheRows } from "./helpers/client-db";
+import {
+  clientCheckpoint,
+  installClientWorkObserver,
+  waitForClientCheckpoint,
+} from "./helpers/client-checkpoint";
 import { waitForCheckpointedTask } from "./helpers/cache-first";
 import { loginViaApi, signInThroughForm, skipEmptyWelcome } from "./helpers/login";
 import { sealForAccount } from "./helpers/sealed-secrets";
@@ -862,6 +867,11 @@ for (const mobile of [false, true]) {
       const pinned = { projectId, taskId };
       const resolver = "task.resolveHistoricalCommitLink";
       try {
+        if (change === "switch") {
+          // Keep the setup PAT's hook pass and any retry out of this journey's
+          // positive clicks. The two grant revisions run their own passes below.
+          await client.e2e.setRemoteHookHold.mutate({ ...owner, hold: true });
+        }
         await client.runtimePref.set.mutate({ projectId, runtimeId: s.runtime.runtimeId });
         const { integrationId } = await client.accountGitPat.create.mutate({
           accountId: owner.accountId,
@@ -910,6 +920,20 @@ for (const mobile of [false, true]) {
           }
           expect(probes).toEqual([A.repoUrl]);
           return;
+        }
+        if (change === "gap" || change === "revoke") {
+          // A newly granted PAT also queues hook registration. Its eventual
+          // projectChanged cancels opens unrelated to the hook, so settle that
+          // setup work before measuring the positive click and the held reply.
+          await expect
+            .poll(
+              async () => {
+                const hook = await client.projectRemotes.hookStatus.query({ ...owner, remoteId });
+                return hook.isSet || hook.failure !== null;
+              },
+              { message: "PAT hook registration has settled" },
+            )
+            .toBe(true);
         }
         const calls = captureResolver(page, resolver);
         const hits: string[] = [];
@@ -978,6 +1002,13 @@ for (const mobile of [false, true]) {
           expect
             .poll(() => subscribed && !current?.isClosed(), { message: "user stream subscribed" })
             .toBe(true);
+        const applyPublishedChanges = async () => {
+          await waitForSubscription();
+          // The server sends these markers on the actual task and user streams;
+          // the browser acknowledges them after applying earlier work.
+          const { id, sockets } = await client.e2e.browserCheckpoint.mutate();
+          await waitForClientCheckpoint(page, id, sockets);
+        };
         const chat = page.locator(`.chat-transcript-scroll [data-artifact-id="${artifactId}"]`);
         const reloadDrawer = async () => {
           current = undefined;
@@ -1035,6 +1066,7 @@ for (const mobile of [false, true]) {
             accessRevision,
             access: { mode: "selected_projects", projectIds },
           });
+          return { lifecycleRevision, accessRevision: accessRevision + 1 };
         };
         const resume = Promise.withResolvers<undefined>();
         const userSockets: WebSocketRoute[] = [];
@@ -1044,13 +1076,21 @@ for (const mobile of [false, true]) {
             socket.connectToServer();
             userSockets.push(socket);
           });
+          await installClientWorkObserver(page);
         }
+        if (change === "switch") await installClientWorkObserver(page);
         probes.length = 0;
         await openTask(page, taskId, mobile);
         await activate(chat, mobile);
         await copy();
         expect(calls).toHaveLength(0);
         expect(probes).toEqual([]);
+        if (change === "gap") {
+          await waitForSubscription();
+          const socket = userSockets[0];
+          if (!socket) throw new Error("Missing subscribed user socket");
+          await clientCheckpoint(page, [socket]);
+        }
         expect(await activateSha(destination)).toEqual([A.repoUrl]);
         const holdReply = async (expected: string | null) => {
           await waitForSubscription();
@@ -1199,16 +1239,7 @@ for (const mobile of [false, true]) {
           ]),
         );
         await consumed;
-        await page.evaluate(
-          () =>
-            new Promise<void>((resolve) =>
-              requestAnimationFrame(() =>
-                requestAnimationFrame(() => {
-                  resolve();
-                }),
-              ),
-            ),
-        );
+        await applyPublishedChanges();
         await activate(sidebar, mobile);
         await copy();
         expect(await activateSha(destination)).toEqual([A.repoUrl]);
@@ -1227,14 +1258,92 @@ for (const mobile of [false, true]) {
         } finally {
           release.resolve(undefined);
         }
+        const restoredArtifact = page.waitForResponse(async (response) => {
+          const url = new URL(response.url());
+          const index = decodeURIComponent(url.pathname)
+            .replace(/^\/api\/trpc\//, "")
+            .split(",")
+            .indexOf("task.artifactSlice");
+          if (index < 0 || !response.ok() || !url.searchParams.get("input")?.includes(taskId))
+            return false;
+          interface ArtifactSlice {
+            result?: {
+              data?: { json?: { artifacts?: { id: string; refData: { sha?: string } }[] } };
+            };
+          }
+          const json = (await response.json().catch(() => undefined)) as
+            | ArtifactSlice
+            | ArtifactSlice[]
+            | undefined;
+          const entry = Array.isArray(json) ? json[index] : json;
+          return (
+            entry?.result?.data?.json?.artifacts?.some(
+              (artifact) => artifact.id === artifactId && artifact.refData.sha === sha,
+            ) ?? false
+          );
+        });
         await rewrite(sha);
-        await expect(action).toHaveText("aaaaaaa");
+        await restoredArtifact;
+        await applyPublishedChanges();
+        await expect(action).toHaveText(sha.slice(0, 7));
         expect(await activateSha(destination)).toEqual([A.repoUrl]);
-        await grant([]);
+        const target = { accountId: owner.accountId, integrationId };
+        const remoteIds = [remoteId, b.id].sort();
+        expect(
+          setup.remotes
+            .filter((remote) => remote.ready)
+            .map((remote) => remote.id)
+            .sort(),
+        ).toEqual(remoteIds);
+        const waitForPatPasses = async (
+          {
+            lifecycleRevision,
+            accessRevision,
+          }: { lifecycleRevision: number; accessRevision: number },
+          targets: { remoteId: string; previousGeneration?: number }[],
+        ) => {
+          const result: { passes?: { remoteId: string; demandGeneration: number }[] } = {};
+          await expect
+            .poll(
+              async () => {
+                result.passes =
+                  (await client.e2e.patHookCheckpoint.mutate({
+                    ...owner,
+                    integrationId,
+                    lifecycleRevision,
+                    accessRevision,
+                    targets,
+                  })) ?? undefined;
+                return result.passes !== undefined;
+              },
+              { message: "exact PAT attachment passes" },
+            )
+            .toBe(true);
+          if (!result.passes) throw new Error("Missing PAT checkpoint");
+          expect(result.passes.map((pass) => pass.remoteId).sort()).toEqual(remoteIds);
+          return result.passes;
+        };
+        let passes = await waitForPatPasses(
+          await client.accountGitPat.get.query(target),
+          remoteIds.map((id) => ({ remoteId: id })),
+        );
+        const settleGrantChange = async (restoring: boolean) => {
+          await waitForSubscription();
+          const version = await grant(restoring ? [projectId] : []);
+          passes = await waitForPatPasses(
+            version,
+            passes.map(({ remoteId, demandGeneration }) => ({
+              remoteId,
+              previousGeneration: demandGeneration,
+            })),
+          );
+          await applyPublishedChanges();
+        };
+        await settleGrantChange(false);
         await reloadDrawer();
         await copy();
         expect(await activateSha(null)).toEqual([]);
-        await grant([projectId]);
+        await settleGrantChange(true);
         await reloadDrawer();
         await copy();
         expect(await activateSha(destination)).toEqual([A.repoUrl]);
@@ -1292,7 +1401,12 @@ for (const mobile of [false, true]) {
         expect(tabs.every((t) => t.isClosed())).toBe(true);
         expect(hits).toEqual([destination, destination, destination, destination, destination]);
       } finally {
-        await s.runtime.close();
+        try {
+          if (change === "switch")
+            await client.e2e.setRemoteHookHold.mutate({ ...owner, hold: false });
+        } finally {
+          await s.runtime.close();
+        }
       }
     }
 

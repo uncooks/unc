@@ -36,6 +36,7 @@ import {
 import { seedDeliveryFailures } from "@/server/e2e/delivery-failure-fixture";
 import { emailE2eProcedures } from "@/server/e2e/email-fixture";
 import { forgeE2eProcedures } from "@/server/e2e/forge-fixture";
+import { remoteHookE2eProcedures } from "@/server/e2e/remote-hook-fixture";
 import { handoffE2eProcedures } from "@/server/e2e/handoff-fixture";
 import { inboxFlowE2eProcedures } from "@/server/e2e/inbox-flow-fixture";
 import { registerLoopFixtureTrigger } from "@/server/e2e/loop-fixture";
@@ -271,6 +272,10 @@ import {
   lockProjectInsertFence,
 } from "@/server/engine/serials";
 import { buildSystemInputPayload } from "@/server/engine/system-input-payload";
+import { acquireGoalChildEntry } from "@/server/engine/goal-child-entry";
+import { withTerminalLeaseNotificationTransaction } from "@/server/notifications/notifications";
+import { takeTaskEntitySources } from "@/server/scheduler/dispatch-collection";
+import { taskEntityDependencySourceEnum } from "@/server/task-state/entity-dependencies";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { insertTodoWithSeq } from "@/server/engine/todo-create";
 import {
@@ -1237,6 +1242,7 @@ export const e2eRouter = router({
     }),
   ...handoffE2eProcedures,
   ...forgeE2eProcedures,
+  ...remoteHookE2eProcedures,
   ...slackDmTimeE2eProcedures,
   ...emailE2eProcedures,
   ...slackFileE2eProcedures,
@@ -4725,31 +4731,55 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         throw new TRPCError({ code: "FORBIDDEN", message: "E2E-only endpoint" });
       }
       await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
-      const [task] = await ctx.db
-        .select({ projectId: tasks.projectId })
-        .from(tasks)
-        .where(eq(tasks.id, input.taskId))
-        .limit(1);
-      if (task?.projectId !== input.projectId) {
-        throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
-      }
-      const state = await resolveTaskState(ctx.db, input.taskId);
-      if (state?.phase !== "execute") {
-        throw new TRPCError({
-          code: "PRECONDITION_FAILED",
-          message: "Successful terminal fixture requires a running task",
-        });
-      }
-      const closed = await claimTaskCloseTransition(ctx.db, input.taskId, {
-        status: "completed",
-        cause: "user",
-        commandId: `e2e-close-running-success:${input.taskId}:${String(input.expectedRevision ?? state.revision)}`,
-        ingress: "browser",
-        expectedRevision: input.expectedRevision ?? state.revision,
+      const boundary = productionTaskEntityMutationBoundary(ctx.db);
+      const settlement = await boundary.settleForPublication(
+        withTerminalLeaseNotificationTransaction(ctx.db, async (tx) => {
+          const [task] = await tx
+            .select({ projectId: tasks.projectId, parentTaskId: tasks.parentTaskId })
+            .from(tasks)
+            .where(eq(tasks.id, input.taskId))
+            .limit(1);
+          if (task?.projectId !== input.projectId) {
+            throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+          }
+          await acquireGoalChildEntry(tx, input.taskId, task.parentTaskId);
+          const state = await resolveTaskState(tx, input.taskId);
+          if (state?.phase !== "execute") {
+            throw new TRPCError({
+              code: "PRECONDITION_FAILED",
+              message: "Successful terminal fixture requires a running task",
+            });
+          }
+          const closed = await claimTaskCloseTransition(tx, input.taskId, {
+            status: "completed",
+            cause: "user",
+            commandId: `e2e-close-running-success:${input.taskId}:${String(input.expectedRevision ?? state.revision)}`,
+            ingress: "browser",
+            expectedRevision: input.expectedRevision ?? state.revision,
+          });
+          if (closed === null) {
+            throw new TRPCError({ code: "CONFLICT", message: "Task is already terminal" });
+          }
+          const sources = takeTaskEntitySources(tx, input.taskId);
+          const mutation = await boundary.captureCommittedBatchInTransaction(tx, [
+            {
+              taskId: input.taskId,
+              sources: [
+                "reducer",
+                ...taskEntityDependencySourceEnum.filter((source) => sources.includes(source)),
+              ],
+            },
+          ]);
+          return { ...mutation, value: null };
+        }),
+        [input.taskId],
+      );
+      await publishCommittedTaskMutation(ctx.db, {
+        taskId: input.taskId,
+        projectId: input.projectId,
+        signals: [{ tag: "taskChanged" }, { tag: "taskListChanged" }],
+        settlement,
       });
-      if (closed === null) {
-        throw new TRPCError({ code: "CONFLICT", message: "Task is already terminal" });
-      }
       const terminal = await resolveTaskState(ctx.db, input.taskId);
       if (terminal === null) throw new Error("Closed task state is missing");
       return { ok: true as const, state: terminal };

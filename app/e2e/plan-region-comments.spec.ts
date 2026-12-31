@@ -1113,10 +1113,12 @@ test.describe("Plan region comments — select to comment", () => {
       await page.getByRole("button", { name: "Discuss", exact: true }).click();
       await page.getByTestId("plan-review-open-primary").click();
       await expect(note).toHaveText("A");
-      await page.getByTestId("content-mode-changes").click();
+      const changes = page.getByTestId("content-mode-changes");
+      await changes.click();
+      await expect(changes).toHaveAttribute("aria-selected", "true");
       await note.press("ControlOrMeta+a");
       await note.pressSequentially("General only from Changes");
-      await page.keyboard.press("ControlOrMeta+Enter");
+      await note.press("ControlOrMeta+Enter");
       await expect.poll(() => gate.calls.length).toBe(1);
       expect(gate.calls[0]?.input.comments).toEqual([
         { quote: "", body: "General only from Changes" },
