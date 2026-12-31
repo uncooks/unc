@@ -621,6 +621,9 @@ async function expectFullPageCanvasScreenshot(
   };
   const expandedLayout = await page.addStyleTag({
     content: `
+      /* The internal build adds a map shortcut to the sidebar. Keep the
+         shared Canvas evidence independent of that navigation action. */
+      [data-testid^="sidebar-project-mindmap-"] { display: none !important; }
       html, body {
         height: auto !important;
         overflow-y: visible !important;

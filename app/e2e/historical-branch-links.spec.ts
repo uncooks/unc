@@ -18,6 +18,7 @@ import {
   type FakeRuntime,
 } from "./helpers/fake-runtime";
 import { readTaskEventRows, writeClientCacheRows } from "./helpers/client-db";
+import { clientCheckpoint, installClientWorkObserver } from "./helpers/client-checkpoint";
 import { waitForCheckpointedTask } from "./helpers/cache-first";
 import { loginViaApi, signInThroughForm, skipEmptyWelcome } from "./helpers/login";
 import { sealForAccount } from "./helpers/sealed-secrets";
@@ -911,6 +912,20 @@ for (const mobile of [false, true]) {
           expect(probes).toEqual([A.repoUrl]);
           return;
         }
+        if (change === "gap" || change === "revoke") {
+          // A newly granted PAT also queues hook registration. Its eventual
+          // projectChanged cancels opens unrelated to the hook, so settle that
+          // setup work before measuring the positive click and the held reply.
+          await expect
+            .poll(
+              async () => {
+                const hook = await client.projectRemotes.hookStatus.query({ ...owner, remoteId });
+                return hook.isSet || hook.failure !== null;
+              },
+              { message: "PAT hook registration has settled" },
+            )
+            .toBe(true);
+        }
         const calls = captureResolver(page, resolver);
         const hits: string[] = [];
         const destination = A.repoUrl + "/commit/" + sha;
@@ -1044,6 +1059,7 @@ for (const mobile of [false, true]) {
             socket.connectToServer();
             userSockets.push(socket);
           });
+          await installClientWorkObserver(page);
         }
         probes.length = 0;
         await openTask(page, taskId, mobile);
@@ -1051,6 +1067,12 @@ for (const mobile of [false, true]) {
         await copy();
         expect(calls).toHaveLength(0);
         expect(probes).toEqual([]);
+        if (change === "gap") {
+          await waitForSubscription();
+          const socket = userSockets[0];
+          if (!socket) throw new Error("Missing subscribed user socket");
+          await clientCheckpoint(page, [socket]);
+        }
         expect(await activateSha(destination)).toEqual([A.repoUrl]);
         const holdReply = async (expected: string | null) => {
           await waitForSubscription();
@@ -1230,11 +1252,29 @@ for (const mobile of [false, true]) {
         await rewrite(sha);
         await expect(action).toHaveText("aaaaaaa");
         expect(await activateSha(destination)).toEqual([A.repoUrl]);
-        await grant([]);
+        const coveredAttachments = setup.remotes.filter((remote) => remote.ready).length;
+        expect(coveredAttachments).toBe(2);
+        const settleGrantChange = async (restoring: boolean) => {
+          await waitForSubscription();
+          sawGrantCoverage = false;
+          grantProjectChanges = 0;
+          await grant(restoring ? [projectId] : []);
+          // Each covered attachment reconciles and publishes projectChanged.
+          // Revoking also publishes the direct grant loss. Drain the frames
+          // on this socket before the reload can hide a late cancellation.
+          await expect
+            .poll(() => grantProjectChanges, {
+              message: restoring
+                ? "regrant reconciles both remotes"
+                : "grant loss and both reconcilers",
+            })
+            .toBeGreaterThanOrEqual(coveredAttachments + (restoring ? 0 : 1));
+        };
+        await settleGrantChange(false);
         await reloadDrawer();
         await copy();
         expect(await activateSha(null)).toEqual([]);
-        await grant([projectId]);
+        await settleGrantChange(true);
         await reloadDrawer();
         await copy();
         expect(await activateSha(destination)).toEqual([A.repoUrl]);

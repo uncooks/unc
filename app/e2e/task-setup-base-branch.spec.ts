@@ -35,6 +35,7 @@ import { createTrpcClient } from "./helpers/trpc-client";
 import { gotoResolved } from "./helpers/nav";
 import { holdCacheNetwork, holdCacheNetworkStaged } from "./helpers/cache-first";
 import { readTaskSliceRows, readCheckpointRows } from "./helpers/client-db";
+import { installClientWorkObserver } from "./helpers/client-checkpoint";
 import { gateCommandFrames, gateCommandProcedure } from "./helpers/command-outbox";
 import { connectFakeRuntime, type FakeRuntime } from "./helpers/fake-runtime";
 import { registerGithubInstallation } from "./helpers/fake-forge-oauth";
@@ -1047,6 +1048,7 @@ test.describe("task setup: base branch with several remotes", () => {
   }
   async function clearOnly(page: Page) {
     await page.keyboard.press("Escape");
+    await expect(page.getByTestId("mention-popover").filter({ visible: true })).toHaveCount(0);
     for (let left = " #only".length; left > 0; left -= 1) await page.keyboard.press("Backspace");
     await expect(page.getByRole("textbox", { name: "Content", exact: true })).toHaveText(
       "See README for the layout.",
@@ -1677,6 +1679,8 @@ test.describe("task setup: base branch with several remotes", () => {
     test.setTimeout(120_000);
     const client = await apiClient(page);
     const taskId = await createSetupTask(client, { projectId, workflowId, title: "Reopened" });
+    const frames = await gateCommandFrames(page, projectId);
+    await installClientWorkObserver(page);
     const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
     await page.clock.install({ time: new Date() });
     try {
@@ -1707,9 +1711,15 @@ test.describe("task setup: base branch with several remotes", () => {
       await reopen();
       await expect(listed).toHaveCount(0);
       await clearOnly(page);
+      // Re-establish a cached answer for the timeout cases. A cold read may
+      // retry, but recovering a cached tree gets only one read per opening.
+      stub.deny(originId, false);
+      await reopen();
+      await expect(listed).toBeVisible();
+      await clearOnly(page);
+      await page.clock.fastForward(11_000);
       // A transient failure is the opening's one read too: the failure shows
       // at once, with no retry pending, and nothing is asked until # opens anew.
-      stub.deny(originId, false);
       stub.failNext(originId, "main", "TIMEOUT", "Provider timed out");
       const timedOut = stub.reads.length + 1;
       await reopen();
@@ -1736,6 +1746,7 @@ test.describe("task setup: base branch with several remotes", () => {
       await reopen();
       await expect(listed).toBeVisible();
       await clearOnly(page);
+      await frames.flushInitialProjectRefreshes();
     } finally {
       stub.deny(originId, false);
       await stub.dispose();
@@ -2479,9 +2490,14 @@ test.describe("task setup: a goal's new base branch through the real router", ()
   /** Open the pair editor and type a pair; Enter commits it. */
   async function typePair(page: Page, remoteName: string, branch: string, commit = true) {
     const view = ui(page);
+    await expect(view.rest).toBeEnabled();
     await view.rest.click();
+    await expect(view.branch).toBeEditable();
     await view.remote.click();
-    await page.getByRole("option", { name: remoteName, exact: true }).click();
+    const option = page.getByRole("option", { name: remoteName, exact: true });
+    await option.click();
+    await expect(view.remote).toHaveAttribute("aria-expanded", "false");
+    await expect(view.remote.locator('[data-slot="select-value"]')).toHaveText(remoteName);
     await view.branch.fill(branch);
     if (commit) await view.branch.press("Enter");
   }
@@ -2702,12 +2718,18 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     try {
       await client.runtimePref.set.mutate({ projectId, runtimeId: dedicated.runtimeId });
       const taskId = await createCodeTask(client, target);
-      const frames = await gateCommandFrames(page);
+      const frames = await gateCommandFrames(page, projectId);
+      await installClientWorkObserver(page);
       await openTask(page, taskId);
       const view = ui(page);
       await expect(view.rest).toHaveText("origin/main", { timeout: 20_000 });
       await expect(page.getByText("Viewer only", { exact: true })).toBeVisible();
       await typePair(page, "b", "develop");
+      await expect(view.rest).toHaveText("b/develop");
+      // Apply background project refreshes after the pair write and before
+      // measuring the handoff's dependence on its own acknowledgement.
+      await frames.flushInitialProjectRefreshes();
+      await expect(view.rest).toBeEnabled();
       await expect(view.rest).toHaveText("b/develop");
       // Go must use the write acknowledgement even when neither the card
       // frame nor the confirming snapshot can reach the picker.

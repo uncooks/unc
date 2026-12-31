@@ -426,6 +426,7 @@ test.describe("Project settings (roles, workflows, memories)", () => {
       slug: `library-${unique}`,
     });
 
+    await page.goto("/home");
     await ensureProviderRuntime(page);
     await attachRepositoryWithToken(page, project.id, fakeGitLab.repoUrl, FAKE_GIT_TOKEN);
     await createGitLabWebhooks({ provider: fakeGitLab, baseURL: origin }).ensureRegistered(

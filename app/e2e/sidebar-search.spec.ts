@@ -393,6 +393,8 @@ test.describe("Sidebar global search + N-done collapse", () => {
     await loginViaApi(page, { email: seed.email, password: seed.password });
     await page.goto("/home");
     const input = await openSearchPalette(page, UI_TIMEOUT);
+    await input.focus();
+    await page.clock.install();
     const searches: string[] = [];
     page.on("request", (request) => {
       const url = decodeURIComponent(request.url());
@@ -408,7 +410,16 @@ test.describe("Sidebar global search + N-done collapse", () => {
       [400, `${sharedTerm} alpha`],
     ] as const) {
       searches.length = 0;
-      await input.pressSequentially(query, { delay });
+      await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 60_000);
+      try {
+        for (const [index, letter] of Array.from(query).entries()) {
+          if (index > 0) await page.clock.runFor(delay);
+          await page.keyboard.insertText(letter);
+        }
+        expect(searches).toHaveLength(0);
+      } finally {
+        await page.clock.resume();
+      }
       await expect(page.getByTestId(`search-palette-result-backlog:${taskAId}`)).toBeVisible({
         timeout: UI_TIMEOUT,
       });
