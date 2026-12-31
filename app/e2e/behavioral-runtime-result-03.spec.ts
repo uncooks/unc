@@ -339,7 +339,7 @@ test("RES-03 The user asks for changes on a parked review", async ({ page }, inf
           const cancelled = await observer.waitForPrompt("coordinator", CANCELLATION_NOTICE);
           expect(cancelled.promptText).toContain("Cancellation grants no validation approval.");
           expect(cancelled.promptText).toContain(
-            "Validation could not complete because the validator agent became unavailable.",
+            "Validation could not complete because the validator agent exited with code 73.",
           );
           await observer.waitForTurn("coordinator", CANCELLATION_NOTICE);
           const loss = await observer.waitForPrompt("coordinator", /Worker reviewer_2 exited/);
@@ -348,7 +348,7 @@ test("RES-03 The user asks for changes on a parked review", async ({ page }, inf
           await page.reload();
           await openResultReview(page);
           await expect(page.getByTestId("result-panel")).toContainText(
-            "Validation could not complete because the validator agent became unavailable.",
+            "Validation could not complete because the validator agent exited with code 73.",
           );
           await acceptResult(page);
           await state.waitForPhase("closed");
