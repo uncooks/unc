@@ -51,6 +51,7 @@ import {
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { runtimeUnavailableMessage } from "@/server/runtime/presence";
 import { captureValidationEntityPublication } from "@/server/engine/validation-entity-publication";
+import { withNotificationPublicationTransaction } from "@/server/notifications/notifications";
 import { and, asc, count, eq, inArray, isNotNull, sql, type SQL } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { ulid } from "ulid";
@@ -1018,7 +1019,7 @@ export const runtimeRouter = router({
     .mutation(async ({ ctx, input }) => {
       const { publication, deleted, accountId } = await withRuntimeMutationRetry(async () => {
         const publication = captureValidationEntityPublication(ctx.db);
-        const result = await ctx.db.transaction(async (tx) => {
+        const result = await withNotificationPublicationTransaction(ctx.db, async (tx) => {
           const locked = await lockRuntimeDeletion(tx, [input.id]);
           const accountId = locked.runtimes[0]?.accountId;
           if (!accountId) throw new TRPCError({ code: "NOT_FOUND", message: "Runtime not found" });

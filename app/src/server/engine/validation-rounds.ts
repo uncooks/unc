@@ -4143,31 +4143,36 @@ export async function raisePlanNeedsDecision(
   );
 }
 
-/**
- * A fresh pass lost while others ran leaves its notification to the round's
- * last pass. A completed last pass announces the Plan itself, and a lost fresh
- * one raises the notification with its own loss; any other ending raises it here.
- */
-async function raiseDeferredPlanDecision(
-  tx: Tx,
-  round: typeof validationRounds.$inferSelect,
-  last: { id: string; purpose: string | null; status: SettleValidationPassInput["status"] },
-): Promise<void> {
-  if (round.targetKind !== "plan" || round.planId === null || last.status === "completed") return;
-  if (last.purpose !== "reverify" && last.status === "unavailable") return;
+async function readPlanGate(tx: Tx, taskId: string): Promise<string | null> {
   const [state] = await tx
     .select({ phase: taskStates.phase, planGate: taskStates.planGate })
     .from(taskStates)
-    .where(eq(taskStates.taskId, round.taskId))
+    .where(eq(taskStates.taskId, taskId))
     .limit(1);
-  if (state?.phase !== "plan" || state.planGate !== "awaiting_user") return;
+  return state?.phase === "plan" ? state.planGate : null;
+}
+
+/**
+ * Raise the owner's notification when the round's end itself leaves a Plan with
+ * a lost fresh pass waiting. `recordPlanValidationUnavailable` moves the gate
+ * and raises its own notification for the last loss it records, so the gate has
+ * left `validating` before that round settles. A completed last pass announces
+ * the Plan itself.
+ */
+async function raiseSettledPlanDecision(
+  tx: Tx,
+  round: typeof validationRounds.$inferSelect,
+  input: { gateBefore: string | null; lastStatus: SettleValidationPassInput["status"] },
+): Promise<void> {
+  if (round.targetKind !== "plan" || round.planId === null) return;
+  if (input.gateBefore !== "validating" || input.lastStatus === "completed") return;
+  if ((await readPlanGate(tx, round.taskId)) !== "awaiting_user") return;
   const [lost] = await tx
     .select({ reason: validations.unavailableReason })
     .from(validations)
     .where(
       and(
         eq(validations.roundId, round.id),
-        ne(validations.id, last.id),
         sql`${validations.purpose} IS DISTINCT FROM 'reverify'`,
         eq(validations.status, "unavailable"),
       ),
@@ -4648,6 +4653,7 @@ export async function settleRoundIfTerminal(
               uncheckedPassIds,
             );
         }
+        const gateBefore = await readPlanGate(tx, round.taskId);
         await projectRoundTerminal(tx, round, reason, cancelled || unavailable, undefined, {
           releaseForPublication: !budgetFailed,
         });
@@ -4668,11 +4674,7 @@ export async function settleRoundIfTerminal(
         }
 
         if (!budgetFailed)
-          await raiseDeferredPlanDecision(tx, round, {
-            id: pass.id,
-            purpose: pass.purpose,
-            status: input.status,
-          });
+          await raiseSettledPlanDecision(tx, round, { gateBefore, lastStatus: input.status });
         const materialized = await materializeValidationSettlement(tx, round, {
           targetSettled: !cancelled && !unavailable,
           planMayHold: !budgetFailed,
