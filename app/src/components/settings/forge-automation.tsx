@@ -51,6 +51,7 @@ function choiceIds(value?: StoredForgeAutomationChoices | null) {
 function ChoiceEditor({
   editorKey,
   permission,
+  blocked,
   status,
   options,
   saved,
@@ -62,6 +63,8 @@ function ChoiceEditor({
 }: {
   editorKey: string;
   permission: ReturnType<typeof useForgePermission>;
+  /** The current settings are unread or being checked: keep the draft, hold Connect. */
+  blocked: boolean;
   status: Pick<Status, "invalidFields" | "ready" | "repositoryPath" | "connectionLabel">;
   options: RemoteAutomation["options"];
   saved?: StoredForgeAutomationChoices;
@@ -75,6 +78,7 @@ function ChoiceEditor({
   const [implementWorkflowId, setImplementWorkflowId] = useState(saved?.implementWorkflowId ?? "");
   const [converseWorkflowId, setConverseWorkflowId] = useState(saved?.converseWorkflowId ?? "");
   const [runAsUserId, setRunAsUserId] = useState(saved?.runAsUserId ?? "");
+  const [picked, setPicked] = useState<Partial<Record<ForgeAutomationField, string[]>>>({});
   const submission = useEditorSubmission("forge-automation:" + editorKey);
   const pending = submission.asyncProps["data-async"] === "saving";
   const savedErrors = status.invalidFields;
@@ -147,6 +151,22 @@ function ChoiceEditor({
     empty: string;
     savedValue: string | null | undefined;
   }[];
+  // Select falls back to its initial value when an item it held unregisters, so
+  // every value a picker has held keeps an item after it leaves the options.
+  const choices = (field: (typeof fields)[number]) => {
+    const offered = field.options.map((option) => ({
+      id: option.id,
+      label: field.key === "runtime" ? runtimeChoiceLabel(option) : option.name,
+      disabled: false,
+    }));
+    const held = new Set([field.savedValue, ...(picked[field.key] ?? [])]);
+    const missing = [...held].flatMap((id) =>
+      id && !offered.some((option) => option.id === id)
+        ? [{ id, label: "Unavailable choice", disabled: true }]
+        : [],
+    );
+    return [...missing, ...offered];
+  };
   const locked = pending || !permission.canManage;
   return (
     <form
@@ -154,7 +174,7 @@ function ChoiceEditor({
       data-testid="forge-automation-form"
       onSubmit={(event) => {
         event.preventDefault();
-        if (pending || !permission.canManage) return;
+        if (pending || blocked || !permission.canManage) return;
         submission.submit(async () => {
           if (
             (await save(
@@ -199,6 +219,10 @@ function ChoiceEditor({
                       if (value && value !== field.value) {
                         submission.changed();
                         field.change(value);
+                        setPicked((prev) => ({
+                          ...prev,
+                          [field.key]: [...(prev[field.key] ?? []), value],
+                        }));
                       }
                       if (!pending) reset();
                     }}
@@ -213,28 +237,16 @@ function ChoiceEditor({
                       aria-describedby={describedBy}
                     >
                       <SelectValue placeholder={field.placeholder}>
-                        {(value: string) => {
-                          const option = field.options.find((option) => option.id === value);
-                          return option
-                            ? field.key === "runtime"
-                              ? runtimeChoiceLabel(option)
-                              : option.name
-                            : value === field.savedValue
-                              ? "Unavailable choice"
-                              : field.placeholder;
-                        }}
+                        {(value: string) =>
+                          choices(field).find((choice) => choice.id === value)?.label ??
+                          field.placeholder
+                        }
                       </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
-                      {field.savedValue &&
-                      !field.options.some((option) => option.id === field.savedValue) ? (
-                        <SelectItem value={field.savedValue} disabled>
-                          Unavailable choice
-                        </SelectItem>
-                      ) : null}
-                      {field.options.map((option) => (
-                        <SelectItem key={option.id} value={option.id}>
-                          {field.key === "runtime" ? runtimeChoiceLabel(option) : option.name}
+                      {choices(field).map((choice) => (
+                        <SelectItem key={choice.id} value={choice.id} disabled={choice.disabled}>
+                          {choice.label}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -267,6 +279,7 @@ function ChoiceEditor({
         pending={pending}
         submitLabel="Connect"
         disabled={
+          blocked ||
           !permission.canManage ||
           !status.ready ||
           !runtimeId ||
@@ -449,7 +462,6 @@ function RemoteEditor({
         </button>
       </div>
     );
-  if (form.blocked) return form.feedback;
   if (form.permission.denied) return <p>Ask an organization admin to configure automation.</p>;
   return (
     <>
@@ -457,8 +469,9 @@ function RemoteEditor({
       <ChoiceEditor
         editorKey={target.remoteId}
         permission={form.permission}
+        blocked={form.pending || !!form.blocked}
         status={initial.status}
-        options={initial.options}
+        options={(form.query.data ?? initial).options}
         saved={choiceIds(initial.status.choices)}
         onDone={onDone}
         fieldsError={form.connect.error?.data?.forgeAutomationFields}

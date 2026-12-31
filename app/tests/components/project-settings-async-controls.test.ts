@@ -55,6 +55,7 @@ import { AlertDialog, AlertDialogAction } from "@/components/ui/alert-dialog";
 import { Checkbox } from "@/components/ui/checkbox";
 import { ToggleGroup } from "@/components/ui/toggle-group";
 import { PillsInput } from "@/components/pills-input";
+import { RemoteForge } from "@/components/settings/forge-automation";
 import { InstancePrivateForgeHostsSettings } from "@/components/settings/instance-private-forge-hosts-settings";
 
 type WorkflowUpdate = inferRouterInputs<AppRouter>["workflow"]["update"];
@@ -95,7 +96,11 @@ interface ProjectFixture {
 
 type PrivateHosts = inferRouterOutputs<AppRouter>["instanceAdmin"]["privateForgeHosts"]["get"];
 type PrivateHostsInput = inferRouterInputs<AppRouter>["instanceAdmin"]["privateForgeHosts"]["set"];
+type ForgeAutomation = inferRouterOutputs<AppRouter>["projectRemotes"]["forgeAutomation"];
 const fake = vi.hoisted(() => ({
+  forgeAutomation: null as ForgeAutomation | null,
+  forgeAutomationError: null as Error | null,
+  readForge: vi.fn<() => Promise<ForgeAutomation>>(),
   privateHosts: { rules: [], source: "default" } as PrivateHosts,
   savePrivateHosts: vi.fn<(input: PrivateHostsInput) => Promise<PrivateHosts>>(),
   description: "Initial description",
@@ -166,9 +171,21 @@ vi.mock("@/components/settings/settings-modal-shell", () => ({
       fake.subview = content;
     },
     close: fake.close,
+    push: ({ content }: { content: ReactElement<Node> }) => {
+      fake.subview = content;
+      return 1;
+    },
+    pop: fake.close,
   }),
+  openOwnSubview: (
+    subview: { open: (view: { content: ReactElement<Node> }) => number },
+    view: (dismiss: () => void) => { content: ReactElement<Node> },
+  ) => subview.open(view(fake.close)),
 }));
-vi.mock("@/contexts/settings-modal", () => ({ useSettingsModalOptional: () => null }));
+vi.mock("@/contexts/settings-modal", () => ({
+  useSettingsModalOptional: () => null,
+  useSettingsModal: () => null,
+}));
 vi.mock("@tanstack/react-query", async (original) => ({
   ...(await original<typeof import("@tanstack/react-query")>()),
   useQueryClient: () => queryClient,
@@ -245,8 +262,16 @@ vi.mock("@/components/providers", () => {
         workflow: { matrix: { ...query, getData: matrix }, list: query },
         role: { list: query },
         task: { projectSetupSlice: query },
-        directory: { listAccountIntegrations: query },
+        directory: { listAccountIntegrations: query, integrationCapabilities: query },
+        projectRemotes: { forgeAutomation: { ...query, setData: vi.fn() } },
+        client: { projectRemotes: { forgeAutomation: { query: fake.readForge } } },
       }),
+      directory: {
+        integrationCapabilities: {
+          _def: () => ({ path: ["directory", "integrationCapabilities"] }),
+          useQuery: () => ({ data: { canManage: true }, error: null }),
+        },
+      },
       project: {
         managerHome: { _def: () => ({ path: ["project", "managerHome"] }) },
         get: {
@@ -288,6 +313,14 @@ vi.mock("@/components/providers", () => {
         removeLink: { useMutation: () => ({ mutateAsync: fake.remove }) },
       },
       projectRemotes: {
+        forgeAutomation: {
+          _def: () => ({ path: ["projectRemotes", "forgeAutomation"] }),
+          useQuery: () => ({ data: fake.forgeAutomation, error: fake.forgeAutomationError }),
+        },
+        connectForgeAutomation: {
+          useMutation: () => ({ mutateAsync: vi.fn(), error: null, reset: vi.fn() }),
+        },
+        list: empty,
         get: {
           useQuery: () => ({
             isPending: false,
@@ -486,6 +519,8 @@ beforeEach(() => {
   fake.branchNameTemplate = null;
   fake.harnessSettings = null;
   fake.subview = null;
+  fake.forgeAutomation = null;
+  fake.forgeAutomationError = null;
   fake.pollSettings = { ...DEFAULT_POLL_GUARDRAIL_SETTINGS, revision: 3 };
   fake.pollCached = undefined;
   fake.updatePoll
@@ -3334,5 +3369,180 @@ describe("inline private forge hosts", () => {
     view.press("Enter", "ctrl");
     await tick();
     expect(view.check()).toBeUndefined();
+  });
+});
+
+describe("Forge automation form", () => {
+  const read = (workflows: string[], epoch = "epoch-1"): ForgeAutomation => ({
+    status: {
+      epoch,
+      routingDefault: null,
+      authorityVersion: "authority",
+      ready: true,
+      state: "configured",
+      connectionKey: "pat",
+      host: "gitlab.com",
+      repositoryId: "101",
+      repositoryPath: "group/project",
+      connectionLabel: "Team connection",
+      invalidFields: {},
+      choices: {
+        provider: "gitlab",
+        host: "gitlab.com",
+        connectionKey: "pat",
+        repositoryId: "101",
+        runtimeId: "machine",
+        implementWorkflowId: "saved",
+        converseWorkflowId: "chat",
+        runAsUserId: "owner",
+      },
+    },
+    options: {
+      runtimes: [{ id: "machine", name: "Runner", kind: "shared", assignee: null }],
+      workflows: [
+        ...workflows.map((id) => ({ id, name: id, isCollabWorkflow: false })),
+        { id: "chat", name: "Conversation", isCollabWorkflow: true },
+      ],
+      members: [{ id: "owner", name: "Owner", email: "owner@example.test" }],
+    },
+  });
+
+  function openForm() {
+    const row = harness.mount();
+    const target = { accountId: "account-1", projectId, remoteId: "remote" };
+    must(
+      jsxNodes<Node>(row(() => RemoteForge({ target }))).find(
+        ({ props }) => props["data-testid"] === "forge-automation-change",
+      ),
+      "Change",
+    ).props.onClick?.({ target: null });
+    const content = must(fake.subview, "form");
+    const remote = harness.mount();
+    const editor = harness.mount();
+    const view = () => jsxNodes<Node>(remote(() => callChild(content)));
+    const form = () => view().find(({ props }) => "editorKey" in props);
+    const picker = () => {
+      const child = must(form(), "choice editor");
+      const select = must(
+        jsxNodes<Node>(editor(() => callChild(child))).find(
+          (node) =>
+            node.props.onValueChange &&
+            jsxNodes<Node>(node).some(({ props }) => props.id === "forge-implementWorkflow"),
+        ),
+        "code workflow picker",
+      );
+      const label = must(
+        jsxNodes<Node>(select).find(({ type }) => type === SelectValue),
+        "picker label",
+      ).props.children as ReactNode | ((value: string) => ReactNode);
+      if (typeof label !== "function") throw new Error("Expected a label function");
+      return {
+        value: select.props.value,
+        label: label(select.props.value ?? ""),
+        items: jsxNodes<Node>(select)
+          .filter(({ type }) => type === SelectItem)
+          .map(({ props }) => [props.value, props.disabled === true]),
+        pick: (value: string) => select.props.onValueChange?.(value),
+      };
+    };
+    const connect = () => {
+      const child = must(form(), "choice editor");
+      return must(
+        jsxNodes<Node>(editor(() => callChild(child))).find(
+          ({ props }) => props.submitLabel === "Connect",
+        ),
+        "Connect",
+      ).props;
+    };
+    return { view, form, picker, connect };
+  }
+
+  it("offers a workflow created while it is open and keeps the unsaved choice", () => {
+    fake.forgeAutomation = read(["saved", "draft"]);
+    const { picker } = openForm();
+    picker().pick("draft");
+    fake.forgeAutomation = read(["saved", "draft", "created"]);
+    expect(picker()).toMatchObject({
+      value: "draft",
+      label: "draft",
+      items: [
+        ["saved", false],
+        ["draft", false],
+        ["created", false],
+      ],
+    });
+  });
+
+  it("keeps an unsaved choice registered after it leaves the list", () => {
+    fake.forgeAutomation = read(["saved", "draft"]);
+    const { picker } = openForm();
+    picker().pick("draft");
+    fake.forgeAutomation = read(["saved"]);
+    expect(picker()).toMatchObject({
+      value: "draft",
+      label: "Unavailable choice",
+      items: [
+        ["draft", true],
+        ["saved", false],
+      ],
+    });
+    picker().pick("saved");
+    expect(picker()).toMatchObject({
+      value: "saved",
+      items: [
+        ["draft", true],
+        ["saved", false],
+      ],
+    });
+  });
+
+  it("keeps the unsaved choice and holds Connect while the settings cannot be read", () => {
+    fake.forgeAutomation = read(["saved", "draft"]);
+    const { view, picker, connect } = openForm();
+    picker().pick("draft");
+    expect(connect().disabled).toBe(false);
+    fake.forgeAutomationError = new Error("offline");
+    expect(view().some(({ props }) => props.role === "alert")).toBe(true);
+    expect(picker()).toMatchObject({ value: "draft", label: "draft" });
+    expect(connect().disabled).toBe(true);
+    fake.forgeAutomationError = null;
+    expect(view().some(({ props }) => props.role === "alert")).toBe(false);
+    expect(picker().value).toBe("draft");
+    expect(connect().disabled).toBe(false);
+  });
+
+  it("holds Connect until Check again finishes, even after the read error clears", async () => {
+    const settings = read(["saved"]);
+    fake.forgeAutomation = settings;
+    const { view, connect } = openForm();
+    const held = deferred<ForgeAutomation>();
+    fake.readForge.mockReturnValueOnce(held.promise);
+    fake.forgeAutomationError = new Error("offline");
+    const alert = must(
+      view().find(({ props }) => props.role === "alert"),
+      "read error",
+    );
+    must(
+      jsxNodes<Node>(alert).find(({ type }) => type === "button"),
+      "Check again",
+    ).props.onClick?.({ target: null });
+    await tick();
+    expect(fake.readForge).toHaveBeenCalledOnce();
+    fake.forgeAutomationError = null;
+    expect(connect().disabled).toBe(true);
+    held.resolve(settings);
+    await tick();
+    expect(connect().disabled).toBe(false);
+  });
+
+  it("asks to reopen when the saved settings change", () => {
+    fake.forgeAutomation = read(["saved"]);
+    const { view, form } = openForm();
+    expect(form()).toBeDefined();
+    fake.forgeAutomation = read(["saved"], "epoch-2");
+    expect(form()).toBeUndefined();
+    expect(view().map(({ props }) => props.children)).toContain(
+      "Forge settings changed. Reopen this form to continue.",
+    );
   });
 });
