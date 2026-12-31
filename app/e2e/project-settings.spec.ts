@@ -1,3 +1,4 @@
+import { gateCommandProcedure, REFUSAL_MESSAGE } from "./helpers/command-outbox";
 import { appendFile, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createGitLabWebhooks } from "./helpers/gitlab-webhooks";
@@ -659,7 +660,49 @@ test.describe("Project settings (roles, workflows, memories)", () => {
       .filter({ hasText: "Coordinator-E2E" })
       .click();
     await expect(coordTrigger).toContainText("Coordinator-E2E", { timeout: UI_TIMEOUT });
-    await wfDialog.getByTestId("settings-workflow-submit").click();
+    const workflowSubmit = wfDialog.getByTestId("settings-workflow-submit");
+    const gate = await gateCommandProcedure(page, "workflow.create");
+    provokedDiagnostics = [
+      /tRPC error CONFLICT: This exact command was refused by the test gate: .*workflow\.create/,
+    ];
+    const refusal = wfDialog.getByTestId("settings-workflow-error");
+    const toast = page.locator("[data-sonner-toast]").filter({ hasText: REFUSAL_MESSAGE });
+    try {
+      await workflowSubmit.click();
+      await expect.poll(() => gate.calls.length).toBe(1);
+      gate.release("refuse");
+      await expect(refusal).toHaveText(REFUSAL_MESSAGE);
+      await expect(refusal).toHaveAttribute("role", "alert");
+      expect(
+        await refusal.evaluate(
+          (element) =>
+            element.nextElementSibling?.querySelector(
+              '[data-testid="settings-workflow-submit"]',
+            ) !== null && element.nextElementSibling !== null,
+        ),
+      ).toBe(true);
+      await expect(toast).toHaveCount(0);
+
+      gate.hold();
+      await workflowSubmit.click();
+      await expect.poll(() => gate.calls.length).toBe(2);
+      await wfDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(wfDialog).toBeHidden();
+      gate.release("refuse");
+      await expect(toast).toHaveCount(1);
+      await expect(refusal).toHaveCount(0);
+    } finally {
+      await gate.dispose();
+    }
+    await page.getByTestId("settings-add-workflow").click();
+    await expect(refusal).toHaveCount(0);
+    await wfDialog.getByTestId("settings-workflow-name").fill("Default-E2E");
+    await coordTrigger.click();
+    await page
+      .getByTestId("settings-workflow-coordinator-option")
+      .filter({ hasText: "Coordinator-E2E" })
+      .click();
+    await workflowSubmit.click();
     await expect(page.getByText("Workflow created")).toBeVisible({ timeout: UI_TIMEOUT });
     const wfGroup = page.getByTestId("settings-workflow-group").filter({ hasText: "Default-E2E" });
     await expect(wfGroup).toBeVisible({ timeout: UI_TIMEOUT });
@@ -1168,9 +1211,9 @@ test("uncovered and cancelled attachment forms leave no repository or project cr
   await page.getByTestId("project-remote-attach-open").click();
   const panel = page.getByTestId("project-remote-form");
   await panel.getByTestId("project-remote-url-input").fill(fakeGitLab.repoUrl);
-  await expect(
-    panel.getByText("No integration covers this repository.", { exact: true }),
-  ).toBeVisible();
+  await expect(panel.getByTestId("project-remote-coverage-blocked")).toContainText(
+    "No integration covers this repository.",
+  );
   await expect(panel.getByTestId("project-remote-submit")).toBeDisabled();
   await panel.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(panel).toBeHidden();
@@ -1220,6 +1263,7 @@ test("App-covered settings do not register a direct hook; a PAT-backed GitLab at
       defaultBranch: "main",
       gitProvider: "github",
       forgeRepoId: "1",
+      gitToken: null,
     },
   });
   const pat = await client.e2e.seedRepositoryProject.mutate({
@@ -3465,7 +3509,17 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     // Another tab removes it again, and the refresh after that fails.
     f.retire(project.id, "docs");
     f.refuseNext("get", "INTERNAL_SERVER_ERROR", "Synthetic remotes read failure.");
+    const failedRefresh = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return (
+        response.request().method() === "GET" &&
+        url.pathname.includes("projectRemotes.get") &&
+        url.searchParams.get("input")?.includes(project.id) === true &&
+        (response.status() === 207 || response.status() === 500)
+      );
+    });
     await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
+    expect(await (await failedRefresh).finished()).toBeNull();
     await expect
       .poll(() => callsFor(f, "projectRemotes.get", project.id, before).length, {
         timeout: UI_TIMEOUT,

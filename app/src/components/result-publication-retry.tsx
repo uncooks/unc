@@ -28,7 +28,7 @@ export function PublicationRetryControl({
       <span className="text-t1">
         Pull request <span className="text-t3">failed</span>
       </span>
-      <p className="w-full text-12 text-danger" data-testid="result-publication-failure">
+      <p className="w-full text-12 text-destructive" data-testid="result-publication-failure">
         {publication.failure}
       </p>
       {!readOnly && (publication.retryable || publication.retryBlockedReason) ? (

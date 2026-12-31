@@ -1,3 +1,4 @@
+import { gateCommandProcedure, REFUSAL_MESSAGE } from "./helpers/command-outbox";
 import { z } from "zod";
 import superjson from "superjson";
 import { isJsonObject, jsonValueSchema } from "@/lib/json-value";
@@ -738,7 +739,7 @@ test.describe("Loops settings", () => {
     );
     await expect(page.getByTestId("loop-runtime")).toHaveCount(0);
     await page.getByTestId("loop-save").click();
-    await expect(page.getByTestId("loop-editor-error")).toHaveText(
+    await expect(page.getByTestId("loop-editor-footer-error")).toHaveText(
       "Needs a runtime — choose a runtime.",
     );
     // A new loop misses only its runtime: Save moves to the text in the
@@ -899,7 +900,7 @@ test.describe("Loops settings", () => {
           )
           .toBe(true);
       }
-      await row.getByTestId("forge-automation-change").click();
+      await change.click();
       await expect(form.getByRole("combobox", { name: "Runtime", exact: true })).toContainText(
         "Incoming runtime",
       );
@@ -1647,9 +1648,7 @@ test.describe("Loops settings", () => {
     await chooseOption(page.getByTestId("loop-condition-op-0"), "in");
     await page.getByLabel("Condition 1 value", { exact: true }).fill("500, invalid");
     await page.getByTestId("loop-save").click();
-    await expect(page.getByTestId("loop-editor-error")).toContainText(
-      "each in value must be number",
-    );
+    await expect(page.getByTestId("loop-editor-error")).toHaveCount(0);
     await expect(page.getByTestId("loop-editor-footer-error")).toContainText(
       "each in value must be number",
     );
@@ -2328,6 +2327,18 @@ test.describe("Loops settings", () => {
     const grip = row.getByTestId("loop-reorder-handle");
     const before = (await f.client.loop.list.query({ projectId: f.project.id })).map((t) => t.id);
     await grip.focus();
+    const reorderGate = await gateCommandProcedure(page, "loop.reorder");
+    try {
+      await grip.press("ArrowDown");
+      await expect.poll(() => reorderGate.calls.length).toBe(1);
+      reorderGate.release("refuse");
+      const toast = page.locator("[data-sonner-toast]").filter({ hasText: REFUSAL_MESSAGE });
+      await expect(toast).toHaveCount(1);
+      await expect(page.getByRole("alert").filter({ hasText: REFUSAL_MESSAGE })).toHaveCount(0);
+      await expect(grip).toBeFocused();
+    } finally {
+      await reorderGate.dispose();
+    }
     await grip.press("ArrowDown");
     await expect(page.getByTestId("loops-reorder-announcement")).toContainText(
       "Moved to position 2 of 3",
@@ -2707,7 +2718,9 @@ test.describe("Loops settings", () => {
       page.getByRole("switch", { name: "Result for Result receiver", exact: true }),
     ).toBeChecked();
     await page.getByTestId("loop-save").click();
-    await expect(page.getByTestId("loop-editor-error")).toContainText(/missing|unknown|path/i);
+    await expect(page.getByTestId("loop-editor-footer-error")).toContainText(
+      /missing|unknown|path/i,
+    );
     expect(await f.client.loop.list.query({ projectId: f.project.id })).toHaveLength(0);
     const background = captureBackgroundErrors(page);
     try {
@@ -2731,6 +2744,21 @@ test.describe("Loops settings", () => {
       const secret = await page.getByTestId("loop-reveal-secret").inputValue();
       if (!secret) throw new Error("Missing reveal-once secret");
       await screenshot(page, "webhook-reveal-once", [page.getByTestId("loop-reveal-secret")]);
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: { writeText: () => Promise.reject(new Error("Fixture blocks clipboard writes")) },
+        });
+      });
+      await reveal
+        .getByTestId("loop-reveal-url")
+        .locator("..")
+        .getByRole("button", { name: "Copy" })
+        .click();
+      await expect(
+        page.locator("[data-sonner-toast]").filter({ hasText: "Could not copy to clipboard" }),
+      ).toHaveCount(1);
+      await expect(page.getByTestId("loop-editor-footer-error")).toHaveCount(0);
       await reveal.getByRole("button", { name: "Done", exact: true }).click();
       const saved = (await f.client.loop.list.query({ projectId: f.project.id }))[0];
       if (!saved) throw new Error("Loop not saved");
@@ -2742,6 +2770,44 @@ test.describe("Loops settings", () => {
       await openProjectSettings(page, f.project.id, "loops");
       await page.getByTestId("loop-row-" + saved.id).click();
       await expect(page.getByTestId("loop-brief")).toContainText("{payload.a_b.c_d}");
+      for (const action of [
+        {
+          procedure: "loop.rotateCredentials",
+          trigger: "loop-rotate-secret",
+          title: "Rotate secret?",
+          submit: "Rotate secret",
+        },
+        {
+          procedure: "loop.delete",
+          trigger: "loop-delete",
+          title: "Remove loop?",
+          submit: "Remove",
+        },
+      ]) {
+        const gate = await gateCommandProcedure(page, action.procedure);
+        try {
+          const trigger = page.getByTestId(action.trigger);
+          await trigger.click();
+          const dialog = page.getByRole("alertdialog", { name: action.title });
+          const cancel = dialog.getByRole("button", { name: "Cancel", exact: true });
+          const confirm = dialog.getByRole("button", { name: action.submit, exact: true });
+          await confirm.click();
+          await expect.poll(() => gate.calls.length).toBe(1);
+          await expect(cancel).toBeDisabled();
+          await page.keyboard.press("Escape");
+          await expect(dialog).toBeVisible();
+          gate.release("refuse");
+          await expect(dialog.getByTestId("loop-editor-confirm-error")).toHaveText(REFUSAL_MESSAGE);
+          await expect(page.getByTestId("loop-editor-footer-error")).toHaveCount(0);
+          await cancel.click();
+          await trigger.click();
+          await expect(dialog.getByTestId("loop-editor-confirm-error")).toHaveCount(0);
+          await cancel.click();
+        } finally {
+          await gate.dispose();
+        }
+      }
+
       expect((await f.client.loop.get.query({ loopId: saved.id })).revision?.config).toMatchObject({
         brief: "Preserve {payload.a_b.c_d}",
       });
@@ -2824,6 +2890,18 @@ test.describe("Loops settings", () => {
       } finally {
         await member.context.close();
       }
+      const retryGate = await gateCommandProcedure(page, "integrationOutbox.retry");
+      try {
+        await operation.getByTestId("loop-repair-retry").click();
+        await expect.poll(() => retryGate.calls.length).toBe(1);
+        retryGate.release("refuse");
+        await expect(operation.getByTestId("loop-delivery-repair-error")).toHaveText(
+          REFUSAL_MESSAGE,
+        );
+        await expect(page.getByText(REFUSAL_MESSAGE, { exact: true })).toHaveCount(1);
+      } finally {
+        await retryGate.dispose();
+      }
       await operation.getByTestId("loop-repair-retry").click();
       await expect
         .poll(
@@ -2839,6 +2917,20 @@ test.describe("Loops settings", () => {
       });
       await expect(operation.getByTestId("loop-repair-dismiss")).toBeVisible();
       await operation.getByTestId("loop-repair-resend").click();
+      const resendGate = await gateCommandProcedure(page, "integrationOutbox.resend");
+      try {
+        await page.getByTestId("loop-repair-confirm").click();
+        await expect.poll(() => resendGate.calls.length).toBe(1);
+        resendGate.release("refuse");
+        const confirm = page.getByRole("alertdialog", { name: "Resend delivery?" });
+        await expect(confirm.getByTestId("loop-repair-confirm-error")).toHaveText(REFUSAL_MESSAGE);
+        await expect(page.getByText(REFUSAL_MESSAGE, { exact: true })).toHaveCount(1);
+        await confirm.getByRole("button", { name: "Cancel" }).click();
+        await operation.getByTestId("loop-repair-resend").click();
+        await expect(confirm.getByTestId("loop-repair-confirm-error")).toHaveCount(0);
+      } finally {
+        await resendGate.dispose();
+      }
       await page.getByTestId("loop-repair-confirm").click();
       await expect
         .poll(
@@ -2867,7 +2959,9 @@ test.describe("Loops settings", () => {
         "unconfirmed",
       );
     } finally {
-      await background.expectNone();
+      await background.expectAllowed([
+        /tRPC error CONFLICT: This exact command was refused by the test gate: .*(integrationOutbox\.(retry|resend)|loop\.(delete|rotateCredentials))/,
+      ]);
       background.dispose();
     }
   });
@@ -3469,6 +3563,33 @@ test.describe("Loops settings", () => {
       await expect(row).toContainText("Never");
       const listing = await f.client.outgoingWebhooks.list.query({ projectId: f.project.id });
       expect(listing.destinations[0]?.lastDelivery).toBeNull();
+      const deleteGate = await gateCommandProcedure(page, "outgoingWebhooks.delete");
+      try {
+        const openDelete = async () => {
+          await row.getByRole("button", { name: "Actions for PagerDuty relay edited" }).click();
+          await page.getByRole("menuitem", { name: "Delete", exact: true }).click();
+        };
+        await openDelete();
+        const dialog = page.getByRole("alertdialog", { name: "Delete outgoing webhook?" });
+        const cancel = dialog.getByRole("button", { name: "Cancel", exact: true });
+        await dialog.getByRole("button", { name: "Delete", exact: true }).click();
+        await expect.poll(() => deleteGate.calls.length).toBe(1);
+        await expect(cancel).toBeDisabled();
+        await page.keyboard.press("Escape");
+        await expect(dialog).toBeVisible();
+        deleteGate.release("refuse");
+        await expect(dialog.getByTestId("outgoing-webhook-delete-error")).toHaveText(
+          REFUSAL_MESSAGE,
+        );
+        await expect(page.getByText(REFUSAL_MESSAGE, { exact: true })).toHaveCount(1);
+        await cancel.click();
+        await expect(row).toBeVisible();
+        await openDelete();
+        await expect(dialog.getByTestId("outgoing-webhook-delete-error")).toHaveCount(0);
+        await cancel.click();
+      } finally {
+        await deleteGate.dispose();
+      }
       await screenshot(page, "outgoing-webhooks-admin");
       const renamedPicker = await openChannelPicker();
       await expect(
@@ -3517,7 +3638,9 @@ test.describe("Loops settings", () => {
       ).toHaveCount(0);
       await returnToIntegrations();
     } finally {
-      await background.expectNone();
+      await background.expectAllowed([
+        /tRPC error CONFLICT: This exact command was refused by the test gate: .*outgoingWebhooks\.delete/,
+      ]);
       background.dispose();
     }
   });

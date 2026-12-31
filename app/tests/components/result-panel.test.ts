@@ -67,7 +67,7 @@ describe("result-panel", () => {
     });
     it("shows the publication failure in the danger color", () => {
       expect(render(failed)).toMatch(
-        /<p class="[^"]*text-danger[^"]*"[^>]*>Publication retry exhausted<\/p>/,
+        /<p class="[^"]*text-destructive[^"]*"[^>]*>Publication retry exhausted<\/p>/,
       );
     });
     it("explains a blocked cause and keeps its retry disabled", () => {
@@ -593,9 +593,6 @@ describe("plan-approval-view", () => {
       // in flight has none.
       expect(source).toContain('data-testid="plan-validate"');
       expect(source).toContain('data-testid="plan-validate-again"');
-      expect(source).toContain('data-testid="plan-validation-unavailable"');
-      expect(source).toContain('data-testid="plan-validation-retry"');
-      expect(source).toContain("Validation unavailable");
       expect(source).toContain('variant={validationErrored ? "destructive" : "outline"}');
       // Nothing in the control consults the effort dial beyond the attempt hint,
       // which is what makes it work at `off` and past the budget.

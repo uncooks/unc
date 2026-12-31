@@ -1,6 +1,8 @@
 "use client";
 
+import { actionSurfaceIsVisible } from "@/lib/action-surface";
 import { errorDetail, errorText } from "@/lib/error-text";
+import { trpcErrorCode } from "@/lib/write-outcome";
 import type { inferRouterOutputs } from "@trpc/server";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -72,6 +74,13 @@ export class StaleEditorProviderContinuationError extends Error {
   constructor() {
     super("stale_editor_provider_continuation");
     this.name = "StaleEditorProviderContinuationError";
+  }
+}
+
+class CanvasUnlinkedError extends Error {
+  constructor() {
+    super("This document is no longer linked to a Slack Canvas. Live editing has stopped.");
+    this.name = "CanvasUnlinkedError";
   }
 }
 
@@ -392,14 +401,12 @@ function LoadedDocumentEditor({
     unsaved ? DOCUMENT_RATIONALE_DEFAULTS.create : DOCUMENT_RATIONALE_DEFAULTS.update,
   );
   const [conflict, setConflict] = useState<string | null>(null);
-  const [mutationError, setMutationError] = useState<string | null>(null);
-  // A failed save, shown beside the Save controls where the author is looking.
-  // `mutationError` carries it too, for the metadata panel, which also shows
-  // delete refusals.
+  const [syncStop, setSyncStop] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const saveBar = useRef<HTMLDivElement>(null);
   const failSave = (message: string) => {
-    setMutationError(message);
-    setSaveError(message);
+    if (actionSurfaceIsVisible(saveBar.current)) setSaveError(message);
+    else toast.error(message);
   };
   const [isReloading, setIsReloading] = useState(false);
   const composerRef = useRef<MilkdownComposerHandle | null>(null);
@@ -474,7 +481,7 @@ function LoadedDocumentEditor({
       setSaveError(null);
     },
     onSuccess: async (saved, submitted) => {
-      setMutationError(null);
+      setSyncStop(null);
       // Revisions too: the metadata panel lists them from its own query, and
       // a save is exactly what adds one.
       await Promise.all([
@@ -507,9 +514,10 @@ function LoadedDocumentEditor({
     },
     onError: (error) => {
       if (error.data?.code === "CONFLICT") {
-        setConflict(
-          "This document changed after you opened it. Reload the latest version before saving again.",
-        );
+        const message =
+          "This document changed after you opened it. Reload the latest version before saving again.";
+        if (actionSurfaceIsVisible(saveBar.current)) setConflict(message);
+        else toast.error(message);
       } else failSave(error.message);
     },
   });
@@ -518,7 +526,7 @@ function LoadedDocumentEditor({
       setSaveError(null);
     },
     onSuccess: async (created, submitted) => {
-      setMutationError(null);
+      setSyncStop(null);
       setCreatedDocument({ id: created.id, seq: created.seq });
       setBase({
         version: created.version,
@@ -547,13 +555,11 @@ function LoadedDocumentEditor({
     },
   });
   // Delete's mutation lives here while its menu item is in
-  // `DocumentActionsMenu`: it CASes on the draft's base version, and a
-  // stale-version refusal belongs in the same `conflict` banner a stale save
-  // produces — one recovery affordance, not two. The menu calls this through
-  // the published view.
+  // `DocumentActionsMenu`: it CASes on the draft's base version, or on the
+  // later one its dialog has read. The menu calls it through the published
+  // view, and its dialog shows every refusal.
   const remove = trpc.document.delete.useMutation({
     onSuccess: async (result) => {
-      setMutationError(null);
       await Promise.all([
         utils.document.list.invalidate({ projectId: document.projectId }),
         utils.document.groupCounts.invalidate({ projectId: document.projectId }),
@@ -564,16 +570,27 @@ function LoadedDocumentEditor({
       if (onDeleted) onDeleted();
       else router.replace(projectPath(accountSlug, projectSlug));
     },
-    onError: (error) => {
-      if (error.data?.code === "CONFLICT") {
-        setConflict(
-          "This document changed after you opened it. Reload the latest version before deleting it.",
-        );
-      } else {
-        setMutationError(error.message);
-      }
-    },
   });
+
+  const reloadLatest = async (): Promise<string | null> => {
+    setIsReloading(true);
+    try {
+      // Read outside the query cache: a failed read there replaces this editor,
+      // and the draft in it, with the load error.
+      const draft = await reloadLatestDocumentDraft(input, (selector) =>
+        utils.client.document.get.query(selector),
+      );
+      applyDraft(draft);
+      // By project: a drawer opened from a link reads the document by number.
+      await utils.document.get.invalidate({ projectId: document.projectId });
+      router.refresh();
+      return null;
+    } catch (error) {
+      return errorText(error, "Could not reload the document");
+    } finally {
+      setIsReloading(false);
+    }
+  };
 
   // A degraded canvas mirror is otherwise a dead end: the failure is announced
   // in a Slack thread, the status is terminal, and nothing in the product could
@@ -613,7 +630,7 @@ function LoadedDocumentEditor({
   // changed, because publishing sets state in a provider that re-renders this
   // subtree: a new object every render is an infinite loop, not just churn.
   //
-  // That is why the two action callbacks read a ref instead of closing over the
+  // That is why the action callbacks read a ref instead of closing over the
   // mutations. tRPC returns a NEW mutation object on every render, so any
   // callback depending on one is itself new every render — which is exactly the
   // loop above. The ref carries the live values; the callbacks are made once.
@@ -622,19 +639,24 @@ function LoadedDocumentEditor({
   useEffect(() => {
     actionsRef.current = { remove, remirror, input, baseVersion, document };
   });
-  const deleteDocument = useCallback(async (deleteRationale: string) => {
+  const deleteDocument = useCallback(async (deleteRationale: string, readVersion?: number) => {
     const current = actionsRef.current;
     try {
       await current.remove.mutateAsync({
         projectId: current.document.projectId,
         documentId: current.document.id,
-        version: current.baseVersion,
+        version: readVersion ?? current.baseVersion,
         rationale: deleteRationale,
       });
       return null;
     } catch (error) {
-      // `onError` has already put the refusal in the conflict or error banner.
-      return errorText(error, "Could not delete the document");
+      if (trpcErrorCode(error) === "CONFLICT")
+        return {
+          message:
+            "This document changed after you opened it. Reload the latest version before deleting it.",
+          stale: true,
+        };
+      return { message: errorText(error, "Could not delete the document"), stale: false };
     }
   }, []);
   const rebuildCanvas = useCallback(() => {
@@ -651,8 +673,6 @@ function LoadedDocumentEditor({
       activeEditableCanvas,
       nativeEditable,
       baseVersion,
-      mutationError,
-      setMutationError,
       deleteDocument,
       deletePending: remove.isPending,
       mirrorDegraded,
@@ -668,7 +688,6 @@ function LoadedDocumentEditor({
       activeEditableCanvas,
       nativeEditable,
       baseVersion,
-      mutationError,
       deleteDocument,
       remove.isPending,
       mirrorDegraded,
@@ -726,22 +745,6 @@ function LoadedDocumentEditor({
     setBase(baseFromView(source));
   };
 
-  const reloadLatest = async () => {
-    setIsReloading(true);
-    try {
-      await utils.document.get.invalidate(input);
-      const draft = await reloadLatestDocumentDraft(input, (selector) =>
-        utils.document.get.fetch(selector),
-      );
-      applyDraft(draft);
-      router.refresh();
-    } catch (error) {
-      toast.error(errorText(error, "Could not reload the document"));
-    } finally {
-      setIsReloading(false);
-    }
-  };
-
   const beginProviderSave = useCallback(() => {
     const continuation = providerContinuationFence.current.beginSave();
     setPendingProviderAuthorityKey(editorAuthorityKey);
@@ -781,11 +784,10 @@ function LoadedDocumentEditor({
       });
       providerContinuationFence.current.assertCurrent(continuation);
       if (pulled.kind === "not_provider_backed") {
-        setMutationError(
-          "This document is no longer linked to a Slack Canvas. Live editing has stopped.",
-        );
+        const error = new CanvasUnlinkedError();
+        setSyncStop(error.message);
         setProviderStopped(true);
-        throw new Error("provider_document_unavailable");
+        throw error;
       }
       if (
         pulled.kind !== "content_changed" &&
@@ -866,11 +868,15 @@ function LoadedDocumentEditor({
       void syncProviderRef
         .current(continuation)
         .catch((error) => {
-          if (error instanceof Error && isStaleEditorProviderError(error)) return;
+          if (
+            error instanceof CanvasUnlinkedError ||
+            (error instanceof Error && isStaleEditorProviderError(error))
+          )
+            return;
           if (error instanceof Error && error.message.includes("provider_pull_busy")) return;
           if (providerContinuationFence.current.isCurrent(continuation)) {
             setProviderStopped(true);
-            setMutationError(
+            setSyncStop(
               `Slack Canvas sync failed: ${errorDetail(error)}. Live editing has stopped.`,
             );
           }
@@ -904,9 +910,7 @@ function LoadedDocumentEditor({
   const currentRationale = () => rationaleRef.current?.getMarkdown() ?? rationale;
   const nativeWrite = useAsyncWrite({
     key: `${documentId}:native-save`,
-    write: async (request: ReturnType<typeof documentSaveInput>) => {
-      await update.mutateAsync(request);
-    },
+    write: update.mutateAsync,
   });
   const providerWrite = useAsyncWrite({
     key: `${document.id}:canvas-save`,
@@ -932,7 +936,6 @@ function LoadedDocumentEditor({
     if (!base.observationId) return { ok: false };
     const typedRationale = currentRationale();
     const continuation = beginProviderSave();
-    setMutationError(null);
     setSaveError(null);
     try {
       const commandId = `canvas-editor:${crypto.randomUUID()}`;
@@ -1031,16 +1034,21 @@ function LoadedDocumentEditor({
         setRemoteOverwriteNotice(false);
       }
       setRemoteWarning(false);
+      setSyncStop(null);
       return { ok: true };
     } catch (error) {
-      if (error instanceof Error && isStaleEditorProviderError(error)) return { ok: false };
+      if (
+        error instanceof CanvasUnlinkedError ||
+        (error instanceof Error && isStaleEditorProviderError(error))
+      )
+        return { ok: false };
       if (!providerContinuationFence.current.isCurrent(continuation)) return { ok: false };
       const message = errorText(error, "Canvas save failed");
       if (/unavailable|authority|binding|revoked|disabled|health/i.test(message)) {
         setProviderStopped(true);
       }
       failSave(message);
-      return { ok: false, error: new Error(message) };
+      return { ok: false };
     } finally {
       finishProviderContinuation(continuation);
     }
@@ -1075,7 +1083,12 @@ function LoadedDocumentEditor({
         rationale: currentRationale(),
       },
     );
-    void nativeWrite.submit(request);
+    void nativeWrite.track(
+      update.mutateAsync(request).then(
+        () => ({ ok: true }),
+        () => ({ ok: false }),
+      ),
+    );
   };
   // Cmd/Ctrl+Enter in the body runs the Save button the footer shows, and
   // does nothing while that button is disabled.
@@ -1102,6 +1115,15 @@ function LoadedDocumentEditor({
     }
     setEditing(true);
   };
+  const syncNotice = syncStop ? (
+    <Alert
+      variant="destructive"
+      className="shrink-0 wrap-anywhere"
+      data-testid="document-canvas-sync-stop"
+    >
+      <AlertDescription>{syncStop}</AlertDescription>
+    </Alert>
+  ) : null;
   if (!editMode) {
     const shownRevisionId = selectedRevisionId ?? document.revision.id;
     const current = shownRevisionId === document.revision.id;
@@ -1119,7 +1141,14 @@ function LoadedDocumentEditor({
         actingTaskId={actingTaskId}
         snapshot={snapshot}
         current={current}
-        notice={document.released ? <DocumentReleasedNotice /> : undefined}
+        notice={
+          syncNotice || document.released ? (
+            <>
+              {document.released ? <DocumentReleasedNotice /> : null}
+              {syncNotice ? <div className="mx-5 mt-3 shrink-0">{syncNotice}</div> : null}
+            </>
+          ) : undefined
+        }
         onFirstComment={
           current
             ? () => {
@@ -1240,21 +1269,56 @@ function LoadedDocumentEditor({
 
       {document.released ? <DocumentReleasedNotice /> : null}
 
-      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-        {/* The notices OVERLAY the body rather than sitting above it.
-            Out-of-flow was not enough: an element above the scroller shrinks it
-            and pushes its top edge down by its own height, so the line under
-            the caret still moved — measured at exactly the notice's height.
-            Overlaid, the scroller's box never changes, which is the only way a
-            notice arriving mid-keystroke leaves your text where it was. Padding
-            the body to reserve room would be the same displacement, just always
-            on. `pointer-events-none` on the strip so the document underneath
-            stays clickable; each notice takes them back for its own controls. */}
-        <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-col gap-2 p-5">
+      {/* Provider facts, the canvas-mirror rebuild control and the revision
+            history all live in `DocumentMetaPanel`. What stays here is the
+            editing conversation, which the notices above the Save row carry. */}
+      {/* `overflow-anchor: none` is load-bearing. A Canvas merge replaces the
+            changed blocks of the ProseMirror document, so their heights
+            re-measure — and Chrome's scroll anchoring answers that by moving
+            `scrollTop` to keep the anchor node it picked visually still, which
+            scrolled this column 250px out from under the caret. Anchoring is
+            usually the thing that PREVENTS jumps; here the content it anchors to
+            is what changed, so it is the cause. Turning it off keeps the reader
+            where they were, which is the whole point of merging in place. */}
+      <div
+        data-testid="document-editor-body"
+        className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto [overflow-anchor:none] px-5 py-5"
+      >
+        {/* One editor over the whole body. The surface is the memory
+              editor's: the same border, radius and ground, growing with the
+              document so the column above stays the only scroller. */}
+        <div
+          ref={setBodyRoot}
+          data-testid="document-body"
+          {...editorAsync}
+          className="async-delegate relative flex min-w-0 flex-col"
+        >
+          <MilkdownEditor
+            editable={contentEditable}
+            enableMentions
+            className="async-target min-h-[40vh] rounded-[var(--radius-8)] border border-[var(--line)] bg-[var(--content)] p-3 text-sm"
+            placeholder="Write the document in Markdown"
+            ariaLabel="Document body"
+            value={editorBody}
+            onChange={setEditorBody}
+            projectId={document.projectId}
+            taskId={document.task?.id}
+            onMetaEnter={saveFromKeyboard}
+            repoUrl={repoUrl}
+            defaultBranch={defaultBranch}
+            composerRef={composerRef}
+          />
+        </div>
+      </div>
+      {/* Between the scroller and the Save row: a notice arriving while someone
+          types takes its height from the end of the scroller, so it neither
+          covers the text nor moves the line being edited. */}
+      {conflict || remoteWarning || remoteOverwriteNotice || syncNotice ? (
+        <div className="flex shrink-0 flex-col gap-2 px-5 py-2">
           {conflict ? (
             <Alert
               variant="destructive"
-              className="pointer-events-auto w-auto shadow-md"
+              className="shrink-0 wrap-anywhere"
               data-testid="document-conflict"
             >
               <AlertTitle>Version conflict</AlertTitle>
@@ -1265,7 +1329,9 @@ function LoadedDocumentEditor({
                   variant="outline"
                   disabled={isReloading}
                   onClick={() => {
-                    void reloadLatest();
+                    void reloadLatest().then((refusal) => {
+                      if (refusal !== null) toast.error(refusal);
+                    });
                   }}
                 >
                   Reload latest
@@ -1273,85 +1339,22 @@ function LoadedDocumentEditor({
               </AlertDescription>
             </Alert>
           ) : null}
-
-          {/* `mutationError` is rendered by `DocumentMetaPanel`, not here: the
-              same state serves save refusals and delete refusals, and delete
-              lives in the panel. Two hosts would mean two elements carrying
-              `document-mutation-refusal`. */}
-
           {remoteWarning ? (
-            <Alert
-              className="pointer-events-auto w-auto shadow-md"
-              data-testid="document-canvas-remote-warning"
-            >
+            <Alert className="shrink-0" data-testid="document-canvas-remote-warning">
               <AlertTitle>Someone is editing this Canvas in Slack.</AlertTitle>
             </Alert>
           ) : null}
-
           {remoteOverwriteNotice ? (
-            <Alert
-              variant="destructive"
-              className="pointer-events-auto w-auto shadow-md"
-              data-testid="document-canvas-overlap"
-            >
+            <Alert variant="destructive" className="shrink-0" data-testid="document-canvas-overlap">
               <AlertTitle>
                 Canvas changed in Slack. Slack&apos;s latest content was loaded and overlapping
                 local changes were discarded.
               </AlertTitle>
             </Alert>
           ) : null}
+          {syncNotice}
         </div>
-
-        {/* Provider facts, the canvas-mirror rebuild control and the revision
-            history all live in `DocumentMetaPanel`. What stays here is the
-            editing conversation: a conflict to resolve, and the two Slack
-            notices that explain why the text under the cursor just changed. */}
-        {/* `overflow-anchor: none` is load-bearing. A Canvas merge replaces the
-            changed blocks of the ProseMirror document, so their heights
-            re-measure — and Chrome's scroll anchoring answers that by moving
-            `scrollTop` to keep the anchor node it picked visually still, which
-            scrolled this column 250px out from under the caret. Anchoring is
-            usually the thing that PREVENTS jumps; here the content it anchors to
-            is what changed, so it is the cause. Turning it off keeps the reader
-            where they were, which is the whole point of merging in place. */}
-        <div
-          data-testid="document-editor-body"
-          className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto [overflow-anchor:none] px-5 py-5"
-        >
-          {/* One editor over the whole body. The surface is the memory
-              editor's: the same border, radius and ground, growing with the
-              document so the column above stays the only scroller. */}
-          <div
-            ref={setBodyRoot}
-            data-testid="document-body"
-            {...editorAsync}
-            className="async-delegate relative flex min-w-0 flex-col"
-          >
-            <MilkdownEditor
-              editable={contentEditable}
-              enableMentions
-              className="async-target min-h-[40vh] rounded-[var(--radius-8)] border border-[var(--line)] bg-[var(--content)] p-3 text-sm"
-              placeholder="Write the document in Markdown"
-              ariaLabel="Document body"
-              value={editorBody}
-              onChange={setEditorBody}
-              projectId={document.projectId}
-              taskId={document.task?.id}
-              onMetaEnter={saveFromKeyboard}
-              repoUrl={repoUrl}
-              defaultBranch={defaultBranch}
-              composerRef={composerRef}
-            />
-          </div>
-        </div>
-      </div>
-      {/* The draft's submit row, fixed under the scroller where the comment
-          bar sits in view mode: a long document never pushes Save off-screen.
-          The rationale goes to the audit log with the revision. It opens on a
-          default — "Initial" for the first revision, "User update" after — so a
-          save never stalls on the field, and the author replaces it when the
-          change deserves a reason of its own. Promote and Delete are in the
-          header's `DocumentActionsMenu`. */}
+      ) : null}
       {saveError ? (
         <p
           role="alert"
@@ -1361,7 +1364,14 @@ function LoadedDocumentEditor({
           {saveError}
         </p>
       ) : null}
-      <div className="comment-bar px-5" data-testid="document-save-bar">
+      {/* The draft's submit row, fixed under the scroller where the comment
+          bar sits in view mode: a long document never pushes Save off-screen.
+          The rationale goes to the audit log with the revision. It opens on a
+          default — "Initial" for the first revision, "User update" after — so a
+          save never stalls on the field, and the author replaces it when the
+          change deserves a reason of its own. Promote and Delete are in the
+          header's `DocumentActionsMenu`. */}
+      <div ref={saveBar} className="comment-bar px-5" data-testid="document-save-bar">
         <div className="comment-bar-note async-delegate" {...editorAsync}>
           <ProseInput
             ariaLabel="Save rationale"

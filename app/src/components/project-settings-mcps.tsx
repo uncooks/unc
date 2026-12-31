@@ -22,10 +22,11 @@ import {
 import { trpc } from "@/components/providers";
 
 import { Plus, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { toast } from "sonner";
 
 import { InlineEdit } from "@/components/ui/inline-edit";
+import { FieldError } from "@/components/ui/field-error";
 import {
   Select,
   SelectContent,
@@ -97,6 +98,7 @@ export function AccountMcpServerForm({
   onCancel: () => void;
 }) {
   const kbsKeyPending = useKbsKeyPending(accountId);
+  const fieldId = useId();
   const [alias, setAlias] = useState(value?.alias ?? "");
   const [url, setUrl] = useState(value?.url ?? "");
   const [authType, setAuthType] = useState<McpAuthType>(value?.authType ?? "none");
@@ -139,21 +141,45 @@ export function AccountMcpServerForm({
           !env.some(([name, plaintext]) => name.trim() === stored.name && plaintext.length > 0),
       )
     : [];
-  const stdioValidationError = !mcpStdioPackageSchema.safeParse(packageName).success
-    ? "Enter a valid package (1–256 UTF-8 bytes, no whitespace or leading hyphen)."
-    : !mcpStdioArgsSchema.safeParse(args).success
-      ? "Use at most 64 arguments, each at most 1024 UTF-8 bytes without control characters."
-      : env.length > 32
-        ? "Use at most 32 environment variables."
-        : env.some(
-              ([name, plaintext]) =>
-                !mcpStdioEnvNameSchema.safeParse(name.trim()).success ||
-                !mcpStdioEnvValueSchema.safeParse(plaintext).success,
-            )
-          ? "Environment names must be valid and not reserved; values must be at most 8192 UTF-8 bytes without NUL."
-          : new Set(env.map(([name]) => name.trim())).size !== env.length
-            ? "Environment variable names must be unique."
-            : null;
+  const clearUrlCredentials =
+    urlChanged && (value.bearerToken !== null || value.staticHeaders.length > 0);
+  const packageError = mcpStdioPackageSchema.safeParse(packageName).success
+    ? null
+    : "Enter a valid package (1–256 UTF-8 bytes, no whitespace or leading hyphen).";
+  const argsError =
+    "Use at most 64 arguments, each at most 1024 UTF-8 bytes without control characters.";
+  const argsLimitError = args.length > 64 ? argsError : null;
+  const argErrors = args.map((arg) =>
+    mcpStdioArgsSchema.safeParse([arg]).success ? null : argsError,
+  );
+  const envLimitError = env.length > 32 ? "Use at most 32 environment variables." : null;
+  const invalidEnv =
+    "Environment names must be valid and not reserved; values must be at most 8192 UTF-8 bytes without NUL.";
+  const duplicateEnv = "Environment variable names must be unique.";
+  const envNames = new Set<string>();
+  const envErrors = env.map(([name, plaintext]) => {
+    const key = name.trim();
+    const duplicate = envNames.has(key);
+    envNames.add(key);
+    return {
+      name: !mcpStdioEnvNameSchema.safeParse(key).success
+        ? invalidEnv
+        : duplicate
+          ? duplicateEnv
+          : null,
+      value: !mcpStdioEnvValueSchema.safeParse(plaintext).success ? invalidEnv : null,
+    };
+  });
+  const stdioValidationError =
+    packageError ??
+    argsLimitError ??
+    argErrors.find((error) => error !== null) ??
+    envLimitError ??
+    (envErrors.some(({ name, value }) => name === invalidEnv || value === invalidEnv)
+      ? invalidEnv
+      : envErrors.some(({ name }) => name === duplicateEnv)
+        ? duplicateEnv
+        : null);
 
   const submit = async (event: React.SyntheticEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
@@ -299,14 +325,25 @@ export function AccountMcpServerForm({
         {transport === "http" ? (
           <>
             <SettingsRow label="URL" htmlFor="mcp-url">
-              <InlineEdit
-                id="mcp-url"
-                value={url}
-                onChange={setUrl}
-                disabled={pending}
-                placeholder="https://mcp.example.com/mcp"
-                ariaLabel="MCP server URL"
-              />
+              <div className="flex w-80 min-w-0 flex-col items-stretch gap-1 max-sm:w-full">
+                <InlineEdit
+                  id="mcp-url"
+                  value={url}
+                  onChange={setUrl}
+                  disabled={pending}
+                  placeholder="https://mcp.example.com/mcp"
+                  ariaLabel="MCP server URL"
+                  describedBy={clearUrlCredentials ? `${fieldId}-url-note` : undefined}
+                  className="w-full"
+                />
+                {clearUrlCredentials ? (
+                  <p id={`${fieldId}-url-note`} role="status" className="text-sm text-t2">
+                    Changing the URL clears the stored bearer token and static headers. Re-enter any
+                    credentials you want to send to the new URL. Re-enter or remove every stored
+                    header before saving.
+                  </p>
+                ) : null}
+              </div>
             </SettingsRow>
             <SettingsRow label="Authentication" htmlFor="mcp-auth-type">
               <Select
@@ -328,13 +365,6 @@ export function AccountMcpServerForm({
                 </SelectContent>
               </Select>
             </SettingsRow>
-            {urlChanged && (value.bearerToken !== null || value.staticHeaders.length > 0) ? (
-              <p role="alert" className="text-sm text-muted-foreground">
-                Changing the URL clears the stored bearer token and static headers. Re-enter any
-                credentials you want to send to the new URL. Re-enter or remove every stored header
-                before saving.
-              </p>
-            ) : null}
             {authType === "bearer" ? (
               <SettingsRow
                 label="Bearer token"
@@ -510,6 +540,7 @@ export function AccountMcpServerForm({
                 disabled={pending}
                 placeholder={command === "npx" ? "@scope/pkg@1.2.3" : "mcp-server-fetch"}
                 ariaLabel="MCP server package"
+                error={packageName ? packageError : null}
               />
             </SettingsRow>
             <p className="text-sm text-muted-foreground">
@@ -524,31 +555,40 @@ export function AccountMcpServerForm({
             ) : null}
             <SettingsField label="Arguments">
               <div className="flex flex-col gap-2">
-                {args.map((arg, index) => (
-                  <div key={index} className="flex items-center gap-2">
-                    <Input
-                      value={arg}
-                      disabled={pending}
-                      aria-label={`Argument ${String(index + 1)}`}
-                      onChange={(event) => {
-                        setArgs((rows) =>
-                          rows.map((item, i) => (i === index ? event.target.value : item)),
-                        );
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="iconbtn size-7 shrink-0"
-                      disabled={pending}
-                      aria-label={`Remove argument ${String(index + 1)}`}
-                      onClick={() => {
-                        setArgs((rows) => rows.filter((_, i) => i !== index));
-                      }}
-                    >
-                      <Trash2 className="size-3.5" />
-                    </button>
-                  </div>
-                ))}
+                {args.map((arg, index) => {
+                  const error = argErrors[index];
+                  const errorId = `${fieldId}-arg-${String(index)}-error`;
+                  return (
+                    <div key={index} className="flex items-start gap-2">
+                      <div className="min-w-0 flex-1">
+                        <Input
+                          value={arg}
+                          disabled={pending}
+                          aria-label={`Argument ${String(index + 1)}`}
+                          aria-invalid={error ? true : undefined}
+                          aria-describedby={error ? errorId : undefined}
+                          onChange={(event) => {
+                            setArgs((rows) =>
+                              rows.map((item, i) => (i === index ? event.target.value : item)),
+                            );
+                          }}
+                        />
+                        <FieldError id={errorId} message={error} />
+                      </div>
+                      <button
+                        type="button"
+                        className="iconbtn size-7 shrink-0"
+                        disabled={pending}
+                        aria-label={`Remove argument ${String(index + 1)}`}
+                        onClick={() => {
+                          setArgs((rows) => rows.filter((_, i) => i !== index));
+                        }}
+                      >
+                        <Trash2 className="size-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
                 <button
                   type="button"
                   className="btn btn-ghost w-fit"
@@ -560,57 +600,73 @@ export function AccountMcpServerForm({
                   <Plus className="size-3.5" />
                   Add argument
                 </button>
+                <FieldError id={`${fieldId}-args-limit`} message={argsLimitError} />
               </div>
             </SettingsField>
             <SettingsField label="Environment variables" className="mt-2">
               <div className="flex flex-col gap-2">
-                {env.map(([name, envValue, storedName], index) => (
-                  <div key={index} className="flex items-center gap-2">
-                    <Input
-                      value={name}
-                      disabled={pending || storedName !== undefined}
-                      placeholder="Variable name"
-                      aria-label={`Environment variable ${String(index + 1)} name`}
-                      onChange={(event) => {
-                        const next = [...env];
-                        next[index] = [event.target.value, envValue, storedName];
-                        setEnv(next);
-                      }}
-                    />
-                    <Input
-                      type="password"
-                      value={envValue}
-                      disabled={pending}
-                      aria-invalid={envNeedingReentry.some((entry) => entry.name === name)}
-                      placeholder={
-                        envNeedingReentry.some((entry) => entry.name === name)
-                          ? "Re-enter or remove"
-                          : value?.env?.some((entry) => entry.name === name)
-                            ? `••••${value.env.find((entry) => entry.name === name)?.last4 ?? ""}`
-                            : "Value"
-                      }
-                      aria-label={`Environment variable ${String(index + 1)} value`}
-                      onChange={(event) => {
-                        const next = [...env];
-                        next[index] = [name, event.target.value, storedName];
-                        setEnv(next);
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="iconbtn size-7 shrink-0"
-                      disabled={pending}
-                      aria-label={`Remove environment variable ${String(index + 1)}`}
-                      onClick={() => {
-                        if (storedName !== undefined)
-                          setRemovedEnv((names) => [...names, storedName]);
-                        setEnv((rows) => rows.filter((_, rowIndex) => rowIndex !== index));
-                      }}
-                    >
-                      <Trash2 className="size-3.5" />
-                    </button>
-                  </div>
-                ))}
+                {env.map(([name, envValue, storedName], index) => {
+                  const error = envErrors[index];
+                  const nameErrorId = `${fieldId}-env-name-${String(index)}-error`;
+                  const valueErrorId = `${fieldId}-env-value-${String(index)}-error`;
+                  const needsReentry = envNeedingReentry.some((entry) => entry.name === name);
+                  return (
+                    <div key={index} className="flex items-start gap-2">
+                      <div className="min-w-0 flex-1">
+                        <Input
+                          value={name}
+                          disabled={pending || storedName !== undefined}
+                          placeholder="Variable name"
+                          aria-label={`Environment variable ${String(index + 1)} name`}
+                          aria-invalid={error?.name ? true : undefined}
+                          aria-describedby={error?.name ? nameErrorId : undefined}
+                          onChange={(event) => {
+                            const next = [...env];
+                            next[index] = [event.target.value, envValue, storedName];
+                            setEnv(next);
+                          }}
+                        />
+                        <FieldError id={nameErrorId} message={error?.name} />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <Input
+                          type="password"
+                          value={envValue}
+                          disabled={pending}
+                          aria-invalid={needsReentry || !!error?.value}
+                          aria-describedby={error?.value ? valueErrorId : undefined}
+                          placeholder={
+                            needsReentry
+                              ? "Re-enter or remove"
+                              : value?.env?.some((entry) => entry.name === name)
+                                ? `••••${value.env.find((entry) => entry.name === name)?.last4 ?? ""}`
+                                : "Value"
+                          }
+                          aria-label={`Environment variable ${String(index + 1)} value`}
+                          onChange={(event) => {
+                            const next = [...env];
+                            next[index] = [name, event.target.value, storedName];
+                            setEnv(next);
+                          }}
+                        />
+                        <FieldError id={valueErrorId} message={error?.value} />
+                      </div>
+                      <button
+                        type="button"
+                        className="iconbtn size-7 shrink-0"
+                        disabled={pending}
+                        aria-label={`Remove environment variable ${String(index + 1)}`}
+                        onClick={() => {
+                          if (storedName !== undefined)
+                            setRemovedEnv((names) => [...names, storedName]);
+                          setEnv((rows) => rows.filter((_, rowIndex) => rowIndex !== index));
+                        }}
+                      >
+                        <Trash2 className="size-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
                 <button
                   type="button"
                   className="btn btn-ghost w-fit"
@@ -622,13 +678,9 @@ export function AccountMcpServerForm({
                   <Plus className="size-3.5" />
                   Add variable
                 </button>
+                <FieldError id={`${fieldId}-env-limit`} message={envLimitError} />
               </div>
             </SettingsField>
-            {stdioValidationError && packageName ? (
-              <p role="alert" className="text-sm text-muted-foreground">
-                {stdioValidationError}
-              </p>
-            ) : null}
           </>
         )}
       </SettingsSection>

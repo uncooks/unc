@@ -28,7 +28,8 @@ interface NativeCallbacks {
   onSuccess: (document: Outputs["update"], input: Inputs["update"]) => Promise<void>;
 }
 interface AccessCallbacks {
-  onSuccess: () => Promise<void>;
+  onSuccess: (result: undefined, input: Inputs["updateAttachmentAccess"]) => Promise<void>;
+  onError: (error: Error, input: Inputs["updateAttachmentAccess"]) => void;
 }
 
 const fake = vi.hoisted(() => ({
@@ -127,7 +128,10 @@ vi.mock("@/components/providers", () => {
               fake.accessPending = true;
               try {
                 await fake.updateAccess(input);
-                await callbacks.onSuccess();
+                await callbacks.onSuccess(undefined, input);
+              } catch (error) {
+                callbacks.onError(error as Error, input);
+                throw error;
               } finally {
                 fake.accessPending = false;
               }
@@ -467,7 +471,7 @@ function editorHarness(document: Doc) {
       onSaved,
     }),
   );
-  function view(label = "Save") {
+  function draw() {
     const loaded = root(() =>
       DocumentEditor({
         viewId: "drawer",
@@ -480,7 +484,10 @@ function editorHarness(document: Doc) {
     );
     expect(loaded.type).toBe(original.type);
     expect(loaded.key).toBe(original.key);
-    const nodes = jsxNodes<EditorNode>(editor(() => callChild(loaded)));
+    return editor(() => callChild(loaded));
+  }
+  function view(label = "Save") {
+    const nodes = jsxNodes<EditorNode>(draw());
     const title = must(
       nodes.find(({ props }) => props["aria-label"] === "Document title"),
       "title input",
@@ -498,8 +505,75 @@ function editorHarness(document: Doc) {
     );
     return { title: title.props, body, save: save.props };
   }
-  return { view, onSaved };
+  return { view, draw, onSaved };
 }
+
+describe("Canvas sync stop", () => {
+  it.each(["save", "poll"] as const)(
+    "shows one sync-stop alert when the document is unlinked during %s",
+    async (trigger) => {
+      const doc = documentView();
+      const response = deferred<Outputs["providerPull"]>();
+      fake.pull.mockReturnValueOnce(response.promise);
+      fake.editing = trigger === "save";
+      const view = editorHarness({
+        ...doc,
+        backing: {
+          kind: "provider",
+          provider: "slack",
+          availability: "available",
+          bindingId: "binding",
+          observationId: "obs-1",
+          documentRevisionId: "rev-1",
+          integrationName: "Slack",
+          entityKind: "canvas",
+          entityExternalId: "canvas",
+          entityDisplayName: null,
+          creationProvenance: "import",
+          observedAt: null,
+          verifiedCurrentAt: null,
+          providerRevisionToken: null,
+        },
+      });
+      if (trigger === "save") {
+        const current = view.view("Save to Canvas");
+        const composer = must(current.body.props.composerRef, "body ref");
+        composer.current = {
+          getMarkdown: () => `${doc.body}\n\nSave my draft.`,
+          roundTrip: (markdown) => markdown,
+        };
+        current.save.onClick?.();
+      } else {
+        void view.draw();
+        window.dispatchEvent(new Event("focus"));
+      }
+
+      await tick();
+      expect(fake.pull).toHaveBeenCalledOnce();
+      response.resolve({ kind: "not_provider_backed" });
+      await tick();
+      const tree = view.draw();
+      const readNotice = jsxNodes<{ notice?: ReactNode; children?: ReactNode }>(tree).find(
+        ({ props }) => props.notice != null,
+      )?.props.notice;
+      const nodes = jsxNodes<EditorNode>(trigger === "poll" ? readNotice : tree);
+      const alerts = nodes.filter(
+        ({ props }) => props["data-testid"] === "document-canvas-sync-stop",
+      );
+      expect(alerts).toHaveLength(1);
+      expect(renderToStaticMarkup(alerts[0])).toContain(
+        "This document is no longer linked to a Slack Canvas. Live editing has stopped.",
+      );
+      expect(
+        jsxNodes<EditorNode>(tree).some(
+          ({ props }) => props["data-testid"] === "document-save-refusal",
+        ),
+      ).toBe(false);
+      expect(fake.providerUpdate).not.toHaveBeenCalled();
+      expect(fake.toast.error).not.toHaveBeenCalled();
+    },
+  );
+});
 
 describe("document editor writes while typing", () => {
   it("keeps post-submit native keystrokes without remounting and saves them from the acknowledged version", async () => {
@@ -649,8 +723,6 @@ it("shows the Update access spinner and both field edges only for the held updat
     activeEditableCanvas: false,
     providerStopped: false,
     baseVersion: 1,
-    mutationError: null,
-    setMutationError: vi.fn(),
     deleteDocument: () => Promise.resolve(null),
     deletePending: false,
     mirrorDegraded: null,

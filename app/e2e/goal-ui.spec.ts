@@ -11,6 +11,8 @@ import { suppressToastPointerEvents } from "./helpers/toasts";
 import { gotoResolved } from "./helpers/nav";
 import { renderedAbandonActionCredentials } from "./helpers/task-action";
 import { connectFakeRuntime, type FakeRuntime } from "./helpers/fake-runtime";
+import { gateCommandFrames } from "./helpers/command-outbox";
+import { actionReadFailure, rewriteQuery } from "./helpers/trpc-request-capture";
 import { captureBackgroundErrors } from "./helpers/background-errors";
 import { startFakeGitLabProvider, type FakeGitLabProvider } from "./helpers/fake-gitlab";
 
@@ -380,6 +382,86 @@ test.describe("Goals B5 — goal UI", () => {
     await expect(goalOption).toBeVisible({ timeout: UI_TIMEOUT });
     await expect(goalOption.getByRole("img", { name: "Goal workflow" })).toBeVisible();
     await page.keyboard.press("Escape");
+  });
+
+  test("a rollover refusal belongs above the composer even while the history is held", async ({
+    page,
+  }) => {
+    await loginViaApi(page, seed);
+    const { goalTaskId } = await client.e2e.seedGoalWithChildren.mutate({
+      projectId,
+      childStatuses: ["running"],
+    });
+    const copy = "Branch rollover paused. Restore the original repository and saved base branch.";
+    const hint = page.getByTestId("task-rollover-refusal").and(page.getByRole("status"));
+    const task = { name: "taskId", value: goalTaskId };
+    let failSnapshot = true;
+    await page.route("**/api/trpc/**", (route) =>
+      rewriteQuery(
+        route,
+        "task.taskMetaSlice",
+        (entry) => {
+          const result = entry.result as { data: { json: object } };
+          return {
+            ...entry,
+            result: {
+              ...result,
+              data: { ...result.data, json: { ...result.data.json, rolloverRefusal: copy } },
+            },
+          };
+        },
+        task,
+      ),
+    );
+    await page.route("**/api/trpc/**", (route) =>
+      failSnapshot
+        ? rewriteQuery(
+            route,
+            "task.snapshot",
+            () => {
+              expectedDiagnostics.push(/Fixture action read failure.*task.snapshot/);
+              return actionReadFailure();
+            },
+            task,
+          )
+        : route.fallback(),
+    );
+
+    await gotoResolved(page, `${projectBaseURL()}/api/go/task/${goalTaskId}`);
+    await expect(
+      page.getByText("Task details could not be loaded.", { exact: true }),
+    ).toBeVisible();
+    await expect(hint).toHaveCount(0);
+
+    const frames = await gateCommandFrames(page);
+    frames.hold();
+    try {
+      failSnapshot = false;
+      await page.reload();
+      const chat = page.getByTestId("task-chat-view");
+      const roll = chat
+        .locator(".chat-transcript-scroll")
+        .getByRole("status")
+        .filter({ hasText: copy });
+      const sync = chat.getByTestId("task-sync-status");
+      const composer = chat.getByTestId("chat-composer");
+      await expect.poll(frames.count).toBeGreaterThan(0);
+      await expect(sync).toHaveAttribute("data-conversation-pending", "true");
+      await expect(roll).toBeVisible();
+      await expect(hint).toHaveText(copy);
+      await expect(page.getByText(copy, { exact: true })).toHaveCount(1);
+      const [rollBox, composerBox] = await Promise.all([
+        roll.boundingBox(),
+        composer.boundingBox(),
+      ]);
+      if (!rollBox || !composerBox) throw new Error("Missing rollover line or composer");
+      expect(rollBox.y + rollBox.height).toBeLessThanOrEqual(composerBox.y);
+    } finally {
+      frames.release();
+    }
+    await expect(page.getByTestId("task-sync-status")).toHaveCount(0);
+    await expect(hint).toBeVisible();
+    await expect(hint).toHaveCount(1);
   });
 
   test("sidebar: a goal nests active children and their untriaged backlog on both sides", async ({

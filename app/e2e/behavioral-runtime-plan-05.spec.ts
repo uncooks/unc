@@ -131,9 +131,18 @@ test("PLAN-05 Autonomous planning loses its validator", async ({ page }, testInf
           )?.availableActions.map((action) => action.kind);
           expect(actions).toEqual(expect.arrayContaining(["approve_plan", "reject_plan"]));
           await openPlanReview(page);
-          await expect(page.getByTestId("plan-validation-unavailable")).toBeVisible({
-            timeout: 20_000,
-          });
+          const tray = page.getByTestId("comment-bar");
+          const unavailable = tray.getByTestId("plan-validation-unavailable");
+          await expect(unavailable).toHaveText("Validation unavailable", { timeout: 20_000 });
+          await expect(unavailable).toBeVisible();
+          await expect(page.getByText("Validation unavailable", { exact: true })).toHaveCount(1);
+          await expect(tray.getByTestId("plan-validation-retry")).toBeVisible();
+          const reason = await tray.getByTestId("plan-validation-unavailable-reason").innerText();
+          expect(reason.trim()).not.toBe("");
+          const hint = tray.getByRole("group", { name: "Validation unavailable", exact: true });
+          await expect(hint).toHaveAccessibleDescription(reason);
+          await hint.hover();
+          await expect(page.locator('[data-slot="tooltip-content"][data-open]')).toHaveText(reason);
         });
 
         await rejectPlan(page, "Revise the Plan and let a fresh validator review it.");

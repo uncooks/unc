@@ -224,11 +224,18 @@ test.describe("Finding decision panel", () => {
     await openTask(page, planTaskId);
     // The plan view states the gate and offers the way to the decision; the
     // decision itself is made beside the composer, where ask_user lives.
-    await expect(
-      page.getByText("Resolve the pending finding decisions before you can approve this plan."),
-    ).toBeVisible({ timeout: UI_TIMEOUT });
+    const tray = page.getByTestId("comment-bar");
+    const hint = tray.getByRole("group", { name: "Approve", exact: true });
+    const copy = "Resolve the pending finding decisions before you can approve this plan.";
+    await expect(hint).toHaveAccessibleDescription(copy, { timeout: UI_TIMEOUT });
+    await expect(hint.getByTestId("plan-approve-full-blocked")).toHaveText(copy);
+    await tray.getByRole("button", { name: "Reject", exact: true }).focus();
+    await page.keyboard.press("Tab");
+    await expect(hint).toBeFocused();
+    await expect(page.locator('[data-slot="tooltip-content"][data-open]')).toHaveText(copy);
+    await page.keyboard.press("Escape");
     await expect(page.getByTestId("finding-decision-panel")).toBeHidden();
-    await page.getByTestId("plan-approve-full-decide").click();
+    await tray.getByTestId("plan-approve-full-decide").click();
     const panel = page.getByTestId("finding-decision-panel");
     await expect(panel).toBeVisible({ timeout: UI_TIMEOUT });
     await expect(panel.getByText("2 findings need your decision")).toBeVisible();

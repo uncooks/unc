@@ -20,6 +20,7 @@ import { format } from "date-fns";
 import { toast } from "sonner";
 import { trpc } from "@/components/providers";
 import { Input } from "@/components/ui/input";
+import { FieldError } from "@/components/ui/field-error";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -673,6 +674,12 @@ export function RuntimeEnvVarForm({
   const key = name.trim();
   const valid = key.length <= 256 && ENV_KEY_REGEX.test(key);
   const duplicate = storedRow === null && existing.includes(key);
+  const nameError = duplicate
+    ? "A variable with this name already exists."
+    : key && !valid
+      ? "Use letters, numbers, and underscores. Do not start with a number."
+      : null;
+  const fieldRow = "grid grid-cols-1 gap-1.5 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)] sm:gap-4";
 
   return (
     <form
@@ -710,26 +717,32 @@ export function RuntimeEnvVarForm({
         });
       }}
     >
-      <SettingsRow label="Name" htmlFor="runtime-env-name">
-        <Input
-          {...submission.asyncProps}
-          id="runtime-env-name"
-          value={name}
-          readOnly={storedRow !== null || pending}
-          onChange={(event) => {
-            if (storedRow !== null || pending) return;
-            submission.changed();
-            setName(event.target.value);
-          }}
-          placeholder="API_TOKEN"
-          className="font-mono"
-          maxLength={256}
-          spellCheck={false}
-        />
+      <SettingsRow label="Name" htmlFor="runtime-env-name" className={fieldRow}>
+        <div className="min-w-0">
+          <Input
+            {...submission.asyncProps}
+            id="runtime-env-name"
+            value={name}
+            readOnly={storedRow !== null || pending}
+            onChange={(event) => {
+              if (storedRow !== null || pending) return;
+              submission.changed();
+              setName(event.target.value);
+            }}
+            placeholder="API_TOKEN"
+            className="font-mono"
+            maxLength={256}
+            spellCheck={false}
+            aria-invalid={nameError ? true : undefined}
+            aria-describedby={nameError ? "runtime-env-name-error" : undefined}
+          />
+          <FieldError id="runtime-env-name-error" message={nameError} />
+        </div>
       </SettingsRow>
       <SettingsRow
         label="Value"
         htmlFor="runtime-env-value"
+        className={fieldRow}
         description={
           storedRow === null
             ? "The value is sealed before it leaves your browser."
@@ -752,16 +765,6 @@ export function RuntimeEnvVarForm({
           data-lpignore="true"
         />
       </SettingsRow>
-      {duplicate ? (
-        <p role="alert" className="text-13 text-[var(--tone-error)]">
-          A variable with this name already exists.
-        </p>
-      ) : null}
-      {key && !valid ? (
-        <p role="alert" className="text-13 text-[var(--tone-error)]">
-          Use letters, numbers, and underscores. Do not start with a number.
-        </p>
-      ) : null}
       <SettingsFormActions
         submitLabel="Save"
         submitTestId="runtime-env-submit"

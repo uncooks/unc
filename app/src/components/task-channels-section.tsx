@@ -1,7 +1,9 @@
 "use client";
 
 import { X } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { toast } from "sonner";
+import { actionSurfaceIsVisible } from "@/lib/action-surface";
 import { channelKindLabel, channelProviderIcon } from "@/components/channel-identity";
 import { trpc } from "@/components/providers";
 import { sidebarSectionLabel } from "@/components/sidebar-change-row";
@@ -23,19 +25,27 @@ export function TaskChannelsSection({ taskId }: { taskId: string }) {
   const input = { taskId };
   const utils = trpc.useUtils();
   const { data } = trpc.task.channels.list.useQuery(input);
-  const [refusal, setRefusal] = useState<string | null>(null);
+  const [refusal, setRefusal] = useState<{
+    taskId: string;
+    channelId: string;
+    message: string;
+  } | null>(null);
+  const rows = useRef(new Map<string, HTMLLIElement>());
   const detach = trpc.task.detachChannel.useMutation({
     onSuccess: () => {
       void utils.task.channels.list.invalidate(input);
     },
-    onError: (error) => {
+    onError: (error, target) => {
       // Refetching removes a closed row, or the detach action from a row a
       // loop adopted.
       if (error.message === "channel_not_manual" || error.message === "channel_closed") {
         void utils.task.channels.list.invalidate(input);
         return;
       }
-      setRefusal(errorText(error, "Could not detach channel"));
+      const message = errorText(error, "Could not detach channel");
+      if (actionSurfaceIsVisible(rows.current.get(target.channelId))) {
+        setRefusal({ ...target, message });
+      } else toast.error(message);
     },
   });
 
@@ -68,6 +78,10 @@ export function TaskChannelsSection({ taskId }: { taskId: string }) {
           return (
             <li
               key={channel.id}
+              ref={(row) => {
+                if (row) rows.current.set(channel.id, row);
+                else rows.current.delete(channel.id);
+              }}
               data-testid={`task-channel-${channel.id}`}
               className="group relative flex flex-col"
             >
@@ -110,15 +124,19 @@ export function TaskChannelsSection({ taskId }: { taskId: string }) {
                   />
                 </button>
               )}
+              {refusal?.taskId === taskId && refusal.channelId === channel.id ? (
+                <p
+                  role="alert"
+                  className="mt-1 wrap-anywhere text-12 text-destructive"
+                  data-testid="task-channel-detach-error"
+                >
+                  {refusal.message}
+                </p>
+              ) : null}
             </li>
           );
         })}
       </ul>
-      {refusal && (
-        <p role="alert" className="mt-1 break-words text-12 text-danger">
-          {refusal}
-        </p>
-      )}
     </section>
   );
 }

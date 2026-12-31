@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState, type Ref } from "react";
 import { KeyRound, RotateCw } from "lucide-react";
 import { PendingIcon } from "@/components/ui/pending-icon";
 import { useEditorSubmission } from "@/hooks/use-editor-submission";
@@ -8,11 +8,13 @@ import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
 import type { AppRouter } from "@/server/trpc/router";
 import { toast } from "sonner";
 import { trpc } from "@/components/providers";
+import { actionSurfaceIsVisible } from "@/lib/action-surface";
 import { accountKeyBundleSchema } from "@/lib/kbs-account-key";
 import { DialogField, SettingsSection, SettingsRow, SettingsTable } from "@/components/ui/settings";
 import { TableCell, TableRow } from "@/components/ui/table";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { FieldError } from "@/components/ui/field-error";
 import { Textarea } from "@/components/ui/textarea";
 import {
   Dialog,
@@ -69,6 +71,8 @@ export function KbsKeyGenerations({
   onRotate,
   onRetire,
   onConfirm,
+  retirementError,
+  progressRef,
 }: {
   status: KbsStatus;
   canManage: boolean;
@@ -76,6 +80,8 @@ export function KbsKeyGenerations({
   onRotate: (expectedKid: string) => void;
   onRetire: (kid: string) => void;
   onConfirm: (kid: string) => void;
+  retirementError?: { kid: string; message: string } | null;
+  progressRef?: Ref<HTMLDivElement>;
 }) {
   const active = status.generations.find((key) => key.status === "active");
   const rotation = status.rotation;
@@ -128,7 +134,11 @@ export function KbsKeyGenerations({
           </Button>
         ) : null}
         {rotation ? (
-          <div className="flex flex-col gap-3" data-testid="kbs-rotation-progress">
+          <div
+            ref={progressRef}
+            className="flex flex-col gap-3"
+            data-testid="kbs-rotation-progress"
+          >
             <p className="text-13 text-t2">
               Old generation: <span className="font-mono break-all">{rotation.retiringKid}</span>
             </p>
@@ -160,6 +170,7 @@ export function KbsKeyGenerations({
                   {canManage ? (
                     <Button
                       variant="ghost"
+                      className="self-start"
                       disabled={pending}
                       data-testid="kbs-retire-retry"
                       onClick={() => {
@@ -180,6 +191,7 @@ export function KbsKeyGenerations({
                   {canManage ? (
                     <Button
                       variant="ghost"
+                      className="self-start"
                       disabled={pending}
                       data-testid="kbs-retire-confirm"
                       onClick={() => {
@@ -194,6 +206,7 @@ export function KbsKeyGenerations({
             ) : canManage ? (
               <Button
                 variant="ghost"
+                className="self-start"
                 disabled={pending || !rotation.converged}
                 data-testid="kbs-retire"
                 onClick={() => {
@@ -202,6 +215,15 @@ export function KbsKeyGenerations({
               >
                 Retire old generation
               </Button>
+            ) : null}
+            {canManage && retirementError?.kid === rotation.retiringKid ? (
+              <p
+                role="alert"
+                className="text-13 text-destructive wrap-anywhere"
+                data-testid="kbs-retirement-error"
+              >
+                {retirementError.message}
+              </p>
             ) : null}
           </div>
         ) : null}
@@ -261,6 +283,7 @@ export function KbsRotationForm({
   onSubmit,
   onInvalid,
   onCancel,
+  formRef,
 }: {
   accountId: string;
   expectedKid: string;
@@ -274,11 +297,14 @@ export function KbsRotationForm({
   onSubmit: (input: RotateInput) => void;
   onInvalid: (message: string) => void;
   onCancel: () => void;
+  formRef?: Ref<HTMLFormElement>;
 }) {
   return (
     <form
+      ref={formRef}
       className="grid gap-4"
       data-testid="kbs-rotation-form"
+      data-kid={expectedKid}
       onSubmit={(event) => {
         event.preventDefault();
         if (pending || committed) return;
@@ -342,12 +368,16 @@ export function KbsRotationForm({
         </>
       ) : null}
       {error ? (
-        <p role="alert" className="text-13 text-destructive">
+        <p
+          role="alert"
+          className="text-13 text-destructive wrap-anywhere"
+          data-testid="kbs-rotation-error"
+        >
           {error}
         </p>
       ) : null}
       <DialogFooter>
-        <Button type="button" variant="outline" onClick={onCancel}>
+        <Button type="button" variant="outline" disabled={pending} onClick={onCancel}>
           Cancel
         </Button>
         <Button
@@ -377,7 +407,18 @@ export function KbsSettingsPanel({
   const utils = trpc.useUtils();
   const status = trpc.account.kbsStatus.useQuery({ accountId }, { refetchInterval: 5_000 });
   const [bundle, setBundle] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [bundleError, setBundleError] = useState<{ message: string; field: boolean } | null>(null);
+  const [provisioningError, setProvisioningError] = useState<string | null>(null);
+  const [rotationError, setRotationError] = useState<{ message: string; field: boolean } | null>(
+    null,
+  );
+  const [retirementError, setRetirementError] = useState<{ kid: string; message: string } | null>(
+    null,
+  );
+  const bundleFieldRef = useRef<HTMLTextAreaElement>(null);
+  const retryButtonRef = useRef<HTMLButtonElement>(null);
+  const rotationFormRef = useRef<HTMLFormElement>(null);
+  const progressRef = useRef<HTMLDivElement>(null);
   const [rotationKid, setRotationKid] = useState<string | null>(null);
   const [draft, setDraft] = useState(EMPTY_ROTATION);
   const [keepBundle, setKeepBundle] = useState(false);
@@ -385,7 +426,6 @@ export function KbsSettingsPanel({
   const registration = useEditorSubmission(`kbs-register:${accountId}`);
   const rotation = useEditorSubmission(`kbs-rotate:${accountId}`);
   const refresh = async (message: string) => {
-    setError(null);
     await Promise.all([
       utils.account.kbsStatus.invalidate({ accountId }),
       utils.account.publicKey.invalidate({ accountId }),
@@ -394,16 +434,30 @@ export function KbsSettingsPanel({
     ]);
     toast.success(message);
   };
-  const failed = (failure: { message: string }) => {
-    setError(kbsSettingsErrorMessage(failure.message));
-    void utils.account.kbsStatus.invalidate({ accountId });
+  // A refusal can advance custody (for example to awaiting authority),
+  // so route it against the refreshed status and the still-visible control.
+  const statusAfterFailure = async () => {
+    await utils.account.kbsStatus.invalidate({ accountId });
+    return utils.account.kbsStatus.getData({ accountId });
   };
   const retry = trpc.account.retryHostedKey.useMutation({
-    onSuccess: () => refresh("Account key registered"),
-    onError: failed,
+    onSuccess: () => {
+      setProvisioningError(null);
+      return refresh("Account key registered");
+    },
+    onError: async (failure) => {
+      const current = await statusAfterFailure();
+      const message = kbsSettingsErrorMessage(failure.message);
+      if (current?.pending && current.hosted && actionSurfaceIsVisible(retryButtonRef.current)) {
+        setProvisioningError(message);
+      } else {
+        toast.error(message);
+      }
+    },
   });
   const register = trpc.account.registerKbsKey.useMutation({
     onSuccess: async () => {
+      setBundleError(null);
       // Keep a newer key draft mounted even when the refreshed account no
       // longer requires registration. The registered key is immutable here.
       setKeepBundle(true);
@@ -413,28 +467,62 @@ export function KbsSettingsPanel({
         setKeepBundle(false);
       }
     },
-    onError: failed,
+    onError: async (failure) => {
+      const current = await statusAfterFailure();
+      const field = failure.message === "Invalid account key bundle";
+      if (field && !registration.matches()) return;
+      const message = kbsSettingsErrorMessage(failure.message);
+      if (current?.pending && !current.hosted && actionSurfaceIsVisible(bundleFieldRef.current)) {
+        setBundleError({ message, field });
+      } else {
+        toast.error(message);
+      }
+    },
   });
   const rotate = trpc.account.rotateKbsKey.useMutation({
     onSuccess: async () => {
+      setRotationError(null);
       await refresh("Account key rotation started");
       if (rotation.matches()) setRotationKid(null);
       else setRotationCommitted(true);
     },
-    onError: failed,
+    onError: async (failure, { expectedKid }) => {
+      await statusAfterFailure();
+      const field = failure.message === "Invalid account key bundle";
+      if (field && !rotation.matches()) return;
+      const message = kbsSettingsErrorMessage(failure.message);
+      const form = rotationFormRef.current;
+      if (actionSurfaceIsVisible(form) && form?.dataset.kid === expectedKid)
+        setRotationError({ message, field });
+      else toast.error(message);
+    },
   });
+  const retirementFailed = async (failure: { message: string }, { kid }: { kid: string }) => {
+    const current = await statusAfterFailure();
+    const message = kbsSettingsErrorMessage(failure.message);
+    if (current?.rotation?.retiringKid === kid && actionSurfaceIsVisible(progressRef.current)) {
+      setRetirementError({ kid, message });
+    } else {
+      toast.error(message);
+    }
+  };
   const retire = trpc.account.retireKbsKey.useMutation({
-    onSuccess: (result) =>
-      refresh(
+    onSuccess: (result) => {
+      setRetirementError(null);
+      return refresh(
         result.phase === "retired"
           ? "Old generation retired"
           : "Retire the generation at your authority, then confirm",
-      ),
-    onError: failed,
+      );
+    },
+    onError: retirementFailed,
   });
   const confirm = trpc.account.confirmKbsRetirement.useMutation({
-    onSuccess: () => refresh("Old generation retired"),
-    onError: failed,
+    onSuccess: () => {
+      setRetirementError(null);
+      return refresh("Old generation retired");
+    },
+    onError: retirementFailed,
   });
   if (status.error && !status.data)
     return (
@@ -456,10 +544,10 @@ export function KbsSettingsPanel({
     if (pending || !data.pending) return;
     try {
       const parsed = accountKeyBundleSchema.parse(JSON.parse(bundle));
-      setError(null);
+      setBundleError(null);
       registration.submit(() => register.mutateAsync({ accountId, bundle: parsed }));
     } catch {
-      setError("Paste a valid signed account key bundle");
+      setBundleError({ message: "Paste a valid signed account key bundle", field: true });
     }
   }
   const form =
@@ -472,17 +560,22 @@ export function KbsSettingsPanel({
         pending={pending}
         asyncState={rotation.asyncProps["data-async"]}
         committed={rotationCommitted}
-        error={error}
+        error={rotationError?.message ?? null}
+        formRef={rotationFormRef}
         onDraftChange={(next) => {
           rotation.changed();
+          setRotationError((current) => (current?.field ? null : current));
           setDraft(next);
         }}
         onSubmit={(input) => {
-          setError(null);
+          setRotationError(null);
           rotation.submit(() => rotate.mutateAsync(input));
         }}
-        onInvalid={setError}
+        onInvalid={(message) => {
+          setRotationError({ message, field: true });
+        }}
         onCancel={() => {
+          if (pending) return;
           rotation.changed();
           setRotationKid(null);
         }}
@@ -508,9 +601,9 @@ export function KbsSettingsPanel({
             {JSON.stringify(data.trustAnchor, null, 2)}
           </pre>
         </SettingsRow>
-        {error || status.error ? (
+        {status.error ? (
           <p role="alert" className="text-13 text-destructive">
-            {error ?? kbsSettingsErrorMessage(status.error?.message ?? "")}
+            {kbsSettingsErrorMessage(status.error.message)}
           </p>
         ) : null}
         {data.pending || keepBundle ? (
@@ -525,31 +618,48 @@ export function KbsSettingsPanel({
             </p>
             {canManage ? (
               data.hosted ? (
-                <Button
-                  variant="ghost"
-                  disabled={pending}
-                  onClick={() => {
-                    setError(null);
-                    retry.mutate({ accountId });
-                  }}
-                >
-                  Retry provisioning
-                </Button>
+                <div>
+                  <Button
+                    ref={retryButtonRef}
+                    variant="ghost"
+                    disabled={pending}
+                    onClick={() => {
+                      setProvisioningError(null);
+                      retry.mutate({ accountId });
+                    }}
+                  >
+                    Retry provisioning
+                  </Button>
+                  {provisioningError ? (
+                    <p
+                      role="alert"
+                      className="text-13 text-destructive wrap-anywhere"
+                      data-testid="kbs-provisioning-error"
+                    >
+                      {provisioningError}
+                    </p>
+                  ) : null}
+                </div>
               ) : (
                 <>
                   <label className="text-13 text-t2" htmlFor="kbs-bundle">
                     Signed account key bundle
                   </label>
                   <Textarea
+                    ref={bundleFieldRef}
                     id="kbs-bundle"
+                    aria-invalid={bundleError?.field ? true : undefined}
+                    aria-describedby={bundleError ? "kbs-bundle-error" : undefined}
                     className="min-h-28 text-13 font-mono"
                     value={bundle}
                     onChange={(event) => {
                       registration.changed();
+                      setBundleError((current) => (current?.field ? null : current));
                       setBundle(event.target.value);
                     }}
                     {...registration.asyncProps}
                   />
+                  <FieldError id="kbs-bundle-error" message={bundleError?.message} />
                   <Button
                     variant="ghost"
                     disabled={pending || !data.pending || !bundle.trim()}
@@ -573,18 +683,20 @@ export function KbsSettingsPanel({
         status={data}
         canManage={canManage}
         pending={pending}
+        retirementError={retirementError}
+        progressRef={canManage ? progressRef : undefined}
         onRotate={(kid) => {
           setRotationCommitted(false);
           setDraft(EMPTY_ROTATION);
-          setError(null);
+          setRotationError(null);
           setRotationKid(kid);
         }}
         onRetire={(kid) => {
-          setError(null);
+          setRetirementError(null);
           retire.mutate({ accountId, kid });
         }}
         onConfirm={(kid) => {
-          setError(null);
+          setRetirementError(null);
           confirm.mutate({ accountId, kid });
         }}
       />

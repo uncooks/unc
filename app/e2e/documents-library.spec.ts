@@ -1,3 +1,4 @@
+import { gateCommandProcedure, REFUSAL_MESSAGE } from "./helpers/command-outbox";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import { holdSelectionChange } from "./helpers/editor";
 import { loginViaApi } from "./helpers/login";
@@ -5,6 +6,11 @@ import { gotoResolved } from "./helpers/nav";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { switchSidebarMode } from "./helpers/sidebar";
 import { createTrpcClient } from "./helpers/trpc-client";
+import {
+  actionReadFailure,
+  failNextDocumentReload,
+  holdNextDocumentReload,
+} from "./helpers/trpc-request-capture";
 
 async function setupDocumentProject(page: Page, request: APIRequestContext) {
   const baseURL = test.info().project.use.baseURL;
@@ -435,6 +441,83 @@ test("document panel promotes a task document and freezes an attachment's revisi
   await expect(page.getByRole("button", { name: "Attach to task" })).toBeVisible();
 });
 
+test("attachment refusals belong to open Details, and fall back to one toast after it closes", async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(90_000);
+  const { client, project, projectSlug, document, suffix } = await setupDocumentProject(
+    page,
+    request,
+  );
+  const host = await client.task.create.mutate({
+    projectId: project.id,
+    slug: `drawer-attach-${suffix}`,
+    title: "Open attachment controls",
+    content: `Read [the handbook](unc://${projectSlug}/document/${String(document.seq)}).`,
+    deliverable: "answer",
+    requirePlanApproval: false,
+  });
+  await gotoResolved(page, `/api/go/task/${host.id}`);
+  const expand = page.getByRole("button", { name: "Expand description" });
+  if (await expand.isVisible()) await expand.click();
+  await page.getByRole("link", { name: "the handbook", exact: true }).click();
+  const drawer = page.getByTestId("document-drawer");
+  const details = drawer.getByRole("button", { name: /^Details/ });
+  await details.click();
+  const panel = drawer.getByTestId("document-meta-panel");
+  const inline = panel.getByTestId("document-mutation-refusal");
+  const notice = page.locator("[data-sonner-toast]").filter({ hasText: REFUSAL_MESSAGE });
+  for (const [procedure, name] of [
+    ["document.updateAttachmentAccess", "Update access"],
+    ["document.detach", "Detach"],
+    ["document.attach", "Attach to task"],
+  ]) {
+    if (!procedure || !name) throw new Error("Missing attachment action");
+    const button = panel.getByRole("button", { name, exact: true });
+    const gate = await gateCommandProcedure(page, procedure);
+    try {
+      await button.click();
+      await expect.poll(() => gate.calls.length).toBe(1);
+      gate.release("refuse");
+      await expect(inline).toHaveText(REFUSAL_MESSAGE);
+      if (procedure === "document.detach") await expect(inline).toBeInViewport({ ratio: 1 });
+      await expect(page.getByText(REFUSAL_MESSAGE, { exact: true })).toHaveCount(1);
+      await expect(notice).toHaveCount(0);
+
+      gate.hold();
+      await button.click();
+      await expect.poll(() => gate.calls.length).toBe(2);
+      await expect(inline).toHaveCount(0);
+      await details.click();
+      await expect(details).toHaveAttribute("aria-expanded", "false");
+      gate.release("refuse");
+      await expect(notice).toHaveCount(1);
+      await details.click();
+      await expect(inline).toHaveCount(0);
+      await expect(notice).toHaveCount(0, { timeout: 15_000 });
+    } finally {
+      await gate.dispose();
+    }
+    if (procedure === "document.updateAttachmentAccess") {
+      const accessFact = panel
+        .getByText("Agent access", { exact: true })
+        .locator("..")
+        .filter({ hasNot: page.getByRole("combobox") });
+      await expect(accessFact.getByText("Edit", { exact: true })).toBeVisible();
+      await panel.getByRole("combobox", { name: "Agent access for Project handbook" }).click();
+      await page.getByRole("option", { name: "Read", exact: true }).click();
+      await expect(accessFact.getByText("Edit", { exact: true })).toBeVisible();
+      await button.click();
+      await expect(accessFact.getByText("Read only", { exact: true })).toBeVisible();
+    } else {
+      await button.click();
+      const nextAction = procedure === "document.attach" ? "Detach" : "Attach to task";
+      await expect(panel.getByRole("button", { name: nextAction, exact: true })).toBeVisible();
+    }
+  }
+});
+
 test("provider-backed document reports verification facts and refuses native writes", async ({
   page,
   request,
@@ -482,14 +565,14 @@ test("provider-backed document reports verification facts and refuses native wri
     details.getByTestId("document-provider-details-provider-revision-identity"),
   ).toHaveText("Not reported");
 
-  // Retention refuses a delete with its reason, in the panel that offered it.
+  // Retention refusal stays with the delete action.
   await page.goto(documentUrl(seed, projectSlug, pinnedDocument.seq));
   await page.getByTestId("document-actions").click();
   await page.getByTestId("document-delete").click();
   await page.getByLabel("Delete rationale").fill("Attempt a pinned delete.");
   await page.getByRole("button", { name: "Delete document" }).click();
-  await expect(page.getByTestId("document-mutation-refusal")).toContainText("retention");
-  // The refusal also stays in the open dialog, beside the rationale it refused.
+  await expect(page.getByTestId("document-mutation-refusal")).toHaveCount(0);
+  // The dialog keeps the rationale for retry.
   const deleteDialog = page.getByRole("alertdialog", { name: /Delete doc_/ });
   await expect(deleteDialog).toBeVisible();
   await expect(deleteDialog.getByRole("alert")).toContainText("retention");
@@ -591,7 +674,10 @@ test("promote and delete dialogs: a blank promote sends nothing, a failure keeps
   await deleteRationale.fill("The handbook moved to the wiki.");
   await failNext(page, "document.delete");
   await deleteDialog.getByRole("button", { name: "Delete document" }).click();
-  await expect(deleteDialog.getByRole("alert")).toBeVisible({ timeout: 20_000 });
+  await expect(deleteDialog.getByTestId("document-delete-refusal")).toBeVisible({
+    timeout: 20_000,
+  });
+  await expect(deleteDialog.getByRole("button", { name: "Reload latest" })).toHaveCount(0);
   await expect(deleteDialog).toBeVisible();
   await expect(deleteRationale).toHaveText("The handbook moved to the wiki.");
   await page.unroute("**/api/trpc/**");
@@ -603,6 +689,311 @@ test("promote and delete dialogs: a blank promote sends nothing, a failure keeps
   await expect(
     client.document.get.query({ projectId: project.id, documentId: document.id }),
   ).rejects.toThrow();
+});
+
+const staleDeleteRefusal =
+  "This document changed after you opened it. Reload the latest version before deleting it.";
+const unsavedDraft = {
+  title: "Unsaved handbook title",
+  body: "A private draft of the handbook.",
+  kind: "brief",
+  rationale: "Explain the private edits before publishing them.",
+};
+
+function documentDraftFields(page: Page) {
+  const editor = page.getByTestId("document-editor");
+  // The dialog makes the editor inert, but the draft's values remain readable.
+  return {
+    title: editor.locator('input[aria-label="Document title"]'),
+    body: editor.locator('[aria-label="Document body"]'),
+    kind: editor.locator('select[aria-label="Document kind"]'),
+    rationale: editor.locator('[aria-label="Save rationale"]'),
+  };
+}
+
+async function expectUnsavedDraft(page: Page) {
+  const { title, body, kind, rationale } = documentDraftFields(page);
+  await expect(title).toHaveValue(unsavedDraft.title);
+  await expect(body).toHaveText(unsavedDraft.body);
+  await expect(kind).toHaveValue(unsavedDraft.kind);
+  await expect(rationale).toHaveText(unsavedDraft.rationale);
+}
+
+async function openLibraryDelete(page: Page) {
+  await page.getByTestId("document-actions").click();
+  await page.getByTestId("document-delete").click();
+  const dialog = page.getByRole("alertdialog", { name: /Delete doc_/ });
+  const rationale = dialog.getByRole("textbox", { name: "Delete rationale" });
+  await expect(rationale).toBeFocused();
+  return {
+    dialog,
+    rationale,
+    remove: dialog.getByRole("button", { name: "Delete document" }),
+    reload: dialog.getByRole("button", { name: "Reload latest" }),
+    cancel: dialog.getByRole("button", { name: "Cancel" }),
+    refusal: dialog.getByTestId("document-delete-refusal"),
+  };
+}
+
+async function setupStaleDelete(page: Page, request: APIRequestContext, mode: "edit" | "read") {
+  const fixture = await setupDocumentProject(page, request);
+  const { client, document, project, projectSlug, seed } = fixture;
+  let subscribed = false;
+  page.on("websocket", (socket) => {
+    if (new URL(socket.url()).pathname !== "/ws/user") return;
+    socket.on("framereceived", ({ payload }) => {
+      if ((JSON.parse(String(payload)) as { type?: string }).type === "noticesChanged") {
+        subscribed = true;
+      }
+    });
+  });
+  await page.goto(documentUrl(seed, projectSlug, document.seq));
+  const readingBody = page.getByTestId("document-revision-body");
+  await expect(readingBody).toContainText("Historical content.");
+  if (mode === "edit") {
+    await page.getByTestId("document-edit").click();
+    const { title, body, kind, rationale } = documentDraftFields(page);
+    await title.fill(unsavedDraft.title);
+    await body.fill(unsavedDraft.body);
+    await expect(kind.locator("option", { hasText: unsavedDraft.kind })).toHaveCount(1);
+    await kind.selectOption(unsavedDraft.kind);
+    await rationale.fill(unsavedDraft.rationale);
+    await expectUnsavedDraft(page);
+  }
+  await expect.poll(() => subscribed).toBe(true);
+  const updatedBody = "The updated handbook has a different body.";
+  // Let the update notification's background read finish before intercepting
+  // the explicit reload in the failure case.
+  const backgroundRead = page.waitForResponse(
+    async (response) =>
+      response.ok() &&
+      response.request().method() === "GET" &&
+      response.url().includes("document.get") &&
+      (await response.text()).includes(updatedBody),
+  );
+  const newer = await client.document.update.mutate({
+    projectId: project.id,
+    documentId: document.id,
+    version: document.version,
+    kind: "product-spec",
+    title: "Revised project handbook",
+    body: updatedBody,
+    rationale: "Publish a newer revision while the document is open.",
+  });
+  await backgroundRead;
+  return { ...fixture, newer, readingBody };
+}
+
+test("stale delete from Edit refuses only in its dialog and reloads the version before retry", async ({
+  page,
+  request,
+}) => {
+  const { client, project, document, newer } = await setupStaleDelete(page, request, "edit");
+  const deletes = await gateCommandProcedure(page, "document.delete");
+  deletes.release();
+  const conflict = page.getByTestId("document-conflict");
+  const toasts = page.locator("[data-sonner-toast]");
+  await expectUnsavedDraft(page);
+  const rationaleText = "Remove the old handbook after reviewing its latest content.";
+  try {
+    const first = await openLibraryDelete(page);
+    await first.rationale.fill(rationaleText);
+    await first.remove.click();
+    await expect(first.refusal).toBeVisible();
+    await expect(conflict, "A delete refusal must not also render above Save").toHaveCount(0);
+    await expect(first.refusal).toContainText(staleDeleteRefusal);
+    await expect(first.refusal.getByRole("button", { name: "Reload latest" })).toBeVisible();
+    await expect(toasts).toHaveCount(0);
+    await first.cancel.click();
+    await expect(first.dialog).toHaveCount(0);
+    await expect(page.getByTestId("document-save-bar")).toBeVisible();
+    await expect(conflict).toHaveCount(0);
+
+    const retry = await openLibraryDelete(page);
+    await expect(retry.refusal).toHaveCount(0);
+    await retry.rationale.fill(rationaleText);
+    await retry.remove.click();
+    await expect(retry.refusal).toContainText(staleDeleteRefusal);
+    await retry.reload.click();
+    await expect(retry.refusal).toHaveCount(0);
+    await expect(retry.dialog).toBeVisible();
+    await expect(retry.rationale).toHaveText(rationaleText);
+    await expect(retry.rationale).toBeFocused();
+    await expectUnsavedDraft(page);
+    await expect(conflict).toHaveCount(0);
+    await expect(toasts).toHaveCount(0);
+    await retry.remove.click();
+    await expect(retry.dialog).toHaveCount(0);
+    expect(deletes.calls.map(({ input }) => input.version)).toEqual([
+      document.version,
+      document.version,
+      newer.version,
+    ]);
+    expect(deletes.calls.at(-1)?.input).toMatchObject({
+      documentId: document.id,
+      rationale: rationaleText,
+    });
+    await expect(
+      client.document.get.query({ projectId: project.id, documentId: document.id }),
+    ).rejects.toMatchObject({ data: { code: "NOT_FOUND" } });
+  } finally {
+    await deletes.dispose();
+  }
+});
+
+test("cancelling Delete during a successful reload leaves the unsaved draft untouched", async ({
+  page,
+  request,
+}) => {
+  const { document } = await setupStaleDelete(page, request, "edit");
+  const initial = await openLibraryDelete(page);
+  await initial.remove.click();
+  await expect(initial.refusal).toContainText(staleDeleteRefusal);
+  const heldRead = await holdNextDocumentReload(page, document.id);
+  try {
+    await initial.reload.click();
+    const reloadRequest = await heldRead.arrived;
+    await expect(initial.remove).toBeDisabled();
+    await initial.cancel.click();
+    await expect(initial.dialog).toHaveCount(0);
+    const reopened = await openLibraryDelete(page);
+    expect
+      .soft(await reopened.remove.isEnabled(), "A read from a closed dialog cannot block Delete")
+      .toBe(true);
+    await expect(reopened.refusal).toHaveCount(0);
+    await reopened.cancel.click();
+    await expect(reopened.dialog).toHaveCount(0);
+
+    // The closed dialog has no success UI to await. After tRPC parses this
+    // response, let its promise continuations and the browser paint run.
+    await page.evaluate((url) => {
+      const method = Object.getOwnPropertyDescriptor(Response.prototype, "json");
+      if (!method || typeof method.value !== "function") throw new Error("Missing Response.json");
+      const readJson = method.value as (this: Response) => Promise<object>;
+      Response.prototype.json = function (this: Response) {
+        const result = readJson.call(this);
+        if (this.url !== url) return result;
+        Object.defineProperty(Response.prototype, "json", method);
+        return result.then((payload) => {
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              window.document.documentElement.dataset.deleteReloadHandled = "true";
+            });
+          });
+          return payload;
+        });
+      };
+    }, reloadRequest.url());
+    heldRead.release();
+    await expect(page.locator("html")).toHaveAttribute("data-delete-reload-handled", "true");
+    await expectUnsavedDraft(page);
+    await expect(page.getByTestId("document-conflict")).toHaveCount(0);
+    await expect(page.locator("[data-sonner-toast]")).toHaveCount(0);
+  } finally {
+    await heldRead.dispose();
+  }
+});
+
+test("cancelling Delete after reload drops its version and preserves a stale Save draft", async ({
+  page,
+  request,
+}) => {
+  const { client, document, newer, project } = await setupStaleDelete(page, request, "edit");
+  const initial = await openLibraryDelete(page);
+  await initial.remove.click();
+  await expect(initial.refusal).toContainText(staleDeleteRefusal);
+  await initial.reload.click();
+  await expect(initial.refusal).toHaveCount(0);
+  await expect(initial.rationale).toBeFocused();
+  await initial.cancel.click();
+  await expect(initial.dialog).toHaveCount(0);
+  await expectUnsavedDraft(page);
+
+  const reopened = await openLibraryDelete(page);
+  await reopened.remove.click();
+  await expect(reopened.refusal).toContainText(staleDeleteRefusal);
+  await reopened.cancel.click();
+  await expect(reopened.dialog).toHaveCount(0);
+
+  await page
+    .getByTestId("document-save-bar")
+    .getByRole("button", { name: "Save", exact: true })
+    .click();
+  await expect(page.getByTestId("document-conflict")).toContainText("Version conflict");
+  await expectUnsavedDraft(page);
+  await expect(
+    client.document.get.query({ projectId: project.id, documentId: document.id }),
+  ).resolves.toMatchObject({ version: newer.version, title: newer.title, body: newer.body });
+});
+
+test("stale delete from the reading view succeeds after reloading the latest version", async ({
+  page,
+  request,
+}) => {
+  const { client, project, document, newer, readingBody } = await setupStaleDelete(
+    page,
+    request,
+    "read",
+  );
+  // Live updates already refresh the reading view, but not the version the
+  // delete action was opened with.
+  await expect(readingBody).toHaveText(newer.body);
+  await expect(page.getByTestId("document-view-title")).toHaveText(newer.title);
+  const { remove, reload, refusal, dialog } = await openLibraryDelete(page);
+  await remove.click();
+  await expect(refusal).toContainText(staleDeleteRefusal);
+  await expect(page.getByTestId("document-conflict")).toHaveCount(0);
+  await reload.click();
+  await expect(refusal).toHaveCount(0);
+  await expect(dialog).toBeVisible();
+  await remove.click();
+  await expect(dialog).toHaveCount(0);
+  await expect(
+    client.document.get.query({ projectId: project.id, documentId: document.id }),
+  ).rejects.toMatchObject({ data: { code: "NOT_FOUND" } });
+});
+
+test("a failed stale delete reload stays in the dialog or becomes one toast if cancelled", async ({
+  page,
+  request,
+}) => {
+  const { document } = await setupStaleDelete(page, request, "edit");
+  const { remove, reload, refusal, cancel, dialog } = await openLibraryDelete(page);
+  await remove.click();
+  await expect(refusal).toContainText(staleDeleteRefusal);
+  const failure = actionReadFailure().error.json.message;
+  const toast = page.locator("[data-sonner-toast]").filter({ hasText: failure });
+  const conflict = page.getByTestId("document-conflict");
+  for (const closeBeforeFailure of [false, true]) {
+    const failedRead = await failNextDocumentReload(page, document.id, true);
+    try {
+      await reload.click();
+      await failedRead.arrived;
+      await expect(reload).toBeDisabled();
+      await expect(remove).toBeDisabled();
+      if (closeBeforeFailure) {
+        await cancel.click();
+        await expect(dialog).toHaveCount(0);
+      }
+      failedRead.release();
+      if (closeBeforeFailure) {
+        await expect(toast).toHaveCount(1);
+        await expect(toast).toBeVisible();
+        await expect(page.getByTestId("document-delete-refusal")).toHaveCount(0);
+      } else {
+        await expect(refusal.getByText(failure, { exact: true })).toBeVisible();
+        await expect(reload).toBeEnabled();
+        await expect(remove).toBeEnabled();
+        await expect(toast).toHaveCount(0);
+      }
+      await expectUnsavedDraft(page);
+      await expect(conflict).toHaveCount(0);
+    } finally {
+      await failedRead.dispose();
+    }
+  }
+  const reopened = await openLibraryDelete(page);
+  await expect(reopened.refusal).toHaveCount(0);
 });
 
 test("a delete rationale left blank or made of spaces still deletes the document", async ({
@@ -890,17 +1281,13 @@ test("document drawer Save: the button and Mod-Enter close the drawer, and a fai
     timeout: 20_000,
   });
   await expect(drawer).toBeVisible();
-  // The refusal has to be readable where the author is looking. In the drawer
-  // it renders inside the collapsed Details disclosure, so nothing on screen
-  // says the save failed.
-  await expect
-    .soft(drawer.getByRole("alert"), "a failed drawer save shows no visible error")
-    .toBeVisible({ timeout: 5_000 });
   const details = drawer.getByRole("button", { name: /^Details/ });
-  if ((await details.getAttribute("aria-expanded")) !== "true") await details.click();
-  await expect(drawer.getByTestId("document-mutation-refusal")).toContainText(
+  await expect(details).toHaveAttribute("aria-expanded", "false");
+  await expect(drawer.getByTestId("document-save-refusal")).toContainText(
     "Couldn't complete the request. Please try again shortly.",
   );
+  await expect(drawer.getByTestId("document-save-refusal")).toBeVisible();
+  await expect(drawer.getByTestId("document-mutation-refusal")).toHaveCount(0);
   await expect(body).toContainText("Kept through a failure.");
   await expect(rationale).toHaveText("Retry save");
   expect(await version()).toBe(start + 2);

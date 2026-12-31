@@ -5,8 +5,9 @@ import { tenantAuthReturnUrl } from "@/lib/tenant-auth-urls";
 import { Unlink2 } from "lucide-react";
 import { PendingIcon } from "@/components/ui/pending-icon";
 import { browserServerReachability, isServerUnavailableResponse } from "@/lib/server-reachability";
+import { actionSurfaceIsVisible } from "@/lib/action-surface";
 import { errorDetail } from "@/lib/error-text";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { UncSignInButton } from "@/components/unc-cloud/unc-sign-in-button";
 import { authClient } from "@/lib/auth-client";
@@ -84,10 +85,17 @@ export function LinkedAccountsSettings({ email }: { email: string }) {
   const list = trpc.linkedAccounts.list.useQuery();
   const unlink = trpc.linkedAccounts.unlink.useMutation();
   const [pendingProvider, setPendingProvider] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ providerId: string; message: string } | null>(null);
+  const accountRows = useRef(new Map<string, HTMLDivElement>());
+  function reportFailure(providerId: string, message: string) {
+    if (actionSurfaceIsVisible(accountRows.current.get(providerId))) {
+      setError({ providerId, message });
+    } else toast.error(message);
+  }
   const cloudUnlink = trpc.uncCloud.unlink.useMutation({
     onError(failure) {
-      setError(
+      reportFailure(
+        "unc_cloud",
         failure.data?.code === "BAD_GATEWAY"
           ? "Couldn't reach unc cloud, try again"
           : "Couldn't unlink unc cloud",
@@ -185,6 +193,10 @@ export function LinkedAccountsSettings({ email }: { email: string }) {
       hasPassword={list.data.hasPassword}
       pendingProvider={pendingProvider}
       error={error}
+      onRowRef={(providerId, row) => {
+        if (row) accountRows.current.set(providerId, row);
+        else accountRows.current.delete(providerId);
+      }}
       onSetPassword={setPassword}
       onLink={(providerId) => {
         setError(null);
@@ -194,7 +206,10 @@ export function LinkedAccountsSettings({ email }: { email: string }) {
           errorCallbackURL: "/home?settings=account-linked-accounts&linkError=1",
         }).then((failure) => {
           if (failure === null) return;
-          setError(`${providerId} linking could not be started: ${failure.message}`);
+          reportFailure(
+            providerId,
+            `${providerId} linking could not be started: ${failure.message}`,
+          );
           setPendingProvider(null);
         });
       }}
@@ -206,7 +221,7 @@ export function LinkedAccountsSettings({ email }: { email: string }) {
           errorCallbackURL: "/home?settings=account-linked-accounts&linkError=1",
         }).then((failure) => {
           if (failure === null) return;
-          setError(`${providerId} could not be reconnected: ${failure.message}`);
+          reportFailure(providerId, `${providerId} could not be reconnected: ${failure.message}`);
           setPendingProvider(null);
         });
       }}
@@ -221,7 +236,7 @@ export function LinkedAccountsSettings({ email }: { email: string }) {
               toast.success("Account unlinked");
             },
             (failure: Error) => {
-              setError(linkedAccountErrorMessage(failure.message, providerId));
+              reportFailure(providerId, linkedAccountErrorMessage(failure.message, providerId));
             },
           )
           .finally(() => {

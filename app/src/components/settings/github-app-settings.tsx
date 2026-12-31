@@ -602,6 +602,16 @@ export function GithubAppConnectSubview({
       ) : installations.error ? null : (
         <fieldset className="flex flex-col gap-2">
           <legend className="mb-2 text-13">GitHub installation</legend>
+          {installationHint &&
+          installations.data &&
+          !installations.data.some((row) => row.id === installationHint) ? (
+            <p role="alert" className="text-13 text-destructive">
+              Your GitHub account cannot access the returned installation.
+              {installations.data.some((row) => !row.boundElsewhere)
+                ? " Choose an accessible installation below."
+                : null}
+            </p>
+          ) : null}
           {(installations.data ?? []).map((row) => (
             <ControlHint
               key={row.id}
@@ -637,16 +647,8 @@ export function GithubAppConnectSubview({
             </ControlHint>
           ))}
           {installations.data?.length === 0 ? (
-            <p className="text-13 text-t3">
+            <p className="text-13 text-t2">
               No accessible installations. Install the App on GitHub, then retry.
-            </p>
-          ) : null}
-          {installationHint &&
-          installations.data &&
-          !installations.data.some((row) => row.id === installationHint) ? (
-            <p role="alert" className="text-13 text-destructive">
-              Your GitHub account cannot access the returned installation. Choose an accessible
-              installation below.
             </p>
           ) : null}
         </fieldset>

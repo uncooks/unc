@@ -95,14 +95,17 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
   let neverIntegrationId = "";
   let runtime: FakeRuntime;
   let recentWorkspaceId = "";
+  const lookupRefusal = "The test directory refused this member ID";
   let backgroundErrors: ReturnType<typeof captureBackgroundErrors>;
+  let backgroundErrorsChecked = false;
 
   test.beforeEach(({ page }) => {
     backgroundErrors = captureBackgroundErrors(page);
+    backgroundErrorsChecked = false;
   });
 
   test.afterEach(async () => {
-    await backgroundErrors.expectNone();
+    if (!backgroundErrorsChecked) await backgroundErrors.expectNone();
     backgroundErrors.dispose();
   });
 
@@ -1205,7 +1208,39 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
     const form = page.getByTestId("settings-slack-identity-form");
     await expect(form).toContainText("More");
     await expect(form).toContainText("Copy member ID");
-    await form.getByTestId("settings-slack-member-id").fill("U_FAKE_MEMBER");
+    const memberId = form.getByTestId("settings-slack-member-id");
+    const lookupButton = form.getByTestId("settings-slack-member-lookup");
+    await page.route(
+      /\/api\/trpc\/directory\.lookupExternalUser(?:\?|$)/,
+      async (route) => {
+        const error = {
+          error: {
+            json: {
+              message: lookupRefusal,
+              code: -32600,
+              data: { code: "BAD_REQUEST", httpStatus: 400, path: "directory.lookupExternalUser" },
+            },
+          },
+        };
+        await route.fulfill({
+          json: new URL(route.request().url()).searchParams.has("batch") ? [error] : error,
+        });
+      },
+      { times: 1 },
+    );
+    await memberId.fill("U_REFUSED_MEMBER");
+    await lookupButton.click();
+    await expect(memberId).toHaveAttribute("aria-invalid", "true");
+    const id = await memberId.getAttribute("aria-describedby");
+    expect(id).toBeTruthy();
+    await expect(form.locator(`[id="${id ?? "missing"}"]`)).toHaveText(
+      `Could not look up that Slack member: ${lookupRefusal}`,
+    );
+    await expect(form.getByRole("alert").filter({ hasText: lookupRefusal })).toHaveCount(1);
+    await expect(form.getByTestId("settings-slack-lookup-error")).toHaveCount(0);
+    await memberId.fill("U_FAKE_MEMBER");
+    await expect(memberId).not.toHaveAttribute("aria-invalid", "true");
+    await expect(form.getByText(lookupRefusal, { exact: false })).toHaveCount(0);
     await form.getByTestId("settings-slack-member-lookup").click();
     await expect(form.getByTestId("settings-slack-lookup-result")).toContainText("U_FAKE_MEMBER");
 
@@ -1296,10 +1331,12 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog")).toHaveCount(0);
     await backgroundErrors.expectOnly([
+      /^tRPC error BAD_REQUEST: The test directory refused this member ID: .*\/api\/trpc\/directory\.lookupExternalUser/,
       /^console: Failed to load resource: the server responded with a status of 409 \(Conflict\)$/,
       /^tRPC 409: .*\/api\/trpc\/directory\.mapIdentity/,
       /^tRPC error CONFLICT: already_bound: .*\/api\/trpc\/directory\.mapIdentity/,
     ]);
+    backgroundErrorsChecked = true;
     backgroundErrors.dispose();
 
     // Cache clearing wakes whichever shell observers remain mounted during

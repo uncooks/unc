@@ -5,6 +5,7 @@ import { ArrowUp } from "lucide-react";
 import { ArrowUpToLine, MoreHorizontal, Trash2 } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
+import { actionSurfaceIsVisible } from "@/lib/action-surface";
 import type { MilkdownComposerHandle } from "@/components/milkdown-editor";
 import { ProseInput } from "@/components/prose-input";
 import { trpc } from "@/components/providers";
@@ -34,6 +35,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useDocumentView } from "@/contexts/document-view";
+import { errorText } from "@/lib/error-text";
 
 /**
  * Promote to Library and Delete, in the header beside Edit (or the Kind
@@ -45,12 +47,25 @@ import { useDocumentView } from "@/contexts/document-view";
  */
 export function DocumentActionsMenu({ viewId }: { viewId: string }) {
   const view = useDocumentView(viewId);
+  const utils = trpc.useUtils();
   const [menuOpen, setMenuOpen] = useState(false);
   const [promoteOpen, setPromoteOpen] = useState(false);
   const [promotePending, setPromotePending] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteRationale, setDeleteRationale] = useState("");
-  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<{
+    documentId: string;
+    message: string;
+    stale: boolean;
+  } | null>(null);
+  // What this dialog has read since a stale refusal. It belongs to the delete
+  // alone: the open draft keeps its text and the version it saves against.
+  const [readVersion, setReadVersion] = useState<number | null>(null);
+  const [reloadPending, setReloadPending] = useState(false);
+  // Counts reloads and closings, so a read left behind by a closed dialog
+  // neither blocks the next one nor ends its reload.
+  const reloadRun = useRef(0);
+  const deleteHost = useRef<HTMLDivElement>(null);
   // The button reads the editor live; the rationale state lags it by 200ms.
   const deleteComposer = useRef<MilkdownComposerHandle | null>(null);
   const projectId = view?.document.projectId ?? "";
@@ -61,18 +76,57 @@ export function DocumentActionsMenu({ viewId }: { viewId: string }) {
   const canDelete = nativeEditable && document.placement === "library" && !document.released;
   if (!canPromote && !canDelete) return null;
 
+  // `host` is the dialog the action was pressed in: closed since, it is another
+  // element, leaving or gone.
+  const deleteDialogStillOpen = (host: HTMLDivElement | null) =>
+    host !== null &&
+    host === deleteHost.current &&
+    host.dataset.documentId === document.id &&
+    actionSurfaceIsVisible(host);
+  const showDeleteRefusal = (
+    host: HTMLDivElement | null,
+    refusal: { message: string; stale: boolean },
+  ) => {
+    if (deleteDialogStillOpen(host)) setDeleteError({ documentId: document.id, ...refusal });
+    else toast.error(refusal.message);
+  };
+
   // The rationale is optional, and the dialog closes only once the delete
   // lands, keeping the text when it is refused.
   const submitDelete = async (typed: string) => {
     const rationale = typed.trim();
-    if (view.deletePending) return;
+    if (view.deletePending || reloadPending) return;
+    const host = deleteHost.current;
     setDeleteError(null);
-    const refusal = await view.deleteDocument(rationale);
+    const refusal = await view.deleteDocument(rationale, readVersion ?? undefined);
     if (refusal === null) {
       setDeleteOpen(false);
       setDeleteRationale("");
-    } else {
-      setDeleteError(refusal);
+      setReadVersion(null);
+    } else showDeleteRefusal(host, refusal);
+  };
+
+  // The dialog stays open on the version it read, so deleting that one is a
+  // second, deliberate press.
+  const reloadForDelete = async () => {
+    const host = deleteHost.current;
+    const run = ++reloadRun.current;
+    setReloadPending(true);
+    try {
+      // Read outside the query cache: a failed read there replaces the page,
+      // its draft and this dialog with the load error.
+      const latest = await utils.client.document.get.query({ projectId, documentId: document.id });
+      if (run !== reloadRun.current || !deleteDialogStillOpen(host)) return;
+      setReadVersion(latest.version);
+      setDeleteError(null);
+      deleteComposer.current?.focus("end");
+    } catch (error) {
+      showDeleteRefusal(host, {
+        message: errorText(error, "Could not reload the document"),
+        stale: true,
+      });
+    } finally {
+      if (run === reloadRun.current) setReloadPending(false);
     }
   };
 
@@ -133,9 +187,6 @@ export function DocumentActionsMenu({ viewId }: { viewId: string }) {
         open={promoteOpen}
         onOpenChange={setPromoteOpen}
         onPendingChange={setPromotePending}
-        onPromoted={() => {
-          view.setMutationError(null);
-        }}
         projectId={projectId}
         documentId={document.id}
         seq={document.seq}
@@ -149,9 +200,12 @@ export function DocumentActionsMenu({ viewId }: { viewId: string }) {
           if (view.deletePending) return;
           setDeleteOpen(next);
           setDeleteError(null);
+          setReadVersion(null);
+          reloadRun.current += 1;
+          setReloadPending(false);
         }}
       >
-        <AlertDialogContent>
+        <AlertDialogContent ref={deleteHost} data-document-id={document.id}>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete doc_{String(document.seq)}?</AlertDialogTitle>
             <AlertDialogDescription>
@@ -174,16 +228,32 @@ export function DocumentActionsMenu({ viewId }: { viewId: string }) {
             composerRef={deleteComposer}
             disabled={view.deletePending}
           />
-          {deleteError ? (
-            <p className="text-sm text-destructive" role="alert">
-              {deleteError}
-            </p>
+          {deleteError?.documentId === document.id ? (
+            <div
+              className="flex flex-col items-start gap-2 text-sm text-destructive"
+              role="alert"
+              data-testid="document-delete-refusal"
+            >
+              <span>{deleteError.message}</span>
+              {deleteError.stale ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={reloadPending}
+                  onClick={() => {
+                    void reloadForDelete();
+                  }}
+                >
+                  Reload latest
+                </Button>
+              ) : null}
+            </div>
           ) : null}
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogCancel disabled={view.deletePending}>Cancel</AlertDialogCancel>
             <AlertDialogAction
               variant="destructive"
-              disabled={view.deletePending}
+              disabled={view.deletePending || reloadPending}
               onClick={(event) => {
                 event.preventDefault();
                 void submitDelete(deleteComposer.current?.getMarkdown() ?? deleteRationale);

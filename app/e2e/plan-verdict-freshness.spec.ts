@@ -11,6 +11,7 @@ import { createTrpcClient } from "./helpers/trpc-client";
 import { loginViaApi } from "./helpers/login";
 import { gotoResolved } from "./helpers/nav";
 import { suppressToastPointerEvents } from "./helpers/toasts";
+import { actionReadFailure, rewriteQuery } from "./helpers/trpc-request-capture";
 import { gateCommandFrames } from "./helpers/command-outbox";
 
 const UI_TIMEOUT = 20_000;
@@ -277,7 +278,14 @@ test.describe("plan verdict freshness", () => {
 
     await openPlan(page, plan.taskId);
     await expect(page.getByTestId(APPROVE)).toBeDisabled({ timeout: UI_TIMEOUT });
-    await expect(page.getByRole("status").getByText(DECISION_REFUSAL)).toBeVisible();
+    const tray = page.getByTestId("comment-bar");
+    const hint = tray.getByRole("group", { name: "Approve", exact: true });
+    await expect(hint).toHaveAccessibleDescription(DECISION_REFUSAL);
+    await expect(page.getByText(DECISION_REFUSAL, { exact: true })).toHaveCount(1);
+    await hint.hover();
+    await expect(page.locator('[data-slot="tooltip-content"][data-open]')).toHaveText(
+      DECISION_REFUSAL,
+    );
     const reject = page.getByRole("button", { name: "Reject", exact: true });
     // A rejection has no findings gate: Reject is open before and after the comment.
     await expect(reject).toBeEnabled();
@@ -287,6 +295,75 @@ test.describe("plan verdict freshness", () => {
     await expect(page.getByTestId("transcript-user-act-plan-rejected")).toBeVisible({
       timeout: UI_TIMEOUT,
     });
+  });
+
+  test("Plan action reads recover beside the verdicts without obscuring a note", async ({
+    page,
+  }) => {
+    await login(page);
+    const { taskId } = await pendingPlan("read-error");
+    let refuse = true;
+    await page.route("**/api/trpc/**", (route) =>
+      refuse
+        ? rewriteQuery(route, "task.actions", actionReadFailure, { name: "taskId", value: taskId })
+        : route.fallback(),
+    );
+
+    await gotoResolved(page, `${baseURL()}/api/go/task/${taskId}`);
+    await page.getByTestId("plan-review-open-primary").click();
+    const plan = page.locator("[data-plan-owner-id]").filter({ hasText: "Ship it in one step." });
+    const copy = "Plan actions could not be loaded.";
+    const notice = plan.getByTestId("plan-actions-error");
+    const retry = notice.getByRole("button", { name: "Retry", exact: true });
+    const approve = plan.getByTestId("plan-approve-full-primary");
+    await expect(notice).toBeVisible({ timeout: UI_TIMEOUT });
+    await expect(page.getByText(copy, { exact: true })).toHaveCount(1);
+    const body = plan.getByText("Ship it in one step.", { exact: true });
+    await expect(body).toBeVisible();
+    const [bodyBox, coldBox] = await Promise.all([body.boundingBox(), notice.boundingBox()]);
+    if (!bodyBox || !coldBox) throw new Error("Missing Plan body or action notice");
+    expect(coldBox.y).toBeGreaterThanOrEqual(bodyBox.y + bodyBox.height);
+    await expect(approve.and(plan.locator(":enabled"))).toHaveCount(0);
+
+    refuse = false;
+    await retry.click();
+    await expect(approve).toBeEnabled({ timeout: UI_TIMEOUT });
+    await expect(notice).toHaveCount(0);
+
+    const tray = plan.getByTestId("comment-bar");
+    const draft = tray.getByLabel("General comment", { exact: true });
+    await draft.click();
+    await page.keyboard.insertText("The first line.");
+    await draft.press("Shift+Enter");
+    await page.keyboard.insertText("The second line.");
+    await expect(draft.locator("br:not(.ProseMirror-trailingBreak)")).toHaveCount(1);
+    await expect(tray.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
+
+    refuse = true;
+    await client.e2e.touchTaskActionSources.mutate({ projectId, taskId });
+    const decisions = tray.locator(".comment-bar-decisions");
+    const refreshNotice = decisions.getByTestId("plan-actions-error");
+    await expect(refreshNotice).toBeVisible({ timeout: UI_TIMEOUT });
+    await expect(page.getByText(copy, { exact: true })).toHaveCount(1);
+    const [noteBox, noticeBox] = await Promise.all([
+      draft.boundingBox(),
+      refreshNotice.boundingBox(),
+    ]);
+    if (!noteBox || !noticeBox) throw new Error("Missing Plan note or action notice");
+    expect(noticeBox.y).toBeGreaterThanOrEqual(noteBox.y + noteBox.height);
+
+    refuse = false;
+    await decisions.getByRole("button", { name: "Retry", exact: true }).click();
+    await expect(notice).toHaveCount(0);
+    await expect(decisions.getByRole("button", { name: "Reject", exact: true })).toBeEnabled({
+      timeout: UI_TIMEOUT,
+    });
+    await expect(approve).toBeDisabled();
+    await expect(draft).toContainText("The first line.");
+    await expect(draft).toContainText("The second line.");
+    await draft.press("ControlOrMeta+a");
+    await draft.press("Backspace");
+    await expect(approve).toBeEnabled({ timeout: UI_TIMEOUT });
   });
 
   test("Answer options stay enabled while validation frames revalidate", async ({ page }) => {

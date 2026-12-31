@@ -39,6 +39,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import { ControlHint } from "@/components/ui/control-hint";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { PendingIcon } from "@/components/ui/pending-icon";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -597,6 +598,21 @@ export function PlanApprovalView({
     uploading: note.uploading,
   };
 
+  // The verdict buttons depend on these actions, so the failure takes a line of
+  // their row, or the row's place while there are no buttons.
+  const actionsError = heavySlices.error ? (
+    <div
+      role="alert"
+      className="flex w-full items-center justify-between gap-2 text-13 text-destructive"
+      data-testid="plan-actions-error"
+    >
+      <span>Plan actions could not be loaded.</span>
+      <Button size="sm" variant="outline" onClick={() => void heavySlices.refetch()}>
+        Retry
+      </Button>
+    </div>
+  ) : null;
+
   return (
     <CommentLayerProvider value={layers}>
       <div
@@ -607,14 +623,6 @@ export function PlanApprovalView({
         data-decision-pending={pendingDecision?.kind}
         className="flex min-h-0 flex-1 flex-col overflow-hidden outline-none"
       >
-        {heavySlices.error ? (
-          <div className="flex items-center justify-between gap-2 px-4 py-2 text-xs text-danger">
-            <span>Plan actions could not be loaded.</span>
-            <Button size="sm" variant="outline" onClick={() => void heavySlices.refetch()}>
-              Retry
-            </Button>
-          </div>
-        ) : null}
         <CommentLayerProvider value={dialogLayers}>
           <AlertDialog
             open={rejectOpen}
@@ -670,28 +678,6 @@ export function PlanApprovalView({
         <ScrollArea className="min-h-0 flex-1">
           <div className="px-8 pt-4 pb-4">
             {header}
-            {canComment && decisionGate?.message ? (
-              <p
-                className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-1 text-13 text-[var(--tone-attention)]"
-                role="status"
-              >
-                <span>{decisionGate.message}</span>
-                {/* The decision itself lives in the chat's composer slot, so
-                  the way to it is back to the chat — the same collapse
-                  Discuss performs. A host with nothing to collapse into
-                  (no callback) states the gate and offers nothing. */}
-                {onDecide && decisionGate.refusalCode === "pending_decisions" ? (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    data-testid={`${approveTestIdPrefix}-decide`}
-                    onClick={onDecide}
-                  >
-                    Decide
-                  </Button>
-                ) : null}
-              </p>
-            ) : null}
             {bodyView === "changes" && compareWith != null ? (
               <PlanDiffView
                 oldContent={compareWith}
@@ -736,24 +722,17 @@ export function PlanApprovalView({
                 returnFocus={reviewRoot}
               />
             )}
-            {canComment && planValidationUnavailable ? (
-              <div
-                className="mt-4 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2"
-                data-testid="plan-validation-unavailable"
-                role="status"
-              >
-                <p className="text-sm font-medium text-destructive">Validation unavailable</p>
-                <p className="mt-1 text-xs text-t2">{planValidationUnavailable.reason}</p>
-              </div>
-            ) : null}
           </div>
         </ScrollArea>
 
         {/* Validation state is folded into the single Validate control in the
           action row below (and mirrored in the collapsed bar) — no separate
           status stripe. */}
-        {/* A read-only plan has no controls, so its footer collapses to nothing. */}
-        {canComment && snapshotBase == null ? (
+        {/* A read-only plan has no controls, so its footer collapses to nothing
+          unless its actions failed to load. */}
+        {actionsError && (snapshotBase == null || !(canComment || decisionPending)) ? (
+          <div className="shrink-0 border-t border-line px-8 py-2">{actionsError}</div>
+        ) : canComment && snapshotBase == null ? (
           // The verdict row before the task state it acts on has loaded: its
           // buttons' shape, not buttons that cannot act yet.
           <SkeletonStatus
@@ -778,7 +757,26 @@ export function PlanApprovalView({
               disabledReasonId={trayReasonId}
               decisions={
                 <>
+                  {actionsError}
                   <div className="flex flex-wrap items-center gap-2">
+                    {canComment && planValidationUnavailable ? (
+                      <ControlHint
+                        hint={planValidationUnavailable.reason}
+                        role="status"
+                        testId="plan-validation-unavailable-reason"
+                        focusLabel="Validation unavailable"
+                        mark
+                      >
+                        {() => (
+                          <span
+                            className="text-sm text-attention"
+                            data-testid="plan-validation-unavailable"
+                          >
+                            Validation unavailable
+                          </span>
+                        )}
+                      </ControlHint>
+                    ) : null}
                     {planValidationUnavailable ? (
                       goalPlanValidationAllowed && (
                         <Button
@@ -889,6 +887,19 @@ export function PlanApprovalView({
                     )}
                   </div>
                   <div className="flex flex-wrap items-center justify-end gap-2">
+                    {/* The decision itself lives in the chat's composer slot, so
+                      the way to it is back to the chat — the same collapse
+                      Discuss performs. A host with nothing to collapse into
+                      (no callback) states the gate and offers nothing. */}
+                    {canComment && onDecide && decisionGate?.refusalCode === "pending_decisions" ? (
+                      <Button
+                        variant="outline"
+                        data-testid={`${approveTestIdPrefix}-decide`}
+                        onClick={onDecide}
+                      >
+                        Decide
+                      </Button>
+                    ) : null}
                     <Button
                       variant="outline"
                       data-testid={`${approveTestIdPrefix}-reject`}
@@ -904,21 +915,33 @@ export function PlanApprovalView({
                         </span>
                       )}
                     </Button>
-                    <Button
-                      data-testid={`${approveTestIdPrefix}-primary`}
-                      disabled={
-                        approveBlocked ||
-                        sending ||
-                        cancelValidation.isPending ||
-                        anchors.length > 0 ||
-                        !note.empty ||
-                        note.uploading
+                    <ControlHint
+                      hint={
+                        canComment && decisionGate?.open === false ? decisionGate.message : null
                       }
-                      onClick={onApprove}
+                      role="status"
+                      testId={`${approveTestIdPrefix}-blocked`}
+                      focusLabel="Approve"
                     >
-                      <PendingIcon pending={approvePending} icon={ClipboardCheck} />
-                      Approve
-                    </Button>
+                      {(describedBy) => (
+                        <Button
+                          data-testid={`${approveTestIdPrefix}-primary`}
+                          aria-describedby={describedBy}
+                          disabled={
+                            approveBlocked ||
+                            sending ||
+                            cancelValidation.isPending ||
+                            anchors.length > 0 ||
+                            !note.empty ||
+                            note.uploading
+                          }
+                          onClick={onApprove}
+                        >
+                          <PendingIcon pending={approvePending} icon={ClipboardCheck} />
+                          Approve
+                        </Button>
+                      )}
+                    </ControlHint>
                   </div>
                 </>
               }

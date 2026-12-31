@@ -21,8 +21,7 @@ type DocumentGetOutput = inferRouterOutputs<AppRouter>["document"]["get"];
  * shows is editor-local state that `document.get` cannot supply anyway:
  * `providerStopped` is what turns a live binding's availability into
  * "unavailable" after the poll gives up, `activeEditableCanvas` decides whether
- * the document reads as editable or read-only, and `mutationError` is one state
- * serving both the save and the delete refusal.
+ * the document reads as editable or read-only.
  */
 export interface DocumentViewState {
   document: DocumentGetOutput;
@@ -37,22 +36,23 @@ export interface DocumentViewState {
   nativeEditable: boolean;
   /** Version the open draft was loaded at — what a delete must CAS against. */
   baseVersion: number;
-  mutationError: string | null;
-  setMutationError: (message: string | null) => void;
   /**
    * Delete and canvas-rebuild stay OWNED by the editor and are exposed as
    * callbacks, because both reach into state the header menu and the panel
-   * have no business holding: delete CASes on the draft's `baseVersion`, routes
-   * its CONFLICT into the same `conflict` banner a failed save uses, and
+   * have no business holding: delete CASes on the draft's `baseVersion` and
    * resolves `onDeleted` differently for the page and the drawer.
    * Promote/attach/detach touch none of that, so the actions menu and the panel
    * own those mutations outright.
    */
   /**
-   * Resolves to null once the document is deleted, or to the refusal shown in
-   * the editor's banner, so a dialog can stay open and repeat it.
+   * Resolves to null once the document is deleted, or to the refusal its dialog
+   * shows. `stale` means another attempt needs a newer `readVersion`, the
+   * version the dialog has read since. The open draft keeps its own.
    */
-  deleteDocument: (rationale: string) => Promise<string | null>;
+  deleteDocument: (
+    rationale: string,
+    readVersion?: number,
+  ) => Promise<{ message: string; stale: boolean } | null>;
   deletePending: boolean;
   /** The terminal mirror status, when one is offerable for a rebuild. */
   mirrorDegraded: { status: string; reason: string | null } | null;

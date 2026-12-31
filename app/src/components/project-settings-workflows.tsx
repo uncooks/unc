@@ -10,6 +10,7 @@ import { getQueryKey } from "@trpc/react-query";
 import { TRPCClientError } from "@trpc/client";
 import { useSettingSource } from "@/hooks/use-setting-source";
 import { useAsyncWrite } from "@/hooks/use-async-control";
+import { actionSurfaceIsVisible } from "@/lib/action-surface";
 import { AsyncWriteQueue } from "@/lib/async-write-queue";
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -704,6 +705,12 @@ function WorkflowForm({
    * disappears while you are still reading the control it refers to.
    */
   const [wfError, setWfError] = useState<string | null>(null);
+  const formRef = useRef<HTMLFormElement>(null);
+  const failSave = (message: string) => {
+    const form = formRef.current;
+    if (actionSurfaceIsVisible(form)) setWfError(message);
+    else toast.error(message);
+  };
 
   const submission = useEditorSubmission(`workflow:${projectId}:${workflow?.id ?? "new"}`);
   const createMut = trpc.workflow.create.useMutation({
@@ -714,8 +721,7 @@ function WorkflowForm({
       if (submission.matches()) onDone();
     },
     onError: (e) => {
-      setWfError(e.message);
-      toast.error(e.message);
+      failSave(e.message);
     },
   });
   const updateMut = trpc.workflow.update.useMutation({
@@ -727,8 +733,7 @@ function WorkflowForm({
       if (submission.matches()) onDone();
     },
     onError: (e) => {
-      setWfError(e.message);
-      toast.error(e.message);
+      failSave(e.message);
     },
   });
   const pending = submission.asyncProps["data-async"] === "saving";
@@ -820,6 +825,7 @@ function WorkflowForm({
 
   return (
     <form
+      ref={formRef}
       onSubmit={submit}
       onInputCapture={submission.changed}
       onChangeCapture={submission.changed}
@@ -1020,15 +1026,6 @@ function WorkflowForm({
           </Select>
         </SettingsRow>
       ) : null}
-      {wfError != null ? (
-        <p
-          className="px-1 text-13 text-destructive"
-          role="alert"
-          data-testid="settings-workflow-error"
-        >
-          {wfError}
-        </p>
-      ) : null}
       <SettingsField label="Description" htmlFor="wf-description">
         <Textarea
           {...submission.asyncProps}
@@ -1041,6 +1038,15 @@ function WorkflowForm({
           placeholder="What this workflow is for, used by agents to pick correct workflow"
         />
       </SettingsField>
+      {wfError != null ? (
+        <p
+          className="mt-4 text-13 text-destructive wrap-anywhere"
+          role="alert"
+          data-testid="settings-workflow-error"
+        >
+          {wfError}
+        </p>
+      ) : null}
       <SettingsFormActions
         submitLabel={savedWorkflow ? "Save" : "Create"}
         onCancel={onCancel}

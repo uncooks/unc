@@ -3,7 +3,9 @@ import { PendingIcon } from "@/components/ui/pending-icon";
 import { Play } from "lucide-react";
 
 import { errorText } from "@/lib/error-text";
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { toast } from "sonner";
+import { actionSurfaceIsVisible } from "@/lib/action-surface";
 import type { inferRouterOutputs } from "@trpc/server";
 import { Check, X } from "lucide-react";
 import { trpc } from "@/components/providers";
@@ -70,6 +72,14 @@ type LoopEvent =
   | Outputs["loop"]["listProjectForgeEvents"]["events"][number]
   | Outputs["loop"]["listEvents"]["events"][number];
 type OutboundOperation = Outputs["integrationOutbox"]["listForLoop"][number];
+type RepairSurface = { kind: "table" | "sheet"; eventId: string } | { kind: "confirm" };
+interface RepairRefusal {
+  surface: RepairSurface;
+  operationId: string;
+  action: LoopRepairAction;
+  message: string;
+}
+
 type MatchResult = Outputs["loop"]["testMatch"];
 const DECISIONS = [
   "created",
@@ -193,18 +203,32 @@ export function LoopDeliveryState({
   canManage,
   pending,
   onAction,
+  refusal,
 }: {
   operations: OutboundOperation[];
   canManage: boolean;
   pending: boolean;
-  onAction: (operation: OutboundOperation, action: LoopRepairAction) => void;
+  onAction: (
+    operation: OutboundOperation,
+    action: LoopRepairAction,
+    host: HTMLDivElement | null,
+  ) => void;
+  refusal?: RepairRefusal | null;
 }) {
+  const host = useRef<HTMLDivElement>(null);
   const state = loopDeliveryState(operations);
   const worst = operations.find(
     (operation) => operation.status === state && operation.resolution !== "dismissed",
   );
   return (
-    <div data-testid="loop-delivery-state" data-state={state ?? "none"} className="min-w-24">
+    <div
+      ref={host}
+      data-testid="loop-delivery-state"
+      data-state={state ?? "none"}
+      data-repair-operation={worst?.id}
+      data-repair-actions={worst ? loopRepairActions(worst, canManage).join(" ") : undefined}
+      className="min-w-24"
+    >
       <span
         className={cn(
           "text-12 capitalize",
@@ -219,9 +243,20 @@ export function LoopDeliveryState({
           operation={worst}
           canManage={canManage}
           pending={pending}
-          onAction={onAction}
+          onAction={(operation, action) => {
+            onAction(operation, action, host.current);
+          }}
           testIdPrefix="loop-repair"
         />
+      ) : null}
+      {refusal && refusal.operationId === worst?.id ? (
+        <p
+          role="alert"
+          className="mt-1 text-12 text-destructive wrap-anywhere"
+          data-testid="loop-delivery-repair-error"
+        >
+          {refusal.message}
+        </p>
       ) : null}
     </div>
   );
@@ -566,7 +601,8 @@ export function LoopEventsView({
     operation: OutboundOperation;
     action: "resend" | "dismiss";
   } | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [refusal, setRefusal] = useState<RepairRefusal | null>(null);
+  const confirmHost = useRef<HTMLDivElement>(null);
   const [pendingId, setPendingId] = useState<string | null>(null);
   const capabilities = trpc.directory.integrationCapabilities.useQuery({ projectId });
   const catalog = trpc.loop.triggerCatalog.useQuery({ projectId, loopId: loop?.id });
@@ -609,10 +645,15 @@ export function LoopEventsView({
   const check = trpc.integrationOutbox.checkIfSent.useMutation();
   const resend = trpc.integrationOutbox.resend.useMutation();
   const dismiss = trpc.integrationOutbox.dismiss.useMutation();
-  async function repair(operation: OutboundOperation, action: LoopRepairAction) {
-    if (!loopRepairActions(operation, canManage).includes(action)) return;
+  async function repair(
+    operation: OutboundOperation,
+    action: LoopRepairAction,
+    surface: RepairSurface,
+    host: HTMLDivElement | null,
+  ) {
+    if (pendingId !== null || !loopRepairActions(operation, canManage).includes(action)) return;
     setPendingId(operation.id);
-    setError(null);
+    setRefusal(null);
     try {
       if (action === "retry") await retry.mutateAsync({ opId: operation.id });
       if (action === "checkIfSent") await check.mutateAsync({ opId: operation.id });
@@ -621,14 +662,29 @@ export function LoopEventsView({
       await outbox.refetch();
       setConfirmation(null);
     } catch (error) {
-      setError(errorText(error, "Repair failed"));
+      const message = errorText(error, "Repair failed");
+      if (
+        actionSurfaceIsVisible(host) &&
+        (surface.kind === "confirm" ||
+          (host?.dataset.repairOperation === operation.id &&
+            host.dataset.repairActions?.split(" ").includes(action)))
+      ) {
+        setRefusal({ surface, operationId: operation.id, action, message });
+      } else toast.error(message);
     } finally {
       setPendingId(null);
     }
   }
-  function requestRepair(operation: OutboundOperation, action: LoopRepairAction) {
-    if (action === "resend" || action === "dismiss") setConfirmation({ operation, action });
-    else void repair(operation, action);
+  function requestRepair(
+    operation: OutboundOperation,
+    action: LoopRepairAction,
+    surface: RepairSurface,
+    host: HTMLDivElement | null,
+  ) {
+    if (action === "resend" || action === "dismiss") {
+      setRefusal(null);
+      setConfirmation({ operation, action });
+    } else void repair(operation, action, surface, host);
   }
   async function loadMore() {
     await Promise.all([
@@ -690,11 +746,6 @@ export function LoopEventsView({
           </Button>
         ) : null}
       </div>
-      {error ? (
-        <p role="alert" className="text-13 text-destructive">
-          {error}
-        </p>
-      ) : null}
       {outbox.error ? (
         <p role="alert" className="text-13 text-destructive">
           Delivery states could not be loaded: {outbox.error.message}
@@ -771,7 +822,14 @@ export function LoopEventsView({
                     operations={attributed.get(event.id) ?? []}
                     canManage={canManage}
                     pending={pendingId !== null}
-                    onAction={requestRepair}
+                    onAction={(operation, action, host) => {
+                      requestRepair(operation, action, { kind: "table", eventId: event.id }, host);
+                    }}
+                    refusal={
+                      refusal?.surface.kind === "table" && refusal.surface.eventId === event.id
+                        ? refusal
+                        : null
+                    }
                   />
                 )}
               </TableCell>
@@ -810,7 +868,10 @@ export function LoopEventsView({
       <Sheet
         open={selected !== undefined}
         onOpenChange={(open) => {
-          if (!open) setSelectedId(null);
+          if (!open) {
+            setSelectedId(null);
+            setRefusal((current) => (current?.surface.kind === "sheet" ? null : current));
+          }
         }}
       >
         <SheetContent
@@ -877,7 +938,20 @@ export function LoopEventsView({
                           operations={[operation]}
                           canManage={canManage}
                           pending={pendingId !== null}
-                          onAction={requestRepair}
+                          onAction={(operation, action, host) => {
+                            requestRepair(
+                              operation,
+                              action,
+                              { kind: "sheet", eventId: selected.id },
+                              host,
+                            );
+                          }}
+                          refusal={
+                            refusal?.surface.kind === "sheet" &&
+                            refusal.surface.eventId === selected.id
+                              ? refusal
+                              : null
+                          }
                         />
                         {operation.lastErrorCode ? (
                           <p className="mt-2 font-mono text-11 text-destructive">
@@ -896,11 +970,6 @@ export function LoopEventsView({
                   )}
                 </SettingsSection>
               </>
-              {error ? (
-                <p role="alert" className="text-destructive">
-                  {error}
-                </p>
-              ) : null}
             </div>
           ) : null}
         </SheetContent>
@@ -908,10 +977,12 @@ export function LoopEventsView({
       <AlertDialog
         open={confirmation !== null}
         onOpenChange={(open) => {
-          if (!open && pendingId === null) setConfirmation(null);
+          if (open || pendingId !== null) return;
+          setConfirmation(null);
+          setRefusal(null);
         }}
       >
-        <AlertDialogContent>
+        <AlertDialogContent ref={confirmHost}>
           <AlertDialogHeader>
             <AlertDialogTitle>
               {confirmation?.action === "resend" ? "Resend delivery?" : "Dismiss delivery?"}
@@ -922,9 +993,15 @@ export function LoopEventsView({
                 : "Dismiss this operation without sending it. Its delivery state remains available for inspection."}
             </AlertDialogDescription>
           </AlertDialogHeader>
-          {error ? (
-            <p role="alert" className="text-13 text-destructive">
-              {error}
+          {refusal?.surface.kind === "confirm" &&
+          refusal.operationId === confirmation?.operation.id &&
+          refusal.action === confirmation.action ? (
+            <p
+              role="alert"
+              className="text-13 text-destructive"
+              data-testid="loop-repair-confirm-error"
+            >
+              {refusal.message}
             </p>
           ) : null}
           <AlertDialogFooter>
@@ -934,7 +1011,13 @@ export function LoopEventsView({
               data-testid="loop-repair-confirm"
               onClick={(event) => {
                 event.preventDefault();
-                if (confirmation) void repair(confirmation.operation, confirmation.action);
+                if (confirmation)
+                  void repair(
+                    confirmation.operation,
+                    confirmation.action,
+                    { kind: "confirm" },
+                    confirmHost.current,
+                  );
               }}
             >
               {pendingId ? "Working…" : confirmation?.action === "resend" ? "Resend" : "Dismiss"}

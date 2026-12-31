@@ -31,6 +31,8 @@ import { connectFakeRuntime, type FakeRuntime } from "./helpers/fake-runtime";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 import { stableCentre } from "./helpers/touch";
 import { commandRows } from "./helpers/command-outbox";
+import { rewriteQueries } from "./helpers/trpc-request-capture";
+import type { MemorySettings } from "@/server/db/json-types";
 
 function projectBaseURL(): string {
   const base = test.info().project.use.baseURL;
@@ -1444,33 +1446,119 @@ test.describe("mobile layout", () => {
       expect(await smallFontTypeables(page)).toEqual([]);
     });
 
-    test("settings: Reindex progress keeps the embedding footer's size and wrapping", async ({
+    test("settings: Reindex shows its warning or progress without resizing the footer", async ({
       page,
     }) => {
       await loginViaApi(page, { email: seed.email, password: seed.password });
-      await page.goto(`/home?projectId=${projectId}&settings=memories`);
-      await page.getByTestId("settings-memory-calibration").click();
-      const footer = page.getByTestId("memory-reindex");
-      // By element: the pending spinner's "Loading" joins the button's name.
+      let phase: "current" | "drift" | "coverage" = "current";
+      const scope = { name: "projectId", value: projectId };
+      await page.route("**/api/trpc/**", (route) =>
+        rewriteQueries(
+          route,
+          {
+            "memory.getSettings": (entry) => {
+              const result = entry.result as { data: { json: MemorySettings } };
+              const settings = result.data.json;
+              const indexedWith = {
+                model: settings.embed.model,
+                minWords: settings.chunk.minWords + Number(phase !== "current"),
+                blacklist: settings.chunk.blacklist,
+              };
+              return {
+                ...entry,
+                result: { ...result, data: { ...result.data, json: { ...settings, indexedWith } } },
+              };
+            },
+            "memory.embeddingStatus": () => ({
+              result: {
+                data: {
+                  json: {
+                    lastEmbeddedAt: null,
+                    chunkCount: 0,
+                    indexedMemoryCount: 0,
+                    indexableMemoryCount: phase === "coverage" ? 7 : 0,
+                    unindexedMemoryCount: phase === "coverage" ? 4 : 0,
+                  },
+                },
+              },
+            }),
+          },
+          scope,
+        ),
+      );
+
+      const open = async () => {
+        await page.goto(`/home?projectId=${projectId}&settings=memories`);
+        await page.getByTestId("settings-memory-calibration").click();
+      };
+      const dialog = page.getByTestId("settings-calibration-dialog");
+      const footer = dialog.getByTestId("memory-reindex");
+      const fresh = dialog.getByText("Index is up to date.", { exact: true });
+      const drift = "Settings differ from last reindex — run Reindex to apply.";
+      const coverage = "4 of 7 memories are not embedded — search cannot return them. Run Reindex.";
+      await open();
+      await expect(fresh).toBeVisible();
+      await expect(footer.getByText("Never re-embedded", { exact: true })).toBeVisible();
+      await expect(footer.getByText("Index is up to date.", { exact: true })).toHaveCount(0);
+
+      phase = "drift";
+      await open();
+      await expect(
+        footer.getByTestId("memory-index-attention").filter({ hasText: drift }),
+      ).toBeVisible();
+      await expect(dialog.getByText(drift, { exact: true })).toHaveCount(1);
+      await expect(fresh).toHaveCount(0);
+
+      phase = "coverage";
+      await open();
+      const warning = footer.getByTestId("memory-index-attention").filter({ hasText: coverage });
+      await expect(warning).toBeVisible();
+      await expect(dialog.getByText(coverage, { exact: true })).toHaveCount(1);
+      await expect(dialog.getByText(drift, { exact: true })).toHaveCount(0);
       const reindex = footer.locator("button");
-      await expect(reindex).toBeEnabled({ timeout: 20_000 });
-      const dialog = page.getByRole("dialog").last();
       const cancel = dialog.getByRole("button", { name: "Cancel", exact: true });
       const save = dialog.getByRole("button", { name: "Save settings", exact: true });
       const bounds = async () =>
         Promise.all([footer, reindex, cancel, save].map((locator) => locator.boundingBox()));
 
-      await expect(footer.getByText("Never re-embedded", { exact: true })).toBeVisible();
       await reindex.click({ trial: true });
       const before = await bounds();
-      // The first batch is held, so the footer stays in its in-progress state.
-      await page.route("**/api/trpc/memory.reindex**", () => undefined);
-      await reindex.click();
-      await expect(reindex).toBeDisabled();
-      await expect(reindex).toHaveText("Reindex");
-      await expect(footer.getByRole("status", { name: "Loading" })).toHaveCount(1);
-      await expect(footer.getByText("Reindexing 0/0…")).toBeVisible();
-      expect(await bounds()).toEqual(before);
+      const release = Promise.withResolvers<undefined>();
+      await page.route("**/api/trpc/memory.reindex**", async (route) => {
+        await release.promise;
+        phase = "current";
+        const result = {
+          result: {
+            data: {
+              json: {
+                done: true,
+                nextSeq: null,
+                processed: 7,
+                total: 7,
+                memoriesIndexed: 4,
+                chunksWritten: 4,
+              },
+            },
+          },
+        };
+        await route.fulfill({
+          json: new URL(route.request().url()).searchParams.has("batch") ? [result] : result,
+        });
+      });
+      try {
+        await reindex.click();
+        await expect(reindex).toBeDisabled();
+        await expect(reindex).toHaveText("Reindex");
+        await expect(footer.getByRole("status", { name: "Loading" })).toHaveCount(1);
+        await expect(footer.getByText("Reindexing 0/0…")).toBeVisible();
+        await expect(warning).not.toBeVisible();
+        expect(await bounds()).toEqual(before);
+      } finally {
+        release.resolve(undefined);
+      }
+      await expect(warning).toHaveCount(0);
+      await expect(reindex).toBeEnabled();
+      await expect(fresh).toBeVisible();
     });
 
     test("project page: the Manager composer's pickers wrap and Send stays in the column", async ({

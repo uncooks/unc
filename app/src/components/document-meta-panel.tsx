@@ -4,7 +4,7 @@ import { useEntityUrls, useTenantHost } from "@/contexts/tenant-host";
 import { externalUrlFor, type EntityTarget } from "@/lib/tenant-host";
 import { TaskLink } from "@/components/task-link";
 import { Check, Link2, RefreshCw, Unlink2 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { trpc } from "@/components/providers";
 import { DocumentProviderDetailsView } from "@/components/document-provider-details";
@@ -30,6 +30,7 @@ import { documentPath, withActingTaskContext } from "@/lib/entity-urls";
 import { sidebarNestedRowIndent, sidebarSectionLabel } from "@/lib/sidebar-vocab";
 import { stripMarkdownForDisplay } from "@/lib/strip-markdown";
 import { cn } from "@/lib/utils";
+import { actionSurfaceIsVisible } from "@/lib/action-surface";
 
 /** Matches the right sidebar's other artifact sections. */
 const REVISION_HEAD = 5;
@@ -282,6 +283,18 @@ export function attachmentAccessDraft(
   };
 }
 
+type AttachmentAction = "attach" | "access" | "detach";
+interface AttachmentOwner {
+  projectId: string;
+  documentId: string;
+  taskId: string;
+}
+
+/** The drawer's Details scroll, so a refusal under the buttons can land below the fold. */
+function revealRefusal(node: HTMLElement | null) {
+  node?.scrollIntoView({ block: "nearest" });
+}
+
 /**
  * The attachment actions — Attach / Update access / Detach with the role and
  * agent-access inputs they read — for the sidebar footer. Promote and Delete
@@ -304,6 +317,10 @@ export function DocumentMetaActions({ viewId }: { viewId: string }) {
     projection?.documentId,
     projection?.actingTaskId,
   ]);
+  const actions = useRef<HTMLDivElement>(null);
+  const [errors, setErrors] = useState<
+    Partial<Record<AttachmentAction, { owner: string; message: string }>>
+  >({});
   const [submitted, setSubmitted] = useState<{
     owner: string;
     baseKey: string;
@@ -343,42 +360,55 @@ export function DocumentMetaActions({ viewId }: { viewId: string }) {
   const projectId = view?.document.projectId ?? "";
   const documentId = view?.document.id ?? "";
 
-  const refresh = async () => {
+  const refresh = async ({ projectId }: AttachmentOwner) => {
     await Promise.all([
       utils.document.list.invalidate({ projectId }),
       utils.document.groupCounts.invalidate({ projectId }),
-      utils.document.get.invalidate({ projectId, documentId }),
+      // By project: a drawer opened from a link reads the document by its
+      // number, so its query holds no document id to match.
+      utils.document.get.invalidate({ projectId }),
     ]);
   };
+  function clearError(action: AttachmentAction) {
+    setErrors((current) => ({ ...current, [action]: undefined }));
+  }
+  function reportFailure(action: AttachmentAction, target: AttachmentOwner, message: string) {
+    const targetOwner = JSON.stringify([target.projectId, target.documentId, target.taskId]);
+    const host = actions.current;
+    if (host?.dataset.attachmentOwner === targetOwner && action !== "detach") {
+      setSubmitted((current) => (current?.owner === targetOwner ? undefined : current));
+    }
+    if (
+      host?.dataset.attachmentOwner === targetOwner &&
+      actionSurfaceIsVisible(
+        host.querySelector<HTMLElement>(`[data-attachment-action="${action}"]`),
+      )
+    ) {
+      setErrors((current) => ({ ...current, [action]: { owner: targetOwner, message } }));
+    } else toast.error(message);
+  }
   const attach = trpc.document.attach.useMutation({
-    onSuccess: async () => {
-      view?.setMutationError(null);
-      await refresh();
+    onSuccess: async (_result, target) => {
+      await refresh(target);
       toast.success("Document attached to task");
     },
-    onError: (error) => {
-      setSubmitted(undefined);
-      view?.setMutationError(error.message);
+    onError: (error, target) => {
+      reportFailure("attach", target, error.message);
     },
   });
   const updateAccess = trpc.document.updateAttachmentAccess.useMutation({
-    onSuccess: async () => {
-      view?.setMutationError(null);
-      await refresh();
-    },
-    onError: (error) => {
-      setSubmitted(undefined);
-      view?.setMutationError(error.message);
+    onSuccess: (_result, target) => refresh(target),
+    onError: (error, target) => {
+      reportFailure("access", target, error.message);
     },
   });
   const detach = trpc.document.detach.useMutation({
-    onSuccess: async () => {
-      view?.setMutationError(null);
-      await refresh();
+    onSuccess: async (_result, target) => {
+      await refresh(target);
       toast.success("Document detached from task");
     },
-    onError: (error) => {
-      view?.setMutationError(error.message);
+    onError: (error, target) => {
+      reportFailure("detach", target, error.message);
     },
   });
 
@@ -389,6 +419,10 @@ export function DocumentMetaActions({ viewId }: { viewId: string }) {
 
   if (!view || !documentHasPanelActions(view) || view.actingTaskId === undefined) return null;
   const { document, actingTaskId } = view;
+  const primaryAction = document.attachment ? "access" : "attach";
+  const visibleActions: AttachmentAction[] = document.attachment
+    ? ["access", "detach"]
+    : ["attach"];
 
   return (
     <>
@@ -439,23 +473,36 @@ export function DocumentMetaActions({ viewId }: { viewId: string }) {
         </div>
       </div>
 
-      <div className="flex flex-wrap justify-around gap-x-2">
+      <div
+        ref={actions}
+        data-attachment-owner={owner}
+        className="flex flex-wrap justify-around gap-x-2"
+      >
         <button
           type="button"
           className="sb-action"
           disabled={attach.isPending || accessWrite.state === "saving"}
+          data-attachment-action={primaryAction}
           onClick={() => {
+            clearError(primaryAction);
             setSubmitted({ owner, baseKey: draft.key, role, agentAccess });
             // An existing attachment keeps the revision it consumed: updating
             // role or access never advances the agent-visible revision.
             if (document.attachment) {
-              void accessWrite.submit({
-                projectId,
-                documentId,
-                taskId: actingTaskId,
-                role,
-                agentAccess,
-              });
+              void accessWrite.track(
+                updateAccess
+                  .mutateAsync({
+                    projectId,
+                    documentId,
+                    taskId: actingTaskId,
+                    role,
+                    agentAccess,
+                  })
+                  .then(
+                    () => ({ ok: true }),
+                    () => ({ ok: false }),
+                  ),
+              );
               return;
             }
             attach.mutate({
@@ -480,7 +527,9 @@ export function DocumentMetaActions({ viewId }: { viewId: string }) {
             type="button"
             className="sb-action"
             disabled={detach.isPending}
+            data-attachment-action="detach"
             onClick={() => {
+              clearError("detach");
               detach.mutate({ projectId, documentId, taskId: actingTaskId });
             }}
           >
@@ -489,6 +538,20 @@ export function DocumentMetaActions({ viewId }: { viewId: string }) {
           </button>
         ) : null}
       </div>
+      {visibleActions.map((action) => {
+        const entry = errors[action];
+        return entry?.owner === owner ? (
+          <p
+            key={action}
+            ref={revealRefusal}
+            role="alert"
+            className="mt-1 scroll-mb-4 text-13 text-destructive wrap-anywhere"
+            data-testid="document-mutation-refusal"
+          >
+            {entry.message}
+          </p>
+        ) : null;
+      })}
     </>
   );
 }
@@ -530,16 +593,6 @@ export function DocumentMetaPanel({
         variant === "drawer" && "max-h-[40vh] overflow-y-auto px-5 py-4",
       )}
     >
-      {view.mutationError ? (
-        <p
-          role="alert"
-          className="text-13 text-[var(--tone-error)]"
-          data-testid="document-mutation-refusal"
-        >
-          {view.mutationError}
-        </p>
-      ) : null}
-
       <Section
         title="Document"
         action={

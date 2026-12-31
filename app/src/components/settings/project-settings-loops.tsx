@@ -7,6 +7,7 @@ import { useAsyncControl } from "@/hooks/use-async-control";
 import { loopEventTypeLabel, loopReasonLabel } from "@/lib/loop-labels";
 
 import { useState } from "react";
+import { toast } from "sonner";
 import type { inferRouterOutputs } from "@trpc/server";
 import { GripVertical } from "lucide-react";
 import { trpc } from "@/components/providers";
@@ -104,7 +105,6 @@ export function ProjectSettingsLoops({ projectId }: { projectId: string }) {
   const [search, setSearch] = useState("");
   const [source, setSource] = useState("");
   const [announcement, setAnnouncement] = useState("");
-  const [error, setError] = useState<string | null>(null);
   const refresh = () => utils.loop.list.invalidate({ projectId });
   const reorder = trpc.loop.reorder.useMutation({
     onSuccess: async (_result, { orderedLoopIds }) => {
@@ -114,7 +114,7 @@ export function ProjectSettingsLoops({ projectId }: { projectId: string }) {
       ]);
     },
     onError: (error) => {
-      setError(error.message);
+      toast.error(error.message);
       void refresh();
     },
   });
@@ -123,7 +123,6 @@ export function ProjectSettingsLoops({ projectId }: { projectId: string }) {
   const canReorder = showReorder && !reorder.isPending;
   function saveOrder(orderedLoopIds: string[]) {
     if (!canReorder) return;
-    setError(null);
     reorder.mutate({ projectId, orderedLoopIds });
   }
   const dnd = useDndReorder({ items: rows, getId: (row) => row.id, onReorder: saveOrder });
@@ -277,11 +276,6 @@ export function ProjectSettingsLoops({ projectId }: { projectId: string }) {
           ))}
         </select>
       </div>
-      {error ? (
-        <p role="alert" className="mb-3 text-13 text-destructive">
-          {error}
-        </p>
-      ) : null}
       {loops.isPending ? (
         <SettingsLoading />
       ) : loops.error ? (
@@ -329,7 +323,6 @@ export function ProjectSettingsLoops({ projectId }: { projectId: string }) {
                       ids.splice(target, 0, ...ids.splice(index, 1));
                       const grip = event.currentTarget;
                       if (!canReorder) return;
-                      setError(null);
                       reorder.mutate(
                         { projectId, orderedLoopIds: ids },
                         {
