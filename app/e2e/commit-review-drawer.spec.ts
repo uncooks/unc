@@ -18,6 +18,7 @@ function uniqueSuffix(): string {
   return `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
 }
 
+const FIXTURE_REPO_ID = "1";
 const SHA = "7094b08c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f60";
 /** A second commit whose diffs the runtime dropped for being past its cap. */
 const BIG_SHA = "b19a2c4d6e8f0a1b2c3d4e5f60718293a4b5c6d7";
@@ -153,7 +154,7 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
         repoUrl: "https://github.com/torvalds/linux",
         defaultBranch: "master",
         gitProvider: "github",
-        forgeRepoId: "1",
+        forgeRepoId: FIXTURE_REPO_ID,
         gitToken: "test-placeholder-token",
       },
     });
@@ -316,7 +317,7 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     const client = createTrpcClient(projectBaseURL(), cookie);
     const artifact = await client.e2e.injectPrArtifact.mutate({
       projectId,
-      forgeRepoId: "7",
+      forgeRepoId: FIXTURE_REPO_ID,
       taskId,
       prNumber: 701,
       prUrl: "https://github.com/torvalds/linux/pull/701",

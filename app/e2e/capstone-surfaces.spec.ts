@@ -459,6 +459,8 @@ test.describe("capstone browser surfaces", () => {
     );
 
     await page.goBack();
+    await expect(documentPage.getByRole("textbox", { name: "General comment" })).toBeVisible();
+    await expect(documentPage.getByRole("button", { name: "Create task" })).toBeDisabled();
     // No mask: with `updatedAt` pinned and the zone/locale fixed, every pixel of
     // this header is deterministic. Masking the timestamp would also hide the
     // moving edge of the mask box itself, which is what made this flake — and it

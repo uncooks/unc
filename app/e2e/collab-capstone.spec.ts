@@ -631,6 +631,12 @@ async function expectCanvasNoticePlacement(page: Page, ...noticeIds: string[]) {
  * Wait for the text instead. The pixels then have one answer and the row keeps
  * its coverage.
  */
+/**
+ * The internal build adds a map shortcut to the sidebar. Keep the shared Canvas
+ * evidence independent of that navigation action.
+ */
+const HIDE_MAP_SHORTCUT = `[data-testid^="sidebar-project-mindmap-"] { display: none !important; }`;
+
 async function expectFullPageCanvasScreenshot(
   page: Page,
   name: string,
@@ -723,10 +729,12 @@ async function expectFullPageCanvasScreenshot(
     await expect(page).toHaveScreenshot(`${name}-desktop.png`, {
       animations: "disabled",
       caret: "hide",
+      style: HIDE_MAP_SHORTCUT,
     });
   }
   const expandedLayout = await page.addStyleTag({
     content: `
+      ${HIDE_MAP_SHORTCUT}
       html, body {
         height: auto !important;
         overflow-y: visible !important;
@@ -1773,6 +1781,7 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
       await expect(page).toHaveScreenshot(`editable-canvas-provider-unavailable-${suffix}.png`, {
         animations: "disabled",
         caret: "hide",
+        style: HIDE_MAP_SHORTCUT,
       });
     }
   });

@@ -1,6 +1,6 @@
 import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
-import { projects } from "@/server/db/schema";
-import { eq, sql } from "drizzle-orm";
+import { projectHookReconciles, projects } from "@/server/db/schema";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { createRemoteDeletion, type RemoteDeletionOwner } from "@/server/engine/remote-deletion";
 import {
@@ -12,6 +12,7 @@ import { createGithubAppInstallationReconcileJob } from "@/server/scheduler/due-
 import type { DueWorkPassJob } from "@/server/scheduler/due-work";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
+import { withPublicationBatch } from "@/server/replica/publication-batch";
 import { bumpInstallationReconcile } from "./github-app/reconcile-pending";
 
 import { remoteLifecycle } from "./remote-lifecycle";
@@ -22,6 +23,7 @@ import {
   createRemoteHookCleanupExpiryJob,
   createRemoteHookCleanupJob,
   createRemoteHookReconcileJob,
+  type HeldRemoteHookScope,
 } from "./remote-hook-jobs";
 
 const journal: DueWorkPassJob = {
@@ -81,10 +83,67 @@ export function createRemoteAutomation<W, P>(db: AppDb, owner?: RemoteDeletionOw
     ? composeAutomation(db, repositoryDeletionOwner(db))
     : composeAutomation(db, owner);
 }
+
+function reconcileWithPublication(
+  db: AppDb,
+  dependencies: Parameters<typeof createRemoteHookReconcileJob>[1],
+  held?: HeldRemoteHookScope,
+) {
+  const reconcile = createRemoteHookReconcileJob(db, dependencies, held);
+  return {
+    ...reconcile,
+    async complete(...args: Parameters<typeof reconcile.complete>) {
+      await reconcile.complete(...args);
+      const { projectId } = args[0].row;
+      const [project] = await db
+        .select({ accountId: projects.accountId })
+        .from(projects)
+        .where(eq(projects.id, projectId));
+      if (project) await publishNoticesToConnectedMembers(db, project.accountId);
+      await publishProjectChanged(db, projectId);
+    },
+  };
+}
+
+export async function runHeldRemoteHookPassesForE2e(db: AppDb, scope: HeldRemoteHookScope) {
+  const job = reconcileWithPublication(db, remoteLifecycle(), scope);
+  const items = await job.claim(db, { limit: scope.demands.length });
+  if (!items.length) return [];
+  await withPublicationBatch(db, async () => {
+    for (const item of items) await job.complete(item, await job.run(item));
+  });
+  const settled = await db
+    .select({
+      remoteId: projectHookReconciles.remoteId,
+      demandGeneration: projectHookReconciles.demandGeneration,
+    })
+    .from(projectHookReconciles)
+    .where(
+      and(
+        eq(projectHookReconciles.projectId, scope.projectId),
+        inArray(
+          projectHookReconciles.remoteId,
+          items.map(({ row }) => row.remoteId),
+        ),
+        isNull(projectHookReconciles.claimToken),
+      ),
+    );
+  if (
+    !items.every(({ row }) =>
+      settled.some(
+        ({ remoteId, demandGeneration }) =>
+          row.remoteId === remoteId && row.demandGeneration === demandGeneration,
+      ),
+    )
+  )
+    throw new Error("Held remote hook pass did not settle its generation");
+  return items.map(({ row: { remoteId, demandGeneration } }) => ({ remoteId, demandGeneration }));
+}
+
 function composeAutomation<W, P>(db: AppDb, owner: RemoteDeletionOwner<W, P>) {
   const deletion = createRemoteDeletion(db, owner);
   const { cleanup, registration } = remoteLifecycle();
-  const reconcile = createRemoteHookReconcileJob(db, { cleanup, registration });
+  const reconcile = reconcileWithPublication(db, { cleanup, registration });
   const remove = createRemoteHookCleanupJob(db, cleanup.worker);
   return {
     deletion,
@@ -96,18 +155,7 @@ function composeAutomation<W, P>(db: AppDb, owner: RemoteDeletionOwner<W, P>) {
       installation: createGithubAppInstallationReconcileJob(db),
       changes: createRemoteHookChangeConsumerJob(),
       expiry: createRemoteHookCleanupExpiryJob(),
-      reconcile: {
-        ...reconcile,
-        async complete(...args: Parameters<typeof reconcile.complete>) {
-          await reconcile.complete(...args);
-          const [project] = await db
-            .select({ accountId: projects.accountId })
-            .from(projects)
-            .where(eq(projects.id, args[0].row.projectId));
-          if (project) await publishNoticesToConnectedMembers(db, project.accountId);
-          await publishProjectChanged(db, args[0].row.projectId);
-        },
-      },
+      reconcile,
       cleanup: {
         ...remove,
         async complete(...args: Parameters<typeof remove.complete>) {

@@ -22,6 +22,7 @@ import {
   remoteHookCleanup,
 } from "@/server/git/remote-hook-cleanup";
 import { remoteHookDelivery } from "@/server/git/remote-hook-delivery";
+import { setRemoteHookHoldForE2e } from "@/server/git/remote-hook-e2e-hold";
 import { createRemoteHookRegistration } from "@/server/git/remote-hook-registration";
 import {
   remoteHookDispatch,
@@ -143,6 +144,52 @@ function dependencies(register = vi.fn(() => Promise.resolve("registered" as con
 }
 
 describe("remote hook jobs", () => {
+  it("holds only the fixture project and claims its exact demand generations as a set", async () => {
+    const { db } = instance;
+    vi.stubEnv("E2E_DB", "pglite");
+    const siblingProject = "sibling";
+    await db.insert(projects).values({ ...owner, id: siblingProject, slug: siblingProject });
+    await db.insert(projectGitRemotes).values({
+      ...owner,
+      projectId: siblingProject,
+      id: "c",
+      name: "origin",
+      ...repositoryCoordinates("https://github.com/owner/c"),
+      forgeRepoId: "13",
+      defaultBranch: "main",
+      state: "attached",
+      isDefault: true,
+    });
+    await db.insert(projectHookReconciles).values([
+      { projectId: owner.projectId, remoteId: "a", demandGeneration: 2, dueAt: past },
+      { projectId: owner.projectId, remoteId: "b", demandGeneration: 1, dueAt: past },
+      { projectId: siblingProject, remoteId: "c", demandGeneration: 1, dueAt: past },
+    ]);
+
+    const jobFor = (generation: number) =>
+      createRemoteHookReconcileJob(db, dependencies(), {
+        projectId: owner.projectId,
+        demands: [
+          { remoteId: "a", demandGeneration: generation },
+          { remoteId: "b", demandGeneration: 1 },
+        ],
+      });
+    const scheduled = createRemoteHookReconcileJob(db, dependencies());
+    expect(await jobFor(2).claim(db, { limit: 2 })).toEqual([]);
+    setRemoteHookHoldForE2e(owner.projectId, true);
+    try {
+      expect((await scheduled.claim(db, { limit: 3 })).map(({ row }) => row.remoteId)).toEqual([
+        "c",
+      ]);
+      expect(await jobFor(1).claim(db, { limit: 2 })).toEqual([]);
+      expect(
+        (await jobFor(2).claim(db, { limit: 2 })).map(({ row }) => row.remoteId).sort(),
+      ).toEqual(["a", "b"]);
+    } finally {
+      setRemoteHookHoldForE2e(owner.projectId, false);
+    }
+  });
+
   it("settles real cleanup external blocks without expiry, ignores rotation and rearms only on the exact cause reset", async () => {
     const { db } = instance;
     let refuse = true;
