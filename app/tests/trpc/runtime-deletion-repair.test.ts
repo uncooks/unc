@@ -1,4 +1,5 @@
 import { eq } from "drizzle-orm";
+import { ulid } from "ulid";
 import { describe, expect, it } from "vitest";
 import { getAuth } from "@/server/auth/auth";
 import {
@@ -6,6 +7,8 @@ import {
   members,
   runtimes,
   tasks,
+  taskStates,
+  userNotifications,
   validationRounds,
   validations,
 } from "@/server/db/schema";
@@ -13,6 +16,10 @@ import { findNextWorkerDreamCandidate } from "@/server/engine/lifecycle";
 import { loadResultAssessmentSafetyFacts } from "@/server/engine/results/assessment-safety";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
+import { flushBackgroundWork } from "@/server/engine/background";
+import { must } from "../helpers/assert";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
+import { subscribeTestNotifications } from "../helpers/notifications";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask, signUpAndCreateOrganization } from "../helpers/fixtures";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
@@ -260,6 +267,76 @@ describe("runtime deletion repair demand", () => {
       expect(ended?.round).not.toBe("running");
       expect(await queued()).toEqual(ended);
       expect(await unrelated()).toMatchObject({ status: "queued", round: "running" });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("tells the owner once that a Plan waits when its queued reviewer's runtime is deleted", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const owner = await ownerCaller();
+      const { runtimeId } = await createTestRuntime(db, { accountId: owner.organizationId });
+      const task = await scaffoldTask(db, {
+        accountId: owner.organizationId,
+        userId: owner.userId,
+        withWorker: false,
+        taskStatus: "planning",
+        withRuntime: { coordinatorRuntimeId: runtimeId },
+      });
+      await db
+        .update(taskStates)
+        .set({ phase: "plan", planGate: "authoring" })
+        .where(eq(taskStates.taskId, task.taskId));
+      const planId = ulid();
+      await installExactCurrentPlanSnapshot(db, {
+        planId,
+        taskId: task.taskId,
+        content: "Wait for one reviewer",
+      });
+      await seedValidationRound(db, task, {
+        target: { targetKind: "plan", planId },
+        passes: [
+          {
+            kind: "plan",
+            status: "queued",
+            validatorAgentId: task.coordinator.id,
+            requestedRoleId: task.coordinatorRoleId,
+            requestedRoleSlug: "reviewer",
+            requesterKind: "system",
+            purpose: "fresh",
+            isReverification: false,
+          },
+        ],
+      });
+      await db
+        .update(taskStates)
+        .set({ planGate: "validating" })
+        .where(eq(taskStates.taskId, task.taskId));
+      const [membership] = await db
+        .select({ id: members.id })
+        .from(members)
+        .where(eq(members.userId, owner.userId));
+      const live = subscribeTestNotifications({
+        userId: owner.userId,
+        accountId: owner.organizationId,
+        membershipId: must(membership, "membership").id,
+      });
+      try {
+        await owner.caller.runtime.delete({ id: runtimeId });
+        await flushBackgroundWork();
+        const [raised] = await db
+          .select({ id: userNotifications.id, title: userNotifications.title })
+          .from(userNotifications)
+          .where(eq(userNotifications.subjectRef, `plan:${planId}`));
+        expect(raised?.title).toBe("Plan needs a decision");
+        const cardIds = live.clients.map((frames) =>
+          frames.map((frame) => frame.cards.map((card) => card.id)),
+        );
+        expect(cardIds).toEqual([[[raised?.id]], [[raised?.id]]]);
+      } finally {
+        live.close();
+      }
     } finally {
       await destroyTestDatabase(pglite);
     }
