@@ -985,7 +985,7 @@ test.describe("Loops settings", () => {
       await change.click();
       await expect(
         form.getByRole("combobox", { name: "Code workflow", exact: true }),
-      ).toContainText(f.workflow.name);
+      ).toContainText("Unavailable choice");
       await expect(
         form.getByRole("combobox", { name: "Code workflow", exact: true }),
       ).toHaveAttribute("aria-invalid", "true");
@@ -1041,7 +1041,7 @@ test.describe("Loops settings", () => {
       await repositorySettings.click();
       await change.click();
       await expect(form.getByRole("combobox", { name: "Run as", exact: true })).toContainText(
-        selectedRunAs.name,
+        "Unavailable choice",
       );
       await expect(form.getByRole("combobox", { name: "Run as", exact: true })).toHaveAttribute(
         "aria-invalid",
