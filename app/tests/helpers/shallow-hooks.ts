@@ -37,22 +37,26 @@ export function shallowHooks() {
     return next;
   }
 
+  function useEffect(effect: EffectCallback, deps?: Deps) {
+    const frame = current();
+    const index = frame.cursor;
+    slot(() => {
+      frame.commits.push(() => {
+        frame.cleanups.get(index)?.();
+        const cleanup = effect();
+        if (cleanup) frame.cleanups.set(index, cleanup);
+        else frame.cleanups.delete(index);
+      });
+    }, deps);
+  }
+
   return {
     hooks: {
       useMemo: slot,
       useCallback: <T>(fn: T, deps: Deps) => slot(() => fn, deps),
-      useEffect: (effect: EffectCallback, deps?: Deps) => {
-        const frame = current();
-        const index = frame.cursor;
-        slot(() => {
-          frame.commits.push(() => {
-            frame.cleanups.get(index)?.();
-            const cleanup = effect();
-            if (cleanup) frame.cleanups.set(index, cleanup);
-            else frame.cleanups.delete(index);
-          });
-        }, deps);
-      },
+      useEffect,
+      // Same commit order: a shallow render has no passive phase.
+      useLayoutEffect: useEffect,
       useRef: <T>(initial: T) => slot(() => ({ current: initial }), []),
       /** Calls whatever the latest render passed, like React's effect event. */
       useEffectEvent: <A extends Slot[], R>(callback: (...args: A) => R) => {

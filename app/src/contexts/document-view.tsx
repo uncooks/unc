@@ -34,13 +34,11 @@ export interface DocumentViewState {
   activeEditableCanvas: boolean;
   /** No provider binding — native update and delete are permitted. */
   nativeEditable: boolean;
-  /** Version the open draft was loaded at — what a delete must CAS against. */
-  baseVersion: number;
   /**
    * Delete and canvas-rebuild stay OWNED by the editor and are exposed as
    * callbacks, because both reach into state the header menu and the panel
-   * have no business holding: delete CASes on the draft's `baseVersion` and
-   * resolves `onDeleted` differently for the page and the drawer.
+   * have no business holding: delete CASes on the version the reader sees, or
+   * on the one an unsaved draft was loaded at, and resolves `onDeleted` differently for the page and the drawer.
    * Promote/attach/detach touch none of that, so the actions menu and the panel
    * own those mutations outright.
    */

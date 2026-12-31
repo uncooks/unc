@@ -33,7 +33,11 @@ interface AccessCallbacks {
 }
 
 const fake = vi.hoisted(() => ({
-  document: null as Doc | null,
+  document: undefined as Doc | undefined,
+  readError: null as { message: string; data: { code: string } } | null,
+  refetch: vi.fn(() => Promise.resolve()),
+  remove: vi.fn<(input: Inputs["delete"]) => Promise<Outputs["delete"]>>(),
+  selectedRevisionId: null as string | null,
   view: null as DocumentViewState | null,
   update: vi.fn<(input: Inputs["update"]) => Promise<Outputs["update"]>>(),
   updateAccess: vi.fn<(input: Inputs["updateAttachmentAccess"]) => Promise<void>>(),
@@ -72,7 +76,7 @@ vi.mock("@/contexts/document-view", async (original) => ({
   ...(await original<typeof import("@/contexts/document-view")>()),
   useSelectedRevision: () => ({
     editing: fake.editing,
-    selectedRevisionId: null,
+    selectedRevisionId: fake.selectedRevisionId,
     selectRevision: noChange,
     setEditing: fake.setEditing,
   }),
@@ -80,7 +84,7 @@ vi.mock("@/contexts/document-view", async (original) => ({
   useDocumentViewContext: () => ({ publishView: fake.publish }),
 }));
 vi.mock("@/components/providers", () => {
-  const query = { invalidate: fake.invalidate };
+  const query = { invalidate: fake.invalidate, getData: () => fake.document };
   const idleMutation = { useMutation: () => ({ isPending: false, mutate: vi.fn() }) };
   const utils = {
     document: { get: query, list: query, groupCounts: query, revisions: query },
@@ -98,10 +102,18 @@ vi.mock("@/components/providers", () => {
       useUtils: () => utils,
       project: { get: { useQuery: () => ({ data: undefined }) } },
       document: {
-        get: { useQuery: () => ({ data: fake.document, isLoading: false }) },
+        get: {
+          useQuery: () => ({
+            data: fake.document,
+            error: fake.readError,
+            isLoading: false,
+            isFetching: false,
+            refetch: fake.refetch,
+          }),
+        },
         kinds: { useQuery: () => ({ data: undefined }) },
         create: idleMutation,
-        delete: idleMutation,
+        delete: { useMutation: () => ({ isPending: false, mutateAsync: fake.remove }) },
         remirrorCanvas: idleMutation,
         attach: idleMutation,
         detach: idleMutation,
@@ -147,6 +159,8 @@ const noChange = () => undefined;
 beforeEach(() => {
   vi.clearAllMocks();
   fake.editing = true;
+  fake.readError = null;
+  fake.selectedRevisionId = null;
   fake.nativePending = false;
   fake.accessPending = false;
 });
@@ -508,6 +522,216 @@ function editorHarness(document: Doc) {
   return { view, draw, onSaved };
 }
 
+const readFailure = (code: string) => ({ message: "Read failed", data: { code } });
+
+/** What the editor's column shows once the document query has settled. */
+function settledRead(document: Doc | undefined, code: string) {
+  fake.document = document;
+  fake.readError = readFailure(code);
+  const root = harness.mount();
+  return root(() =>
+    DocumentEditor({
+      viewId: "drawer",
+      projectId: "project-1",
+      documentId: "doc-1",
+      accountSlug: "account",
+      projectSlug: "project",
+    }),
+  );
+}
+
+/** A peer's save, as the refreshed `document.get` returns it. */
+function newerVersion(doc: Doc): Doc {
+  return {
+    ...doc,
+    version: 2,
+    title: "Peer title",
+    body: "Peer body",
+    revision: { ...doc.revision, id: "rev-2", version: 2 },
+  };
+}
+
+interface ReadingViewProps {
+  children?: ReactNode;
+  snapshot?: { title: string; body: string };
+  notice?: ReactNode;
+  action?: ReactNode;
+}
+const refreshNotice = (tree: ReactNode) =>
+  jsxNodes<{ children?: ReactNode; "data-testid"?: string; failure?: { retry: () => void } }>(
+    tree,
+  ).find(({ props }) => props["data-testid"] === "document-refresh-error")?.props.failure;
+
+function readingView(tree: ReactNode): ReadingViewProps {
+  return must(
+    jsxNodes<ReadingViewProps>(tree).find(({ props }) => props.action !== undefined),
+    "reading view",
+  ).props;
+}
+
+/** Press Delete the way the actions menu does, and return the version it sent. */
+async function deletedVersion() {
+  fake.remove.mockRejectedValueOnce(new Error("not deleted"));
+  const published = fake.publish.mock.lastCall?.[1] as DocumentViewState;
+  await published.deleteDocument("");
+  return fake.remove.mock.lastCall?.[0].version;
+}
+
+describe("document refresh failures", () => {
+  it.each([
+    ["a failed first read", false, "INTERNAL_SERVER_ERROR", "error"],
+    ["a refused reader", true, "FORBIDDEN", "error"],
+    ["a signed-out reader", true, "UNAUTHORIZED", "error"],
+    ["a deleted document", true, "NOT_FOUND", "missing"],
+  ])("replaces the document after %s", (_name, loaded, code, state) => {
+    const tree = settledRead(loaded ? documentView() : undefined, code);
+    const states = jsxNodes<{ children?: ReactNode; state?: string }>(tree)
+      .map(({ props }) => props.state)
+      .filter((value) => value !== undefined);
+    expect(states).toEqual([state]);
+  });
+
+  it("keeps the draft in Edit and the body in the reading view, each with a Retry", () => {
+    const doc = documentView();
+    const f = editorHarness(doc);
+    f.view().title.onChange?.({ target: { value: "Unsaved title" } });
+    fake.readError = readFailure("INTERNAL_SERVER_ERROR");
+    expect(f.view().title.value).toBe("Unsaved title");
+    refreshNotice(f.draw())?.retry();
+    expect(fake.refetch).toHaveBeenCalledOnce();
+
+    fake.editing = false;
+    const reading = readingView(f.draw());
+    expect(reading.snapshot).toMatchObject({ body: doc.body });
+    refreshNotice(reading.notice)?.retry();
+    expect(fake.refetch).toHaveBeenCalledTimes(2);
+
+    fake.readError = null;
+    expect(readingView(f.draw()).notice).toBeUndefined();
+    fake.editing = true;
+    expect(refreshNotice(f.draw())).toBeUndefined();
+    expect(f.view().title.value).toBe("Unsaved title");
+  });
+
+  it("stays in Edit on the saved text until the reading view can show it", async () => {
+    const doc = documentView();
+    const f = editorHarness(doc);
+    f.view().title.onChange?.({ target: { value: "Saved title" } });
+    const saved = { ...doc, version: 2, title: "Saved title" };
+    fake.update.mockResolvedValueOnce(saved);
+    f.view().save.onClick?.();
+    fake.readError = readFailure("INTERNAL_SERVER_ERROR");
+    await tick();
+
+    expect(f.onSaved).toHaveBeenCalledOnce();
+    expect(fake.editing).toBe(true);
+    expect(f.view().title.value).toBe("Saved title");
+    expect(refreshNotice(f.draw())).toBeDefined();
+    expect(await deletedVersion()).toBe(2);
+
+    f.view("Cancel").save.onClick?.();
+    const reading = readingView(f.draw());
+    expect(reading.snapshot).toMatchObject({ title: doc.title });
+    expect(await deletedVersion()).toBe(1);
+
+    jsxNodes<EditorNode>(reading.action)
+      .find(({ props }) => props["data-testid"] === "document-edit")
+      ?.props.onClick?.();
+    expect(fake.editing).toBe(true);
+    expect(f.view().title.value).toBe("Saved title");
+    expect(await deletedVersion()).toBe(2);
+  });
+});
+
+describe("Delete version after a peer's save", () => {
+  it.each([
+    ["the live document without a draft", undefined, null, 2],
+    ["an unsaved title", "Document title", null, 1],
+    ["an unsaved body", "Document body", null, 1],
+    ["an unsaved kind", "Document kind", null, 1],
+    ["an unsaved rationale", "Save rationale", null, 1],
+    ["an older revision", undefined, "rev-1", 1],
+  ])("from the reading view with %s", async (_name, field, selectedRevisionId, version) => {
+    const doc = documentView();
+    const f = editorHarness(doc);
+    // Opened at version 1, before the peer's save.
+    void f.draw();
+    if (field) {
+      const input = must(
+        jsxNodes<{
+          children?: ReactNode;
+          "aria-label"?: string;
+          ariaLabel?: string;
+          onChange?: (value: string | { target: { value: string } }) => void;
+        }>(f.draw()).find(({ props }) => (props["aria-label"] ?? props.ariaLabel) === field),
+        field,
+      );
+      const plain = field === "Document body" || field === "Save rationale";
+      input.props.onChange?.(plain ? "Unsaved" : { target: { value: "Unsaved" } });
+    }
+    fake.editing = false;
+    fake.selectedRevisionId = selectedRevisionId;
+    fake.document = newerVersion(doc);
+    void f.draw();
+    expect(await deletedVersion()).toBe(version);
+  });
+
+  it("from Edit sends the version the draft was opened at", async () => {
+    const doc = documentView();
+    const f = editorHarness(doc);
+    // Opened at version 1, before the peer's save.
+    void f.draw();
+    fake.document = newerVersion(doc);
+    void f.draw();
+    expect(await deletedVersion()).toBe(1);
+  });
+});
+
+describe("typing the fields have not reported yet", () => {
+  function typing() {
+    const doc = documentView();
+    const f = editorHarness(doc);
+    const live = { body: `${doc.body}\n\nLast words`, rationale: "Last reason" };
+    const fields = jsxNodes<EditorNode>(f.draw());
+    for (const [label, key] of [
+      ["Document body", "body"],
+      ["Save rationale", "rationale"],
+    ] as const) {
+      must(
+        fields.find(({ props }) => props.ariaLabel === label)?.props.composerRef,
+        label,
+      ).current = { getMarkdown: () => live[key], roundTrip: (markdown) => markdown };
+    }
+    const values = () => {
+      fake.editing = true;
+      fake.selectedRevisionId = null;
+      const nodes = jsxNodes<EditorNode>(f.draw());
+      return ["Document body", "Save rationale"].map(
+        (label) => nodes.find(({ props }) => props.ariaLabel === label)?.props.value,
+      );
+    };
+    return { doc, f, live, values };
+  }
+
+  it("survives picking a revision and counts as an unsaved draft", async () => {
+    const { doc, f, live, values } = typing();
+    fake.editing = false;
+    fake.selectedRevisionId = "rev-2";
+    fake.document = newerVersion(doc);
+    void f.draw();
+    void f.draw();
+    expect(await deletedVersion()).toBe(1);
+    expect(values()).toEqual([live.body, live.rationale]);
+  });
+
+  it("is dropped by Cancel", () => {
+    const { doc, f, values } = typing();
+    f.view("Cancel").save.onClick?.();
+    void f.draw();
+    expect(values()).toEqual([doc.body, "User update"]);
+  });
+});
+
 describe("Canvas sync stop", () => {
   it.each(["save", "poll"] as const)(
     "shows one sync-stop alert when the document is unlinked during %s",
@@ -722,7 +946,6 @@ it("shows the Update access spinner and both field edges only for the held updat
     nativeEditable: true,
     activeEditableCanvas: false,
     providerStopped: false,
-    baseVersion: 1,
     deleteDocument: () => Promise.resolve(null),
     deletePending: false,
     mirrorDegraded: null,

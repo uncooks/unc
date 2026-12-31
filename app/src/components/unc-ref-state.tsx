@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { SkeletonRows } from "@/components/ui/skeleton";
+import { cn } from "@/lib/utils";
 
 /**
  * The three non-ready arms every ref body owes its reader, and the derivation
@@ -147,6 +148,35 @@ export function useRefQueryState<T>(
     options?.reset?.();
   };
   return { state: refQueryState({ ...query, timedOut }), retry };
+}
+
+/** A read that failed while its content stays on screen, and the read that replaces it. */
+export interface RefRefreshFailure {
+  pending: boolean;
+  retry: () => void;
+}
+
+/** The notice beside content whose refresh failed: the content stays, possibly out of date. */
+export function RefRefreshNotice({
+  failure,
+  className,
+  "data-testid": testId,
+}: {
+  failure: RefRefreshFailure;
+  className?: string;
+  "data-testid": string;
+}) {
+  return (
+    <div
+      className={cn("flex shrink-0 items-center gap-2 text-12 text-t3", className)}
+      data-testid={testId}
+    >
+      <span className="min-w-0 flex-1">Could not check for newer revisions.</span>
+      <Button size="sm" variant="ghost" disabled={failure.pending} onClick={failure.retry}>
+        Retry
+      </Button>
+    </div>
+  );
 }
 
 /**
