@@ -129,6 +129,9 @@ export function actionReadFailure() {
 export async function failNextDocumentReload(page: Page, documentId: string, hold = false) {
   const arrived = Promise.withResolvers<undefined>();
   const release = Promise.withResolvers<undefined>();
+  let consumed = false;
+  let disposed = false;
+  const isDisposed = () => disposed;
   if (!hold) release.resolve(undefined);
   interface Entry {
     json?: { documentId?: string; actingTaskId?: string };
@@ -143,22 +146,30 @@ export async function failNextDocumentReload(page: Page, documentId: string, hol
     return json?.documentId === documentId && json.actingTaskId === undefined;
   };
   const handler = async (route: Route) => {
+    if (isDisposed() || consumed) return route.fallback();
+    const request = route.request();
+    if (request.method() !== "GET" || !match(new URL(request.url()))) return route.fallback();
+    consumed = true;
     arrived.resolve(undefined);
     await release.promise;
+    if (isDisposed()) return route.fallback();
     await rewriteQuery(route, "document.get", actionReadFailure, {
       name: "documentId",
       value: documentId,
     });
   };
-  await page.route(match, handler, { times: 1 });
+  // Keep the route registered after the first match so follow-up reads cannot
+  // race with Chromium disabling interception.
+  await page.route("**/api/trpc/**", handler);
   return {
     arrived: arrived.promise,
     release: () => {
       release.resolve(undefined);
     },
-    dispose: async () => {
+    dispose: () => {
+      disposed = true;
       release.resolve(undefined);
-      await page.unroute(match, handler);
+      return Promise.resolve();
     },
   };
 }

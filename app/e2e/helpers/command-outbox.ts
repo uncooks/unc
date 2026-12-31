@@ -20,9 +20,12 @@ interface BatchInput {
 /** The gate holds only batches containing the named procedure. Other batches keep flowing. */
 export async function gateCommandProcedure(page: Page, procedure: string) {
   let mode: GateMode = "hold";
+  let disposed = false;
+  const isDisposed = () => disposed;
   const waiters = new Set<() => void>();
   const calls: { input: JsonObject; body: string }[] = [];
   const handler = async (route: Route) => {
+    if (isDisposed()) return route.fallback();
     const request = route.request();
     const url = new URL(request.url());
     const procedures = decodeURIComponent(url.pathname.split("/api/trpc/")[1] ?? "").split(",");
@@ -33,6 +36,10 @@ export async function gateCommandProcedure(page: Page, procedure: string) {
     for (const index of indices) calls.push({ input: inputs[String(index)]?.json ?? {}, body });
     if (mode === "hold") await new Promise<void>((resolve) => waiters.add(resolve));
     try {
+      if (isDisposed()) {
+        await route.fallback();
+        return;
+      }
       if (mode === "abort") {
         await route.abort("connectionfailed");
         return;
@@ -101,9 +108,11 @@ export async function gateCommandProcedure(page: Page, procedure: string) {
     hold: () => {
       mode = "hold";
     },
-    dispose: async () => {
+    dispose: () => {
+      // Removing the last route can strand a browser request during interception teardown.
+      disposed = true;
       release();
-      await page.unroute("**/api/trpc/**", handler);
+      return Promise.resolve();
     },
   };
 }
@@ -115,8 +124,11 @@ export async function gateCommandProcedure(page: Page, procedure: string) {
  */
 export async function failCommandLookups(page: Page) {
   const procedure = "task.commandOutcomes";
+  let disposed = false;
+  const isDisposed = () => disposed;
   let failed = 0;
   const handler = async (route: Route) => {
+    if (isDisposed()) return route.fallback();
     const request = route.request();
     const url = new URL(request.url());
     const procedures = decodeURIComponent(url.pathname.split("/api/trpc/")[1] ?? "").split(",");
@@ -132,7 +144,12 @@ export async function failCommandLookups(page: Page) {
     };
     try {
       const response = await route.fetch();
-      const answered = (await response.json()) as JsonValue;
+      const answered = isDisposed() ? null : ((await response.json()) as JsonValue);
+      // The request already went to the server; do not send it again with fallback.
+      if (isDisposed()) {
+        await route.fulfill({ response });
+        return;
+      }
       const body = Array.isArray(answered)
         ? answered.map((item, index) => (procedures[index] === procedure ? failure : item))
         : failure;
@@ -149,7 +166,10 @@ export async function failCommandLookups(page: Page) {
   await page.route("**/api/trpc/**", handler);
   return {
     failed: () => failed,
-    dispose: () => page.unroute("**/api/trpc/**", handler),
+    dispose: () => {
+      disposed = true;
+      return Promise.resolve();
+    },
   };
 }
 
@@ -386,16 +406,19 @@ export function isCommandEvidenceRequest(method: string, path: string, taskId?: 
 /** Hold confirmation reads independently from mutation admission. */
 export async function gateCommandEvidence(page: Page, taskId: string | undefined) {
   let held = false;
+  let disposed = false;
+  const isDisposed = () => disposed;
   const waiters = new Set<() => void>();
   let heldReads = 0;
   const handler = async (route: Route) => {
+    if (isDisposed()) return route.fallback();
     const request = route.request();
     const path = new URL(request.url()).pathname;
     const evidence = isCommandEvidenceRequest(request.method(), path, taskId);
     if (!held || !evidence) return route.fallback();
     heldReads += 1;
     await new Promise<void>((resolve) => waiters.add(resolve));
-    await route.continue().catch(() => undefined);
+    await (isDisposed() ? route.fallback() : route.continue()).catch(() => undefined);
   };
   await page.route("**/api/**", handler);
   const release = () => {
@@ -409,9 +432,10 @@ export async function gateCommandEvidence(page: Page, taskId: string | undefined
     },
     release,
     count: () => heldReads,
-    dispose: async () => {
+    dispose: () => {
+      disposed = true;
       release();
-      await page.unroute("**/api/**", handler);
+      return Promise.resolve();
     },
   };
 }
