@@ -5,7 +5,7 @@ import { errorDetail, errorText } from "@/lib/error-text";
 import { trpcErrorCode } from "@/lib/write-outcome";
 import type { inferRouterOutputs } from "@trpc/server";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Check, Pencil, Plus, X } from "lucide-react";
 import { PendingIcon } from "@/components/ui/pending-icon";
 import { useAsyncWrite } from "@/hooks/use-async-control";
@@ -359,7 +359,7 @@ function LoadedDocumentEditor({
   initialRevisionId,
   unsaved = false,
   document,
-  readDocument,
+  refreshDocument,
   refreshFailure,
   accountSlug,
   projectSlug,
@@ -381,8 +381,8 @@ function LoadedDocumentEditor({
    */
   unsaved?: boolean;
   document: DocumentView;
-  /** The document as last read, ahead of the render that brings it in as `document`. */
-  readDocument: () => DocumentView | undefined;
+  /** Refresh this editor's read; resolves to what it then holds, which a failed read leaves as it was. */
+  refreshDocument: () => Promise<DocumentView | undefined>;
   /** The last refresh failed, so `document` may be out of date. */
   refreshFailure: RefRefreshFailure | null;
   accountSlug: string;
@@ -499,9 +499,8 @@ function LoadedDocumentEditor({
       setSyncStop(null);
       // Revisions too: the metadata panel lists them from its own query, and
       // a save is exactly what adds one.
-      await Promise.all([
-        // By project: a drawer opened from a link reads the document by number.
-        utils.document.get.invalidate({ projectId: document.projectId }),
+      const [refreshed] = await Promise.all([
+        refreshDocument(),
         utils.document.list.invalidate({ projectId: document.projectId }),
         utils.document.groupCounts.invalidate({ projectId: document.projectId }),
         utils.document.revisions.invalidate(input),
@@ -517,7 +516,7 @@ function LoadedDocumentEditor({
           router.replace(documentPath(accountSlug, projectSlug, createdDocument.seq));
         // View mode renders the fetched document. While that read still holds
         // an older version, the saved text stays on screen here.
-        else if ((readDocument()?.version ?? 0) >= saved.version) setEditing(false);
+        else if ((refreshed?.version ?? 0) >= saved.version) setEditing(false);
         onSaved?.();
       } else {
         setBase((current) => ({
@@ -645,6 +644,14 @@ function LoadedDocumentEditor({
   const editMode = unsaved || editing;
   const shownRevisionId = selectedRevisionId ?? document.revision.id;
   const showsCurrent = shownRevisionId === document.revision.id;
+  // Picking a revision unmounts the fields with up to 200ms of typing they have
+  // not reported. A layout effect runs while they can still be read. Save and
+  // Cancel select no revision: they have already set the draft they leave.
+  useLayoutEffect(() => {
+    if (editMode || selectedRevisionId === null || !composerRef.current) return;
+    setEditorBody(draftBody());
+    setRationale((current) => rationaleRef.current?.getMarkdown() ?? current);
+  }, [editMode, selectedRevisionId, draftBody]);
   // For the reading view, where no field is mounted ahead of this state.
   const draftUntouched =
     title === base.title &&
@@ -1636,7 +1643,10 @@ export function DocumentEditor(props: DocumentEditorProps) {
       initialRevisionId={props.initialRevisionId}
       unsaved={unsaved}
       document={view}
-      readDocument={() => utils.document.get.getData(selector)}
+      refreshDocument={async () => {
+        await utils.document.get.invalidate(selector);
+        return utils.document.get.getData(selector);
+      }}
       refreshFailure={
         error && !unsaved
           ? {

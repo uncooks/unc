@@ -1152,6 +1152,35 @@ test("revision history holds a past revision without leaving the document", asyn
   await expect(page.getByTestId("document-editor")).toBeVisible();
   await expect(older).toHaveAttribute("aria-pressed", "false");
   await expect(page.getByTestId("document-page")).toContainText("Live content changed.");
+
+  // Paste into both fields and pick a row in one task, ahead of the fields'
+  // debounced change callbacks: the draft still comes back with the pasted text.
+  const { body, rationale } = documentDraftFields(page);
+  await expect(body).toBeVisible();
+  await expect(rationale).toHaveText("User update");
+  await page.evaluate(() => {
+    const paste = (label: string, text: string) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData("text/plain", text);
+      window.document
+        .querySelector(`[data-testid="document-editor"] [aria-label="${label}"]`)
+        ?.dispatchEvent(
+          new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
+        );
+    };
+    paste("Document body", "Pasted last.");
+    paste("Save rationale", "Pasted reason.");
+    const cards = window.document.querySelectorAll<HTMLElement>(
+      '[data-testid="document-revision-card"]',
+    );
+    cards[cards.length - 1]?.click();
+  });
+  await expect(older).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByTestId("document-editor")).toHaveCount(0);
+  await page.getByTestId("document-edit").click();
+  await expect(body).toContainText("Pasted last.");
+  await expect(body).toContainText("Live content changed.");
+  await expect(rationale).toContainText("Pasted reason.");
 });
 
 test("exact document revision route preserves the snapshot as one body", async ({

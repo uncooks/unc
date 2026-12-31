@@ -687,6 +687,51 @@ describe("Delete version after a peer's save", () => {
   });
 });
 
+describe("typing the fields have not reported yet", () => {
+  function typing() {
+    const doc = documentView();
+    const f = editorHarness(doc);
+    const live = { body: `${doc.body}\n\nLast words`, rationale: "Last reason" };
+    const fields = jsxNodes<EditorNode>(f.draw());
+    for (const [label, key] of [
+      ["Document body", "body"],
+      ["Save rationale", "rationale"],
+    ] as const) {
+      must(
+        fields.find(({ props }) => props.ariaLabel === label)?.props.composerRef,
+        label,
+      ).current = { getMarkdown: () => live[key], roundTrip: (markdown) => markdown };
+    }
+    const values = () => {
+      fake.editing = true;
+      fake.selectedRevisionId = null;
+      const nodes = jsxNodes<EditorNode>(f.draw());
+      return ["Document body", "Save rationale"].map(
+        (label) => nodes.find(({ props }) => props.ariaLabel === label)?.props.value,
+      );
+    };
+    return { doc, f, live, values };
+  }
+
+  it("survives picking a revision and counts as an unsaved draft", async () => {
+    const { doc, f, live, values } = typing();
+    fake.editing = false;
+    fake.selectedRevisionId = "rev-2";
+    fake.document = newerVersion(doc);
+    void f.draw();
+    void f.draw();
+    expect(await deletedVersion()).toBe(1);
+    expect(values()).toEqual([live.body, live.rationale]);
+  });
+
+  it("is dropped by Cancel", () => {
+    const { doc, f, values } = typing();
+    f.view("Cancel").save.onClick?.();
+    void f.draw();
+    expect(values()).toEqual([doc.body, "User update"]);
+  });
+});
+
 describe("Canvas sync stop", () => {
   it.each(["save", "poll"] as const)(
     "shows one sync-stop alert when the document is unlinked during %s",
