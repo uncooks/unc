@@ -938,7 +938,7 @@ test.describe("Loops settings", () => {
       const reconnectResponse = page.waitForResponse(
         (response) =>
           response.request().method() === "POST" &&
-          response.url().includes("project.connectForgeAutomation"),
+          response.url().includes("projectRemotes.connectForgeAutomation"),
       );
       await page.getByRole("button", { name: "Reconnect", exact: true }).click();
       const reconnected = await reconnectResponse;
@@ -947,7 +947,9 @@ test.describe("Loops settings", () => {
         { result: { data: { json: { configured: true } } } },
       ]);
       await expect(page.getByRole("button", { name: "Reconnect", exact: true })).toBeEnabled();
-      await expect(page.getByRole("status").filter({ hasText: "Loops up to date" })).toBeVisible();
+      await expect(row).toContainText(
+        `Connection defaults: Runtime: Incoming runtime · Code: ${f.workflow.name}`,
+      );
       await screenshot(page, `forge-configured-buttons-${String(width)}`);
       await settingsTab(page, "Loops", "loops");
       await expect(page.getByTestId("forge-automation-notice")).toHaveCount(0);
@@ -979,11 +981,12 @@ test.describe("Loops settings", () => {
         roleIds: [],
       });
       if (!replacement) throw new Error("Missing replacement workflow");
+      await reopenLoops(page, f);
       await repositorySettings.click();
       await change.click();
       await expect(
         form.getByRole("combobox", { name: "Code workflow", exact: true }),
-      ).toContainText(f.workflow.name);
+      ).toContainText("Unavailable choice");
       await expect(
         form.getByRole("combobox", { name: "Code workflow", exact: true }),
       ).toHaveAttribute("aria-invalid", "true");
@@ -1039,7 +1042,7 @@ test.describe("Loops settings", () => {
       await repositorySettings.click();
       await change.click();
       await expect(form.getByRole("combobox", { name: "Run as", exact: true })).toContainText(
-        selectedRunAs.name,
+        "Unavailable choice",
       );
       await expect(form.getByRole("combobox", { name: "Run as", exact: true })).toHaveAttribute(
         "aria-invalid",
@@ -1136,14 +1139,16 @@ test.describe("Loops settings", () => {
         await page.getByTestId("loop-events-" + label.id).click();
         await page.getByTestId("loop-open-test-match").click();
         const payload = page.getByTestId("loop-test-payload");
-        const sample = jsonValueSchema.parse(JSON.parse(await payload.inputValue()));
-        expect(sample).toMatchObject({
+        const readPayload = async () =>
+          jsonValueSchema.parse(JSON.parse(await payload.inputValue()));
+        await expect.poll(readPayload).toMatchObject({
           kind: "issue",
           action: "labeled",
           label: "unc",
           labels: ["unc"],
           confidential: false,
         });
+        const sample = await readPayload();
         await expect(page.getByTestId("loop-test-command")).toHaveValue("");
         await expect(page.getByTestId("loop-test-limitations")).toContainText(
           "No provider requests",
@@ -1172,17 +1177,20 @@ test.describe("Loops settings", () => {
         await page.getByTestId("loop-events-" + ci.id).click();
         await page.getByTestId("loop-open-test-match").click();
         await expect(page.getByTestId("loop-test-command")).toHaveCount(0);
-        expect(JSON.parse(await payload.inputValue())).toMatchObject({
+        await expect.poll(readPayload).toMatchObject({
           kind: "ci",
           state: "failed",
           headSha: "a".repeat(40),
         });
         await page.getByTestId("loop-test-run").click();
+        // A sample payload carries no delivery proof.
         await expect(page.getByTestId("loop-test-result")).toHaveAttribute(
           "data-decision",
-          "followup",
+          "ignored",
         );
-        await expect(page.getByTestId("loop-test-result")).toContainText("Would follow up");
+        await expect(page.getByTestId("loop-test-result")).toContainText(
+          "No enabled loop was available to handle this event.",
+        );
         await expect(page.getByTestId("loop-test-match").getByRole("alert")).toHaveCount(0);
         await page.getByTestId("loop-test-result").scrollIntoViewIfNeeded();
         await screenshot(page, "forge-commandless-ci-preview");

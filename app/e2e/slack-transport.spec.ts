@@ -97,15 +97,15 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
   let recentWorkspaceId = "";
   const lookupRefusal = "The test directory refused this member ID";
   let backgroundErrors: ReturnType<typeof captureBackgroundErrors>;
+  let backgroundErrorsChecked = false;
 
   test.beforeEach(({ page }) => {
     backgroundErrors = captureBackgroundErrors(page);
+    backgroundErrorsChecked = false;
   });
 
   test.afterEach(async () => {
-    await backgroundErrors.expectAllowed([
-      /tRPC error BAD_REQUEST: The test directory refused this member ID: .*directory\.lookupExternalUser/,
-    ]);
+    if (!backgroundErrorsChecked) await backgroundErrors.expectNone();
     backgroundErrors.dispose();
   });
 
@@ -1331,10 +1331,12 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog")).toHaveCount(0);
     await backgroundErrors.expectOnly([
+      /^tRPC error BAD_REQUEST: The test directory refused this member ID: .*\/api\/trpc\/directory\.lookupExternalUser/,
       /^console: Failed to load resource: the server responded with a status of 409 \(Conflict\)$/,
       /^tRPC 409: .*\/api\/trpc\/directory\.mapIdentity/,
       /^tRPC error CONFLICT: already_bound: .*\/api\/trpc\/directory\.mapIdentity/,
     ]);
+    backgroundErrorsChecked = true;
     backgroundErrors.dispose();
 
     // Cache clearing wakes whichever shell observers remain mounted during

@@ -1687,12 +1687,10 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
       // Keep the real scroll layout so the frame includes the notice above Save.
       await expect(refusal).toBeInViewport({ ratio: 1 });
       await measureCanvasOverflow(page, width === 1280);
-      await expect
-        .soft(page)
-        .toHaveScreenshot(`editable-canvas-provider-unavailable-${suffix}.png`, {
-          animations: "disabled",
-          caret: "hide",
-        });
+      await expect(page).toHaveScreenshot(`editable-canvas-provider-unavailable-${suffix}.png`, {
+        animations: "disabled",
+        caret: "hide",
+      });
     }
   });
 
