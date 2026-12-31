@@ -1138,14 +1138,16 @@ test.describe("Loops settings", () => {
         await page.getByTestId("loop-events-" + label.id).click();
         await page.getByTestId("loop-open-test-match").click();
         const payload = page.getByTestId("loop-test-payload");
-        const sample = jsonValueSchema.parse(JSON.parse(await payload.inputValue()));
-        expect(sample).toMatchObject({
+        const readPayload = async () =>
+          jsonValueSchema.parse(JSON.parse(await payload.inputValue()));
+        await expect.poll(readPayload).toMatchObject({
           kind: "issue",
           action: "labeled",
           label: "unc",
           labels: ["unc"],
           confidential: false,
         });
+        const sample = await readPayload();
         await expect(page.getByTestId("loop-test-command")).toHaveValue("");
         await expect(page.getByTestId("loop-test-limitations")).toContainText(
           "No provider requests",
@@ -1174,7 +1176,7 @@ test.describe("Loops settings", () => {
         await page.getByTestId("loop-events-" + ci.id).click();
         await page.getByTestId("loop-open-test-match").click();
         await expect(page.getByTestId("loop-test-command")).toHaveCount(0);
-        expect(JSON.parse(await payload.inputValue())).toMatchObject({
+        await expect.poll(readPayload).toMatchObject({
           kind: "ci",
           state: "failed",
           headSha: "a".repeat(40),
