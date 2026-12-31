@@ -35,6 +35,7 @@ import {
   SettingsLoading,
   SettingsRow,
   SettingsSection,
+  SETTINGS_ROW_STACK_NARROW_PANE,
 } from "@/components/ui/settings";
 import { InlineEdit } from "@/components/ui/inline-edit";
 import { Input } from "@/components/ui/input";
@@ -838,6 +839,7 @@ function LoopEditorForm({
             </SettingsRow>
             <SettingsRow
               label="Action"
+              className={SETTINGS_ROW_STACK_NARROW_PANE}
               description={
                 state.provider === "schedule"
                   ? "Schedules require a finishing regular workflow. Conversational workflows cannot be published."

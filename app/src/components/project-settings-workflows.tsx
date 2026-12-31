@@ -68,6 +68,7 @@ import {
   SettingsRow,
   SettingsSection,
   SettingsTable,
+  SETTINGS_ROW_STACK_NARROW_PANE,
   rowActivation,
 } from "@/components/ui/settings";
 import { useSettingsSubview } from "@/components/settings/settings-modal-shell";
@@ -594,10 +595,6 @@ function workflowKindFlags(kind: WorkflowKindChoice): {
   return { isGoalWorkflow: kind === "goal", isCollabWorkflow: kind === "collab" };
 }
 
-/** Stacks a row under its description on a phone: a described segmented control is too wide to
- *  share the line, and `SettingsRow` stacks by itself only for boxed controls. */
-const STACK_NARROW = "max-sm:flex-col max-sm:items-stretch max-sm:gap-1.5";
-
 const WORKFLOW_KINDS: readonly {
   value: WorkflowKindChoice;
   label: string;
@@ -909,7 +906,7 @@ function WorkflowForm({
           </ControlHint>
         }
         description={WORKFLOW_KINDS.find((k) => k.value === wfKind)?.description}
-        className={STACK_NARROW}
+        className={SETTINGS_ROW_STACK_NARROW_PANE}
       >
         <ToggleGroup
           value={[wfKind]}
@@ -956,7 +953,7 @@ function WorkflowForm({
         <SettingsRow
           label="Delegation"
           description={DELEGATION_STYLES.find((d) => d.value === wfDelegation)?.description}
-          className={STACK_NARROW}
+          className={SETTINGS_ROW_STACK_NARROW_PANE}
         >
           <ToggleGroup
             value={[wfDelegation]}

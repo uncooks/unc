@@ -1446,32 +1446,49 @@ test.describe("mobile layout", () => {
       expect(await smallFontTypeables(page)).toEqual([]);
     });
 
-    test("settings: the workflow form's Type and Delegation switches sit under their text", async ({
+    test("settings: described switches sit under their text while the pane is narrow", async ({
       page,
     }) => {
       await loginViaApi(page, { email: seed.email, password: seed.password });
-      await page.goto(`/home?projectId=${projectId}&settings=workflows`);
-      await page.getByTestId("settings-add-workflow").click({ timeout: 20_000 });
 
-      for (const control of ["kind", "delegation"]) {
-        const toggle = page.getByTestId(`settings-workflow-${control}-toggle`);
-        await expect(toggle).toBeVisible();
-        const layout = await toggle.evaluate((el) => {
-          const row = el.parentElement;
-          const text = row?.firstElementChild;
-          if (!row || !text) throw new Error("Settings row not found");
-          const rowBox = row.getBoundingClientRect();
-          const textBox = text.getBoundingClientRect();
-          const toggleBox = el.getBoundingClientRect();
-          return {
-            unusedTextWidth: rowBox.width - textBox.width,
-            gapUnderText: toggleBox.top - textBox.bottom,
-            overflow: toggleBox.right - rowBox.right,
-          };
-        });
-        expect(layout.unusedTextWidth, control).toBeLessThanOrEqual(1);
-        expect(layout.gapUnderText, control).toBeGreaterThanOrEqual(0);
-        expect(layout.overflow, control).toBeLessThanOrEqual(0);
+      for (const form of [
+        {
+          tab: "workflows",
+          open: "settings-add-workflow",
+          items: ["settings-workflow-kind-regular", "settings-workflow-delegation-focused"],
+        },
+        { tab: "loops", open: "loops-create", items: ["loop-action-create"] },
+      ]) {
+        await page.setViewportSize(MOBILE);
+        await page.goto(`/home?projectId=${projectId}&settings=${form.tab}`);
+        await page.getByTestId(form.open).click({ timeout: 20_000 });
+
+        // At 640px the modal's tab rail leaves a pane narrower than the phone's.
+        for (const width of [MOBILE.width, 640]) {
+          await page.setViewportSize({ width, height: MOBILE.height });
+          for (const item of form.items) {
+            const control = page.getByTestId(item);
+            await expect(control).toBeVisible();
+            const layout = () =>
+              control.evaluate((el) => {
+                const toggle = el.closest('[data-slot="toggle-group"]');
+                const row = toggle?.parentElement;
+                const text = row?.firstElementChild;
+                if (!toggle || !row || !text) throw new Error("Settings row not found");
+                const rowBox = row.getBoundingClientRect();
+                const textBox = text.getBoundingClientRect();
+                const toggleBox = toggle.getBoundingClientRect();
+                return {
+                  textFillsRow: rowBox.width - textBox.width <= 1,
+                  switchUnderText: toggleBox.top >= textBox.bottom,
+                  switchInsideRow: toggleBox.right <= rowBox.right,
+                };
+              });
+            await expect
+              .poll(layout, { message: `${item} at ${String(width)}px` })
+              .toEqual({ textFillsRow: true, switchUnderText: true, switchInsideRow: true });
+          }
+        }
       }
     });
 
