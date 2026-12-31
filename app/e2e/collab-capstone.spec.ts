@@ -584,30 +584,40 @@ async function measureCanvasOverflow(page: Page, panelRequired: boolean) {
 }
 
 async function expectCanvasNoticePlacement(page: Page, ...noticeIds: string[]) {
-  const scroller = page.getByTestId("document-editor-body");
-  const documentBody = page.getByTestId("document-body");
-  const saveBar = page.getByTestId("document-save-bar");
-  const scrollBox = await scroller.boundingBox();
-  const bodyBox = await documentBody.boundingBox();
-  const saveBox = await saveBar.boundingBox();
-  if (!scrollBox || !bodyBox || !saveBox) throw new Error("Missing editor layout box");
-  const visibleBodyBottom = Math.min(bodyBox.y + bodyBox.height, scrollBox.y + scrollBox.height);
-  let previousBottom = scrollBox.y + scrollBox.height;
   for (const id of noticeIds) {
-    const notice = page.getByTestId(id);
-    await expect(notice).toBeInViewport({ ratio: 1 });
-    const box = await notice.boundingBox();
-    if (!box) throw new Error(`Missing notice layout box: ${id}`);
-    expect(
-      box.y,
-      `${id} must sit below the scroller and any preceding notice`,
-    ).toBeGreaterThanOrEqual(previousBottom);
-    expect(box.y, `${id} must not cover visible document content`).toBeGreaterThanOrEqual(
-      visibleBodyBottom,
-    );
-    expect(box.y + box.height, `${id} must sit above Save`).toBeLessThanOrEqual(saveBox.y);
-    previousBottom = box.y + box.height;
+    await expect(page.getByTestId(id)).toBeInViewport({ ratio: 1 });
   }
+  // Sample all edges in one frame; moving between widths can resize the scroller
+  // and Save row during separate Playwright measurements.
+  await expect
+    .poll(() =>
+      page.getByTestId("document-editor").evaluate((editor, ids) => {
+        const rect = (id: string) =>
+          editor.querySelector(`[data-testid="${id}"]`)?.getBoundingClientRect();
+        const scroller = rect("document-editor-body");
+        const body = rect("document-body");
+        const save = rect("document-save-bar");
+        if (!scroller || !body || !save) return ["Missing editor layout box"];
+        const visibleBodyBottom = Math.min(body.bottom, scroller.bottom);
+        let previousBottom = scroller.bottom;
+        const failures: string[] = [];
+        for (const id of ids) {
+          const notice = rect(id);
+          if (!notice) {
+            failures.push(`Missing notice: ${id}`);
+            continue;
+          }
+          if (notice.top < previousBottom)
+            failures.push(`${id} intersects the scroller or preceding notice`);
+          if (notice.top < visibleBodyBottom)
+            failures.push(`${id} covers visible document content`);
+          if (notice.bottom > save.top) failures.push(`${id} extends into the Save row`);
+          previousBottom = notice.bottom;
+        }
+        return failures;
+      }, noticeIds),
+    )
+    .toEqual([]);
 }
 
 /**
