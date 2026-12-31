@@ -867,11 +867,13 @@ test("cancelling Delete during a successful reload leaves the unsaved draft unto
     // The closed dialog has no success UI to await. After tRPC parses this
     // response, let its promise continuations and the browser paint run.
     await page.evaluate((url) => {
-      const readJson = Response.prototype.json;
+      const method = Object.getOwnPropertyDescriptor(Response.prototype, "json");
+      if (!method || typeof method.value !== "function") throw new Error("Missing Response.json");
+      const readJson = method.value as (this: Response) => Promise<object>;
       Response.prototype.json = function (this: Response) {
-        const result = readJson.call(this) as Promise<object>;
+        const result = readJson.call(this);
         if (this.url !== url) return result;
-        Response.prototype.json = readJson;
+        Object.defineProperty(Response.prototype, "json", method);
         return result.then((payload) => {
           requestAnimationFrame(() => {
             requestAnimationFrame(() => {
