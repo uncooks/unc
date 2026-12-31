@@ -1691,9 +1691,7 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     expect(f.callsTo("projectRemotes.connectForgeAutomation")).toHaveLength(0);
   });
 
-  test("an open Forge form lists new workflows and keeps a removed unsaved choice", async ({
-    page,
-  }) => {
+  test("an open Forge form lists new workflows and keeps unsaved choices", async ({ page }) => {
     const f = await start(page);
     const project = await realProject(page, "live-choices");
     const remoteId = f.seedRemote(project, {
@@ -1736,6 +1734,24 @@ test.describe("Project settings — project remotes on the fixture contract", ()
 
     await option("Created later").click();
     await expect(code).toContainText("Created later");
+
+    // A failed read holds Connect back and leaves the draft in place.
+    const connect = page
+      .getByTestId("forge-automation-form")
+      .getByRole("button", { name: "Connect", exact: true });
+    const problem = page.getByRole("alert").filter({ hasText: "Couldn’t check Forge settings." });
+    await expect(connect).toBeEnabled();
+    f.unavailable = "forge";
+    await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
+    await expect(problem.last()).toBeVisible({ timeout: UI_TIMEOUT });
+    await expect(connect).toBeDisabled();
+    await expect(code).toContainText("Created later");
+    f.unavailable = null;
+    await problem.last().getByRole("button", { name: "Check again" }).click();
+    await expect(problem).toHaveCount(0);
+    await expect(connect).toBeEnabled();
+    await expect(code).toContainText("Created later");
+    expect(f.callsTo("projectRemotes.connectForgeAutomation")).toHaveLength(0);
   });
 
   test("attachment notices stream, open only B and clear; missing targets never open A", async ({

@@ -427,7 +427,7 @@ export class RemoteFixtures {
   /** Makes every coverage read fail with a coded internal error. */
   coverageFails = false;
   memberOnly = false;
-  unavailable: "get" | "permission" | null = null;
+  unavailable: "get" | "permission" | "forge" | null = null;
   private owned(path: string): boolean {
     return (
       path.startsWith(REMOTES_PREFIX) ||
@@ -1309,7 +1309,8 @@ export class RemoteFixtures {
     if (
       (operation.path === "directory.integrationCapabilities" &&
         this.unavailable === "permission") ||
-      (operation.path === "projectRemotes.get" && this.unavailable === "get")
+      (operation.path === "projectRemotes.get" && this.unavailable === "get") ||
+      (operation.path === "projectRemotes.forgeAutomation" && this.unavailable === "forge")
     ) {
       const shape = errorShape(
         "INTERNAL_SERVER_ERROR",

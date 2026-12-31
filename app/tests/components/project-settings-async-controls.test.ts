@@ -99,6 +99,7 @@ type PrivateHostsInput = inferRouterInputs<AppRouter>["instanceAdmin"]["privateF
 type ForgeAutomation = inferRouterOutputs<AppRouter>["projectRemotes"]["forgeAutomation"];
 const fake = vi.hoisted(() => ({
   forgeAutomation: null as ForgeAutomation | null,
+  forgeAutomationError: null as Error | null,
   privateHosts: { rules: [], source: "default" } as PrivateHosts,
   savePrivateHosts: vi.fn<(input: PrivateHostsInput) => Promise<PrivateHosts>>(),
   description: "Initial description",
@@ -311,7 +312,9 @@ vi.mock("@/components/providers", () => {
         removeLink: { useMutation: () => ({ mutateAsync: fake.remove }) },
       },
       projectRemotes: {
-        forgeAutomation: { useQuery: () => ({ data: fake.forgeAutomation, error: null }) },
+        forgeAutomation: {
+          useQuery: () => ({ data: fake.forgeAutomation, error: fake.forgeAutomationError }),
+        },
         connectForgeAutomation: {
           useMutation: () => ({ mutateAsync: vi.fn(), error: null, reset: vi.fn() }),
         },
@@ -514,6 +517,8 @@ beforeEach(() => {
   fake.branchNameTemplate = null;
   fake.harnessSettings = null;
   fake.subview = null;
+  fake.forgeAutomation = null;
+  fake.forgeAutomationError = null;
   fake.pollSettings = { ...DEFAULT_POLL_GUARDRAIL_SETTINGS, revision: 3 };
   fake.pollCached = undefined;
   fake.updatePoll
@@ -3438,7 +3443,16 @@ describe("Forge automation form", () => {
         pick: (value: string) => select.props.onValueChange?.(value),
       };
     };
-    return { view, form, picker };
+    const connect = () => {
+      const child = must(form(), "choice editor");
+      return must(
+        jsxNodes<Node>(editor(() => callChild(child))).find(
+          ({ props }) => props.submitLabel === "Connect",
+        ),
+        "Connect",
+      ).props;
+    };
+    return { view, form, picker, connect };
   }
 
   it("offers a workflow created while it is open and keeps the unsaved choice", () => {
@@ -3470,6 +3484,29 @@ describe("Forge automation form", () => {
         ["saved", false],
       ],
     });
+    picker().pick("saved");
+    expect(picker()).toMatchObject({
+      value: "saved",
+      items: [
+        ["draft", true],
+        ["saved", false],
+      ],
+    });
+  });
+
+  it("keeps the unsaved choice and holds Connect while the settings cannot be read", () => {
+    fake.forgeAutomation = read(["saved", "draft"]);
+    const { view, picker, connect } = openForm();
+    picker().pick("draft");
+    expect(connect().disabled).toBe(false);
+    fake.forgeAutomationError = new Error("offline");
+    expect(view().some(({ props }) => props.role === "alert")).toBe(true);
+    expect(picker()).toMatchObject({ value: "draft", label: "draft" });
+    expect(connect().disabled).toBe(true);
+    fake.forgeAutomationError = null;
+    expect(view().some(({ props }) => props.role === "alert")).toBe(false);
+    expect(picker().value).toBe("draft");
+    expect(connect().disabled).toBe(false);
   });
 
   it("asks to reopen when the saved settings change", () => {
