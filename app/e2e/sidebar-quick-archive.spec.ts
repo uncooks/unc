@@ -496,17 +496,17 @@ test.describe("Tasks pane: follow-ups under their running task", () => {
   });
 
   test("a follow-up becomes a plain draft once its parent closes", async ({ page }) => {
-    const { projectId, parent, followUps } = await runningParentWithFollowUps();
+    const { projectId, create, parent, followUps } = await runningParentWithFollowUps();
     const [followUp] = followUps;
-    await openTask(page, parent);
+    // Closing the routed task selects Archive, which does not show live drafts.
+    await openTask(page, await create(`Unrelated draft ${uniqueSuffix()}`));
     const upNext = page.getByTestId(`sidebar-upnext-group-${projectId}`);
-    await expect(upNext.getByTestId(`sidebar-task-link-${followUp.id}`)).toContainText("└", {
-      timeout: UI_TIMEOUT,
-    });
+    const rowId = `sidebar-task-link-${followUp.id}`;
+    await expect(upNext.getByTestId(rowId)).toContainText("└", { timeout: UI_TIMEOUT });
     await client.e2e.closeRunningTaskWithSuccess.mutate({ projectId, taskId: parent.id });
-    const row = page.getByTestId(`sidebar-task-link-${followUp.id}`);
-    await expect(row).not.toContainText("└", { timeout: UI_TIMEOUT });
-    await expect(row).toBeVisible();
+    const draft = page.getByTestId(`sidebar-unlabeled-group-${projectId}`).getByTestId(rowId);
+    await expect(draft).toBeVisible({ timeout: UI_TIMEOUT });
+    await expect(draft).not.toContainText("└");
     await expect(page.getByTestId(`sidebar-task-fold-in-${followUp.id}`)).toHaveCount(0);
   });
 });

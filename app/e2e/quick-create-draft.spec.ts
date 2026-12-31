@@ -436,6 +436,7 @@ test.describe("quick-create draft persistence", () => {
     });
     await openQuickCreate(page, projectId);
 
+    await page.clock.install();
     const briefEditor = page.locator('[contenteditable="true"]').last();
     await briefEditor.click();
     await page.keyboard.press("ControlOrMeta+a");
@@ -443,6 +444,8 @@ test.describe("quick-create draft persistence", () => {
     await page.keyboard.type("alpha beta gamma");
     await expect(briefEditor).toContainText("alpha beta gamma", { timeout: UI_TIMEOUT });
 
+    // Let ProseMirror reconcile its initial focused selection before the drag.
+    await page.clock.runFor(20);
     const line = page.locator('[contenteditable="true"] p').last();
     const lineBox = await line.boundingBox();
     if (!lineBox) throw new Error("brief line has no box");
@@ -458,11 +461,7 @@ test.describe("quick-create draft persistence", () => {
           document.activeElement.closest("[data-slot=popover-content]") !== null,
       }));
 
-    // The click above focused the editor and armed ProseMirror's 20ms
-    // first-focus timer, which writes its own selection over a DOM selection
-    // it has not read yet. On a busy page it can fire mid-drag and collapse
-    // the selection; a timer with the same delay, set now, runs after it.
-    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    await expect(briefEditor).toBeFocused();
 
     // Press-and-drag across the text: a selection, no carried row.
     await page.mouse.move(lineBox.x + 2, y);
@@ -480,17 +479,14 @@ test.describe("quick-create draft persistence", () => {
     expect(dragged.rowLifted).toBe(false);
     expect(dragged.editorFocused).toBe(true);
 
-    // Double click selects the word under the pointer and keeps the editor.
-    // A press inside the current selection starts a text drag. Collapse the
-    // selection before double clicking. The editor may still be settling the
-    // drag when End arrives and restore the drag's range, so repeat the key
-    // until the collapse sticks.
+    // Start the independent double click with a collapsed selection and
+    // without the formatting toolbar from the range drag.
     await expect(async () => {
-      await page.keyboard.press("End");
+      await briefEditor.press("End");
       expect((await pageState()).selected).toBe("");
     }).toPass({ timeout: 10_000 });
-    // On "gamma", away from where the drag pressed: ProseMirror counts a press
-    // within 10px and 500ms of the last one as the next click of a series.
+    await expect(page.locator(".milkdown-selection-toolbar:visible")).toHaveCount(0);
+
     const gamma = await line.evaluate((p) => {
       const text = p.firstChild;
       if (!text) return null;
@@ -499,10 +495,11 @@ test.describe("quick-create draft persistence", () => {
       range.setStart(text, start);
       range.setEnd(text, start + "gamma".length);
       const r = range.getBoundingClientRect();
-      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+      const box = p.getBoundingClientRect();
+      return { x: r.x + r.width / 2 - box.x, y: r.y + r.height / 2 - box.y };
     });
     if (!gamma) throw new Error("brief line has no text");
-    await page.mouse.dblclick(gamma.x, gamma.y);
+    await line.dblclick({ position: gamma });
     await expect.poll(async () => (await pageState()).selected.trim()).toBe("gamma");
     expect((await pageState()).editorFocused).toBe(true);
 
