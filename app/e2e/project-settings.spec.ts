@@ -2968,6 +2968,7 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       // on the next frame: typing waits for that frame, or the dialog steals the field.
       await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
 
+      const version = f.versionOf(project.id);
       await branch.fill("develop");
       await expect(saveCheck).toBeVisible();
       await page.keyboard.press("Tab");
@@ -2979,7 +2980,7 @@ test.describe("Project settings — project remotes on the fixture contract", ()
           {
             accountId: seed.organizationId,
             projectId: project.id,
-            version: f.versionOf(project.id),
+            version,
             remoteId: expect.any(String),
             defaultBranch: "develop",
           },
