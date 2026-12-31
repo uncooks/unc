@@ -635,7 +635,11 @@ async function expectCanvasNoticePlacement(page: Page, ...noticeIds: string[]) {
  * The internal build adds a map shortcut to the sidebar. Keep the shared Canvas
  * evidence independent of that navigation action.
  */
-const HIDE_MAP_SHORTCUT = `[data-testid^="sidebar-project-mindmap-"] { display: none !important; }`;
+async function hideMapShortcut(page: Page): Promise<void> {
+  await page.addStyleTag({
+    content: `[data-testid^="sidebar-project-mindmap-"] { display: none !important; }`,
+  });
+}
 
 async function expectFullPageCanvasScreenshot(
   page: Page,
@@ -648,6 +652,7 @@ async function expectFullPageCanvasScreenshot(
     expectedSidebarTitle,
     { timeout: 30_000 },
   );
+  await hideMapShortcut(page);
   await page.getByTestId("document-editor-body").evaluate((element) => {
     element.scrollTop = 0;
   });
@@ -729,12 +734,10 @@ async function expectFullPageCanvasScreenshot(
     await expect(page).toHaveScreenshot(`${name}-desktop.png`, {
       animations: "disabled",
       caret: "hide",
-      style: HIDE_MAP_SHORTCUT,
     });
   }
   const expandedLayout = await page.addStyleTag({
     content: `
-      ${HIDE_MAP_SHORTCUT}
       html, body {
         height: auto !important;
         overflow-y: visible !important;
@@ -1766,6 +1769,7 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await page.clock.fastForward(20_000);
     expect(await providerPullCount(page)).toBe(pullsAtRefusal);
+    await hideMapShortcut(page);
     for (const [width, height, suffix] of [
       [1280, 900, "desktop"],
       [390, 844, "390"],
@@ -1781,7 +1785,6 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
       await expect(page).toHaveScreenshot(`editable-canvas-provider-unavailable-${suffix}.png`, {
         animations: "disabled",
         caret: "hide",
-        style: HIDE_MAP_SHORTCUT,
       });
     }
   });
