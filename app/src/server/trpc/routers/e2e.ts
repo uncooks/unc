@@ -36,6 +36,7 @@ import {
 import { seedDeliveryFailures } from "@/server/e2e/delivery-failure-fixture";
 import { emailE2eProcedures } from "@/server/e2e/email-fixture";
 import { forgeE2eProcedures } from "@/server/e2e/forge-fixture";
+import { remoteHookE2eProcedures } from "@/server/e2e/remote-hook-fixture";
 import { handoffE2eProcedures } from "@/server/e2e/handoff-fixture";
 import { inboxFlowE2eProcedures } from "@/server/e2e/inbox-flow-fixture";
 import { registerLoopFixtureTrigger } from "@/server/e2e/loop-fixture";
@@ -1241,6 +1242,7 @@ export const e2eRouter = router({
     }),
   ...handoffE2eProcedures,
   ...forgeE2eProcedures,
+  ...remoteHookE2eProcedures,
   ...slackDmTimeE2eProcedures,
   ...emailE2eProcedures,
   ...slackFileE2eProcedures,
