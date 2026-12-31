@@ -110,8 +110,7 @@ async function runChild(command: string, args: string[], env: NodeJS.ProcessEnv)
 async function runCiSpecs(runs: NonNullable<ReturnType<typeof splitCiSpecs>>) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "unc-e2e-reports-"));
   try {
-    const reports = path.join(directory, "merged");
-    fs.mkdirSync(reports);
+    const blobs: string[] = [];
     let status = 0;
     for (const [index, run] of runs.entries()) {
       // The launcher sets a URL, real-Git flag and scenario as it derives its
@@ -131,19 +130,33 @@ async function runCiSpecs(runs: NonNullable<ReturnType<typeof splitCiSpecs>>) {
       );
       if (code === 130) return code;
       status ||= code;
-      if (fs.existsSync(blob)) fs.renameSync(blob, path.join(reports, filename));
+      if (fs.existsSync(blob)) blobs.push(blob);
       else status ||= 1;
     }
-    const merged = await runChild(
-      "playwright",
-      ["merge-reports", "--reporter=junit,html", reports],
-      {
-        ...process.env,
-        PLAYWRIGHT_JUNIT_OUTPUT_FILE: path.resolve("test-results/junit.xml"),
-        PLAYWRIGHT_HTML_OPEN: "never",
-      },
-    );
-    return status || merged;
+    if (!blobs.length) return status || 1;
+    // Playwright extracts resources beside the blobs. Keep that directory
+    // under the JUnit artifact so its relative attachment links stay valid.
+    const reports = path.resolve("test-results/merged-report");
+    fs.rmSync(reports, { recursive: true, force: true });
+    fs.mkdirSync(reports, { recursive: true });
+    try {
+      for (const blob of blobs) fs.copyFileSync(blob, path.join(reports, path.basename(blob)));
+      const merged = await runChild(
+        "playwright",
+        ["merge-reports", "--reporter=junit,html", reports],
+        {
+          ...process.env,
+          PLAYWRIGHT_JUNIT_OUTPUT_FILE: path.resolve("test-results/junit.xml"),
+          PLAYWRIGHT_HTML_OPEN: "never",
+        },
+      );
+      return status || merged;
+    } finally {
+      for (const entry of fs.readdirSync(reports)) {
+        if (entry !== "resources")
+          fs.rmSync(path.join(reports, entry), { recursive: true, force: true });
+      }
+    }
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

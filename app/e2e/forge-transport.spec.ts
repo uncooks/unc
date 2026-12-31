@@ -447,6 +447,32 @@ test.describe("Forge signed running-app journeys", () => {
     );
   }
 
+  async function publicationCoordinator(
+    fixture: Awaited<ReturnType<typeof setup>>,
+    taskId: string,
+    roleId: string,
+  ) {
+    const { client, projectId, forge } = fixture;
+    const incarnationId = randomUUID();
+    const { agentId } = await client.e2e.injectAgent.mutate({
+      projectId,
+      taskId,
+      roleId,
+      wireName: "coordinator",
+      state: "idle",
+      runtimeId: forge.runtime.runtimeId,
+      pid: 4242,
+      turnIncarnationId: incarnationId,
+      seedLifecycle: true,
+    });
+    forge.runtime.rememberAgentIdentity(String(agentId), {
+      executionGeneration: 0,
+      spawnIncarnationId: incarnationId,
+      turnEpoch: 0,
+    });
+    return agentId;
+  }
+
   async function publicationTask(fixture: Awaited<ReturnType<typeof setup>>) {
     const { client, projectId, forge } = fixture;
     const task = await client.task.create.mutate({
@@ -461,32 +487,21 @@ test.describe("Forge signed running-app journeys", () => {
     await client.e2e.setTaskStatePreset.mutate({ projectId, taskId: task.id, preset: "executing" });
     const roleId = fixture.roleIds.Coordinator;
     if (!roleId) throw new Error("Coordinator role missing");
-    const incarnationId = randomUUID();
-    const { agentId } = await client.e2e.injectAgent.mutate({
-      projectId,
-      taskId: task.id,
-      roleId,
-      wireName: "coordinator",
-      state: "idle",
-      runtimeId: forge.runtime.runtimeId,
-      pid: 4242,
-      turnIncarnationId: incarnationId,
-      seedLifecycle: true,
-    });
-    forge.runtime.rememberAgentIdentity(String(agentId), {
-      executionGeneration: 0,
-      spawnIncarnationId: incarnationId,
-      turnEpoch: 0,
-    });
+    const agentId = await publicationCoordinator(fixture, task.id, roleId);
     return {
       task,
       agentId,
-      publish: async (mode: "push" | "result", summary = "Repository Result summary") => {
+      publish: async (
+        mode: "push" | "result",
+        summary = "Repository Result summary",
+        awaitPushSettlement = true,
+      ) => {
         const driven = await client.e2e.driveForgePublication.mutate({
           projectId,
           taskId: task.id,
           coordinatorAgentId: agentId,
           mode,
+          awaitPushSettlement,
           branch: "feature/test",
           sha: FORGE_SHA,
           summary,
@@ -1196,29 +1211,45 @@ test.describe("Forge signed running-app journeys", () => {
       });
     }
 
-    test(`${provider}: shared CI head does not pick a branch owner; deployment records the ambiguity`, async ({}, info) => {
+    test(`${provider}: shared CI head notifies both owners without choosing a branch; deployment refuses ambiguity`, async ({}, info) => {
       const origin = info.project.use.baseURL;
       if (!origin) throw new Error("Missing baseURL");
       const fixture = await setup(origin, provider);
-      const { client, projectId, forge } = fixture;
+      const { forge, client, projectId } = fixture;
       try {
+        const workflow = await client.e2e.injectGoalWorkflow.mutate({ projectId });
+        const owners = [];
         for (const branch of ["first-owner", "second-owner"]) {
-          const task = await client.task.create.mutate({
+          const task = await client.task.createQuick.mutate({
             projectId,
-            workflowId: fixture.workflowId,
-            slug: branch,
-            title: branch,
-            content: "Own this SHA",
-            deliverable: "answer",
+            workflowId: workflow.workflowId,
+            kind: "goal",
+            deliverable: "code",
+            brief: `Work on ${branch}`,
             requirePlanApproval: false,
           });
-          await client.e2e.seedForgeBranch.mutate({
+          // A goal in execution lands its push without publishing a pull request.
+          await client.e2e.setTaskStatePreset.mutate({
             projectId,
             taskId: task.id,
-            branch,
-            sha: FORGE_SHA,
-            runtimeId: forge.runtime.runtimeId,
+            preset: "executing",
           });
+          const coordinatorAgentId = await publicationCoordinator(
+            fixture,
+            task.id,
+            workflow.coordinatorRoleId,
+          );
+          expect(
+            await client.e2e.driveForgePublication.mutate({
+              projectId,
+              taskId: task.id,
+              coordinatorAgentId,
+              mode: "push",
+              branch,
+              sha: FORGE_SHA,
+            }),
+          ).toMatchObject({ outcome: "succeeded" });
+          owners.push(task.id);
         }
         checks(provider, forge, "failure", 1);
         const event = provider === "github" ? "workflow_run" : "Pipeline Hook";
@@ -1235,6 +1266,29 @@ test.describe("Forge signed running-app journeys", () => {
               .map((row) => row.completion);
           })
           .toEqual(["handed_off"]);
+        await expect
+          .poll(async () => {
+            await forge.route();
+            const state = await forge.inspect();
+            const settled = state.inbox.find((row) => row.eventType === "forge_machine:ci:v1");
+            const notified = [
+              ...new Set(
+                messages(state)
+                  .filter((row) => row.message.includes(`CI failed on ${FORGE_SHA}`))
+                  .map((row) => row.taskId),
+              ),
+            ].sort();
+            return { verdict: settled?.payload, notified };
+          })
+          .toEqual({
+            verdict: expect.objectContaining({
+              branch: null,
+              headSha: FORGE_SHA,
+              outcome: "failed",
+            }),
+            notified: owners.sort(),
+          });
+        expect((await forge.inspect()).uploads).toHaveLength(0);
         await forge.deliver(
           provider === "github" ? "deployment_status" : "Deployment Hook",
           forge.deployment(),
@@ -1260,9 +1314,6 @@ test.describe("Forge signed running-app journeys", () => {
         const state = await forge.inspect();
         expect(state.tasks).toHaveLength(2);
         expect(state.uploads).toHaveLength(0);
-        expect(
-          forge.runtime.commands().filter((message) => message.command.type === "SendInput"),
-        ).toHaveLength(0);
         forge.runtime.assertNoErrors();
       } finally {
         await forge.close();
@@ -1392,14 +1443,16 @@ test.describe("Forge signed running-app journeys", () => {
         forge.rest.setPullRequests([1]);
         forge.rest.setRepositoryId(forge.rest.repositoryId + 1);
         const operationsBefore = forge.rest.boundOperations.length;
-        expect(await publish("push")).toMatchObject({ outcome: "failed" });
-        expect(forge.rest.boundOperations.slice(operationsBefore)).toContainEqual(
-          expect.objectContaining({
-            type: "findPullRequests",
-            expectedRepositoryId: forge.automationInput.repositoryId,
-            refused: true,
-          }),
-        );
+        await publish("push", undefined, false);
+        await expect
+          .poll(() => forge.rest.boundOperations.slice(operationsBefore))
+          .toContainEqual(
+            expect.objectContaining({
+              type: "findPullRequests",
+              expectedRepositoryId: forge.automationInput.repositoryId,
+              refused: true,
+            }),
+          );
         expect(
           await fixture.client.e2e.probeForgeRepositoryReads.mutate({
             projectId: fixture.projectId,

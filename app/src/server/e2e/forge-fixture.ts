@@ -317,6 +317,31 @@ export async function settleForgePublicationProbe(
   }
 }
 
+export async function settleForgeManualPush(
+  db: AppDb,
+  effectId: string,
+  options: { now?: () => number; wait?: () => Promise<void> } = {},
+) {
+  const now = options.now ?? Date.now;
+  const deadline = now() + FORGE_PUBLICATION_SETTLE_MS;
+  const wait = options.wait ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 100)));
+  for (;;) {
+    const [effect] = await db
+      .select({ state: taskEffects.state })
+      .from(taskEffects)
+      .where(eq(taskEffects.id, effectId));
+    if (!effect) throw new Error("Missing manual push owner");
+    if (effect.state === "succeeded") return "succeeded" as const;
+    if (effect.state !== "leased" && effect.state !== "pending") return "failed" as const;
+    if (now() >= deadline)
+      throw new TRPCError({
+        code: "TIMEOUT",
+        message: `Push owner ${effectId} did not settle`,
+      });
+    await wait();
+  }
+}
+
 export const forgeE2eProcedures = {
   /** Seeds an archived dependency for recovery UI; normal deletion keeps its loop pins. */
   seedArchivedForgeWorkflow: protectedProcedure
@@ -1457,6 +1482,7 @@ export const forgeE2eProcedures = {
           taskId: z.string().min(1),
           coordinatorAgentId: z.number().int().positive(),
           mode: z.enum(["push", "result"]),
+          awaitPushSettlement: z.boolean().default(true),
           branch: z.string().min(1).max(256),
           sha: z.string().regex(/^[a-f0-9]{40}$/),
           summary: z.string().min(1).max(4096).default("Forge repository Result"),
@@ -1637,25 +1663,9 @@ export const forgeE2eProcedures = {
       if (!result) {
         await rearmEffect(ctx.db, effectId);
         await runEffectSweep(ctx.db, { kinds: ["git_push"], effectIds: [effectId], limit: 1 });
-        const deadline = Date.now() + FORGE_PUBLICATION_SETTLE_MS;
-        for (;;) {
-          const [effect] = await ctx.db
-            .select({ state: taskEffects.state })
-            .from(taskEffects)
-            .where(eq(taskEffects.id, effectId));
-          if (effect?.state !== "leased") {
-            return {
-              attemptId: null,
-              outcome: effect?.state === "succeeded" ? ("succeeded" as const) : ("failed" as const),
-            };
-          }
-          if (Date.now() >= deadline)
-            throw new TRPCError({
-              code: "TIMEOUT",
-              message: `Push owner ${effectId} stayed leased`,
-            });
-          await new Promise<void>((resolve) => setTimeout(resolve, 100));
-        }
+        if (!input.awaitPushSettlement) return { attemptId: null, outcome: "started" as const };
+        const outcome = await settleForgeManualPush(ctx.db, effectId);
+        return { attemptId: null, outcome };
       }
       const { attemptId, effectId: ownerEffectId } = result;
       const reference = { projectId: project.id, taskId: task.id, attemptId, ownerEffectId };
