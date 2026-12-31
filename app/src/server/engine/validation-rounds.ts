@@ -1,7 +1,6 @@
 import { childTransitionCompanion, insertChildTransitionCompanion } from "./child-transition";
 import { collectPostcommitPublication } from "@/server/scheduler/dispatch-collection";
-import { loadContentParentTaskId } from "./content-parent";
-import { taskChildRouting, loadChildRouting } from "@/server/engine/child-routing";
+import { taskChildRouting } from "@/server/engine/child-routing";
 import { withDbRetry, LOCK_TIMEOUT_CONTENTION_RETRY } from "@/server/db/retry";
 import {
   readTaskExecutionPaused,
@@ -14,7 +13,11 @@ import { recordHumanTaskAction } from "@/server/engine/task-participants";
 export { ValidationCancellationConflictError } from "./validation-cancellation-errors";
 import { bumpResultCards } from "@/server/db/result-card-bumps";
 import { armRestedCoordinatorReviewWakeInTransaction } from "@/server/engine/lifecycle";
-import { goalPlanReviewIntent, dispatchGoalPlanReview } from "@/server/engine/goal-plan-review";
+import {
+  armGoalChildPlanHold,
+  dispatchGoalPlanReview,
+  isGoaliePlanHoldGate,
+} from "@/server/engine/goal-plan-review";
 import * as goalBridgeModule from "@/server/engine/goal-bridge";
 import { isGoalBackedReviewPass } from "./goal-review-pass";
 import type { GoalPlanAuthority } from "./goal-plan-validation";
@@ -35,9 +38,11 @@ import { assertChatRoutingActive } from "@/server/engine/chat-routing-context";
 import { requestTaskDispatch } from "@/server/engine/scheduler-dispatch";
 import { renewReleasedPush } from "./git-push-requests";
 import { dbNow } from "@/server/db/sql-clock";
+import { buildTaskPath } from "@/server/routing/task-url";
 import type { RuntimeStageResult } from "@/server/scheduler/types";
 import {
   collectNotificationPublicationKeys,
+  raiseNotification,
   resolveNotificationSubjects,
   resolveStaleMergeNotificationsForTask,
   withNotificationPublicationTransaction,
@@ -3602,7 +3607,13 @@ interface SettlementNoticeTarget {
 async function materializeValidationSettlement(
   tx: Tx,
   round: typeof validationRounds.$inferSelect,
-  outcome: { targetSettled: boolean; cancellationReason?: string },
+  outcome: {
+    /** The round gave a verdict on its target. */
+    targetSettled: boolean;
+    /** The round may leave its Plan waiting: it is not replaced, closed or failed. */
+    planMayHold: boolean;
+    cancellationReason?: string;
+  },
 ): Promise<{
   event: EventRow | undefined;
   companion: EventRow | undefined;
@@ -3819,8 +3830,8 @@ async function materializeValidationSettlement(
     });
   }
   const goalPlanReview =
-    goaliePass === undefined
-      ? await armGoalChildOwnerSignals(tx, round, payload, outcome.targetSettled)
+    goaliePass === undefined && outcome.planMayHold
+      ? await armGoalChildOwnerSignals(tx, round)
       : null;
   return { event, companion: companionCollected ? undefined : companion, goalPlanReview, notice };
 }
@@ -3831,57 +3842,31 @@ async function materializeValidationSettlement(
  * transaction already holds child locks. Delivery runs later in its own
  * transaction through the delivery choke.
  *
- * A Plan left at `awaiting_goalie` arms the durable plan-review notice.
+ * A Plan left waiting arms the durable plan-review notice, whether the round
+ * settled it at `awaiting_goalie` or ended without a verdict at
+ * `awaiting_user`. A round the goalie requested tells it through its own notice.
  * Escalations need nothing here: only a coordinator `needs_decision` makes a
  * finding pending, and `decideFinding` writes its owner intent.
  */
 async function armGoalChildOwnerSignals(
   tx: Tx,
   round: typeof validationRounds.$inferSelect,
-  payload: Awaited<ReturnType<typeof deliveryPayload>>,
-  targetSettled: boolean,
 ): Promise<{ childTaskId: string; planId: string } | null> {
-  const [child] = await tx
-    .select({
-      goalTaskId: tasks.goalTaskId,
-      relatedTaskId: tasks.relatedTaskId,
-      requirePlanApproval: tasks.requirePlanApproval,
-    })
-    .from(tasks)
-    .where(eq(tasks.id, payload.taskId))
-    .limit(1);
-  const contentParent = await loadContentParentTaskId(tx, payload.taskId);
-  if (!child || contentParent === null) return null;
-  if ((await loadChildRouting(tx, payload.taskId)).contentRecipient !== "parent") return null;
-  const goalTaskId = contentParent;
-
-  if (
-    round.targetKind !== "plan" ||
-    round.planId === null ||
-    !child.requirePlanApproval ||
-    !targetSettled
-  ) {
-    return null;
-  }
+  if (round.targetKind !== "plan" || round.planId === null) return null;
   const [state] = await tx
     .select({ phase: taskStates.phase, planGate: taskStates.planGate, cycle: taskStates.cycle })
     .from(taskStates)
-    .where(eq(taskStates.taskId, payload.taskId))
+    .where(eq(taskStates.taskId, round.taskId))
     .limit(1);
-  if (state?.phase !== "plan" || state.planGate !== "awaiting_goalie") return null;
-
-  await armOriginKeyEffects(
-    tx,
-    {
-      taskId: payload.taskId,
-      originKey: stableTaskEffectOriginKey("goal_plan_review", round.id),
-      originCycle: state.cycle,
-    },
-    preallocateEffectIntents([
-      goalPlanReviewIntent({ goalTaskId, childTaskId: payload.taskId, planId: round.planId }),
-    ]),
-  );
-  return { childTaskId: payload.taskId, planId: round.planId };
+  if (state?.phase !== "plan" || !isGoaliePlanHoldGate(state.planGate)) return null;
+  const owners = await readLifecycleOwnerIds(tx, round.taskId, state.cycle);
+  if (owners.currentPlanId !== round.planId) return null;
+  return armGoalChildPlanHold(tx, {
+    childTaskId: round.taskId,
+    planId: round.planId,
+    cycle: state.cycle,
+    hold: { kind: "round", roundId: round.id },
+  });
 }
 
 /** Project cancellation only while the exact round still owns the current target. */
@@ -3920,6 +3905,20 @@ export async function projectCurrentValidationRoundCancellation(
   // Both callers are a member's own action: the cancel command and turning
   // automatic validation off.
   await projectRoundTerminal(tx, round, request.reason, true, "member");
+  if (round.targetKind !== "plan" || (await roundHasGoaliePass(tx, round.id))) return;
+  // The round row ends later in this transaction; the notice is dispatched
+  // after commit, when both writes are visible.
+  const hold = await armGoalChildOwnerSignals(tx, round);
+  if (hold !== null) await dispatchGoalPlanReview(tx, hold);
+}
+
+async function roundHasGoaliePass(tx: Tx, roundId: string): Promise<boolean> {
+  const [pass] = await tx
+    .select({ id: validations.id })
+    .from(validations)
+    .where(and(eq(validations.roundId, roundId), eq(validations.requesterKind, "goalie")))
+    .limit(1);
+  return pass !== undefined;
 }
 
 async function projectRoundTerminal(
@@ -4121,6 +4120,79 @@ async function withoutUserRepairLineages<T extends { lineageRootFindingId: strin
   return findings.filter((finding) => !user.has(finding.id));
 }
 
+/** Ask the owner to decide a Plan whose validation gave no verdict. */
+export async function raisePlanNeedsDecision(
+  tx: Tx,
+  input: {
+    task: Pick<typeof tasks.$inferSelect, "id" | "title" | "createdBy">;
+    planId: string;
+    reason: string;
+  },
+): Promise<void> {
+  collectNotificationPublicationKeys(
+    tx,
+    await raiseNotification(tx, {
+      userId: input.task.createdBy,
+      taskId: input.task.id,
+      category: "planApproval",
+      subjectRef: `plan:${input.planId}`,
+      title: "Plan needs a decision",
+      body: `${input.task.title}: ${input.reason}`,
+      url: (await buildTaskPath(tx, input.task.id)) ?? "/",
+    }),
+  );
+}
+
+async function readPlanGate(tx: Tx, taskId: string): Promise<string | null> {
+  const [state] = await tx
+    .select({ phase: taskStates.phase, planGate: taskStates.planGate })
+    .from(taskStates)
+    .where(eq(taskStates.taskId, taskId))
+    .limit(1);
+  return state?.phase === "plan" ? state.planGate : null;
+}
+
+/**
+ * Raise the owner's notification when the round's end itself leaves a Plan with
+ * a lost fresh pass waiting. `recordPlanValidationUnavailable` moves the gate
+ * and raises its own notification for the last loss it records, so the gate has
+ * left `validating` before that round settles. A completed last pass announces
+ * the Plan itself.
+ */
+async function raiseSettledPlanDecision(
+  tx: Tx,
+  round: typeof validationRounds.$inferSelect,
+  input: { gateBefore: string | null; lastStatus: SettleValidationPassInput["status"] },
+): Promise<void> {
+  if (round.targetKind !== "plan" || round.planId === null) return;
+  if (input.gateBefore !== "validating" || input.lastStatus === "completed") return;
+  if ((await readPlanGate(tx, round.taskId)) !== "awaiting_user") return;
+  const [lost] = await tx
+    .select({ reason: validations.unavailableReason })
+    .from(validations)
+    .where(
+      and(
+        eq(validations.roundId, round.id),
+        sql`${validations.purpose} IS DISTINCT FROM 'reverify'`,
+        eq(validations.status, "unavailable"),
+      ),
+    )
+    .orderBy(validations.completedAt)
+    .limit(1);
+  if (!lost) return;
+  const [task] = await tx
+    .select({ id: tasks.id, title: tasks.title, createdBy: tasks.createdBy })
+    .from(tasks)
+    .where(eq(tasks.id, round.taskId))
+    .limit(1);
+  if (!task) throw new Error(`task ${round.taskId} not found`);
+  await raisePlanNeedsDecision(tx, {
+    task,
+    planId: round.planId,
+    reason: lost.reason ?? "Validation could not complete.",
+  });
+}
+
 async function armFullEffortFailure(
   tx: Tx,
   round: typeof validationRounds.$inferSelect,
@@ -4184,7 +4256,7 @@ async function armFullEffortFailure(
 async function projectSettledTarget(
   tx: Tx,
   round: typeof validationRounds.$inferSelect,
-): Promise<TaskEntityDependencySource[]> {
+): Promise<{ sources: TaskEntityDependencySource[]; budgetFailed: boolean }> {
   const [state] = await tx
     .select()
     .from(taskStates)
@@ -4196,11 +4268,7 @@ async function projectSettledTarget(
     .from(tasks)
     .where(eq(tasks.id, round.taskId))
     .limit(1);
-  const [goaliePass] = await tx
-    .select({ id: validations.id })
-    .from(validations)
-    .where(and(eq(validations.roundId, round.id), eq(validations.requesterKind, "goalie")))
-    .limit(1);
+  const goaliePass = await roundHasGoaliePass(tx, round.id);
   const gate = await validationTargetGateState(tx, {
     taskId: round.taskId,
     roundId: round.id,
@@ -4245,7 +4313,8 @@ async function projectSettledTarget(
       commandId: `validation-round:${round.id}:accept-minor-findings`,
     });
   }
-  if (roundTask?.kind !== "goal") await armFullEffortFailure(tx, round, state.cycle);
+  const budgetFailed =
+    roundTask?.kind !== "goal" && (await armFullEffortFailure(tx, round, state.cycle));
   if (round.targetKind === "plan") {
     const [task] = await tx
       .select({ requirePlanApproval: tasks.requirePlanApproval })
@@ -4253,7 +4322,7 @@ async function projectSettledTarget(
       .where(eq(tasks.id, round.taskId))
       .limit(1);
     if (roundTask?.kind === "goal" || goaliePass || (!failed && task?.requirePlanApproval))
-      return [];
+      return { sources: [], budgetFailed };
     const payload = failed
       ? {
           type: "PlanRejected" as const,
@@ -4288,9 +4357,9 @@ async function projectSettledTarget(
       },
     });
     if (!lifecycle.applied) throw new McpToolError("validation round Plan target is stale");
-    return ["plans"];
+    return { sources: ["plans"], budgetFailed };
   }
-  if (goaliePass) return [];
+  if (goaliePass) return { sources: [], budgetFailed };
   const payload = failed
     ? {
         type: "ResultChangesRequested" as const,
@@ -4337,7 +4406,7 @@ async function projectSettledTarget(
       ownerSnapshot: snapshot,
     });
   }
-  return ["result_attempts"];
+  return { sources: ["result_attempts"], budgetFailed };
 }
 
 /** Remove only the assignment owned by this exact terminal pass. */
@@ -4584,6 +4653,7 @@ export async function settleRoundIfTerminal(
               uncheckedPassIds,
             );
         }
+        const gateBefore = await readPlanGate(tx, round.taskId);
         await projectRoundTerminal(tx, round, reason, cancelled || unavailable, undefined, {
           releaseForPublication: !budgetFailed,
         });
@@ -4598,12 +4668,16 @@ export async function settleRoundIfTerminal(
           })
           .where(and(eq(validationRounds.id, round.id), eq(validationRounds.status, "running")));
         if (!cancelled && !unavailable) {
-          for (const source of await projectSettledTarget(tx, { ...round, status: "settled" }))
-            sources.add(source);
+          const projected = await projectSettledTarget(tx, { ...round, status: "settled" });
+          budgetFailed = projected.budgetFailed;
+          for (const source of projected.sources) sources.add(source);
         }
 
+        if (!budgetFailed)
+          await raiseSettledPlanDecision(tx, round, { gateBefore, lastStatus: input.status });
         const materialized = await materializeValidationSettlement(tx, round, {
           targetSettled: !cancelled && !unavailable,
+          planMayHold: !budgetFailed,
           ...(cancelled ? { cancellationReason: reason } : {}),
         });
         settlementEvent = materialized.event;
@@ -4626,9 +4700,7 @@ export async function settleRoundIfTerminal(
   if (!publication) await ownPublication.publish();
   if ("$client" in db && settlementEvent) await publishInsertedTaskEvent(db, settlementEvent);
   if ("$client" in db && companionEvent) await publishInsertedTaskEvent(db, companionEvent);
-  if ("$client" in db && goalPlanReview) {
-    await dispatchGoalPlanReview(db, goalPlanReview);
-  }
+  if (goalPlanReview) await dispatchGoalPlanReview(db, goalPlanReview);
   if (notice) await dispatchSettlementNotice(db, notice);
   return result;
 }
@@ -4806,6 +4878,8 @@ export async function cancelRound(
         .where(and(eq(validationRounds.id, round.id), eq(validationRounds.status, "running")));
       const materialized = await materializeValidationSettlement(tx, round, {
         targetSettled: false,
+        // Every caller closes or replaces the target.
+        planMayHold: false,
         cancellationReason: input.reason,
       });
       settlementEvent = materialized.event;

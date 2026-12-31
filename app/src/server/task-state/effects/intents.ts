@@ -150,6 +150,7 @@ export const dbRepairPayloadSchema = z
       .object({
         validationIds: z.array(z.string().min(1)),
         reason: z.string().min(1),
+        unavailableCode: z.enum(["validator_stopped", "validator_session_lost"]).optional(),
         mode: z.enum(["retirement", "exit"]).optional(),
         witness: z
           .object({

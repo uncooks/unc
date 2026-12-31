@@ -4,6 +4,10 @@ import { requestBrowserAgentRespawn } from "@/server/engine/browser-agent-action
 import * as validationModule from "@/server/engine/validation";
 import { armValidatorRestartLoss } from "@/server/engine/manual-agent-replacement";
 import { retireAgent } from "@/server/engine/agent-retire";
+import { mcpStopAgent } from "@/server/engine/plan";
+import { buildMcpSession, createValidatorTopology, scaffoldTask } from "../helpers/fixtures";
+import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
+import { seedValidationRound } from "../helpers/validation-v2-schema";
 import { flushBackgroundWork } from "@/server/engine/background";
 import {
   deferredPostCommitWork,
@@ -2047,6 +2051,107 @@ describe("AgentExited handler — dead-validator validation reset", () => {
       const taskRow = (await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1))[0];
       expect(await readTaskStatus(db, taskRow?.id)).toBe("running");
     } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each([
+    {
+      name: "the coordinator's stop, though the exit repair settles first",
+      stopped: true,
+      code: "validator_stopped",
+      reason: "Validation could not complete because the coordinator stopped the validator.",
+    },
+    {
+      name: "the exit code of a reviewer that had reported no error",
+      stopped: false,
+      code: "validator_session_lost",
+      reason: "Validation could not complete because the validator agent exited with code 137.",
+    },
+  ])("records $name", async ({ stopped, code, reason }) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+      const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+      const topology = await createValidatorTopology(db, s, {
+        count: 1,
+        freezeExecution: true,
+        runtimeIds: [runtimeId],
+      });
+      const validator = topology.validators[0];
+      if (!validator) throw new Error("validator missing");
+      await db
+        .update(agents)
+        .set({
+          pid: 4321,
+          turnIncarnationId: TEST_EXECUTION_IDENTITY.spawnIncarnationId,
+          turnEpoch: TEST_EXECUTION_IDENTITY.turnEpoch,
+        })
+        .where(eq(agents.id, validator.agent.id));
+      const result = await seedSubmittedResultV2(db, s.taskId);
+      const round = await seedValidationRound(db, s, {
+        target: { targetKind: "result", resultId: result.resultId, attemptId: result.attemptId },
+        passes: [
+          {
+            kind: "result",
+            requestedRoleId: validator.roleId,
+            requestedRoleSlug: validator.roleName,
+            validatorAgentId: validator.agent.id,
+            requesterKind: "system",
+            purpose: "reverify",
+            isReverification: true,
+          },
+        ],
+      });
+      const pass = async () =>
+        (await db.select().from(validations).where(eq(validations.roundId, round.roundId)))[0];
+      const ctx = await fakeCtx(db, runtimeId, 301);
+      vi.mocked(connectionModule.authorityForRuntime).mockImplementation((id) =>
+        id === runtimeId ? ctx.sessionAuthority : null,
+      );
+      const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+      const exitAndRepair = async () => {
+        await handleRuntimeSignal(
+          identifiedRuntimeSignal({
+            type: "AgentExited",
+            agentId: String(validator.agent.id),
+            exitCode: 137,
+            signal: null,
+            exitReason: "error",
+          }),
+          ctx,
+        );
+        await runEffectSweep(db, { kinds: ["db_repair"] });
+      };
+
+      if (stopped) {
+        const settledBeforeAck: (string | undefined)[] = [];
+        vi.mocked(sendRuntimeCommand).mockImplementation(async (_runtimeId, command) => {
+          if (command.type === "StopAgent" && settledBeforeAck.length === 0) {
+            settledBeforeAck.push(undefined);
+            await exitAndRepair();
+            settledBeforeAck.push((await pass())?.status);
+          }
+          return {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: "test",
+            accepted: true,
+          } as const;
+        });
+        await mcpStopAgent(db, buildMcpSession(s, "coordinator"), validator.agent.wireName);
+        expect(settledBeforeAck).toEqual([undefined, "unavailable"]);
+      } else {
+        await exitAndRepair();
+      }
+
+      expect(await pass()).toMatchObject({
+        status: "unavailable",
+        unavailableCode: code,
+        unavailableReason: reason,
+      });
+    } finally {
+      await flushBackgroundWork();
       await destroyTestDatabase(pglite);
     }
   });

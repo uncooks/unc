@@ -44,6 +44,7 @@ import {
 } from "@/server/db/schema";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import {
+  createValidatorTopology,
   scaffoldTask,
   buildMcpSession,
   makeWorkerValidator,
@@ -62,7 +63,9 @@ import {
   openRound,
   promoteDeferredValidationPasses,
   settleRoundIfTerminal,
+  terminalizeValidationReservationsForRuntimesInTransaction,
 } from "@/server/engine/validation-rounds";
+import { captureValidationEntityPublication } from "@/server/engine/validation-entity-publication";
 import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
@@ -3720,6 +3723,198 @@ describe("Plan gate after validator loss", () => {
       await destroyTestDatabase(pglite);
     }
   });
+
+  /** A Plan in a running round of first reviews, with each pass's ending as a function. */
+  async function reviewedPlan(
+    db: TestDb,
+    input: { passes: number; requirePlanApproval: boolean; reverifyLast?: boolean },
+  ) {
+    const s = await setup(db, {
+      taskStatus: "planning",
+      requirePlanApproval: input.requirePlanApproval,
+      coordinatorState: "idle",
+      withWorker: false,
+    });
+    const topology = await createValidatorTopology(db, s, { count: input.passes });
+    const planId = ulid();
+    await installExactCurrentPlanSnapshot(db, {
+      planId,
+      taskId: s.taskId,
+      content: "Review with several validators",
+    });
+    const requester = { kind: "system" as const, validatorOwnerTaskId: s.taskId };
+    const round = await openRound(db, {
+      target: { kind: "plan", taskId: s.taskId, planId },
+      requester,
+      passes: topology.validators.map((validator, index) => ({
+        roleSlug: validator.roleName.toLowerCase().replace(/[^a-z0-9]+/g, "_"),
+        assignment: "Review the Plan",
+        requester,
+        ...(input.reverifyLast === true && index === input.passes - 1
+          ? { purpose: "reverify" as const }
+          : {}),
+      })),
+    });
+    await flushBackgroundWork();
+    const rows = await validationsOfKind(db, s.taskId, "plan");
+    const passAt = (index: number) =>
+      must(
+        rows.find((row) => row.id === round.validations[index]?.validationId),
+        "round pass",
+      );
+    const validatorOf = (index: number) => must(passAt(index).validatorAgentId, "validator");
+    const queue = (index: number) =>
+      db
+        .update(validations)
+        .set({ status: "queued" })
+        .where(eq(validations.id, passAt(index).id));
+    return {
+      s,
+      planId,
+      roundId: round.roundId,
+      lose: async (index: number) => {
+        await failRunningValidationsForAgent(
+          db,
+          validatorOf(index),
+          passAt(index).validatorExecutionGeneration,
+        );
+        await flushBackgroundWork();
+      },
+      complete: async (index: number) => {
+        const pass = passAt(index);
+        const validator = await passValidator(db, pass);
+        await completeValidationPass(db, {
+          validationId: pass.id,
+          todoId: must(pass.assignmentTodoId, "assignment"),
+          summary: "No findings.",
+          senderAgentId: validator.id,
+          senderWire: validator.wireName,
+          commandId: `complete:${pass.id}`,
+        });
+        await flushBackgroundWork();
+      },
+      /** The pass waits for its validator, which errors before it can start. */
+      loseQueued: async (index: number) => {
+        await queue(index);
+        await db
+          .update(agents)
+          .set({ state: "errored" })
+          .where(eq(agents.id, validatorOf(index)));
+        const promoted = await promoteDeferredValidationPasses(db, validatorOf(index));
+        expect(promoted.settled).toEqual([passAt(index).id]);
+        await flushBackgroundWork();
+      },
+      /** The pass waits for its validator, whose runtime a member deletes. */
+      deleteQueuedRuntime: async (index: number) => {
+        await queue(index);
+        const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+        await db
+          .update(agents)
+          .set({ runtimeId })
+          .where(eq(agents.id, validatorOf(index)));
+        const publication = captureValidationEntityPublication(db);
+        await db.transaction((tx) =>
+          terminalizeValidationReservationsForRuntimesInTransaction(tx, [runtimeId], publication),
+        );
+        await publication.publish();
+        await flushBackgroundWork();
+      },
+      pushes: () =>
+        db
+          .select({
+            body: userNotifications.body,
+            subjectRef: userNotifications.subjectRef,
+            state: userNotifications.state,
+          })
+          .from(userNotifications)
+          .where(
+            and(
+              eq(userNotifications.taskId, s.taskId),
+              eq(userNotifications.category, "planApproval"),
+            ),
+          ),
+    };
+  }
+
+  it.each(["completed", "lost", "reverify-lost", "lost while queued", "runtime deleted"] as const)(
+    "keeps the Plan in validation after one of two passes is lost, until the other is %s",
+    async (ending) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const f = await reviewedPlan(db, {
+          passes: 2,
+          requirePlanApproval: true,
+          reverifyLast: ending === "reverify-lost",
+        });
+        await f.lose(0);
+        await expect(resolveTaskState(db, f.s.taskId)).resolves.toMatchObject({
+          planGate: "validating",
+          activePlanValidationRoundId: f.roundId,
+        });
+        expect(await f.pushes()).toEqual([]);
+
+        if (ending === "completed") await f.complete(1);
+        else if (ending === "lost while queued") await f.loseQueued(1);
+        else if (ending === "runtime deleted") await f.deleteQueuedRuntime(1);
+        else await f.lose(1);
+        await expect(resolveTaskState(db, f.s.taskId)).resolves.toMatchObject({
+          planGate: "awaiting_user",
+          activePlanValidationRoundId: null,
+        });
+        const raised = await f.pushes();
+        expect(raised.map((push) => push.subjectRef)).toEqual([`plan:${f.planId}`]);
+        if (ending !== "completed")
+          expect(raised[0]?.body).toContain("the validator agent became unavailable");
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each([
+    { name: "its only pass is lost while queued", passes: 1, end: "loseQueued" },
+    { name: "the runtime of its only pass is deleted", passes: 1, end: "deleteQueuedRuntime" },
+    { name: "the last pass is lost while queued after a clean one", passes: 2, end: "loseQueued" },
+  ] as const)("asks the owner to decide the Plan when $name", async ({ passes, end }) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const f = await reviewedPlan(db, { passes, requirePlanApproval: true });
+      if (passes === 2) await f.complete(0);
+      expect(await f.pushes()).toEqual([]);
+      await f[end](passes - 1);
+      await expect(resolveTaskState(db, f.s.taskId)).resolves.toMatchObject({
+        planGate: "awaiting_user",
+        activePlanValidationRoundId: null,
+      });
+      expect(await f.pushes()).toEqual([
+        expect.objectContaining({ subjectRef: `plan:${f.planId}`, state: "pending" }),
+      ]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each(["a clean pass follows a lost one", "a lost pass follows a clean one"] as const)(
+    "requirePlanApproval=false: approves the Plan when %s",
+    async (order) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const f = await reviewedPlan(db, { passes: 2, requirePlanApproval: false });
+        if (order === "a clean pass follows a lost one") {
+          await f.lose(0);
+          await f.complete(1);
+        } else {
+          await f.complete(0);
+          await f.lose(1);
+        }
+        const [plan] = await db.select().from(plans).where(eq(plans.id, f.planId));
+        expect(plan?.approvalStatus).toBe("approved");
+        expect((await f.pushes()).filter((push) => push.state === "pending")).toEqual([]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("requirePlanApproval=false: still waits for an explicit user override", async () => {
     const { db, pglite } = await createTestDatabase();

@@ -6,10 +6,12 @@ import {
   type PreparedValidatorInstance,
 } from "@/server/engine/goal-validator-instances";
 import { createHash } from "node:crypto";
-import { and, count, eq, max, or } from "drizzle-orm";
+import { and, count, eq, inArray, max, ne, or } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
+import type { Tx } from "@/server/task-state/tx";
 import {
   agents,
+  events,
   plans,
   todos,
   validationRounds,
@@ -26,11 +28,6 @@ import {
 } from "@/server/engine/pending-input-drain-lanes";
 import { insertTaskEventRow, publishInsertedTaskEvent } from "@/server/engine/events";
 import { formatValidationQuestionLine } from "@/server/engine/messages";
-import {
-  collectNotificationPublicationKeys,
-  raiseNotification,
-} from "@/server/notifications/notifications";
-import { buildTaskPath } from "@/server/routing/task-url";
 import type { ValidationRequest } from "@/lib/task-state/validation-request";
 import {
   applyTaskOwnerMutations,
@@ -46,6 +43,7 @@ import {
 import {
   deleteTerminalAssignmentInput,
   lockValidationRoundForPass,
+  raisePlanNeedsDecision,
   settleRoundIfTerminal,
 } from "@/server/engine/validation-rounds";
 import { freezeDocumentAwareInput } from "@/server/engine/document-manifest";
@@ -531,6 +529,35 @@ interface UnavailableValue {
   taskTitle: string;
 }
 
+/**
+ * Whether a lost pass leaves its round to other passes. The Plan then stays in
+ * validation: the round's last pass decides the gate and who is told. A replay
+ * repeats the recorded decision, since the other passes may have ended by then.
+ */
+async function roundOutlivesLostPass(
+  db: AppDb | Tx,
+  input: { taskId: string; dedupeKey: string; roundId: string; validationId: string },
+): Promise<boolean> {
+  const [recorded] = await db
+    .select({ eventType: events.eventType })
+    .from(events)
+    .where(and(eq(events.taskId, input.taskId), eq(events.dedupeKey, input.dedupeKey)))
+    .limit(1);
+  if (recorded) return recorded.eventType === "PlanValidationErrored";
+  const [live] = await db
+    .select({ id: validations.id })
+    .from(validations)
+    .where(
+      and(
+        eq(validations.roundId, input.roundId),
+        ne(validations.id, input.validationId),
+        inArray(validations.status, ["queued", "running"]),
+      ),
+    )
+    .limit(1);
+  return live !== undefined;
+}
+
 export async function recordPlanValidationUnavailable(
   db: AppDb,
   input: UnavailableInput,
@@ -550,6 +577,7 @@ export async function recordPlanValidationUnavailable(
   const exactAgentIds =
     validationIdentity?.validatorAgentId == null ? [] : [validationIdentity.validatorAgentId];
   const roundId = validationIdentity?.roundId ?? null;
+  const dedupeKey = `plan-validation-${fact}:${input.commandId}`;
   const outcome = await runValidationLifecycleMutation<
     {
       plan: PlanRow;
@@ -561,9 +589,9 @@ export async function recordPlanValidationUnavailable(
   >(db, {
     taskId: input.taskId,
     commandId: input.commandId,
-    dedupeKey: `plan-validation-${fact}:${input.commandId}`,
+    dedupeKey,
     source: "system",
-    payload: (state) => {
+    payload: async (state, tx) => {
       const planId = input.planId ?? state.currentPlanId ?? "missing-plan";
       if (fact === "cancelled") {
         return {
@@ -573,7 +601,17 @@ export async function recordPlanValidationUnavailable(
           roundId: roundId ?? "missing-validation-round",
         };
       }
-      if (fact === "errored") {
+      if (
+        fact === "errored" ||
+        (roundId !== null &&
+          input.validationId !== null &&
+          (await roundOutlivesLostPass(tx, {
+            taskId: input.taskId,
+            dedupeKey,
+            roundId,
+            validationId: input.validationId,
+          })))
+      ) {
         return {
           type: "PlanValidationErrored" as const,
           cycle: state.cycle,
@@ -682,7 +720,7 @@ export async function recordPlanValidationUnavailable(
         locked: { plan, validation: validation ?? null, todo: todo ?? null, stop },
       };
     },
-    onApplied: async (tx, _event, context) => {
+    onApplied: async (tx, event, context) => {
       const now = new Date();
       const mutations: TaskOwnerMutation[] = [];
       if (context.locked.validation) {
@@ -743,22 +781,13 @@ export async function recordPlanValidationUnavailable(
             },
           })
         : null;
-      if (fact === "unavailable") {
-        // A real round owns readiness after its final pass settles.
-
-        collectNotificationPublicationKeys(
-          tx,
-          await raiseNotification(tx, {
-            userId: context.task.createdBy,
-            taskId: input.taskId,
-            category: "planApproval",
-            subjectRef: `plan:${context.locked.plan.id}`,
-            title: "Plan needs a decision",
-            body: `${context.task.title}: ${input.reason}`,
-            url: (await buildTaskPath(tx, input.taskId)) ?? "/",
-          }),
-        );
-      }
+      // While other passes run, the round's last one owns this notification.
+      if (event.eventType === "ValidationUnavailable")
+        await raisePlanNeedsDecision(tx, {
+          task: context.task,
+          planId: context.locked.plan.id,
+          reason: input.reason,
+        });
       return {
         value: {
           ordinaryEvent: ordinaryEvent ?? null,

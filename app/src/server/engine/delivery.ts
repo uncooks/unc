@@ -372,6 +372,9 @@ class StalePendingInputSourceError extends Error {
 
 class StaleMergeConflictNoticeError extends StalePendingInputSourceError {}
 
+/** A queued child notice whose source no longer holds; a later transition can restore it. */
+class StaleChildInputError extends StalePendingInputSourceError {}
+
 /** A queued reminder whose task phase no longer admits its kind. */
 class PhaseDeniedReminderError extends StalePendingInputSourceError {
   constructor() {
@@ -2801,7 +2804,7 @@ async function preparePendingInputForSend(
   }
   if (await isMergeConflictNoticeStale(db, row)) throw new StaleMergeConflictNoticeError();
   if (!(await childInputIsCurrent(db, row))) {
-    throw new StalePendingInputSourceError();
+    throw new StaleChildInputError();
   }
   // A reminder that the phase no longer admits is dropped, never retried: a
   // retryable refusal would keep it at the head of the FIFO and starve every
@@ -4190,7 +4193,10 @@ async function sendPendingInputPrefix(
                 ? (writer) => reminderPhaseDenied(writer, row)
                 : error instanceof StaleMergeConflictNoticeError
                   ? (writer) => isMergeConflictNoticeStale(writer, row)
-                  : undefined,
+                  : error instanceof StaleChildInputError
+                    ? async (writer) =>
+                        !(await childInputIsCurrent(writer, row, { lockChild: true }))
+                    : undefined,
             )
           ) {
             removed++;

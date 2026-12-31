@@ -27,6 +27,7 @@ import { runQuiescenceForTask } from "../helpers/quiescence-job";
 import { openRound, settleRoundIfTerminal } from "@/server/engine/validation-rounds";
 import {
   completeValidationPass,
+  failRunningValidationsForAgent,
   planPassesForTarget,
   requestValidation,
 } from "@/server/engine/validation";
@@ -51,7 +52,13 @@ import { decideFinding, reportFinding } from "@/server/engine/findings";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { flushGoalieOwnerNotificationIntents } from "@/server/engine/goal-bridge";
-import { goalPlanReviewRepairKey, reportGoalPlanReview } from "@/server/engine/goal-plan-review";
+import {
+  armGoalChildPlanHold,
+  goalPlanReviewRepairKey,
+  reportGoalPlanReview,
+} from "@/server/engine/goal-plan-review";
+import { validationEffortBudget } from "@/lib/validation-effort";
+import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { RECYCLE_STOP_REFUSED_REASON, RETIRED_STOP_REASON } from "@/server/db/lifecycle";
@@ -679,8 +686,8 @@ describe("goal-child-plan-review", () => {
     }
     const validatorAgentId = pass.validatorAgentId;
     const todoId = pass.assignmentTodoId;
-    const complete = () =>
-      completeValidationPass(db, {
+    const complete = async () => {
+      await completeValidationPass(db, {
         validationId: pass.id,
         todoId,
         summary: "Automatic child pass complete",
@@ -688,11 +695,17 @@ describe("goal-child-plan-review", () => {
         senderWire: "validator",
         commandId: "automatic-plan-complete",
       });
+      await flushBackgroundWork();
+    };
     return { goal, child, planId: submitted.planId, pass, validatorAgentId, complete };
   }
 
   /** A direct goal child with no validator: its submission opens no round. */
-  async function setupChildWithoutRound(db: TestDb) {
+  async function setupChildWithoutRound(
+    db: TestDb,
+    options: { requirePlanApproval?: boolean; userManaged?: boolean } = {},
+  ) {
+    const requirePlanApproval = options.requirePlanApproval ?? true;
     const goal = await scaffoldTask(db, {
       freezeGitExecution: true,
       withWorker: false,
@@ -711,7 +724,7 @@ describe("goal-child-plan-review", () => {
       taskNumber: 2,
       taskSlug: "core-child",
       taskStatus: "planning",
-      requirePlanApproval: true,
+      requirePlanApproval,
       coordinatorState: "idle",
     });
     await updateTaskPolicy(db, child.taskId, {
@@ -719,6 +732,7 @@ describe("goal-child-plan-review", () => {
       goalTaskId: goal.taskId,
       relatedTaskId: goal.taskId,
       validationEffort: "off",
+      ...(options.userManaged === undefined ? {} : { userManaged: options.userManaged }),
     });
     child.projectId = goal.projectId;
     await db
@@ -727,7 +741,7 @@ describe("goal-child-plan-review", () => {
       .where(eq(agents.taskId, child.taskId));
     const session = buildMcpSession(child, "coordinator", {
       taskKind: "regular",
-      requirePlanApproval: true,
+      requirePlanApproval,
       validationEffort: "off",
     });
     const submit = (content: string, commandId: string) =>
@@ -1019,6 +1033,8 @@ describe("goal-child-plan-review", () => {
 
         await expect(
           reportGoalPlanReview(db, {
+            effectId: ulid(),
+            hold: { kind: "round", roundId: f.pass.roundId ?? "missing-round" },
             childTaskId: f.child.taskId,
             goalTaskId: f.goal.taskId,
             planId: ulid(),
@@ -1075,8 +1091,11 @@ describe("goal-child-plan-review", () => {
         await retireGoalie(db, f.goal.coordinator.id);
         await f.complete();
 
+        const [owed] = await planReviewEffects(db, f.child.taskId, f.planId);
         await expect(
           reportGoalPlanReview(db, {
+            effectId: owed?.id ?? "missing-effect",
+            hold: { kind: "round", roundId: f.pass.roundId ?? "missing-round" },
             childTaskId: f.child.taskId,
             goalTaskId: f.goal.taskId,
             planId: f.planId,
@@ -1237,6 +1256,8 @@ describe("goal-child-plan-review", () => {
 
         await expect(
           reportGoalPlanReview(db, {
+            effectId: ulid(),
+            hold: { kind: "submission", planId: first.planId },
             childTaskId: f.child.taskId,
             goalTaskId: f.goal.taskId,
             planId: first.planId,
@@ -1249,5 +1270,390 @@ describe("goal-child-plan-review", () => {
         await destroyTestDatabase(pglite);
       }
     });
+  });
+
+  describe("goal child Plan round that gives no verdict", () => {
+    interface PassSpec {
+      requester?: "goalie";
+      purpose?: "reverify";
+    }
+
+    /** A current Plan whose submission notice is already read, ready for exact rounds. */
+    async function setupHeldPlan(
+      db: TestDb,
+      options: { requirePlanApproval?: boolean; userManaged?: boolean } = {},
+    ) {
+      const f = await setupChildWithoutRound(db, options);
+      const planId = ulid();
+      await installExactCurrentPlanSnapshot(db, {
+        planId,
+        taskId: f.child.taskId,
+        content: "Implement the core dependency",
+      });
+      let rounds = 0;
+      const open = async (specs: PassSpec[]) => {
+        rounds += 1;
+        const passes = [];
+        for (const [index, spec] of specs.entries()) {
+          const owner = spec.requester === "goalie" ? f.goal : f.child;
+          const [validator] = (
+            await createValidatorTopology(db, owner, {
+              freezeExecution: true,
+              count: 1,
+              roleNamePrefix: `Reviewer ${String(rounds)} ${String(index)}`,
+              wireNamePrefix: `reviewer_${String(rounds)}_${String(index)}`,
+            })
+          ).validators;
+          if (!validator) throw new Error("reviewer fixture missing");
+          passes.push({
+            roleSlug: validator.roleName.toLowerCase().replace(/[^a-z0-9]+/g, "_"),
+            assignment: "Review the Plan",
+            ...(spec.purpose === undefined ? {} : { purpose: spec.purpose }),
+            requester:
+              spec.requester === "goalie"
+                ? {
+                    kind: "goalie" as const,
+                    validatorOwnerTaskId: f.goal.taskId,
+                    requesterTaskId: f.goal.taskId,
+                    requestedByAgentId: f.goal.coordinator.id,
+                  }
+                : { kind: "system" as const, validatorOwnerTaskId: f.child.taskId },
+          });
+        }
+        const requester = passes[0]?.requester;
+        if (!requester) throw new Error("round needs a pass");
+        const round = await openRound(db, {
+          target: { kind: "plan", taskId: f.child.taskId, planId },
+          requester,
+          passes,
+        });
+        return { roundId: round.roundId, passIds: round.validations.map((v) => v.validationId) };
+      };
+      const lose = async (validationId: string | undefined) => {
+        const [pass] = await db
+          .select()
+          .from(validations)
+          .where(eq(validations.id, validationId ?? "missing"));
+        if (!pass?.validatorAgentId) throw new Error("running pass missing");
+        await failRunningValidationsForAgent(
+          db,
+          pass.validatorAgentId,
+          pass.validatorExecutionGeneration,
+        );
+        await flushBackgroundWork();
+      };
+      const notices = async () =>
+        (await inputsFor(db, f.goal.coordinator.id)).filter(
+          (row) => row.notificationId === `goal-plan-review:${planId}`,
+        );
+      const consume = () =>
+        db
+          .delete(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.targetAgentId, f.goal.coordinator.id));
+      return { ...f, planId, open, lose, notices, consume };
+    }
+
+    it.each([
+      { name: "is cancelled", passes: [{}], requirePlanApproval: true, status: "cancelled" },
+      {
+        name: "is cancelled without required approval",
+        passes: [{}],
+        requirePlanApproval: false,
+        status: "cancelled",
+      },
+      {
+        name: "loses its original reviewer",
+        passes: [{ purpose: "reverify" as const }, {}],
+        requirePlanApproval: true,
+        status: "settled",
+      },
+    ])("tells the goalie when the round $name", async (scenario) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const f = await setupHeldPlan(db, { requirePlanApproval: scenario.requirePlanApproval });
+        const round = await f.open(scenario.passes);
+        await f.lose(round.passIds[0]);
+        for (const validationId of round.passIds.slice(1))
+          await settleRoundIfTerminal(db, {
+            validationId,
+            status: "completed",
+            summary: "No findings",
+          });
+        await flushBackgroundWork();
+
+        expect(
+          (
+            await db.select().from(validationRounds).where(eq(validationRounds.id, round.roundId))
+          )[0]?.status,
+        ).toBe(scenario.status);
+        expect((await resolveTaskState(db, f.child.taskId))?.planGate).toBe("awaiting_user");
+        expect(await planReviewEffects(db, f.child.taskId, f.planId)).toEqual([
+          expect.objectContaining({
+            target: f.goal.taskId,
+            state: "succeeded",
+            originKey: `goal_plan_review:${round.roundId}`,
+            result: { goalPlanReviewDelivery: { refId: `goal-plan-review:${f.planId}` } },
+          }),
+        ]);
+        expect(await f.notices()).toHaveLength(1);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
+
+    it.each([
+      {
+        name: "a round the goalie requested",
+        passes: [{ requester: "goalie" as const }],
+        userManaged: false,
+      },
+      { name: "a user-managed child", passes: [{}], userManaged: true },
+    ])("arms no Plan notice for $name", async (scenario) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const f = await setupHeldPlan(db, { userManaged: scenario.userManaged });
+        const round = await f.open(scenario.passes);
+        await f.lose(round.passIds[0]);
+
+        expect((await resolveTaskState(db, f.child.taskId))?.planGate).toBe("awaiting_user");
+        expect(await planReviewEffects(db, f.child.taskId, f.planId)).toEqual([]);
+        expect(await f.notices()).toEqual([]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
+
+    it("arms no Plan notice when a new submission cancels the round", async () => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const f = await setupHeldPlan(db);
+        const round = await f.open([{}]);
+        const next = await f.submit("Implement it differently", "replacement-plan");
+        await flushBackgroundWork();
+
+        expect(
+          (
+            await db.select().from(validationRounds).where(eq(validationRounds.id, round.roundId))
+          )[0]?.status,
+        ).toBe("cancelled");
+        expect(await planReviewEffects(db, f.child.taskId, f.planId)).toEqual([]);
+        expect(await f.notices()).toEqual([]);
+        expect(
+          (await inputsFor(db, f.goal.coordinator.id)).map((row) => row.notificationId),
+        ).toEqual([`goal-plan-review:${next.planId}`]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
+
+    it.each(["settled", "reviewers_unavailable"] as const)(
+      "arms no Plan notice when a %s round spends the full budget on an open finding",
+      async (ending) => {
+        const { db, pglite } = await createTestDatabase();
+        try {
+          const f = await setupHeldPlan(db);
+          await updateTaskPolicy(db, f.child.taskId, { validationEffort: "full" });
+          const earlierPlanId = ulid();
+          await db.insert(plans).values({
+            id: earlierPlanId,
+            taskId: f.child.taskId,
+            content: "Earlier revision",
+            approvalStatus: "rejected",
+            revision: 90,
+            cycle: 1,
+            isCurrent: false,
+          });
+          const earlier = await seedValidationRound(db, f.child, {
+            target: { targetKind: "plan", planId: earlierPlanId },
+            status: "settled",
+            passes: Array.from({ length: validationEffortBudget("full") }, () => ({
+              kind: "plan" as const,
+              status: "completed" as const,
+              requestedRoleId: f.child.coordinatorRoleId,
+              requestedRoleSlug: "reviewer",
+              requesterKind: "system" as const,
+              purpose: "fresh" as const,
+              isReverification: false,
+            })),
+          });
+          const source = earlier.passes[0];
+          if (!source) throw new Error("earlier review missing");
+          const findingId = ulid();
+          await db.insert(validationFindings).values({
+            id: findingId,
+            projectId: f.child.projectId,
+            validationId: source.id,
+            position: 0,
+            severity: "MAJOR",
+            title: "The Plan drops retained rows",
+            status: "open",
+            decision: "fix",
+            decisionStatus: "none",
+            lineageRootFindingId: findingId,
+            updatedAt: new Date(),
+            commandId: "earlier-major",
+          });
+
+          const round = await f.open(ending === "settled" ? [{}] : [{ purpose: "reverify" }, {}]);
+          if (ending === "reviewers_unavailable") await f.lose(round.passIds[0]);
+          await settleRoundIfTerminal(db, {
+            validationId: round.passIds.at(-1) ?? "missing",
+            status: "completed",
+            summary: "No findings",
+          });
+          await flushBackgroundWork();
+
+          const armed = await db
+            .select({ originKey: taskEffects.originKey })
+            .from(taskEffects)
+            .where(eq(taskEffects.taskId, f.child.taskId));
+          expect(armed).toContainEqual({ originKey: `validation_budget_failure:${round.roundId}` });
+          expect(await planReviewEffects(db, f.child.taskId, f.planId)).toEqual([]);
+          expect(await f.notices()).toEqual([]);
+        } finally {
+          await destroyTestDatabase(pglite);
+        }
+      },
+    );
+
+    it("notifies again for each hold and keeps a queued notice single", async () => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const f = await setupHeldPlan(db);
+        const first = await f.open([{}]);
+        await f.lose(first.passIds[0]);
+        expect(await f.notices()).toHaveLength(1);
+
+        // Still queued when the next hold begins: it covers that one too.
+        const second = await f.open([{}]);
+        await f.lose(second.passIds[0]);
+        expect(await f.notices()).toHaveLength(1);
+
+        // Read, or dropped while the Plan was validating: the next hold tells the goalie again.
+        const third = await f.open([{}]);
+        await f.consume();
+        await f.lose(third.passIds[0]);
+        expect(await f.notices()).toHaveLength(1);
+        expect(
+          (await planReviewEffects(db, f.child.taskId, f.planId)).map((effect) => effect.state),
+        ).toEqual(["succeeded", "succeeded", "succeeded"]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
+
+    it.each(["round", "submission"] as const)(
+      "sends nothing for a delayed %s repair once a later round has ended",
+      async (kind) => {
+        const { db, pglite } = await createTestDatabase();
+        try {
+          const f = await setupHeldPlan(db);
+          const first = kind === "round" ? await f.open([{}]) : null;
+          if (first) await f.lose(first.passIds[0]);
+          await db
+            .update(taskEffects)
+            .set({ result: null })
+            .where(eq(taskEffects.taskId, f.child.taskId));
+          const [armed] = await planReviewEffects(db, f.child.taskId, f.planId);
+          const effectId = armed?.id ?? (await insertSubmissionRepair(db, f));
+          await f.consume();
+          const later = await f.open([{ requester: "goalie" }]);
+          await f.lose(later.passIds[0]);
+          await f.consume();
+
+          await expect(
+            reportGoalPlanReview(db, {
+              effectId,
+              hold: first
+                ? { kind: "round", roundId: first.roundId }
+                : { kind: "submission", planId: f.planId },
+              childTaskId: f.child.taskId,
+              goalTaskId: f.goal.taskId,
+              planId: f.planId,
+            }),
+          ).resolves.toEqual({
+            outcome: "stale",
+            reason: "a later round on this Plan revision has ended",
+          });
+          expect(await f.notices()).toEqual([]);
+        } finally {
+          await destroyTestDatabase(pglite);
+        }
+      },
+    );
+
+    async function insertSubmissionRepair(
+      db: TestDb,
+      f: { goal: ScaffoldResult; child: ScaffoldResult; planId: string },
+    ): Promise<string> {
+      const armed = await db.transaction((tx) =>
+        armGoalChildPlanHold(tx, {
+          childTaskId: f.child.taskId,
+          planId: f.planId,
+          cycle: 1,
+          hold: { kind: "submission", planId: f.planId },
+        }),
+      );
+      expect(armed).toEqual({ childTaskId: f.child.taskId, planId: f.planId });
+      const [effect] = await planReviewEffects(db, f.child.taskId, f.planId);
+      if (!effect) throw new Error("submission repair missing");
+      return effect.id;
+    }
+
+    it("sends nothing when a repair runs again after its notice was read", async () => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const f = await setupHeldPlan(db);
+        const round = await f.open([{}]);
+        await f.lose(round.passIds[0]);
+        const [effect] = await planReviewEffects(db, f.child.taskId, f.planId);
+        if (!effect) throw new Error("Plan notice repair missing");
+        await f.consume();
+
+        await expect(
+          reportGoalPlanReview(db, {
+            effectId: effect.id,
+            hold: { kind: "round", roundId: round.roundId },
+            childTaskId: f.child.taskId,
+            goalTaskId: f.goal.taskId,
+            planId: f.planId,
+          }),
+        ).resolves.toEqual({ outcome: "delivered" });
+        expect(await f.notices()).toEqual([]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
+
+    it.each(["child", "goalie"] as const)(
+      "keeps validating when the %s's pass is lost beside the other one, then tells the goalie once",
+      async (lost) => {
+        const { db, pglite } = await createTestDatabase();
+        try {
+          const f = await setupHeldPlan(db);
+          const round = await f.open([{ requester: "goalie" }, {}]);
+          const [goaliePass, childPass] = round.passIds;
+          await f.lose(lost === "child" ? childPass : goaliePass);
+          expect((await resolveTaskState(db, f.child.taskId))?.planGate).toBe("validating");
+          expect(await inputsFor(db, f.goal.coordinator.id)).toEqual([]);
+
+          await settleRoundIfTerminal(db, {
+            validationId: (lost === "child" ? goaliePass : childPass) ?? "missing",
+            status: "completed",
+            summary: "The other review is complete",
+          });
+          await flushBackgroundWork();
+          expect((await resolveTaskState(db, f.child.taskId))?.planGate).toBe("awaiting_goalie");
+          const inputs = await inputsFor(db, f.goal.coordinator.id);
+          expect(inputs.map((row) => row.notificationId)).toEqual([
+            `validation-round:${round.roundId}:settlement`,
+          ]);
+          expect(inputs[0]?.payload).toContain("The other review is complete");
+          expect(inputs[0]?.payload).toContain("the validator agent became unavailable");
+        } finally {
+          await destroyTestDatabase(pglite);
+        }
+      },
+    );
   });
 });

@@ -50,7 +50,7 @@ import {
   formatForkSourceAssignmentError,
   formatForkTargetErrors,
 } from "@/server/engine/messages";
-import { goalPlanReviewIntent, dispatchGoalPlanReview } from "@/server/engine/goal-plan-review";
+import { armGoalChildPlanHold, dispatchGoalPlanReview } from "@/server/engine/goal-plan-review";
 import { authorityForRuntime } from "@/server/runtime/connection";
 import { withDeferredSpawnDispatch as spawnRepairWithDeferredSpawnDispatch } from "./spawn-repair";
 import { requestPendingInputDrain as deliveryRequestPendingInputDrain } from "./delivery";
@@ -177,11 +177,6 @@ import { clearTaskAwaitingApproval } from "@/server/engine/plan-approval-cache";
 import { SessionSupersededError, type SessionAuthority } from "@/server/runtime/session-authority";
 import { collectPostcommitPublication } from "@/server/scheduler/dispatch-collection";
 import type { ResolvedMcpSession } from "@/server/mcp/session";
-import {
-  armOriginKeyEffects,
-  preallocateEffectIntents,
-  stableTaskEffectOriginKey,
-} from "@/server/task-state/effects/arm";
 import {
   resolveNewAgentExecutionTarget,
   resolvePreparedNewAgentExecutionTarget,
@@ -615,22 +610,13 @@ export async function mcpSubmitPlan(
             // No round will settle this Plan, so nothing else arms the goalie's
             // notice. Arm it with the submission: a lost delivery retries from the
             // effect row instead of stalling the goal.
-            if (task.requirePlanApproval && isGoalPlanReviewOwner(task)) {
-              await armOriginKeyEffects(
-                tx,
-                {
-                  taskId: session.taskId,
-                  originKey: stableTaskEffectOriginKey("goal_plan_submit", id),
-                  originCycle: submission.value.cycle,
-                },
-                preallocateEffectIntents([
-                  goalPlanReviewIntent({
-                    goalTaskId: task.parentTaskId,
-                    childTaskId: task.id,
-                    planId: id,
-                  }),
-                ]),
-              );
+            if (task.requirePlanApproval) {
+              await armGoalChildPlanHold(tx, {
+                childTaskId: task.id,
+                planId: id,
+                cycle: submission.value.cycle,
+                hold: { kind: "submission", planId: id },
+              });
             }
             return { submission, roundOpened: false };
           }

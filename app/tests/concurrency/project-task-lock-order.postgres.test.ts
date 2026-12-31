@@ -185,7 +185,7 @@ import {
   dismissQuestionAsUser,
   runBrowserQuestionAction,
 } from "@/server/engine/todos";
-import { reportGoalPlanReview } from "@/server/engine/goal-plan-review";
+import { armGoalChildPlanHold, reportGoalPlanReview } from "@/server/engine/goal-plan-review";
 import {
   mirrorChildQuestionToGoalie,
   notifyGoalieOfChild,
@@ -1778,8 +1778,24 @@ describePostgres("goal child lock order", () => {
       });
       capturedRef = `goal-plan-review:${planId}`;
       notificationId = capturedRef;
+      const hold = { kind: "submission" as const, planId };
+      await seeder.db.transaction((tx) =>
+        armGoalChildPlanHold(tx, { childTaskId: child.id, planId, cycle: 1, hold }),
+      );
+      const [armed] = await seeder.db
+        .select({ id: taskEffects.id })
+        .from(taskEffects)
+        .where(
+          and(
+            eq(taskEffects.taskId, child.id),
+            eq(taskEffects.originKey, `goal_plan_submit:${planId}`),
+          ),
+        );
+      if (!armed) throw new Error("Plan notice repair missing");
       emit = () =>
         reportGoalPlanReview(seeder.db, {
+          effectId: armed.id,
+          hold,
           goalTaskId: goal.goalTaskId,
           childTaskId: child.id,
           planId,

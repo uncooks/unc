@@ -504,15 +504,16 @@ async function reviewIntegrationHint(
   };
 }
 
-/** Notify a goal owner that a core child's exact Plan revision is ready for review. */
+/**
+ * Notify a goal or Collab owner that a child's exact Plan revision waits for it.
+ * `reserve` decides the input in the delivery transaction, after its locks.
+ */
 export async function notifyGoalieOfPlanRevision(
   db: AppDb,
-  input: { childTaskId: string; planId: string },
+  input: { childTaskId: string; planId: string; reserve?: (tx: Tx) => Promise<boolean> },
 ): Promise<boolean> {
   const [child] = await db.select().from(tasks).where(eq(tasks.id, input.childTaskId)).limit(1);
-  if (!child?.requirePlanApproval || child.parentTaskId === null) {
-    return false;
-  }
+  if (!child || child.parentTaskId === null) return false;
   const pair = await resolveDirectGoalBridgePair(db, child.parentTaskId, child.id);
   if (!pair) return false;
   if (
@@ -542,6 +543,7 @@ export async function notifyGoalieOfPlanRevision(
     sourceChildTaskId: child.id,
     refId: `goal-plan-review:${input.planId}`,
     notificationId: `goal-plan-review:${input.planId}`,
+    ...(input.reserve === undefined ? {} : { reservePendingInputProduction: input.reserve }),
     companionTranscriptEvent: childTransitionCompanion(
       child.id,
       `goal-plan-review:${input.planId}`,

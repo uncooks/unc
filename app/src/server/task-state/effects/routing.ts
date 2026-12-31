@@ -71,6 +71,7 @@ import {
 } from "@/server/engine/question-mirror-settlement";
 import {
   isGoalPlanReviewRepairKey,
+  parseGoalPlanHoldOriginKey,
   parseGoalPlanReviewRepairKey,
   reportGoalPlanReview,
 } from "@/server/engine/goal-plan-review";
@@ -790,11 +791,14 @@ async function handleDbRepair(
 
   if (isGoalPlanReviewRepairKey(repairKey)) {
     const identity = parseGoalPlanReviewRepairKey(repairKey);
-    if (identity === null || identity.childTaskId !== effect.taskId) {
+    const hold = parseGoalPlanHoldOriginKey(effect.originKey);
+    if (identity === null || identity.childTaskId !== effect.taskId || hold === null) {
       return { outcome: "compensated", error: "goal plan review identity is inconsistent" };
     }
     try {
       const reported = await reportGoalPlanReview(context.db, {
+        effectId: effect.id,
+        hold,
         childTaskId: identity.childTaskId,
         goalTaskId: effect.target,
         planId: identity.planId,
