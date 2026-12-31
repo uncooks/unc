@@ -65,6 +65,8 @@ test.describe("Forge signed running-app journeys", () => {
       provider,
       auth,
       unique,
+      // PR ownership is scoped by provider repository and branch, not by the test account.
+      repositoryId: Number.parseInt(unique, 16) + 10,
       activateAutomation,
     });
     lastForge = forge;
@@ -164,7 +166,7 @@ test.describe("Forge signed running-app journeys", () => {
     });
   }
 
-  test("shared App: configured owner survives an unconfigured designation and Events links use its project", async ({
+  test("shared App: unconfigured destination cannot become the default and Events link to the configured owner", async ({
     page,
   }, info) => {
     const origin = info.project.use.baseURL ?? "";
@@ -189,10 +191,14 @@ test.describe("Forge signed running-app journeys", () => {
         defaultBranch: "main",
         forgeRepoId: forge.automationInput.repositoryId,
       });
-      await client.loop.setConnectionDefaultProject.mutate({
+      const { status } = await forge.readAutomation();
+      if (!status.authorityVersion) throw new Error("Missing routing default authority");
+      await client.projectRemotes.setForgeRoutingDefault.mutate({
+        accountId: f.user.accountId,
         projectId,
-        provider: "github",
-        connectionKey: forge.automationInput.connectionKey,
+        remoteId: forge.seed.remoteId,
+        expectedEpoch: status.epoch,
+        expectedAuthorityVersion: status.authorityVersion,
       });
       await forge.deliver("issue_comment", forge.comment("@unc implement the original request"));
       await expect
@@ -240,10 +246,25 @@ test.describe("Forge signed running-app journeys", () => {
           );
         })
         .toBe(true);
-      await client.loop.setConnectionDefaultProject.mutate({
+      const { status: otherStatus } = await client.projectRemotes.forgeAutomation.query({
+        accountId: f.user.accountId,
         projectId: other.id,
-        provider: "github",
-        connectionKey: forge.automationInput.connectionKey,
+        remoteId: otherRemote.id,
+      });
+      expect(otherStatus.state).toBe("unconfigured");
+      if (!otherStatus.authorityVersion) throw new Error("Missing shared repository authority");
+      await expect(
+        client.projectRemotes.setForgeRoutingDefault.mutate({
+          accountId: f.user.accountId,
+          projectId: other.id,
+          remoteId: otherRemote.id,
+          expectedEpoch: otherStatus.epoch,
+          expectedAuthorityVersion: otherStatus.authorityVersion,
+        }),
+      ).rejects.toThrow(/changed/i);
+      expect((await forge.readAutomation()).status.routingDefault).toEqual({
+        savedProjectId: projectId,
+        eligible: true,
       });
       const edited = {
         ...reply,
@@ -302,18 +323,24 @@ test.describe("Forge signed running-app journeys", () => {
         ).status.state,
       ).toBe("unconfigured");
       expect(await client.loop.list.query({ projectId: other.id })).toHaveLength(0);
-      const feed = await client.loop.listProjectForgeEvents.query({ projectId: other.id });
+      const otherFeed = await client.loop.listProjectForgeEvents.query({ projectId: other.id });
+      expect(
+        otherFeed.events.filter(
+          (event) => event.taskId === owner.id && event.decision === "created",
+        ),
+      ).toHaveLength(0);
+      const feed = await client.loop.listProjectForgeEvents.query({ projectId });
       const created = feed.events.find(
         (event) => event.taskId === owner.id && event.decision === "created",
       );
-      if (!created) throw new Error("Missing cross-project event");
+      if (!created) throw new Error("Missing routed event");
       expect(created.destinationProjectId).toBe(projectId);
       const task = await client.task.entity.query({ projectId, id: owner.id });
       const project = await client.project.get.query({ id: projectId });
       if (!task) throw new Error("Missing owner task");
       await loginViaApi(page, { email: f.user.email, password: f.user.password });
-      await gotoResolved(page, `${origin}/api/go/project/${other.id}`);
-      await openProjectSettings(page, other.id, "loops");
+      await gotoResolved(page, `${origin}/api/go/project/${projectId}`);
+      await openProjectSettings(page, projectId, "loops");
       await page.getByRole("button", { name: "Forge events", exact: true }).click();
       const row = page.getByTestId(`loop-event-${created.id}`);
       const target = new RegExp(`/${project.slug}/${String(task.number)}$`);
@@ -350,11 +377,15 @@ test.describe("Forge signed running-app journeys", () => {
     summary: string,
   ) {
     const { client, projectId, forge } = fixture;
-    const coordinator = (await client.e2e.agentRows.query({ projectId, taskId })).agents.find(
-      (agent) => agent.wireName === "coordinator",
-    );
+    const readCoordinator = async () =>
+      (await client.e2e.agentRows.query({ projectId, taskId })).agents.find(
+        (agent) => agent.wireName === "coordinator",
+      );
+    await expect
+      .poll(async () => (await readCoordinator())?.runtimeId)
+      .toBe(forge.runtime.runtimeId);
+    const coordinator = await readCoordinator();
     if (!coordinator) throw new Error("Routed coordinator missing");
-    expect(coordinator.runtimeId).toBe(forge.runtime.runtimeId);
     const agentId = coordinator.id;
     const spawn = await forge.runtime.waitForCommand(
       (command): command is Extract<RuntimeCommandBody, { type: "SpawnAgent" }> =>
@@ -407,17 +438,12 @@ test.describe("Forge signed running-app journeys", () => {
     return attemptId;
   }
 
-  /** Applying a PR state fact settles its receipt and deletes its inbox row. */
   async function prStateFactApplied(
     fixture: Awaited<ReturnType<typeof setup>>,
     provider: "github" | "gitlab",
   ): Promise<boolean> {
-    const receipts = await fixture.client.e2e.inspectForgeStateReceipts.query({
-      projectId: fixture.projectId,
-      event: provider === "github" ? "pull_request" : "Merge Request Hook",
-    });
-    return receipts.some(
-      (receipt) => receipt.decision === "action" && receipt.reason === "state_fact_recorded",
+    return (await fixture.forge.inspect()).inbox.some(
+      (row) => row.eventType === `${provider}.pr.state` && row.completion === "handed_off",
     );
   }
 
@@ -518,6 +544,21 @@ test.describe("Forge signed running-app journeys", () => {
     return witness;
   }
 
+  async function waitForPublishedMergeability(
+    forge: Awaited<ReturnType<typeof setup>>["forge"],
+    taskId: string,
+    state: "false" | "true",
+  ) {
+    await expect
+      .poll(async () => {
+        await forge.route();
+        return (await forge.inspect()).artifacts.find(
+          (row) => row.taskId === taskId && row.type === "pr",
+        )?.refData.merge_conflict;
+      })
+      .toBe(state);
+  }
+
   function messages(state: ForgeState) {
     return [
       ...state.inputs,
@@ -525,7 +566,31 @@ test.describe("Forge signed running-app journeys", () => {
     ];
   }
 
-  const acknowledgedCi = new Set<string>();
+  async function finishFakeInput(
+    forge: Awaited<ReturnType<typeof setup>>["forge"],
+    command: Extract<RuntimeCommandBody, { type: "SendInput" }>,
+  ) {
+    if (!command.deliveryAttemptId) throw new Error("Input delivery identity missing");
+    const identity = {
+      agentId: command.agentId,
+      executionGeneration: command.expectedExecutionGeneration,
+      spawnIncarnationId: command.expectedSpawnIncarnationId,
+    };
+    await forge.runtime.emitInputSentFor(command);
+    await forge.runtime.sendSignal({
+      type: "AgentStateChanged",
+      ...identity,
+      state: { newState: "working" },
+      startedDeliveryId: command.deliveryAttemptId,
+    });
+    await forge.runtime.sendSignal({
+      type: "AgentStateChanged",
+      ...identity,
+      state: { newState: "idle" },
+    });
+  }
+
+  const finishedInputs = new Set<string>();
   async function deliveredCi(forge: Awaited<ReturnType<typeof setup>>["forge"], taskId: string) {
     const state = await forge.inspect();
     const agentIds = new Set(
@@ -534,20 +599,18 @@ test.describe("Forge signed running-app journeys", () => {
     const sent = forge.runtime
       .commands()
       .flatMap((message) =>
-        message.command.type === "SendInput" &&
-        agentIds.has(message.command.agentId) &&
-        message.command.text.includes(`CI failed on ${FORGE_SHA}`)
+        message.command.type === "SendInput" && agentIds.has(message.command.agentId)
           ? [message.command]
           : [],
       );
     for (const command of sent) {
       const key = JSON.stringify([command.agentId, command.deliveryAttemptId]);
-      if (!acknowledgedCi.has(key)) {
-        await forge.runtime.emitInputSentFor(command);
-        acknowledgedCi.add(key);
+      if (!finishedInputs.has(key)) {
+        await finishFakeInput(forge, command);
+        finishedInputs.add(key);
       }
     }
-    return sent;
+    return sent.filter((command) => command.text.includes(`CI failed on ${FORGE_SHA}`));
   }
 
   type Provider = "github" | "gitlab";
@@ -625,7 +688,9 @@ test.describe("Forge signed running-app journeys", () => {
             (row) => row.taskId === task.id && row.purpose === "continuation",
           ),
         ).toHaveLength(0);
-        expect(beforeHook.inbox).toHaveLength(0);
+        expect(
+          beforeHook.inbox.filter((row) => row.eventClass !== "provider_state_fact"),
+        ).toHaveLength(0);
         expect(forge.rest.comments).toHaveLength(0);
         const creates = forge.rest.requests.filter(
           (row) => row.method === "POST" && /\/(pulls|merge_requests)$/.test(row.path),
@@ -692,7 +757,12 @@ test.describe("Forge signed running-app journeys", () => {
         const { forge } = fixture;
         try {
           const { task, publish } = await publicationTask(fixture);
-          if (mode === "adopt") forge.rest.setPullRequests([1]);
+          if (mode === "adopt") {
+            expect(await publish("push")).toMatchObject({ outcome: "succeeded" });
+          }
+          const createdBefore = forge.rest.boundOperations.filter(
+            (op) => op.type === "createPullRequest",
+          ).length;
           const summary = `Repository summary ${fixture.unique}`;
           expect((await publish("result", summary)).outcome).toBe("succeeded");
           const state = await forge.inspect();
@@ -705,13 +775,15 @@ test.describe("Forge signed running-app journeys", () => {
           expect(
             state.claims.filter((row) => row.taskId === task.id && row.purpose === "continuation"),
           ).toHaveLength(0);
-          expect(state.inbox).toHaveLength(0);
+          expect(
+            state.inbox.filter((row) => row.eventClass !== "provider_state_fact"),
+          ).toHaveLength(0);
           expect(forge.rest.comments).toHaveLength(0);
           expect(
             forge.rest.requests.filter(
               (row) => row.method === "POST" && /\/(pulls|merge_requests)$/.test(row.path),
             ),
-          ).toHaveLength(mode === "create" ? 1 : 0);
+          ).toHaveLength(createdBefore + (mode === "create" ? 1 : 0));
           forge.runtime.assertNoErrors();
         } finally {
           await forge.close();
@@ -728,6 +800,8 @@ test.describe("Forge signed running-app journeys", () => {
         try {
           const { task, publish } = await publicationTask(fixture);
           await publish("result");
+          // Settle the initial open-request poll before sending the signed terminal fact.
+          await waitForPublishedMergeability(forge, task.id, "false");
           forge.rest.setPullRequestState({ state: terminal, mergeCommitSha: "d".repeat(40) });
           const payload = forge.pr();
           const deliveryId = randomUUID();
@@ -745,6 +819,7 @@ test.describe("Forge signed running-app journeys", () => {
           // inspection exposes their task ownership, not the effect's target field.
           const terminalEvidence = (state: Awaited<ReturnType<typeof forge.inspect>>) => ({
             outcome: state.tasks.find((row) => row.id === task.id)?.outcome,
+            attempts: state.attempts.filter((row) => row.taskId === task.id),
             reviews: state.reviews.filter((row) => row.taskId === task.id),
             receipts: state.receipts.filter((row) => row.taskId === task.id),
             effects: state.effects.filter(
@@ -758,17 +833,22 @@ test.describe("Forge signed running-app journeys", () => {
           });
           const expectedTerminal = {
             outcome: terminal === "merged" ? "success" : "abandoned",
-            reviews: [
-              expect.objectContaining({
-                id: expect.any(String),
-                decision: terminal === "merged" ? "provider_merge" : "provider_close",
-              }),
+            attempts: [
+              expect.objectContaining({ state: terminal === "merged" ? "accepted" : "cancelled" }),
             ],
+            // A polling close can abandon the task, but cannot supply a Result review.
+            reviews:
+              terminal === "merged"
+                ? [expect.objectContaining({ id: expect.any(String), decision: "provider_merge" })]
+                : [],
             receipts: [
               expect.objectContaining({
                 id: expect.any(String),
                 eventKind: terminal === "merged" ? "pull_request_merged" : "pull_request_closed",
-                resolution: "matched",
+                resolution: terminal === "merged" ? "matched" : "unmatched",
+                ...(terminal === "closed" && {
+                  deliveryId: expect.stringMatching(/^provider-status:poll:/),
+                }),
               }),
             ],
             effects: [expect.objectContaining({ id: expect.any(String), state: "succeeded" })],
@@ -842,23 +922,7 @@ test.describe("Forge signed running-app journeys", () => {
               if (command.type !== "SendInput" || command.agentId !== String(agentId)) continue;
               if (!command.deliveryAttemptId) throw new Error("Input delivery identity missing");
               if (completedInputs.has(command.deliveryAttemptId)) continue;
-              const identity = {
-                agentId: command.agentId,
-                executionGeneration: command.expectedExecutionGeneration,
-                spawnIncarnationId: command.expectedSpawnIncarnationId,
-              };
-              await forge.runtime.emitInputSentFor(command);
-              await forge.runtime.sendSignal({
-                type: "AgentStateChanged",
-                ...identity,
-                state: { newState: "working" },
-                startedDeliveryId: command.deliveryAttemptId,
-              });
-              await forge.runtime.sendSignal({
-                type: "AgentStateChanged",
-                ...identity,
-                state: { newState: "idle" },
-              });
+              await finishFakeInput(forge, command);
               completedInputs.add(command.deliveryAttemptId);
             }
             await forge.route();
@@ -1132,7 +1196,7 @@ test.describe("Forge signed running-app journeys", () => {
       });
     }
 
-    test(`${provider}: ambiguous CI ownership records a visible final refusal`, async ({}, info) => {
+    test(`${provider}: shared CI head does not pick a branch owner; deployment records the ambiguity`, async ({}, info) => {
       const origin = info.project.use.baseURL;
       if (!origin) throw new Error("Missing baseURL");
       const fixture = await setup(origin, provider);
@@ -1161,14 +1225,30 @@ test.describe("Forge signed running-app journeys", () => {
         const payload = forge.pipeline({ kind: "workflow_run", conclusion: "failure" });
         const deliveryId = randomUUID();
         await forge.deliver(event, payload, deliveryId);
+        await forge.deliver(event, payload, deliveryId);
         await expect
           .poll(async () => {
             await forge.route();
             const state = await forge.inspect();
-            const ciIds = new Set(
-              state.inbox.filter((row) => row.eventType === `${provider}.ci`).map((row) => row.id),
+            return state.inbox
+              .filter((row) => row.eventType === `${provider}.ci.state`)
+              .map((row) => row.completion);
+          })
+          .toEqual(["handed_off"]);
+        await forge.deliver(
+          provider === "github" ? "deployment_status" : "Deployment Hook",
+          forge.deployment(),
+        );
+        await expect
+          .poll(async () => {
+            await forge.route();
+            const state = await forge.inspect();
+            const ids = new Set(
+              state.inbox
+                .filter((row) => row.eventType === `${provider}.deployment`)
+                .map((row) => row.id),
             );
-            return state.deliveries.filter((row) => ciIds.has(row.inboxId));
+            return state.deliveries.filter((row) => ids.has(row.inboxId));
           })
           .toEqual([
             expect.objectContaining({
@@ -1177,14 +1257,8 @@ test.describe("Forge signed running-app journeys", () => {
               status: "settled",
             }),
           ]);
-        expect((await forge.inspect()).ci).toContainEqual(
-          expect.objectContaining({ generation: 1, retryLastError: null, dueAt: null }),
-        );
-        await forge.deliver(event, payload, deliveryId);
-        await forge.route();
         const state = await forge.inspect();
         expect(state.tasks).toHaveLength(2);
-        expect(state.inbox.filter((row) => row.eventType === `${provider}.ci`)).toHaveLength(1);
         expect(state.uploads).toHaveLength(0);
         expect(
           forge.runtime.commands().filter((message) => message.command.type === "SendInput"),
@@ -1213,10 +1287,11 @@ test.describe("Forge signed running-app journeys", () => {
         await expect
           .poll(async () => {
             await forge.route();
-            return (await forge.inspect()).inbox.filter((row) => row.eventType === `${provider}.ci`)
-              .length;
+            return (await forge.inspect()).inbox
+              .filter((row) => row.eventType === `${provider}.ci.state`)
+              .map((row) => row.completion);
           })
-          .toBe(1);
+          .toEqual(["handed_off"]);
         await expect
           .poll(async () => {
             await forge.route();
@@ -1264,7 +1339,7 @@ test.describe("Forge signed running-app journeys", () => {
         await forge.deliver(event, payload, deliveryId);
         await forge.route();
         expect(
-          (await forge.inspect()).inbox.filter((row) => row.eventType === `${provider}.ci`),
+          (await forge.inspect()).inbox.filter((row) => row.eventType === `${provider}.ci.state`),
         ).toHaveLength(1);
         expect(await deliveredCi(forge, task.id)).toHaveLength(1);
         checks(provider, forge, "failure", 2);
@@ -1283,7 +1358,8 @@ test.describe("Forge signed running-app journeys", () => {
         await expect
           .poll(async () => {
             await forge.route();
-            return (await forge.inspect()).ci.find((row) => row.headSha === FORGE_SHA)?.lastOutcome;
+            return (await forge.inspect()).ci.find((row) => row.headSha === FORGE_SHA)
+              ?.inventoryStatus;
           })
           .toBe("passed");
         expect(
@@ -1314,8 +1390,16 @@ test.describe("Forge signed running-app journeys", () => {
       try {
         const { publish } = await publicationTask(fixture);
         forge.rest.setPullRequests([1]);
-        forge.rest.setRepositoryId(8);
-        await expect(publish("push")).rejects.toThrow(/identity|repository/i);
+        forge.rest.setRepositoryId(forge.rest.repositoryId + 1);
+        const operationsBefore = forge.rest.boundOperations.length;
+        expect(await publish("push")).toMatchObject({ outcome: "failed" });
+        expect(forge.rest.boundOperations.slice(operationsBefore)).toContainEqual(
+          expect.objectContaining({
+            type: "findPullRequests",
+            expectedRepositoryId: forge.automationInput.repositoryId,
+            refused: true,
+          }),
+        );
         expect(
           await fixture.client.e2e.probeForgeRepositoryReads.mutate({
             projectId: fixture.projectId,
@@ -1332,11 +1416,18 @@ test.describe("Forge signed running-app journeys", () => {
         ).toHaveLength(0);
         expect(forge.rest.comments).toHaveLength(0);
         expect(forge.rest.boundOperations).toContainEqual(
-          expect.objectContaining({ expectedRepositoryId: "7", refused: true }),
+          expect.objectContaining({
+            expectedRepositoryId: forge.automationInput.repositoryId,
+            refused: true,
+          }),
         );
         for (const type of ["getPullRequest", "getPullRequestTarget"])
           expect(forge.rest.boundOperations).toContainEqual(
-            expect.objectContaining({ type, expectedRepositoryId: "7", refused: true }),
+            expect.objectContaining({
+              type,
+              expectedRepositoryId: forge.automationInput.repositoryId,
+              refused: true,
+            }),
           );
         forge.runtime.assertNoErrors();
       } finally {
@@ -1354,7 +1445,7 @@ test.describe("Forge signed running-app journeys", () => {
         for (const loop of loops.filter((row) => row.action === "follow_up"))
           await client.loop.setEnabled.mutate({ loopId: loop.id, enabled: false });
         const { publish } = await publicationTask(fixture);
-        await publish("push");
+        expect(await publish("push")).toMatchObject({ outcome: "succeeded" });
         const state = await forge.inspect();
         expect(state.channels).toHaveLength(0);
         expect(
@@ -1385,6 +1476,7 @@ test.describe("Forge signed running-app journeys", () => {
       try {
         const { task, publish } = await publicationTask(fixture);
         await publish("result");
+        await waitForPublishedMergeability(forge, task.id, "false");
         forge.rest.setPullRequestState({ mergeable: null });
         await forge.deliver(
           provider === "github" ? "pull_request" : "Merge Request Hook",
@@ -1406,14 +1498,7 @@ test.describe("Forge signed running-app journeys", () => {
           provider === "github" ? "pull_request" : "Merge Request Hook",
           forge.pr(),
         );
-        await expect
-          .poll(async () => {
-            await forge.route();
-            return (await forge.inspect()).artifacts.find(
-              (row) => row.taskId === task.id && row.type === "pr",
-            )?.refData.merge_conflict;
-          })
-          .toBe("true");
+        await waitForPublishedMergeability(forge, task.id, "true");
         await expect
           .poll(async () => {
             await forge.route();
@@ -1427,36 +1512,29 @@ test.describe("Forge signed running-app journeys", () => {
           provider === "github" ? "pull_request" : "Merge Request Hook",
           forge.pr(),
         );
-        await expect
-          .poll(async () => {
-            await forge.route();
-            return (await forge.inspect()).artifacts.find(
-              (row) => row.taskId === task.id && row.type === "pr",
-            )?.refData.merge_conflict;
-          })
-          .toBe("false");
+        await waitForPublishedMergeability(forge, task.id, "false");
         forge.runtime.assertNoErrors();
       } finally {
         await forge.close();
       }
     });
 
-    test(`${provider}: confirmed owned tag and merge-commit CI/deployment route back to their owner`, async ({}, info) => {
+    test(`${provider}: confirmed owned tag and deployment reach the commit owner, while CI leaves a closed task alone`, async ({}, info) => {
       const origin = info.project.use.baseURL;
       if (!origin) throw new Error("Missing baseURL");
       const fixture = await setup(origin, provider);
       const { forge } = fixture;
       try {
-        const { task, publish } = await publicationTask(fixture);
-        await publish("push");
+        const { task, publish, agentId } = await publicationTask(fixture);
+        expect(await publish("push")).toMatchObject({ outcome: "succeeded" });
         forge.rest.setTag("fixture", FORGE_SHA);
         await forge.deliver(provider === "github" ? "push" : "Tag Push Hook", forge.tag());
         await expect
           .poll(async () => {
             await forge.route();
-            return (await forge.inspect()).tags[0]?.outcome;
+            return (await forge.inspect()).tags;
           })
-          .toBe("confirmed");
+          .toContainEqual({ taskId: task.id, tag: "fixture", head: FORGE_SHA });
         await expect
           .poll(async () => {
             await forge.route();
@@ -1465,6 +1543,13 @@ test.describe("Forge signed running-app journeys", () => {
             );
           })
           .toBe(true);
+        const tagInput = await forge.runtime.waitForCommand(
+          (command): command is Extract<RuntimeCommandBody, { type: "SendInput" }> =>
+            command.type === "SendInput" &&
+            command.agentId === String(agentId) &&
+            command.text.includes("fixture"),
+        );
+        await finishFakeInput(forge, tagInput);
         forge.rest.setPullRequestState({ state: "merged", mergeCommitSha: "d".repeat(40) });
         await forge.deliver(
           provider === "github" ? "pull_request" : "Merge Request Hook",
@@ -1479,11 +1564,6 @@ test.describe("Forge signed running-app journeys", () => {
             { timeout: 60_000 },
           )
           .toContainEqual({ taskId: task.id, commitSha: "d".repeat(40), kind: "merge" });
-        expect((await forge.inspect()).ownership).toContainEqual({
-          taskId: task.id,
-          commitSha: FORGE_SHA,
-          kind: "tag",
-        });
         await expect
           .poll(async () => {
             await forge.route();
@@ -1491,8 +1571,7 @@ test.describe("Forge signed running-app journeys", () => {
           })
           .toBe("closed");
         const beforeCi = await forge.inspect();
-        const beforeCiMessages = messages(beforeCi).length;
-        const previousDeliveries = new Set(beforeCi.deliveries.map((row) => row.id));
+        const knownFacts = new Set(beforeCi.inbox.map((row) => row.id));
         checks(provider, forge, "failure", 1);
         await forge.deliver(
           provider === "github" ? "check_run" : "Pipeline Hook",
@@ -1501,26 +1580,17 @@ test.describe("Forge signed running-app journeys", () => {
         await expect
           .poll(async () => {
             await forge.route();
-            return (await forge.inspect()).ci.find((row) => row.headSha === "d".repeat(40))
-              ?.lastOutcome;
+            return (await forge.inspect()).inbox
+              .filter((row) => !knownFacts.has(row.id) && row.eventType === `${provider}.ci.state`)
+              .map((row) => row.completion);
           })
-          .toBe("failed");
-        expect((await forge.inspect()).uploads).toContainEqual(
-          expect.objectContaining({ taskId: task.id }),
+          .toEqual(["handed_off"]);
+        const afterCi = await forge.inspect();
+        expect(afterCi.ci.filter((row) => row.headSha === "d".repeat(40))).toHaveLength(0);
+        expect(afterCi.uploads).toEqual(beforeCi.uploads);
+        expect(messages(afterCi).filter((row) => row.taskId === task.id)).toEqual(
+          messages(beforeCi).filter((row) => row.taskId === task.id),
         );
-        await expect
-          .poll(async () => {
-            await forge.route();
-            return (await forge.inspect()).deliveries.some(
-              (row) =>
-                !previousDeliveries.has(row.id) &&
-                row.reason === "owner_closed" &&
-                row.decision === "ignored",
-            );
-          })
-          .toBe(true);
-        const before = messages(await forge.inspect()).length;
-        expect(before).toBe(beforeCiMessages);
         await forge.deliver(
           provider === "github" ? "deployment_status" : "Deployment Hook",
           forge.deployment("d".repeat(40)),
@@ -1528,9 +1598,11 @@ test.describe("Forge signed running-app journeys", () => {
         await expect
           .poll(async () => {
             await forge.route();
-            return messages(await forge.inspect()).length;
+            return messages(await forge.inspect()).some(
+              (row) => row.taskId === task.id && row.message.includes(`commit ${"d".repeat(40)}`),
+            );
           })
-          .toBeGreaterThan(before);
+          .toBe(true);
         expect((await forge.inspect()).tasks).toHaveLength(1);
         forge.runtime.assertNoErrors();
       } finally {
@@ -1699,7 +1771,7 @@ test.describe("Forge signed running-app journeys", () => {
       const fixture = await setup(origin, provider);
       const { forge } = fixture;
       try {
-        forge.rest.setRepositoryId(8);
+        forge.rest.setRepositoryId(forge.rest.repositoryId + 1);
         expect(
           (await forge.deliver(provider === "github" ? "issues" : "Issue Hook", forge.issue()))
             .status,
@@ -1788,7 +1860,7 @@ test.describe("Forge signed running-app journeys", () => {
       const { forge } = fixture;
       try {
         const { publish } = await publicationTask(fixture);
-        await publish("push");
+        expect(await publish("push")).toMatchObject({ outcome: "succeeded" });
         checks("github", forge, "success", 1);
         expect((await forge.deliver(kind, forge.pipeline({ kind }))).status).toBe(200);
         await expect
@@ -1800,7 +1872,7 @@ test.describe("Forge signed running-app journeys", () => {
         expect(forge.rest.boundOperations).toContainEqual(
           expect.objectContaining({
             type: "readCommitChecks",
-            expectedRepositoryId: "7",
+            expectedRepositoryId: forge.automationInput.repositoryId,
             refused: false,
           }),
         );
@@ -1864,16 +1936,23 @@ test.describe("Forge signed running-app journeys", () => {
           spawnIncarnationId: incarnationId,
           turnEpoch: 0,
         });
-        if (mode === "adopt") forge.rest.setPullRequests([1]);
-        const driven = await client.e2e.driveForgePublication.mutate({
-          projectId,
-          taskId: goal.id,
-          coordinatorAgentId: agentId,
-          mode: "result",
-          summary: "PRIVATE GOAL RESULT",
-          branch: "feature/test",
-          sha: FORGE_SHA,
-        });
+        const publish = (mode: "push" | "result") =>
+          client.e2e.driveForgePublication.mutate({
+            projectId,
+            taskId: goal.id,
+            coordinatorAgentId: agentId,
+            mode,
+            summary: "PRIVATE GOAL RESULT",
+            branch: "feature/test",
+            sha: FORGE_SHA,
+          });
+        if (mode === "adopt") {
+          expect(await publish("push")).toMatchObject({ outcome: "succeeded" });
+        }
+        const createdBefore = forge.rest.boundOperations.filter(
+          (op) => op.type === "createPullRequest",
+        ).length;
+        const driven = await publish("result");
         if (!("expected" in driven) || !driven.expected)
           throw new Error("Publication snapshot missing");
         expect((await settledPublicationProbe(forge, driven.expected))?.outcome).toBe("succeeded");
@@ -1882,8 +1961,9 @@ test.describe("Forge signed running-app journeys", () => {
         );
         expect(
           forge.rest.boundOperations.filter((operation) => operation.type === "createPullRequest"),
-        ).toHaveLength(mode === "create" ? 1 : 0);
-        expect(forge.rest.getPullRequestText().body).toContain("PRIVATE GOAL RESULT");
+        ).toHaveLength(createdBefore + (mode === "create" ? 1 : 0));
+        expect(forge.rest.getPullRequestText().body).not.toContain("PRIVATE GOAL SECRET");
+        expect(forge.rest.getPullRequestText().body).not.toContain("PRIVATE GOAL RESULT");
         const published = await forge.inspect();
         expect(published.channels.filter((row) => row.taskId === goal.id)).toHaveLength(0);
         expect(published.outbox.filter((row) => row.taskId === goal.id)).toHaveLength(0);

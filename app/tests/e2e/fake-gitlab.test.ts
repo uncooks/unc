@@ -488,6 +488,7 @@ describe("fake GitLab provider", () => {
       path_with_namespace: "fixture/repository",
       default_branch: "main",
       web_url: provider.repoUrl,
+      http_url_to_repo: `${provider.repoUrl}.git`,
       archived: false,
       repository_access_level: "private",
       namespace: { id: 7, full_path: "fixture", kind: "group", parent_id: null },

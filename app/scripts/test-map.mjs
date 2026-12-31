@@ -310,9 +310,10 @@ function decodeXml(text) {
     .replaceAll("&amp;", "&");
 }
 
-/** file → seconds from one shard's JUnit report: one <testsuite> per test file in both runners. */
-function readJunit(path, include) {
+/** File → seconds from one shard's JUnit report. */
+function readJunit(path, include, lane) {
   const times = new Map();
+  const tenantProjects = new Set();
   for (const [, attrs] of readFileSync(path, "utf8").matchAll(/<testsuite\s([^>]*)>/g)) {
     const fields = Object.fromEntries(
       [...attrs.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, k, v]) => [k, decodeXml(v)]),
@@ -323,8 +324,21 @@ function readJunit(path, include) {
     if (include && !include.test(fields.name)) continue;
     const seconds = Number(fields.time);
     if (!Number.isFinite(seconds) || seconds < 0) fail(`${path}: bad time on ${fields.name}`);
-    if (times.has(fields.name)) fail(`${path}: ${fields.name} reported twice`);
-    times.set(fields.name, seconds);
+    // The tenant modes run serially on separate servers. Playwright reports
+    // both suites under the same file with their project names as hostnames.
+    if (
+      lane === "test-app-e2e" &&
+      fields.name === "account-subdomains.spec.ts" &&
+      ["account-subdomains", "account-subdomains-rollback"].includes(fields.hostname) &&
+      !tenantProjects.has(fields.hostname) &&
+      (!times.has(fields.name) || tenantProjects.size > 0)
+    ) {
+      tenantProjects.add(fields.hostname);
+      times.set(fields.name, (times.get(fields.name) ?? 0) + seconds);
+    } else {
+      if (times.has(fields.name)) fail(`${path}: ${fields.name} reported twice`);
+      times.set(fields.name, seconds);
+    }
   }
   if (times.size === 0) fail(`${path}: no matching <testsuite> entries`);
   return times;
@@ -356,7 +370,7 @@ function weightsCommand(argv) {
   const old = map.weights[values.lane] ?? {};
   const measured = new Map();
   for (const path of positionals) {
-    const times = readJunit(path, include);
+    const times = readJunit(path, include, values.lane);
     let measuredKnown = 0;
     let storedKnown = 0;
     for (const [file, seconds] of times) {

@@ -297,14 +297,17 @@ const nestedRuntimeIgnore = allowNestedRuntime
   : [...isolatedSpecs, /behavioral-runtime.*\.spec\.ts/];
 const globalStateSpecs = specFilesPattern(globalServerStateSpecs(path.resolve("e2e")));
 
-const reporters: ReporterDescription[] = ci
-  ? [
-      ["line"],
-      ["junit", { outputFile: "test-results/junit.xml" }],
-      // playwright-report/ is a job artifact: it opens each failure's trace and screenshot.
-      ["html", { open: "never" }],
-    ]
-  : [["list"]];
+const blobReport = process.env.UNC_E2E_BLOB_REPORT;
+const reporters: ReporterDescription[] = blobReport
+  ? [["line"], ["blob", { outputFile: blobReport }]]
+  : ci
+    ? [
+        ["line"],
+        ["junit", { outputFile: "test-results/junit.xml" }],
+        // playwright-report/ is a job artifact: it opens each failure's trace and screenshot.
+        ["html", { open: "never" }],
+      ]
+    : [["list"]];
 if (testMapCoverageDir) reporters.push(["./e2e/harness/test-map-coverage-reporter.ts"]);
 
 const baselineProjects: PlaywrightTestConfig["projects"] = [

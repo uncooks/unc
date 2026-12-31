@@ -1,5 +1,8 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   createFakeGitLabCertificateAuthority,
   ensureFakeGitLabCertificateAuthority,
@@ -12,7 +15,7 @@ import {
   accountSubdomainsScenario,
   selectAccountSubdomains,
 } from "./account-subdomains";
-import { selectRemoteScenario } from "./remote-scenarios";
+import { REMOTE_SCENARIO_ENV, selectRemoteScenario, splitCiSpecs } from "./remote-scenarios";
 import {
   acquireLaunchLock,
   claimPort,
@@ -68,23 +71,7 @@ async function runPlaywright(args: string[]): Promise<number> {
       GITHUB_APP_PRIVATE_KEY: fs.readFileSync(`${ca.directory}/ca-key.pem`, "utf8"),
       GITHUB_APP_WEBHOOK_SECRET: "e2e-github-webhook-secret",
     };
-    const child = spawn("playwright", args, { env, stdio: "inherit" });
-    const interrupt = () => {
-      child.kill("SIGTERM");
-    };
-    process.on("SIGINT", interrupt);
-    process.on("SIGTERM", interrupt);
-    try {
-      return await new Promise<number>((resolve, reject) => {
-        child.once("error", reject);
-        child.once("exit", (code, signal) => {
-          resolve(code ?? (signal ? 1 : 0));
-        });
-      });
-    } finally {
-      process.off("SIGINT", interrupt);
-      process.off("SIGTERM", interrupt);
-    }
+    return await runChild("playwright", args, env);
   } finally {
     try {
       const results = await Promise.allSettled(closeFakes.map((close) => close()));
@@ -98,8 +85,86 @@ async function runPlaywright(args: string[]): Promise<number> {
   }
 }
 
+async function runChild(command: string, args: string[], env: NodeJS.ProcessEnv) {
+  const child = spawn(command, args, { env, stdio: "inherit" });
+  let interrupted = false;
+  const interrupt = () => {
+    interrupted = true;
+    child.kill("SIGTERM");
+  };
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", interrupt);
+  try {
+    return await new Promise<number>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", (code, signal) => {
+        resolve(interrupted ? 130 : (code ?? (signal ? 1 : 0)));
+      });
+    });
+  } finally {
+    process.off("SIGINT", interrupt);
+    process.off("SIGTERM", interrupt);
+  }
+}
+
+async function runCiSpecs(runs: NonNullable<ReturnType<typeof splitCiSpecs>>) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "unc-e2e-reports-"));
+  try {
+    const reports = path.join(directory, "merged");
+    fs.mkdirSync(reports);
+    let status = 0;
+    for (const [index, run] of runs.entries()) {
+      // The launcher sets a URL, real-Git flag and scenario as it derives its
+      // server key. None of those mutations belong to another invocation.
+      const filename = `run-${String(index)}.zip`;
+      const blob = path.join(directory, String(index), filename);
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        UNC_E2E_BLOB_REPORT: blob,
+        ...(run.accountSubdomains ? { [ACCOUNT_SUBDOMAINS_ENV]: run.accountSubdomains } : {}),
+      };
+      console.log(`[e2e] ${run.accountSubdomains ?? "default"}: ${run.specs.join(" ")}`);
+      const code = await runChild(
+        process.execPath,
+        [...process.execArgv, fileURLToPath(import.meta.url), "test", ...run.specs],
+        env,
+      );
+      if (code === 130) return code;
+      status ||= code;
+      if (fs.existsSync(blob)) fs.renameSync(blob, path.join(reports, filename));
+      else status ||= 1;
+    }
+    const merged = await runChild(
+      "playwright",
+      ["merge-reports", "--reporter=junit,html", reports],
+      {
+        ...process.env,
+        PLAYWRIGHT_JUNIT_OUTPUT_FILE: path.resolve("test-results/junit.xml"),
+        PLAYWRIGHT_HTML_OPEN: "never",
+      },
+    );
+    return status || merged;
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2);
+  if (
+    process.env.CI &&
+    !process.env.UNC_E2E_BLOB_REPORT &&
+    !process.env[ACCOUNT_SUBDOMAINS_ENV] &&
+    !process.env[REMOTE_SCENARIO_ENV] &&
+    !process.env.PLAYWRIGHT_BASE_URL &&
+    process.env.UNC_TEST_MAP_COVERAGE !== "1"
+  ) {
+    const runs = splitCiSpecs(args);
+    if (runs) {
+      process.exitCode = await runCiSpecs(runs);
+      return;
+    }
+  }
   const explicitScenario = accountSubdomainsScenario();
   if (!explicitScenario) selectAccountSubdomains(args);
   // After the tenant selection, so it can refuse the combination, and before the

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { accountSubdomainsScenario } from "./account-subdomains";
+import { ACCOUNT_SUBDOMAINS_SPEC, accountSubdomainsScenario } from "./account-subdomains";
 
 /**
  * Project-remote journeys that each need a fresh server of their own.
@@ -88,4 +88,28 @@ export function cutoverCase() {
   return z
     .enum(["pat-desktop", "pat-mobile", "skip-desktop", "skip-mobile"])
     .parse(process.env.UNC_E2E_CUTOVER_CASE ?? "pat-desktop");
+}
+
+/** Partition the literal spec list passed by the CI sharder, not arbitrary CLI filters. */
+export function splitCiSpecs(args: readonly string[]) {
+  const [command, ...specs] = args;
+  if (command !== "test" || !specs.length || !specs.every((arg) => /^[\w-]+\.spec\.ts$/.test(arg)))
+    return null;
+
+  const baseline: string[] = [];
+  const isolated: { specs: string[]; accountSubdomains?: "1" | "rollback" }[] = [];
+  for (const spec of specs) {
+    if (ACCOUNT_SUBDOMAINS_SPEC.test(spec)) {
+      isolated.push(
+        { specs: [spec], accountSubdomains: "1" },
+        { specs: [spec], accountSubdomains: "rollback" },
+      );
+    } else if (Object.values(REMOTE_SCENARIO_SPECS).some((pattern) => pattern.test(spec))) {
+      isolated.push({ specs: [spec] });
+    } else {
+      baseline.push(spec);
+    }
+  }
+  const runs = baseline.length ? [{ specs: baseline }, ...isolated] : isolated;
+  return runs.length > 1 ? runs : null;
 }

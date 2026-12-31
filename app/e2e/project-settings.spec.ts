@@ -1167,7 +1167,9 @@ test("uncovered and cancelled attachment forms leave no repository or project cr
   await page.getByTestId("project-remote-attach-open").click();
   const panel = page.getByTestId("project-remote-form");
   await panel.getByTestId("project-remote-url-input").fill(fakeGitLab.repoUrl);
-  await expect(panel.getByTestId("project-remote-coverage")).toContainText("Not connected");
+  await expect(
+    panel.getByText("No integration covers this repository.", { exact: true }),
+  ).toBeVisible();
   await expect(panel.getByTestId("project-remote-submit")).toBeDisabled();
   await panel.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(panel).toBeHidden();
@@ -1207,6 +1209,7 @@ test("App-covered settings do not register a direct hook; a PAT-backed GitLab at
     repositorySelection: "selected",
     repositories: [fullName],
     state: "active",
+    pushReady: true,
   });
   const app = await client.e2e.seedRepositoryProject.mutate({
     accountId,
@@ -2921,6 +2924,7 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       // on the next frame: typing waits for that frame, or the dialog steals the field.
       await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
 
+      const versionBeforeSave = f.versionOf(project.id);
       await branch.fill("develop");
       await expect(saveCheck).toBeVisible();
       await page.keyboard.press("Tab");
@@ -2932,7 +2936,7 @@ test.describe("Project settings — project remotes on the fixture contract", ()
           {
             accountId: seed.organizationId,
             projectId: project.id,
-            version: f.versionOf(project.id),
+            version: versionBeforeSave,
             remoteId: expect.any(String),
             defaultBranch: "develop",
           },

@@ -13,6 +13,7 @@ import {
   ACCOUNT_SUBDOMAINS_SPEC,
   selectAccountSubdomains,
 } from "../../e2e/harness/account-subdomains";
+import { splitCiSpecs } from "../../e2e/harness/remote-scenarios";
 import { FAKE_UNC_CLOUD_CONTROL_KEY_ENV } from "../../e2e/helpers/fake-unc-cloud";
 import { oauthConfigFingerprint } from "@/server/e2e/server-identity";
 import { skipE2EBranchOperations } from "@/server/git/e2e-branch-operations";
@@ -166,4 +167,33 @@ it("rejects a baseline URL override in the account-subdomains scenario", () => {
   vi.stubEnv(ACCOUNT_SUBDOMAINS_ENV, "1");
   vi.stubEnv("PLAYWRIGHT_BASE_URL", "http://127.0.0.1:23456");
   expect(() => resolveBaseURL()).toThrow("requires PLAYWRIGHT_BASE_URL=http://unc.test:<port>");
+});
+
+it("partitions bare CI shard files without dropping any scenario or baseline spec", () => {
+  expect(
+    splitCiSpecs([
+      "test",
+      "auth.spec.ts",
+      "onboarding-remote-fixtures.spec.ts",
+      "page-routes.spec.ts",
+    ]),
+  ).toEqual([
+    { specs: ["auth.spec.ts", "page-routes.spec.ts"] },
+    { specs: ["onboarding-remote-fixtures.spec.ts"] },
+  ]);
+  expect(
+    splitCiSpecs([
+      "test",
+      "account-subdomains.spec.ts",
+      "auth.spec.ts",
+      "project-remotes-cutover.spec.ts",
+    ]),
+  ).toEqual([
+    { specs: ["auth.spec.ts"] },
+    { specs: ["account-subdomains.spec.ts"], accountSubdomains: "1" },
+    { specs: ["account-subdomains.spec.ts"], accountSubdomains: "rollback" },
+    { specs: ["project-remotes-cutover.spec.ts"] },
+  ]);
+  expect(splitCiSpecs(["test", "project-remotes-cutover.spec.ts"])).toBeNull();
+  expect(splitCiSpecs(["test", "account-subdomains.spec.ts", "-g", "tenant"])).toBeNull();
 });
