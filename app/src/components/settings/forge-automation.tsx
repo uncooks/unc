@@ -100,7 +100,6 @@ function ChoiceEditor({
       options: options.runtimes,
       placeholder: "Choose runtime",
       empty: "",
-      savedValue: saved?.runtimeId,
     },
     {
       key: "implementWorkflow",
@@ -111,7 +110,6 @@ function ChoiceEditor({
       options: options.workflows.filter((w) => !w.isCollabWorkflow),
       placeholder: "Choose code workflow",
       empty: "Create a standard workflow first.",
-      savedValue: saved?.implementWorkflowId,
     },
     {
       key: "converseWorkflow",
@@ -122,7 +120,6 @@ function ChoiceEditor({
       options: options.workflows.filter((w) => w.isCollabWorkflow),
       placeholder: "Choose conversation workflow",
       empty: "Create a collab workflow first.",
-      savedValue: saved?.converseWorkflowId,
     },
     {
       key: "runAs",
@@ -134,7 +131,6 @@ function ChoiceEditor({
       options: options.members,
       placeholder: "Choose member",
       empty: "Add an organization member first.",
-      savedValue: saved?.runAsUserId,
     },
   ] satisfies {
     key: ForgeAutomationField;
@@ -145,7 +141,6 @@ function ChoiceEditor({
     options: ({ id: string; name: string } & Partial<RuntimePresentation>)[];
     placeholder: string;
     empty: string;
-    savedValue: string | null | undefined;
   }[];
   const locked = pending || !permission.canManage;
   return (
@@ -219,16 +214,16 @@ function ChoiceEditor({
                             ? field.key === "runtime"
                               ? runtimeChoiceLabel(option)
                               : option.name
-                            : value === field.savedValue
+                            : value
                               ? "Unavailable choice"
                               : field.placeholder;
                         }}
                       </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
-                      {field.savedValue &&
-                      !field.options.some((option) => option.id === field.savedValue) ? (
-                        <SelectItem value={field.savedValue} disabled>
+                      {/* Select falls back to its initial value when the held one has no item. */}
+                      {field.value && !field.options.some((option) => option.id === field.value) ? (
+                        <SelectItem value={field.value} disabled>
                           Unavailable choice
                         </SelectItem>
                       ) : null}
@@ -458,7 +453,7 @@ function RemoteEditor({
         editorKey={target.remoteId}
         permission={form.permission}
         status={initial.status}
-        options={initial.options}
+        options={(form.query.data ?? initial).options}
         saved={choiceIds(initial.status.choices)}
         onDone={onDone}
         fieldsError={form.connect.error?.data?.forgeAutomationFields}

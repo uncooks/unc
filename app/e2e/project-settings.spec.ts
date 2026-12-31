@@ -1691,6 +1691,53 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     expect(f.callsTo("projectRemotes.connectForgeAutomation")).toHaveLength(0);
   });
 
+  test("an open Forge form lists new workflows and keeps a removed unsaved choice", async ({
+    page,
+  }) => {
+    const f = await start(page);
+    const project = await realProject(page, "live-choices");
+    const remoteId = f.seedRemote(project, {
+      name: "origin",
+      repoUrl: "https://gitlab.com/group/live-choices",
+    });
+    const { status, options } = f.automation(project.id, remoteId);
+    if (!status.repositoryId) throw new Error("Missing repository");
+    status.state = "configured";
+    status.choices = {
+      provider: "gitlab",
+      host: status.host,
+      connectionKey: "pat",
+      repositoryId: status.repositoryId,
+      runtimeId: "machine",
+      implementWorkflowId: "code",
+      converseWorkflowId: "chat",
+      runAsUserId: "owner",
+    };
+    options.workflows.push({ id: "draft", name: "Draft pick", isCollabWorkflow: false });
+    await openSettings(page, project.id, "desktop");
+    const section = await remotesSection(page);
+    await section.getByTestId("forge-automation-change").click();
+    const code = page.getByTestId("forge-automation-form").getByTestId("forge-implementWorkflow");
+    const option = (name: string) => page.getByRole("option", { name, exact: true });
+    await code.click();
+    await option("Draft pick").click();
+    await expect(code).toContainText("Draft pick");
+    await code.click();
+    await expect(option("Draft pick")).toBeVisible();
+
+    // The picker is open while its held choice leaves the list and another joins.
+    options.workflows = options.workflows.filter(({ id }) => id !== "draft");
+    options.workflows.push({ id: "created", name: "Created later", isCollabWorkflow: false });
+    await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
+    await expect(option("Created later")).toBeVisible({ timeout: UI_TIMEOUT });
+    await expect(option("Draft pick")).toHaveCount(0);
+    await expect(option("Unavailable choice")).toHaveAttribute("aria-selected", "true");
+    await expect(code).toContainText("Unavailable choice");
+
+    await option("Created later").click();
+    await expect(code).toContainText("Created later");
+  });
+
   test("attachment notices stream, open only B and clear; missing targets never open A", async ({
     page,
   }) => {
