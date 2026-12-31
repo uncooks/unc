@@ -298,6 +298,25 @@ function OnboardingContent() {
     await utils.bootstrap.status.invalidate();
   }, [utils]);
   /**
+   * Publishes the progress a setup write returned, without waiting for a status
+   * read. Newer progress already known, or completed setup, is kept instead.
+   * Returns whether it was published.
+   */
+  const publishProgress = useCallback(
+    (result: Progress) => {
+      const cached = utils.bootstrap.status.getData();
+      if (cached && !cached.progress) return false;
+      const known = Math.max(progressRef.current?.revision ?? 0, cached?.progress?.revision ?? 0);
+      if (result.revision < known) return false;
+      progressRef.current = result;
+      utils.bootstrap.status.setData(undefined, (old) =>
+        old ? { ...old, progress: result.completedAt ? null : result } : old,
+      );
+      return true;
+    },
+    [utils],
+  );
+  /**
    * Publishes a status read straight from the server unless newer progress is
    * already known: a progress row older than the one rendered or written, or
    * any progress once setup completed, is dropped. A status read of the page
@@ -420,20 +439,12 @@ function OnboardingContent() {
             ...values,
             revision: progressRef.current.revision,
           });
-          const observed = fenced ? utils.bootstrap.status.getData() : undefined;
-          if (observed && (!observed.progress || observed.progress.revision > result.revision))
-            return undefined;
-          if (progressRef.current.revision > result.revision) return undefined;
-          progressRef.current = result;
-          utils.bootstrap.status.setData(undefined, (old) =>
-            old ? { ...old, progress: result.completedAt ? null : result } : old,
-          );
-          return result;
+          return publishProgress(result) ? result : undefined;
         });
       queue.current = operation;
       return operation;
     },
-    [saveProgress, utils],
+    [saveProgress, utils, publishProgress],
   );
   /** Resolves to the revision the Git step's write saved, or null when it was refused. */
   const saveGit = useCallback(
@@ -712,10 +723,9 @@ function OnboardingContent() {
     clearActionError("replace");
     try {
       const created = await replaceMutation.mutateAsync({ revision: getRevision() });
-      progressRef.current = created.progress;
       setCreatedRuntime(created);
       setReplaceOpen(false);
-      await refresh();
+      if (!publishProgress(created.progress)) void refresh();
     } catch (e) {
       reportActionError(
         owner,
@@ -928,7 +938,7 @@ function OnboardingContent() {
                       onCreated={(created) => {
                         clearActionError("runtime-skip");
                         setCreatedRuntime(created);
-                        void refresh();
+                        if (!created.progress || !publishProgress(created.progress)) void refresh();
                       }}
                       onCancel={() => {
                         go("git", "runtime-skip");

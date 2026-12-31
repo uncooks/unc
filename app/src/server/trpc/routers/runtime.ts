@@ -982,7 +982,7 @@ export const runtimeRouter = router({
       const apiKey = `rt_${ulid()}`;
       const apiKeyHash = hashApiKey(apiKey);
 
-      await ctx.db.transaction(async (tx) => {
+      const progress = await ctx.db.transaction(async (tx) => {
         await lockRuntimeAdministrator(tx, accountId, userId, assigneeUserId);
         if (onboarding) await lockOnboarding(tx, userId, onboarding.revision, accountId, "runtime");
         await lockAccountKeyGenerations(tx, accountId);
@@ -999,7 +999,7 @@ export const runtimeRouter = router({
         await insertInitialToolchains(tx, id, input.toolchains);
         await tx.insert(runtimeAuthorityGates).values({ runtimeId: id });
         await tx.insert(runtimeSignalReceiptRetention).values({ runtimeId: id, completedCount: 0 });
-        if (onboarding) await writeOnboarding(tx, { runtimeId: id, step: "connect" });
+        return onboarding ? writeOnboarding(tx, { runtimeId: id, step: "connect" }) : null;
       });
 
       await publishForRuntime(ctx.db, id);
@@ -1010,6 +1010,8 @@ export const runtimeRouter = router({
         assigneeUserId,
         kind: runtimeKind({ assigneeUserId }),
         apiKey,
+        /** The setup progress this creation saved; null outside onboarding. */
+        progress,
       };
     }),
 

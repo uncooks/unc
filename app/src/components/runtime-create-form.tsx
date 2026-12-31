@@ -23,6 +23,8 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { RUNTIME_TOOLCHAINS_MAX, type RuntimeToolchain } from "@/lib/runtime-toolchains";
+import type { inferRouterOutputs } from "@trpc/server";
+import type { AppRouter } from "@/server/trpc/router";
 
 export interface CreatedRuntimePayload {
   id: string;
@@ -75,7 +77,7 @@ export function RuntimeCreateForm({
   accountId?: string;
   onCancel?: () => void;
   cancelLabel?: string;
-  onCreated?: (payload: CreatedRuntimePayload) => void;
+  onCreated?: (created: inferRouterOutputs<AppRouter>["runtime"]["create"]) => void;
   initialDraft?: RuntimeCreateDraft;
   onReturnToDraft?: (draft: RuntimeCreateDraft) => void;
 }) {
