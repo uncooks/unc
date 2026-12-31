@@ -6184,6 +6184,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
               existing ??
               (await insertProjectRemote(tx, {
                 ...owner,
+                name: `pin-${input.forgeRepoId}`,
                 repoUrl: input.repoUrl,
                 gitProvider: input.gitProvider,
                 origin: coordinates.origin,

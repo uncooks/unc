@@ -102,7 +102,11 @@ async function openCommitDrawer(
 
 /** Collapsed manifest -> full review surface. */
 async function enterReview(page: Page): Promise<void> {
-  await page.getByRole("button", { name: "Expand drawer" }).click();
+  // On a page that just narrowed, the docked task panel is briefly a drawer with the same button.
+  await page
+    .locator('[data-slot="drawer-content"]')
+    .getByRole("button", { name: "Expand drawer" })
+    .click();
   await expect(page.getByRole("button", { name: "Collapse drawer" })).toBeVisible();
 }
 
