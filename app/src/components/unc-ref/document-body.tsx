@@ -30,6 +30,7 @@ import { DocumentRevisionView } from "@/components/document-revision-view";
 import { trpc } from "@/components/providers";
 import {
   RefDrawerState,
+  RefRefreshNotice,
   UNC_REF_DRAWER_CONTENT_CLASS,
   useRefQueryState,
 } from "@/components/unc-ref-state";
@@ -116,22 +117,16 @@ function ExactRevisionView({
       current={revision.data.current}
       notice={
         revision.isError ? (
-          <div
-            className="flex items-center gap-2 border-b border-line px-5 py-2 text-12 text-t3"
+          <RefRefreshNotice
+            className="border-b border-line px-5 py-2"
             data-testid="document-revision-refresh-error"
-          >
-            <span className="min-w-0 flex-1">Could not check for newer revisions.</span>
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={revision.isFetching}
-              onClick={() => {
+            failure={{
+              pending: revision.isFetching,
+              retry: () => {
                 void revision.refetch();
-              }}
-            >
-              Retry
-            </Button>
-          </div>
+              },
+            }}
+          />
         ) : undefined
       }
     />

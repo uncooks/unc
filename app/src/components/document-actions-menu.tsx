@@ -113,8 +113,8 @@ export function DocumentActionsMenu({ viewId }: { viewId: string }) {
     const run = ++reloadRun.current;
     setReloadPending(true);
     try {
-      // Read outside the query cache: a failed read there replaces the page,
-      // its draft and this dialog with the load error.
+      // Read outside the query cache: this dialog reports the failure, and a
+      // refreshed reading view would remount it.
       const latest = await utils.client.document.get.query({ projectId, documentId: document.id });
       if (run !== reloadRun.current || !deleteDialogStillOpen(host)) return;
       setReadVersion(latest.version);

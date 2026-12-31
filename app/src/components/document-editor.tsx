@@ -14,7 +14,12 @@ import { toast } from "sonner";
 import { trpc } from "@/components/providers";
 import { AppLoadingMark } from "@/components/app-loading-mark";
 import { DocumentSkeleton } from "@/components/document-skeleton";
-import { RefDrawerState, useRefQueryState } from "@/components/unc-ref-state";
+import {
+  RefDrawerState,
+  RefRefreshNotice,
+  useRefQueryState,
+  type RefRefreshFailure,
+} from "@/components/unc-ref-state";
 import { MilkdownEditor, type MilkdownComposerHandle } from "@/components/milkdown-editor";
 import { ProseInput } from "@/components/prose-input";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -54,13 +59,15 @@ interface DraftDocumentView {
 /**
  * What the open draft was loaded against: the version a native save CASes on,
  * the revision and observation a Canvas save names as its base, and the title
- * and body every merge is a three-way merge FROM.
+ * and body every merge is a three-way merge FROM. With the kind, they are also
+ * what an untouched draft equals.
  */
 interface EditorBase {
   version: number;
   revisionId: string;
   observationId: string | null;
   title: string;
+  kind: DocumentKind;
   body: string;
 }
 
@@ -342,6 +349,7 @@ function baseFromView(view: DocumentView): EditorBase {
     revisionId: view.revision.id,
     observationId: view.backing.kind === "provider" ? view.backing.observationId : null,
     title: view.title,
+    kind: view.kind,
     body: view.body,
   };
 }
@@ -351,6 +359,8 @@ function LoadedDocumentEditor({
   initialRevisionId,
   unsaved = false,
   document,
+  readDocument,
+  refreshFailure,
   accountSlug,
   projectSlug,
   onDeleted,
@@ -371,6 +381,10 @@ function LoadedDocumentEditor({
    */
   unsaved?: boolean;
   document: DocumentView;
+  /** The document as last read, ahead of the render that brings it in as `document`. */
+  readDocument: () => DocumentView | undefined;
+  /** The last refresh failed, so `document` may be out of date. */
+  refreshFailure: RefRefreshFailure | null;
   accountSlug: string;
   projectSlug: string;
   onDeleted?: () => void;
@@ -470,6 +484,7 @@ function LoadedDocumentEditor({
       ...current,
       version: draft.baseVersion,
       title: draft.title,
+      kind: draft.kind,
       body: draft.body,
     }));
     setRationale(draft.rationale);
@@ -485,12 +500,12 @@ function LoadedDocumentEditor({
       // Revisions too: the metadata panel lists them from its own query, and
       // a save is exactly what adds one.
       await Promise.all([
-        utils.document.get.invalidate(input),
+        // By project: a drawer opened from a link reads the document by number.
+        utils.document.get.invalidate({ projectId: document.projectId }),
         utils.document.list.invalidate({ projectId: document.projectId }),
         utils.document.groupCounts.invalidate({ projectId: document.projectId }),
         utils.document.revisions.invalidate(input),
       ]);
-      // View mode renders the fetched document, so it waits for the saved one.
       const unchanged =
         draftRef.current.title.trim() === submitted.title &&
         draftRef.current.kind === submitted.kind &&
@@ -500,13 +515,16 @@ function LoadedDocumentEditor({
         applyDraft(documentDraftFromView(saved));
         if (createdDocument)
           router.replace(documentPath(accountSlug, projectSlug, createdDocument.seq));
-        else setEditing(false);
+        // View mode renders the fetched document. While that read still holds
+        // an older version, the saved text stays on screen here.
+        else if ((readDocument()?.version ?? 0) >= saved.version) setEditing(false);
         onSaved?.();
       } else {
         setBase((current) => ({
           ...current,
           version: saved.version,
           title: saved.title,
+          kind: saved.kind,
           body: saved.body,
         }));
         setConflict(null);
@@ -533,6 +551,7 @@ function LoadedDocumentEditor({
         revisionId: created.revisionId,
         observationId: null,
         title: submitted.title,
+        kind: submitted.kind,
         body: normalizeDocumentBody(submitted.body ?? ""),
       });
       await Promise.all([
@@ -555,8 +574,8 @@ function LoadedDocumentEditor({
     },
   });
   // Delete's mutation lives here while its menu item is in
-  // `DocumentActionsMenu`: it CASes on the draft's base version, or on the
-  // later one its dialog has read. The menu calls it through the published
+  // `DocumentActionsMenu`: it CASes on `deleteVersion`, or on the later one its
+  // dialog has read. The menu calls it through the published
   // view, and its dialog shows every refusal.
   const remove = trpc.document.delete.useMutation({
     onSuccess: async (result) => {
@@ -575,8 +594,7 @@ function LoadedDocumentEditor({
   const reloadLatest = async (): Promise<string | null> => {
     setIsReloading(true);
     try {
-      // Read outside the query cache: a failed read there replaces this editor,
-      // and the draft in it, with the load error.
+      // Read outside the query cache: the control that asked reports the failure.
       const draft = await reloadLatestDocumentDraft(input, (selector) =>
         utils.client.document.get.query(selector),
       );
@@ -622,6 +640,22 @@ function LoadedDocumentEditor({
     },
   });
 
+  const { selectedRevisionId, selectRevision, editing, setEditing } = useSelectedRevision(viewId);
+  // An unsaved document has no revision to read, so it is always the editor.
+  const editMode = unsaved || editing;
+  const shownRevisionId = selectedRevisionId ?? document.revision.id;
+  const showsCurrent = shownRevisionId === document.revision.id;
+  // For the reading view, where no field is mounted ahead of this state.
+  const draftUntouched =
+    title === base.title &&
+    kind === base.kind &&
+    editorBody === base.body &&
+    rationale === DOCUMENT_RATIONALE_DEFAULTS.update;
+  // Delete names the version the reader has seen: the live document in the
+  // reading view, otherwise the one the draft was loaded at.
+  const deleteVersion =
+    !editMode && showsCurrent && draftUntouched ? document.version : base.version;
+
   // Publish for `DocumentMetaPanel`, which renders in the right sidebar — a
   // sibling of the page tree, so it cannot be reached by props, and must not
   // re-fetch (a second `document.get` forces a second Slack Canvas pull).
@@ -634,10 +668,9 @@ function LoadedDocumentEditor({
   // mutations. tRPC returns a NEW mutation object on every render, so any
   // callback depending on one is itself new every render — which is exactly the
   // loop above. The ref carries the live values; the callbacks are made once.
-  const baseVersion = base.version;
-  const actionsRef = useRef({ remove, remirror, input, baseVersion, document });
+  const actionsRef = useRef({ remove, remirror, input, deleteVersion, document });
   useEffect(() => {
-    actionsRef.current = { remove, remirror, input, baseVersion, document };
+    actionsRef.current = { remove, remirror, input, deleteVersion, document };
   });
   const deleteDocument = useCallback(async (deleteRationale: string, readVersion?: number) => {
     const current = actionsRef.current;
@@ -645,7 +678,7 @@ function LoadedDocumentEditor({
       await current.remove.mutateAsync({
         projectId: current.document.projectId,
         documentId: current.document.id,
-        version: readVersion ?? current.baseVersion,
+        version: readVersion ?? current.deleteVersion,
         rationale: deleteRationale,
       });
       return null;
@@ -672,7 +705,6 @@ function LoadedDocumentEditor({
       providerStopped,
       activeEditableCanvas,
       nativeEditable,
-      baseVersion,
       deleteDocument,
       deletePending: remove.isPending,
       mirrorDegraded,
@@ -687,7 +719,6 @@ function LoadedDocumentEditor({
       providerStopped,
       activeEditableCanvas,
       nativeEditable,
-      baseVersion,
       deleteDocument,
       remove.isPending,
       mirrorDegraded,
@@ -695,9 +726,6 @@ function LoadedDocumentEditor({
       remirror.isPending,
     ],
   );
-  const { selectedRevisionId, selectRevision, editing, setEditing } = useSelectedRevision(viewId);
-  // An unsaved document has no revision to read, so it is always the editor.
-  const editMode = unsaved || editing;
   // The revision a comment pinned, with the body it was read at. A live write
   // moves `document` on; the pinned snapshot keeps the commented body in place
   // without a refetch that would unmount the comments.
@@ -743,6 +771,18 @@ function LoadedDocumentEditor({
   const resetDraft = (source: DocumentView = document) => {
     applyDraft(documentDraftFromView(source));
     setBase(baseFromView(source));
+  };
+  /** Drop the draft for the newest version held: a save whose refresh failed is ahead of `document`. */
+  const discardDraft = () => {
+    if (base.version > document.version) {
+      applyDraft({
+        baseVersion: base.version,
+        title: base.title,
+        kind: base.kind,
+        body: base.body,
+        rationale: DOCUMENT_RATIONALE_DEFAULTS.update,
+      });
+    } else resetDraft();
   };
 
   const beginProviderSave = useCallback(() => {
@@ -1110,9 +1150,7 @@ function LoadedDocumentEditor({
     // A clean native draft follows the live document, so Edit opens on the
     // revision the reader just saw. A dirty one is kept; a stale base then
     // surfaces as the conflict on Save.
-    if (nativeEditable && draftRef.current.title === base.title && draftBody() === base.body) {
-      resetDraft(document);
-    }
+    if (nativeEditable && draftUntouched) discardDraft();
     setEditing(true);
   };
   const syncNotice = syncStop ? (
@@ -1125,9 +1163,7 @@ function LoadedDocumentEditor({
     </Alert>
   ) : null;
   if (!editMode) {
-    const shownRevisionId = selectedRevisionId ?? document.revision.id;
-    const current = shownRevisionId === document.revision.id;
-    const snapshot = current
+    const snapshot = showsCurrent
       ? document
       : pinned?.id === shownRevisionId
         ? pinned.snapshot
@@ -1140,17 +1176,24 @@ function LoadedDocumentEditor({
         revisionId={shownRevisionId}
         actingTaskId={actingTaskId}
         snapshot={snapshot}
-        current={current}
+        current={showsCurrent}
         notice={
-          syncNotice || document.released ? (
+          syncNotice || document.released || refreshFailure ? (
             <>
+              {refreshFailure ? (
+                <RefRefreshNotice
+                  className="border-b border-line px-5 py-2"
+                  data-testid="document-refresh-error"
+                  failure={refreshFailure}
+                />
+              ) : null}
               {document.released ? <DocumentReleasedNotice /> : null}
               {syncNotice ? <div className="mx-5 mt-3 shrink-0">{syncNotice}</div> : null}
             </>
           ) : undefined
         }
         onFirstComment={
-          current
+          showsCurrent
             ? () => {
                 setPinned({ id: document.revision.id, snapshot: document });
                 selectRevision(document.revision.id);
@@ -1313,8 +1356,11 @@ function LoadedDocumentEditor({
       {/* Between the scroller and the Save row: a notice arriving while someone
           types takes its height from the end of the scroller, so it neither
           covers the text nor moves the line being edited. */}
-      {conflict || remoteWarning || remoteOverwriteNotice || syncNotice ? (
+      {conflict || remoteWarning || remoteOverwriteNotice || syncNotice || refreshFailure ? (
         <div className="flex shrink-0 flex-col gap-2 px-5 py-2">
+          {refreshFailure ? (
+            <RefRefreshNotice data-testid="document-refresh-error" failure={refreshFailure} />
+          ) : null}
           {conflict ? (
             <Alert
               variant="destructive"
@@ -1404,7 +1450,7 @@ function LoadedDocumentEditor({
                   router.replace(documentPath(accountSlug, projectSlug, createdDocument.seq));
                 else if (unsaved) router.replace(projectPath(accountSlug, projectSlug));
                 else {
-                  resetDraft();
+                  discardDraft();
                   setEditing(false);
                 }
               }}
@@ -1489,7 +1535,9 @@ export function DocumentEditor(props: DocumentEditorProps) {
   const {
     data: document,
     isLoading,
+    isFetching,
     error,
+    refetch,
   } = trpc.document.get.useQuery(selector, {
     enabled: props.documentId !== undefined || props.seq !== undefined,
     // A document that is not there will not be there on the fourth ask. Left to
@@ -1498,17 +1546,24 @@ export function DocumentEditor(props: DocumentEditorProps) {
     retry: (failureCount, queryError) => queryError.data?.code !== "NOT_FOUND" && failureCount < 3,
   });
   const utils = trpc.useUtils();
+  // A failed refresh of a loaded document keeps the editor, with its draft and
+  // dialogs. The read replaces it only when there is nothing loaded to keep, or
+  // when the server refused this reader.
+  const errorCode = error?.data?.code;
+  const readFailed =
+    error != null &&
+    (document === undefined || errorCode === "FORBIDDEN" || errorCode === "UNAUTHORIZED");
   // `isLoading` rather than `isPending`: a disabled query is pending forever,
   // and the new-document route below deliberately runs without one.
   const { state: loadState, retry } = useRefQueryState(
     {
       isPending: isLoading,
-      isError: error != null,
+      isError: readFailed,
       data: document,
       // An absent seq is reported as `NOT_FOUND`, not as a null row, so without
       // this a ref to a deleted document reads as a transient failure offering
       // a Retry that can only fail the same way.
-      isMissing: error?.data?.code === "NOT_FOUND",
+      isMissing: errorCode === "NOT_FOUND",
     },
     {
       reset: () => {
@@ -1581,6 +1636,17 @@ export function DocumentEditor(props: DocumentEditorProps) {
       initialRevisionId={props.initialRevisionId}
       unsaved={unsaved}
       document={view}
+      readDocument={() => utils.document.get.getData(selector)}
+      refreshFailure={
+        error && !unsaved
+          ? {
+              pending: isFetching,
+              retry: () => {
+                void refetch();
+              },
+            }
+          : null
+      }
       accountSlug={props.accountSlug}
       projectSlug={props.projectSlug}
       onDeleted={props.onDeleted}

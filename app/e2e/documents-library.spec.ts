@@ -1,5 +1,5 @@
 import { gateCommandProcedure, REFUSAL_MESSAGE } from "./helpers/command-outbox";
-import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Page, type Route } from "@playwright/test";
 import { holdSelectionChange } from "./helpers/editor";
 import { loginViaApi } from "./helpers/login";
 import { gotoResolved } from "./helpers/nav";
@@ -10,6 +10,7 @@ import {
   actionReadFailure,
   failNextDocumentReload,
   holdNextDocumentReload,
+  rewriteQuery,
 } from "./helpers/trpc-request-capture";
 
 async function setupDocumentProject(page: Page, request: APIRequestContext) {
@@ -735,7 +736,7 @@ async function openLibraryDelete(page: Page) {
   };
 }
 
-async function setupStaleDelete(page: Page, request: APIRequestContext, mode: "edit" | "read") {
+async function setupOpenDocument(page: Page, request: APIRequestContext, mode: "edit" | "read") {
   const fixture = await setupDocumentProject(page, request);
   const { client, document, project, projectSlug, seed } = fixture;
   let subscribed = false;
@@ -761,7 +762,23 @@ async function setupStaleDelete(page: Page, request: APIRequestContext, mode: "e
     await expectUnsavedDraft(page);
   }
   await expect.poll(() => subscribed).toBe(true);
-  const updatedBody = "The updated handbook has a different body.";
+  const saveAsPeer = () =>
+    client.document.update.mutate({
+      projectId: project.id,
+      documentId: document.id,
+      version: document.version,
+      kind: "product-spec",
+      title: "Revised project handbook",
+      body: updatedBody,
+      rationale: "Publish a newer revision while the document is open.",
+    });
+  return { ...fixture, readingBody, saveAsPeer };
+}
+
+const updatedBody = "The updated handbook has a different body.";
+
+async function setupStaleDelete(page: Page, request: APIRequestContext, mode: "edit" | "read") {
+  const { saveAsPeer, ...fixture } = await setupOpenDocument(page, request, mode);
   // Let the update notification's background read finish before intercepting
   // the explicit reload in the failure case.
   const backgroundRead = page.waitForResponse(
@@ -771,18 +788,58 @@ async function setupStaleDelete(page: Page, request: APIRequestContext, mode: "e
       response.url().includes("document.get") &&
       (await response.text()).includes(updatedBody),
   );
-  const newer = await client.document.update.mutate({
-    projectId: project.id,
-    documentId: document.id,
-    version: document.version,
-    kind: "product-spec",
-    title: "Revised project handbook",
-    body: updatedBody,
-    rationale: "Publish a newer revision while the document is open.",
-  });
+  const newer = await saveAsPeer();
   await backgroundRead;
-  return { ...fixture, newer, readingBody };
+  return { ...fixture, newer };
 }
+
+test("a failed background refresh keeps the unsaved draft and the open Delete dialog, and Retry reads the newer revision", async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(60_000);
+  const { document, saveAsPeer } = await setupOpenDocument(page, request, "edit");
+  const { dialog, rationale, cancel } = await openLibraryDelete(page);
+  const rationaleText = "Remove the handbook once the wiki is live.";
+  await rationale.fill(rationaleText);
+
+  let failedReads = 0;
+  const failDocumentReads = (route: Route) =>
+    rewriteQuery(
+      route,
+      "document.get",
+      () => {
+        failedReads += 1;
+        return actionReadFailure();
+      },
+      { name: "documentId", value: document.id },
+    );
+  await page.route("**/api/trpc/**", failDocumentReads);
+  await saveAsPeer();
+
+  // The first attempt and its three retries all fail.
+  const notice = page.getByTestId("document-refresh-error");
+  await expect(notice).toBeVisible({ timeout: 20_000 });
+  expect(failedReads).toBeGreaterThanOrEqual(4);
+  await expect(page.getByTestId("unc-ref-error")).toHaveCount(0);
+  await expect(dialog).toBeVisible();
+  await expect(rationale).toHaveText(rationaleText);
+  await expectUnsavedDraft(page);
+  await cancel.click();
+  await expect(dialog).toHaveCount(0);
+
+  await page.unroute("**/api/trpc/**", failDocumentReads);
+  const newerRead = page.waitForResponse(
+    async (response) =>
+      response.ok() &&
+      response.url().includes("document.get") &&
+      (await response.text()).includes(updatedBody),
+  );
+  await notice.getByRole("button", { name: "Retry" }).click();
+  await newerRead;
+  await expect(notice).toHaveCount(0);
+  await expectUnsavedDraft(page);
+});
 
 test("stale delete from Edit refuses only in its dialog and reloads the version before retry", async ({
   page,
@@ -926,7 +983,7 @@ test("cancelling Delete after reload drops its version and preserves a stale Sav
   ).resolves.toMatchObject({ version: newer.version, title: newer.title, body: newer.body });
 });
 
-test("stale delete from the reading view succeeds after reloading the latest version", async ({
+test("Delete from the reading view deletes the version it shows after someone else saves", async ({
   page,
   request,
 }) => {
@@ -935,19 +992,18 @@ test("stale delete from the reading view succeeds after reloading the latest ver
     request,
     "read",
   );
-  // Live updates already refresh the reading view, but not the version the
-  // delete action was opened with.
   await expect(readingBody).toHaveText(newer.body);
   await expect(page.getByTestId("document-view-title")).toHaveText(newer.title);
-  const { remove, reload, refusal, dialog } = await openLibraryDelete(page);
-  await remove.click();
-  await expect(refusal).toContainText(staleDeleteRefusal);
-  await expect(page.getByTestId("document-conflict")).toHaveCount(0);
-  await reload.click();
-  await expect(refusal).toHaveCount(0);
-  await expect(dialog).toBeVisible();
-  await remove.click();
-  await expect(dialog).toHaveCount(0);
+  const deletes = await gateCommandProcedure(page, "document.delete");
+  deletes.release();
+  try {
+    const { remove, dialog } = await openLibraryDelete(page);
+    await remove.click();
+    await expect(dialog).toHaveCount(0);
+    expect(deletes.calls.map(({ input }) => input.version)).toEqual([newer.version]);
+  } finally {
+    await deletes.dispose();
+  }
   await expect(
     client.document.get.query({ projectId: project.id, documentId: document.id }),
   ).rejects.toMatchObject({ data: { code: "NOT_FOUND" } });
