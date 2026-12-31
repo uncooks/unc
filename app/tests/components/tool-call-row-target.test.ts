@@ -482,6 +482,19 @@ describe("loop rows", () => {
     }
   });
 
+  it("names a created loop from the event, and opens the Loops tab without a name", () => {
+    // The definition can arrive as a file, so the row reads the recorded name only.
+    const args = { definition_path: "/work/loop.json" };
+    const named = render(tool("create_loop", args, { rowTarget: { name: "Nightly triage" } }));
+    expect(named.html).toContain("Nightly triage");
+    named.onClick?.();
+    render(tool("create_loop", args)).onClick?.();
+    expect(settingsTabs.opened).toEqual([
+      ["p1", "loops"],
+      ["p1", "loops"],
+    ]);
+  });
+
   it("shares one request with rows mounted much later, until a loop changes", async () => {
     vi.useFakeTimers();
     // The app's default freshness, which the row's own options must outlast.

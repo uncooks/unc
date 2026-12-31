@@ -422,6 +422,7 @@ const MODEL_COMPACTION_TOOLS: ReadonlySet<string> = new Set([
 
 /** The project settings tab that lists what a tool configures; those entities have no drawer. */
 function toolSettingsTab(toolName: string): string | undefined {
+  if (toolName === "create_loop") return "loops";
   return MODEL_COMPACTION_TOOLS.has(toolName) || toolName === "delete_prompt_rule"
     ? "models"
     : undefined;

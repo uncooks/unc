@@ -1765,6 +1765,11 @@ describe("manager MCP — loops", () => {
       expect(createdText).toBe(
         `created ${loopId} revision 1, disabled (the user enables it in Settings → Loops)`,
       );
+      const [creation] = await db
+        .select({ payload: events.payload })
+        .from(events)
+        .where(sql`${events.payload}->>'tool' = 'create_loop'`);
+      expect(creation?.payload).toMatchObject({ rowTarget: { name: "Weekly report" } });
       const [head] = await db.select().from(projectLoops).where(eq(projectLoops.id, loopId));
       const [subscription] = await db
         .select()
