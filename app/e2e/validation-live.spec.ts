@@ -247,6 +247,7 @@ test.describe("Live validation projections", () => {
 
   test("enables Plan approval when an external decision closes its blocking finding", async ({
     page,
+    browser,
   }) => {
     const plan = await createPlanTask("Plan gate updates live");
     const validation = await client.e2e.injectCompletedValidation.mutate({
@@ -274,6 +275,34 @@ test.describe("Live validation projections", () => {
     const approve = page.getByTestId("plan-approve-full-primary");
     await expect(approve).toBeVisible({ timeout: UI_TIMEOUT });
     await expect(approve).toBeDisabled();
+    const tray = page.getByTestId("comment-bar");
+    const hint = tray.getByRole("group", { name: "Approve", exact: true });
+    const copy = "Resolve the open BLOCKER or MAJOR findings before you can approve this plan.";
+    await expect(hint).toHaveAccessibleDescription(copy);
+    await expect(tray.getByRole("button", { name: "Reject", exact: true })).toBeEnabled();
+    await expect(page.getByText(copy, { exact: true })).toHaveCount(1);
+    const blocked = await approve.boundingBox();
+    await hint.hover();
+    await expect(page.locator('[data-slot="tooltip-content"][data-open]')).toHaveText(copy);
+
+    const touch = await browser.newContext({
+      baseURL: baseURL(),
+      hasTouch: true,
+      viewport: { width: 390, height: 844 },
+    });
+    try {
+      const touchPage = await touch.newPage();
+      await openTask(touchPage, plan.task.id);
+      const touchTray = touchPage.getByTestId("comment-bar");
+      const touchHint = touchTray.getByRole("group", { name: "Approve", exact: true });
+      await expect(touchHint).toHaveAccessibleDescription(copy);
+      await touchHint.tap();
+      await expect(touchPage.locator('[data-slot="tooltip-content"][data-open]')).toHaveText(copy);
+      await expect(touchTray.getByTestId("plan-approve-full-primary")).toBeDisabled();
+      await expect(touchTray.getByRole("button", { name: "Reject", exact: true })).toBeEnabled();
+    } finally {
+      await touch.close();
+    }
 
     await client.task.actOnValidationFinding.mutate({
       projectId,
@@ -285,6 +314,8 @@ test.describe("Live validation projections", () => {
     });
 
     await expect(approve).toBeEnabled({ timeout: UI_TIMEOUT });
+    await expect(page.getByText(copy, { exact: true })).toHaveCount(0);
+    expect(await approve.boundingBox()).toEqual(blocked);
   });
 
   test("updates an open findings drawer as an external pass reports and completes", async ({

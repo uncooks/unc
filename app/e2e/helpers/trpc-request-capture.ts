@@ -1,4 +1,4 @@
-import type { Page, Request } from "@playwright/test";
+import type { Page, Request, Route } from "@playwright/test";
 
 /**
  * Captures `/api/trpc` GET (query) requests for one procedure name
@@ -64,5 +64,63 @@ export function captureTrpcProcedureCalls(
   return {
     calls,
     dispose: () => page.off("request", onRequest),
+  };
+}
+
+type QueryEntry = Record<string, object>;
+type QueryRewrite = (entry: QueryEntry) => QueryEntry;
+interface InputMatch {
+  name: string;
+  value: string;
+}
+
+export function rewriteQuery(
+  route: Route,
+  procedure: string,
+  rewrite: QueryRewrite,
+  inputKey?: InputMatch,
+): Promise<void> {
+  return rewriteQueries(route, { [procedure]: rewrite }, inputKey);
+}
+
+/** Rewrite the named queries together; sibling entries of a shared batch stay intact. */
+export async function rewriteQueries(
+  route: Route,
+  rewrites: Record<string, QueryRewrite>,
+  inputKey?: InputMatch,
+): Promise<void> {
+  const request = route.request();
+  const url = new URL(request.url());
+  const paths = decodeURIComponent(url.pathname.split("/api/trpc/")[1] ?? "").split(",");
+  if (request.method() !== "GET") return route.fallback();
+  const batch = url.searchParams.has("batch");
+  const input = JSON.parse(url.searchParams.get("input") ?? "{}") as {
+    json?: Record<string, string>;
+  } & Record<string, { json?: Record<string, string> }>;
+  const matched = paths.map((procedure, index) => {
+    const entry = batch ? input[String(index)] : input;
+    return !inputKey || entry?.json?.[inputKey.name] === inputKey.value
+      ? rewrites[procedure]
+      : undefined;
+  });
+  if (!matched.some(Boolean)) return route.fallback();
+  const response = await route.fetch();
+  const payload = (await response.json()) as QueryEntry | QueryEntry[];
+  const rewriteEntry = (entry: QueryEntry, index: number) => matched[index]?.(entry) ?? entry;
+  await route.fulfill({
+    response,
+    json: Array.isArray(payload) ? payload.map(rewriteEntry) : rewriteEntry(payload, 0),
+  });
+}
+
+export function actionReadFailure() {
+  return {
+    error: {
+      json: {
+        message: "Fixture action read failure",
+        code: -32603,
+        data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+      },
+    },
   };
 }

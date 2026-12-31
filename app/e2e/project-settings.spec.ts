@@ -1210,7 +1210,9 @@ test("uncovered and cancelled attachment forms leave no repository or project cr
   await page.getByTestId("project-remote-attach-open").click();
   const panel = page.getByTestId("project-remote-form");
   await panel.getByTestId("project-remote-url-input").fill(fakeGitLab.repoUrl);
-  await expect(panel.getByTestId("project-remote-coverage")).toContainText("Not connected");
+  await expect(panel.getByTestId("project-remote-coverage-blocked")).toContainText(
+    "No integration covers this repository.",
+  );
   await expect(panel.getByTestId("project-remote-submit")).toBeDisabled();
   await panel.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(panel).toBeHidden();
@@ -1250,6 +1252,7 @@ test("App-covered settings do not register a direct hook; a PAT-backed GitLab at
     repositorySelection: "selected",
     repositories: [fullName],
     state: "active",
+    pushReady: true,
   });
   const app = await client.e2e.seedRepositoryProject.mutate({
     accountId,
@@ -1259,6 +1262,7 @@ test("App-covered settings do not register a direct hook; a PAT-backed GitLab at
       defaultBranch: "main",
       gitProvider: "github",
       forgeRepoId: "1",
+      gitToken: null,
     },
   });
   const pat = await client.e2e.seedRepositoryProject.mutate({
@@ -3503,7 +3507,17 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     // Another tab removes it again, and the refresh after that fails.
     f.retire(project.id, "docs");
     f.refuseNext("get", "INTERNAL_SERVER_ERROR", "Synthetic remotes read failure.");
+    const failedRefresh = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return (
+        response.request().method() === "GET" &&
+        url.pathname.includes("projectRemotes.get") &&
+        url.searchParams.get("input")?.includes(project.id) === true &&
+        (response.status() === 207 || response.status() === 500)
+      );
+    });
     await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
+    expect(await (await failedRefresh).finished()).toBeNull();
     await expect
       .poll(() => callsFor(f, "projectRemotes.get", project.id, before).length, {
         timeout: UI_TIMEOUT,

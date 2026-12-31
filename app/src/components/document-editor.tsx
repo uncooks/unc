@@ -1266,14 +1266,56 @@ function LoadedDocumentEditor({
 
       {document.released ? <DocumentReleasedNotice /> : null}
 
-      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-        {/* Conflict and remote-edit notices overlay the body so a notice arriving
-            during a write does not move the text. A sync stop belongs by Save. */}
-        <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex flex-col gap-2 p-5">
+      {/* Provider facts, the canvas-mirror rebuild control and the revision
+            history all live in `DocumentMetaPanel`. What stays here is the
+            editing conversation, which the notices above the Save row carry. */}
+      {/* `overflow-anchor: none` is load-bearing. A Canvas merge replaces the
+            changed blocks of the ProseMirror document, so their heights
+            re-measure — and Chrome's scroll anchoring answers that by moving
+            `scrollTop` to keep the anchor node it picked visually still, which
+            scrolled this column 250px out from under the caret. Anchoring is
+            usually the thing that PREVENTS jumps; here the content it anchors to
+            is what changed, so it is the cause. Turning it off keeps the reader
+            where they were, which is the whole point of merging in place. */}
+      <div
+        data-testid="document-editor-body"
+        className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto [overflow-anchor:none] px-5 py-5"
+      >
+        {/* One editor over the whole body. The surface is the memory
+              editor's: the same border, radius and ground, growing with the
+              document so the column above stays the only scroller. */}
+        <div
+          ref={setBodyRoot}
+          data-testid="document-body"
+          {...editorAsync}
+          className="async-delegate relative flex min-w-0 flex-col"
+        >
+          <MilkdownEditor
+            editable={contentEditable}
+            enableMentions
+            className="async-target min-h-[40vh] rounded-[var(--radius-8)] border border-[var(--line)] bg-[var(--content)] p-3 text-sm"
+            placeholder="Write the document in Markdown"
+            ariaLabel="Document body"
+            value={editorBody}
+            onChange={setEditorBody}
+            projectId={document.projectId}
+            taskId={document.task?.id}
+            onMetaEnter={saveFromKeyboard}
+            repoUrl={repoUrl}
+            defaultBranch={defaultBranch}
+            composerRef={composerRef}
+          />
+        </div>
+      </div>
+      {/* Between the scroller and the Save row: a notice arriving while someone
+          types takes its height from the end of the scroller, so it neither
+          covers the text nor moves the line being edited. */}
+      {conflict || remoteWarning || remoteOverwriteNotice || syncNotice ? (
+        <div className="flex shrink-0 flex-col gap-2 px-5 py-2">
           {conflict ? (
             <Alert
               variant="destructive"
-              className="pointer-events-auto w-auto shadow-md"
+              className="shrink-0 wrap-anywhere"
               data-testid="document-conflict"
             >
               <AlertTitle>Version conflict</AlertTitle>
@@ -1292,81 +1334,22 @@ function LoadedDocumentEditor({
               </AlertDescription>
             </Alert>
           ) : null}
-
           {remoteWarning ? (
-            <Alert
-              className="pointer-events-auto w-auto shadow-md"
-              data-testid="document-canvas-remote-warning"
-            >
+            <Alert className="shrink-0" data-testid="document-canvas-remote-warning">
               <AlertTitle>Someone is editing this Canvas in Slack.</AlertTitle>
             </Alert>
           ) : null}
-
           {remoteOverwriteNotice ? (
-            <Alert
-              variant="destructive"
-              className="pointer-events-auto w-auto shadow-md"
-              data-testid="document-canvas-overlap"
-            >
+            <Alert variant="destructive" className="shrink-0" data-testid="document-canvas-overlap">
               <AlertTitle>
                 Canvas changed in Slack. Slack&apos;s latest content was loaded and overlapping
                 local changes were discarded.
               </AlertTitle>
             </Alert>
           ) : null}
+          {syncNotice}
         </div>
-
-        {/* Provider facts, the canvas-mirror rebuild control and the revision
-            history all live in `DocumentMetaPanel`. What stays here is the
-            editing conversation: a conflict to resolve, and the two Slack
-            notices that explain why the text under the cursor just changed. */}
-        {/* `overflow-anchor: none` is load-bearing. A Canvas merge replaces the
-            changed blocks of the ProseMirror document, so their heights
-            re-measure — and Chrome's scroll anchoring answers that by moving
-            `scrollTop` to keep the anchor node it picked visually still, which
-            scrolled this column 250px out from under the caret. Anchoring is
-            usually the thing that PREVENTS jumps; here the content it anchors to
-            is what changed, so it is the cause. Turning it off keeps the reader
-            where they were, which is the whole point of merging in place. */}
-        <div
-          data-testid="document-editor-body"
-          className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto [overflow-anchor:none] px-5 py-5"
-        >
-          {/* One editor over the whole body. The surface is the memory
-              editor's: the same border, radius and ground, growing with the
-              document so the column above stays the only scroller. */}
-          <div
-            ref={setBodyRoot}
-            data-testid="document-body"
-            {...editorAsync}
-            className="async-delegate relative flex min-w-0 flex-col"
-          >
-            <MilkdownEditor
-              editable={contentEditable}
-              enableMentions
-              className="async-target min-h-[40vh] rounded-[var(--radius-8)] border border-[var(--line)] bg-[var(--content)] p-3 text-sm"
-              placeholder="Write the document in Markdown"
-              ariaLabel="Document body"
-              value={editorBody}
-              onChange={setEditorBody}
-              projectId={document.projectId}
-              taskId={document.task?.id}
-              onMetaEnter={saveFromKeyboard}
-              repoUrl={repoUrl}
-              defaultBranch={defaultBranch}
-              composerRef={composerRef}
-            />
-          </div>
-        </div>
-      </div>
-      {/* The draft's submit row, fixed under the scroller where the comment
-          bar sits in view mode: a long document never pushes Save off-screen.
-          The rationale goes to the audit log with the revision. It opens on a
-          default — "Initial" for the first revision, "User update" after — so a
-          save never stalls on the field, and the author replaces it when the
-          change deserves a reason of its own. Promote and Delete are in the
-          header's `DocumentActionsMenu`. */}
-      {syncNotice ? <div className="shrink-0 px-5 py-2">{syncNotice}</div> : null}
+      ) : null}
       {saveError ? (
         <p
           role="alert"
@@ -1376,6 +1359,13 @@ function LoadedDocumentEditor({
           {saveError}
         </p>
       ) : null}
+      {/* The draft's submit row, fixed under the scroller where the comment
+          bar sits in view mode: a long document never pushes Save off-screen.
+          The rationale goes to the audit log with the revision. It opens on a
+          default — "Initial" for the first revision, "User update" after — so a
+          save never stalls on the field, and the author replaces it when the
+          change deserves a reason of its own. Promote and Delete are in the
+          header's `DocumentActionsMenu`. */}
       <div ref={saveBar} className="comment-bar px-5" data-testid="document-save-bar">
         <div className="comment-bar-note async-delegate" {...editorAsync}>
           <ProseInput

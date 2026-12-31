@@ -32,6 +32,8 @@ interface PostCancellationGate {
 }
 let drafts: CommandDraftStore;
 
+const VALIDATION_REFUSAL = "The automatic validator did not finish.";
+
 const state = vi.hoisted(() => ({
   ready: true,
   role: "reviewer" as string | null,
@@ -98,7 +100,9 @@ vi.mock("@/hooks/use-task-heavy-slices", () => ({
       ],
       goalPlanValidatorRoleId: state.role,
       defaultValidatorRoleId: null,
-      planValidationUnavailable: state.unavailable ? { planId: "plan" } : null,
+      planValidationUnavailable: state.unavailable
+        ? { planId: "plan", reason: VALIDATION_REFUSAL }
+        : null,
     },
     slices: {
       validation: {
@@ -253,6 +257,20 @@ function planView(options: Parameters<typeof PlanApprovalView>[0]) {
   return tree;
 }
 
+function planChildren(node: ReactElement<{ children?: ReactNode }>): ReactNode {
+  // The tooltip owns the wrapper, but the controls and their props are the
+  // subjects of these assertions. Materialize the wrapper's render prop.
+  if (
+    typeof node.type === "function" &&
+    node.type.name === "ControlHint" &&
+    isValidElement<{ children: (describedBy?: string) => ReactNode; hint?: string }>(node) &&
+    typeof node.props.children === "function"
+  ) {
+    return node.props.children(node.props.hint ? "control-reason" : undefined);
+  }
+  return node.props.children;
+}
+
 function controls(
   approvalStatus: "pending" | "approved" | "rejected" = "pending",
   mode: "approve" | "readonly" = "approve",
@@ -290,7 +308,7 @@ function controls(
       }>
     ).props;
     if (typeof props["data-testid"] === "string") found[props["data-testid"]] = props;
-    visit(props.children);
+    visit(planChildren(node as ReactElement<{ children?: ReactNode }>));
     visit((props as { decisions?: ReactNode }).decisions);
     visit(props.render);
   }
@@ -350,7 +368,7 @@ function elements(node: ReactNode, out: PlanNode[] = []) {
   if (!isValidElement(node)) return out;
   const element = node as PlanNode;
   out.push(element);
-  elements(element.props.children, out);
+  elements(planChildren(element), out);
   elements(element.props.render, out);
   elements(element.props.decisions, out);
   elements(element.props.surfaceNote, out);
@@ -882,6 +900,60 @@ it("requires the goal role for every validation entry point even with a regular 
   state.unavailable = true;
   expect(controls("pending", "approve", [], options)["plan-validation-retry"]).toBeUndefined();
 });
+it.each(["reviewer", null])(
+  "keeps the unavailable reason in the decision tray with role %s",
+  (role) => {
+    state.unavailable = true;
+    state.role = role;
+    const tree = elements(
+      planView({
+        projectId: "project",
+        taskId: "goal",
+        isGoal: true,
+        plan: { id: "plan", content: "Goal Plan", approvalStatus: "pending" },
+        compareWith: null,
+        mode: "approve",
+        validations: [],
+        hasValidator: false,
+        planAttempts: 0,
+        validationEffort: "off",
+        onOpenValidation: vi.fn(),
+      }),
+    );
+    const tray = must(
+      tree.find(({ props }) => props.verb === "send"),
+      "plan decision tray",
+    );
+    const decisionNodes = elements(tray.props.decisions);
+    interface HintProps {
+      hint?: string;
+      testId?: string;
+      focusLabel?: string;
+      children: (describedBy: string) => ReactNode;
+    }
+    const unavailableHints = (nodes: ReactNode[]) =>
+      nodes.filter(
+        (node): node is ReactElement<HintProps> =>
+          isValidElement<HintProps>(node) &&
+          typeof node.type === "function" &&
+          node.type.name === "ControlHint" &&
+          node.props.testId === "plan-validation-unavailable-reason",
+      );
+    expect(unavailableHints(tree)).toHaveLength(1);
+    const hint = must(unavailableHints(decisionNodes)[0], "validation unavailable hint").props;
+    expect(hint.hint).toBe(VALIDATION_REFUSAL);
+    expect(hint.focusLabel).toBe("Validation unavailable");
+    const labels = elements(hint.children("validation-unavailable")).filter(
+      ({ props }) => props["data-testid"] === "plan-validation-unavailable",
+    );
+    expect(labels).toHaveLength(1);
+    expect(labels[0]?.props.children).toBe("Validation unavailable");
+    expect(
+      decisionNodes.some(({ props }) => props["data-testid"] === "plan-validation-retry"),
+    ).toBe(Boolean(role));
+  },
+);
+
 it("offers Retry for a pending goal with its role witness", () => {
   state.unavailable = true;
   const button = controls()["plan-validation-retry"];
@@ -921,7 +993,7 @@ describe("plan drawer decision feedback", () => {
     return [
       node,
       ...Children.toArray(node.props.decisions).flatMap(elements),
-      ...Children.toArray(node.props.children).flatMap(elements),
+      ...Children.toArray(planChildren(node)).flatMap(elements),
     ];
   }
 
