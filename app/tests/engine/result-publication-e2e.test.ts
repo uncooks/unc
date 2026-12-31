@@ -25,6 +25,7 @@ import { ProviderDispatchLeaseExpired } from "@/server/db/provider-dispatch-cont
 import {
   FORGE_PUBLICATION_SETTLE_MS,
   readForgePublicationProbe,
+  settleForgeManualPush,
   settleForgePublicationProbe,
 } from "@/server/e2e/forge-fixture";
 import {
@@ -1584,6 +1585,44 @@ describe("exact Result publication outbox", () => {
       }
       expect(await createJournal(db, seeded.taskId)).toEqual([journal]);
       expect(provider.createPullRequest).toHaveBeenCalledOnce();
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("waits through a rearmed manual push and reports only terminal settlement", async () => {
+    const { db, pglite, seeded } = await fixture(471);
+    try {
+      const id = ulid();
+      const pushId = ulid();
+      await db.insert(taskEffects).values({
+        id,
+        taskId: seeded.taskId,
+        effectKind: "git_push",
+        target: pushId,
+        originCycle: 1,
+        payload: { pushId },
+        state: "pending",
+      });
+      const states = ["leased", "pending", "succeeded"] as const;
+      const wait = vi.fn(async () => {
+        const state = states[wait.mock.calls.length - 1];
+        if (!state) throw new Error("Waited past terminal settlement");
+        await db
+          .update(taskEffects)
+          .set({
+            state,
+            leaseToken: state === "leased" ? id : null,
+            leaseExpiresAt: state === "leased" ? new Date("2099-01-01T00:00:00Z") : null,
+          })
+          .where(eq(taskEffects.id, id));
+      });
+      await expect(settleForgeManualPush(db, id, { wait })).resolves.toBe("succeeded");
+      expect(wait).toHaveBeenCalledTimes(states.length);
+
+      await db.update(taskEffects).set({ state: "dead" }).where(eq(taskEffects.id, id));
+      await expect(settleForgeManualPush(db, id, { wait })).resolves.toBe("failed");
+      expect(wait).toHaveBeenCalledTimes(states.length);
     } finally {
       await destroyTestDatabase(pglite);
     }

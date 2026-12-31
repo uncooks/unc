@@ -6,12 +6,14 @@ import {
 } from "./db-bootstrap-sql";
 import {
   PostgresAdminQueue,
+  postgresCaseGuard,
   trackOwnedPostgresPool,
   registerPostgresFileCleanup,
 } from "./postgres-pool-ownership";
 import { sqlProfileFixture } from "./sql-profile/context";
 import { capturePostgresServerStats } from "./sql-profile/postgres-server";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
+import { flushBackgroundWork } from "@/server/engine/background";
 /**
  * Real-PostgreSQL test harness — the ONLY lane in this repo that can prove a
  * concurrency claim.
@@ -698,6 +700,10 @@ export interface PostgresTestEnv {
    * Declare an independent actor. Its max=1 pool connects on first query;
    * eager:true connects immediately for upfront PID/idle-backend proofs.
    * Actors never share pools and can genuinely block on each other's locks.
+   *
+   * A session acquired in a case, including its `beforeEach`, ends after that
+   * case's own cleanup. Acquire a session that several cases share in
+   * `beforeAll`; it stays open until `destroy()`.
    */
   session(
     name: string,
@@ -739,8 +745,9 @@ export interface PostgresTestEnv {
 
   /**
    * A multi-connection pool for code under test that needs a production-like
-   * pool (`setTestDb`). `destroy()` ends it and waits for every socket to close
-   * before dropping the database.
+   * pool (`setTestDb`). It follows the lifetime rule of `session()`: a case's
+   * pool closes with the case, a shared one in `destroy()`, which waits for
+   * every socket to close before dropping the database.
    */
   pool(max: number): Pool;
 
@@ -752,7 +759,11 @@ export interface PostgresTestEnv {
    */
   retireBackends(keep: readonly PostgresSession[]): Promise<void>;
 
-  /** Ends every session and pool, then drops the throwaway database/schema. */
+  /**
+   * Ends every session and pool still open, then drops the throwaway
+   * database/schema. Close errors a finished case already reported are not
+   * reported again.
+   */
   destroy(): Promise<void>;
 }
 
@@ -1170,21 +1181,21 @@ async function createPostgresTestEnvImpl(
   const adminKey = `${owner}\0${requireUrl()}`;
   const baseUrl = requireUrl();
   const custom = opts.templateBuild !== undefined;
-  let administration = custom ? undefined : fileAdmins.get(adminKey);
-  if (!administration) {
-    administration = newAdmin(baseUrl, custom, owner, opts.templateBuild?.applicationName);
-    if (!custom) fileAdmins.set(adminKey, administration);
-  }
-  const adminOwner = administration;
+  const fileAdmin = fileAdmins.get(adminKey) ?? newAdmin(baseUrl, false, owner);
+  fileAdmins.set(adminKey, fileAdmin);
+  // A custom template is built on its own backend, which ends with the creation;
+  // the file's administration drops the environment later.
+  const creator = custom
+    ? newAdmin(baseUrl, true, owner, opts.templateBuild?.applicationName)
+    : fileAdmin;
 
   const isApp = opts.schema.kind === "app";
   const scratchName = scratchDatabaseName(opts.label);
   const sessionUrl = isApp ? withDatabase(baseUrl, scratchName) : baseUrl;
   const schemaName = isApp ? "public" : scratchName;
   const state = { created: false };
-
-  try {
-    await adminOwner.run(async (admin) => {
+  const create = () =>
+    creator.run(async (admin) => {
       if (isApp) {
         const template = await ensureTemplateDatabase(
           admin,
@@ -1192,8 +1203,9 @@ async function createPostgresTestEnvImpl(
           opts.templateBuild ?? ordinaryTemplateBuild,
         );
         await createFromTemplate(admin, scratchName, template, () => {
-          adminOwner.retry();
+          creator.retry();
         });
+        state.created = true;
       } else {
         await admin.query(`CREATE SCHEMA ${quoteIdent(scratchName)}`);
         state.created = true;
@@ -1208,24 +1220,39 @@ async function createPostgresTestEnvImpl(
         }
       }
     });
-  } catch (err) {
+  const drop = () =>
+    fileAdmin.run(async (admin) => {
+      if (isApp) {
+        await capturePostgresServerStats(admin, scratchName);
+        await admin.query(`DROP DATABASE IF EXISTS ${quoteIdent(scratchName)} WITH (FORCE)`);
+      } else {
+        await admin.query(`DROP SCHEMA IF EXISTS ${quoteIdent(scratchName)} CASCADE`);
+      }
+    });
+
+  // No caller or file cleanup knows the scratch object yet, so any failure here,
+  // including one while closing the creating backend, drops it.
+  const failures: Error[] = [];
+  const attempt = async (step: () => Promise<void>) => {
     try {
-      if (state.created)
-        await adminOwner.run(async (admin) => {
-          await admin.query(
-            isApp
-              ? `DROP DATABASE IF EXISTS ${quoteIdent(scratchName)} WITH (FORCE)`
-              : `DROP SCHEMA IF EXISTS ${quoteIdent(scratchName)} CASCADE`,
-          );
-        });
-    } finally {
-      if (custom) await adminOwner.close();
+      await step();
+    } catch (error) {
+      failures.push(error instanceof Error ? error : new Error(String(error)));
     }
-    throw err;
-  }
+  };
+  await attempt(create);
+  if (custom) await attempt(() => creator.close());
+  if (failures.length > 0 && state.created) await attempt(drop);
+  if (failures.length > 1)
+    throw new AggregateError(
+      failures,
+      `PostgreSQL environment creation failed: ${failures.map((error) => error.message).join("; ")}`,
+    );
+  if (failures[0]) throw failures[0];
 
   const searchPath = isApp ? null : scratchName;
   const sessions: PostgresSession[] = [];
+  let destruction: Promise<void> | undefined;
   // Numbered synchronously, before the first await. Taking the number from
   // `sessions.length` handed the same `application_name` to every session of a
   // `Promise.all([env.session(...), env.session(...)])`, and `pg_blocking_pids`
@@ -1251,6 +1278,24 @@ async function createPostgresTestEnvImpl(
   }
   const endedSessions = new WeakSet<PostgresSession>();
   const pools: Pool[] = [];
+  // Handles whose case already closed them and reported the outcome.
+  const closedByCase = new WeakSet<PostgresSession | Pool>();
+  function closeWithCase(target: PostgresSession | Pool, close: () => Promise<void>): void {
+    postgresCaseGuard().register({
+      flush: flushBackgroundWork,
+      close: () => {
+        // The case destroyed the environment itself, which closed and reported this handle.
+        if (destruction)
+          return destruction.then(
+            () => undefined,
+            () => undefined,
+          );
+        closedByCase.add(target);
+        return close();
+      },
+    });
+  }
+  closeWithCase(control, () => closePool(control));
 
   function pool(max: number): Pool {
     const pool = makePool(
@@ -1265,6 +1310,7 @@ async function createPostgresTestEnvImpl(
     );
     trackBackendPids(pool, pool);
     pools.push(pool);
+    closeWithCase(pool, () => closePool(pool));
     return pool;
   }
 
@@ -1333,6 +1379,7 @@ async function createPostgresTestEnvImpl(
       },
     };
     sessions.push(entry);
+    closeWithCase(entry, () => entry.end());
     if (options.eager) {
       const client = await getPool().connect();
       client.release();
@@ -1499,7 +1546,9 @@ async function createPostgresTestEnvImpl(
     const retired = [...sessions.filter((entry) => !kept.has(entry)), ...pools];
     const pids = retired.flatMap((target) => [...(backendPids.get(target) ?? [])]);
     await Promise.all(
-      retired.map((target) => (target instanceof Pool ? closePool(target) : target.end())),
+      retired
+        .filter((target) => !closedByCase.has(target))
+        .map((target) => (target instanceof Pool ? closePool(target) : target.end())),
     );
     if (pids.length === 0) return;
     // A closed socket only starts the server-side exit. pg_terminate_backend's
@@ -1518,7 +1567,6 @@ async function createPostgresTestEnvImpl(
       );
   }
 
-  let destruction: Promise<void> | undefined;
   const destroyOnce = sqlProfileFixture(
     "destroyPostgresTestEnv",
     async function destroy(): Promise<void> {
@@ -1526,9 +1574,10 @@ async function createPostgresTestEnvImpl(
       await runPostgresCleanup([
         async () => {
           const results = await Promise.allSettled([
-            ...sessions.map((session) => session.end()),
-            closePool(control),
-            ...pools.map(closePool),
+            ...sessions
+              .filter((session) => !closedByCase.has(session))
+              .map((session) => session.end()),
+            ...[control, ...pools].filter((pool) => !closedByCase.has(pool)).map(closePool),
           ]);
           const failures = results.filter((result) => result.status === "rejected");
           if (failures.length)
@@ -1539,22 +1588,7 @@ async function createPostgresTestEnvImpl(
               "PostgreSQL resource closure failed",
             );
         },
-        async () => {
-          try {
-            await adminOwner.run(async (admin) => {
-              if (isApp) {
-                await capturePostgresServerStats(admin, scratchName);
-                await admin.query(
-                  `DROP DATABASE IF EXISTS ${quoteIdent(scratchName)} WITH (FORCE)`,
-                );
-              } else {
-                await admin.query(`DROP SCHEMA IF EXISTS ${quoteIdent(scratchName)} CASCADE`);
-              }
-            });
-          } finally {
-            if (custom) await adminOwner.close();
-          }
-        },
+        drop,
       ]);
     },
   );
