@@ -575,11 +575,14 @@ function LoadedDocumentEditor({
   const reloadLatest = async (): Promise<string | null> => {
     setIsReloading(true);
     try {
-      await utils.document.get.invalidate(input);
+      // Read outside the query cache: a failed read there replaces this editor
+      // with the load error, along with the draft and the dialog that asked.
       const draft = await reloadLatestDocumentDraft(input, (selector) =>
-        utils.document.get.fetch(selector),
+        utils.client.document.get.query(selector),
       );
       applyDraft(draft);
+      // By project: a drawer opened from a link reads the document by number.
+      await utils.document.get.invalidate({ projectId: document.projectId });
       router.refresh();
       return null;
     } catch (error) {
