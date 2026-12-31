@@ -56,6 +56,18 @@ export const SETTINGS_ROW_STACK_NARROW =
   "max-sm:has-[[data-slot=popover-trigger]:not([data-variant=picker])]:flex-col max-sm:has-[[data-slot=popover-trigger]:not([data-variant=picker])]:items-stretch max-sm:has-[[data-slot=popover-trigger]:not([data-variant=picker])]:gap-1.5 " +
   "max-sm:has-[[data-slot=input]]:flex-col max-sm:has-[[data-slot=input]]:items-stretch max-sm:has-[[data-slot=input]]:gap-1.5";
 
+/**
+ * Opt-in `className` for a `SettingsRow` whose segmented control sits beside a
+ * full-sentence description. The control has a fixed width, so in a narrow pane
+ * the description wraps to a word or two per line.
+ *
+ * Keyed on the settings pane, not the viewport: from `sm` up the modal shows
+ * its tab rail, so a 640px window leaves a pane narrower than a phone. Only
+ * works inside the settings modal, which declares `@container/settings`.
+ */
+export const SETTINGS_ROW_STACK_NARROW_PANE =
+  "@max-[40rem]/settings:flex-col @max-[40rem]/settings:items-stretch @max-[40rem]/settings:gap-1.5";
+
 // ---------------------------------------------------------------------------
 // Section
 // ---------------------------------------------------------------------------

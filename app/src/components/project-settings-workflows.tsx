@@ -68,6 +68,7 @@ import {
   SettingsRow,
   SettingsSection,
   SettingsTable,
+  SETTINGS_ROW_STACK_NARROW_PANE,
   rowActivation,
 } from "@/components/ui/settings";
 import { useSettingsSubview } from "@/components/settings/settings-modal-shell";
@@ -905,6 +906,7 @@ function WorkflowForm({
           </ControlHint>
         }
         description={WORKFLOW_KINDS.find((k) => k.value === wfKind)?.description}
+        className={SETTINGS_ROW_STACK_NARROW_PANE}
       >
         <ToggleGroup
           value={[wfKind]}
@@ -951,6 +953,7 @@ function WorkflowForm({
         <SettingsRow
           label="Delegation"
           description={DELEGATION_STYLES.find((d) => d.value === wfDelegation)?.description}
+          className={SETTINGS_ROW_STACK_NARROW_PANE}
         >
           <ToggleGroup
             value={[wfDelegation]}
