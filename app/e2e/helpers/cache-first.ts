@@ -25,17 +25,13 @@ export async function holdCacheNetwork(page: Page) {
   });
   const frames: { socket: WebSocketRoute; message: string | Buffer }[] = [];
   let released = false;
-  // Continues still in flight. `dispose` waits for them before unrouting: a
-  // continue that races the unroute can fail, and the request then never
-  // reaches the server.
-  const continuing = new Set<Promise<void>>();
+  let disposed = false;
+  const isDisposed = () => disposed;
   const handler = async (route: Route) => {
+    if (isDisposed()) return route.fallback();
     markStarted();
     await pending;
-    const done = route.continue().catch(() => undefined);
-    continuing.add(done);
-    await done;
-    continuing.delete(done);
+    await (isDisposed() ? route.fallback() : route.continue()).catch(() => undefined);
   };
   await page.route("**/api/trpc/**", handler);
   await page.routeWebSocket(/\/ws\/(?:ui|user)(?:\?|$)/, (socket) => {
@@ -56,10 +52,11 @@ export async function holdCacheNetwork(page: Page) {
   return {
     started,
     release,
-    dispose: async () => {
+    dispose: () => {
+      // Keep interception enabled for requests that start while the gate is being released.
+      disposed = true;
       release();
-      await Promise.all(continuing);
-      await page.unroute("**/api/trpc/**", handler);
+      return Promise.resolve();
     },
   };
 }
@@ -128,8 +125,10 @@ export async function holdCacheNetworkStaged<Name extends string>(
     Name,
     StageControl
   >;
-  const continuing = new Set<Promise<void>>();
+  let disposed = false;
+  const isDisposed = () => disposed;
   const handler = async (route: Route) => {
+    if (isDisposed()) return route.fallback();
     const procedures = trpcProcedures(route.request().url());
     const name = names.find((candidate) => options.stages[candidate](procedures));
     if (name) {
@@ -138,10 +137,7 @@ export async function holdCacheNetworkStaged<Name extends string>(
       stage.markStarted();
       await stage.pending;
     }
-    const done = route.continue().catch(() => undefined);
-    continuing.add(done);
-    await done;
-    continuing.delete(done);
+    await (isDisposed() ? route.fallback() : route.continue()).catch(() => undefined);
   };
   await page.route("**/api/trpc/**", handler);
   const wsStage = heldStage();
@@ -149,15 +145,16 @@ export async function holdCacheNetworkStaged<Name extends string>(
   const frames: { socket: WebSocketRoute; message: string | Buffer }[] = [];
   let uiSockets = 0;
   const { connectAfter } = options;
+  const disposal = Promise.withResolvers<null>();
   if (connectAfter)
     await page.routeWebSocket(/\/ws\/user(?:\?|$)/, async (socket) => {
-      await connectAfter.user;
+      await Promise.race([connectAfter.user, disposal.promise]);
       socket.connectToServer();
     });
   if (options.ws) {
     await page.routeWebSocket(/\/ws\/ui(?:\?|$)/, async (socket) => {
-      uiSockets += 1;
-      await connectAfter?.ui;
+      if (!disposed) uiSockets += 1;
+      if (connectAfter) await Promise.race([connectAfter.ui, disposal.promise]);
       const server = socket.connectToServer();
       socket.onMessage((message) => {
         server.send(message);
@@ -183,18 +180,19 @@ export async function holdCacheNetworkStaged<Name extends string>(
     release: releaseWs,
     /** Buffer frames again until the next `release`. */
     hold: () => {
-      wsReleased = false;
+      if (!disposed) wsReleased = false;
     },
   };
   return {
     stages: stages as Record<Name, HeldStage>,
     ws,
     uiSockets: () => uiSockets,
-    dispose: async () => {
+    dispose: () => {
+      disposed = true;
       for (const name of names) stages[name].release();
       releaseWs();
-      await Promise.all(continuing);
-      await page.unroute("**/api/trpc/**", handler);
+      disposal.resolve(null);
+      return Promise.resolve();
     },
   };
 }

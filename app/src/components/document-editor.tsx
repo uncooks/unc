@@ -555,9 +555,9 @@ function LoadedDocumentEditor({
     },
   });
   // Delete's mutation lives here while its menu item is in
-  // `DocumentActionsMenu`: it CASes on the draft's base version. The menu calls
-  // it through the published view, and its dialog shows every refusal together
-  // with the reload a stale version needs.
+  // `DocumentActionsMenu`: it CASes on the draft's base version, or on the
+  // later one its dialog has read. The menu calls it through the published
+  // view, and its dialog shows every refusal.
   const remove = trpc.document.delete.useMutation({
     onSuccess: async (result) => {
       await Promise.all([
@@ -575,8 +575,8 @@ function LoadedDocumentEditor({
   const reloadLatest = async (): Promise<string | null> => {
     setIsReloading(true);
     try {
-      // Read outside the query cache: a failed read there replaces this editor
-      // with the load error, along with the draft and the dialog that asked.
+      // Read outside the query cache: a failed read there replaces this editor,
+      // and the draft in it, with the load error.
       const draft = await reloadLatestDocumentDraft(input, (selector) =>
         utils.client.document.get.query(selector),
       );
@@ -635,17 +635,17 @@ function LoadedDocumentEditor({
   // callback depending on one is itself new every render — which is exactly the
   // loop above. The ref carries the live values; the callbacks are made once.
   const baseVersion = base.version;
-  const actionsRef = useRef({ remove, remirror, reloadLatest, input, baseVersion, document });
+  const actionsRef = useRef({ remove, remirror, input, baseVersion, document });
   useEffect(() => {
-    actionsRef.current = { remove, remirror, reloadLatest, input, baseVersion, document };
+    actionsRef.current = { remove, remirror, input, baseVersion, document };
   });
-  const deleteDocument = useCallback(async (deleteRationale: string) => {
+  const deleteDocument = useCallback(async (deleteRationale: string, readVersion?: number) => {
     const current = actionsRef.current;
     try {
       await current.remove.mutateAsync({
         projectId: current.document.projectId,
         documentId: current.document.id,
-        version: current.baseVersion,
+        version: readVersion ?? current.baseVersion,
         rationale: deleteRationale,
       });
       return null;
@@ -659,7 +659,6 @@ function LoadedDocumentEditor({
       return { message: errorText(error, "Could not delete the document"), stale: false };
     }
   }, []);
-  const reloadPublished = useCallback(() => actionsRef.current.reloadLatest(), []);
   const rebuildCanvas = useCallback(() => {
     const current = actionsRef.current;
     current.remirror.mutate(current.input);
@@ -676,8 +675,6 @@ function LoadedDocumentEditor({
       baseVersion,
       deleteDocument,
       deletePending: remove.isPending,
-      reloadLatest: reloadPublished,
-      reloadPending: isReloading,
       mirrorDegraded,
       rebuildCanvas,
       rebuildPending: remirror.isPending,
@@ -693,8 +690,6 @@ function LoadedDocumentEditor({
       baseVersion,
       deleteDocument,
       remove.isPending,
-      reloadPublished,
-      isReloading,
       mirrorDegraded,
       rebuildCanvas,
       remirror.isPending,

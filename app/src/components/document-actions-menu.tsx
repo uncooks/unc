@@ -35,6 +35,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useDocumentView } from "@/contexts/document-view";
+import { errorText } from "@/lib/error-text";
 
 /**
  * Promote to Library and Delete, in the header beside Edit (or the Kind
@@ -46,6 +47,7 @@ import { useDocumentView } from "@/contexts/document-view";
  */
 export function DocumentActionsMenu({ viewId }: { viewId: string }) {
   const view = useDocumentView(viewId);
+  const utils = trpc.useUtils();
   const [menuOpen, setMenuOpen] = useState(false);
   const [promoteOpen, setPromoteOpen] = useState(false);
   const [promotePending, setPromotePending] = useState(false);
@@ -56,6 +58,13 @@ export function DocumentActionsMenu({ viewId }: { viewId: string }) {
     message: string;
     stale: boolean;
   } | null>(null);
+  // What this dialog has read since a stale refusal. It belongs to the delete
+  // alone: the open draft keeps its text and the version it saves against.
+  const [readVersion, setReadVersion] = useState<number | null>(null);
+  const [reloadPending, setReloadPending] = useState(false);
+  // Counts reloads and closings, so a read left behind by a closed dialog
+  // neither blocks the next one nor ends its reload.
+  const reloadRun = useRef(0);
   const deleteHost = useRef<HTMLDivElement>(null);
   // The button reads the editor live; the rationale state lags it by 200ms.
   const deleteComposer = useRef<MilkdownComposerHandle | null>(null);
@@ -68,18 +77,17 @@ export function DocumentActionsMenu({ viewId }: { viewId: string }) {
   if (!canPromote && !canDelete) return null;
 
   // `host` is the dialog the action was pressed in: closed since, it is another
-  // element or none, and the refusal becomes a toast.
+  // element, leaving or gone.
+  const deleteDialogStillOpen = (host: HTMLDivElement | null) =>
+    host !== null &&
+    host === deleteHost.current &&
+    host.dataset.documentId === document.id &&
+    actionSurfaceIsVisible(host);
   const showDeleteRefusal = (
     host: HTMLDivElement | null,
     refusal: { message: string; stale: boolean },
   ) => {
-    if (
-      host !== null &&
-      host === deleteHost.current &&
-      host.dataset.documentId === document.id &&
-      actionSurfaceIsVisible(host)
-    )
-      setDeleteError({ documentId: document.id, ...refusal });
+    if (deleteDialogStillOpen(host)) setDeleteError({ documentId: document.id, ...refusal });
     else toast.error(refusal.message);
   };
 
@@ -87,28 +95,39 @@ export function DocumentActionsMenu({ viewId }: { viewId: string }) {
   // lands, keeping the text when it is refused.
   const submitDelete = async (typed: string) => {
     const rationale = typed.trim();
-    if (view.deletePending || view.reloadPending) return;
+    if (view.deletePending || reloadPending) return;
     const host = deleteHost.current;
     setDeleteError(null);
-    const refusal = await view.deleteDocument(rationale);
+    const refusal = await view.deleteDocument(rationale, readVersion ?? undefined);
     if (refusal === null) {
       setDeleteOpen(false);
       setDeleteRationale("");
+      setReadVersion(null);
     } else showDeleteRefusal(host, refusal);
   };
 
-  // The dialog stays open on the reloaded document, so deleting it is a second,
-  // deliberate press.
+  // The dialog stays open on the version it read, so deleting that one is a
+  // second, deliberate press.
   const reloadForDelete = async () => {
     const host = deleteHost.current;
-    const refusal = await view.reloadLatest();
-    if (refusal !== null) {
-      showDeleteRefusal(host, { message: refusal, stale: true });
-      return;
+    const run = ++reloadRun.current;
+    setReloadPending(true);
+    try {
+      // Read outside the query cache: a failed read there replaces the page,
+      // its draft and this dialog with the load error.
+      const latest = await utils.client.document.get.query({ projectId, documentId: document.id });
+      if (run !== reloadRun.current || !deleteDialogStillOpen(host)) return;
+      setReadVersion(latest.version);
+      setDeleteError(null);
+      deleteComposer.current?.focus("end");
+    } catch (error) {
+      showDeleteRefusal(host, {
+        message: errorText(error, "Could not reload the document"),
+        stale: true,
+      });
+    } finally {
+      if (run === reloadRun.current) setReloadPending(false);
     }
-    if (host === null || host !== deleteHost.current) return;
-    setDeleteError(null);
-    deleteComposer.current?.focus("end");
   };
 
   return (
@@ -181,6 +200,9 @@ export function DocumentActionsMenu({ viewId }: { viewId: string }) {
           if (view.deletePending) return;
           setDeleteOpen(next);
           setDeleteError(null);
+          setReadVersion(null);
+          reloadRun.current += 1;
+          setReloadPending(false);
         }}
       >
         <AlertDialogContent ref={deleteHost} data-document-id={document.id}>
@@ -217,7 +239,7 @@ export function DocumentActionsMenu({ viewId }: { viewId: string }) {
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={view.reloadPending}
+                  disabled={reloadPending}
                   onClick={() => {
                     void reloadForDelete();
                   }}
@@ -231,7 +253,7 @@ export function DocumentActionsMenu({ viewId }: { viewId: string }) {
             <AlertDialogCancel disabled={view.deletePending}>Cancel</AlertDialogCancel>
             <AlertDialogAction
               variant="destructive"
-              disabled={view.deletePending || view.reloadPending}
+              disabled={view.deletePending || reloadPending}
               onClick={(event) => {
                 event.preventDefault();
                 void submitDelete(deleteComposer.current?.getMarkdown() ?? deleteRationale);

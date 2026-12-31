@@ -1,4 +1,5 @@
 import { describe, expect, it, afterEach, vi } from "vitest";
+import type { Page, Route } from "@playwright/test";
 import {
   describeTrpcResponseFailures,
   isChromiumNetworkChange,
@@ -12,9 +13,206 @@ import { promisify } from "node:util";
 import { expectMergeParents, goalMergeCommand } from "../../e2e/helpers/behavioral-goal";
 
 import {
+  failCommandLookups,
+  gateCommandEvidence,
+  gateCommandProcedure,
+  REFUSAL_MESSAGE,
+} from "../../e2e/helpers/command-outbox";
+import { holdCacheNetwork, holdCacheNetworkStaged } from "../../e2e/helpers/cache-first";
+import { failNextDocumentReload } from "../../e2e/helpers/trpc-request-capture";
+
+import {
   waitForPublishedResultCard,
   type SlackCardState,
 } from "../../e2e/helpers/behavioral-slack";
+
+describe("browser request gate lifetime", () => {
+  function fixturePage() {
+    const route = vi
+      .fn<(pattern: string, handler: (route: Route) => Promise<void>) => Promise<void>>()
+      .mockResolvedValue(undefined);
+    const unroute = vi.fn().mockResolvedValue(undefined);
+    const page = {
+      route,
+      unroute,
+      routeWebSocket: vi.fn().mockResolvedValue(undefined),
+    } as object as Page;
+    return {
+      page,
+      dispatch: (request: Route, handler = -1) => {
+        const registration = route.mock.calls.at(handler);
+        if (!registration) throw new Error("Missing registered route");
+        return registration[1](request);
+      },
+      expectRetained: () => {
+        expect(unroute).not.toHaveBeenCalled();
+        for (const registration of route.mock.calls) expect(registration).toHaveLength(2);
+      },
+    };
+  }
+
+  function fixtureRequest(path: string, method = "GET") {
+    const response = {
+      json: vi
+        .fn()
+        .mockResolvedValue([{ result: { data: "first" } }, { result: { data: "second" } }]),
+    };
+    const route = {
+      request: () => ({
+        url: () => `http://localhost/api/trpc/${path}`,
+        method: () => method,
+        postData: () => '{"0":{"json":{"commandId":"command"}}}',
+      }),
+      fallback: vi.fn().mockResolvedValue(undefined),
+      continue: vi.fn().mockResolvedValue(undefined),
+      fetch: vi.fn().mockResolvedValue(response),
+      fulfill: vi.fn<(options: { body?: string }) => Promise<void>>().mockResolvedValue(undefined),
+    };
+    return { ...route, requestRoute: route as object as Route, response };
+  }
+
+  it("releases a held command without unregistering and leaves later commands to the next gate", async () => {
+    const { page, dispatch, expectRetained } = fixturePage();
+    const first = await gateCommandProcedure(page, "task.updateStatus");
+    const held = fixtureRequest("task.updateStatus?batch=1", "POST");
+    const running = dispatch(held.requestRoute);
+    expect(first.calls).toHaveLength(1);
+    expect(held.fallback).not.toHaveBeenCalled();
+    await first.dispose();
+    await running;
+    expect(held.fallback).toHaveBeenCalledOnce();
+
+    const later = fixtureRequest("task.updateStatus?batch=1", "POST");
+    await dispatch(later.requestRoute);
+    expect(later.fallback).toHaveBeenCalledOnce();
+    expect(first.calls).toHaveLength(1);
+
+    const second = await gateCommandProcedure(page, "task.updateStatus");
+    const refused = fixtureRequest("task.updateStatus?batch=1", "POST");
+    const runningSecond = dispatch(refused.requestRoute);
+    second.release("refuse");
+    await runningSecond;
+    expect(second.calls).toHaveLength(1);
+    expect(refused.fulfill.mock.calls[0]?.[0].body).toContain(REFUSAL_MESSAGE);
+    expectRetained();
+  });
+
+  it("passes an in-flight lookup response through unchanged when disposed", async () => {
+    const { page, dispatch, expectRetained } = fixturePage();
+    const gate = await failCommandLookups(page);
+    const failed = fixtureRequest("task.commandOutcomes,task.snapshot?batch=1");
+    await dispatch(failed.requestRoute);
+    expect(gate.failed()).toBe(1);
+
+    const pending = fixtureRequest("task.commandOutcomes?batch=1");
+    const fetched = Promise.withResolvers<typeof pending.response>();
+    pending.fetch.mockReturnValueOnce(fetched.promise);
+    const running = dispatch(pending.requestRoute);
+    expect(pending.fetch).toHaveBeenCalledOnce();
+    await gate.dispose();
+    fetched.resolve(pending.response);
+    await running;
+    expect(pending.fulfill).toHaveBeenCalledWith({ response: pending.response });
+    expect(pending.fallback).not.toHaveBeenCalled();
+
+    const later = fixtureRequest("task.commandOutcomes?batch=1");
+    await dispatch(later.requestRoute);
+    expect(later.fallback).toHaveBeenCalledOnce();
+    expect(later.fetch).not.toHaveBeenCalled();
+    expect(gate.failed()).toBe(1);
+    expectRetained();
+  });
+
+  it("unblocks held command evidence and ignores later reads", async () => {
+    const { page, dispatch, expectRetained } = fixturePage();
+    const gate = await gateCommandEvidence(page, undefined);
+    gate.hold();
+    const held = fixtureRequest("task.snapshot");
+    const running = dispatch(held.requestRoute);
+    expect(gate.count()).toBe(1);
+    expect(held.fallback).not.toHaveBeenCalled();
+    await gate.dispose();
+    await running;
+    expect(held.fallback).toHaveBeenCalledOnce();
+
+    const later = fixtureRequest("task.planSlice");
+    await dispatch(later.requestRoute);
+    expect(later.fallback).toHaveBeenCalledOnce();
+    expect(gate.count()).toBe(1);
+    expectRetained();
+  });
+
+  it.each(["all", "staged"] as const)(
+    "releases %s cache reads without unregistering",
+    async (kind) => {
+      const { page, dispatch, expectRetained } = fixturePage();
+      const match = vi.fn(() => true);
+      const stages = { snapshot: match };
+      const gate =
+        kind === "all"
+          ? await holdCacheNetwork(page)
+          : await holdCacheNetworkStaged(page, { stages, ws: false });
+      const held = fixtureRequest("task.snapshot");
+      const running = dispatch(held.requestRoute);
+      await ("started" in gate ? gate.started : gate.stages.snapshot.started);
+      expect(held.fallback).not.toHaveBeenCalled();
+      await gate.dispose();
+      await running;
+      expect(held.fallback).toHaveBeenCalledOnce();
+
+      const later = fixtureRequest("task.planSlice");
+      await dispatch(later.requestRoute);
+      expect(later.fallback).toHaveBeenCalledOnce();
+      if ("stages" in gate) {
+        expect(match).toHaveBeenCalledOnce();
+        expect(gate.stages.snapshot.held).toEqual(new Set(["task.snapshot"]));
+      }
+      expectRetained();
+    },
+  );
+
+  it("fails only the first matching document reload, leaving the gate registered", async () => {
+    const { page, dispatch, expectRetained } = fixturePage();
+    const gate = await failNextDocumentReload(page, "doc", true);
+    expectRetained();
+    const input = encodeURIComponent('{"0":{"json":{"documentId":"doc"}}}');
+    const path = `document.get,task.planSlice?batch=1&input=${input}`;
+    const held = fixtureRequest(path);
+    const running = dispatch(held.requestRoute);
+    await gate.arrived;
+
+    // A read arriving even before the held one is released is not the first match.
+    const later = fixtureRequest(path);
+    await dispatch(later.requestRoute);
+    expect(later.fallback).toHaveBeenCalledOnce();
+    expect(later.fetch).not.toHaveBeenCalled();
+    gate.release();
+    await running;
+    expect(held.fulfill).toHaveBeenCalledWith({
+      response: held.response,
+      json: [
+        {
+          error: {
+            json: {
+              message: "Fixture action read failure",
+              code: -32603,
+              data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500 },
+            },
+          },
+        },
+        { result: { data: "second" } },
+      ],
+    });
+
+    const unused = await failNextDocumentReload(page, "doc", true);
+    await unused.dispose();
+    const afterDispose = fixtureRequest(path);
+    await dispatch(afterDispose.requestRoute);
+    expect(afterDispose.fallback).toHaveBeenCalledOnce();
+    expect(afterDispose.fetch).not.toHaveBeenCalled();
+    expectRetained();
+  });
+});
 
 describe("background-errors", () => {
   const URL = "http://127.0.0.1:3000/api/trpc/project.listRepoFiles?batch=1";
