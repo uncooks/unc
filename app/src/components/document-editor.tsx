@@ -649,8 +649,10 @@ function LoadedDocumentEditor({
   // Cancel select no revision: they have already set the draft they leave.
   useLayoutEffect(() => {
     if (editMode || selectedRevisionId === null || !composerRef.current) return;
+    // Read here, not in an updater: updaters run at the next render, too late.
+    const typedRationale = rationaleRef.current?.getMarkdown();
     setEditorBody(draftBody());
-    setRationale((current) => rationaleRef.current?.getMarkdown() ?? current);
+    if (typedRationale !== undefined) setRationale(typedRationale);
   }, [editMode, selectedRevisionId, draftBody]);
   // For the reading view, where no field is mounted ahead of this state.
   const draftUntouched =
