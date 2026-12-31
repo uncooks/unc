@@ -31,6 +31,7 @@ import { lockRuntimeEligibilityForTask } from "./runtime-pinning";
 import { productionTaskEntityMutationBoundary } from "./user-signals";
 import { dispatchRuntimeSpawnEffectById } from "@/server/task-state/effects/runtime-spawn";
 import { failRunningValidationsForAgent } from "@/server/engine/validation";
+import type { ValidatorLossCode } from "@/server/engine/validator-loss-cause";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 export const MANUAL_REPLACEMENT_PREFIX = "manual_replacement:";
 export const manualReplacementReason = (effectId: string): string =>
@@ -64,6 +65,7 @@ export async function armValidatorRestartLoss(
     executionGeneration: number;
     ownerId: string;
     reason: string;
+    unavailableCode?: ValidatorLossCode;
   } & (
     | { mode?: "exit"; witness?: never; witnessWhenEmpty?: never }
     | { mode: "retirement"; witness: RetirementWitness; witnessWhenEmpty: boolean }
@@ -99,6 +101,9 @@ export async function armValidatorRestartLoss(
           validatorRestartLoss: {
             validationIds: running.map((pass) => pass.id),
             reason: input.reason,
+            ...(input.unavailableCode === undefined
+              ? {}
+              : { unavailableCode: input.unavailableCode }),
             ...(input.mode !== undefined ? { mode: input.mode } : {}),
             ...(input.mode === "retirement" ? { witness: input.witness } : {}),
           },
@@ -169,7 +174,12 @@ export async function settleValidatorRestartLoss(
       false,
       undefined,
       undefined,
-      { validationIds: loss.validationIds, reason: loss.reason, keepValidatorProcess: true },
+      {
+        validationIds: loss.validationIds,
+        reason: loss.reason,
+        ...(loss.unavailableCode === undefined ? {} : { unavailableCode: loss.unavailableCode }),
+        keepValidatorProcess: true,
+      },
     );
     return { outcome: "succeeded" };
   } catch (error) {

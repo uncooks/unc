@@ -4,7 +4,6 @@ import { dispatchQueuedInputAfterCommit } from "@/server/engine/spawn-repair";
 
 import { ensurePendingInputsDrainableForTask } from "@/server/engine/delivery";
 import { releaseApprovedPlan } from "@/server/engine/plan";
-import { dispatchGoalPlanReview } from "@/server/engine/goal-plan-review";
 import { isGoalBackedReviewPass } from "./goal-review-pass";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { validatorMentionRefusal } from "@/server/engine/validator-mention";
@@ -80,7 +79,12 @@ import {
   normalizeValidatorRoleSlug,
   resolveValidatorRole,
 } from "@/server/engine/validator-selection";
-import { describeAgentErrorState } from "@/lib/agent-error-copy";
+import {
+  validatorLossCause,
+  validatorLossMessage,
+  type ValidatorLossCause,
+  type ValidatorLossCode,
+} from "@/server/engine/validator-loss-cause";
 import {
   prepareValidatorInstanceForRole,
   type PreparedValidatorInstance,
@@ -512,7 +516,13 @@ export async function failRunningValidationsForAgent(
         controls.validationIds,
       ),
     );
-  const lossReason = await validationLossReason(db, validatorAgentId, controls.reason);
+  const lossCause = await readValidatorLossCause(
+    db,
+    validatorAgentId,
+    expectedExecutionGeneration,
+    controls,
+  );
+  const lossReason = validatorLossMessage(lossCause);
   // The prefilter is unlocked. Every settlement below re-checks the generation
   // under the pass lock, so a retry replacement that rebinds the pass after
   // this read keeps it.
@@ -534,8 +544,8 @@ export async function failRunningValidationsForAgent(
         await settleRoundIfTerminal(targetDb, {
           validationId: validation.id,
           status: "unavailable",
-          unavailableCode: "validator_session_lost",
-          unavailableReason: `Validator role '${validation.requestedRoleSlug ?? "unknown"}' could not be restarted.`,
+          unavailableCode: lossCause.code,
+          unavailableReason: lossReason,
           commandId: `validation:${validation.id}:lost:${String(expectedExecutionGeneration)}`,
           expectedValidatorExecutionGeneration: expectedExecutionGeneration,
         });
@@ -743,6 +753,8 @@ export interface FailedValidationControls {
   validationIds?: readonly string[];
   /** Why the passes are lost, completing "Validation could not complete because …". */
   reason?: string;
+  /** The code recorded with `reason`; `validator_session_lost` when absent. */
+  unavailableCode?: ValidatorLossCode;
   /**
    * Arm no stop for the validator: a restart loss leaves its process to the
    * Start's replacement stop, or to the process a rejected stop kept.
@@ -753,25 +765,30 @@ export interface FailedValidationControls {
   afterCandidates?: () => Promise<void> | void;
 }
 
-/**
- * The settlement reason for a lost pass: the caller's, else what the
- * validator row records. An errored row names its error; anything else (an
- * exit, a removed agent) became unavailable.
- */
-async function validationLossReason(
+async function readValidatorLossCause(
   db: AppDb,
   validatorAgentId: number,
-  reason: string | undefined,
-): Promise<string> {
-  if (reason !== undefined) return `Validation could not complete because ${reason}.`;
+  executionGeneration: number,
+  controls: Pick<FailedValidationControls, "reason" | "unavailableCode">,
+): Promise<ValidatorLossCause> {
   const [validator] = await db
     .select()
     .from(agents)
-    .where(eq(agents.id, validatorAgentId))
+    .where(
+      and(eq(agents.id, validatorAgentId), eq(agents.executionGeneration, executionGeneration)),
+    )
     .limit(1);
-  return validator?.state === "errored"
-    ? `Validation could not complete because the validator agent errored: ${describeAgentErrorState(validator)}`
-    : "Validation could not complete because the validator agent became unavailable.";
+  return validatorLossCause(
+    validator ?? null,
+    controls.reason === undefined
+      ? {}
+      : {
+          stated: {
+            reason: controls.reason,
+            ...(controls.unavailableCode === undefined ? {} : { code: controls.unavailableCode }),
+          },
+        },
+  );
 }
 
 /** A loss settlement that found its pass rebound to another generation did nothing. */
@@ -1466,15 +1483,6 @@ export async function completeValidationPass(
     const state = await readTaskLifecycleState(db, finishedPass.taskId);
     if (state?.phase === "plan" && state.planGate === "approved_release_pending") {
       await releaseApprovedPlan(db, { taskId: finishedPass.taskId });
-    } else if (
-      state?.phase === "plan" &&
-      state.planGate === "awaiting_goalie" &&
-      finishedPass.planId
-    ) {
-      await dispatchGoalPlanReview(db, {
-        childTaskId: finishedPass.taskId,
-        planId: finishedPass.planId,
-      });
     } else if (state?.phase === "plan" && state.planGate === "awaiting_user") {
       await withNotificationPublicationTransaction(db, async (tx) => {
         const [task] = await tx

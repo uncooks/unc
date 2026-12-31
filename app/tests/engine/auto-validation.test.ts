@@ -44,6 +44,7 @@ import {
 } from "@/server/db/schema";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import {
+  createValidatorTopology,
   scaffoldTask,
   buildMcpSession,
   makeWorkerValidator,
@@ -3720,6 +3721,98 @@ describe("Plan gate after validator loss", () => {
       await destroyTestDatabase(pglite);
     }
   });
+
+  it.each(["completed", "lost", "reverify-lost"] as const)(
+    "keeps the Plan in validation after one of two passes is lost, until the other is %s",
+    async (ending) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await setup(db, {
+          taskStatus: "planning",
+          requirePlanApproval: true,
+          coordinatorState: "idle",
+          withWorker: false,
+        });
+        const topology = await createValidatorTopology(db, s, { count: 2 });
+        const planId = ulid();
+        await installExactCurrentPlanSnapshot(db, {
+          planId,
+          taskId: s.taskId,
+          content: "Review with two validators",
+        });
+        const requester = { kind: "system" as const, validatorOwnerTaskId: s.taskId };
+        const round = await openRound(db, {
+          target: { kind: "plan", taskId: s.taskId, planId },
+          requester,
+          passes: topology.validators.map((validator, index) => ({
+            roleSlug: validator.roleName.toLowerCase().replace(/[^a-z0-9]+/g, "_"),
+            assignment: "Review the Plan",
+            requester,
+            ...(index === 1 && ending === "reverify-lost" ? { purpose: "reverify" as const } : {}),
+          })),
+        });
+        await flushBackgroundWork();
+        const passes = await validationsOfKind(db, s.taskId, "plan");
+        const byId = (index: number) =>
+          must(
+            passes.find((row) => row.id === round.validations[index]?.validationId),
+            "round pass",
+          );
+        const [first, second] = [byId(0), byId(1)];
+        const lose = async (pass: typeof first) => {
+          if (pass.validatorAgentId === null) throw new Error("pass has no validator");
+          await failRunningValidationsForAgent(
+            db,
+            pass.validatorAgentId,
+            pass.validatorExecutionGeneration,
+          );
+          await flushBackgroundWork();
+        };
+        const pushes = () =>
+          db
+            .select({ body: userNotifications.body, subjectRef: userNotifications.subjectRef })
+            .from(userNotifications)
+            .where(
+              and(
+                eq(userNotifications.taskId, s.taskId),
+                eq(userNotifications.category, "planApproval"),
+              ),
+            );
+
+        await lose(first);
+        await expect(resolveTaskState(db, s.taskId)).resolves.toMatchObject({
+          planGate: "validating",
+          activePlanValidationRoundId: round.roundId,
+        });
+        expect(await pushes()).toEqual([]);
+
+        if (ending === "completed") {
+          const validator = await passValidator(db, second);
+          await completeValidationPass(db, {
+            validationId: second.id,
+            todoId: must(second.assignmentTodoId, "assignment"),
+            summary: "No findings.",
+            senderAgentId: validator.id,
+            senderWire: validator.wireName,
+            commandId: `complete:${second.id}`,
+          });
+          await flushBackgroundWork();
+        } else {
+          await lose(second);
+        }
+        await expect(resolveTaskState(db, s.taskId)).resolves.toMatchObject({
+          planGate: "awaiting_user",
+          activePlanValidationRoundId: null,
+        });
+        const raised = await pushes();
+        expect(raised.map((push) => push.subjectRef)).toEqual([`plan:${planId}`]);
+        if (ending !== "completed")
+          expect(raised[0]?.body).toContain("the validator agent became unavailable");
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("requirePlanApproval=false: still waits for an explicit user override", async () => {
     const { db, pglite } = await createTestDatabase();

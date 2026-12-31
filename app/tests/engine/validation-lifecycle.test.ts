@@ -2,6 +2,7 @@ import { updateTaskPolicy } from "../helpers/fixtures";
 import { eq, and, sql } from "drizzle-orm";
 import { describe, expect, it, afterEach, beforeEach } from "vitest";
 import {
+  agents,
   plans,
   roles,
   taskStates,
@@ -611,6 +612,75 @@ describe("validation-loss-notice", () => {
         }
       },
     );
+
+    it.each([
+      {
+        name: "the coordinator stopped it",
+        validator: { shutdownRequestedAt: new Date("2026-01-01T00:00:00Z") },
+        code: "validator_stopped",
+        reason: "Validation could not complete because the coordinator stopped the validator.",
+      },
+      {
+        name: "its session was lost",
+        validator: { shutdownRequestedAt: null },
+        code: "validator_session_lost",
+        reason: "Validation could not complete because the validator agent became unavailable.",
+      },
+    ])("records why a re-verification pass ended when $name", async (scenario) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
+        const topology = await createValidatorTopology(db, s, {
+          count: 1,
+          executionGenerations: [3],
+        });
+        const validator = topology.validators[0];
+        if (!validator) throw new Error("validator missing");
+        const result = await seedSubmittedResultV2(db, s.taskId);
+        const round = await seedValidationRound(db, s, {
+          target: {
+            targetKind: "result",
+            resultId: result.resultId,
+            attemptId: result.attemptId,
+          },
+          passes: [
+            {
+              kind: "result",
+              requestedRoleId: validator.roleId,
+              requestedRoleSlug: validator.roleName,
+              validatorAgentId: validator.agent.id,
+              validatorExecutionGeneration: 3,
+              requesterKind: "system",
+              purpose: "reverify",
+              isReverification: true,
+            },
+          ],
+        });
+        await db.update(agents).set(scenario.validator).where(eq(agents.id, validator.agent.id));
+
+        await failRunningValidationsForAgent(db, validator.agent.id, 3);
+
+        expect(
+          (await db.select().from(validations).where(eq(validations.roundId, round.roundId)))[0],
+        ).toMatchObject({
+          status: "unavailable",
+          unavailableCode: scenario.code,
+          unavailableReason: scenario.reason,
+        });
+        const [notice] = await db
+          .select()
+          .from(pendingAgentInputs)
+          .where(
+            eq(pendingAgentInputs.notificationId, `validation-round:${round.roundId}:settlement`),
+          );
+        expect(notice?.targetAgentId).toBe(s.coordinator.id);
+        expect(notice?.payload).toContain(scenario.code);
+        expect(notice?.payload).toContain(scenario.reason);
+        expect(notice?.payload).not.toContain("could not be restarted");
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
   });
 });
 

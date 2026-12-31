@@ -40,7 +40,6 @@ import {
   manualReplacementStopId,
   validatorLossOriginKey,
 } from "@/server/engine/manual-agent-replacement";
-import { describeAgentErrorState } from "@/lib/agent-error-copy";
 import { recordDreamWakeNoSend, continueDreamWakeAfterIdle } from "@/server/engine/dream-wake";
 import {
   recordPrePushHookStarted,
@@ -404,6 +403,7 @@ import {
 } from "@/server/engine/pending-input-outbox";
 import { dreamInputOutstanding } from "@/server/engine/dream-input";
 import { isFinalDeliberateStop } from "@/server/engine/agent-input-capability";
+import { validatorLossCause } from "@/server/engine/validator-loss-cause";
 import {
   SessionSupersededError,
   type AppDbOrTx,
@@ -7648,6 +7648,7 @@ async function handleRuntimeSignalCore(
                     if (transition.applied && captureValidatorLoss) {
                       // The held owner task lock orders this snapshot against
                       // both a user's Start and every pass admission.
+                      const loss = validatorLossCause(live, { exit: signal });
                       await armValidatorRestartLoss(tx, {
                         taskId: tid,
                         originCycle: origin.cycle,
@@ -7655,10 +7656,8 @@ async function handleRuntimeSignalCore(
                         executionGeneration: exitGeneration,
                         ownerId: `exit:${transition.event.id}`,
                         mode: "exit",
-                        reason:
-                          live.state === "errored"
-                            ? `the validator agent errored: ${describeAgentErrorState(live)}`
-                            : "the validator agent became unavailable",
+                        reason: loss.reason,
+                        unavailableCode: loss.code,
                       });
                     }
                     const exitRepairEffectId = ulid();

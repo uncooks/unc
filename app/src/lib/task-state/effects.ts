@@ -641,6 +641,8 @@ export interface TaskEffectResultByKind {
     | { childStatusNoticeDelivery: { refId: string; via?: "push" } }
     /** A child status transition settled without admitting an input, and why. */
     | { childStatusNoticeDropped: { refId: string; reason: ChildStatusDropReason } }
+    /** A child Plan hold's notice was admitted beside this reservation. */
+    | { goalPlanReviewDelivery: { refId: string } }
     /** A `conversation_wake` repair records the `runtime_wake` it armed. */
     | {
         childEffectId: string;

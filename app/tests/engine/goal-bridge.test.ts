@@ -15,8 +15,8 @@ import { createDocumentAsHuman } from "@/server/engine/documents";
 import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
 import { decideFinding, reportFinding } from "@/server/engine/findings";
 import { createValidatorTopology, makeWorkerValidator } from "../helpers/fixtures";
-import { openRound } from "@/server/engine/validation-rounds";
-import { completeValidationPass } from "@/server/engine/validation";
+import { openRound, settleRoundIfTerminal } from "@/server/engine/validation-rounds";
+import { completeValidationPass, failRunningValidationsForAgent } from "@/server/engine/validation";
 import type { TaskEffectRow } from "@/server/task-state/effects/claim";
 import { insertChildAdmission } from "@/server/engine/child-admissions";
 import { armChildStatusNotice } from "@/server/engine/child-status-notice";
@@ -161,6 +161,7 @@ import { LINKED_CHILD_UNAVAILABLE } from "@/server/engine/linked-child-content";
 import { mutateTaskPresentationInTransaction } from "@/server/task-state/presentation-mutation";
 import { registerUiTaskSubscriber } from "@/server/ui/hub";
 import type { WebSocket } from "ws";
+import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { taskActionsContext } from "../helpers/action-envelope";
 import { appendTaskEvent } from "@/server/engine/events";
@@ -4214,6 +4215,79 @@ describe("collab linked child content transport", () => {
       await destroyTestDatabase(pglite);
     }
   });
+
+  it.each(["is cancelled", "loses its original reviewer", "is cancelled by a member"] as const)(
+    "tells the Collab parent its child's Plan waits when the round %s",
+    async (ending) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { parent, child, admission } = await linkedFixture(db, false, true);
+        await updateTaskPolicy(db, child.taskId, { requirePlanApproval: true });
+        const planId = ulid();
+        await installExactCurrentPlanSnapshot(db, {
+          planId,
+          taskId: child.taskId,
+          content: "Implement the linked change",
+        });
+        const reverified = ending === "loses its original reviewer";
+        const topology = await createValidatorTopology(db, child, {
+          freezeExecution: true,
+          count: reverified ? 2 : 1,
+        });
+        const requester = { kind: "system" as const, validatorOwnerTaskId: child.taskId };
+        const round = await openRound(db, {
+          target: { kind: "plan", taskId: child.taskId, planId },
+          requester,
+          passes: topology.validators.map((validator, index) => ({
+            roleSlug: validator.roleName.toLowerCase().replace(/[^a-z0-9]+/g, "_"),
+            assignment: "Review the Plan",
+            requester,
+            ...(reverified && index === 0 ? { purpose: "reverify" as const } : {}),
+          })),
+        });
+        if (ending === "is cancelled by a member") {
+          await taskOrchestrationRouter
+            .createCaller(taskActionsContext(db, parent.userId, parent.accountId))
+            .cancelValidation({
+              projectId: child.projectId,
+              taskId: child.taskId,
+              roundId: round.roundId,
+              target: { targetKind: "plan", planId },
+              commandId: "member-cancels-linked-plan",
+            });
+        } else {
+          const [first] = topology.validators;
+          if (!first) throw new Error("reviewer missing");
+          await failRunningValidationsForAgent(db, first.agent.id, first.agent.executionGeneration);
+          const other = round.validations[1];
+          if (other)
+            await settleRoundIfTerminal(db, {
+              validationId: other.validationId,
+              status: "completed",
+              summary: "No findings",
+            });
+        }
+        await flushBackgroundWork();
+
+        expect((await resolveTaskState(db, child.taskId))?.planGate).toBe("awaiting_user");
+        const notices = await db
+          .select({
+            notificationId: pendingAgentInputs.notificationId,
+            sourceChildTaskId: pendingAgentInputs.sourceChildTaskId,
+          })
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.targetAgentId, parent.coordinator.id));
+        expect(notices).toEqual([
+          {
+            notificationId: `child-admission:${admission.id}:goal-plan-review:${planId}`,
+            sourceChildTaskId: child.taskId,
+          },
+        ]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 });
 
 describe("ask_child parent-to-child questions", () => {

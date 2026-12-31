@@ -9,9 +9,11 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import {
   events,
+  pendingAgentInputs,
   plans,
   resultAttempts,
   roles,
+  taskEffects,
   taskStates,
   tasks,
   validationFindings,
@@ -21,9 +23,10 @@ import {
 import { installExactCurrentPlanSnapshot } from "../helpers/current-plan-snapshot";
 import { openRound, settleRoundIfTerminal } from "@/server/engine/validation-rounds";
 import { planPassesForTarget, requestValidation } from "@/server/engine/validation";
+import { flushBackgroundWork } from "@/server/engine/background";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { makeWorkerValidator, scaffoldTask } from "../helpers/fixtures";
+import { createValidatorTopology, makeWorkerValidator, scaffoldTask } from "../helpers/fixtures";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { loadTaskResultViews } from "@/server/engine/results/task-view";
 import { seedValidationRound } from "../helpers/validation-v2-schema";
@@ -697,4 +700,93 @@ describe("validation effort watermark", () => {
       await destroyTestDatabase(database.pglite);
     }
   });
+
+  it.each([{ action: "cancels the round" as const }, { action: "turns validation off" as const }])(
+    "tells the goalie its child's Plan waits when a member $action",
+    async ({ action }) => {
+      const database = await createTestDatabase();
+      const { db } = database;
+      try {
+        const goal = await scaffoldTask(db, {
+          withWorker: false,
+          taskStatus: "running",
+          coordinatorState: "working",
+        });
+        await updateTaskPolicy(db, goal.taskId, { kind: "goal" });
+        const child = await scaffoldTask(db, {
+          accountId: goal.accountId,
+          userId: goal.userId,
+          taskNumber: 2,
+          taskSlug: "member-cancelled-child",
+          freezeGitExecution: true,
+          taskStatus: "planning",
+          requirePlanApproval: true,
+          coordinatorState: "idle",
+        });
+        await updateTaskPolicy(db, child.taskId, {
+          projectId: goal.projectId,
+          goalTaskId: goal.taskId,
+          relatedTaskId: goal.taskId,
+          validationEffort: "light",
+        });
+        child.projectId = goal.projectId;
+        const topology = await createValidatorTopology(db, child, {
+          freezeExecution: true,
+          count: 1,
+        });
+        const reviewer = topology.validators[0];
+        if (!reviewer) throw new Error("reviewer missing");
+        const planId = ulid();
+        await installExactCurrentPlanSnapshot(db, {
+          planId,
+          taskId: child.taskId,
+          content: "Review this child Plan before execution.",
+        });
+        const round = await openRound(db, {
+          target: { kind: "plan", taskId: child.taskId, planId },
+          requester: { kind: "system", validatorOwnerTaskId: child.taskId },
+          passes: [
+            {
+              roleSlug: reviewer.roleName.toLowerCase().replace(/[^a-z0-9]+/g, "_"),
+              assignment: "Automatically validate the Plan.",
+            },
+          ],
+        });
+
+        const caller = taskOrchestrationRouter.createCaller(ctx(db, child));
+        if (action === "cancels the round")
+          await caller.cancelValidation({
+            projectId: child.projectId,
+            taskId: child.taskId,
+            roundId: round.roundId,
+            target: { targetKind: "plan", planId },
+            commandId: "member-cancels-child-plan",
+          });
+        else
+          await caller.setValidationEffort({
+            projectId: child.projectId,
+            taskId: child.taskId,
+            effort: "off",
+          });
+        await flushBackgroundWork();
+
+        expect(await resolveTaskState(db, child.taskId)).toMatchObject({
+          planGate: "awaiting_user",
+          activePlanValidationRoundId: null,
+        });
+        const armed = await db
+          .select({ target: taskEffects.target, state: taskEffects.state })
+          .from(taskEffects)
+          .where(eq(taskEffects.originKey, `goal_plan_review:${round.roundId}`));
+        expect(armed).toEqual([{ target: goal.taskId, state: "succeeded" }]);
+        const notices = await db
+          .select({ notificationId: pendingAgentInputs.notificationId })
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.targetAgentId, goal.coordinator.id));
+        expect(notices).toEqual([{ notificationId: `goal-plan-review:${planId}` }]);
+      } finally {
+        await destroyTestDatabase(database.pglite);
+      }
+    },
+  );
 });

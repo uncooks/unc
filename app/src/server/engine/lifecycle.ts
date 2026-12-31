@@ -218,6 +218,7 @@ import {
 } from "@/lib/harness-settings";
 import { withReadConnection } from "@/server/db/read-connection";
 import { isFinalDeliberateStop } from "@/server/engine/agent-input-capability";
+import { validatorLossCause } from "@/server/engine/validator-loss-cause";
 import { prepareAgentLaunch, type PreparedAgentLaunch } from "@/server/engine/agent-launch";
 import { classifyAgentAudience, loadAgentRuleContext } from "@/server/engine/agent-rule-prompts";
 import { agentScopeProjectId } from "@/server/engine/agent-scope";
@@ -3510,13 +3511,15 @@ export async function initiateAgentShutdown(
               .returning();
             const stoppedAgent = claimed[0];
             if (!stoppedAgent) return null;
+            const loss = validatorLossCause(stoppedAgent);
             const lossId = await armValidatorRestartLoss(tx, {
               taskId: agent.taskId,
               originCycle: taskState.cycle,
               agentId: agent.id,
               executionGeneration: agent.executionGeneration,
               ownerId: `direct-stop:${crypto.randomUUID()}`,
-              reason: "the coordinator stopped the validator",
+              reason: loss.reason,
+              unavailableCode: loss.code,
             });
             return { agent: stoppedAgent, lossId };
           }),

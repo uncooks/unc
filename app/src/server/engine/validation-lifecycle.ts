@@ -121,7 +121,8 @@ export interface TaskOwnerLifecycleMutation<
   source: EventSource;
   cardWriterKind?: TaskViewWriterKind;
   commitCard?: boolean;
-  payload: (state: TaskState) => TPayload;
+  /** Runs under the task and task-state locks, except when it reloads a duplicate's winner. */
+  payload: (state: TaskState, db: AppDb | Tx) => TPayload | Promise<TPayload>;
   precedingFacts?: (state: TaskState) => readonly {
     dedupeKey: string;
     source: EventSource;
@@ -293,7 +294,7 @@ async function runValidationLifecycleMutationOnce<
       pendingRuntimeInputEffectIds: [],
       health: "healthy",
     });
-    const payload = input.payload(state);
+    const payload = await input.payload(state, tx);
     const [recorded] = await tx
       .select()
       .from(events)
@@ -441,7 +442,7 @@ async function runTaskOwnerLifecycleMutationOnRoot<
       pendingRuntimeInputEffectIds: [],
       health: "healthy",
     });
-    const payload = input.payload(state);
+    const payload = await input.payload(state, db);
     const event = await loadTaskLifecycleDedupeWinner(db, {
       taskId: input.taskId,
       dedupeKey: input.dedupeKey,
