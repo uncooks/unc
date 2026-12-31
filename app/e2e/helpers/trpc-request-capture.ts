@@ -130,7 +130,9 @@ export async function failNextDocumentReload(page: Page, documentId: string, hol
   const arrived = Promise.withResolvers<undefined>();
   const release = Promise.withResolvers<undefined>();
   if (!hold) release.resolve(undefined);
-  type Entry = { json?: { documentId?: string; actingTaskId?: string } };
+  interface Entry {
+    json?: { documentId?: string; actingTaskId?: string };
+  }
   const match = (url: URL) => {
     const procedures = decodeURIComponent(url.pathname.split("/api/trpc/")[1] ?? "").split(",");
     const index = procedures.indexOf("document.get");
@@ -151,7 +153,9 @@ export async function failNextDocumentReload(page: Page, documentId: string, hol
   await page.route(match, handler, { times: 1 });
   return {
     arrived: arrived.promise,
-    release: () => release.resolve(undefined),
+    release: () => {
+      release.resolve(undefined);
+    },
     dispose: async () => {
       release.resolve(undefined);
       await page.unroute(match, handler);
