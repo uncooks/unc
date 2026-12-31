@@ -5,6 +5,7 @@ import { createTrpcClient } from "./helpers/trpc-client";
 import { loginViaApi } from "./helpers/login";
 import { openProjectSettings, openQuickCreate, switchSidebarMode } from "./helpers/sidebar";
 import { captureBackgroundErrors } from "./helpers/background-errors";
+import { actionReadFailure, failNextDocumentReload } from "./helpers/trpc-request-capture";
 
 function baseURL(): string {
   const value = test.info().project.use.baseURL;
@@ -541,6 +542,19 @@ test.describe("capstone browser surfaces", () => {
     expect(conflictBox.y).toBeGreaterThanOrEqual(scrollerBottom);
     expect(conflictBox.y).toBeGreaterThanOrEqual(visibleBodyBottom);
     expect(conflictBox.y + conflictBox.height).toBeLessThanOrEqual(saveBox.y);
+    expectedDiagnostics.push(/^tRPC error INTERNAL_SERVER_ERROR: .*\/api\/trpc\/document\.get/);
+    const failedRead = await failNextDocumentReload(page, current.id);
+    try {
+      await conflict.getByRole("button", { name: "Reload latest" }).click();
+      const toast = page.locator("[data-sonner-toast]").filter({
+        hasText: actionReadFailure().error.json.message,
+      });
+      await expect(toast).toHaveCount(1);
+      await expect(conflict.getByRole("button", { name: "Reload latest" })).toBeEnabled();
+      await expect(editor).toContainText("This stale browser edit must not win.");
+    } finally {
+      await failedRead.dispose();
+    }
     const latest = await client.document.get.query({ projectId, documentId: current.id });
     expect(latest.body).not.toContain("This stale browser edit must not win.");
   });

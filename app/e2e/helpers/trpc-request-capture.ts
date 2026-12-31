@@ -124,3 +124,37 @@ export function actionReadFailure() {
     },
   };
 }
+
+/** Fail one explicit Reload latest read, leaving sibling queries in its batch intact. */
+export async function failNextDocumentReload(page: Page, documentId: string, hold = false) {
+  const arrived = Promise.withResolvers<undefined>();
+  const release = Promise.withResolvers<undefined>();
+  if (!hold) release.resolve(undefined);
+  type Entry = { json?: { documentId?: string; actingTaskId?: string } };
+  const match = (url: URL) => {
+    const procedures = decodeURIComponent(url.pathname.split("/api/trpc/")[1] ?? "").split(",");
+    const index = procedures.indexOf("document.get");
+    const raw = url.searchParams.get("input");
+    if (index < 0 || !raw) return false;
+    const input = JSON.parse(raw) as Entry & Record<string, Entry>;
+    const { json } = (url.searchParams.has("batch") ? input[String(index)] : input) ?? {};
+    return json?.documentId === documentId && json.actingTaskId === undefined;
+  };
+  const handler = async (route: Route) => {
+    arrived.resolve(undefined);
+    await release.promise;
+    await rewriteQuery(route, "document.get", actionReadFailure, {
+      name: "documentId",
+      value: documentId,
+    });
+  };
+  await page.route(match, handler, { times: 1 });
+  return {
+    arrived: arrived.promise,
+    release: () => release.resolve(undefined),
+    dispose: async () => {
+      release.resolve(undefined);
+      await page.unroute(match, handler);
+    },
+  };
+}

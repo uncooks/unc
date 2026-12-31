@@ -725,6 +725,8 @@ it("shows the Update access spinner and both field edges only for the held updat
     baseVersion: 1,
     deleteDocument: () => Promise.resolve(null),
     deletePending: false,
+    reloadLatest: () => Promise.resolve(null),
+    reloadPending: false,
     mirrorDegraded: null,
     rebuildCanvas: vi.fn(),
     rebuildPending: false,
