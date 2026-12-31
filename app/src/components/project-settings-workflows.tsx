@@ -1040,7 +1040,7 @@ function WorkflowForm({
       </SettingsField>
       {wfError != null ? (
         <p
-          className="px-1 text-13 text-destructive"
+          className="mt-4 text-13 text-destructive wrap-anywhere"
           role="alert"
           data-testid="settings-workflow-error"
         >
