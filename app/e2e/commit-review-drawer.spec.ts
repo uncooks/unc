@@ -6,6 +6,7 @@ import { loginViaApi } from "./helpers/login";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 import { gotoResolved } from "./helpers/nav";
 import { expectAnchoredPopup } from "./helpers/popup-hover";
+import { unroute } from "./helpers/routes";
 import type { ScopeDiff } from "@/lib/diff-snapshot";
 
 function projectBaseURL(): string {
@@ -101,7 +102,11 @@ async function openCommitDrawer(
 
 /** Collapsed manifest -> full review surface. */
 async function enterReview(page: Page): Promise<void> {
-  await page.getByRole("button", { name: "Expand drawer" }).click();
+  // On a page that just narrowed, the docked task panel is briefly a drawer with the same button.
+  await page
+    .locator('[data-slot="drawer-content"]')
+    .getByRole("button", { name: "Expand drawer" })
+    .click();
   await expect(page.getByRole("button", { name: "Collapse drawer" })).toBeVisible();
 }
 
@@ -908,7 +913,7 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     await expect(submit).toBeDisabled();
 
     // The outbox resends on its own after its backoff; nobody clicks Send again.
-    await page.unroute("**/api/trpc/**");
+    await unroute(page, "**/api/trpc/**");
     await expect(page.getByTestId("diff-review-root")).toHaveCount(0, { timeout: 30_000 });
     expect(submits.length).toBeGreaterThanOrEqual(2);
     // Same command, same payload: every retry is a replay of the failed send.
@@ -1371,7 +1376,7 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     const heldFeedback = new Promise<void>((resolve) => {
       releaseFeedback = resolve;
     });
-    await page.unroute("**/api/upload");
+    await unroute(page, "**/api/upload");
     await page.route("**/api/upload", async (route) => {
       await heldFeedback;
       await route.continue();
@@ -1398,7 +1403,7 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     await expect(page.getByTestId("diff-review-root")).toHaveCount(0, { timeout: 15_000 });
     expect(submits).toHaveLength(1);
     expect(submits[0]?.match(/upload:\/\/[0-9a-f-]{36}/g)).toHaveLength(2);
-    await page.unroute("**/api/upload");
+    await unroute(page, "**/api/upload");
   });
 
   test("an open line comment's shortcut waits for the general note's upload", async ({ page }) => {
@@ -1444,7 +1449,7 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
       await expect(page.getByTestId("diff-review-root")).toBeFocused();
     } finally {
       release();
-      await page.unroute("**/api/upload");
+      await unroute(page, "**/api/upload");
     }
   });
 
@@ -1568,7 +1573,7 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     expect(submits[0]).toContain("Second take");
     expect(submits[0]).toContain("Other line.");
     expect(submits[0]?.match(/upload:\/\/[0-9a-f-]{36}/g)).toHaveLength(1);
-    await page.unroute("**/api/upload");
+    await unroute(page, "**/api/upload");
   });
 
   test("feedback text and its upload survive Collapse and a scope change, and Send waits for the file", async ({
@@ -1636,7 +1641,7 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     expect(submits[0]).toContain("Line before feedback.");
     expect(submits[0]).toContain("Feedback kept across Collapse");
     expect(submits[0]?.match(/upload:\/\/[0-9a-f-]{36}/g)).toHaveLength(1);
-    await page.unroute("**/api/upload");
+    await unroute(page, "**/api/upload");
   });
 
   test("closing a diff discards the tray and deletes an upload that finishes after reopening", async ({

@@ -4,6 +4,7 @@ import { createTrpcClient } from "./helpers/trpc-client";
 import { gotoResolved } from "./helpers/nav";
 import { loginViaApi } from "./helpers/login";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
+import { unroute } from "./helpers/routes";
 
 const UI_TIMEOUT = 20_000;
 
@@ -364,7 +365,7 @@ test.describe("Finding decision panel", () => {
     expect(decisions).toHaveLength(3);
     expect(decisions[2]).toContain("Changelogs are generated at release.");
 
-    await page.unroute("**/api/trpc/**");
+    await unroute(page, "**/api/trpc/**");
     await changelog.getByTestId("finding-decision-send").click();
     await expect(drawer).toHaveCount(0, { timeout: UI_TIMEOUT });
     expect(decisions).toHaveLength(4);

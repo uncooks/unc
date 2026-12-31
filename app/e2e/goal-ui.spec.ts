@@ -15,6 +15,7 @@ import { gateCommandFrames } from "./helpers/command-outbox";
 import { actionReadFailure, rewriteQuery } from "./helpers/trpc-request-capture";
 import { captureBackgroundErrors } from "./helpers/background-errors";
 import { startFakeGitLabProvider, type FakeGitLabProvider } from "./helpers/fake-gitlab";
+import { unroute } from "./helpers/routes";
 
 /**
  * Goals B5 — UI e2e for the goal surfaces shipped by Step S (server) + C1
@@ -1131,7 +1132,7 @@ test.describe("Goals B5 — goal UI", () => {
         arrived: arrived.promise,
         release: async () => {
           release.resolve(undefined);
-          await page.unroute("**/api/trpc/**", handler);
+          await unroute(page, "**/api/trpc/**", handler);
         },
       };
     };

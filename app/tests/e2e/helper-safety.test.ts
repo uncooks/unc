@@ -18,6 +18,7 @@ import {
   gateCommandProcedure,
   REFUSAL_MESSAGE,
 } from "../../e2e/helpers/command-outbox";
+import { routeOnce, unroute } from "../../e2e/helpers/routes";
 import { holdCacheNetwork, holdCacheNetworkStaged } from "../../e2e/helpers/cache-first";
 import {
   failNextDocumentReload,
@@ -28,6 +29,78 @@ import {
   waitForPublishedResultCard,
   type SlackCardState,
 } from "../../e2e/helpers/behavioral-slack";
+
+describe("route removal", () => {
+  /** Tracks registrations the way Playwright does: interception is on while any route exists. */
+  function trackedPage() {
+    interface Registration {
+      url: string | RegExp;
+      handler: object;
+      times?: number;
+    }
+    let routes: Registration[] = [];
+    const counts: number[] = [];
+    const page = {
+      route: (url: string | RegExp, handler: object, options?: { times?: number }) => {
+        routes.unshift({ url, handler, times: options?.times });
+        counts.push(routes.length);
+        return Promise.resolve();
+      },
+      unroute: (url: string | RegExp, handler?: object) => {
+        routes = routes.filter(
+          (entry) => entry.url !== url || (handler !== undefined && entry.handler !== handler),
+        );
+        counts.push(routes.length);
+        return Promise.resolve();
+      },
+    } as object as Page;
+    return {
+      page,
+      counts,
+      urls: () => routes.map((entry) => entry.url),
+      expireOneShots: () => {
+        routes = routes.filter((entry) => entry.times === undefined);
+        counts.push(routes.length);
+      },
+    };
+  }
+
+  function expectOnlyIdleRoutes(urls: (string | RegExp)[]) {
+    expect(urls.length).toBeGreaterThan(0);
+    for (const url of urls) {
+      expect(url).toBeInstanceOf(RegExp);
+      expect("http://localhost/api/trpc/bootstrap.status").not.toMatch(url);
+      expect("about:blank").not.toMatch(url);
+    }
+  }
+
+  it("keeps interception on after the last route is removed", async () => {
+    const { page, counts, urls } = trackedPage();
+    const handler = vi.fn();
+    await page.route("**/api/trpc/**", handler);
+    await unroute(page, "**/api/trpc/**", handler);
+    expect(Math.min(...counts)).toBeGreaterThan(0);
+    expectOnlyIdleRoutes(urls());
+  });
+
+  it("removes only the named handler", async () => {
+    const { page, urls } = trackedPage();
+    const removed = vi.fn();
+    await page.route("**/api/trpc/**", vi.fn());
+    await page.route("**/api/trpc/**", removed);
+    await unroute(page, "**/api/trpc/**", removed);
+    expect(urls().filter((url) => url === "**/api/trpc/**")).toHaveLength(1);
+  });
+
+  it("keeps interception on after a one-shot route expires", async () => {
+    const { page, counts, urls, expireOneShots } = trackedPage();
+    await routeOnce(page, "**/api/upload", vi.fn());
+    expect(urls()[0]).toBe("**/api/upload");
+    expireOneShots();
+    expect(Math.min(...counts)).toBeGreaterThan(0);
+    expectOnlyIdleRoutes(urls());
+  });
+});
 
 describe("browser request gate lifetime", () => {
   function fixturePage() {

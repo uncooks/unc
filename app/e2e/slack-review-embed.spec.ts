@@ -21,6 +21,7 @@ import {
   SlackResultTaskHarness,
   type SendInputCommand,
 } from "./helpers/slack-result-task";
+import { routeOnce, unroute } from "./helpers/routes";
 
 const HUMAN = "U0EMBEDREVIEWMEMBER";
 const HOSTILE_BODY = [
@@ -307,9 +308,9 @@ test.describe("Slack review embed", () => {
     });
 
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.route("**/api/embed/slack/result/publication", (route) => route.abort("failed"), {
-      times: 1,
-    });
+    await routeOnce(page, "**/api/embed/slack/result/publication", (route) =>
+      route.abort("failed"),
+    );
     await page.getByTestId("slack-review-publish-primary").click();
     const confirmation = page.getByTestId("result-publication-confirmation");
     await expect(confirmation.getByRole("alert")).toHaveCount(1);
@@ -564,7 +565,7 @@ test.describe("Slack review embed", () => {
       .toContainEqual(expect.stringMatching(/^script-src-elem .*\/embed-probe\.js$/));
     expect(await cspViolations(page)).toContainEqual("script-src-elem inline");
     expect(await page.evaluate(() => window.__embedInjected)).toBeUndefined();
-    await page.unroute(`${origin()}${foreign}`);
+    await unroute(page, `${origin()}${foreign}`);
     expect(foreignResponse?.status()).toBe(200);
     expectEmbedHeaders(headersOf(foreignResponse));
     await expect(page.getByTestId("slack-review-message")).toHaveText(SLACK_REVIEW_EXPIRED_COPY);

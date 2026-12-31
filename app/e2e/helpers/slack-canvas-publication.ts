@@ -3,6 +3,7 @@ import { expect, type APIRequestContext, type Locator, type Page } from "@playwr
 import { isTRPCClientError } from "@trpc/client";
 import { postSignedSlack, postSlackInteractivity, type SlackResultCardRef } from "./slack-signed";
 import { e2eOrigin, SlackResultTaskHarness, SLACK_RESULT_UI_TIMEOUT } from "./slack-result-task";
+import { unroute } from "./routes";
 
 type CoreState = Awaited<ReturnType<SlackCanvasPublicationHarness["core"]>>;
 export type PublicationModal = CoreState["modals"][number];
@@ -282,7 +283,7 @@ export class SlackCanvasPublicationHarness {
       expect(reachedServer).toBe(true);
       expect(answerLost).toBe(true);
     } finally {
-      await page.unroute(endpoint);
+      await unroute(page, endpoint);
     }
   }
 

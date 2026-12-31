@@ -3,6 +3,7 @@ import { seedCacheFixture, holdCacheNetwork, waitForCheckpointedTask } from "./h
 import { gotoResolved } from "./helpers/nav";
 import { readClientCacheStore, readTaskEventRows } from "./helpers/client-db";
 import { openAccountSettings } from "./helpers/sidebar";
+import { unroute } from "./helpers/routes";
 import { taskPageDetailPaths } from "../src/lib/task-page-slices";
 
 type Fixture = Awaited<ReturnType<typeof seedCacheFixture>>;
@@ -142,7 +143,7 @@ test.describe("Background task warm-up", () => {
     );
     releaseList();
     await Promise.all(continued);
-    await page.unroute(listRoute);
+    await unroute(page, listRoute);
     await expect(page.getByText(a.prose).first()).toBeVisible();
 
     await waitForWarmTask(page, b.task.id);

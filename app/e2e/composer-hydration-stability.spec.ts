@@ -4,6 +4,7 @@ import { createTrpcClient } from "./helpers/trpc-client";
 import { loginViaApi } from "./helpers/login";
 import { gotoResolved } from "./helpers/nav";
 import { suppressToastPointerEvents } from "./helpers/toasts";
+import { unroute } from "./helpers/routes";
 
 /** The composer keeps its editor, caret and mention state across slice fills and frames.
  * Tests type directly without debounce repair helpers. */
@@ -117,7 +118,7 @@ test.describe("Composer hydration stability", () => {
       calls: () => calls,
       dispose: async () => {
         release();
-        await page.unroute("**/api/trpc/**");
+        await unroute(page, "**/api/trpc/**");
       },
     };
   }

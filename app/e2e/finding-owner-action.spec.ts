@@ -5,6 +5,7 @@ import { expectCoordinatorFilter, gotoResolved } from "./helpers/nav";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 import { createTrpcClient } from "./helpers/trpc-client";
+import { routeOnce } from "./helpers/routes";
 
 interface OwnerActionInput {
   projectId?: string;
@@ -198,15 +199,11 @@ test.describe("Finding owner action", () => {
 
     const failureGate = Promise.withResolvers<undefined>();
     let failedInput: OwnerActionInput | undefined;
-    await page.route(
-      "**/api/trpc/task.actOnValidationFinding*",
-      async (route) => {
-        failedInput = requestInput(route.request());
-        await failureGate.promise;
-        await route.abort("failed");
-      },
-      { times: 1 },
-    );
+    await routeOnce(page, "**/api/trpc/task.actOnValidationFinding*", async (route) => {
+      failedInput = requestInput(route.request());
+      await failureGate.promise;
+      await route.abort("failed");
+    });
     await comment.click();
     try {
       await expect(comment).toBeDisabled();
@@ -231,14 +228,10 @@ test.describe("Finding owner action", () => {
     expect(failedInput?.commandId).toEqual(expect.any(String));
 
     let retryInput: OwnerActionInput | undefined;
-    await page.route(
-      "**/api/trpc/task.actOnValidationFinding*",
-      async (route) => {
-        retryInput = requestInput(route.request());
-        await route.continue();
-      },
-      { times: 1 },
-    );
+    await routeOnce(page, "**/api/trpc/task.actOnValidationFinding*", async (route) => {
+      retryInput = requestInput(route.request());
+      await route.continue();
+    });
     await comment.click();
     await expect(page.getByText("Comment sent", { exact: true })).toBeVisible();
     await expect(dialog).toHaveCount(0);

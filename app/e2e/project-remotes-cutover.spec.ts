@@ -20,6 +20,7 @@ import {
 import { openAccountSettings, openOrgSettings } from "./helpers/sidebar";
 import { createForgeWorkflows } from "./helpers/remote-fixtures";
 import { createTrpcClient } from "./helpers/trpc-client";
+import { routeOnce } from "./helpers/routes";
 
 /**
  * Project remotes against the served router, on a fresh instance of its own
@@ -1381,7 +1382,8 @@ test("a second admin changes access and deletes a granted project while readers 
   const held = Promise.withResolvers<undefined>(),
     release = Promise.withResolvers<undefined>(),
     returned = Promise.withResolvers<undefined>();
-  await detail.route(
+  await routeOnce(
+    detail,
     (url) => trpcProcedures(url.href).includes("accountGitPat.get"),
     async (route) => {
       const response = await route.fetch();
@@ -1390,7 +1392,6 @@ test("a second admin changes access and deletes a granted project while readers 
       await route.fulfill({ response });
       returned.resolve(undefined);
     },
-    { times: 1 },
   );
   await narrow([grantedProject, covered.id]);
   await held.promise;

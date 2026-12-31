@@ -20,6 +20,7 @@ import {
   SlackResultTaskHarness,
   type SubmittedSlackResultTask as SubmittedTask,
 } from "./helpers/slack-result-task";
+import { routeOnce } from "./helpers/routes";
 
 const CHANNEL = "C0RESULTCARD";
 const PUBLICATION_CHANNEL_LABEL = `#channel-${CHANNEL}`;
@@ -278,10 +279,8 @@ test.describe("Slack Result card public lifecycle", () => {
       path: screenshotPath("e944-accept-publish-menu.png"),
       animations: "disabled",
     });
-    await page.route(
-      /\/api\/trpc\/.*task\.prepareResultDocumentPublication/,
-      (route) => route.abort("failed"),
-      { times: 1 },
+    await routeOnce(page, /\/api\/trpc\/.*task\.prepareResultDocumentPublication/, (route) =>
+      route.abort("failed"),
     );
     await publish.click();
     const confirmation = page.getByRole("dialog", { name: "Publish to Canvas", exact: true });

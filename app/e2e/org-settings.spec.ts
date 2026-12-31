@@ -31,6 +31,7 @@ import {
   setCloudBilling,
   waitForCloudCapabilities,
 } from "./helpers/unc-cloud-oauth";
+import { unroute } from "./helpers/routes";
 
 const UI_TIMEOUT = 20_000;
 
@@ -836,7 +837,7 @@ test.describe("Org settings GitLab bot", () => {
     );
     release();
     await stale;
-    await page.unroute(probeRoute);
+    await unroute(page, probeRoute);
     await expect(form.getByTestId("settings-gitlab-bot-login")).toBeHidden();
     await expect(form.getByTestId("settings-gitlab-bot-submit")).toBeDisabled();
     await expect(tokenInput).toHaveValue("glpat-e2e-token-b");

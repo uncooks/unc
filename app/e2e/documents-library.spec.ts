@@ -12,6 +12,7 @@ import {
   holdNextDocumentReload,
   rewriteQuery,
 } from "./helpers/trpc-request-capture";
+import { unroute } from "./helpers/routes";
 
 async function setupDocumentProject(page: Page, request: APIRequestContext) {
   const baseURL = test.info().project.use.baseURL;
@@ -648,7 +649,7 @@ test("promote and delete dialogs: a blank promote sends nothing, a failure keeps
   await expect(promoteDialog.getByRole("alert")).toBeVisible({ timeout: 20_000 });
   await expect(promoteDialog).toBeVisible();
   await expect(promoteRationale).toHaveText("Promote after the rollout review.");
-  await page.unroute("**/api/trpc/**");
+  await unroute(page, "**/api/trpc/**");
 
   await promoteRationale.press("ControlOrMeta+Enter");
   await expect(promoteDialog).toHaveCount(0, { timeout: 20_000 });
@@ -681,7 +682,7 @@ test("promote and delete dialogs: a blank promote sends nothing, a failure keeps
   await expect(deleteDialog.getByRole("button", { name: "Reload latest" })).toHaveCount(0);
   await expect(deleteDialog).toBeVisible();
   await expect(deleteRationale).toHaveText("The handbook moved to the wiki.");
-  await page.unroute("**/api/trpc/**");
+  await unroute(page, "**/api/trpc/**");
 
   await deleteRationale.press("ControlOrMeta+Enter");
   await expect(deleteDialog).toHaveCount(0, { timeout: 20_000 });
@@ -1376,7 +1377,7 @@ test("document drawer Save: the button and Mod-Enter close the drawer, and a fai
   await expect(body).toContainText("Kept through a failure.");
   await expect(rationale).toHaveText("Retry save");
   expect(await version()).toBe(start + 2);
-  await page.unroute("**/api/trpc/**");
+  await unroute(page, "**/api/trpc/**");
 
   await drawer.getByRole("button", { name: "Save", exact: true }).click();
   await expect(drawer).toHaveCount(0, { timeout: 20_000 });

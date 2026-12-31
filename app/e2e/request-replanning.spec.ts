@@ -3,6 +3,7 @@ import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
 import { loginViaApi } from "./helpers/login";
 import { gotoResolved } from "./helpers/nav";
+import { routeOnce } from "./helpers/routes";
 
 test("Return to planning from the task panel preserves the draft and final keystroke", async ({
   page,
@@ -87,7 +88,7 @@ test("Return to planning from the task panel preserves the draft and final keyst
     (await client.task.snapshot.query({ projectId: project.id, taskId: task.id }))?.taskState.phase,
   ).toBe("execute");
   await editor.fill("Cover cancellation");
-  await page.route(/task\.requestReplanning/, (route) => route.abort(), { times: 1 });
+  await routeOnce(page, /task\.requestReplanning/, (route) => route.abort());
   await dialog.getByTestId("confirm-replanning").click();
   await expect(dialog.getByRole("alert")).toContainText("Couldn't complete the request");
   await expect(dialog.getByTestId("confirm-replanning")).toBeEnabled();

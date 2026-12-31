@@ -6,6 +6,7 @@ import { gotoResolved } from "./helpers/nav";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 import { commandRows, gateCommandProcedure } from "./helpers/command-outbox";
 import { openAccountSettings } from "./helpers/sidebar";
+import { unroute } from "./helpers/routes";
 
 /**
  * The composer must send what is on screen, not what a debounce got around to
@@ -246,7 +247,7 @@ test.describe("Composer live draft", () => {
 
     release();
     await expect.poll(() => delivered, { timeout: UI_TIMEOUT }).toBe(2);
-    await page.unroute("**/api/trpc/**");
+    await unroute(page, "**/api/trpc/**");
 
     // Both reached the server, in the order they were sent.
     await page.reload();

@@ -32,6 +32,7 @@ import { createTrpcClient } from "./helpers/trpc-client";
 import { loginViaApi } from "./helpers/login";
 import { openAccountSettings, openOrgSettings, openProjectSettings } from "./helpers/sidebar";
 import { captureBackgroundErrors } from "./helpers/background-errors";
+import { routeOnce, unroute } from "./helpers/routes";
 
 function projectBaseURL(): string {
   const base = test.info().project.use.baseURL;
@@ -1132,7 +1133,7 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
       expect(body).toContain(index === 0 ? "U_CLAIM_MEMBER" : "U_CLAIM_PENDING");
     }
     await expect(connect).toBeEnabled();
-    await page.unroute("**/api/trpc/**");
+    await unroute(page, "**/api/trpc/**");
   });
 
   test("an admin manages one workspace's user connections through its subview", async ({
@@ -1210,24 +1211,20 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
     await expect(form).toContainText("Copy member ID");
     const memberId = form.getByTestId("settings-slack-member-id");
     const lookupButton = form.getByTestId("settings-slack-member-lookup");
-    await page.route(
-      /\/api\/trpc\/directory\.lookupExternalUser(?:\?|$)/,
-      async (route) => {
-        const error = {
-          error: {
-            json: {
-              message: lookupRefusal,
-              code: -32600,
-              data: { code: "BAD_REQUEST", httpStatus: 400, path: "directory.lookupExternalUser" },
-            },
+    await routeOnce(page, /\/api\/trpc\/directory\.lookupExternalUser(?:\?|$)/, async (route) => {
+      const error = {
+        error: {
+          json: {
+            message: lookupRefusal,
+            code: -32600,
+            data: { code: "BAD_REQUEST", httpStatus: 400, path: "directory.lookupExternalUser" },
           },
-        };
-        await route.fulfill({
-          json: new URL(route.request().url()).searchParams.has("batch") ? [error] : error,
-        });
-      },
-      { times: 1 },
-    );
+        },
+      };
+      await route.fulfill({
+        json: new URL(route.request().url()).searchParams.has("batch") ? [error] : error,
+      });
+    });
     await memberId.fill("U_REFUSED_MEMBER");
     await lookupButton.click();
     await expect(memberId).toHaveAttribute("aria-invalid", "true");

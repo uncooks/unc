@@ -11,6 +11,7 @@ import { captureBackgroundErrors } from "./helpers/background-errors";
 import { todoIdFromText, createE2eMcpClient } from "./helpers/mcp";
 import { openDiagramDialog, selectDiagramLabel } from "./helpers/plan-region-comment";
 import { touch } from "./helpers/touch";
+import { unroute } from "./helpers/routes";
 
 function projectBaseURL(): string {
   const base = test.info().project.use.baseURL;
@@ -1364,7 +1365,7 @@ test.describe("unc:// task refs resolve to the real task", () => {
     await expect(drawer.getByTestId("validation-report")).toContainText(openFindingTitle, {
       timeout: 30_000,
     });
-    await page.unroute("**/api/trpc/**");
+    await unroute(page, "**/api/trpc/**");
   });
 
   /**
@@ -1408,7 +1409,7 @@ test.describe("unc:// task refs resolve to the real task", () => {
     // The half that a latch reset alone does not buy: a second request reached
     // the server.
     expect(attempts).toBeGreaterThan(1);
-    await page.unroute("**/api/trpc/**");
+    await unroute(page, "**/api/trpc/**");
   });
 
   /**
@@ -2385,7 +2386,7 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
       await expect(view.getByTestId("artifact-comment-pin")).toHaveCount(1);
     } finally {
       release();
-      await page.unroute("**/api/upload");
+      await unroute(page, "**/api/upload");
     }
   });
 
@@ -2446,7 +2447,7 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
       await expect(view.locator("[data-comment-rail-pin]")).toHaveCount(1);
     } finally {
       release();
-      await page.unroute("**/api/upload");
+      await unroute(page, "**/api/upload");
     }
   });
 
@@ -2632,7 +2633,7 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
     await expect(editor.locator('a.md-ref[data-ref-kind="upload"]')).toHaveCount(1, {
       timeout: 15_000,
     });
-    await page.unroute("**/api/upload");
+    await unroute(page, "**/api/upload");
   });
 
   test("a tall screenshot fits inside the viewer at zoom 1", async ({ page }) => {

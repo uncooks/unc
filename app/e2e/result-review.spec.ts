@@ -12,6 +12,7 @@ import {
   expectTranscriptTail,
   localCommandRow,
 } from "./helpers/command-destinations";
+import { unroute } from "./helpers/routes";
 
 const UI_TIMEOUT = 20_000;
 
@@ -806,7 +807,7 @@ test.describe("Result review", () => {
         request.method() === "POST" && request.url().includes("task.submitReviewComments"),
       { timeout: UI_TIMEOUT },
     );
-    await page.unroute("**/api/trpc/**");
+    await unroute(page, "**/api/trpc/**");
     const retriedCommandId = findCommandId((await retryRequest).postDataJSON() as JsonPayload);
     expect(retriedCommandId).toBe(ambiguousCommandId);
     // Confirmed evidence replaces the local row once.

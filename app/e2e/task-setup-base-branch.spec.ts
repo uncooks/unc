@@ -957,8 +957,6 @@ async function stubRemoteProviders(
       if (refused) denied.add(remoteId);
       else denied.delete(remoteId);
     },
-    /** Reads still in flight when the test ends are dropped silently. */
-    dispose: () => page.unrouteAll({ behavior: "ignoreErrors" }),
   };
 }
 
@@ -1115,6 +1113,9 @@ test.describe("task setup: base branch with several remotes", () => {
     ready = true;
   });
 
+  // Reads still in flight when a test ends are dropped silently.
+  test.afterEach(({ page }) => page.unrouteAll({ behavior: "ignoreErrors" }));
+
   test("setup: projects with two remotes and with one", async ({ page }) => {
     const origin = projectBaseURL();
     await loginViaApi(page, { email: seed.email, password: seed.password });
@@ -1217,103 +1218,97 @@ test.describe("task setup: base branch with several remotes", () => {
     const client = await apiClient(page);
     const taskId = await createSetupTask(client, { projectId, workflowId, title: "Two remotes" });
     const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
-    try {
-      await openSetup(page, taskId);
-      const rest = page.getByTestId("task-setup-base-branch");
-      await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
+    await openSetup(page, taskId);
+    const rest = page.getByTestId("task-setup-base-branch");
+    await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
 
-      // The file tree follows the saved pair.
-      await searchOnly(page);
-      await expect(page.getByTestId("mention-file-src/origin-only.ts")).toBeVisible();
-      await expect(page.getByTestId("mention-file-src/another-only.ts")).toHaveCount(0);
-      expect(stub.reads.at(-1)).toMatchObject({ remoteId: originId, baseBranch: "main" });
-      await clearOnly(page);
+    // The file tree follows the saved pair.
+    await searchOnly(page);
+    await expect(page.getByTestId("mention-file-src/origin-only.ts")).toBeVisible();
+    await expect(page.getByTestId("mention-file-src/another-only.ts")).toHaveCount(0);
+    expect(stub.reads.at(-1)).toMatchObject({ remoteId: originId, baseBranch: "main" });
+    await clearOnly(page);
 
+    await rest.click();
+    const pair = page.getByTestId("task-setup-base-pair");
+    const remote = page.getByTestId("task-setup-base-remote");
+    const branch = pair.getByTestId("task-setup-base-branch");
+    await expect(branch).toBeFocused();
+    await expect(page.getByTestId("task-setup-base-pair-caption")).toHaveText(
+      "Push and open PR against origin/main.",
+    );
+    await remote.click();
+    await page.getByRole("option", { name: "another", exact: true }).click();
+    await expect(remote).toContainText("another");
+    await expect(branch).toHaveValue("main");
+    await branch.press("Enter");
+    await expect(rest).toHaveText("another/main");
+    await expect
+      .poll(async () => {
+        const setup = await client.task.repositorySetup.query({ projectId, taskId });
+        return [setup.remoteId, setup.baseBranch];
+      })
+      .toEqual([anotherId, "main"]);
+
+    await searchOnly(page);
+    await expect(page.getByTestId("mention-file-src/another-only.ts")).toBeVisible();
+    await expect(page.getByTestId("mention-file-src/origin-only.ts")).toHaveCount(0);
+    expect(stub.reads.at(-1)).toMatchObject({
+      remoteId: anotherId,
+      baseBranch: "main",
+      outer: { remoteId: anotherId, branch: "main" },
+    });
+    expect(stub.reads.at(-1)?.scope.draft).toBeUndefined();
+    await clearOnly(page);
+
+    // Blank and whitespace are the remote's default: nothing to save.
+    const saves = () => stub.order.filter((entry) => entry.startsWith("task.update:")).length;
+    const before = saves();
+    for (const blank of ["", "   "]) {
       await rest.click();
-      const pair = page.getByTestId("task-setup-base-pair");
-      const remote = page.getByTestId("task-setup-base-remote");
-      const branch = pair.getByTestId("task-setup-base-branch");
-      await expect(branch).toBeFocused();
-      await expect(page.getByTestId("task-setup-base-pair-caption")).toHaveText(
-        "Push and open PR against origin/main.",
-      );
-      await remote.click();
-      await page.getByRole("option", { name: "another", exact: true }).click();
-      await expect(remote).toContainText("another");
-      await expect(branch).toHaveValue("main");
+      await branch.fill(blank);
       await branch.press("Enter");
       await expect(rest).toHaveText("another/main");
-      await expect
-        .poll(async () => {
-          const setup = await client.task.repositorySetup.query({ projectId, taskId });
-          return [setup.remoteId, setup.baseBranch];
-        })
-        .toEqual([anotherId, "main"]);
-
-      await searchOnly(page);
-      await expect(page.getByTestId("mention-file-src/another-only.ts")).toBeVisible();
-      await expect(page.getByTestId("mention-file-src/origin-only.ts")).toHaveCount(0);
-      expect(stub.reads.at(-1)).toMatchObject({
-        remoteId: anotherId,
-        baseBranch: "main",
-        outer: { remoteId: anotherId, branch: "main" },
-      });
-      expect(stub.reads.at(-1)?.scope.draft).toBeUndefined();
-      await clearOnly(page);
-
-      // Blank and whitespace are the remote's default: nothing to save.
-      const saves = () => stub.order.filter((entry) => entry.startsWith("task.update:")).length;
-      const before = saves();
-      for (const blank of ["", "   "]) {
-        await rest.click();
-        await branch.fill(blank);
-        await branch.press("Enter");
-        await expect(rest).toHaveText("another/main");
-      }
-      expect(saves()).toBe(before);
-
-      // Slashes are kept.
-      await rest.click();
-      await branch.fill("release/next");
-      await branch.press("Enter");
-      await expect(rest).toHaveText("another/release/next");
-      await expect
-        .poll(
-          async () => (await client.task.repositorySetup.query({ projectId, taskId })).baseBranch,
-        )
-        .toBe("release/next");
-
-      // A refused save keeps the draft; a stale revision rereads the setup and
-      // the next commit writes against the new one.
-      stub.refuseNextSave("BAD_REQUEST", "Branch refused by fixture");
-      await rest.click();
-      await remote.click();
-      await page.getByRole("option", { name: "origin", exact: true }).click();
-      await branch.fill("develop");
-      await branch.press("Enter");
-      await expect(page.getByText("Branch refused by fixture")).toBeVisible();
-      await expect(rest).toHaveText("origin/develop");
-      stub.refuseNextSave("CONFLICT", "Repository selection changed; reload and retry");
-      await rest.click();
-      await branch.press("Enter");
-      await expect
-        .poll(() => stub.order.filter((entry) => entry.startsWith("task.update:")).length)
-        .toBe(before + 3);
-      await rest.click();
-      await branch.press("Enter");
-      await expect
-        .poll(async () => {
-          const setup = await client.task.repositorySetup.query({ projectId, taskId });
-          return [setup.remoteId, setup.baseBranch];
-        })
-        .toEqual([originId, "develop"]);
-      const writes = stub.order
-        .filter((entry) => entry.startsWith("task.update:"))
-        .map((entry) => JSON.parse(entry.slice("task.update:".length)) as object);
-      expect(writes.at(-1)).toMatchObject({ remoteId: originId, baseBranch: "develop" });
-    } finally {
-      await stub.dispose();
     }
+    expect(saves()).toBe(before);
+
+    // Slashes are kept.
+    await rest.click();
+    await branch.fill("release/next");
+    await branch.press("Enter");
+    await expect(rest).toHaveText("another/release/next");
+    await expect
+      .poll(async () => (await client.task.repositorySetup.query({ projectId, taskId })).baseBranch)
+      .toBe("release/next");
+
+    // A refused save keeps the draft; a stale revision rereads the setup and
+    // the next commit writes against the new one.
+    stub.refuseNextSave("BAD_REQUEST", "Branch refused by fixture");
+    await rest.click();
+    await remote.click();
+    await page.getByRole("option", { name: "origin", exact: true }).click();
+    await branch.fill("develop");
+    await branch.press("Enter");
+    await expect(page.getByText("Branch refused by fixture")).toBeVisible();
+    await expect(rest).toHaveText("origin/develop");
+    stub.refuseNextSave("CONFLICT", "Repository selection changed; reload and retry");
+    await rest.click();
+    await branch.press("Enter");
+    await expect
+      .poll(() => stub.order.filter((entry) => entry.startsWith("task.update:")).length)
+      .toBe(before + 3);
+    await rest.click();
+    await branch.press("Enter");
+    await expect
+      .poll(async () => {
+        const setup = await client.task.repositorySetup.query({ projectId, taskId });
+        return [setup.remoteId, setup.baseBranch];
+      })
+      .toEqual([originId, "develop"]);
+    const writes = stub.order
+      .filter((entry) => entry.startsWith("task.update:"))
+      .map((entry) => JSON.parse(entry.slice("task.update:".length)) as object);
+    expect(writes.at(-1)).toMatchObject({ remoteId: originId, baseBranch: "develop" });
   });
 
   test("Go saves the open pair, then starts, asking nothing about its branch", async ({ page }) => {
@@ -1349,7 +1344,6 @@ test.describe("task setup: base branch with several remotes", () => {
     } finally {
       sent.dispose();
       await gate.dispose();
-      await stub.dispose();
       await runtime.close();
     }
   });
@@ -1358,24 +1352,20 @@ test.describe("task setup: base branch with several remotes", () => {
     test.setTimeout(90_000);
     const client = await apiClient(page);
     const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
-    try {
-      const taskId = await createSetupTask(client, { projectId, workflowId, title: "Not ready" });
-      // The integration breaks after the task was created on it.
-      ready = false;
-      await openSetup(page, taskId);
-      await expect(page.getByTestId("task-setup-base-branch-error")).toHaveText(
-        "This repository is not ready. Check its integrations.",
-        { timeout: 20_000 },
-      );
-      await expect(page.getByTestId("task-setup-base-branch")).toHaveText("origin/main");
-      await expect(page.getByTestId("task-setup-primary")).toBeDisabled();
-      const content = page.getByRole("textbox", { name: "Content", exact: true });
-      await expect(content.locator("span.md-ref[data-ref-inert]")).toHaveCount(1);
-      await expect(content.locator('a[href^="file:"]')).toHaveCount(0);
-      expect(stub.reads.filter((read) => read.scope.taskId === taskId)).toEqual([]);
-    } finally {
-      await stub.dispose();
-    }
+    const taskId = await createSetupTask(client, { projectId, workflowId, title: "Not ready" });
+    // The integration breaks after the task was created on it.
+    ready = false;
+    await openSetup(page, taskId);
+    await expect(page.getByTestId("task-setup-base-branch-error")).toHaveText(
+      "This repository is not ready. Check its integrations.",
+      { timeout: 20_000 },
+    );
+    await expect(page.getByTestId("task-setup-base-branch")).toHaveText("origin/main");
+    await expect(page.getByTestId("task-setup-primary")).toBeDisabled();
+    const content = page.getByRole("textbox", { name: "Content", exact: true });
+    await expect(content.locator("span.md-ref[data-ref-inert]")).toHaveCount(1);
+    await expect(content.locator('a[href^="file:"]')).toHaveCount(0);
+    expect(stub.reads.filter((read) => read.scope.taskId === taskId)).toEqual([]);
   });
 
   test("a file reference opens on the saved remote; a locked target keeps its pair", async ({
@@ -1384,37 +1374,33 @@ test.describe("task setup: base branch with several remotes", () => {
     test.setTimeout(90_000);
     const client = await apiClient(page);
     const taskId = await createSetupTask(client, { projectId, workflowId, title: "Links" });
-    const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
-    try {
-      await openSetup(page, taskId);
-      const rest = page.getByTestId("task-setup-base-branch");
-      await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
-      await rest.click();
-      await page.getByTestId("task-setup-base-remote").click();
-      await page.getByRole("option", { name: "another", exact: true }).click();
-      await page
-        .getByTestId("task-setup-base-pair")
-        .getByTestId("task-setup-base-branch")
-        .press("Enter");
-      await expect(rest).toHaveText("another/main");
-      const pill = page
-        .getByRole("textbox", { name: "Content", exact: true })
-        .locator('a.md-ref[href="file://README.md"]');
-      await expect(pill).toBeVisible();
-      await pill.click();
-      await expect
-        .poll(() => openedUrls(page))
-        .toEqual(["https://github.com/org/another/blob/main/README.md"]);
+    await stubRemoteProviders(page, { remotes, ready: () => ready });
+    await openSetup(page, taskId);
+    const rest = page.getByTestId("task-setup-base-branch");
+    await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
+    await rest.click();
+    await page.getByTestId("task-setup-base-remote").click();
+    await page.getByRole("option", { name: "another", exact: true }).click();
+    await page
+      .getByTestId("task-setup-base-pair")
+      .getByTestId("task-setup-base-branch")
+      .press("Enter");
+    await expect(rest).toHaveText("another/main");
+    const pill = page
+      .getByRole("textbox", { name: "Content", exact: true })
+      .locator('a.md-ref[href="file://README.md"]');
+    await expect(pill).toBeVisible();
+    await pill.click();
+    await expect
+      .poll(() => openedUrls(page))
+      .toEqual(["https://github.com/org/another/blob/main/README.md"]);
 
-      await client.e2e.setSidebarTaskSource.mutate({ projectId, taskId, source: "schedule" });
-      await openSetup(page, taskId);
-      await expect(page.getByTestId("task-setup-base-branch")).toHaveText("another/main", {
-        timeout: 20_000,
-      });
-      await expect(page.getByTestId("task-setup-base-branch")).toBeDisabled();
-    } finally {
-      await stub.dispose();
-    }
+    await client.e2e.setSidebarTaskSource.mutate({ projectId, taskId, source: "schedule" });
+    await openSetup(page, taskId);
+    await expect(page.getByTestId("task-setup-base-branch")).toHaveText("another/main", {
+      timeout: 20_000,
+    });
+    await expect(page.getByTestId("task-setup-base-branch")).toBeDisabled();
   });
 
   test("one remote keeps the branch-only row; no remote keeps today's row", async ({ page }) => {
@@ -1426,50 +1412,46 @@ test.describe("task setup: base branch with several remotes", () => {
       title: "Single remote",
     });
     const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
-    try {
-      await openSetup(page, taskId);
-      const field = page.getByTestId("task-setup-base-branch");
-      await expect(field).toHaveText("main", { timeout: 20_000 });
-      await expect(page.getByTestId("task-setup-base-pair")).toHaveCount(0);
-      await expect(page.getByTestId("task-setup-base-remote")).toHaveCount(0);
-      await field.click();
-      await expect(field).toHaveAttribute("placeholder", "main");
-      await field.fill("develop");
-      await expect
-        .poll(
-          async () =>
-            (await client.task.repositorySetup.query({ projectId: singleProjectId, taskId }))
-              .baseBranch,
-        )
-        .toBe("develop");
-      // One remote needs no picker but is still explicit on the wire.
-      const write = stub.order.find((entry) => entry.startsWith("task.update:"));
-      expect(write).toBeDefined();
-      expect(JSON.parse(write?.slice("task.update:".length) ?? "{}")).toHaveProperty(
-        "remoteId",
-        singleOriginId,
-      );
+    await openSetup(page, taskId);
+    const field = page.getByTestId("task-setup-base-branch");
+    await expect(field).toHaveText("main", { timeout: 20_000 });
+    await expect(page.getByTestId("task-setup-base-pair")).toHaveCount(0);
+    await expect(page.getByTestId("task-setup-base-remote")).toHaveCount(0);
+    await field.click();
+    await expect(field).toHaveAttribute("placeholder", "main");
+    await field.fill("develop");
+    await expect
+      .poll(
+        async () =>
+          (await client.task.repositorySetup.query({ projectId: singleProjectId, taskId }))
+            .baseBranch,
+      )
+      .toBe("develop");
+    // One remote needs no picker but is still explicit on the wire.
+    const write = stub.order.find((entry) => entry.startsWith("task.update:"));
+    expect(write).toBeDefined();
+    expect(JSON.parse(write?.slice("task.update:".length) ?? "{}")).toHaveProperty(
+      "remoteId",
+      singleOriginId,
+    );
 
-      // A repository-less task has no branch controls or provider reads.
-      const noGitTask = await createSetupTask(client, {
-        projectId: noGitProjectId,
-        workflowId: workflowFor.get(noGitProjectId) ?? "",
-        title: "No remote",
-        deliverable: "answer",
-      });
-      expect(
-        await client.task.repositorySetup.query({ projectId: noGitProjectId, taskId: noGitTask }),
-      ).toMatchObject({ remotes: [] });
-      await openSetup(page, noGitTask);
-      await expect(page.getByTestId("task-setup-base-branch")).toHaveCount(0);
-      await expect(page.getByTestId("task-setup-base-pair")).toHaveCount(0);
-      await expect(page.getByTestId("task-setup-base-remote")).toHaveCount(0);
-      // The other task's page can still have a read on its way: only this
-      // task's reads count.
-      expect(stub.reads.filter((read) => read.scope.taskId === noGitTask)).toEqual([]);
-    } finally {
-      await stub.dispose();
-    }
+    // A repository-less task has no branch controls or provider reads.
+    const noGitTask = await createSetupTask(client, {
+      projectId: noGitProjectId,
+      workflowId: workflowFor.get(noGitProjectId) ?? "",
+      title: "No remote",
+      deliverable: "answer",
+    });
+    expect(
+      await client.task.repositorySetup.query({ projectId: noGitProjectId, taskId: noGitTask }),
+    ).toMatchObject({ remotes: [] });
+    await openSetup(page, noGitTask);
+    await expect(page.getByTestId("task-setup-base-branch")).toHaveCount(0);
+    await expect(page.getByTestId("task-setup-base-pair")).toHaveCount(0);
+    await expect(page.getByTestId("task-setup-base-remote")).toHaveCount(0);
+    // The other task's page can still have a read on its way: only this
+    // task's reads count.
+    expect(stub.reads.filter((read) => read.scope.taskId === noGitTask)).toEqual([]);
   });
 
   test("no project URL: the task's setup drives the row and Go; long names stay readable on a phone", async ({
@@ -1488,7 +1470,7 @@ test.describe("task setup: base branch with several remotes", () => {
     const project = await client.project.get.query({ id: bareProjectId });
     expect(project.repoUrl).toBe("https://github.com/org/bare");
     const runtime = await startableRuntime(client, bareProjectId);
-    const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
+    await stubRemoteProviders(page, { remotes, ready: () => ready });
     const gate = await gateCommandProcedure(page, "task.startTask");
     try {
       await openSetup(page, taskId);
@@ -1538,7 +1520,6 @@ test.describe("task setup: base branch with several remotes", () => {
       await info.attach("base-pair-long-locked-mobile", { path: locked, contentType: "image/png" });
     } finally {
       await gate.dispose();
-      await stub.dispose();
       await runtime.close();
     }
   });
@@ -1556,29 +1537,25 @@ test.describe("task setup: base branch with several remotes", () => {
     });
     const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
     stub.refuseSetup();
-    try {
-      await openSetup(page, taskId);
-      // Nothing proves the project has no Git: the row stays, and its value
-      // says why and reads the setup again.
-      const unverified = page.getByTestId("task-setup-base-branch-unverified");
-      await expect(unverified).toHaveText(UNVERIFIED, { timeout: 30_000 });
-      const rest = page.getByTestId("task-setup-base-branch");
-      await expect(rest).toBeEnabled();
-      await expect(rest).toHaveAccessibleDescription(UNVERIFIED);
-      await expect(page.getByTestId("task-setup-primary")).toBeDisabled();
-      await rest.hover();
-      await expect(tooltip(page)).toHaveText(UNVERIFIED);
-      await expectReadable(tooltip(page));
+    await openSetup(page, taskId);
+    // Nothing proves the project has no Git: the row stays, and its value
+    // says why and reads the setup again.
+    const unverified = page.getByTestId("task-setup-base-branch-unverified");
+    await expect(unverified).toHaveText(UNVERIFIED, { timeout: 30_000 });
+    const rest = page.getByTestId("task-setup-base-branch");
+    await expect(rest).toBeEnabled();
+    await expect(rest).toHaveAccessibleDescription(UNVERIFIED);
+    await expect(page.getByTestId("task-setup-primary")).toBeDisabled();
+    await rest.hover();
+    await expect(tooltip(page)).toHaveText(UNVERIFIED);
+    await expectReadable(tooltip(page));
 
-      stub.refuseSetup(false);
-      await rest.click();
-      await expect(unverified).toHaveCount(0);
-      await expect(page.getByRole("textbox", { name: "Base branch", exact: true })).toHaveCount(0);
-      await expect(rest).toHaveText("origin/main");
-      await expect(rest).toBeEnabled();
-    } finally {
-      await stub.dispose();
-    }
+    stub.refuseSetup(false);
+    await rest.click();
+    await expect(unverified).toHaveCount(0);
+    await expect(page.getByRole("textbox", { name: "Base branch", exact: true })).toHaveCount(0);
+    await expect(rest).toHaveText("origin/main");
+    await expect(rest).toBeEnabled();
   });
 
   test("a tree read for the old remote never shows after a same-branch switch", async ({
@@ -1588,43 +1565,39 @@ test.describe("task setup: base branch with several remotes", () => {
     const client = await apiClient(page);
     const taskId = await createSetupTask(client, { projectId, workflowId, title: "Held tree" });
     const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
-    try {
-      await openSetup(page, taskId);
-      const rest = page.getByTestId("task-setup-base-branch");
-      await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
-      // origin's tree is asked for and held while the pair moves to another/main.
-      const { release: releaseOrigin } = stub.hold(originId, "main");
-      await searchOnly(page);
-      await expect.poll(() => stub.reads.some((read) => read.remoteId === originId)).toBe(true);
-      await clearOnly(page);
+    await openSetup(page, taskId);
+    const rest = page.getByTestId("task-setup-base-branch");
+    await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
+    // origin's tree is asked for and held while the pair moves to another/main.
+    const { release: releaseOrigin } = stub.hold(originId, "main");
+    await searchOnly(page);
+    await expect.poll(() => stub.reads.some((read) => read.remoteId === originId)).toBe(true);
+    await clearOnly(page);
 
-      await rest.click();
-      await page.getByTestId("task-setup-base-remote").click();
-      await page.getByRole("option", { name: "another", exact: true }).click();
-      await page
-        .getByTestId("task-setup-base-pair")
-        .getByTestId("task-setup-base-branch")
-        .press("Enter");
-      await expect(rest).toHaveText("another/main");
-      await searchOnly(page);
-      await expect(page.getByTestId("mention-file-src/another-only.ts")).toBeVisible();
+    await rest.click();
+    await page.getByTestId("task-setup-base-remote").click();
+    await page.getByRole("option", { name: "another", exact: true }).click();
+    await page
+      .getByTestId("task-setup-base-pair")
+      .getByTestId("task-setup-base-branch")
+      .press("Enter");
+    await expect(rest).toHaveText("another/main");
+    await searchOnly(page);
+    await expect(page.getByTestId("mention-file-src/another-only.ts")).toBeVisible();
 
-      // The old answer lands while the new pair's paths are listed.
-      releaseOrigin();
-      await expect
-        .poll(() => stub.settled.includes(readKey({ remoteId: originId, baseBranch: "main" })))
-        .toBe(true);
-      await expect(page.getByTestId("mention-file-src/another-only.ts")).toBeVisible();
-      await expect(page.getByTestId("mention-file-src/origin-only.ts")).toHaveCount(0);
-      const [held] = stub.reads.filter((read) => read.remoteId === originId);
-      expect(held?.outer).toEqual({ remoteId: originId, branch: "main" });
-      expect(stub.reads.at(-1)).toMatchObject({
-        remoteId: anotherId,
-        outer: { remoteId: anotherId, branch: "main" },
-      });
-    } finally {
-      await stub.dispose();
-    }
+    // The old answer lands while the new pair's paths are listed.
+    releaseOrigin();
+    await expect
+      .poll(() => stub.settled.includes(readKey({ remoteId: originId, baseBranch: "main" })))
+      .toBe(true);
+    await expect(page.getByTestId("mention-file-src/another-only.ts")).toBeVisible();
+    await expect(page.getByTestId("mention-file-src/origin-only.ts")).toHaveCount(0);
+    const [held] = stub.reads.filter((read) => read.remoteId === originId);
+    expect(held?.outer).toEqual({ remoteId: originId, branch: "main" });
+    expect(stub.reads.at(-1)).toMatchObject({
+      remoteId: anotherId,
+      outer: { remoteId: anotherId, branch: "main" },
+    });
   });
 
   test("a refused file tree withdraws links, not Go; access back restores them", async ({
@@ -1670,7 +1643,6 @@ test.describe("task setup: base branch with several remotes", () => {
       ).toBe(true);
     } finally {
       stub.deny(originId, false);
-      await stub.dispose();
       await runtime.close();
     }
   });
@@ -1749,7 +1721,6 @@ test.describe("task setup: base branch with several remotes", () => {
       await frames.flushInitialProjectRefreshes();
     } finally {
       stub.deny(originId, false);
-      await stub.dispose();
     }
   });
 
@@ -1828,7 +1799,6 @@ test.describe("task setup: base branch with several remotes", () => {
       expect(saves.count()).toBe(1);
     } finally {
       saves.dispose();
-      await stub.dispose();
     }
   });
 
@@ -1985,7 +1955,6 @@ test.describe("task setup: base branch with several remotes", () => {
       } finally {
         saves.dispose();
         await gate.dispose();
-        await stub.dispose();
         await runtime.close();
       }
     });
@@ -2056,7 +2025,6 @@ test.describe("task setup: base branch with several remotes", () => {
         expect(saves.count()).toBe(0);
       } finally {
         saves.dispose();
-        await stub.dispose();
         await runtime.close();
       }
     });
@@ -2077,116 +2045,107 @@ test.describe("task setup: base branch with several remotes", () => {
         workflowId,
         title: `Keyboard ${viewport.name}`,
       });
-      const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
-      try {
-        await openSetup(page, taskId);
-        const rest = page.getByTestId("task-setup-base-branch");
-        await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
-        await rest.focus();
-        await page.keyboard.press("Enter");
-        const pair = page.getByTestId("task-setup-base-pair");
-        const branch = pair.getByTestId("task-setup-base-branch");
-        const remote = page.getByTestId("task-setup-base-remote");
-        await expect(branch).toBeFocused();
-        await page.keyboard.press("Shift+Tab");
-        await expect(remote).toBeFocused();
-        await page.keyboard.press("ArrowDown");
-        const option = page.getByRole("option", { name: "another", exact: true });
-        await expect(option).toBeVisible();
-        // Options are listed by name; the open list starts on the selected origin.
-        await page.keyboard.press("ArrowUp");
-        await page.keyboard.press("Enter");
-        await expect(remote).toContainText("another");
-        // The picker hands focus back to its trigger as it closes.
-        await expect(option).toHaveCount(0);
-        await expect(remote).toBeFocused();
-        await expect(pair).toBeVisible();
-        expect(
-          await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
-        ).toBe(true);
-        const preview = page.getByTestId("task-setup-base-pair-caption");
-        await expect(preview).toHaveText("Push and open PR against another/main.");
-        const controls = await pair.boundingBox();
-        const previewBox = await preview.boundingBox();
-        if (!controls || !previewBox) throw new Error("Expected both controls and preview");
-        expect(previewBox.y).toBeGreaterThanOrEqual(controls.y + controls.height);
-        const shot = info.outputPath(`base-pair-editing-${viewport.name}.png`);
-        await pair.locator("..").screenshot({ path: shot });
-        await info.attach(`base-pair-editing-${viewport.name}`, {
-          path: shot,
-          contentType: "image/png",
-        });
-        await page.screenshot({ path: info.outputPath(`base-pair-page-${viewport.name}.png`) });
-        await info.attach(`base-pair-page-${viewport.name}`, {
-          path: info.outputPath(`base-pair-page-${viewport.name}.png`),
-          contentType: "image/png",
-        });
+      await stubRemoteProviders(page, { remotes, ready: () => ready });
+      await openSetup(page, taskId);
+      const rest = page.getByTestId("task-setup-base-branch");
+      await expect(rest).toHaveText("origin/main", { timeout: 20_000 });
+      await rest.focus();
+      await page.keyboard.press("Enter");
+      const pair = page.getByTestId("task-setup-base-pair");
+      const branch = pair.getByTestId("task-setup-base-branch");
+      const remote = page.getByTestId("task-setup-base-remote");
+      await expect(branch).toBeFocused();
+      await page.keyboard.press("Shift+Tab");
+      await expect(remote).toBeFocused();
+      await page.keyboard.press("ArrowDown");
+      const option = page.getByRole("option", { name: "another", exact: true });
+      await expect(option).toBeVisible();
+      // Options are listed by name; the open list starts on the selected origin.
+      await page.keyboard.press("ArrowUp");
+      await page.keyboard.press("Enter");
+      await expect(remote).toContainText("another");
+      // The picker hands focus back to its trigger as it closes.
+      await expect(option).toHaveCount(0);
+      await expect(remote).toBeFocused();
+      await expect(pair).toBeVisible();
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+      ).toBe(true);
+      const preview = page.getByTestId("task-setup-base-pair-caption");
+      await expect(preview).toHaveText("Push and open PR against another/main.");
+      const controls = await pair.boundingBox();
+      const previewBox = await preview.boundingBox();
+      if (!controls || !previewBox) throw new Error("Expected both controls and preview");
+      expect(previewBox.y).toBeGreaterThanOrEqual(controls.y + controls.height);
+      const shot = info.outputPath(`base-pair-editing-${viewport.name}.png`);
+      await pair.locator("..").screenshot({ path: shot });
+      await info.attach(`base-pair-editing-${viewport.name}`, {
+        path: shot,
+        contentType: "image/png",
+      });
+      await page.screenshot({ path: info.outputPath(`base-pair-page-${viewport.name}.png`) });
+      await info.attach(`base-pair-page-${viewport.name}`, {
+        path: info.outputPath(`base-pair-page-${viewport.name}.png`),
+        contentType: "image/png",
+      });
 
-        // Escape restores the opened pair and returns focus to the value.
-        await page.keyboard.press("Tab");
-        await expect(branch).toBeFocused();
-        await page.keyboard.press("Escape");
-        await expect(rest).toHaveText("origin/main");
-        await expect(rest).toBeFocused();
+      // Escape restores the opened pair and returns focus to the value.
+      await page.keyboard.press("Tab");
+      await expect(branch).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(rest).toHaveText("origin/main");
+      await expect(rest).toBeFocused();
 
-        // Enter on the branch commits.
-        await page.keyboard.press("Enter");
-        await expect(branch).toBeFocused();
-        await page.keyboard.press("Shift+Tab");
-        await expect(remote).toBeFocused();
-        await page.keyboard.press("ArrowDown");
-        await expect(option).toBeVisible();
-        await page.keyboard.press("ArrowUp");
-        await page.keyboard.press("Enter");
-        await expect(remote).toContainText("another");
-        await expect(option).toHaveCount(0);
-        await expect(remote).toBeFocused();
-        await page.keyboard.press("Tab");
-        await expect(branch).toBeFocused();
-        await page.keyboard.press("Enter");
-        await expect(rest).toHaveText("another/main");
-        await expect(rest).toBeFocused();
-        await expect
-          .poll(
-            async () => (await client.task.repositorySetup.query({ projectId, taskId })).remoteId,
-          )
-          .toBe(anotherId);
+      // Enter on the branch commits.
+      await page.keyboard.press("Enter");
+      await expect(branch).toBeFocused();
+      await page.keyboard.press("Shift+Tab");
+      await expect(remote).toBeFocused();
+      await page.keyboard.press("ArrowDown");
+      await expect(option).toBeVisible();
+      await page.keyboard.press("ArrowUp");
+      await page.keyboard.press("Enter");
+      await expect(remote).toContainText("another");
+      await expect(option).toHaveCount(0);
+      await expect(remote).toBeFocused();
+      await page.keyboard.press("Tab");
+      await expect(branch).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect(rest).toHaveText("another/main");
+      await expect(rest).toBeFocused();
+      await expect
+        .poll(async () => (await client.task.repositorySetup.query({ projectId, taskId })).remoteId)
+        .toBe(anotherId);
 
-        // A long branch name wraps inside the value cell, and so does its caption.
-        const long =
-          "feature/ImproveRepositoryReadinessValidationForProtectedBranchesAndQueuedTasks";
-        await rest.click();
-        await branch.fill(long);
-        const caption = page.getByTestId("task-setup-base-pair-caption");
-        await expect(caption).toContainText(long);
-        const cell = await pair.locator("../..").boundingBox();
-        const box = await caption.boundingBox();
-        expect(box && cell && box.x >= cell.x && box.x + box.width <= cell.x + cell.width).toBe(
-          true,
-        );
-        expect(
-          await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
-        ).toBe(true);
+      // A long branch name wraps inside the value cell, and so does its caption.
+      const long = "feature/ImproveRepositoryReadinessValidationForProtectedBranchesAndQueuedTasks";
+      await rest.click();
+      await branch.fill(long);
+      const caption = page.getByTestId("task-setup-base-pair-caption");
+      await expect(caption).toContainText(long);
+      const cell = await pair.locator("../..").boundingBox();
+      const box = await caption.boundingBox();
+      expect(box && cell && box.x >= cell.x && box.x + box.width <= cell.x + cell.width).toBe(true);
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+      ).toBe(true);
 
-        // Escape on a reopened pair returns focus to the closed value.
-        await page.keyboard.press("Enter");
-        await expect(rest).toHaveText(`another/${long}`);
-        await expect(rest).toBeFocused();
-        await page.keyboard.press("Enter");
-        await expect(branch).toBeFocused();
-        await page.keyboard.press("Escape");
-        await expect(pair).toHaveCount(0);
-        await expect(rest).toBeFocused();
-        await page.keyboard.press("x");
-        await expect(rest).toHaveText(`another/${long}`);
-        await expect
-          .poll(
-            async () => (await client.task.repositorySetup.query({ projectId, taskId })).baseBranch,
-          )
-          .toBe(long);
-      } finally {
-        await stub.dispose();
-      }
+      // Escape on a reopened pair returns focus to the closed value.
+      await page.keyboard.press("Enter");
+      await expect(rest).toHaveText(`another/${long}`);
+      await expect(rest).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect(branch).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(pair).toHaveCount(0);
+      await expect(rest).toBeFocused();
+      await page.keyboard.press("x");
+      await expect(rest).toHaveText(`another/${long}`);
+      await expect
+        .poll(
+          async () => (await client.task.repositorySetup.query({ projectId, taskId })).baseBranch,
+        )
+        .toBe(long);
     });
   }
 });
@@ -3263,7 +3222,6 @@ test.describe("task setup: a goal's new base branch through the real router", ()
         await page.keyboard.press("Escape");
         await expect(option).toHaveCount(0);
       }
-      await page.unrouteAll({ behavior: "ignoreErrors" });
     }
   });
 

@@ -12,6 +12,7 @@ import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
 import { loginViaApi } from "./helpers/login";
 import { gotoResolved } from "./helpers/nav";
+import { unroute } from "./helpers/routes";
 
 /**
  * A task whose description links revision 1 exactly and the wireframe's
@@ -306,7 +307,7 @@ test("wireframe comments: a blank note sends nothing, and a failed send keeps th
   await expect(note).toHaveText("Keep this note through a failure.");
   await expect.poll(() => sends.length).toBe(1);
 
-  await page.unroute("**/api/trpc/**");
+  await unroute(page, "**/api/trpc/**");
   await drawer.getByRole("button", { name: "Send", exact: true }).click();
   await expect(drawer).toHaveCount(0, { timeout: 20_000 });
   expect(sends).toHaveLength(2);
