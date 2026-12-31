@@ -1457,11 +1457,20 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
     await page.clock.runFor(1);
     expect(await providerPullCount(page)).toBeGreaterThan(beforeHidden);
 
-    await page.goto(`/${seed.organizationHandle}/${sourceProjectSlug}`);
-    // The count restarts with the new document. The server can still be finishing
-    // a read the closed editor asked for, so its own count can move here.
+    // A link keeps the page's JavaScript alive, so only the editor's own cleanup
+    // can stop its timer. `page.goto` would destroy the timer with the page.
+    await page
+      .getByTestId(`sidebar-project-link-${sourceProjectId}`)
+      .locator("visible=true")
+      .click();
+    await expect(page.getByTestId("document-provider-editable")).toHaveCount(0);
+    await page.clock.runFor(1);
+    const unmounted = await providerPullCount(page);
+    // A new page would have restarted the count.
+    expect(unmounted).toBeGreaterThan(beforeHidden);
     await page.clock.fastForward(20_000);
-    expect(await providerPullCount(page)).toBe(0);
+    await page.clock.runFor(1);
+    expect(await providerPullCount(page)).toBe(unmounted);
   });
 
   test("two editors merge independent work and Slack wins an overlap", async ({

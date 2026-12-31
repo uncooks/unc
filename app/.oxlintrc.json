@@ -320,7 +320,7 @@
             "message": "Turning interception off on a live page can strand a request. Use unroute from e2e/helpers/routes.ts."
           },
           {
-            "selector": "CallExpression[callee.property.name='route'] > ObjectExpression > Property[key.name='times']",
+            "selector": "CallExpression[callee.property.name='route'] > ObjectExpression > Property:matches([key.name='times'], [key.value='times'])",
             "message": "Turning interception off on a live page can strand a request. Use routeOnce from e2e/helpers/routes.ts."
           }
         ]
