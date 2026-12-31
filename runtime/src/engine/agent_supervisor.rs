@@ -1373,7 +1373,14 @@ fn is_whole_paste_placeholder(composer: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     match body.split_once(" +") {
         None => digits(body),
-        Some((id, lines)) => digits(id) && lines.strip_suffix(" lines").is_some_and(digits),
+        // One line break reads `+1 line`, more read `+N lines`.
+        Some((id, lines)) => {
+            digits(id)
+                && lines
+                    .strip_suffix(" lines")
+                    .or_else(|| lines.strip_suffix(" line"))
+                    .is_some_and(digits)
+        }
     }
 }
 
@@ -9609,13 +9616,20 @@ mod tests {
 
     #[test]
     fn paste_placeholder_grammar_does_not_claim_mixed_or_malformed_text() {
-        for text in ["[Pasted text #1 +12 lines]", "[Pasted text #45]"] {
-            assert!(is_whole_paste_placeholder(text));
+        for text in [
+            "[Pasted text #1 +12 lines]",
+            "[Pasted text #1 +1 line]",
+            "[Pasted text #45]",
+        ] {
+            assert!(is_whole_paste_placeholder(text), "{text}");
+            assert!(represents(text, &"x\n".repeat(300), true), "{text}");
         }
         for text in [
             "[Pasted text #]",
             "[Pasted text #x]",
             "[Pasted text #1 +x lines]",
+            "[Pasted text #1 + line]",
+            "[Pasted text #1 +1 line]tail",
             "[Pasted text #1 +12 lines]tail",
             "[Pasted text #1][Pasted text #2]",
             "[Pasted text #1 +12 lines]tail]",
