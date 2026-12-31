@@ -974,6 +974,13 @@ test.describe("Loops settings", () => {
       await screenshot(page, `forge-invalid-${String(width)}`);
       await page.getByRole("button", { name: "Back", exact: true }).click();
       await expect(page.getByRole("button", { name: "Reconnect", exact: true })).toHaveCount(0);
+      const replacementOptions = page.waitForResponse(
+        async (response) =>
+          response.ok() &&
+          response.url().includes("projectRemotes.forgeAutomation") &&
+          (await response.text()).includes('"name":"Replacement-code"'),
+        { timeout: 20_000 },
+      );
       const replacement = await f.client.workflow.create.mutate({
         projectId: f.project.id,
         name: "Replacement-code",
@@ -982,6 +989,7 @@ test.describe("Loops settings", () => {
       });
       if (!replacement) throw new Error("Missing replacement workflow");
       await repositorySettings.click();
+      await replacementOptions;
       await change.click();
       await expect(
         form.getByRole("combobox", { name: "Code workflow", exact: true }),
