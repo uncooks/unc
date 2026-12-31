@@ -1446,6 +1446,35 @@ test.describe("mobile layout", () => {
       expect(await smallFontTypeables(page)).toEqual([]);
     });
 
+    test("settings: the workflow form's Type and Delegation switches sit under their text", async ({
+      page,
+    }) => {
+      await loginViaApi(page, { email: seed.email, password: seed.password });
+      await page.goto(`/home?projectId=${projectId}&settings=workflows`);
+      await page.getByTestId("settings-add-workflow").click({ timeout: 20_000 });
+
+      for (const control of ["kind", "delegation"]) {
+        const toggle = page.getByTestId(`settings-workflow-${control}-toggle`);
+        await expect(toggle).toBeVisible();
+        const layout = await toggle.evaluate((el) => {
+          const row = el.parentElement;
+          const text = row?.firstElementChild;
+          if (!row || !text) throw new Error("Settings row not found");
+          const rowBox = row.getBoundingClientRect();
+          const textBox = text.getBoundingClientRect();
+          const toggleBox = el.getBoundingClientRect();
+          return {
+            unusedTextWidth: rowBox.width - textBox.width,
+            gapUnderText: toggleBox.top - textBox.bottom,
+            overflow: toggleBox.right - rowBox.right,
+          };
+        });
+        expect(layout.unusedTextWidth, control).toBeLessThanOrEqual(1);
+        expect(layout.gapUnderText, control).toBeGreaterThanOrEqual(0);
+        expect(layout.overflow, control).toBeLessThanOrEqual(0);
+      }
+    });
+
     test("settings: Reindex shows its warning or progress without resizing the footer", async ({
       page,
     }) => {
