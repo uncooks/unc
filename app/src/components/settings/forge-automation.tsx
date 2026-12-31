@@ -63,7 +63,7 @@ function ChoiceEditor({
 }: {
   editorKey: string;
   permission: ReturnType<typeof useForgePermission>;
-  /** The current settings could not be read: keep the draft, hold Connect. */
+  /** The current settings are unread or being checked: keep the draft, hold Connect. */
   blocked: boolean;
   status: Pick<Status, "invalidFields" | "ready" | "repositoryPath" | "connectionLabel">;
   options: RemoteAutomation["options"];
@@ -469,7 +469,7 @@ function RemoteEditor({
       <ChoiceEditor
         editorKey={target.remoteId}
         permission={form.permission}
-        blocked={!!form.blocked}
+        blocked={form.pending || !!form.blocked}
         status={initial.status}
         options={(form.query.data ?? initial).options}
         saved={choiceIds(initial.status.choices)}

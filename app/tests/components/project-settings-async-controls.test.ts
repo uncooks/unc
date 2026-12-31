@@ -100,6 +100,7 @@ type ForgeAutomation = inferRouterOutputs<AppRouter>["projectRemotes"]["forgeAut
 const fake = vi.hoisted(() => ({
   forgeAutomation: null as ForgeAutomation | null,
   forgeAutomationError: null as Error | null,
+  readForge: vi.fn<() => Promise<ForgeAutomation>>(),
   privateHosts: { rules: [], source: "default" } as PrivateHosts,
   savePrivateHosts: vi.fn<(input: PrivateHostsInput) => Promise<PrivateHosts>>(),
   description: "Initial description",
@@ -262,8 +263,8 @@ vi.mock("@/components/providers", () => {
         role: { list: query },
         task: { projectSetupSlice: query },
         directory: { listAccountIntegrations: query, integrationCapabilities: query },
-        projectRemotes: { forgeAutomation: query },
-        client: { projectRemotes: {} },
+        projectRemotes: { forgeAutomation: { ...query, setData: vi.fn() } },
+        client: { projectRemotes: { forgeAutomation: { query: fake.readForge } } },
       }),
       directory: {
         integrationCapabilities: {
@@ -313,6 +314,7 @@ vi.mock("@/components/providers", () => {
       },
       projectRemotes: {
         forgeAutomation: {
+          _def: () => ({ path: ["projectRemotes", "forgeAutomation"] }),
           useQuery: () => ({ data: fake.forgeAutomation, error: fake.forgeAutomationError }),
         },
         connectForgeAutomation: {
@@ -3506,6 +3508,30 @@ describe("Forge automation form", () => {
     fake.forgeAutomationError = null;
     expect(view().some(({ props }) => props.role === "alert")).toBe(false);
     expect(picker().value).toBe("draft");
+    expect(connect().disabled).toBe(false);
+  });
+
+  it("holds Connect until Check again finishes, even after the read error clears", async () => {
+    const settings = read(["saved"]);
+    fake.forgeAutomation = settings;
+    const { view, connect } = openForm();
+    const held = deferred<ForgeAutomation>();
+    fake.readForge.mockReturnValueOnce(held.promise);
+    fake.forgeAutomationError = new Error("offline");
+    const alert = must(
+      view().find(({ props }) => props.role === "alert"),
+      "read error",
+    );
+    must(
+      jsxNodes<Node>(alert).find(({ type }) => type === "button"),
+      "Check again",
+    ).props.onClick?.({ target: null });
+    await tick();
+    expect(fake.readForge).toHaveBeenCalledOnce();
+    fake.forgeAutomationError = null;
+    expect(connect().disabled).toBe(true);
+    held.resolve(settings);
+    await tick();
     expect(connect().disabled).toBe(false);
   });
 
