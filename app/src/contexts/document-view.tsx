@@ -37,26 +37,23 @@ export interface DocumentViewState {
   /** Version the open draft was loaded at — what a delete must CAS against. */
   baseVersion: number;
   /**
-   * Delete, reload and canvas-rebuild stay OWNED by the editor and are exposed
-   * as callbacks, because they reach into state the header menu and the panel
+   * Delete and canvas-rebuild stay OWNED by the editor and are exposed as
+   * callbacks, because both reach into state the header menu and the panel
    * have no business holding: delete CASes on the draft's `baseVersion` and
-   * resolves `onDeleted` differently for the page and the drawer, and reload
-   * moves that draft to the latest version.
+   * resolves `onDeleted` differently for the page and the drawer.
    * Promote/attach/detach touch none of that, so the actions menu and the panel
    * own those mutations outright.
    */
   /**
    * Resolves to null once the document is deleted, or to the refusal its dialog
-   * shows. `stale` means `reloadLatest` has to run before another attempt.
+   * shows. `stale` means another attempt needs a newer `readVersion`, the
+   * version the dialog has read since. The open draft keeps its own.
    */
-  deleteDocument: (rationale: string) => Promise<{ message: string; stale: boolean } | null>;
+  deleteDocument: (
+    rationale: string,
+    readVersion?: number,
+  ) => Promise<{ message: string; stale: boolean } | null>;
   deletePending: boolean;
-  /**
-   * Replaces the open draft with the latest saved version. Resolves to null, or
-   * to the reason it could not be read.
-   */
-  reloadLatest: () => Promise<string | null>;
-  reloadPending: boolean;
   /** The terminal mirror status, when one is offerable for a rebuild. */
   mirrorDegraded: { status: string; reason: string | null } | null;
   rebuildCanvas: () => void;
