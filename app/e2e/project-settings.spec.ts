@@ -3507,7 +3507,17 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     // Another tab removes it again, and the refresh after that fails.
     f.retire(project.id, "docs");
     f.refuseNext("get", "INTERNAL_SERVER_ERROR", "Synthetic remotes read failure.");
+    const failedRefresh = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return (
+        response.request().method() === "GET" &&
+        url.pathname.includes("projectRemotes.get") &&
+        url.searchParams.get("input")?.includes(project.id) === true &&
+        (response.status() === 207 || response.status() === 500)
+      );
+    });
     await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
+    expect(await (await failedRefresh).finished()).toBeNull();
     await expect
       .poll(() => callsFor(f, "projectRemotes.get", project.id, before).length, {
         timeout: UI_TIMEOUT,
