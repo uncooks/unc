@@ -913,7 +913,6 @@ export function registerMemoryTools(
           );
           if (!head?.conflict || head.stageId === null)
             throw new McpToolError("Memory conflict not found");
-          const stage = { seq: input.memory, stageId: head.stageId };
           const current = await findEffectiveMemory(
             db,
             session.projectId,
@@ -937,13 +936,17 @@ export function registerMemoryTools(
                     }
                   : null,
               },
-              { rowTarget: { name: head.description, memory: stage } },
+              {
+                rowTarget: {
+                  name: head.description,
+                  memory: { seq: input.memory, stageId: head.stageId },
+                },
+              },
             );
           if (!input.stage_version || !input.destination_version || input.content === undefined)
             throw new McpToolError(
               "resolve requires stage_version, destination_version and content",
             );
-          const description = input.description ?? current?.description ?? head.description;
           const repaired = await writeStagedMemory(
             db,
             session,
@@ -959,7 +962,7 @@ export function registerMemoryTools(
               id: input.memory,
               version: input.stage_version,
               content: input.content,
-              description,
+              description: input.description ?? current?.description ?? head.description,
               rationale: "Manager resolved restricted task memory",
             },
             visibilityBit,
@@ -968,7 +971,13 @@ export function registerMemoryTools(
           );
           return withMcpMeta(
             { ok: repaired.ok, version: repaired.version, id: repaired.id },
-            { rowTarget: { name: description, memory: stage } },
+            // The writer may keep the destination's description over the requested one.
+            {
+              rowTarget: {
+                name: repaired.description,
+                memory: { seq: repaired.id, stageId: repaired.stageId },
+              },
+            },
           );
         }),
     );

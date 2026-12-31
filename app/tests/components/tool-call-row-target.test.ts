@@ -440,6 +440,9 @@ describe("rows whose arguments name something specific", () => {
     const listed = render(read, "task-1");
     expect(listed.html).toContain("PR #4");
     expect(listed.href).toBe("https://git.test/pr/4");
+    const uppercase = render(tool("read_channel", { channel: id.toUpperCase() }), "task-1");
+    expect(uppercase.html).toContain("PR #4");
+    expect(uppercase.href).toBe("https://git.test/pr/4");
     channelRoster.channels = [];
     const hidden = render({ ...read, rowTarget: { url: "https://git.test/secret" } }, "task-1");
     expect(hidden.html).toContain("a channel");
@@ -470,9 +473,12 @@ describe("loop rows", () => {
     expect(render(tool("update_loop", { loop_id: "loop-1", definition: "{}" })).html).toContain(
       "Nightly triage",
     );
+    const uppercase = () => render(tool("get_loop", { loop_id: "LOOP-1" })).html;
+    expect(uppercase()).toContain("Nightly triage");
     for (const data of [[], undefined]) {
       loopList.answer = { data, isPending: false };
       expect(loopRow().html).toContain("loop-1");
+      expect(uppercase()).toContain("LOOP-1");
     }
   });
 

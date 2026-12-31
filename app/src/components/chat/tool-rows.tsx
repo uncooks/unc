@@ -709,7 +709,7 @@ function ChannelReadRow({ tool, taskId }: ToolCallRowProps) {
   const args = parsedArgs(tool.args);
   const source = typeof args.channel === "string" ? args.channel.trim() : "";
   const attached = CHANNEL_ID_RE.test(source);
-  const channel = useTaskChannel(taskId, attached ? { id: source } : null);
+  const channel = useTaskChannel(taskId, attached ? { id: source.toLowerCase() } : null);
   const label = attached ? channel?.label : source;
   const href = attached ? channel?.url : forgeChannelWebUrl(tool.rowTarget?.url ?? source);
   return (
@@ -733,7 +733,7 @@ function LoopToolCallRow({ tool, projectId }: ToolCallRowProps) {
   const args = parsedArgs(tool.args);
   const loopId = typeof args.loop_id === "string" ? args.loop_id : undefined;
   const loops = trpc.loop.list.useQuery({ projectId }, { staleTime: Infinity });
-  const name = loops.data?.find((loop) => loop.id === loopId)?.name;
+  const name = loops.data?.find((loop) => loop.id === loopId?.toLowerCase())?.name;
   // The id stands in for a deleted or unreadable loop, not for one still loading.
   const label = name ?? (loops.isPending ? undefined : loopId);
   return (
