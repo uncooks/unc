@@ -164,6 +164,8 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     });
     const dispose = async () => {
       released.resolve("pass");
+      // A released handler must answer its route before the route is removed.
+      await routes.drain();
       await page.unroute(pattern, hold);
       await routes.drain();
     };
@@ -997,6 +999,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     await expect(page.getByRole("heading", { name: "Connect your runtime" })).toHaveCount(0);
   } finally {
     releaseAnswer.resolve(undefined);
+    await answerRoutes.drain();
     await page.unroute("**/api/trpc/**", holdAnswer);
     await answerRoutes.drain();
   }
