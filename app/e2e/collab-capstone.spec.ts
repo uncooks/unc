@@ -583,6 +583,43 @@ async function measureCanvasOverflow(page: Page, panelRequired: boolean) {
   }
 }
 
+async function expectCanvasNoticePlacement(page: Page, ...noticeIds: string[]) {
+  for (const id of noticeIds) {
+    await expect(page.getByTestId(id)).toBeInViewport({ ratio: 1 });
+  }
+  // Sample all edges in one frame; moving between widths can resize the scroller
+  // and Save row during separate Playwright measurements.
+  await expect
+    .poll(() =>
+      page.getByTestId("document-editor").evaluate((editor, ids) => {
+        const rect = (id: string) =>
+          editor.querySelector(`[data-testid="${id}"]`)?.getBoundingClientRect();
+        const scroller = rect("document-editor-body");
+        const body = rect("document-body");
+        const save = rect("document-save-bar");
+        if (!scroller || !body || !save) return ["Missing editor layout box"];
+        const visibleBodyBottom = Math.min(body.bottom, scroller.bottom);
+        let previousBottom = scroller.bottom;
+        const failures: string[] = [];
+        for (const id of ids) {
+          const notice = rect(id);
+          if (!notice) {
+            failures.push(`Missing notice: ${id}`);
+            continue;
+          }
+          if (notice.top < previousBottom)
+            failures.push(`${id} intersects the scroller or preceding notice`);
+          if (notice.top < visibleBodyBottom)
+            failures.push(`${id} covers visible document content`);
+          if (notice.bottom > save.top) failures.push(`${id} extends into the Save row`);
+          previousBottom = notice.bottom;
+        }
+        return failures;
+      }, noticeIds),
+    )
+    .toEqual([]);
+}
+
 /**
  * `expectedSidebarTitle` is the SAVED title the left sidebar's document row must
  * be showing. That row is fed by the sidebar's own document list queries, which
@@ -598,6 +635,8 @@ async function expectFullPageCanvasScreenshot(
   page: Page,
   name: string,
   expectedSidebarTitle: string,
+  noticeIds: readonly string[] = [],
+  framing: "full-page" | "viewport" = "full-page",
 ): Promise<void> {
   await expect(page.getByTestId(`sidebar-document-title-${documentId}`)).toHaveText(
     expectedSidebarTitle,
@@ -674,6 +713,18 @@ async function expectFullPageCanvasScreenshot(
       { evidence: deterministicEvidence, rationales: revisionRationales },
     );
   };
+  if (noticeIds.length) {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await expectCanvasNoticePlacement(page, ...noticeIds);
+  }
+  if (framing === "viewport") {
+    await stabilizeEvidence();
+    await measureCanvasOverflow(page, true);
+    await expect(page).toHaveScreenshot(`${name}-desktop.png`, {
+      animations: "disabled",
+      caret: "hide",
+    });
+  }
   const expandedLayout = await page.addStyleTag({
     content: `
       html, body {
@@ -723,21 +774,44 @@ async function expectFullPageCanvasScreenshot(
   await page.setViewportSize({ width: 1280, height: 900 });
   await stabilizeEvidence();
   await measureCanvasOverflow(page, true);
-  await expect(page).toHaveScreenshot(`${name}-desktop.png`, {
-    animations: "disabled",
-    caret: "hide",
-    fullPage: true,
-  });
+  if (framing === "full-page") {
+    await expect(page).toHaveScreenshot(`${name}-desktop.png`, {
+      animations: "disabled",
+      caret: "hide",
+      fullPage: true,
+    });
+  }
   await page.setViewportSize({ width: 390, height: 844 });
+  if (noticeIds.length) {
+    // The full-page evidence expands the scroller and opens the mobile details
+    // drawer. Assert notice placement in the actual editor before doing either.
+    await expandedLayout.evaluate((element) => {
+      (element as HTMLStyleElement).disabled = true;
+    });
+    await expect(page.getByRole("button", { name: "Open document panel" })).toBeVisible();
+    await expectCanvasNoticePlacement(page, ...noticeIds);
+    if (framing === "viewport") {
+      await measureCanvasOverflow(page, false);
+      await expect(page).toHaveScreenshot(`${name}-390.png`, {
+        animations: "disabled",
+        caret: "hide",
+      });
+    }
+    await expandedLayout.evaluate((element) => {
+      (element as HTMLStyleElement).disabled = false;
+    });
+  }
   await page.getByRole("button", { name: "Open document panel" }).click();
   await expect(page.getByRole("dialog", { name: "Document panel" })).toBeVisible();
   await stabilizeEvidence();
   await measureCanvasOverflow(page, true);
-  await expect(page).toHaveScreenshot(`${name}-390.png`, {
-    animations: "disabled",
-    caret: "hide",
-    fullPage: true,
-  });
+  if (framing === "full-page") {
+    await expect(page).toHaveScreenshot(`${name}-390.png`, {
+      animations: "disabled",
+      caret: "hide",
+      fullPage: true,
+    });
+  }
   await expandedLayout.evaluate((element) => {
     element.parentNode?.removeChild(element);
   });
@@ -1486,6 +1560,8 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
       page,
       "editable-canvas-remote-warning",
       "Capstone product spec",
+      ["document-canvas-remote-warning"],
+      "viewport",
     );
 
     const beforeSave = await e2e.getCanvasMirrorState.query({
@@ -1540,6 +1616,8 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
       page,
       "editable-canvas-slack-wins-overlap",
       "Slack title from editor B",
+      ["document-canvas-remote-warning", "document-canvas-overlap"],
+      "viewport",
     );
     await peer.close();
   });
@@ -1656,6 +1734,7 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
       page,
       "editable-canvas-long-content",
       "Slack title from editor B",
+      ["document-canvas-remote-warning"],
     );
     await expect(page.getByRole("button", { name: "Save to Canvas" })).toBeEnabled();
 
@@ -1685,7 +1764,11 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
     ] as const) {
       await page.setViewportSize({ width, height });
       // Keep the real scroll layout so the frame includes the notice above Save.
-      await expect(refusal).toBeInViewport({ ratio: 1 });
+      await expectCanvasNoticePlacement(
+        page,
+        "document-canvas-remote-warning",
+        "document-canvas-sync-stop",
+      );
       await measureCanvasOverflow(page, width === 1280);
       await expect(page).toHaveScreenshot(`editable-canvas-provider-unavailable-${suffix}.png`, {
         animations: "disabled",
