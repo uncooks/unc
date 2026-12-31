@@ -50,13 +50,13 @@ export async function attachRepositoryWithToken(
   repoUrl: string,
   token: string,
 ): Promise<void> {
+  await page.goto("/home");
   const cookie = (await page.context().cookies()).map((c) => `${c.name}=${c.value}`).join("; ");
   const client = createTrpcClient(new URL(page.url()).origin, cookie);
   const { accountId } = await client.project.get.query({ id: projectId });
   const covering = await client.projectRemotes.coverage.query({ accountId, projectId, repoUrl });
   if (!covering.ready) await connectTestGitLabPat(page, { accountId, projectId, repoUrl, token });
 
-  await page.goto("/home");
   await openProjectSettings(page, projectId);
   await suppressToastPointerEvents(page);
   await page.getByTestId("project-remote-attach-open").click();
