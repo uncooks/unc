@@ -3,6 +3,7 @@ import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { loginViaApi } from "./helpers/login";
 import { createTrpcClient } from "./helpers/trpc-client";
 import { openAccountSettings } from "./helpers/sidebar";
+import { unroute } from "./helpers/routes";
 
 const UI_TIMEOUT = 20_000;
 
@@ -210,7 +211,7 @@ test.describe("Notice bar — duplicate git email", () => {
         .toBe(0);
     } finally {
       releaseDismiss();
-      await page.unroute("**/api/trpc/user.dismissNotice**");
+      await unroute(page, "**/api/trpc/user.dismissNotice**");
     }
 
     await page.reload();

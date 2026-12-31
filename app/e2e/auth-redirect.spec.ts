@@ -4,6 +4,7 @@ import { fillCommandEditor, seedCommandFixture } from "./helpers/command-fixture
 import { createTrpcClient } from "./helpers/trpc-client";
 import { loginViaApi, signInThroughForm } from "./helpers/login";
 import { readInvitationToken, seedAuthUserAndOrg } from "./helpers/seed-auth-user";
+import { unroute } from "./helpers/routes";
 
 /**
  * Auth loss on a signed-in page. Any tRPC `UNAUTHORIZED` sends the browser to
@@ -15,7 +16,7 @@ import { readInvitationToken, seedAuthUserAndOrg } from "./helpers/seed-auth-use
 async function blockSessionProbe(page: Page) {
   const pattern = "**/api/auth/get-session**";
   await page.route(pattern, (route) => route.abort("connectionfailed"));
-  return () => page.unroute(pattern);
+  return () => unroute(page, pattern);
 }
 
 function loginUrlFor(path: string) {
@@ -66,7 +67,7 @@ test.describe("Auth loss redirect", () => {
       responseGate.resolve(undefined);
     }
     await expect(page).toHaveURL(loginUrlFor(path), { timeout: 20_000 });
-    await page.unroute(trpcPattern);
+    await unroute(page, trpcPattern);
 
     await unblock();
     await signInThroughForm(page, fixture.user);

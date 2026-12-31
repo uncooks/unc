@@ -8,6 +8,7 @@ import { gotoResolved } from "./helpers/nav";
 import { openDiagramDialog, selectDiagramLabel } from "./helpers/plan-region-comment";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
+import { unroute } from "./helpers/routes";
 
 const UI_TIMEOUT = 20_000;
 
@@ -120,7 +121,7 @@ async function expectLateTrayUploadDiscarded(
     await expect(field).not.toContainText("discard-document.txt");
   } finally {
     release();
-    await page.unroute("**/api/upload", upload);
+    await unroute(page, "**/api/upload", upload);
   }
 }
 
@@ -377,7 +378,7 @@ test.describe("document attachments and review drawers", () => {
       await expect(documentDrawer).not.toContainText("This content must not fall forward.");
     } finally {
       releaseRequest();
-      await page.unroute(trpcRoute, failExactRead);
+      await unroute(page, trpcRoute, failExactRead);
     }
 
     // The document drawer is modal and hides the task drawer from role
@@ -575,7 +576,7 @@ test.describe("document attachments and review drawers", () => {
     expect(afterFailure.currentResult?.currentAttemptRef).toBe(proposalAttemptRef);
     expect(afterFailure.currentResult?.state).toBe("open");
 
-    await page.unroute("**/api/trpc/**");
+    await unroute(page, "**/api/trpc/**");
     await diffDrawer.getByTestId("document-diff-comments-submit").click();
     await expect(
       page.locator("[data-sonner-toast]").filter({ hasText: "Comments sent to the coordinator" }),
@@ -993,7 +994,7 @@ test.describe("document attachments and review drawers", () => {
     await reopened.focus();
     await reopened.press("Control+Enter");
     await expect(reopened).toHaveCount(0);
-    await page.unroute("**/api/upload");
+    await unroute(page, "**/api/upload");
     // While the batch sends, a line opened meanwhile gets a read-only card: the
     // accepted send closes the drawer, and an edit made now was not in it.
     let releaseSend: () => void = () => undefined;
@@ -1020,7 +1021,7 @@ test.describe("document attachments and review drawers", () => {
     await expect(
       page.locator("[data-sonner-toast]").filter({ hasText: "Comments sent to the coordinator" }),
     ).toBeVisible({ timeout: UI_TIMEOUT });
-    await page.unroute("**/document.submitDiffComments*");
+    await unroute(page, "**/document.submitDiffComments*");
     expect(sentBodies).toHaveLength(1);
     expect(sentBodies[0]).toContain("Rotation chart");
     expect(sentBodies[0]).toContain("Keep the escalation wording explicit.");
@@ -1129,7 +1130,7 @@ test.describe("document attachments and review drawers", () => {
     await expect(heldEditor.locator('a.md-ref[data-ref-kind="upload"]')).toHaveCount(1, {
       timeout: UI_TIMEOUT,
     });
-    await page.unroute("**/api/upload");
+    await unroute(page, "**/api/upload");
     await heldEditor.press("Escape");
     await expect(diffDrawer.locator("[data-comment-rail-pin]")).toHaveCount(1);
     await expect.poll(uploadCount, { timeout: UI_TIMEOUT }).toBe(sentUploads + 1);

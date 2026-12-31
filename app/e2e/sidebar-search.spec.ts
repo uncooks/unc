@@ -9,6 +9,7 @@ import { readClientCacheStore } from "./helpers/client-db";
 import { taskPageDetailPaths } from "../src/lib/task-page-slices";
 import { createE2eMcpClient } from "./helpers/mcp";
 import { installUserSocketController } from "./helpers/ws-reconnect";
+import { unroute } from "./helpers/routes";
 
 /**
  * Regression coverage for two left-sidebar surfaces:
@@ -463,7 +464,7 @@ test.describe("Sidebar global search + N-done collapse", () => {
     });
     expect(decodeURIComponent(first.url())).not.toContain("batch=1");
     release();
-    await page.unroute("**/api/trpc/search.everything**");
+    await unroute(page, "**/api/trpc/search.everything**");
   });
 
   test("global search: role rows span the list and a tab switch updates the list before its response", async ({
@@ -535,7 +536,7 @@ test.describe("Sidebar global search + N-done collapse", () => {
 
       release();
       await expect(page.getByTestId("search-palette-empty")).toBeVisible({ timeout: UI_TIMEOUT });
-      await page.unroute("**/api/trpc/search.everything**");
+      await unroute(page, "**/api/trpc/search.everything**");
     });
   });
 
@@ -564,7 +565,7 @@ test.describe("Sidebar global search + N-done collapse", () => {
     await input.press("Enter");
     await expect(page.getByTestId("search-palette-error")).toBeVisible();
     expect(new URL(page.url()).pathname).toBe("/home");
-    await page.unroute("**/api/trpc/search.everything**");
+    await unroute(page, "**/api/trpc/search.everything**");
   });
 
   test("task document rows sit in the right sidebar and open their revision diff", async ({
@@ -1102,7 +1103,7 @@ test.describe("Sidebar global search + N-done collapse", () => {
     expect(baseline).toBeGreaterThan(0);
     releaseDetails();
     await Promise.all(continued);
-    await page.unroute(detailRoute);
+    await unroute(page, detailRoute);
 
     // Three tasks whose every page slice loaded and persisted: their reads
     // landed in the query and entity caches before the rows are compared.
@@ -1171,7 +1172,7 @@ test.describe("Sidebar global search + N-done collapse", () => {
     await expect(unrelated).toContainText(renamed, { timeout: UI_TIMEOUT });
     releaseList();
     await Promise.all(listContinued);
-    await page.unroute(listRoute);
+    await unroute(page, listRoute);
   });
 
   // -- Every result group lands where it names ---------------------------------
@@ -1658,7 +1659,7 @@ test.describe("Sidebar global search + N-done collapse", () => {
     await searchAndPick(page, wire.smallMarkerB, `message:${wire.smallEventIdB}`, "click");
     const mark = await expectLanded(page, wire.smallEventIdB);
     releaseA();
-    await page.unroute(route);
+    await unroute(page, route);
     // A's late "absent" answer settles nothing: B keeps its mark, no toast.
     await lookupAEnded;
 
@@ -1714,7 +1715,7 @@ test.describe("Sidebar global search + N-done collapse", () => {
     await expect(failed).toBeVisible({ timeout: UI_TIMEOUT });
     await expect(retry).toBeVisible();
 
-    await page.unroute(route);
+    await unroute(page, route);
     const confirmed = page.waitForResponse(
       (r) => r.url().includes("search.messageTarget") && r.status() === 200,
     );

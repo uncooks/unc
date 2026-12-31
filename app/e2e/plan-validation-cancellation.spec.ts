@@ -5,6 +5,7 @@ import { loginViaApi } from "./helpers/login";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 import { createTrpcClient } from "./helpers/trpc-client";
+import { routeOnce } from "./helpers/routes";
 
 interface TrpcInput {
   projectId?: string;
@@ -193,15 +194,11 @@ test.describe("Plan validation cancellation", () => {
 
     const failureGate = Promise.withResolvers<undefined>();
     let failedInput: TrpcInput | undefined;
-    await page.route(
-      "**/api/trpc/task.cancelValidation*",
-      async (route) => {
-        failedInput = requestInput(route.request());
-        await failureGate.promise;
-        await route.abort("failed");
-      },
-      { times: 1 },
-    );
+    await routeOnce(page, "**/api/trpc/task.cancelValidation*", async (route) => {
+      failedInput = requestInput(route.request());
+      await failureGate.promise;
+      await route.abort("failed");
+    });
 
     const cancel = page.getByRole("button", { name: "Cancel validation" });
     await expect(cancel).toBeEnabled();
@@ -226,14 +223,10 @@ test.describe("Plan validation cancellation", () => {
     expect(failedInput?.commandId).toEqual(expect.any(String));
 
     let retryInput: TrpcInput | undefined;
-    await page.route(
-      "**/api/trpc/task.cancelValidation*",
-      async (route) => {
-        retryInput = requestInput(route.request());
-        await route.continue();
-      },
-      { times: 1 },
-    );
+    await routeOnce(page, "**/api/trpc/task.cancelValidation*", async (route) => {
+      retryInput = requestInput(route.request());
+      await route.continue();
+    });
     await cancel.click();
     await expect(page.getByText("Validation cancelled", { exact: true })).toBeVisible();
     expect(retryInput).toMatchObject({
@@ -254,14 +247,10 @@ test.describe("Plan validation cancellation", () => {
     page.on("request", (request) => {
       if (request.url().includes("task.cancelValidation")) cancelRequests += 1;
     });
-    await page.route(
-      "**/api/trpc/task.approvePlan*",
-      async (route) => {
-        approvalInput = requestInput(route.request());
-        await route.continue();
-      },
-      { times: 1 },
-    );
+    await routeOnce(page, "**/api/trpc/task.approvePlan*", async (route) => {
+      approvalInput = requestInput(route.request());
+      await route.continue();
+    });
 
     await page.getByTestId("plan-approve-full-primary").click();
     await expect(page.getByTestId("transcript-user-act-plan-approved")).toBeVisible();
@@ -292,14 +281,10 @@ test.describe("Plan validation cancellation", () => {
     await openPlan(page, plan.taskId);
 
     let rejectionInput: TrpcInput | undefined;
-    await page.route(
-      "**/api/trpc/task.rejectPlan*",
-      async (route) => {
-        rejectionInput = requestInput(route.request());
-        await route.continue();
-      },
-      { times: 1 },
-    );
+    await routeOnce(page, "**/api/trpc/task.rejectPlan*", async (route) => {
+      rejectionInput = requestInput(route.request());
+      await route.continue();
+    });
     await rejectPlanWithComment(page, "Revise the order of the steps.", "Run the planned work.");
     await expect(page.getByTestId("transcript-user-act-plan-rejected")).toBeVisible();
     expect(rejectionInput).toMatchObject({

@@ -25,12 +25,13 @@ import {
   FAKE_GITLAB_RUNTIME_CAPABILITIES,
   fakeGitLabRuntimeResults,
 } from "./helpers/fake-gitlab-runtime";
+import { routeOnce, unroute } from "./helpers/routes";
 import { sealedSecretInputSchema } from "@/lib/sealed-secret";
 
 test.use({ ignoreHTTPSErrors: true });
 
 /**
- * `page.unroute` stops new calls but leaves a running handler behind. One still
+ * `unroute` stops new calls but leaves a running handler behind. One still
  * awaiting `route.fetch()` when the test ends fails the worker with a
  * non-test error, which skips every test that depends on this setup project.
  * Register `track(handler)` and `await drain()` after unrouting it.
@@ -171,7 +172,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
       const recoveredStatus = page.waitForResponse(
         (response) => procedures(response.request()).includes("bootstrap.status") && response.ok(),
       );
-      await page.unroute(matchUrl, abort);
+      await unroute(page, matchUrl, abort);
       releaseHealth.resolve(undefined);
       await recoveredStatus;
       await expect(disconnected).toHaveCount(0);
@@ -181,8 +182,8 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
       expect(mutationCount()).toBe(before + 1);
     } finally {
       releaseHealth.resolve(undefined);
-      await page.unroute(matchUrl, abort);
-      await page.unroute("**/api/health", health);
+      await unroute(page, matchUrl, abort);
+      await unroute(page, "**/api/health", health);
       await routes.drain();
     }
   }
@@ -371,9 +372,10 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
       }
       expect(posted).toEqual([false, true]);
     } finally {
-      await page.unroute("**/api/health", health);
-      await page.unroute("**/api/trpc/**", preview);
-      await page.unroute(
+      await unroute(page, "**/api/health", health);
+      await unroute(page, "**/api/trpc/**", preview);
+      await unroute(
+        page,
         "https://github.com/settings/apps/new?uncVisibilityPreview=*",
         githubPreview,
       );
@@ -472,7 +474,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
         await expectGithubLinkReady();
       }
     } finally {
-      await page.unroute("**/api/trpc/**", preview);
+      await unroute(page, "**/api/trpc/**", preview);
       await routes.drain();
       await page.reload();
     }
@@ -545,13 +547,9 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
   const bootstrapRequest = new Promise<Route>((resolve) => {
     bootstrapReached = resolve;
   });
-  await page.route(
-    "**/api/account/bootstrap",
-    (route) => {
-      bootstrapReached(route);
-    },
-    { times: 1 },
-  );
+  await routeOnce(page, "**/api/account/bootstrap", (route) => {
+    bootstrapReached(route);
+  });
   const register = page.getByTestId("onboarding-register-submit");
   await register.click();
   const bootstrapRoute = await bootstrapRequest;
@@ -569,11 +567,12 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     statusReached = resolve;
   });
   const statusPattern = "**/api/trpc/bootstrap.status?*";
-  const holdStatus = async (route: Route) => {
+  const routes = routeTracker();
+  const holdStatus = routes.track(async (route: Route) => {
     statusReached();
     await statusReleased;
     await route.continue();
-  };
+  });
   await page.route(statusPattern, holdStatus);
   try {
     await bootstrapRoute.fulfill({ status: 500, json: { error: "bootstrap_failed" } });
@@ -594,13 +593,9 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     const retryRequest = new Promise<Route>((resolve) => {
       retryReached = resolve;
     });
-    await page.route(
-      "**/api/account/bootstrap",
-      (route) => {
-        retryReached(route);
-      },
-      { times: 1 },
-    );
+    await routeOnce(page, "**/api/account/bootstrap", (route) => {
+      retryReached(route);
+    });
     await register.click();
     const retryRoute = await retryRequest;
     expect(retryRoute.request().postDataJSON()).toEqual({ slug: "onboarding-org" });
@@ -617,7 +612,8 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     await expect(orgHandle).toHaveValue("onboarding-org");
   } finally {
     releaseStatus();
-    await page.unrouteAll({ behavior: "wait" });
+    await unroute(page, statusPattern, holdStatus);
+    await routes.drain();
   }
   await page.goto("about:blank");
   await page.clock.install();
@@ -981,7 +977,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     } finally {
       saveReleased.resolve(undefined);
       await saveHandled;
-      await page.unroute(savePattern, holdSave);
+      await unroute(page, savePattern, holdSave);
     }
     // With the App, no credential check ever runs for a URL that names no
     // repository, so the field itself says what is wrong.
@@ -1363,7 +1359,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
       await expectFieldError(repoInput, probeRefusal);
       expect(probeRefused).toBe(true);
     } finally {
-      await page.unroute("**/api/trpc/**", probeRoute);
+      await unroute(page, "**/api/trpc/**", probeRoute);
     }
     await expect(gitHeading).toBeVisible();
     await tokenInput.fill("");
@@ -1508,7 +1504,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
       const recoveredPlaybooks = page.waitForResponse(
         (response) => procedures(response.request()).includes("playbook.list") && response.ok(),
       );
-      await page.unroute("**/api/trpc/**", abortPlaybook);
+      await unroute(page, "**/api/trpc/**", abortPlaybook);
       healthReleased.resolve(undefined);
       await recoveredPlaybooks;
       await expect(disconnected).toHaveCount(0);
@@ -1518,8 +1514,8 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     } finally {
       releasePlaybook.resolve(undefined);
       healthReleased.resolve(undefined);
-      await page.unroute("**/api/trpc/**", abortPlaybook);
-      await page.unroute("**/api/health", holdHealth);
+      await unroute(page, "**/api/trpc/**", abortPlaybook);
+      await unroute(page, "**/api/health", holdHealth);
       await routes.drain();
     }
     const beforeBack = count("runtime.repositoryStatus");
@@ -1651,7 +1647,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     } finally {
       releaseCreate.resolve(undefined);
       await otherTab.close();
-      await page.unroute("**/api/trpc/**", holdCreate);
+      await unroute(page, "**/api/trpc/**", holdCreate);
       await raceRoutes.drain();
     }
     // This tab takes its slug back before the create below.
@@ -1659,28 +1655,24 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     await expect
       .poll(async () => (await client.bootstrap.status.query()).progress?.draft.slug)
       .toBe("web-app");
-    await page.route(
-      /\/api\/trpc\/projectRemotes\.probeOnboarding(?:\?|$)/,
-      async (route) => {
-        const error = {
-          error: {
-            json: {
-              message: "repository_runtime_required",
-              code: -32012,
-              data: {
-                code: "PRECONDITION_FAILED",
-                httpStatus: 412,
-                path: "projectRemotes.probeOnboarding",
-              },
+    await routeOnce(page, /\/api\/trpc\/projectRemotes\.probeOnboarding(?:\?|$)/, async (route) => {
+      const error = {
+        error: {
+          json: {
+            message: "repository_runtime_required",
+            code: -32012,
+            data: {
+              code: "PRECONDITION_FAILED",
+              httpStatus: 412,
+              path: "projectRemotes.probeOnboarding",
             },
           },
-        };
-        await route.fulfill({
-          json: new URL(route.request().url()).searchParams.has("batch") ? [error] : error,
-        });
-      },
-      { times: 1 },
-    );
+        },
+      };
+      await route.fulfill({
+        json: new URL(route.request().url()).searchParams.has("batch") ? [error] : error,
+      });
+    });
     await createProject.click();
     const reconnect = page.getByTestId("repository-runtime-required");
     const connectRuntime = reconnect.getByRole("button", {

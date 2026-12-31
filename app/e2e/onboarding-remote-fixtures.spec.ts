@@ -9,6 +9,7 @@ import { signInThroughForm } from "./helpers/login";
 import { ACCESS_DENIED_MESSAGE, RemoteFixtures, type CallEntry } from "./helpers/remote-fixtures";
 import { E2E_INSTANCE_ADMIN_EMAIL, openVerificationLink } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
+import { unroute } from "./helpers/routes";
 
 /**
  * First-run Git and Project steps on the project remotes contract, answered by
@@ -522,7 +523,7 @@ test("first-run Git and Project steps on the project remotes contract", async ({
       });
     } finally {
       release.resolve(undefined);
-      await page.unroute("**/api/trpc/**", hold);
+      await unroute(page, "**/api/trpc/**", hold);
       await second.close();
     }
   });

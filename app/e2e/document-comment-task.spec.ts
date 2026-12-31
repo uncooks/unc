@@ -3,6 +3,7 @@ import { loginViaApi } from "./helpers/login";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
 import { openProjectSettings } from "./helpers/sidebar";
+import { unroute } from "./helpers/routes";
 
 const UI_TIMEOUT = 20_000;
 
@@ -407,7 +408,7 @@ test("an exact revision ref opens the shared revision view, turns historical liv
   expect(failedReads).toBeGreaterThanOrEqual(4);
   await expect(drawer.getByTestId("unc-ref-error")).toHaveCount(0);
   await expect(drawer.locator("[data-comment-rail-pin]")).toHaveCount(1);
-  await page.unroute(revisionRead);
+  await unroute(page, revisionRead);
 
   // Retry refreshes successfully: the drawer learns it now shows a historical
   // revision, still with the exact body and the draft.

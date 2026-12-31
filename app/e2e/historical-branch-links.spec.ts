@@ -31,6 +31,7 @@ import { openQuickCreate } from "./helpers/sidebar";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 import { gateCommandProcedure } from "./helpers/command-outbox";
 import { createTrpcClient } from "./helpers/trpc-client";
+import { routeOnce, unroute } from "./helpers/routes";
 import { parseUserSignalJson } from "../tests/helpers/user-signals";
 import { HISTORICAL_BRANCH_OPEN_DEADLINE_MS } from "../src/lib/historical-branch-open";
 
@@ -660,17 +661,13 @@ for (const mobile of [false, true]) {
         await expect.poll(open).toEqual(original);
         await page.evaluate(() => Reflect.deleteProperty(crypto, "randomUUID"));
         const held = Promise.withResolvers<undefined>();
-        await page.route(
-          "**/api/trpc/*upload.viewer**",
-          async (route) => {
-            const response = await route.fetch();
-            expect(await response.text()).toContain("intermediate");
-            held.resolve(undefined);
-            await release.promise;
-            await route.fulfill({ response }).catch(() => undefined);
-          },
-          { times: 1 },
-        );
+        await routeOnce(page, "**/api/trpc/*upload.viewer**", async (route) => {
+          const response = await route.fetch();
+          expect(await response.text()).toContain("intermediate");
+          held.resolve(undefined);
+          await release.promise;
+          await route.fulfill({ response }).catch(() => undefined);
+        });
         await edit("intermediate");
         await held.promise;
         expect(await open()).toEqual(original);
@@ -755,7 +752,7 @@ for (const mobile of [false, true]) {
         release.resolve(undefined);
         const healthy = [destination, destination];
         await expect.poll(open).toEqual(healthy);
-        await page.unroute(viewer);
+        await unroute(page, viewer);
 
         // Delay a healthy pre-retirement response past the next gap.
         await page.route(viewer, async (route) => {
@@ -771,7 +768,7 @@ for (const mobile of [false, true]) {
         await s.fixture({ kind: "retire", projectId, remoteId: s.remoteId });
         expect((await s.client.upload.viewer.query({ id })).repoUrl).toBeNull();
         expect(await open()).toEqual(healthy);
-        await page.unroute(viewer);
+        await unroute(page, viewer);
         const refreshed = page.waitForRequest(
           (r) => r.url().includes("upload.viewer") && r.url().includes(id),
         );
@@ -1096,20 +1093,16 @@ for (const mobile of [false, true]) {
           await waitForSubscription();
           const held = Promise.withResolvers<undefined>();
           const release = Promise.withResolvers<undefined>();
-          await page.route(
-            "**/api/trpc/" + resolver + "**",
-            async (route) => {
-              const response = await route.fetch();
-              expect(response.status()).toBe(200);
-              expect(await response.json()).toMatchObject({
-                result: { data: { json: expected } },
-              });
-              held.resolve(undefined);
-              await release.promise;
-              await route.fulfill({ response }).catch(() => undefined);
-            },
-            { times: 1 },
-          );
+          await routeOnce(page, "**/api/trpc/" + resolver + "**", async (route) => {
+            const response = await route.fetch();
+            expect(response.status()).toBe(200);
+            expect(await response.json()).toMatchObject({
+              result: { data: { json: expected } },
+            });
+            held.resolve(undefined);
+            await release.promise;
+            await route.fulfill({ response }).catch(() => undefined);
+          });
           const opened = page.context().waitForEvent("page");
           await activate(action, mobile);
           const reserved = await opened;
@@ -1350,17 +1343,13 @@ for (const mobile of [false, true]) {
         // A temporary forge failure leaves the same drawer eligible to retry.
         const refreshReady = Promise.withResolvers<undefined>();
         const releaseRefresh = Promise.withResolvers<undefined>();
-        await page.route(
-          "**/api/trpc/*task.artifactSlice**",
-          async (route) => {
-            const response = await route.fetch();
-            expect(response.ok()).toBe(true);
-            refreshReady.resolve(undefined);
-            await releaseRefresh.promise;
-            await route.fulfill({ response });
-          },
-          { times: 1 },
-        );
+        await routeOnce(page, "**/api/trpc/*task.artifactSlice**", async (route) => {
+          const response = await route.fetch();
+          expect(response.ok()).toBe(true);
+          refreshReady.resolve(undefined);
+          await releaseRefresh.promise;
+          await route.fulfill({ response });
+        });
         transient = true;
         try {
           expect(await activateSha(null)).toEqual([A.repoUrl]);
@@ -2399,7 +2388,7 @@ test.describe("historical branch links — desktop lifecycle", () => {
       await expect(sidebarBranch(page)).toHaveCount(0);
     } finally {
       release.resolve(undefined);
-      await page.unroute("**/api/trpc/**", holdMeta);
+      await unroute(page, "**/api/trpc/**", holdMeta);
     }
     for (const reload of [false, true]) {
       if (reload) {

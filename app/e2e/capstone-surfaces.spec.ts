@@ -6,6 +6,7 @@ import { loginViaApi } from "./helpers/login";
 import { openProjectSettings, openQuickCreate, switchSidebarMode } from "./helpers/sidebar";
 import { captureBackgroundErrors } from "./helpers/background-errors";
 import { actionReadFailure, failNextDocumentReload } from "./helpers/trpc-request-capture";
+import { routeOnce, unroute } from "./helpers/routes";
 
 function baseURL(): string {
   const value = test.info().project.use.baseURL;
@@ -872,7 +873,7 @@ test.describe("capstone browser surfaces", () => {
     await acceptButton.click();
     await expect(page.getByText("Could not accept invitation", { exact: true })).toBeVisible();
     await expect(acceptButton).toBeEnabled();
-    await page.unroute("**/api/trpc/**");
+    await unroute(page, "**/api/trpc/**");
 
     let markMutationStarted: (() => void) | undefined;
     const mutationStarted = new Promise<void>((resolve) => {
@@ -889,13 +890,9 @@ test.describe("capstone browser surfaces", () => {
       }
       await route.continue();
     });
-    await page.route(
-      "**/api/account/ensure-active",
-      async (route) => {
-        await route.abort();
-      },
-      { times: 1 },
-    );
+    await routeOnce(page, "**/api/account/ensure-active", async (route) => {
+      await route.abort();
+    });
 
     const click = acceptButton.click();
     await mutationStarted;
@@ -903,7 +900,7 @@ test.describe("capstone browser surfaces", () => {
     releaseMutation?.();
     await click;
     await expect(page).toHaveURL("/home");
-    await page.unroute("**/api/trpc/**");
+    await unroute(page, "**/api/trpc/**");
 
     await expectPage(page, path, "Invitation already used");
   });

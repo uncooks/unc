@@ -21,6 +21,7 @@ import {
   expectTranscriptTail,
   localCommandRow,
 } from "./helpers/command-destinations";
+import { unroute } from "./helpers/routes";
 
 const UI_TIMEOUT = 20_000;
 
@@ -1245,7 +1246,7 @@ test.describe("Plan region comments — select to comment", () => {
           );
         } finally {
           release();
-          await page.unroute("**/api/upload");
+          await unroute(page, "**/api/upload");
         }
       });
     });

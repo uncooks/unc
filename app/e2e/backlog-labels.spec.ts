@@ -8,6 +8,7 @@ import { suppressToastPointerEvents } from "./helpers/toasts";
 import { stableCentre } from "./helpers/touch";
 import { createTrpcClient } from "./helpers/trpc-client";
 import { createE2eMcpClient } from "./helpers/mcp";
+import { unroute } from "./helpers/routes";
 
 /**
  * The Tasks pane's backlog: label groups that a row is dragged between, a
@@ -597,7 +598,7 @@ test.describe("Tasks pane: labels, unseen drafts, related chain", () => {
         timeout: UI_TIMEOUT,
       });
     } finally {
-      await page.unroute(statusRoute);
+      await unroute(page, statusRoute);
     }
 
     const source = await client.task.get.query({ projectId, id: draft.id });
@@ -997,7 +998,7 @@ test.describe("Tasks pane: labels, unseen drafts, related chain", () => {
     release(undefined);
     await page.waitForTimeout(SETTLE_MS);
     await expect(unseen).toHaveCount(0);
-    await page.unroute(/\/api\/trpc\/[^?]*task\.update/);
+    await unroute(page, /\/api\/trpc\/[^?]*task\.update/);
 
     await page.reload();
     await expect(looseRow).toContainText(title, { timeout: UI_TIMEOUT });
@@ -1040,7 +1041,7 @@ test.describe("Tasks pane: labels, unseen drafts, related chain", () => {
     release(undefined);
     await page.waitForTimeout(SETTLE_MS);
     await expect(unseen).toHaveCount(0);
-    await page.unroute(/\/api\/trpc\/[^?]*task\.update/);
+    await unroute(page, /\/api\/trpc\/[^?]*task\.update/);
   });
 
   test("a draft quick-created here is not bold in the open sidebar", async ({ page }) => {

@@ -6,6 +6,7 @@ import { openQuickCreate, revealRowControl } from "./helpers/sidebar";
 import { createE2eMcpClient } from "./helpers/mcp";
 import { gateCommandProcedure, REFUSAL_MESSAGE } from "./helpers/command-outbox";
 import { renderedAbandonActionCredentials } from "./helpers/task-action";
+import { unroute } from "./helpers/routes";
 
 test.describe("Manager conversational tasks", () => {
   test.describe.configure({ timeout: 120_000 });
@@ -527,7 +528,7 @@ test.describe("Manager conversational tasks", () => {
       expect(new URL(page.url()).pathname).toMatch(new RegExp(`/${String(created.number)}$`));
       expect(await titled()).toHaveLength(1);
     } finally {
-      await page.unroute("**/api/trpc/**", lostResponse);
+      await unroute(page, "**/api/trpc/**", lostResponse);
     }
   });
 

@@ -310,6 +310,23 @@
       }
     },
     {
+      "files": ["e2e/**/*.ts"],
+      "excludeFiles": ["e2e/helpers/routes.ts"],
+      "rules": {
+        "eslint-js/no-restricted-syntax": [
+          "error",
+          {
+            "selector": "CallExpression[callee.property.name='unroute']",
+            "message": "Turning interception off on a live page can strand a request. Use unroute from e2e/helpers/routes.ts."
+          },
+          {
+            "selector": "CallExpression[callee.property.name='route'] > ObjectExpression > Property[key.name='times']",
+            "message": "Turning interception off on a live page can strand a request. Use routeOnce from e2e/helpers/routes.ts."
+          }
+        ]
+      }
+    },
+    {
       "files": ["e2e/**/*.ts", "playwright.config.ts", "scripts/**/*.ts"],
       "rules": {
         "typescript/no-unsafe-member-access": "off",

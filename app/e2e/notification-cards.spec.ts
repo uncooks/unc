@@ -5,6 +5,7 @@ import { loginViaApi } from "./helpers/login";
 import { createTrpcClient } from "./helpers/trpc-client";
 import { createE2eMcpClient } from "./helpers/mcp";
 import { captureBackgroundErrors } from "./helpers/background-errors";
+import { unroute } from "./helpers/routes";
 
 function waitForNotificationSnapshot(page: Page) {
   return page
@@ -496,7 +497,7 @@ test("viewed-task cards ack only with recent input, visibility and focus, and st
           await Promise.all(pending);
         }
       } finally {
-        await page.unroute(ackRoute);
+        await unroute(page, ackRoute);
       }
     }
     await errors.expectNone();

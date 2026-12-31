@@ -23,6 +23,7 @@ import { createTrpcClient } from "./helpers/trpc-client";
 import { renderedTaskActionCredentials } from "./helpers/task-action";
 import { captureBackgroundErrors } from "./helpers/background-errors";
 import { startFakeGitLabProvider, type FakeGitLabProvider } from "./helpers/fake-gitlab";
+import { routeOnce, unroute } from "./helpers/routes";
 
 test.describe.configure({ mode: "serial", timeout: 180_000 });
 
@@ -1639,18 +1640,14 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
     await loginViaApi(page, { email: seed.email, password: seed.password });
     const url = documentEditorUrl();
     const interceptUnlink = async () => {
-      await page.route(
-        "**/api/trpc/document.providerPull**",
-        async (route) => {
-          const success = {
-            result: { data: superjson.serialize({ kind: "not_provider_backed" }) },
-          };
-          await route.fulfill({
-            json: new URL(route.request().url()).searchParams.has("batch") ? [success] : success,
-          });
-        },
-        { times: 1 },
-      );
+      await routeOnce(page, "**/api/trpc/document.providerPull**", async (route) => {
+        const success = {
+          result: { data: superjson.serialize({ kind: "not_provider_backed" }) },
+        };
+        await route.fulfill({
+          json: new URL(route.request().url()).searchParams.has("batch") ? [success] : success,
+        });
+      });
     };
     const stop = page.getByTestId("document-canvas-sync-stop");
     const syncMessage =
@@ -1879,7 +1876,7 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
     releaseBeforeFetch();
     await page.waitForTimeout(100);
     expect(await canvasReadCount()).toBe(beforeFetch);
-    await page.unroute("**/api/trpc/document.providerPull**");
+    await unroute(page, "**/api/trpc/document.providerPull**");
 
     await page.goto(editorUrl);
     await expect(page.getByTestId("document-provider-editable")).toBeVisible();
@@ -1904,7 +1901,7 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
     releaseUnmountedFetch();
     await page.waitForTimeout(100);
     expect(await canvasReadCount()).toBe(beforeFetchUnmount);
-    await page.unroute("**/api/trpc/document.providerPull**");
+    await unroute(page, "**/api/trpc/document.providerPull**");
 
     await page.goto(editorUrl);
     await expect(page.getByTestId("document-provider-editable")).toBeVisible();
@@ -1967,7 +1964,7 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
     await page.waitForTimeout(100);
     await expect(page.getByLabel("Document title")).toHaveValue(`${originalTitle} local committed`);
     await committedRefetch;
-    await page.unroute("**/api/trpc/document.providerPull**");
+    await unroute(page, "**/api/trpc/document.providerPull**");
 
     await page.goto(editorUrl);
     await expect(page.getByTestId("document-provider-editable")).toBeVisible();
@@ -1991,7 +1988,7 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
     await page.goto(`/${seed.organizationHandle}/${sourceProjectSlug}`);
     releaseCommittedResponse();
     await page.waitForTimeout(100);
-    await page.unroute("**/api/trpc/document.providerPull**");
+    await unroute(page, "**/api/trpc/document.providerPull**");
     const afterUnmount = await canvasReadCount();
     await page.clock.fastForward(20_000);
     expect(await canvasReadCount()).toBe(afterUnmount);
@@ -2022,7 +2019,7 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
     await expect.poll(() => overlappingPolls).toBe(2);
     releaseSupersededPoll();
     await page.waitForTimeout(100);
-    await page.unroute("**/api/trpc/document.providerPull**");
+    await unroute(page, "**/api/trpc/document.providerPull**");
 
     // A poll tick or focus while a save is in flight must not abort the save:
     // an aborted save leaves the editor open with no toast and no error.
@@ -2069,8 +2066,8 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
     expect(pullsDuringSave).toBe(0);
     releaseSave();
     await expect(page.getByTestId("document-edit")).toBeVisible({ timeout: 30_000 });
-    await page.unroute("**/api/trpc/document.providerUpdate**");
-    await page.unroute("**/api/trpc/document.providerPull**");
+    await unroute(page, "**/api/trpc/document.providerUpdate**");
+    await unroute(page, "**/api/trpc/document.providerPull**");
 
     await e2e.editSlackFakeCanvas.mutate({
       projectId: sourceProjectId,
