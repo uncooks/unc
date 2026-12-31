@@ -2,6 +2,7 @@
 
 import { actionSurfaceIsVisible } from "@/lib/action-surface";
 import { errorDetail, errorText } from "@/lib/error-text";
+import { trpcErrorCode } from "@/lib/write-outcome";
 import type { inferRouterOutputs } from "@trpc/server";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -554,10 +555,9 @@ function LoadedDocumentEditor({
     },
   });
   // Delete's mutation lives here while its menu item is in
-  // `DocumentActionsMenu`: it CASes on the draft's base version, and a
-  // stale-version refusal belongs in the same `conflict` banner a stale save
-  // produces — one recovery affordance, not two. The menu calls this through
-  // the published view.
+  // `DocumentActionsMenu`: it CASes on the draft's base version. The menu calls
+  // it through the published view, and its dialog shows every refusal together
+  // with the reload a stale version needs.
   const remove = trpc.document.delete.useMutation({
     onSuccess: async (result) => {
       await Promise.all([
@@ -570,14 +570,24 @@ function LoadedDocumentEditor({
       if (onDeleted) onDeleted();
       else router.replace(projectPath(accountSlug, projectSlug));
     },
-    onError: (error) => {
-      if (error.data?.code === "CONFLICT") {
-        setConflict(
-          "This document changed after you opened it. Reload the latest version before deleting it.",
-        );
-      }
-    },
   });
+
+  const reloadLatest = async (): Promise<string | null> => {
+    setIsReloading(true);
+    try {
+      await utils.document.get.invalidate(input);
+      const draft = await reloadLatestDocumentDraft(input, (selector) =>
+        utils.document.get.fetch(selector),
+      );
+      applyDraft(draft);
+      router.refresh();
+      return null;
+    } catch (error) {
+      return errorText(error, "Could not reload the document");
+    } finally {
+      setIsReloading(false);
+    }
+  };
 
   // A degraded canvas mirror is otherwise a dead end: the failure is announced
   // in a Slack thread, the status is terminal, and nothing in the product could
@@ -617,14 +627,14 @@ function LoadedDocumentEditor({
   // changed, because publishing sets state in a provider that re-renders this
   // subtree: a new object every render is an infinite loop, not just churn.
   //
-  // That is why the two action callbacks read a ref instead of closing over the
+  // That is why the action callbacks read a ref instead of closing over the
   // mutations. tRPC returns a NEW mutation object on every render, so any
   // callback depending on one is itself new every render — which is exactly the
   // loop above. The ref carries the live values; the callbacks are made once.
   const baseVersion = base.version;
-  const actionsRef = useRef({ remove, remirror, input, baseVersion, document });
+  const actionsRef = useRef({ remove, remirror, reloadLatest, input, baseVersion, document });
   useEffect(() => {
-    actionsRef.current = { remove, remirror, input, baseVersion, document };
+    actionsRef.current = { remove, remirror, reloadLatest, input, baseVersion, document };
   });
   const deleteDocument = useCallback(async (deleteRationale: string) => {
     const current = actionsRef.current;
@@ -637,9 +647,16 @@ function LoadedDocumentEditor({
       });
       return null;
     } catch (error) {
-      return errorText(error, "Could not delete the document");
+      if (trpcErrorCode(error) === "CONFLICT")
+        return {
+          message:
+            "This document changed after you opened it. Reload the latest version before deleting it.",
+          stale: true,
+        };
+      return { message: errorText(error, "Could not delete the document"), stale: false };
     }
   }, []);
+  const reloadPublished = useCallback(() => actionsRef.current.reloadLatest(), []);
   const rebuildCanvas = useCallback(() => {
     const current = actionsRef.current;
     current.remirror.mutate(current.input);
@@ -656,6 +673,8 @@ function LoadedDocumentEditor({
       baseVersion,
       deleteDocument,
       deletePending: remove.isPending,
+      reloadLatest: reloadPublished,
+      reloadPending: isReloading,
       mirrorDegraded,
       rebuildCanvas,
       rebuildPending: remirror.isPending,
@@ -671,6 +690,8 @@ function LoadedDocumentEditor({
       baseVersion,
       deleteDocument,
       remove.isPending,
+      reloadPublished,
+      isReloading,
       mirrorDegraded,
       rebuildCanvas,
       remirror.isPending,
@@ -724,22 +745,6 @@ function LoadedDocumentEditor({
   const resetDraft = (source: DocumentView = document) => {
     applyDraft(documentDraftFromView(source));
     setBase(baseFromView(source));
-  };
-
-  const reloadLatest = async () => {
-    setIsReloading(true);
-    try {
-      await utils.document.get.invalidate(input);
-      const draft = await reloadLatestDocumentDraft(input, (selector) =>
-        utils.document.get.fetch(selector),
-      );
-      applyDraft(draft);
-      router.refresh();
-    } catch (error) {
-      toast.error(errorText(error, "Could not reload the document"));
-    } finally {
-      setIsReloading(false);
-    }
   };
 
   const beginProviderSave = useCallback(() => {
@@ -1326,7 +1331,9 @@ function LoadedDocumentEditor({
                   variant="outline"
                   disabled={isReloading}
                   onClick={() => {
-                    void reloadLatest();
+                    void reloadLatest().then((refusal) => {
+                      if (refusal !== null) toast.error(refusal);
+                    });
                   }}
                 >
                   Reload latest
