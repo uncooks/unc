@@ -22,6 +22,7 @@ import { z } from "zod";
 import type { JsonObject, JsonValue } from "@/lib/json-value";
 import {
   PINNED_GITLAB_CI,
+  PINNED_PUBLICATION_CAPABILITY,
   readCommitChecksValueSchema,
   providerOpResultSchemas,
   type ProviderOpResult,
@@ -56,7 +57,11 @@ interface RequestRecord {
   body: JsonObject;
 }
 
-export async function startForgeRest(provider: "github" | "gitlab", repoPath: string) {
+export async function startForgeRest(
+  provider: "github" | "gitlab",
+  repoPath: string,
+  initialRepositoryId = 7,
+) {
   const comments: Comment[] = [];
   let nextCommentId = 1000;
   const requests: RequestRecord[] = [];
@@ -68,7 +73,7 @@ export async function startForgeRest(provider: "github" | "gitlab", repoPath: st
   const repoUrl = `https://${provider === "github" ? "github.com" : "gitlab.com"}/${repoPath}`;
   let confidential = false;
   let botLogin = "unc-e2e-forge[bot]";
-  let repositoryId = 7;
+  let repositoryId = initialRepositoryId;
   let pullRequests: number[] = [];
   const issueNumbers = new Set<number>();
   let headSha = FORGE_SHA;
@@ -122,10 +127,10 @@ export async function startForgeRest(provider: "github" | "gitlab", repoPath: st
     target_branch: targetBranch,
     source_branch: headBranch,
     sha: headSha,
-    source_project_id: 7,
-    target_project_id: 7,
-    head: { ref: headBranch, sha: headSha, repo: { id: 7, full_name: repoPath } },
-    base: { ref: targetBranch, repo: { id: 7, full_name: repoPath } },
+    source_project_id: repositoryId,
+    target_project_id: repositoryId,
+    head: { ref: headBranch, sha: headSha, repo: { id: repositoryId, full_name: repoPath } },
+    base: { ref: targetBranch, repo: { id: repositoryId, full_name: repoPath } },
     merged_at: prState === "merged" ? terminalAt : null,
     closed_at: prState === "closed" ? terminalAt : null,
     merge_commit_sha: mergeCommitSha,
@@ -211,7 +216,7 @@ export async function startForgeRest(provider: "github" | "gitlab", repoPath: st
           total_count: 1,
           repositories: [
             {
-              id: 7,
+              id: repositoryId,
               full_name: repoPath,
               name: repoPath.split("/")[1] ?? "forge",
               private: false,
@@ -222,15 +227,16 @@ export async function startForgeRest(provider: "github" | "gitlab", repoPath: st
         return;
       }
       const base = provider === "github" ? `/repos/${repoPath}` : `/api/v4/projects/`;
+      const githubById = `/repositories/${String(initialRepositoryId)}`;
       let suffix: string;
       if (provider === "github")
         suffix = path.startsWith(base)
           ? path.slice(base.length)
-          : path.startsWith("/repositories/7")
-            ? path.slice("/repositories/7".length)
+          : path === githubById || path.startsWith(`${githubById}/`)
+            ? path.slice(githubById.length)
             : path;
       else {
-        const project = [repoPath, "7"].find(
+        const project = [repoPath, String(initialRepositoryId)].find(
           (id) => path === base + id || path.startsWith(`${base}${id}/`),
         );
         suffix = project ? path.slice((base + project).length) : path;
@@ -432,6 +438,7 @@ export async function startForgeRest(provider: "github" | "gitlab", repoPath: st
     origin: `http://127.0.0.1:${String(address.port)}`,
     repoUrl,
     repoPath,
+    repositoryId: initialRepositoryId,
     provider,
     requests,
     comments,
@@ -455,8 +462,8 @@ export async function startForgeRest(provider: "github" | "gitlab", repoPath: st
           ? `${repoUrl}/pull/${String(number)}`
           : `${repoUrl}/-/merge_requests/${String(number)}`,
       mergeable,
-      sourceRepositoryId: "7",
-      targetRepositoryId: "7",
+      sourceRepositoryId: String(initialRepositoryId),
+      targetRepositoryId: String(initialRepositoryId),
       headBranch,
       headSha,
       targetBranch,
@@ -547,7 +554,7 @@ export function forgeRuntimeResults(rest: ForgeRest): FakeProviderOpResults {
     if (response.status === 204) return {};
     return object((await response.json()) as JsonValue);
   }
-  const identity = async (expectedRepositoryId = "7") => {
+  const identity = async (expectedRepositoryId = String(rest.repositoryId)) => {
     const row = await request(base);
     return scalar(row.id) === expectedRepositoryId;
   };
@@ -736,7 +743,7 @@ export function forgeRuntimeResults(rest: ForgeRest): FakeProviderOpResults {
           targetBranch: object(row.base).ref ?? row.target_branch,
           headBranch: head.ref ?? row.source_branch,
           headSha: head.sha ?? row.sha,
-          headRepository: { id: "7", fullPath: rest.repoPath },
+          headRepository: { id: String(rest.repositoryId), fullPath: rest.repoPath },
           mergeCommitSha: rest.getPullRequest(op.number).mergeCommitSha,
           mergedAt: rest.getPullRequest(op.number).mergedAt,
         }),
@@ -753,7 +760,7 @@ export function forgeRuntimeResults(rest: ForgeRest): FakeProviderOpResults {
           pullRequests: rows.map((row) => ({
             number: Number(row.number ?? row.iid),
             headSha: scalar(object(row.head).sha ?? row.sha),
-            headRepository: { id: "7", fullPath: rest.repoPath },
+            headRepository: { id: String(rest.repositoryId), fullPath: rest.repoPath },
           })),
           truncated: false,
         },
@@ -792,8 +799,8 @@ export function forgeRuntimeResults(rest: ForgeRest): FakeProviderOpResults {
           number: pr.number,
           webUrl: pr.webUrl,
           headSha: pr.headSha,
-          sourceRepositoryId: "7",
-          targetRepositoryId: "7",
+          sourceRepositoryId: String(rest.repositoryId),
+          targetRepositoryId: String(rest.repositoryId),
         },
       };
     },
@@ -905,6 +912,7 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
     provider: "github" | "gitlab";
     auth?: "app" | "pat";
     unique: string;
+    repositoryId?: number;
     executionRuntime?: T;
     activateAutomation?: boolean;
     /** Serve ProviderOps independently while the execution runtime is disconnected. */
@@ -915,7 +923,7 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
   if (input.executionRuntime && (input.provider !== "github" || (input.auth ?? "pat") !== "pat")) {
     throw new Error("Borrowed execution runtime requires the GitHub PAT fixture");
   }
-  const rest = await startForgeRest(input.provider, repoPath);
+  const rest = await startForgeRest(input.provider, repoPath, input.repositoryId);
   let ownedRuntime: FakeRuntime | undefined;
   const runtime =
     (!input.separateProviderRuntime ? input.executionRuntime : undefined) ??
@@ -924,10 +932,12 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
       capabilities: [
         "repository-bound-reads-v1",
         "repository-bound-branches-v1",
+        PINNED_PUBLICATION_CAPABILITY,
         ...PINNED_GITLAB_CI,
       ],
       results: {
         ProviderOp: forgeRuntimeResults(rest),
+        RemoveCheckout: () => ({ done: true }),
         InspectGitMergeability: (command) => ({
           headSha: command.expectedHeadSha,
           baseSha: "b".repeat(40),
@@ -964,6 +974,7 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
       installationId,
       fixtureOrigin: rest.origin,
       repoPath,
+      repositoryId: String(rest.repositoryId),
       providerUserId: String(writerId),
     })
     .catch(async (error: Error) => {
@@ -1018,7 +1029,7 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
       ? { id, login: id === writerId ? "alice" : `writer${String(id)}`, type: "User" }
       : { id, username: id === writerId ? "alice" : `writer${String(id)}` };
   const repository = {
-    id: 7,
+    id: rest.repositoryId,
     full_name: repoPath,
     html_url: rest.repoUrl,
     default_branch: "main",
@@ -1026,7 +1037,7 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
     name: repoPath.split("/")[1] ?? "forge",
   };
   const project = {
-    id: 7,
+    id: rest.repositoryId,
     path_with_namespace: repoPath,
     web_url: rest.repoUrl,
     git_http_url: `${rest.repoUrl}.git`,
@@ -1230,7 +1241,7 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
               closed_at: rest.getPullRequest(number).closedAt ?? null,
               source_branch: rest.getPullRequest(number).headBranch,
               target_branch: rest.getPullRequest(number).targetBranch,
-              source_project_id: 7,
+              source_project_id: rest.repositoryId,
               last_commit: { id: rest.getPullRequest(number).headSha },
               updated_at: new Date().toISOString(),
               url: `${rest.repoUrl}/-/merge_requests/${String(number)}`,

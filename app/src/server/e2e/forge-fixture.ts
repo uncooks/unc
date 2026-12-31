@@ -15,6 +15,7 @@ import {
   insertProjectRemote,
   readProjectRemote,
 } from "@/server/git/project-remotes";
+import { pinnedRepository } from "@/server/git/task-repository";
 import { repositoryCoordinates } from "@/server/git/repo-url";
 import { createRemoteProvider } from "@/server/git/remote-credentials";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
@@ -65,7 +66,6 @@ import {
   integrationInbox,
   integrationInboxDeliveries,
   integrationOutbox,
-  integrationReceipts,
   forgeSelfOperations,
   taskInputMailbox,
   taskStates,
@@ -81,7 +81,6 @@ import {
   events,
   taskEffects,
   forgeCiHeadStates,
-  forgeTagConfirmations,
   codeOwnershipRecords,
 } from "@/server/db/schema";
 import { WEBHOOK_EVENTS_VERSION } from "@/server/git/hook-policy";
@@ -92,7 +91,6 @@ import { loadGithubAppCredentials } from "@/server/git/github-app/config";
 import {
   forgeReplyCoordinatesSchema,
   forgeCoordinatesSchema,
-  forgeHostSchema,
 } from "@/server/integrations/forge/contracts";
 import { channelLogicalKey } from "@/server/integrations/routing/channel-identity";
 import {
@@ -101,13 +99,17 @@ import {
 } from "@/server/engine/user-signals";
 import { lockWorkflowForKind } from "@/server/engine/workflow-kind";
 import { lockRuntimeForRouting } from "@/server/engine/runtime-dispatchability";
+import {
+  armOriginKeyEffects,
+  preallocateEffectIntents,
+  stableTaskEffectOriginKey,
+} from "@/server/task-state/effects/arm";
 import { rearmEffect } from "@/server/task-state/effects/rearm";
 import { executionPolicyFields } from "@/lib/task-policy";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { GitProviderError } from "@/server/git/errors";
-import { PullRequestStageError } from "@/server/engine/push";
 import { resolveTaskState } from "@/server/task-state/resolve";
-import { applyGitPushOutcome } from "@/server/engine/git-push-requests";
+import { insertGitPushRequest } from "@/server/engine/git-push-requests";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { loadCurrentPushId } from "@/server/task-state/effects/current-push";
 import { assertExplicitRuntimeEligible } from "@/server/trpc/access";
@@ -315,6 +317,31 @@ export async function settleForgePublicationProbe(
   }
 }
 
+export async function settleForgeManualPush(
+  db: AppDb,
+  effectId: string,
+  options: { now?: () => number; wait?: () => Promise<void> } = {},
+) {
+  const now = options.now ?? Date.now;
+  const deadline = now() + FORGE_PUBLICATION_SETTLE_MS;
+  const wait = options.wait ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 100)));
+  for (;;) {
+    const [effect] = await db
+      .select({ state: taskEffects.state })
+      .from(taskEffects)
+      .where(eq(taskEffects.id, effectId));
+    if (!effect) throw new Error("Missing manual push owner");
+    if (effect.state === "succeeded") return "succeeded" as const;
+    if (effect.state !== "leased" && effect.state !== "pending") return "failed" as const;
+    if (now() >= deadline)
+      throw new TRPCError({
+        code: "TIMEOUT",
+        message: `Push owner ${effectId} did not settle`,
+      });
+    await wait();
+  }
+}
+
 export const forgeE2eProcedures = {
   /** Seeds an archived dependency for recovery UI; normal deletion keeps its loop pins. */
   seedArchivedForgeWorkflow: protectedProcedure
@@ -349,6 +376,10 @@ export const forgeE2eProcedures = {
         installationId: z.number().int().positive(),
         fixtureOrigin: z.url(),
         repoPath: z.string().regex(/^[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/),
+        repositoryId: z
+          .string()
+          .regex(/^[1-9][0-9]*$/)
+          .default("7"),
         providerUserId: z
           .string()
           .regex(/^[1-9][0-9]*$/)
@@ -476,7 +507,11 @@ export const forgeE2eProcedures = {
               },
             },
             coverage: [
-              { repoId: "7", fullName: input.repoPath, key: input.repoPath.toLowerCase() },
+              {
+                repoId: input.repositoryId,
+                fullName: input.repoPath,
+                key: input.repoPath.toLowerCase(),
+              },
             ],
           });
           await tx.insert(accountIntegrationProjects).values({
@@ -494,7 +529,12 @@ export const forgeE2eProcedures = {
               accountId: project.accountId,
               actorUserId: ctx.session.user.id,
             },
-            { repoUrl, gitProvider: input.provider, forgeRepoId: "7", defaultBranch: "main" },
+            {
+              repoUrl,
+              gitProvider: input.provider,
+              forgeRepoId: input.repositoryId,
+              defaultBranch: "main",
+            },
           )
         : null;
       const remote = await ctx.db.transaction(async (tx) =>
@@ -504,7 +544,7 @@ export const forgeE2eProcedures = {
               ...owner,
               ...repositoryCoordinates(repoUrl),
               defaultBranch: "main",
-              forgeRepoId: "7",
+              forgeRepoId: input.repositoryId,
               state: "attached",
             }),
       );
@@ -553,7 +593,7 @@ export const forgeE2eProcedures = {
         integrationId,
         repoUrl,
         repoPath: input.repoPath,
-        repoId: "7",
+        repoId: input.repositoryId,
         installationId: input.installationId,
         remoteId: remote.id,
         callbackPath,
@@ -919,6 +959,9 @@ export const forgeE2eProcedures = {
           eventType: integrationInbox.eventType,
           eventClass: integrationInbox.eventClass,
           payload: integrationInbox.payload,
+          completion: sql<
+            string | null
+          >`${integrationInbox.accessTarget}#>>'{frozen,completion,kind}'`,
         })
         .from(integrationInbox)
         .where(eq(integrationInbox.accountId, project.accountId))
@@ -957,12 +1000,18 @@ export const forgeE2eProcedures = {
         : [],
       tags: await ctx.db
         .select({
-          id: forgeTagConfirmations.id,
-          outcome: forgeTagConfirmations.outcome,
-          tag: forgeTagConfirmations.tag,
+          taskId: integrationInbox.taskId,
+          tag: sql<string>`${integrationInbox.payload}->>'tag'`,
+          head: sql<string>`${integrationInbox.payload}->>'head'`,
         })
-        .from(forgeTagConfirmations)
-        .where(eq(forgeTagConfirmations.accountId, project.accountId)),
+        .from(integrationInbox)
+        .where(
+          and(
+            eq(integrationInbox.accountId, project.accountId),
+            eq(integrationInbox.eventType, "forge-confirmed-tag:v1"),
+            eq(integrationInbox.connectionKey, "forge-confirmed-tag:v1"),
+          ),
+        ),
       ci: await ctx.db
         .select({
           id: forgeCiHeadStates.id,
@@ -1120,37 +1169,6 @@ export const forgeE2eProcedures = {
         )
         .orderBy(asc(i.id));
       return { operations, pushes };
-    }),
-  /** Applied forge core state facts for one provider event; application deletes their inbox rows. */
-  inspectForgeStateReceipts: protectedProcedure
-    .input(projectInput.extend({ event: z.string().min(1).max(64) }))
-    .query(async ({ ctx, input }) => {
-      assertForgeE2eGate();
-      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
-      const remote = await defaultProjectRemote(ctx.db, {
-        accountId: project.accountId,
-        projectId: project.id,
-      });
-      if (!remote?.forgeRepoId) return [];
-      const provider = remote.gitProvider;
-      const host = forgeHostSchema.parse(new URL(remote.repoUrl).host);
-      const prefix = `${JSON.stringify([host, remote.forgeRepoId, `core:${input.event}`]).slice(0, -1)},`;
-      return ctx.db
-        .select({
-          id: integrationReceipts.id,
-          decision: integrationReceipts.decision,
-          reason: integrationReceipts.reason,
-        })
-        .from(integrationReceipts)
-        .where(
-          and(
-            eq(integrationReceipts.accountId, project.accountId),
-            eq(integrationReceipts.provider, provider),
-            eq(integrationReceipts.eventClass, "provider_state_fact"),
-            sql`starts_with(${integrationReceipts.occurrenceId}, ${prefix})`,
-          ),
-        )
-        .orderBy(asc(integrationReceipts.id));
     }),
   probeForgeRepositoryReads: protectedProcedure
     .input(projectInput)
@@ -1464,6 +1482,7 @@ export const forgeE2eProcedures = {
           taskId: z.string().min(1),
           coordinatorAgentId: z.number().int().positive(),
           mode: z.enum(["push", "result"]),
+          awaitPushSettlement: z.boolean().default(true),
           branch: z.string().min(1).max(256),
           sha: z.string().regex(/^[a-f0-9]{40}$/),
           summary: z.string().min(1).max(4096).default("Forge repository Result"),
@@ -1502,13 +1521,29 @@ export const forgeE2eProcedures = {
         project.accountId,
         ctx.session.user.id,
       );
+      const binding = pinnedRepository(remote, task.baseBranch);
+      const runtimeId = coordinator.runtimeId;
       const boundary = productionTaskEntityMutationBoundary(ctx.db);
       await boundary.settle(
         ctx.db.transaction((tx) =>
           boundary.mutateInTransaction(tx, task.id, async (ownerTx) => {
             await ownerTx
               .update(agents)
-              .set({ branchName: input.branch })
+              .set({
+                branchName: input.branch,
+                worktreePath: `/repos/agents/${String(coordinator.id)}`,
+                executionProjectId: project.id,
+                executionRepo: {
+                  kind: "git",
+                  projectId: project.id,
+                  repoUrl: binding.savedUrl,
+                  effectiveRepoUrl: binding.repoUrl,
+                  gitProvider: remote.gitProvider,
+                  defaultBranch: binding.baseBranch,
+                  verifiedOwner: binding.verifiedOwner,
+                  readOnly: false,
+                },
+              })
               .where(eq(agents.id, coordinator.id));
             if (input.mode === "result")
               await ownerTx
@@ -1527,9 +1562,9 @@ export const forgeE2eProcedures = {
         ),
         [task.id],
       );
-      let ownerEffectId: string | null = null;
-      let pushId = ulid();
-      let attemptId: string | null = null;
+      const [state] = await ctx.db.select().from(taskStates).where(eq(taskStates.taskId, task.id));
+      if (!state) throw new TRPCError({ code: "NOT_FOUND" });
+      let result: { attemptId: string; effectId: string } | undefined;
       if (input.mode === "result") {
         await insertArtifact(ctx.db, {
           id: ulid(),
@@ -1539,11 +1574,6 @@ export const forgeE2eProcedures = {
           title: input.summary,
           refData: { branch: input.branch, sha: input.sha, message: input.summary },
         });
-        const [state] = await ctx.db
-          .select()
-          .from(taskStates)
-          .where(eq(taskStates.taskId, task.id));
-        if (!state) throw new TRPCError({ code: "NOT_FOUND" });
         const submitted = await commitResultSubmission(ctx.db, {
           taskId: task.id,
           projectId: project.id,
@@ -1563,7 +1593,7 @@ export const forgeE2eProcedures = {
             providerReceipt: { state: "open" },
           },
         });
-        attemptId = submitted.attemptId;
+        const attemptId = submitted.attemptId;
         const [effect] = await ctx.db
           .select()
           .from(taskEffects)
@@ -1575,50 +1605,69 @@ export const forgeE2eProcedures = {
             ),
           );
         if (!effect) throw new Error("Publication effect missing");
-        ownerEffectId = effect.id;
-        pushId = await loadCurrentPushId(ctx.db, effect.id, "result_publish");
+        result = { attemptId, effectId: effect.id };
       }
-      const [push] = await ctx.db
-        .insert(gitPushRequests)
-        .values({
-          id: pushId,
-          taskId: task.id,
-          projectId: project.id,
-          runtimeId: coordinator.runtimeId,
-          coordinatorAgentId: coordinator.id,
-          repoUrl: remote.repoUrl,
-          forgeRepoId: remote.forgeRepoId,
-          gitProvider: remote.gitProvider,
-          defaultBranch: task.baseBranch,
-          branch: input.branch,
-          codeTargetEpoch: task.codeTargetEpoch,
-          origin: input.mode === "result" ? "publication" : "manual",
-          ownerEffectId,
-          timeoutSeconds: 60,
-          state: "succeeded",
-          headSha: input.sha,
-          deadlineAt: new Date(),
-          completedAt: new Date(),
-        })
-        .returning();
-      if (!push) throw new Error("Succeeded push missing");
-      if (input.mode === "push") {
-        try {
-          return { attemptId, outcome: await applyGitPushOutcome(ctx.db, push) };
-        } catch (error) {
-          const cause = error instanceof PullRequestStageError ? error.cause : error;
-          if (
-            cause instanceof GitProviderError &&
-            cause.errorClass === "repository_identity_mismatch"
-          )
-            throw new TRPCError({
-              code: "PRECONDITION_FAILED",
-              message: "Repository identity mismatch",
+      const pushId = result
+        ? await loadCurrentPushId(ctx.db, result.effectId, "result_publish")
+        : ulid();
+      const effectId = await boundary.settle(
+        ctx.db.transaction((tx) =>
+          boundary.mutateInTransaction(tx, task.id, async (ownerTx) => {
+            const [manual] = result
+              ? []
+              : await armOriginKeyEffects(
+                  ownerTx,
+                  {
+                    taskId: task.id,
+                    originCycle: state.cycle,
+                    originKey: stableTaskEffectOriginKey("git_push", pushId),
+                  },
+                  preallocateEffectIntents([
+                    {
+                      kind: "git_push",
+                      target: pushId,
+                      payload: { pushId },
+                      delaySeconds: 315360000,
+                    },
+                  ]),
+                );
+            const ownerEffectId = result?.effectId ?? manual?.id;
+            if (!ownerEffectId) throw new Error("Missing push effect");
+            const reserved = await insertGitPushRequest(ownerTx, {
+              pushId,
+              ownerEffectId,
+              project,
+              taskId: task.id,
+              runtimeId,
+              coordinator: { id: coordinator.id, branchName: input.branch },
+              origin: result ? "publication" : "manual",
+              sourceSha: input.sha,
+              actorUserId: ctx.session.user.id,
             });
-          throw error;
-        }
+            if (reserved !== "inserted") throw new Error(`Fixture push reservation: ${reserved}`);
+            // The fake checkout has landed; let the production owner settle the
+            // reservation and perform the real repository-bound PR continuation.
+            await ownerTx
+              .update(gitPushRequests)
+              .set({
+                state: "succeeded",
+                headSha: input.sha,
+                completedAt: new Date(),
+              })
+              .where(eq(gitPushRequests.id, pushId));
+            return { value: ownerEffectId, sources: [] };
+          }),
+        ),
+        [task.id],
+      );
+      if (!result) {
+        await rearmEffect(ctx.db, effectId);
+        await runEffectSweep(ctx.db, { kinds: ["git_push"], effectIds: [effectId], limit: 1 });
+        if (!input.awaitPushSettlement) return { attemptId: null, outcome: "started" as const };
+        const outcome = await settleForgeManualPush(ctx.db, effectId);
+        return { attemptId: null, outcome };
       }
-      if (!attemptId || !ownerEffectId) throw new Error("Exact publication owner missing");
+      const { attemptId, effectId: ownerEffectId } = result;
       const reference = { projectId: project.id, taskId: task.id, attemptId, ownerEffectId };
       const frozen = await readForgePublicationProbe(ctx.db, reference);
       if (

@@ -1,5 +1,13 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -166,4 +174,55 @@ describe("server test-map coverage file URLs", () => {
       }
     },
   );
+});
+
+it("weights both tenant server modes as one spec without accepting repeated project reports", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "test-map-tenant-"));
+  try {
+    mkdirSync(path.join(root, "scripts"));
+    symlinkSync(
+      path.resolve(import.meta.dirname, "../../node_modules"),
+      path.join(root, "node_modules"),
+      "dir",
+    );
+    for (const name of ["test-map.mjs", "test-map-scopes.mjs"])
+      writeFileSync(
+        path.join(root, "scripts", name),
+        readFileSync(path.join(path.dirname(TEST_MAP), name)),
+      );
+    const map = path.join(root, "test-map.json");
+    writeFileSync(map, JSON.stringify({ weights: {}, coverage: {} }));
+    const report = path.join(root, "merged.xml");
+    const enabled =
+      '<testsuite name="account-subdomains.spec.ts" hostname="account-subdomains" time="2.5"></testsuite>';
+    const rollback =
+      '<testsuite name="account-subdomains.spec.ts" hostname="account-subdomains-rollback" time="3.1"></testsuite>';
+    const run = () =>
+      spawnSync(
+        process.execPath,
+        [
+          path.join(root, "scripts/test-map.mjs"),
+          "weights",
+          "--lane",
+          "test-app-e2e",
+          "--shards",
+          "1",
+          "--forks",
+          "2",
+          report,
+        ],
+        { encoding: "utf8" },
+      );
+    writeFileSync(report, `<testsuites>${enabled}${rollback}</testsuites>`);
+    const result = run();
+    expect(result.stderr).toContain("weights rewritten");
+    expect(result.status).toBe(0);
+    expect(JSON.parse(readFileSync(map, "utf8"))).toMatchObject({
+      weights: { "test-app-e2e": { "account-subdomains.spec.ts": 5.6 } },
+    });
+    writeFileSync(report, `<testsuites>${enabled}${rollback}${enabled}</testsuites>`);
+    expect(run().stderr).toContain("account-subdomains.spec.ts reported twice");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

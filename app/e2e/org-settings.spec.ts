@@ -965,6 +965,7 @@ test.describe("GitHub-started installation connection", () => {
     const radio = connect.getByRole("radio");
     const row = connect.locator("label").filter({ has: page.getByRole("radio") });
     await expect(connect.getByRole("button", { name: "Retry", exact: true })).toBeEnabled();
+    await row.click({ trial: true });
     const free = await row.boundingBox();
     await page.route(
       /\/api\/trpc\/[^?]*accountGithubApp\.listAvailableInstallations/,

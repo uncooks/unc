@@ -51,9 +51,11 @@ export function DocumentActionsMenu({ viewId }: { viewId: string }) {
   const [promotePending, setPromotePending] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteRationale, setDeleteRationale] = useState("");
-  const [deleteError, setDeleteError] = useState<{ documentId: string; message: string } | null>(
-    null,
-  );
+  const [deleteError, setDeleteError] = useState<{
+    documentId: string;
+    message: string;
+    stale: boolean;
+  } | null>(null);
   const deleteHost = useRef<HTMLDivElement>(null);
   // The button reads the editor live; the rationale state lags it by 200ms.
   const deleteComposer = useRef<MilkdownComposerHandle | null>(null);
@@ -65,22 +67,48 @@ export function DocumentActionsMenu({ viewId }: { viewId: string }) {
   const canDelete = nativeEditable && document.placement === "library" && !document.released;
   if (!canPromote && !canDelete) return null;
 
+  // `host` is the dialog the action was pressed in: closed since, it is another
+  // element or none, and the refusal becomes a toast.
+  const showDeleteRefusal = (
+    host: HTMLDivElement | null,
+    refusal: { message: string; stale: boolean },
+  ) => {
+    if (
+      host !== null &&
+      host === deleteHost.current &&
+      host.dataset.documentId === document.id &&
+      actionSurfaceIsVisible(host)
+    )
+      setDeleteError({ documentId: document.id, ...refusal });
+    else toast.error(refusal.message);
+  };
+
   // The rationale is optional, and the dialog closes only once the delete
   // lands, keeping the text when it is refused.
   const submitDelete = async (typed: string) => {
     const rationale = typed.trim();
-    if (view.deletePending) return;
+    if (view.deletePending || view.reloadPending) return;
+    const host = deleteHost.current;
     setDeleteError(null);
     const refusal = await view.deleteDocument(rationale);
     if (refusal === null) {
       setDeleteOpen(false);
       setDeleteRationale("");
-    } else if (
-      deleteHost.current?.dataset.documentId === document.id &&
-      actionSurfaceIsVisible(deleteHost.current)
-    ) {
-      setDeleteError({ documentId: document.id, message: refusal });
-    } else toast.error(refusal);
+    } else showDeleteRefusal(host, refusal);
+  };
+
+  // The dialog stays open on the reloaded document, so deleting it is a second,
+  // deliberate press.
+  const reloadForDelete = async () => {
+    const host = deleteHost.current;
+    const refusal = await view.reloadLatest();
+    if (refusal !== null) {
+      showDeleteRefusal(host, { message: refusal, stale: true });
+      return;
+    }
+    if (host === null || host !== deleteHost.current) return;
+    setDeleteError(null);
+    deleteComposer.current?.focus("end");
   };
 
   return (
@@ -179,19 +207,31 @@ export function DocumentActionsMenu({ viewId }: { viewId: string }) {
             disabled={view.deletePending}
           />
           {deleteError?.documentId === document.id ? (
-            <p
-              className="text-sm text-destructive"
+            <div
+              className="flex flex-col items-start gap-2 text-sm text-destructive"
               role="alert"
               data-testid="document-delete-refusal"
             >
-              {deleteError.message}
-            </p>
+              <span>{deleteError.message}</span>
+              {deleteError.stale ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={view.reloadPending}
+                  onClick={() => {
+                    void reloadForDelete();
+                  }}
+                >
+                  Reload latest
+                </Button>
+              ) : null}
+            </div>
           ) : null}
           <AlertDialogFooter>
             <AlertDialogCancel disabled={view.deletePending}>Cancel</AlertDialogCancel>
             <AlertDialogAction
               variant="destructive"
-              disabled={view.deletePending}
+              disabled={view.deletePending || view.reloadPending}
               onClick={(event) => {
                 event.preventDefault();
                 void submitDelete(deleteComposer.current?.getMarkdown() ?? deleteRationale);

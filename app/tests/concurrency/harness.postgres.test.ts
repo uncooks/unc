@@ -23,6 +23,7 @@ import { withTaskExecutionPolicy } from "@/lib/task-policy";
  */
 import { sql } from "drizzle-orm";
 import { MemoryWorkBudget } from "@/server/scheduler/memory-work-budget";
+import { flushBackgroundWork, runInBackground } from "@/server/engine/background";
 import { createServer, type Socket } from "node:net";
 import { attachFixtureRepository, DEFAULT_FIXTURE_REPOSITORY } from "../helpers/fixtures";
 import { expectRowLockWait, nowaitProbe } from "../helpers/postgres-lock-probes";
@@ -33,12 +34,15 @@ import {
   registerPostgresFileCleanup,
   trackOwnedPostgresPool,
   expectPostgresPoolEvictions,
+  createPostgresCaseGuard,
+  postgresCaseGuard,
 } from "../helpers/postgres-pool-ownership";
 import { ulid } from "ulid";
 import { randomBytes } from "node:crypto";
+import { inspect } from "node:util";
 import { dropRunDatabases } from "../../scripts/postgres-concurrency-cleanup.mjs";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   barrier,
   createFromTemplate,
@@ -55,6 +59,7 @@ import {
   trackPostgresPoolClosure,
   runPostgresCleanup,
   TEMPLATE_DB_PREFIX,
+  type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
 
@@ -1414,6 +1419,168 @@ describePostgres("harness socket-close teardown", () => {
       await env.destroy();
     }
     expect(closed).toEqual([true, true]);
+  });
+});
+
+interface Backend {
+  pid: number;
+  started: string;
+}
+const BACKEND = "SELECT pid, backend_start::text AS started FROM pg_stat_activity";
+const OWN_BACKEND = `${BACKEND} WHERE pid = pg_backend_pid()`;
+const LEFTOVER_ADMIN = `case-leftover-admin-${String(process.pid)}`;
+
+describePostgres("case-owned resources", () => {
+  let env: PostgresTestEnv;
+  let shared: PostgresSession;
+  beforeAll(async () => {
+    env = await createPostgresTestEnv({
+      label: "case_scope",
+      schema: {
+        kind: "ddl",
+        sql: "CREATE TABLE counters (id int PRIMARY KEY, n int); INSERT INTO counters VALUES (1, 0)",
+      },
+    });
+    shared = await env.session("shared");
+  });
+  afterAll(async () => {
+    await env.destroy();
+  });
+
+  // The first case leaves its resources open; the second one looks for them.
+  describe("lane hook", () => {
+    let own: PostgresSession | undefined;
+    let leftover: PostgresTestEnv | undefined;
+    let sharedBackend: Backend[] = [];
+    const caseBackends: Backend[] = [];
+    const cleanupReads: string[] = [];
+    const readInCleanup = async (hook: string) => {
+      if (!own) return;
+      await own.query("SELECT 1");
+      cleanupReads.push(hook);
+    };
+    afterEach(() => readInCleanup("afterEach"));
+
+    it("keeps a case's session usable in the case's own cleanup", async ({ onTestFinished }) => {
+      onTestFinished(() => readInCleanup("onTestFinished"));
+      sharedBackend = await shared.query<Backend>(OWN_BACKEND);
+      own = await env.session("case session");
+      leftover = await createPostgresTestEnv({
+        label: "case_leftover",
+        schema: { kind: "ddl", sql: "" },
+        // A custom template brings its own administration backend.
+        templateBuild: {
+          name: "unused_template",
+          applicationName: LEFTOVER_ADMIN,
+          bootstrap: () => Promise.resolve(),
+        },
+      });
+      caseBackends.push(
+        ...(await own.query<Backend>(OWN_BACKEND)),
+        ...(await env.pool(1).query<Backend>(OWN_BACKEND)).rows,
+        ...(await leftover.readCommitted<Backend>(OWN_BACKEND)),
+      );
+      expect(new Set(caseBackends.map(({ pid }) => pid)).size).toBe(3);
+    });
+
+    it("has closed the previous case's backends and kept the shared one", async () => {
+      own = undefined;
+      expect(cleanupReads).toEqual(["afterEach", "onTestFinished"]);
+      expect(caseBackends).toHaveLength(3);
+      // A closed socket only starts the backend's exit.
+      await expect
+        .poll(() =>
+          shared.query(
+            `${BACKEND} WHERE (pid, backend_start) IN
+               (SELECT * FROM unnest($1::text[]::int[], $2::text[]::timestamptz[]))`,
+            [caseBackends.map(({ pid }) => String(pid)), caseBackends.map((b) => b.started)],
+          ),
+        )
+        .toEqual([]);
+      await expect
+        .poll(() => shared.query(`${BACKEND} WHERE application_name = $1`, [LEFTOVER_ADMIN]))
+        .toEqual([]);
+      expect(await shared.query<Backend>(OWN_BACKEND)).toEqual(sharedBackend);
+      await leftover?.destroy();
+    });
+  });
+
+  it.each([{ kind: "ddl", sql: "" }, { kind: "app" }] as const)(
+    "drops a created $kind environment when closing its template administration fails",
+    async (schema) => {
+      const label = `admfail_${schema.kind}`;
+      const name = `${TEMPLATE_DB_PREFIX}af_${ulid().slice(-8).toLowerCase()}`;
+      const close: () => Promise<void> = Reflect.get(PostgresAdminQueue.prototype, "close");
+      const spy = vi
+        .spyOn(PostgresAdminQueue.prototype, "close")
+        .mockImplementation(async function (this: PostgresAdminQueue) {
+          if (this.pool instanceof Pool)
+            this.pool.emit("error", new Error("injected administration failure"), new Client());
+          await close.call(this);
+        });
+      try {
+        const failure = await createPostgresTestEnv({
+          label,
+          schema,
+          templateBuild: { name, bootstrap: () => Promise.resolve() },
+        }).then(
+          () => null,
+          (error: Error) => error,
+        );
+        expect(failure).toBeInstanceOf(AggregateError);
+        expect(inspect(failure, { depth: null })).toContain("injected administration failure");
+        expect(spy).toHaveBeenCalledTimes(1);
+      } finally {
+        spy.mockRestore();
+        await shared.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
+      }
+      expect(
+        await shared.query(
+          `SELECT nspname AS name FROM pg_namespace WHERE starts_with(nspname, $1)
+           UNION ALL SELECT datname FROM pg_database WHERE starts_with(datname, $1)`,
+          [`${scratchDatabasePrefix()}${label}`],
+        ),
+      ).toEqual([]);
+    },
+  );
+
+  it("reports a close error with the case and not again in destroy", async () => {
+    const endCase = postgresCaseGuard().begin("inner case");
+    const inner = await createPostgresTestEnv({
+      label: "case_close_error",
+      schema: { kind: "ddl", sql: "" },
+    });
+    inner.pool(1).emit("error", new Error("injected socket failure"), new Client());
+    await expect(endCase()).rejects.toThrow("injected socket failure");
+    await inner.destroy();
+  });
+
+  it("joins background work that a case's lock was blocking before the next case", async () => {
+    const guard = createPostgresCaseGuard({ drainTimeoutMs: 2_000 });
+    const endCase = guard.begin("lock holder");
+    const holder = await env.session("lock holder");
+    guard.register({ flush: flushBackgroundWork, close: () => holder.end() });
+    await holder.query("BEGIN");
+    await holder.query("UPDATE counters SET n = 100 WHERE id = 1");
+    const write = shared.query("UPDATE counters SET n = n + 1 WHERE id = 1");
+    runInBackground("blocked write", async () => {
+      await write;
+    });
+    await env.waitUntilBlocked(shared, { operation: write });
+    await expect(endCase()).rejects.toThrow(/"lock holder" was still running/);
+    expect(await env.readCommitted("SELECT n FROM counters WHERE id = 1")).toEqual([{ n: 1 }]);
+    await guard.begin("next case")();
+  });
+
+  it("closes everything and starts no further case when work never settles", async () => {
+    const guard = createPostgresCaseGuard({ drainTimeoutMs: 10 });
+    const endCase = guard.begin("stuck case");
+    const session = await env.session("beside stuck work");
+    await session.query("SELECT 1");
+    guard.register({ flush: () => new Promise(() => undefined), close: () => session.end() });
+    await expect(endCase()).rejects.toThrow(/"stuck case" did not settle/);
+    await expect(session.query("SELECT 1")).rejects.toThrow(/closed/);
+    expect(() => guard.begin("next case")).toThrow(/"stuck case" never settled/);
   });
 });
 

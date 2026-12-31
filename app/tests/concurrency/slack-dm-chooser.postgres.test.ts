@@ -101,9 +101,12 @@ describePostgres("core DM decision protocol", () => {
   beforeAll(async () => {
     env = await createPostgresTestEnv({ label: "core-dm-chooser", schema: { kind: "app" } });
     seed = await env.session("dm-seed");
+    keeper = await env.session("dm-keeper");
+  });
+  // Restart cases end these workers and continue on replacements, so each case has its own.
+  beforeEach(async () => {
     left = await env.session("dm-left");
     right = await env.session("dm-right");
-    keeper = await env.session("dm-keeper");
   });
   afterAll(async () => {
     await env.destroy();
