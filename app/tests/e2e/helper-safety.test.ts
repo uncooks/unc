@@ -19,7 +19,10 @@ import {
   REFUSAL_MESSAGE,
 } from "../../e2e/helpers/command-outbox";
 import { holdCacheNetwork, holdCacheNetworkStaged } from "../../e2e/helpers/cache-first";
-import { failNextDocumentReload } from "../../e2e/helpers/trpc-request-capture";
+import {
+  failNextDocumentReload,
+  holdNextDocumentReload,
+} from "../../e2e/helpers/trpc-request-capture";
 
 import {
   waitForPublishedResultCard,
@@ -210,6 +213,36 @@ describe("browser request gate lifetime", () => {
     await dispatch(afterDispose.requestRoute);
     expect(afterDispose.fallback).toHaveBeenCalledOnce();
     expect(afterDispose.fetch).not.toHaveBeenCalled();
+    expectRetained();
+  });
+
+  it("holds the first matching reload until release and passes through its real response", async () => {
+    const { page, dispatch, expectRetained } = fixturePage();
+    const gate = await holdNextDocumentReload(page, "doc");
+    const query = (documentId: string, actingTaskId?: string) =>
+      `document.get?batch=1&input=${encodeURIComponent(
+        JSON.stringify({ 0: { json: { documentId, actingTaskId } } }),
+      )}`;
+    for (const path of [query("other-doc"), query("doc", "task")]) {
+      const unrelated = fixtureRequest(path);
+      await dispatch(unrelated.requestRoute);
+      expect(unrelated.fallback).toHaveBeenCalledOnce();
+    }
+
+    const held = fixtureRequest(query("doc"));
+    const running = dispatch(held.requestRoute);
+    expect((await gate.arrived).url()).toBe(held.request().url());
+    expect(held.fallback).not.toHaveBeenCalled();
+    gate.release();
+    await running;
+    expect(held.fallback).toHaveBeenCalledOnce();
+    expect(held.fetch).not.toHaveBeenCalled();
+    expect(held.fulfill).not.toHaveBeenCalled();
+
+    await gate.dispose();
+    const later = fixtureRequest(query("doc"));
+    await dispatch(later.requestRoute);
+    expect(later.fallback).toHaveBeenCalledOnce();
     expectRetained();
   });
 });

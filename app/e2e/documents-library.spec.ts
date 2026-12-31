@@ -6,7 +6,11 @@ import { gotoResolved } from "./helpers/nav";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { switchSidebarMode } from "./helpers/sidebar";
 import { createTrpcClient } from "./helpers/trpc-client";
-import { actionReadFailure, failNextDocumentReload } from "./helpers/trpc-request-capture";
+import {
+  actionReadFailure,
+  failNextDocumentReload,
+  holdNextDocumentReload,
+} from "./helpers/trpc-request-capture";
 
 async function setupDocumentProject(page: Page, request: APIRequestContext) {
   const baseURL = test.info().project.use.baseURL;
@@ -689,7 +693,31 @@ test("promote and delete dialogs: a blank promote sends nothing, a failure keeps
 
 const staleDeleteRefusal =
   "This document changed after you opened it. Reload the latest version before deleting it.";
-const unsavedTitle = "Unsaved handbook title";
+const unsavedDraft = {
+  title: "Unsaved handbook title",
+  body: "A private draft of the handbook.",
+  kind: "brief",
+  rationale: "Explain the private edits before publishing them.",
+};
+
+function documentDraftFields(page: Page) {
+  const editor = page.getByTestId("document-editor");
+  // The dialog makes the editor inert, but the draft's values remain readable.
+  return {
+    title: editor.locator('input[aria-label="Document title"]'),
+    body: editor.locator('[aria-label="Document body"]'),
+    kind: editor.locator('select[aria-label="Document kind"]'),
+    rationale: editor.locator('[aria-label="Save rationale"]'),
+  };
+}
+
+async function expectUnsavedDraft(page: Page) {
+  const { title, body, kind, rationale } = documentDraftFields(page);
+  await expect(title).toHaveValue(unsavedDraft.title);
+  await expect(body).toHaveText(unsavedDraft.body);
+  await expect(kind).toHaveValue(unsavedDraft.kind);
+  await expect(rationale).toHaveText(unsavedDraft.rationale);
+}
 
 async function openLibraryDelete(page: Page) {
   await page.getByTestId("document-actions").click();
@@ -724,7 +752,13 @@ async function setupStaleDelete(page: Page, request: APIRequestContext, mode: "e
   await expect(readingBody).toContainText("Historical content.");
   if (mode === "edit") {
     await page.getByTestId("document-edit").click();
-    await page.getByRole("textbox", { name: "Document title" }).fill(unsavedTitle);
+    const { title, body, kind, rationale } = documentDraftFields(page);
+    await title.fill(unsavedDraft.title);
+    await body.fill(unsavedDraft.body);
+    await expect(kind.locator("option", { hasText: unsavedDraft.kind })).toHaveCount(1);
+    await kind.selectOption(unsavedDraft.kind);
+    await rationale.fill(unsavedDraft.rationale);
+    await expectUnsavedDraft(page);
   }
   await expect.poll(() => subscribed).toBe(true);
   const updatedBody = "The updated handbook has a different body.";
@@ -759,10 +793,7 @@ test("stale delete from Edit refuses only in its dialog and reloads the version 
   deletes.release();
   const conflict = page.getByTestId("document-conflict");
   const toasts = page.locator("[data-sonner-toast]");
-  const title = page.getByTestId("document-editor").locator('input[aria-label="Document title"]');
-  const body = page.getByTestId("document-body");
-  await expect(title).toHaveValue(unsavedTitle);
-  await expect(body).toContainText("Historical content.");
+  await expectUnsavedDraft(page);
   const rationaleText = "Remove the old handbook after reviewing its latest content.";
   try {
     const first = await openLibraryDelete(page);
@@ -788,8 +819,7 @@ test("stale delete from Edit refuses only in its dialog and reloads the version 
     await expect(retry.dialog).toBeVisible();
     await expect(retry.rationale).toHaveText(rationaleText);
     await expect(retry.rationale).toBeFocused();
-    await expect(title).toHaveValue(newer.title);
-    await expect(body).toContainText(newer.body);
+    await expectUnsavedDraft(page);
     await expect(conflict).toHaveCount(0);
     await expect(toasts).toHaveCount(0);
     await retry.remove.click();
@@ -809,6 +839,89 @@ test("stale delete from Edit refuses only in its dialog and reloads the version 
   } finally {
     await deletes.dispose();
   }
+});
+
+test("cancelling Delete during a successful reload leaves the unsaved draft untouched", async ({
+  page,
+  request,
+}) => {
+  const { document } = await setupStaleDelete(page, request, "edit");
+  const initial = await openLibraryDelete(page);
+  await initial.remove.click();
+  await expect(initial.refusal).toContainText(staleDeleteRefusal);
+  const heldRead = await holdNextDocumentReload(page, document.id);
+  try {
+    await initial.reload.click();
+    const reloadRequest = await heldRead.arrived;
+    await expect(initial.remove).toBeDisabled();
+    await initial.cancel.click();
+    await expect(initial.dialog).toHaveCount(0);
+    const reopened = await openLibraryDelete(page);
+    expect
+      .soft(await reopened.remove.isEnabled(), "A read from a closed dialog cannot block Delete")
+      .toBe(true);
+    await expect(reopened.refusal).toHaveCount(0);
+    await reopened.cancel.click();
+    await expect(reopened.dialog).toHaveCount(0);
+
+    // The closed dialog has no success UI to await. After tRPC parses this
+    // response, let its promise continuations and the browser paint run.
+    await page.evaluate((url) => {
+      const readJson = Response.prototype.json;
+      Response.prototype.json = function (this: Response) {
+        const result = readJson.call(this) as Promise<object>;
+        if (this.url !== url) return result;
+        Response.prototype.json = readJson;
+        return result.then((payload) => {
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              window.document.documentElement.dataset.deleteReloadHandled = "true";
+            });
+          });
+          return payload;
+        });
+      };
+    }, reloadRequest.url());
+    heldRead.release();
+    await expect(page.locator("html")).toHaveAttribute("data-delete-reload-handled", "true");
+    await expectUnsavedDraft(page);
+    await expect(page.getByTestId("document-conflict")).toHaveCount(0);
+    await expect(page.locator("[data-sonner-toast]")).toHaveCount(0);
+  } finally {
+    await heldRead.dispose();
+  }
+});
+
+test("cancelling Delete after reload drops its version and preserves a stale Save draft", async ({
+  page,
+  request,
+}) => {
+  const { client, document, newer, project } = await setupStaleDelete(page, request, "edit");
+  const initial = await openLibraryDelete(page);
+  await initial.remove.click();
+  await expect(initial.refusal).toContainText(staleDeleteRefusal);
+  await initial.reload.click();
+  await expect(initial.refusal).toHaveCount(0);
+  await expect(initial.rationale).toBeFocused();
+  await initial.cancel.click();
+  await expect(initial.dialog).toHaveCount(0);
+  await expectUnsavedDraft(page);
+
+  const reopened = await openLibraryDelete(page);
+  await reopened.remove.click();
+  await expect(reopened.refusal).toContainText(staleDeleteRefusal);
+  await reopened.cancel.click();
+  await expect(reopened.dialog).toHaveCount(0);
+
+  await page
+    .getByTestId("document-save-bar")
+    .getByRole("button", { name: "Save", exact: true })
+    .click();
+  await expect(page.getByTestId("document-conflict")).toContainText("Version conflict");
+  await expectUnsavedDraft(page);
+  await expect(
+    client.document.get.query({ projectId: project.id, documentId: document.id }),
+  ).resolves.toMatchObject({ version: newer.version, title: newer.title, body: newer.body });
 });
 
 test("stale delete from the reading view succeeds after reloading the latest version", async ({
@@ -849,7 +962,6 @@ test("a failed stale delete reload stays in the dialog or becomes one toast if c
   const failure = actionReadFailure().error.json.message;
   const toast = page.locator("[data-sonner-toast]").filter({ hasText: failure });
   const conflict = page.getByTestId("document-conflict");
-  const title = page.getByTestId("document-editor").locator('input[aria-label="Document title"]');
   for (const closeBeforeFailure of [false, true]) {
     const failedRead = await failNextDocumentReload(page, document.id, true);
     try {
@@ -872,7 +984,7 @@ test("a failed stale delete reload stays in the dialog or becomes one toast if c
         await expect(remove).toBeEnabled();
         await expect(toast).toHaveCount(0);
       }
-      await expect(title).toHaveValue(unsavedTitle);
+      await expectUnsavedDraft(page);
       await expect(conflict).toHaveCount(0);
     } finally {
       await failedRead.dispose();

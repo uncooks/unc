@@ -126,8 +126,22 @@ export function actionReadFailure() {
 }
 
 /** Fail one explicit Reload latest read, leaving sibling queries in its batch intact. */
-export async function failNextDocumentReload(page: Page, documentId: string, hold = false) {
-  const arrived = Promise.withResolvers<undefined>();
+export function failNextDocumentReload(page: Page, documentId: string, hold = false) {
+  return gateDocumentReload(page, documentId, hold, "fail");
+}
+
+/** Hold one explicit Reload latest read, then let its real response through. */
+export function holdNextDocumentReload(page: Page, documentId: string) {
+  return gateDocumentReload(page, documentId, true, "pass");
+}
+
+async function gateDocumentReload(
+  page: Page,
+  documentId: string,
+  hold: boolean,
+  outcome: "fail" | "pass",
+) {
+  const arrived = Promise.withResolvers<Request>();
   const release = Promise.withResolvers<undefined>();
   let consumed = false;
   let disposed = false;
@@ -150,9 +164,9 @@ export async function failNextDocumentReload(page: Page, documentId: string, hol
     const request = route.request();
     if (request.method() !== "GET" || !match(new URL(request.url()))) return route.fallback();
     consumed = true;
-    arrived.resolve(undefined);
+    arrived.resolve(request);
     await release.promise;
-    if (isDisposed()) return route.fallback();
+    if (isDisposed() || outcome === "pass") return route.fallback();
     await rewriteQuery(route, "document.get", actionReadFailure, {
       name: "documentId",
       value: documentId,
