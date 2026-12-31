@@ -29,6 +29,8 @@ import { sealedSecretInputSchema } from "@/lib/sealed-secret";
 
 test.use({ ignoreHTTPSErrors: true });
 
+const STATUS_FAILURE = "The setup status read failed in this test";
+
 /**
  * `page.unroute` stops new calls but leaves a running handler behind. One still
  * awaiting `route.fetch()` when the test ends fails the worker with a
@@ -123,6 +125,66 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     expect(count("bootstrap.status")).toBe(statusReads);
     expect(count("runtime.list")).toBe(runtimeReads);
     expect(count("runtime.repositoryStatus")).toBe(repositoryReads);
+  }
+
+  /** Makes the page read its status again, as a return to this tab does. */
+  const returnToTab = () =>
+    page.evaluate(() => {
+      document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+    });
+  /** Starts a status read and holds it; reads the page asks for meanwhile queue behind it. */
+  async function holdStatusRead() {
+    const reached = Promise.withResolvers<undefined>();
+    const released = Promise.withResolvers<"pass" | "fail">();
+    const routes = routeTracker();
+    const pattern = "**/api/trpc/**";
+    const hold = routes.track(async (route) => {
+      const names = procedures(route.request());
+      if (!names.includes("bootstrap.status")) {
+        await route.fallback();
+        return;
+      }
+      reached.resolve(undefined);
+      if ((await released.promise) === "pass") {
+        await route.continue();
+        return;
+      }
+      await route.fulfill({
+        status: 500,
+        json: names.map((name) => ({
+          error: {
+            json: {
+              message: STATUS_FAILURE,
+              code: -32603,
+              data: { code: "INTERNAL_SERVER_ERROR", httpStatus: 500, path: name },
+            },
+          },
+        })),
+      });
+    });
+    const dispose = async () => {
+      released.resolve("pass");
+      await page.unroute(pattern, hold);
+      await routes.drain();
+    };
+    await page.route(pattern, hold);
+    try {
+      await returnToTab();
+      await reached.promise;
+    } catch (error) {
+      await dispose();
+      throw error;
+    }
+    return {
+      release: async (outcome: "pass" | "fail") => {
+        const answered = page.waitForResponse((response) =>
+          procedures(response.request()).includes("bootstrap.status"),
+        );
+        released.resolve(outcome);
+        await answered;
+      },
+      dispose,
+    };
   }
 
   async function abortMutationAndRecover(
@@ -774,7 +836,14 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
   );
   await page.getByTestId("settings-runtime-name").fill("First runtime");
   await expectFieldCleared(page.getByTestId("settings-runtime-name"));
-  await page.getByTestId("settings-runtime-submit").click();
+  const readHeldOverCreate = await holdStatusRead();
+  try {
+    await page.getByTestId("settings-runtime-submit").click();
+    await expect(page.getByTestId("settings-runtime-api-key")).toBeVisible();
+    await readHeldOverCreate.release("pass");
+  } finally {
+    await readHeldOverCreate.dispose();
+  }
   await expect(page.getByTestId("settings-runtime-api-key")).toBeVisible();
   const oldId = await page.getByTestId("settings-runtime-id").inputValue();
   const revealedKey = await page.getByTestId("settings-runtime-api-key").inputValue();
@@ -871,11 +940,73 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
   await expect(page.getByRole("alertdialog")).not.toBeVisible();
   await page.getByRole("button", { name: "Replace runtime", exact: true }).click();
   await expect(replaceDialog.getByTestId("onboarding-replace-error")).toHaveCount(0);
-  await replaceDialog.getByRole("button", { name: "Replace", exact: true }).click();
+  const statusFailure = page.getByRole("alert").filter({ hasText: STATUS_FAILURE });
+  const readHeldOverReplace = await holdStatusRead();
+  let replacedId: string;
+  try {
+    await replaceDialog.getByRole("button", { name: "Replace", exact: true }).click();
+    await expect(page.getByTestId("settings-runtime-api-key")).toBeVisible();
+    await expect(replaceDialog).toHaveCount(0);
+    replacedId = await page.getByTestId("settings-runtime-id").inputValue();
+    expect(replacedId).not.toBe(oldId);
+    const replacedKey = await page.getByTestId("settings-runtime-api-key").inputValue();
+    expect(replacedKey).not.toBe(revealedKey);
+    await readHeldOverReplace.release("fail");
+    await expect(statusFailure).toBeVisible();
+    await expect(page.getByTestId("settings-runtime-id")).toHaveValue(replacedId);
+    await expect(page.getByTestId("settings-runtime-api-key")).toHaveValue(replacedKey);
+  } finally {
+    await readHeldOverReplace.dispose();
+  }
+  await returnToTab();
+  await expect(statusFailure).toHaveCount(0);
+  await expect(page.getByTestId("settings-runtime-id")).toHaveValue(replacedId);
+
+  // Setup moves on elsewhere while this page still waits for its Replace answer.
+  await page.reload();
+  await page.getByRole("button", { name: "Replace runtime", exact: true }).click();
+  const replaceCommitted = Promise.withResolvers<undefined>();
+  const releaseAnswer = Promise.withResolvers<undefined>();
+  const answerRoutes = routeTracker();
+  const holdAnswer = answerRoutes.track(async (route) => {
+    if (!procedures(route.request()).includes("bootstrap.replaceOnboardingRuntime")) {
+      await route.fallback();
+      return;
+    }
+    const response = await route.fetch();
+    replaceCommitted.resolve(undefined);
+    await releaseAnswer.promise;
+    await route.fulfill({ response });
+  });
+  await page.route("**/api/trpc/**", holdAnswer);
+  try {
+    await replaceDialog.getByRole("button", { name: "Replace", exact: true }).click();
+    await replaceCommitted.promise;
+    const replaced = (await client.bootstrap.status.query()).progress;
+    if (!replaced) throw new Error("Missing onboarding progress");
+    expect(replaced.runtimeId).not.toBe(replacedId);
+    await client.bootstrap.save.mutate({ revision: replaced.revision, step: "git" });
+    await returnToTab();
+    await expect(gitHeading).toBeVisible();
+    const readAfterAnswer = page.waitForResponse(
+      (response) => procedures(response.request()).includes("bootstrap.status") && response.ok(),
+    );
+    releaseAnswer.resolve(undefined);
+    await readAfterAnswer;
+    await expect(gitHeading).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Connect your runtime" })).toHaveCount(0);
+  } finally {
+    releaseAnswer.resolve(undefined);
+    await page.unroute("**/api/trpc/**", holdAnswer);
+    await answerRoutes.drain();
+  }
+  await githubSource.click();
+  await expectRuntimeDialog(true);
+  await page.getByRole("alertdialog").getByRole("button", { name: "Go back" }).click();
   await expect(page.getByTestId("settings-runtime-api-key")).toBeVisible();
   const id = await page.getByTestId("settings-runtime-id").inputValue();
   const apiKey = await page.getByTestId("settings-runtime-api-key").inputValue();
-  expect(id).not.toBe(oldId);
+  expect([oldId, replacedId]).not.toContain(id);
   expect((await client.bootstrap.status.query()).progress?.draft.repoUrl).toBe(
     "https://github.com/e2e-owner/resume-project",
   );
