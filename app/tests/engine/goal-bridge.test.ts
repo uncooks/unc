@@ -5517,7 +5517,7 @@ describe("cross-task chat rows", () => {
           projectId: task.projectId,
           userId: task.userId,
         },
-        { capabilities: { boundFeedback: true, crossTaskKinds } },
+        { capabilities: { boundFeedback: true, crossTaskKinds, rowTargets: true } },
       );
       return { socket, off };
     };

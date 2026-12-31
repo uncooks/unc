@@ -273,7 +273,9 @@ export function registerChannelTools(
                 url: result.url,
               });
             });
-            return spillForgeChannelRead(db, session, projected);
+            return withMcpMeta(await spillForgeChannelRead(db, session, projected), {
+              rowTarget: { url: result.url },
+            });
           }
           const result = await readTaskChannel(
             db,

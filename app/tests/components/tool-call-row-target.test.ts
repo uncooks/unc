@@ -45,8 +45,12 @@ vi.mock("@/contexts/memory-link", () => ({
     openMemorySearch: (...args: DrawerArg[]) => drawers.calls.push(["openMemorySearch", ...args]),
   }),
 }));
+const settingsTabs = vi.hoisted(() => ({ opened: [] as string[][] }));
 vi.mock("@/contexts/settings-modal", () => ({
   useSettingsModal: () => ({ openProjectSettings: () => undefined }),
+  useSettingsModalOptional: () => ({
+    openProjectSettings: (...args: string[]) => settingsTabs.opened.push(args),
+  }),
 }));
 vi.mock("@/components/memory-changelog", () => ({ MemoryChangelog: () => null }));
 const toasts = vi.hoisted(() => ({ errors: [] as string[] }));
@@ -113,6 +117,13 @@ const previews = vi.hoisted(() => ({ reads: [] as { path: string; input: object 
 const channelRoster = vi.hoisted(() => ({
   channels: [] as { id: string; label: string; url: string | null }[],
 }));
+const loopList = vi.hoisted(() => ({
+  answer: { data: undefined, isPending: true } as {
+    data?: { id: string; name: string }[];
+    isPending: boolean;
+  },
+  reads: [] as { input: { projectId: string }; options: { staleTime?: number } }[],
+}));
 const readWhenEnabled =
   <T>(path: string, data: T) =>
   (input: object, opts?: { enabled?: boolean }) => {
@@ -156,6 +167,14 @@ vi.mock("@/components/providers", () => ({
       kinds: { useQuery: () => ({ data: [{ id: "k-1", name: "entity" }] }) },
     },
     project: { get: { useQuery: () => ({ data: undefined }) } },
+    loop: {
+      list: {
+        useQuery: (input: { projectId: string }, options: { staleTime?: number }) => {
+          loopList.reads.push({ input, options });
+          return loopList.answer;
+        },
+      },
+    },
     task: {
       channels: { list: { useQuery: () => ({ data: { channels: channelRoster.channels } }) } },
     },
@@ -198,12 +217,16 @@ function tool(name: string, args: object, over: Partial<ToolEvent> = {}): ToolEv
   };
 }
 
-function render(ev: ToolEvent, taskId?: string): { html: string; onClick?: () => void } {
+function render(
+  ev: ToolEvent,
+  taskId?: string,
+): { html: string; onClick?: () => void; href?: string } {
   rows.props = [];
   const html = renderToStaticMarkup(
     createElement(ToolCallRow, { tool: ev, projectId: "p1", taskId }),
   );
-  return { html, onClick: rows.props.at(-1)?.onClick };
+  const row = rows.props.at(-1);
+  return { html, onClick: row?.onClick, href: row?.href };
 }
 
 beforeEach(() => {
@@ -211,6 +234,9 @@ beforeEach(() => {
   drawers.calls = [];
   toasts.errors = [];
   channelRoster.channels = [];
+  settingsTabs.opened = [];
+  loopList.answer = { data: undefined, isPending: true };
+  loopList.reads = [];
 });
 
 describe("toolTarget", () => {
@@ -333,6 +359,169 @@ describe("ToolCallRow target", () => {
 
   it("leaves a row with no target inert", () => {
     expect(render(tool("list_tasks", {})).onClick).toBeUndefined();
+  });
+});
+
+describe("rows whose arguments name something specific", () => {
+  it.each(["ts", "@ts"])("opens the worker a fork copied, given as %s", (source) => {
+    const fork = render(tool("fork_agent", { source_agent_id: source, n: 1, assignments: ["x"] }));
+    expect(fork.html).toContain(">ts<");
+    fork.onClick?.();
+    expect(opened.calls).toEqual([{ kind: "agent", href: "agent://ts" }]);
+  });
+
+  it("shows a progress report's percentage and note", () => {
+    const progress = render(tool("set_task_progress", { pct: 45, note: "API is done" }));
+    expect(progress.html).toContain("45% · API is done");
+    expect(progress.onClick).toBeUndefined();
+  });
+
+  it.each(["create_model_compaction", "update_model_compaction", "delete_model_compaction"])(
+    "names the models %s matches and opens their settings",
+    (name) => {
+      const row = render(tool(name, { model_match: "opus, sonnet" }));
+      expect(row.html).toContain("opus, sonnet");
+      row.onClick?.();
+      expect(settingsTabs.opened).toEqual([["p1", "models"]]);
+      expect(render(tool(name, { model_match: "" })).html).toContain("all models");
+    },
+  );
+
+  it("names a deleted prompt rule from the event, and opens settings without a name", () => {
+    const named = render(
+      tool("delete_prompt_rule", { id: "rule-1" }, { rowTarget: { name: "Quiet" } }),
+    );
+    expect(named.html).toContain("Quiet");
+    named.onClick?.();
+    const legacy = render(tool("delete_prompt_rule", { id: "rule-1" }));
+    expect(legacy.html).not.toContain("rule-1");
+    legacy.onClick?.();
+    expect(settingsTabs.opened).toEqual([
+      ["p1", "models"],
+      ["p1", "models"],
+    ]);
+  });
+
+  it("opens the artifact present_file created", () => {
+    const row = render(
+      tool(
+        "present_file",
+        { path: "/x.png", title: "Login page" },
+        { rowTarget: { ref: "unc://unc/artifact/7" } },
+      ),
+    );
+    expect(row.html).toContain("Login page");
+    row.onClick?.();
+    expect(drawers.calls).toEqual([["openUncRef", "unc://unc/artifact/7", { projectId: "p1" }]]);
+    expect(render(tool("present_file", { path: "/x.png", title: "Old" })).onClick).toBeUndefined();
+  });
+
+  it("shows and opens the staged memory a conflict repair acted on, else its task", () => {
+    const args = { action: "get", task: "unc://unc/task/12", memory: 2 };
+    const staged = render(
+      tool("repair_memory_conflict", args, {
+        rowTarget: { name: "staged description", memory: { seq: 2, stageId: "stage-2" } },
+      }),
+    );
+    expect(staged.html).toContain("task/12");
+    expect(staged.html).toContain("#2");
+    expect(staged.html).toContain("staged description");
+    staged.onClick?.();
+    expect(drawers.calls).toEqual([["openMemoryLink", 2, { projectId: "p1", stageId: "stage-2" }]]);
+
+    render(tool("repair_memory_conflict", args)).onClick?.();
+    expect(opened.calls).toEqual([{ kind: "unc", href: "unc://unc/task/12" }]);
+  });
+
+  it("names an attached channel from the viewer's roster only", () => {
+    const id = "0f0e0d0c-0b0a-4908-8706-050403020100";
+    const read = tool("read_channel", { channel: id });
+    channelRoster.channels = [{ id, label: "PR #4", url: "https://git.test/pr/4" }];
+    const listed = render(read, "task-1");
+    expect(listed.html).toContain("PR #4");
+    expect(listed.href).toBe("https://git.test/pr/4");
+    const uppercase = render(tool("read_channel", { channel: id.toUpperCase() }), "task-1");
+    expect(uppercase.html).toContain("PR #4");
+    expect(uppercase.href).toBe("https://git.test/pr/4");
+    channelRoster.channels = [];
+    const hidden = render({ ...read, rowTarget: { url: "https://git.test/secret" } }, "task-1");
+    expect(hidden.html).toContain("a channel");
+    expect(hidden.html).not.toContain(id);
+    expect(hidden.href).toBeUndefined();
+  });
+
+  it("opens the page a directly read forge item resolved to", () => {
+    const url = "https://git.test/issues/13";
+    const short = render(tool("read_channel", { channel: "issue/13" }, { rowTarget: { url } }));
+    expect(short.html).toContain("issue/13");
+    expect(short.href).toBe(url);
+    expect(render(tool("read_channel", { channel: url })).href).toBe(url);
+    expect(render(tool("read_channel", { channel: "issue/13" })).href).toBeUndefined();
+  });
+});
+
+describe("loop rows", () => {
+  const loopRow = () => render(tool("get_loop", { loop_id: "loop-1" }));
+
+  it("shows the loop's name, or its id once the list lacks it, and opens the Loops tab", () => {
+    expect(loopRow().html).not.toContain("loop-1");
+    loopList.answer = { data: [{ id: "loop-1", name: "Nightly triage" }], isPending: false };
+    const named = loopRow();
+    expect(named.html).toContain("Nightly triage");
+    named.onClick?.();
+    expect(settingsTabs.opened).toEqual([["p1", "loops"]]);
+    expect(render(tool("update_loop", { loop_id: "loop-1", definition: "{}" })).html).toContain(
+      "Nightly triage",
+    );
+    const uppercase = () => render(tool("get_loop", { loop_id: "LOOP-1" })).html;
+    expect(uppercase()).toContain("Nightly triage");
+    for (const data of [[], undefined]) {
+      loopList.answer = { data, isPending: false };
+      expect(loopRow().html).toContain("loop-1");
+      expect(uppercase()).toContain("LOOP-1");
+    }
+  });
+
+  it("names a created loop from the event, and opens the Loops tab without a name", () => {
+    // The definition can arrive as a file, so the row reads the recorded name only.
+    const args = { definition_path: "/work/loop.json" };
+    const named = render(tool("create_loop", args, { rowTarget: { name: "Nightly triage" } }));
+    expect(named.html).toContain("Nightly triage");
+    named.onClick?.();
+    render(tool("create_loop", args)).onClick?.();
+    expect(settingsTabs.opened).toEqual([
+      ["p1", "loops"],
+      ["p1", "loops"],
+    ]);
+  });
+
+  it("shares one request with rows mounted much later, until a loop changes", async () => {
+    vi.useFakeTimers();
+    // The app's default freshness, which the row's own options must outlast.
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: 10_000 } } });
+    const stops: (() => void)[] = [];
+    try {
+      const fetchList = vi.fn(() => Promise.resolve([]));
+      const mountRow = async () => {
+        loopRow();
+        const { input, options } = must(loopList.reads.at(-1), "loop.list read");
+        const observer = new QueriesObserver(client, [
+          { queryKey: ["loop.list", input], queryFn: fetchList, ...options },
+        ]);
+        stops.push(observer.subscribe(() => undefined));
+        await vi.advanceTimersByTimeAsync(0);
+      };
+      await mountRow();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await mountRow();
+      expect(fetchList).toHaveBeenCalledTimes(1);
+      await client.invalidateQueries({ queryKey: ["loop.list"] });
+      expect(fetchList).toHaveBeenCalledTimes(2);
+    } finally {
+      for (const stop of stops) stop();
+      client.clear();
+      vi.useRealTimers();
+    }
   });
 });
 

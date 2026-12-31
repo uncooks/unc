@@ -98,6 +98,17 @@ describe("integration transcript mapping", () => {
     ).toMatchObject({ kind: "tool", tool: "post_to_channel" });
   });
 
+  it("carries a tool row's recorded target", () => {
+    const rowTarget = { name: "Merged", memory: { seq: 2, stageId: "stage-2" } };
+    const wire = uiEventWireSchema.parse({
+      ...envelope,
+      source: "agent",
+      eventType: "McpToolCall",
+      payload: { type: "McpToolCall", tool: "repair_memory_conflict", args: "{}", rowTarget },
+    });
+    expect(mapUiEventWireToTranscriptEvent(wire)).toMatchObject({ kind: "tool", rowTarget });
+  });
+
   it("never puts channel rows in an activity cluster", () => {
     const wires = [inbound(member), { ...inbound(machine), id: "machine" }, outbound];
     const rows = mapUiEventWiresToTranscriptEvents(wires);

@@ -7,6 +7,7 @@ import type {
   ChannelPostJson,
   IntegrationInputPresentationJson,
   SystemInputKind,
+  ToolRowTargetJson,
 } from "@/server/db/json-types";
 import { withoutUntrustedNotice } from "@/server/engine/messages/untrusted-input";
 import type { CommandOverlayEntry } from "@/lib/command-contract";
@@ -127,6 +128,8 @@ export type ChatTranscriptEvent =
         | { kind: "wireframe"; wireframeSeq: number; sourceRef: string; projectId?: string };
       /** The linked project of the call's argument ref, when not the host. */
       targetProjectId?: string;
+      /** What the row shows and opens beyond its arguments and `entityRef`. */
+      rowTarget?: ToolRowTargetJson;
       /** A `memory_search` page with each hit's owning project. */
       resultHits?: {
         projectId: string;
@@ -598,6 +601,7 @@ export function mapUiEventWireToTranscriptEvent(ev: UiEventWire): ChatTranscript
       agentId: aid,
       ...(ev.payload.entityRef ? { entityRef: transcriptToolEntityRef(ev.payload) } : {}),
       ...(ev.payload.targetProjectId ? { targetProjectId: ev.payload.targetProjectId } : {}),
+      ...(ev.payload.rowTarget ? { rowTarget: ev.payload.rowTarget } : {}),
       ...(ev.payload.resultHits ? { resultHits: ev.payload.resultHits } : {}),
     };
   }

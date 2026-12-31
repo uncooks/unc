@@ -921,20 +921,28 @@ export function registerMemoryTools(
             visibilityBit,
           );
           if (input.action === "get")
-            return {
-              memory: input.memory,
-              stage_version: head.versionToken,
-              destination_version: current?.versionToken ?? "none",
-              content: head.content,
-              description: head.description,
-              current: current
-                ? {
-                    content: current.content,
-                    description: current.description,
-                    visibility: current.visibility,
-                  }
-                : null,
-            };
+            return withMcpMeta(
+              {
+                memory: input.memory,
+                stage_version: head.versionToken,
+                destination_version: current?.versionToken ?? "none",
+                content: head.content,
+                description: head.description,
+                current: current
+                  ? {
+                      content: current.content,
+                      description: current.description,
+                      visibility: current.visibility,
+                    }
+                  : null,
+              },
+              {
+                rowTarget: {
+                  name: head.description,
+                  memory: { seq: input.memory, stageId: head.stageId },
+                },
+              },
+            );
           if (!input.stage_version || !input.destination_version || input.content === undefined)
             throw new McpToolError(
               "resolve requires stage_version, destination_version and content",
@@ -961,7 +969,16 @@ export function registerMemoryTools(
             loadedMemoryIds,
             { stageVersion: input.stage_version, destinationVersion: input.destination_version },
           );
-          return { ok: repaired.ok, version: repaired.version, id: repaired.id };
+          return withMcpMeta(
+            { ok: repaired.ok, version: repaired.version, id: repaired.id },
+            // The writer may keep the destination's description over the requested one.
+            {
+              rowTarget: {
+                name: repaired.description,
+                memory: { seq: repaired.id, stageId: repaired.stageId },
+              },
+            },
+          );
         }),
     );
   }

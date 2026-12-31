@@ -10,6 +10,7 @@ import {
 import {
   UI_BOUND_FEEDBACK_PARAM,
   UI_CROSS_TASK_KINDS_PARAM,
+  UI_ROW_TARGETS_PARAM,
   uiEventWireSchema,
   wireSignalShortSchema,
   type ControlEventShort,
@@ -277,6 +278,7 @@ function controlEventShortFromPayload(payload: RenderableControlEvent): ControlE
       ...(payload.targetProjectId !== undefined
         ? { targetProjectId: payload.targetProjectId }
         : {}),
+      ...(payload.rowTarget !== undefined ? { rowTarget: payload.rowTarget } : {}),
       ...(payload.channelPost !== undefined ? { channelPost: payload.channelPost } : {}),
     };
   }
@@ -671,22 +673,26 @@ export function uiEventWireFromRow(row: typeof events.$inferSelect): UiEventWire
 export interface UiWireCapabilities {
   boundFeedback: boolean;
   crossTaskKinds: boolean;
+  rowTargets: boolean;
 }
 
 export const NO_UI_WIRE_CAPABILITIES: UiWireCapabilities = {
   boundFeedback: false,
   crossTaskKinds: false,
+  rowTargets: false,
 };
 
 export const ALL_UI_WIRE_CAPABILITIES: UiWireCapabilities = {
   boundFeedback: true,
   crossTaskKinds: true,
+  rowTargets: true,
 };
 
 export function uiWireCapabilities(params: URLSearchParams): UiWireCapabilities {
   return {
     boundFeedback: params.get(UI_BOUND_FEEDBACK_PARAM) === "1",
     crossTaskKinds: params.get(UI_CROSS_TASK_KINDS_PARAM) === "1",
+    rowTargets: params.get(UI_ROW_TARGETS_PARAM) === "1",
   };
 }
 
@@ -695,6 +701,7 @@ export function uiWireCapabilityNames(capabilities: UiWireCapabilities): string[
   return [
     ...(capabilities.boundFeedback ? [UI_BOUND_FEEDBACK_PARAM] : []),
     ...(capabilities.crossTaskKinds ? [UI_CROSS_TASK_KINDS_PARAM] : []),
+    ...(capabilities.rowTargets ? [UI_ROW_TARGETS_PARAM] : []),
   ];
 }
 
@@ -710,11 +717,30 @@ export function uiWireAdmitsRow(
   );
 }
 
-/** Unnegotiated clients must receive the original strict survey payload. */
-export function legacyFeedbackWire(wire: UiEventWire): UiEventWire {
-  if (wire.payload.type !== "FeedbackRequested") return wire;
-  const { type, agentId, question, options } = wire.payload;
-  return { ...wire, payload: { type, agentId, question, options } };
+/**
+ * The row as a client with `capabilities` parses it: unnegotiated clients get
+ * the original strict survey payload and tool rows without `rowTarget`.
+ * Returns `wire` itself when nothing is withheld.
+ */
+export function wireForCapabilities(
+  wire: UiEventWire,
+  capabilities: UiWireCapabilities,
+): UiEventWire {
+  const { payload } = wire;
+  if (payload.type === "FeedbackRequested" && !capabilities.boundFeedback) {
+    const { type, agentId, question, options } = payload;
+    return { ...wire, payload: { type, agentId, question, options } };
+  }
+  if (
+    payload.type === "McpToolCall" &&
+    payload.rowTarget !== undefined &&
+    !capabilities.rowTargets
+  ) {
+    const withheld = { ...payload };
+    delete withheld.rowTarget;
+    return { ...wire, payload: withheld };
+  }
+  return wire;
 }
 
 /**
@@ -732,8 +758,7 @@ export function uiEventWireFromRowOrNull(
   if (row.payload.type === "SystemInput" && !isSystemInputKind(row.payload.kind)) return null;
   if (!uiWireAdmitsRow(row, capabilities)) return null;
   try {
-    const wire = uiEventWireFromRow(row);
-    return capabilities.boundFeedback ? wire : legacyFeedbackWire(wire);
+    return wireForCapabilities(uiEventWireFromRow(row), capabilities);
   } catch (err) {
     console.error(
       `[ui-event-wire] Unrenderable event ${row.id} (${row.eventType}) on task ${row.taskId}:`,

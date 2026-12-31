@@ -47,12 +47,13 @@ export function call(
   return must(handlers.get(name), `handler ${name}`)(input);
 }
 
-function memoryToolResult(data: unknown): ToolResult {
+/** The wire response for a handler's return value, unwrapped as the real MCP layer does. */
+export function wireToolResult(data: unknown): ToolResult {
   if (typeof data === "object" && data !== null && "_brand" in data) {
     if (data._brand === "__unc_plain_text__" && "text" in data && typeof data.text === "string")
       return { content: [{ type: "text", text: data.text }] };
     // Event metadata wraps the wire payload, plain text included.
-    if (data._brand === "__unc_with_meta__" && "data" in data) return memoryToolResult(data.data);
+    if (data._brand === "__unc_with_meta__" && "data" in data) return wireToolResult(data.data);
   }
   return okJson(data as JsonValue);
 }
@@ -62,7 +63,7 @@ export function makeRunTool() {
   return async <T>(_name: string, _input: object, fn: () => Promise<T>): Promise<ToolResult> => {
     try {
       const data = await fn();
-      return memoryToolResult(data);
+      return wireToolResult(data);
     } catch (error) {
       return errText(
         error instanceof McpToolError
@@ -116,11 +117,11 @@ export function makeFencedMemoryRunner(
       afterCommit?.release();
       if (releaseAfterCommit) await releaseAfterCommit.wait;
       try {
-        return memoryToolResult(
+        return wireToolResult(
           postCommit.present(committed, await postCommit.advise(db, committed)),
         );
       } catch {
-        return memoryToolResult(postCommit.present(committed, null));
+        return wireToolResult(postCommit.present(committed, null));
       }
     } catch (error) {
       const resolved = error instanceof Error ? error : new Error("error");

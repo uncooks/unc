@@ -1099,6 +1099,15 @@ describe("forge channel browse and read", () => {
             allowConfidential: false,
           })),
         );
+        const reads = await db
+          .select({ payload: events.payload })
+          .from(events)
+          .where(sql`${events.payload}->>'tool' = 'read_channel'`);
+        // Both spellings record the page the server resolved them to.
+        expect(reads.map(({ payload }) => payload)).toMatchObject([
+          { rowTarget: { url: canonicalUrl } },
+          { rowTarget: { url: canonicalUrl } },
+        ]);
       } finally {
         await destroyTestDatabase(pglite);
       }
@@ -1261,6 +1270,13 @@ describe("forge channel browse and read", () => {
       );
       expect(lines.at(-2) === body).toBe(true);
       expect(lines.at(-1)).toBe("channel-conversation>>>");
+      const [call] = await db
+        .select({ payload: events.payload })
+        .from(events)
+        .where(sql`${events.payload}->>'tool' = 'read_channel'`);
+      expect(call?.payload).toMatchObject({
+        rowTarget: { url: "https://github.com/acme/api/issues/13" },
+      });
     } finally {
       await destroyTestDatabase(pglite);
     }

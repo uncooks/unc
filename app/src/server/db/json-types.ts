@@ -480,6 +480,21 @@ export type EntityRefJson =
   | { kind: "document"; documentSeq: number; sourceRef?: string; projectId?: string }
   | { kind: "wireframe"; wireframeSeq: number; sourceRef: string; projectId?: string };
 
+/**
+ * What a tool row shows and opens when neither its arguments nor `entityRef`
+ * say it: facts only the tool knew when it ran.
+ */
+export type ToolRowTargetJson = Readonly<{
+  /** The entity's name at the time of the call. */
+  name?: string;
+  /** The canonical ref of the entity the call produced. */
+  ref?: string;
+  /** The web page of what the call read. */
+  url?: string;
+  /** The staged memory version the call acted on; the stage itself can change later. */
+  memory?: Readonly<{ seq: number; stageId: string }>;
+}>;
+
 /** One `memory_search` hit exactly as the agent received it. */
 export type MemorySearchResultHit = Readonly<{
   projectId: string;
@@ -602,6 +617,12 @@ export type ControlEvent =
       resultHitStageIds?: (string | null)[];
       /** The linked project of the call's argument ref, when not the host. */
       targetProjectId?: string;
+      /**
+       * Sent only to clients that negotiated it. A separate member, not an
+       * `entityRef` kind: a replica on the previous build projects named fields
+       * only, so it omits this and still parses the row.
+       */
+      rowTarget?: ToolRowTargetJson;
       /**
        * Server-only: the memory row id a `get_memory` call read. Replicas share
        * this as the worker get-before-write evidence (`engine/memory/agent-guards.ts`).

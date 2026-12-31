@@ -287,6 +287,18 @@ const channelPostWireSchema = z.strictObject({
 });
 
 /** An agent's MCP tool audit as the transcript reads it. */
+const toolRowTargetWireSchema = z
+  .object({
+    name: z.string().optional(),
+    ref: z.string().min(1).optional(),
+    url: z.string().min(1).optional(),
+    memory: z
+      .object({ seq: z.number().int().positive(), stageId: z.string().min(1) })
+      .strict()
+      .optional(),
+  })
+  .strict();
+
 export const mcpToolCallWireSchema = z
   .object({
     type: z.literal("McpToolCall"),
@@ -298,6 +310,7 @@ export const mcpToolCallWireSchema = z
     resultSeqs: z.array(z.number().int().positive()).optional(),
     resultHits: z.array(memorySearchResultHitWireSchema).optional(),
     targetProjectId: z.string().min(1).optional(),
+    rowTarget: toolRowTargetWireSchema.optional(),
     channelPost: channelPostWireSchema.optional(),
   })
   .strict();
@@ -1338,10 +1351,14 @@ export const UI_BOUND_FEEDBACK_PARAM = "boundFeedback";
 /** Opt in on both journal transports to the cross-task `SystemInput` kinds. */
 export const UI_CROSS_TASK_KINDS_PARAM = "crossTaskKinds";
 
+/** Opt in on both journal transports to `rowTarget` on MCP tool rows. */
+export const UI_ROW_TARGETS_PARAM = "rowTargets";
+
 /** Every wire capability this client requests, as query params. */
 export const UI_WIRE_CAPABILITY_PARAMS = {
   [UI_BOUND_FEEDBACK_PARAM]: "1",
   [UI_CROSS_TASK_KINDS_PARAM]: "1",
+  [UI_ROW_TARGETS_PARAM]: "1",
 } as const;
 
 /** The capability params the warm-up response applied, comma-separated. */

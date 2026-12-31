@@ -88,8 +88,9 @@ function newIncarnation(): string {
  * cursor cannot be recovered from a repaint or safely bound to a new session.
  * 3: cross-task question and answer rows, and horizons certified only when the
  * server applied every requested wire capability.
+ * 4: tool rows carry `rowTarget`.
  */
-export const TRANSCRIPT_FILTER_VERSION = 3;
+export const TRANSCRIPT_FILTER_VERSION = 4;
 
 type StampedMeta = TaskMetaRow & {
   incarnation: string;

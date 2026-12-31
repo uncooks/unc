@@ -6,6 +6,7 @@ import { seedMemoryStageFixture, stagedWrite } from "../helpers/memory-stage-pos
 import { testCompletionAuthority } from "../helpers/runtime-signal";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { mcpTaskState } from "../helpers/fixtures";
+import { wireToolResult } from "../helpers/memory-tool-harness";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
@@ -230,9 +231,7 @@ describePostgres("runtime-awaiting MCP phase authorization", () => {
   function phasedRunner(current: ResolvedMcpSession): RunRuntimeIoMutationTool {
     return async (name, _input, fn) => {
       try {
-        return okJson(
-          (await withRuntimeMcpIoMutationPhases(actor.db, current, name, fn)) as JsonValue,
-        );
+        return wireToolResult(await withRuntimeMcpIoMutationPhases(actor.db, current, name, fn));
       } catch (error) {
         return errText(error instanceof Error ? error.message : "error");
       }

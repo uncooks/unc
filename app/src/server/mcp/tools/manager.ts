@@ -451,7 +451,9 @@ export function registerManagerTools(
           "",
           r.systemPrompt,
         ];
-        return plainText(lines.join("\n"));
+        return withMcpMeta(plainText(lines.join("\n")), {
+          entityRef: { kind: "role", roleId: r.id },
+        });
       }),
   );
 

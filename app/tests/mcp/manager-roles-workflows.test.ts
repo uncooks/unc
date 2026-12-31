@@ -11,7 +11,7 @@ import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { provisionTestAccountKeys, seedProjectGitToken } from "../helpers/secrets";
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import { ulid } from "ulid";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { handleMcpRequest } from "@/server/mcp/handler";
 import { generatePat } from "@/server/mcp/pat";
 import { ensureManagerTask } from "@/server/engine/manager-provisioning";
@@ -575,8 +575,9 @@ describe("manager MCP — roles by name", () => {
       await callTool(m.rawToken, "update_role", { name: "dev", description: "Senior" });
       await callTool(m.rawToken, "delete_role", { name: "dev" });
       await callTool(m.rawToken, "restore_role", { name: "dev" });
+      await callTool(m.rawToken, "get_role", { name: "dev" });
 
-      // Now read events — all four should reference the same role UUID.
+      // Now read events — all five should reference the same role UUID.
       const evRows = await db.select().from(events).where(eq(events.taskId, m.managerTaskId));
       const calls = evRows
         .filter((e) => e.eventType === "McpToolCall")
@@ -604,7 +605,13 @@ describe("manager MCP — roles by name", () => {
       const expectedRoleId = dbRow[0]?.id;
       expect(typeof expectedRoleId).toBe("string");
 
-      for (const tool of ["create_role", "update_role", "delete_role", "restore_role"]) {
+      for (const tool of [
+        "create_role",
+        "update_role",
+        "delete_role",
+        "restore_role",
+        "get_role",
+      ]) {
         const ref = byTool.get(tool);
         expect(ref, `tool ${tool}`).toBeDefined();
         expect(ref?.kind).toBe("role");
@@ -1758,6 +1765,11 @@ describe("manager MCP — loops", () => {
       expect(createdText).toBe(
         `created ${loopId} revision 1, disabled (the user enables it in Settings → Loops)`,
       );
+      const [creation] = await db
+        .select({ payload: events.payload })
+        .from(events)
+        .where(sql`${events.payload}->>'tool' = 'create_loop'`);
+      expect(creation?.payload).toMatchObject({ rowTarget: { name: "Weekly report" } });
       const [head] = await db.select().from(projectLoops).where(eq(projectLoops.id, loopId));
       const [subscription] = await db
         .select()
@@ -2502,6 +2514,18 @@ describe("manager MCP — project settings", () => {
       expect(payloadText(await callTool(m.rawToken, "delete_prompt_rule", { id: firstId }))).toBe(
         "error: Prompt rule not found",
       );
+      const deletions = await db
+        .select({ payload: events.payload })
+        .from(events)
+        .where(
+          and(
+            eq(events.taskId, m.managerTaskId),
+            sql`${events.payload}->>'tool' = 'delete_prompt_rule'`,
+          ),
+        );
+      expect(deletions.map(({ payload }) => payload)).toMatchObject([
+        { rowTarget: { name: "No manual migrations" } },
+      ]);
       expect(payloadText(await callTool(m.rawToken, "update_prompt_rule", { id: secondId }))).toBe(
         "error: no fields to update",
       );

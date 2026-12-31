@@ -61,7 +61,12 @@ import {
 } from "@/server/mcp/loop-definition";
 import { assertAdminOfAccount, getProjectForUser } from "@/server/trpc/access";
 import { renderGetLoop } from "../render/core";
-import type { RunPhasedMutationTool, RunTool, ToolRegistrar } from "../register-tools";
+import {
+  withMcpMeta,
+  type RunPhasedMutationTool,
+  type RunTool,
+  type ToolRegistrar,
+} from "../register-tools";
 
 type PublicationTx = Parameters<typeof createLoop>[0];
 
@@ -602,13 +607,16 @@ export function registerManagerLoopTools(
           (root) => publishLoopChanged(root, session.projectId),
         );
         const rows = await loadLoopRows(rootDb, session, created.id);
-        return {
-          loop_id: created.id,
-          revision: rows.revision.revisionNumber,
-          enabled: isEnabled(rows),
-          invalid: rows.invalid,
-          secret_issued: created.revealOnce !== undefined,
-        } satisfies LoopWriteData;
+        return withMcpMeta(
+          {
+            loop_id: created.id,
+            revision: rows.revision.revisionNumber,
+            enabled: isEnabled(rows),
+            invalid: rows.invalid,
+            secret_issued: created.revealOnce !== undefined,
+          } satisfies LoopWriteData,
+          { rowTarget: { name: rows.head.name } },
+        );
       }),
   );
 

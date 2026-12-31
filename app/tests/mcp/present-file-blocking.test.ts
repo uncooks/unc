@@ -24,7 +24,7 @@ import { handleMcpRequest } from "@/server/mcp/handler";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
-import { agents, accounts, artifacts } from "@/server/db/schema";
+import { agents, accounts, artifacts, events } from "@/server/db/schema";
 import { eq } from "drizzle-orm";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
 import type { RuntimeSignalContext } from "@/server/runtime/connection";
@@ -218,6 +218,14 @@ describe("present_file MCP tool — blocking resolve/reject/timeout", () => {
       expect(Object.keys(result).sort()).toEqual(["id", "url"]);
       expect(JSON.stringify(result)).not.toMatch(/artifactId/);
       expect(JSON.stringify(result)).not.toMatch(/\/api\/artifact-file/);
+      const [call] = await db
+        .select({ payload: events.payload })
+        .from(events)
+        .where(eq(events.eventType, "McpToolCall"));
+      expect(call?.payload).toMatchObject({
+        tool: "present_file",
+        rowTarget: { ref: formatArtifactRef(s.projectSlug, 1) },
+      });
 
       // Waiter cleaned up after resolve.
       expect(pendingArtifactWaiterCount()).toBe(0);

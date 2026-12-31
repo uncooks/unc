@@ -28,6 +28,7 @@ import {
   waitForPresentedArtifact,
 } from "@/server/engine/presented-artifact-wait";
 import {
+  withMcpMeta,
   type RunRuntimeIoMutationTool,
   type RunTool,
   type ToolRegistrar,
@@ -270,7 +271,8 @@ export function registerDevServerTools(
           );
         }
         await deps.afterRuntimeIo?.("present_file");
-        return { id: payload.seq, url: formatArtifactRef(session.projectSlug, payload.seq) };
+        const url = formatArtifactRef(session.projectSlug, payload.seq);
+        return withMcpMeta({ id: payload.seq, url }, { rowTarget: { ref: url } });
       }),
   );
 }

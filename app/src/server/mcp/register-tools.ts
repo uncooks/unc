@@ -54,7 +54,12 @@ import type { ResolvedMcpSession } from "@/server/mcp/session";
 import { tracer, recordError, recordRejection } from "@/server/tracing";
 import { SpanStatusCode } from "@opentelemetry/api";
 import type { JsonValue } from "@/lib/json-value";
-import type { ChannelPostJson, EntityRefJson, MemorySearchResultHit } from "@/server/db/json-types";
+import type {
+  ChannelPostJson,
+  EntityRefJson,
+  MemorySearchResultHit,
+  ToolRowTargetJson,
+} from "@/server/db/json-types";
 import { parseDocumentTaskRefSource, parseUncRef } from "@/lib/unc-ref";
 import { maybePollLoopNudge } from "./poll-loop";
 import { registerCoordinatorTools } from "./tools/coordinator";
@@ -385,6 +390,8 @@ interface McpToolMeta {
   /** Renderer-only facts; not part of raw results or invocation receipts. */
   presentation?: ToolPresentation;
   entityRef?: McpEntityRef;
+  /** What the transcript row shows and opens when the arguments do not say it. */
+  rowTarget?: ToolRowTargetJson;
   resultSeqs?: number[];
   /**
    * The exact `memory_search` page with each hit's owning project, recorded
@@ -1000,6 +1007,7 @@ export async function registerMcpTools(
                 ...(options.client ? { client: options.client } : {}),
                 ...(entityRef ? { entityRef } : {}),
                 ...(targetProjectId ? { targetProjectId } : {}),
+                ...(meta?.rowTarget ? { rowTarget: meta.rowTarget } : {}),
                 ...(resultSeqs !== undefined ? { resultSeqs } : {}),
                 ...(resultHits !== undefined ? { resultHits } : {}),
                 ...(resultHitStageIds !== undefined ? { resultHitStageIds } : {}),

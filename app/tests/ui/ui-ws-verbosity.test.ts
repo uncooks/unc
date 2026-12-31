@@ -319,10 +319,48 @@ describe("/ws/ui verbosity filtering", () => {
       });
       expect(history.map(({ id }) => id)).toContain(visibleHead.id);
       expect(history.map(({ id }) => id)).not.toContain(marker.id);
+      // The earlier session is the one between two resets.
+      const appendReset = async () =>
+        must(
+          await appendTaskEvent(db, {
+            taskId: task.id,
+            agentId: null,
+            eventType: "ConversationReset",
+            source: "user",
+            payload: { type: "ConversationReset" },
+          }),
+          "conversation reset",
+        );
+      await appendReset();
+      const presented = must(
+        await appendTaskEvent(db, {
+          taskId: task.id,
+          agentId: null,
+          eventType: "McpToolCall",
+          source: "agent",
+          payload: {
+            type: "McpToolCall",
+            tool: "present_file",
+            args: "{}",
+            rowTarget: { ref: "unc://p/artifact/1" },
+          },
+        }),
+        "tool row with a target",
+      );
+      const newerReset = await appendReset();
+      const loaded = await caller.task.loadPreviousSession({
+        ...scope,
+        beforeEventId: newerReset.id,
+        verbose: true,
+      });
+      expect(loaded.map(({ id }) => id)).not.toContain(visibleHead.id);
+      expect(loaded.find(({ id }) => id === presented.id)?.payload).toMatchObject({
+        rowTarget: { ref: "unc://p/artifact/1" },
+      });
       expect(
         await readStaleJournals(db, userId, {
           verbosity: "verbose",
-          cursors: [{ taskId: task.id, cursor: visibleHead.id }],
+          cursors: [{ taskId: task.id, cursor: newerReset.id }],
         }),
       ).toEqual([]);
     } finally {

@@ -3,13 +3,21 @@ import { attachFixtureRepository } from "../helpers/fixtures";
 import { seedProjectGitToken } from "../helpers/secrets";
 import { formatTaskSessionClaimForTest } from "../helpers/session-claims";
 import { describe, expect, it, beforeEach } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { getMcpJwtSecret, signMcpJwt } from "@/server/mcp/auth";
 import { handleMcpRequest } from "@/server/mcp/handler";
 import { generatePat } from "@/server/mcp/pat";
 import { ensureManagerTask } from "@/server/engine/manager-provisioning";
-import { memoryKinds, projectLinks, projects, userApiTokens } from "@/server/db/schema";
+import {
+  events,
+  memories,
+  memoryKinds,
+  memoryStages,
+  projectLinks,
+  projects,
+  userApiTokens,
+} from "@/server/db/schema";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { buildMcpSession, makeWorkerValidator, scaffoldTask } from "../helpers/fixtures";
 import { renderToolResult } from "@/server/mcp/render";
@@ -189,6 +197,71 @@ describe("memory tool visibility gating", () => {
           action: "list",
         }),
       ).toBe("none");
+
+      // A read-only destination keeps its own description, whatever the repair asks for.
+      const [shared] = await db
+        .update(memories)
+        .set({ readOnly: true, description: "Destination wording", version: 2 })
+        .where(and(eq(memories.projectId, s.projectId), eq(memories.seq, id)))
+        .returning();
+      if (!shared) throw new Error("shared memory missing");
+      const base = {
+        description: "quartz memory",
+        content: shared.content,
+        kindId: shared.kindId,
+        visibility: shared.visibility,
+      };
+      const proposed = { ...base, description: "Staged wording" };
+      const stageId = ulid();
+      await db.insert(memoryStages).values({
+        ...proposed,
+        id: stageId,
+        projectId: s.projectId,
+        ownerTaskId: s.taskId,
+        cycle: 1,
+        seq: id,
+        memoryId: shared.id,
+        op: "update",
+        baseKind: "shared",
+        baseVersion: 1,
+        baseDescription: base.description,
+        baseContent: base.content,
+        baseKindId: base.kindId,
+        baseVisibility: base.visibility,
+        status: "conflict",
+        revision: 2,
+        conflict: {
+          base: { ...base, version: "1" },
+          current: { ...base, description: shared.description, version: "2" },
+          proposed: { ...proposed, version: `s${stageId}.1` },
+          markerContent: base.content,
+          categories: ["description", "destination_immutable"],
+        },
+      });
+      const repair = { task: `unc://${s.projectSlug}/task/604`, memory: id };
+      await call("repair_memory_conflict", { ...repair, action: "get" });
+      await call("repair_memory_conflict", {
+        ...repair,
+        action: "resolve",
+        stage_version: `s${stageId}.2`,
+        destination_version: "2",
+        content: shared.content,
+        description: "Requested wording",
+      });
+      const [written] = await db.select().from(memoryStages).where(eq(memoryStages.id, stageId));
+      expect(written).toMatchObject({ status: "pending", description: "Destination wording" });
+      const repairs = await db
+        .select({ payload: events.payload })
+        .from(events)
+        .where(sql`${events.payload}->>'tool' = 'repair_memory_conflict'`)
+        .orderBy(events.id);
+      expect(
+        repairs.map(({ payload }) => ("rowTarget" in payload ? payload.rowTarget : undefined)),
+      ).toEqual([
+        undefined,
+        { name: "Staged wording", memory: { seq: id, stageId } },
+        { name: written?.description, memory: { seq: id, stageId } },
+      ]);
 
       const session = buildMcpSession(s, "coordinator");
       expect(
