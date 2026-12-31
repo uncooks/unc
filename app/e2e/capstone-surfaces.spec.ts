@@ -491,6 +491,7 @@ test.describe("capstone browser surfaces", () => {
   test("stale document save reports a conflict without overwriting the newer version", async ({
     page,
   }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
     await loginViaApi(page, { email: seed.email, password: seed.password });
     await page.goto(
       `/${seed.organizationHandle}/${projectSlug}/${String(collab.completedTask.number)}`,
@@ -526,7 +527,20 @@ test.describe("capstone browser surfaces", () => {
       /^tRPC error CONFLICT: .*\/api\/trpc\/document\.update/,
     ];
     await drawer.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(drawer.getByTestId("document-conflict")).toContainText(/changed|conflict/i);
+    const conflict = drawer.getByTestId("document-conflict");
+    await expect(conflict).toContainText(/changed|conflict/i);
+    await expect(conflict).toBeInViewport({ ratio: 1 });
+    const scrollerBox = await drawer.getByTestId("document-editor-body").boundingBox();
+    const bodyBox = await drawer.getByTestId("document-body").boundingBox();
+    const conflictBox = await conflict.boundingBox();
+    const saveBox = await drawer.getByTestId("document-save-bar").boundingBox();
+    if (!scrollerBox || !bodyBox || !conflictBox || !saveBox)
+      throw new Error("Missing conflict editor layout box");
+    const scrollerBottom = scrollerBox.y + scrollerBox.height;
+    const visibleBodyBottom = Math.min(bodyBox.y + bodyBox.height, scrollerBottom);
+    expect(conflictBox.y).toBeGreaterThanOrEqual(scrollerBottom);
+    expect(conflictBox.y).toBeGreaterThanOrEqual(visibleBodyBottom);
+    expect(conflictBox.y + conflictBox.height).toBeLessThanOrEqual(saveBox.y);
     const latest = await client.document.get.query({ projectId, documentId: current.id });
     expect(latest.body).not.toContain("This stale browser edit must not win.");
   });

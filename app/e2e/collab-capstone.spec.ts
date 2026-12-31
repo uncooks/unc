@@ -583,6 +583,33 @@ async function measureCanvasOverflow(page: Page, panelRequired: boolean) {
   }
 }
 
+async function expectCanvasNoticePlacement(page: Page, ...noticeIds: string[]) {
+  const scroller = page.getByTestId("document-editor-body");
+  const documentBody = page.getByTestId("document-body");
+  const saveBar = page.getByTestId("document-save-bar");
+  const scrollBox = await scroller.boundingBox();
+  const bodyBox = await documentBody.boundingBox();
+  const saveBox = await saveBar.boundingBox();
+  if (!scrollBox || !bodyBox || !saveBox) throw new Error("Missing editor layout box");
+  const visibleBodyBottom = Math.min(bodyBox.y + bodyBox.height, scrollBox.y + scrollBox.height);
+  let previousBottom = scrollBox.y + scrollBox.height;
+  for (const id of noticeIds) {
+    const notice = page.getByTestId(id);
+    await expect(notice).toBeInViewport({ ratio: 1 });
+    const box = await notice.boundingBox();
+    if (!box) throw new Error(`Missing notice layout box: ${id}`);
+    expect(
+      box.y,
+      `${id} must sit below the scroller and any preceding notice`,
+    ).toBeGreaterThanOrEqual(previousBottom);
+    expect(box.y, `${id} must not cover visible document content`).toBeGreaterThanOrEqual(
+      visibleBodyBottom,
+    );
+    expect(box.y + box.height, `${id} must sit above Save`).toBeLessThanOrEqual(saveBox.y);
+    previousBottom = box.y + box.height;
+  }
+}
+
 /**
  * `expectedSidebarTitle` is the SAVED title the left sidebar's document row must
  * be showing. That row is fed by the sidebar's own document list queries, which
@@ -598,6 +625,7 @@ async function expectFullPageCanvasScreenshot(
   page: Page,
   name: string,
   expectedSidebarTitle: string,
+  noticeIds: readonly string[] = [],
 ): Promise<void> {
   await expect(page.getByTestId(`sidebar-document-title-${documentId}`)).toHaveText(
     expectedSidebarTitle,
@@ -674,6 +702,10 @@ async function expectFullPageCanvasScreenshot(
       { evidence: deterministicEvidence, rationales: revisionRationales },
     );
   };
+  if (noticeIds.length) {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await expectCanvasNoticePlacement(page, ...noticeIds);
+  }
   const expandedLayout = await page.addStyleTag({
     content: `
       html, body {
@@ -729,6 +761,18 @@ async function expectFullPageCanvasScreenshot(
     fullPage: true,
   });
   await page.setViewportSize({ width: 390, height: 844 });
+  if (noticeIds.length) {
+    // The full-page evidence expands the scroller and opens the mobile details
+    // drawer. Assert notice placement in the actual editor before doing either.
+    await expandedLayout.evaluate((element) => {
+      (element as HTMLStyleElement).disabled = true;
+    });
+    await expect(page.getByRole("button", { name: "Open document panel" })).toBeVisible();
+    await expectCanvasNoticePlacement(page, ...noticeIds);
+    await expandedLayout.evaluate((element) => {
+      (element as HTMLStyleElement).disabled = false;
+    });
+  }
   await page.getByRole("button", { name: "Open document panel" }).click();
   await expect(page.getByRole("dialog", { name: "Document panel" })).toBeVisible();
   await stabilizeEvidence();
@@ -1486,6 +1530,7 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
       page,
       "editable-canvas-remote-warning",
       "Capstone product spec",
+      ["document-canvas-remote-warning"],
     );
 
     const beforeSave = await e2e.getCanvasMirrorState.query({
@@ -1540,6 +1585,7 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
       page,
       "editable-canvas-slack-wins-overlap",
       "Slack title from editor B",
+      ["document-canvas-remote-warning", "document-canvas-overlap"],
     );
     await peer.close();
   });
@@ -1656,6 +1702,7 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
       page,
       "editable-canvas-long-content",
       "Slack title from editor B",
+      ["document-canvas-remote-warning"],
     );
     await expect(page.getByRole("button", { name: "Save to Canvas" })).toBeEnabled();
 
@@ -1685,7 +1732,11 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
     ] as const) {
       await page.setViewportSize({ width, height });
       // Keep the real scroll layout so the frame includes the notice above Save.
-      await expect(refusal).toBeInViewport({ ratio: 1 });
+      await expectCanvasNoticePlacement(
+        page,
+        "document-canvas-remote-warning",
+        "document-canvas-sync-stop",
+      );
       await measureCanvasOverflow(page, width === 1280);
       await expect(page).toHaveScreenshot(`editable-canvas-provider-unavailable-${suffix}.png`, {
         animations: "disabled",
