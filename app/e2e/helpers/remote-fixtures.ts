@@ -1,4 +1,4 @@
-import type { Page, Request, Response, Route } from "@playwright/test";
+import { request, type Page, type Request, type Response, type Route } from "@playwright/test";
 import {
   TRPCError,
   type inferRouterError,
@@ -16,6 +16,7 @@ import { type UserSignal } from "@/lib/user-event-wire";
 import { parseUserSignalJson } from "../../tests/helpers/user-signals";
 import { INTERNAL_SERVER_ERROR_MESSAGE } from "@/server/engine/messages/sentinels";
 import { repositoryCoordinates } from "@/server/git/repo-url";
+import { resolveBaseURL } from "../harness/server-identity";
 import type { createTrpcClient } from "./trpc-client";
 import type { AppRouter } from "@/server/trpc/router";
 
@@ -324,18 +325,31 @@ async function realCall(
 ): Promise<JsonValue> {
   const serialized = JSON.stringify(superjson.serialize(input));
   const query = input === undefined ? "" : `?input=${encodeURIComponent(serialized)}`;
-  const response =
-    type === "query"
-      ? await page.request.get(`${TRPC_PREFIX}${path}${query}`, {
-          timeout: REAL_CALL_TIMEOUT_MS,
-          maxRetries: READ_RESET_RETRIES,
-        })
-      : await page.request.post(`${TRPC_PREFIX}${path}`, {
-          headers: { "content-type": "application/json" },
-          data: serialized,
-          timeout: REAL_CALL_TIMEOUT_MS,
-        });
-  const body = (await response.json()) as JsonValue;
+  let body: JsonValue;
+  if (type === "query") {
+    const response = await page.request.get(`${TRPC_PREFIX}${path}${query}`, {
+      timeout: REAL_CALL_TIMEOUT_MS,
+      maxRetries: READ_RESET_RETRIES,
+    });
+    body = (await response.json()) as JsonValue;
+  } else {
+    // Non-retriable writes get a fresh socket, separate from the page's idle pool.
+    const mutation = await request.newContext({
+      baseURL: resolveBaseURL(),
+      storageState: { cookies: await page.context().cookies(), origins: [] },
+    });
+    try {
+      const response = await mutation.post(`${TRPC_PREFIX}${path}`, {
+        headers: { "content-type": "application/json" },
+        data: serialized,
+        timeout: REAL_CALL_TIMEOUT_MS,
+        maxRetries: 0,
+      });
+      body = (await response.json()) as JsonValue;
+    } finally {
+      await mutation.dispose();
+    }
+  }
   if (!isJsonObject(body)) throw new Error(`${path}: unexpected response ${JSON.stringify(body)}`);
   const result = body.result;
   if (result !== undefined && isJsonObject(result) && result.data !== undefined)

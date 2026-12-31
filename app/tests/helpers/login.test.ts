@@ -13,10 +13,12 @@ import {
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("../../e2e/harness/server-identity", () => ({
-  resolveBaseURL: () => "http://127.0.0.1:24775",
+  resolveBaseURL: vi.fn(() => "http://127.0.0.1:24775"),
 }));
 
+import { resolveBaseURL } from "../../e2e/harness/server-identity";
 import { loginViaApi } from "../../e2e/helpers/login";
+import { publishUserSignal } from "../../e2e/helpers/remote-fixtures";
 
 function response(status = 200, body = "{}") {
   return {
@@ -307,6 +309,80 @@ describe("signed Slack API socket lifetime", () => {
       );
     }
   });
+});
+
+describe("repository fixture write socket lifetime", () => {
+  it.each(["success", "reset"] as const)(
+    "publishes one authenticated signal on a new socket (%s)",
+    async (outcome) => {
+      const observed: {
+        path: string | undefined;
+        method: string | undefined;
+        cookie: string | undefined;
+        socket: object;
+      }[] = [];
+      const cookie = "better-auth.session_token=fixture-session";
+      const server = createServer({ keepAliveTimeout: 60_000 }, (incoming, response) => {
+        observed.push({
+          path: incoming.url,
+          method: incoming.method,
+          cookie: incoming.headers.cookie,
+          socket: incoming.socket,
+        });
+        if (incoming.url === "/prime")
+          response.setHeader("Set-Cookie", `${cookie}; Path=/; HttpOnly`);
+        incoming.resume().on("end", () => {
+          if (incoming.method === "POST" && outcome === "reset") {
+            incoming.socket.destroy();
+            return;
+          }
+          response.end(
+            JSON.stringify({ result: { data: { json: { published: "projectChanged" } } } }),
+          );
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Missing signal fixture port");
+      const origin = `http://127.0.0.1:${address.port}`;
+      const pageRequest = await playwrightRequest.newContext({ baseURL: origin });
+      const page = {
+        request: pageRequest,
+        context: () => ({ cookies: async () => (await pageRequest.storageState()).cookies }),
+      } as Page;
+      try {
+        expect((await pageRequest.get("/prime")).ok()).toBe(true);
+        expect((await pageRequest.get("/observe")).ok()).toBe(true);
+        await vi.mocked(resolveBaseURL).withImplementation(
+          () => origin,
+          async () => {
+            const write = publishUserSignal(page, { kind: "projectChanged", projectId: "fixture" });
+            if (outcome === "reset")
+              await expect(write).rejects.toThrow(/ECONNRESET|socket hang up/);
+            else await write;
+          },
+        );
+
+        expect(observed.map(({ path, method, cookie }) => ({ path, method, cookie }))).toEqual([
+          { path: "/prime", method: "GET", cookie: undefined },
+          { path: "/observe", method: "GET", cookie },
+          { path: "/api/trpc/e2e.publishUserSignal", method: "POST", cookie },
+        ]);
+        // The two reads establish that a reusable idle socket exists.
+        expect(observed[1]?.socket).toBe(observed[0]?.socket);
+        expect(observed[2]?.socket).not.toBe(observed[1]?.socket);
+      } finally {
+        await pageRequest.dispose();
+        server.closeAllConnections();
+        await new Promise<void>((resolve, reject) =>
+          server.close((error) => {
+            if (error) reject(error);
+            else resolve();
+          }),
+        );
+      }
+    },
+  );
 });
 
 describe("native fixture RPC socket lifetime", () => {
