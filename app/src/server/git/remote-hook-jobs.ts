@@ -2,7 +2,19 @@ import { freeOfInstalledPointer } from "./remote-hook-cleanup-sql";
 import { changedRemotes } from "@/server/integrations/change-events";
 import { boundWait, busy } from "./forge-recovery";
 import { hookEndpoint } from "./legacy-authority";
-import { and, asc, eq, gt, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
+import {
+  and,
+  asc,
+  eq,
+  gt,
+  inArray,
+  isNotNull,
+  isNull,
+  notInArray,
+  or,
+  sql,
+  type SQL,
+} from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
 import { effectiveDueAtSql } from "@/server/db/effective-due";
@@ -70,6 +82,7 @@ import {
   grantAccessChanged,
 } from "@/server/integrations/forge/machine-access";
 import { repairRepositoryRollovers } from "../engine/results/conversation-branch-rollover";
+import { heldRemoteHookProjectsForE2e } from "./remote-hook-e2e-hold";
 
 type Remote = typeof remotes.$inferSelect;
 type Reconcile = typeof reconciles.$inferSelect & { remoteId: string };
@@ -434,14 +447,19 @@ interface ClaimItem<Row> {
   expired: boolean;
 }
 
-function remoteHookReconcileCandidates(limit: number, at: Date | SQL, lock = true) {
+export interface HeldRemoteHookScope {
+  projectId: string;
+  demands: readonly { remoteId: string; demandGeneration: number }[];
+}
+
+function remoteHookReconcileCandidates(limit: number, at: Date | SQL, lock = true, filter?: SQL) {
   const clock = sql`${at}::timestamptz`;
   const due = effectiveDueAtSql(reconciles.dueAt, reconciles.retryNotBefore);
   const ready = sql`${reconciles.claimToken} IS NULL AND ${reconciles.dueAt} IS NOT NULL AND ${due} <= ${clock}`;
   const expired = sql`${reconciles.claimUntil} <= ${clock}
     AND (${reconciles.dueAt} IS NULL OR ${reconciles.dueAt} <= ${clock})
     AND (${reconciles.retryNotBefore} IS NULL OR ${reconciles.retryNotBefore} <= ${clock})`;
-  const scope = sql`${reconciles.remoteId} IS NOT NULL AND ${reconciles.retryGaveUpAt} IS NULL`;
+  const scope = and(isNotNull(reconciles.remoteId), isNull(reconciles.retryGaveUpAt), filter);
   const range = (predicate: SQL, order: SQL) => sql`(SELECT ${reconciles}.ctid AS row_tid,
     ${reconciles.dueAt} AS original_due, ${reconciles.remoteId} AS id FROM ${reconciles}
     WHERE ${predicate} AND ${scope} ORDER BY ${order})`;
@@ -470,19 +488,43 @@ function remoteHookReconcileCandidates(limit: number, at: Date | SQL, lock = tru
   ORDER BY work.original_due, work.id LIMIT ${limit}`;
 }
 
-async function claimReconciles(db: AppDb, limit: number, now?: Date, signal?: AbortSignal) {
+async function claimReconciles(
+  db: AppDb,
+  limit: number,
+  now?: Date,
+  signal?: AbortSignal,
+  held?: HeldRemoteHookScope,
+) {
+  const heldProjects = heldRemoteHookProjectsForE2e();
+  if (held && (!heldProjects.includes(held.projectId) || !held.demands.length)) return [];
+  const filter = held
+    ? and(
+        eq(reconciles.projectId, held.projectId),
+        isNull(reconciles.claimToken),
+        or(
+          ...held.demands.map(({ remoteId, demandGeneration }) =>
+            and(
+              eq(reconciles.remoteId, remoteId),
+              eq(reconciles.demandGeneration, demandGeneration),
+            ),
+          ),
+        ),
+      )
+    : heldProjects.length
+      ? notInArray(reconciles.projectId, heldProjects)
+      : undefined;
   if (
     idleClaimProbe(db) &&
-    !(await db.execute(remoteHookReconcileCandidates(1, now ?? dbNow(), false))).rows.length
+    !(await db.execute(remoteHookReconcileCandidates(1, now ?? dbNow(), false, filter))).rows.length
   )
     return [];
   signal?.throwIfAborted();
   return db.transaction(async (tx) => {
     const at = await dueWorkTime(tx, now);
     const { rows } = await tx.execute<{ id: string; expired: boolean }>(
-      remoteHookReconcileCandidates(limit, at),
+      remoteHookReconcileCandidates(limit, at, true, filter),
     );
-    if (!rows.length) return [];
+    if (!rows.length || (held && rows.length !== held.demands.length)) return [];
     const claimed = await tx
       .update(reconciles)
       .set({
@@ -1160,6 +1202,7 @@ async function releaseUnstartedHookReconcile(tx: Tx, { row }: ClaimItem<Reconcil
 export function createRemoteHookReconcileJob(
   db: AppDb,
   dependencies: { registration: RemoteHookJobsRegistration; cleanup: RemoteHookCleanupApi },
+  held?: HeldRemoteHookScope,
 ): DueWorkJob<ClaimItem<Reconcile>> {
   return {
     name: jobs[1],
@@ -1177,7 +1220,8 @@ export function createRemoteHookReconcileJob(
         build: () => remoteHookReconcileCandidates(1, new Date(), false),
       },
     ],
-    claim: (connection, { limit, now }, signal) => claimReconciles(connection, limit, now, signal),
+    claim: (connection, { limit, now }, signal) =>
+      claimReconciles(connection, limit, now, signal, held),
     release: (item) => [(tx) => releaseUnstartedHookReconcile(tx, item)],
     run: (item) => runReconcile(db, item, dependencies.registration, dependencies.cleanup),
     complete: (item, outcome) => completeReconcile(db, item, outcome),

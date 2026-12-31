@@ -13,7 +13,10 @@ const ci = Boolean(process.env.CI);
 const DEFAULT_WORKERS = 8;
 function testWorkers(): number {
   const raw = process.env.UNC_TEST_WORKERS;
-  if (raw === undefined || raw === "") return DEFAULT_WORKERS;
+  // Source-map coverage adds memory per fork. Keep the same shard and output,
+  // but leave headroom for the coverage worker and report aggregation.
+  if (raw === undefined || raw === "")
+    return process.env.TEST_MAP_COVERAGE_OUT ? 4 : DEFAULT_WORKERS;
   const workers = Number(raw);
   if (!Number.isInteger(workers) || workers <= 0) {
     throw new Error(`UNC_TEST_WORKERS must be a positive integer, got "${raw}".`);
